@@ -86,6 +86,16 @@ struct FakeInner {
     starts: usize,
     /// Operations whose tasks stay `Running` until [`FakeLauncher::complete_all`].
     held: HashMap<String, bool>,
+    /// Recorded keyed session turns: `(principal_sub, key, on_missing, on_closed, input)`.
+    session_turns: Vec<(
+        String,
+        String,
+        daimyo_types::session::SessionMissingPolicy,
+        daimyo_types::session::SessionClosedPolicy,
+        Value,
+    )>,
+    /// Recorded swarm trigger posts: `(principal_sub, swarm_key, to, body)`.
+    swarm_posts: Vec<(String, Option<String>, Vec<String>, String)>,
 }
 
 impl FakeLauncher {
@@ -100,12 +110,30 @@ impl FakeLauncher {
                 by_key: HashMap::new(),
                 starts: 0,
                 held: HashMap::new(),
+                session_turns: Vec::new(),
+                swarm_posts: Vec::new(),
             }),
         })
     }
 
     fn starts(self: &Arc<Self>) -> usize {
         Arc::clone(self).inner.lock().expect("lock").starts
+    }
+
+    fn session_turns(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        daimyo_types::session::SessionMissingPolicy,
+        daimyo_types::session::SessionClosedPolicy,
+        Value,
+    )> {
+        self.inner.lock().expect("lock").session_turns.clone()
+    }
+
+    fn swarm_posts(&self) -> Vec<(String, Option<String>, Vec<String>, String)> {
+        self.inner.lock().expect("lock").swarm_posts.clone()
     }
 
     /// Holds `agent/operation` tasks in `Running` until [`FakeLauncher::complete_all`].
@@ -160,6 +188,35 @@ impl TaskLauncher for FakeLauncher {
             .by_key
             .insert(req.idempotency_key.clone(), id.to_string());
         Ok(TaskRef { id })
+    }
+
+    async fn start_session_turn(
+        &self,
+        principal: &Principal,
+        req: daimyo_workflow::SessionTurnRequest,
+    ) -> Result<daimyo_workflow::SessionTurnOutcome, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.session_turns.push((
+            principal.sub(),
+            req.key.clone(),
+            req.on_missing,
+            req.on_closed,
+            req.input.clone(),
+        ));
+        let id = TaskId::generate();
+        Ok(daimyo_workflow::SessionTurnOutcome::Started(TaskRef { id }))
+    }
+
+    async fn post_swarm_trigger(
+        &self,
+        principal: &Principal,
+        req: daimyo_workflow::SwarmTriggerRequest,
+    ) -> Result<bool, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        inner
+            .swarm_posts
+            .push((principal.sub(), req.swarm_key, req.to, req.body));
+        Ok(true)
     }
 
     async fn task_state(&self, task: &TaskId) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
@@ -1227,4 +1284,154 @@ async fn batched_trigger_flushes_early_when_batch_max_events_is_reached() {
     assert_eq!(runs[0].input["key"], "oom");
     assert_eq!(runs[0].input["count"], 3);
     assert_eq!(runs[0].input["events"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn agent_trigger_keyed_session_converges_and_swarm_trigger_filters_author_kind() {
+    let world = World::new(&[]).await;
+    let firing_subj = format!("daimyo.{}.ext.grafana.firing", world.org);
+    let resolved_subj = format!("daimyo.{}.ext.grafana.resolved", world.org);
+    let swarm_subj = format!(
+        "daimyo.{}.swarms.inquest.01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+        world.org
+    );
+    let swarm_pattern = format!("daimyo.{}.swarms.>", world.org);
+
+    world
+        .mirror_agent(
+            "inquest-planner",
+            "inquest",
+            json!([
+                {
+                    "subject": firing_subj.clone(),
+                    "operation": "triage",
+                    "input": "{\"phase\": \"firing\", \"key\": event.data.groupKey}",
+                    "session": {
+                        "key": "'incident:' + event.data.groupKey",
+                        "onMissing": "create",
+                        "onClosed": "recreate"
+                    }
+                },
+                {
+                    "subject": resolved_subj.clone(),
+                    "operation": "triage",
+                    "input": "{\"phase\": \"resolved\", \"key\": event.data.groupKey}",
+                    "session": {
+                        "key": "'incident:' + event.data.groupKey",
+                        "onMissing": "drop",
+                        "onClosed": "drop"
+                    }
+                },
+                {
+                    "subject": swarm_pattern,
+                    "filter": "event.data.authorKind == 'user'",
+                    "operation": "triage",
+                    "input": "event.data.payload.body",
+                    "swarm": {
+                        "key": "'standing-board'",
+                        "to": ["coordinator"]
+                    }
+                }
+            ]),
+        )
+        .await;
+
+    let consumer = world.consumer();
+
+    // 1. Two different external subjects converge onto the exact same (owner, key).
+    world
+        .publish(
+            &CloudEvent::new(
+                format!("/orgs/{}/webhooks/grafana", world.org),
+                firing_subj.clone(),
+                "daimyo.ext.v1",
+                1,
+                json!({"groupKey": "talos-psi"}),
+            ),
+            &firing_subj,
+        )
+        .await;
+    world
+        .publish(
+            &CloudEvent::new(
+                format!("/orgs/{}/webhooks/grafana", world.org),
+                resolved_subj.clone(),
+                "daimyo.ext.v1",
+                1,
+                json!({"groupKey": "talos-psi"}),
+            ),
+            &resolved_subj,
+        )
+        .await;
+    world.drain(&consumer, 2).await;
+
+    let turns = world.launcher.session_turns();
+    assert_eq!(
+        turns.len(),
+        2,
+        "both firing and resolved reached start_session_turn"
+    );
+    assert_eq!(turns[0].0, "trigger:inquest/inquest-planner");
+    assert_eq!(turns[1].0, "trigger:inquest/inquest-planner");
+    assert_eq!(turns[0].1, "incident:talos-psi");
+    assert_eq!(turns[1].1, "incident:talos-psi");
+    assert_eq!(
+        turns[0].2,
+        daimyo_types::session::SessionMissingPolicy::Create
+    );
+    assert_eq!(
+        turns[1].2,
+        daimyo_types::session::SessionMissingPolicy::Drop
+    );
+
+    // 2. Swarm events stream (`daimyo.<org>.swarms.>`) filters on verified `authorKind == 'user'`.
+    // The earlier drain already created the `swarm-triggers-{org}` consumer (`DeliverPolicy::New`).
+    world
+        .publish(
+            &CloudEvent::new(
+                format!("/orgs/{}/projects/inquest", world.org),
+                "swarms/01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+                "daimyo.swarm.v1",
+                1,
+                json!({
+                    "swarm": "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+                    "kind": "swarm.message",
+                    "authorKind": "member",
+                    "authorPrincipal": "session:org/inquest/recon/01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+                    "payload": {"body": "untrusted agent post"}
+                }),
+            ),
+            &swarm_subj,
+        )
+        .await;
+    world
+        .publish(
+            &CloudEvent::new(
+                format!("/orgs/{}/projects/inquest", world.org),
+                "swarms/01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+                "daimyo.swarm.v1",
+                2,
+                json!({
+                    "swarm": "01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+                    "kind": "swarm.message",
+                    "authorKind": "user",
+                    "authorPrincipal": "user:shdrch",
+                    "payload": {"body": "human approved ship"}
+                }),
+            ),
+            &swarm_subj,
+        )
+        .await;
+    world.drain(&consumer, 4).await;
+
+    let posts = world.launcher.swarm_posts();
+    assert_eq!(
+        posts.len(),
+        1,
+        "only authorKind == 'user' event fires swarm trigger"
+    );
+    assert_eq!(posts[0].0, "trigger:inquest/inquest-planner");
+    assert_eq!(posts[0].1.as_deref(), Some("standing-board"));
+    assert_eq!(posts[0].2, vec!["coordinator".to_owned()]);
+    assert_eq!(posts[0].3, "human approved ship");
 }

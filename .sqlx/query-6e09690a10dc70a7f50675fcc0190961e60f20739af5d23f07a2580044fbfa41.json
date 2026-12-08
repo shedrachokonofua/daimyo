@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, owner, state, ttl_s, expires_at, budget_usd, member_turn_budget_usd, settled_spend_usd, max_hops, max_members, max_concurrent_sessions, approvers, metadata, seq, created_at, updated_at, ended_at FROM swarms WHERE id = $1",
+  "query": "SELECT id, org_id, project, owner, state, ttl_s, expires_at, budget_usd, member_turn_budget_usd, settled_spend_usd, max_hops, max_members, max_concurrent_sessions, approvers, metadata, seq, created_at, updated_at, ended_at, swarm_key FROM swarms WHERE org_id = $1 AND project = $2 AND owner = $3 AND swarm_key = $4 ORDER BY created_at DESC, id DESC LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -211,10 +211,24 @@
             "name": "ended_at"
           }
         }
+      },
+      {
+        "ordinal": 19,
+        "name": "swarm_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "swarm_key"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
+        "Text",
+        "Text",
+        "Text",
         "Text"
       ]
     },
@@ -237,8 +251,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "81fa4ee05cbf2ec9ccfd5140f59515e13e1d7c4142c356090e3b84cfaf93533a"
+  "hash": "6e09690a10dc70a7f50675fcc0190961e60f20739af5d23f07a2580044fbfa41"
 }

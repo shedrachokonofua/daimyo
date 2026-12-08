@@ -281,6 +281,8 @@ impl Harness {
             idempotency_key: ulid::Ulid::generate().to_string(),
             trigger: daimyo_types::task::TriggerKind::Api,
             outcome: None,
+            key: None,
+            on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
         }
     }
 

@@ -56,6 +56,14 @@ pub struct GrantsFile {
     /// Swarm membership for sessions belonging to a runtime swarm (SPEC-0005).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<crate::swarm::SwarmGrant>,
+    /// Whether this session workload may schedule durable `session_alarm` timers
+    /// (true for non-external session workloads, SPEC-0005 Stage 2).
+    #[serde(
+        default,
+        rename = "sessionAlarms",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub session_alarms: bool,
 }
 
 impl GrantsFile {
@@ -71,6 +79,7 @@ impl GrantsFile {
             tool_policies: None,
             memory: None,
             swarm: None,
+            session_alarms: false,
         }
     }
 

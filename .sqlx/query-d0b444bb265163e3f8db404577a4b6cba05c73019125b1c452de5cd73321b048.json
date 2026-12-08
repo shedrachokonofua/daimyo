@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd FROM sessions WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR agent = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR forked_from = $4) AND ($5::text IS NULL OR id < $5) AND ($7::text IS NULL OR swarm_id = $7) ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, CASE WHEN $4::text IS NULL THEN id END DESC, created_at ASC, id ASC LIMIT $6",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key FROM sessions WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -387,16 +387,21 @@
             "name": "swarm_turn_budget_usd"
           }
         }
+      },
+      {
+        "ordinal": 35,
+        "name": "session_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "session_key"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Text",
-        "Int8",
         "Text"
       ]
     },
@@ -435,8 +440,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "5efe26cee4556cf3aa03cc778f282617c302add342ab81a8eb2be9ffddc4b884"
+  "hash": "d0b444bb265163e3f8db404577a4b6cba05c73019125b1c452de5cd73321b048"
 }

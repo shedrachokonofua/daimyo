@@ -20,7 +20,7 @@ use daimyo_store::approvals::{self, ApprovalState, NewApproval};
 use daimyo_store::event_waits::{self, EventWaitRow};
 use daimyo_store::log_wake::LogWake;
 use daimyo_store::orgs;
-use daimyo_store::timers::{self, KIND_WORKFLOW_STEP};
+use daimyo_store::timers::{self, KIND_SESSION_ALARM, KIND_WORKFLOW_STEP};
 use daimyo_store::workflow_runs::{self, NewWorkflowRun, WorkflowRunRow, WorkflowRunState};
 use daimyo_store::workflow_steps::{self, NewWorkflowStep, WorkflowStepRow, WorkflowStepState};
 use daimyo_store::workflow_trigger_keys;
@@ -42,7 +42,9 @@ use crate::call;
 use crate::error::into_problem;
 use crate::events::{emit_approval, emit_run, emit_step};
 use crate::graph::{self, Directive};
-use crate::launcher::{self, CreateTaskRequest, TaskLauncher, TaskRef};
+use crate::launcher::{
+    self, CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, TaskLauncher,
+};
 use crate::script;
 
 /// How many workflow runs one advance round claims.
@@ -408,15 +410,87 @@ pub async fn fire_due_timers(deps: &WorkflowDeps) -> Result<usize, Problem> {
         {
             continue;
         }
-        if let Some((run, _path)) = timer.target_id.split_once('/') {
-            workflow_runs::flag_for_advance(&mut tx, run)
-                .await
-                .map_err(into_problem)?;
+        match timer.kind.as_str() {
+            KIND_SESSION_ALARM => {
+                fire_session_alarm(&mut tx, &timer).await?;
+            }
+            _ => {
+                if let Some((run, _path)) = timer.target_id.split_once('/') {
+                    workflow_runs::flag_for_advance(&mut tx, run)
+                        .await
+                        .map_err(into_problem)?;
+                }
+            }
         }
         fired += 1;
     }
     tx.commit().await.map_err(into_problem)?;
     Ok(fired)
+}
+
+/// Fires one due `session_alarm` timer by enqueuing a `JobKind::SessionAlarm`
+/// delivery onto the target session and waking both the session stream and the
+/// session supervisor (even if the session is currently `cold`, SPEC-0005 Stage 2).
+async fn fire_session_alarm(
+    conn: &mut PgConnection,
+    timer: &timers::TimerRow,
+) -> Result<(), Problem> {
+    let Ok(session_id) = timer.target_id.parse::<daimyo_types::ids::SessionId>() else {
+        warn!(timer_id = %timer.id, target = %timer.target_id, "session_alarm target is not a valid SessionId");
+        return Ok(());
+    };
+    let Some(session_row) = daimyo_store::sessions::get(conn, &session_id)
+        .await
+        .map_err(into_problem)?
+    else {
+        return Ok(());
+    };
+    if session_row.state.is_terminal() {
+        return Ok(());
+    }
+    let message = timer
+        .payload
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or("alarm");
+    let user_payload = timer
+        .payload
+        .as_ref()
+        .and_then(|v| v.get("payload"))
+        .filter(|v| !v.is_null());
+    let xml = daimyo_types::session::format_session_alarm(
+        &timer.id,
+        &timer.due_at.to_rfc3339(),
+        message,
+        user_payload,
+    );
+    let result_payload = json!({
+        "alarmId": timer.id,
+        "dueAt": timer.due_at,
+        "message": message,
+        "payload": user_payload,
+        "xml": xml,
+    });
+    daimyo_store::session_jobs::enqueue_swarm_delivery(
+        conn,
+        &session_id,
+        &timer.org_id,
+        daimyo_types::jobs::JobKind::SessionAlarm,
+        &format!("alarm-{}", timer.id),
+        "session alarm",
+        &xml,
+        result_payload,
+    )
+    .await
+    .map_err(into_problem)?;
+    daimyo_store::log_wake::notify_session(conn, session_id.as_str())
+        .await
+        .map_err(into_problem)?;
+    daimyo_store::log_wake::notify_work(conn, "sessions")
+        .await
+        .map_err(into_problem)?;
+    Ok(())
 }
 
 /// Coarse crash-recovery maintenance; normal completions flag their run directly.
@@ -799,6 +873,15 @@ async fn arm_retry_timer(
     .map_err(into_problem)
 }
 
+/// Evaluated keyed session target on an `agent` step (SPEC-0005 Stage 2).
+struct EvaluatedSessionTarget {
+    key: String,
+    on_missing: daimyo_types::session::SessionMissingPolicy,
+    on_closed: daimyo_types::session::SessionClosedPolicy,
+    idle_ttl: Option<Duration>,
+    max_lifetime: Option<Duration>,
+}
+
 /// One `agent` step attempt's evaluated request.
 struct AgentCall {
     agent: AgentName,
@@ -809,6 +892,8 @@ struct AgentCall {
     reasoning_effort: Option<String>,
     /// The memory stores the step names for its task (SPEC-0004).
     memory: Vec<daimyo_types::memory::MemoryMount>,
+    /// Optional keyed session target (SPEC-0005 Stage 2).
+    session: Option<EvaluatedSessionTarget>,
 }
 
 /// Evaluates an `agent` step's expressions in the scope of `path` and parses
@@ -845,6 +930,22 @@ fn agent_call(
         )?),
         None => None,
     };
+    let session = match &agent.session {
+        Some(target) => {
+            let key =
+                graph::eval_string(&target.key, &scope, &format!("{path}.agent.session.key"))?;
+            daimyo_types::session::validate_session_key(&key)
+                .map_err(|err| format!("{path}.agent.session.key: {err}"))?;
+            Some(EvaluatedSessionTarget {
+                key,
+                on_missing: target.on_missing.unwrap_or_default(),
+                on_closed: target.on_closed.unwrap_or_default(),
+                idle_ttl: target.idle_ttl.map(|d| d.to_std()),
+                max_lifetime: target.max_lifetime.map(|d| d.to_std()),
+            })
+        }
+        None => None,
+    };
     Ok(AgentCall {
         agent: agent
             .agent
@@ -859,6 +960,7 @@ fn agent_call(
         model,
         reasoning_effort,
         memory: agent.memory.clone(),
+        session,
     })
 }
 
@@ -869,9 +971,34 @@ async fn start_agent(
     path: &str,
     call: &AgentCall,
     attempt: i32,
-) -> Result<TaskRef, Problem> {
+) -> Result<SessionTurnOutcome, Problem> {
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;
+    if let Some(session) = &call.session {
+        let principal = workflow_session_principal(run)?;
+        return deps
+            .tasks
+            .start_session_turn(
+                &principal,
+                SessionTurnRequest {
+                    org,
+                    project,
+                    agent: call.agent.clone(),
+                    operation: call.operation.clone(),
+                    endpoint: call.endpoint.clone(),
+                    key: session.key.clone(),
+                    on_missing: session.on_missing,
+                    on_closed: session.on_closed,
+                    idle_ttl: session.idle_ttl,
+                    max_lifetime: session.max_lifetime,
+                    input: call.input.clone(),
+                    idempotency_key: launcher::idempotency_key(&run.id, path, attempt),
+                    trigger: TriggerInfo::new(TriggerKind::Workflow, run.principal.clone()),
+                    memory: call.memory.clone(),
+                },
+            )
+            .await;
+    }
     let principal = workflow_principal(run)?;
     deps.tasks
         .start_task(
@@ -892,6 +1019,7 @@ async fn start_agent(
             },
         )
         .await
+        .map(SessionTurnOutcome::Started)
 }
 
 /// When the next admission of a refused step is due. The first refusal waits
@@ -1087,9 +1215,19 @@ async fn retry_deferred_agent(
         }
     };
     match start_agent(deps, run, &row.step_path, &call, row.attempt).await {
-        Ok(started) => {
+        Ok(SessionTurnOutcome::Started(started)) => {
             let endpoint = call.endpoint.clone().unwrap_or_else(|| "stable".to_owned());
             admit_pending(conn, run, row, started.id.as_str(), &endpoint).await?;
+            Ok(true)
+        }
+        Ok(SessionTurnOutcome::Dropped { reason }) => {
+            complete_step(
+                conn,
+                run,
+                row,
+                &json!({ "dropped": true, "reason": reason }),
+            )
+            .await?;
             Ok(true)
         }
         Err(problem) if problem.kind == ProblemKind::QuotaExceeded => {
@@ -1455,7 +1593,7 @@ async fn start_step(
         StepKind::Agent(agent) => {
             let call = agent_call(&run.input, &indexed, path, agent).map_err(StartError::Step)?;
             match start_agent(deps, run, path, &call, attempt).await {
-                Ok(started) => {
+                Ok(SessionTurnOutcome::Started(started)) => {
                     // Admission's default endpoint (§8.2) when the step names none.
                     let started_endpoint =
                         call.endpoint.clone().unwrap_or_else(|| "stable".to_owned());
@@ -1473,6 +1611,32 @@ async fn start_step(
                         }),
                         None,
                         None,
+                    )
+                    .await?;
+                }
+                Ok(SessionTurnOutcome::Dropped { reason }) => {
+                    insert_step(
+                        conn,
+                        run,
+                        path,
+                        &step.id,
+                        "agent",
+                        attempt,
+                        Some(call.input.clone()),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    let row = workflow_steps::get(conn, &run.id, path, attempt)
+                        .await
+                        .map_err(into_problem)?
+                        .ok_or_else(|| into_problem("dropped agent step vanished"))?;
+                    complete_step(
+                        conn,
+                        run,
+                        &row,
+                        &json!({ "dropped": true, "reason": reason }),
                     )
                     .await?;
                 }
@@ -1823,6 +1987,20 @@ pub(crate) fn workflow_principal(run: &WorkflowRunRow) -> Result<Principal, Prob
         org: run.org_id.parse().map_err(into_problem)?,
         id: run.principal.clone(),
     })
+}
+
+/// Converging owner principal for keyed session `agent` steps inside triggered
+/// workflows (SPEC-0005 Stage 2): multiple triggers starting the same workflow
+/// (`grafana.firing`, `grafana.resolved`, `cicada.landed`) converge on the same
+/// `(org, project, agent, owner, key)` session.
+fn workflow_session_principal(run: &WorkflowRunRow) -> Result<Principal, Problem> {
+    if run.principal.starts_with("trigger:") {
+        return Ok(Principal::Service {
+            org: run.org_id.parse().map_err(into_problem)?,
+            id: format!("workflow:{}/{}", run.project, run.workflow),
+        });
+    }
+    workflow_principal(run)
 }
 
 /// The task an `agent` step started and the endpoint it was admitted on.

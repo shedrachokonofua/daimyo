@@ -725,6 +725,45 @@ spec:
                           description: CEL expression naming a bounded per-task reasoning effort override.
                           nullable: true
                           type: string
+                        session:
+                          description: Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                          nullable: true
+                          properties:
+                            idleTtl:
+                              description: Optional idle TTL override when creating a new session for `key`.
+                              nullable: true
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                            key:
+                              description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                              type: string
+                            maxLifetime:
+                              description: Optional maximum lifetime override when creating a new session for `key`.
+                              nullable: true
+                              pattern: ^[0-9]+(s|m|h|d)$
+                              type: string
+                            onClosed:
+                              description: |-
+                                What to do when a keyed session or keyed swarm already exists for `key` but
+                                its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                              enum:
+                              - recreate
+                              - drop
+                              - reject
+                              nullable: true
+                              type: string
+                            onMissing:
+                              description: |-
+                                What to do when a keyed-session trigger or workflow step targets a key with
+                                no existing session (SPEC-0005 Stage 2).
+                              enum:
+                              - create
+                              - drop
+                              nullable: true
+                              type: string
+                          required:
+                          - key
+                          type: object
                       required:
                       - agent
                       - input
@@ -886,6 +925,45 @@ spec:
                                 description: CEL expression naming a bounded per-task reasoning effort override.
                                 nullable: true
                                 type: string
+                              session:
+                                description: Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                                nullable: true
+                                properties:
+                                  idleTtl:
+                                    description: Optional idle TTL override when creating a new session for `key`.
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  key:
+                                    description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                                    type: string
+                                  maxLifetime:
+                                    description: Optional maximum lifetime override when creating a new session for `key`.
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  onClosed:
+                                    description: |-
+                                      What to do when a keyed session or keyed swarm already exists for `key` but
+                                      its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                                    enum:
+                                    - recreate
+                                    - drop
+                                    - reject
+                                    nullable: true
+                                    type: string
+                                  onMissing:
+                                    description: |-
+                                      What to do when a keyed-session trigger or workflow step targets a key with
+                                      no existing session (SPEC-0005 Stage 2).
+                                    enum:
+                                    - create
+                                    - drop
+                                    nullable: true
+                                    type: string
+                                required:
+                                - key
+                                type: object
                             required:
                             - agent
                             - input
@@ -1217,6 +1295,45 @@ spec:
                                     description: CEL expression naming a bounded per-task reasoning effort override.
                                     nullable: true
                                     type: string
+                                  session:
+                                    description: Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                                    nullable: true
+                                    properties:
+                                      idleTtl:
+                                        description: Optional idle TTL override when creating a new session for `key`.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      key:
+                                        description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                                        type: string
+                                      maxLifetime:
+                                        description: Optional maximum lifetime override when creating a new session for `key`.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      onClosed:
+                                        description: |-
+                                          What to do when a keyed session or keyed swarm already exists for `key` but
+                                          its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                                        enum:
+                                        - recreate
+                                        - drop
+                                        - reject
+                                        nullable: true
+                                        type: string
+                                      onMissing:
+                                        description: |-
+                                          What to do when a keyed-session trigger or workflow step targets a key with
+                                          no existing session (SPEC-0005 Stage 2).
+                                        enum:
+                                        - create
+                                        - drop
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - key
+                                    type: object
                                 required:
                                 - agent
                                 - input
@@ -1556,6 +1673,45 @@ spec:
                                     description: CEL expression naming a bounded per-task reasoning effort override.
                                     nullable: true
                                     type: string
+                                  session:
+                                    description: Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                                    nullable: true
+                                    properties:
+                                      idleTtl:
+                                        description: Optional idle TTL override when creating a new session for `key`.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      key:
+                                        description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                                        type: string
+                                      maxLifetime:
+                                        description: Optional maximum lifetime override when creating a new session for `key`.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      onClosed:
+                                        description: |-
+                                          What to do when a keyed session or keyed swarm already exists for `key` but
+                                          its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                                        enum:
+                                        - recreate
+                                        - drop
+                                        - reject
+                                        nullable: true
+                                        type: string
+                                      onMissing:
+                                        description: |-
+                                          What to do when a keyed-session trigger or workflow step targets a key with
+                                          no existing session (SPEC-0005 Stage 2).
+                                        enum:
+                                        - create
+                                        - drop
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - key
+                                    type: object
                                 required:
                                 - agent
                                 - input
@@ -1879,6 +2035,45 @@ spec:
                               description: CEL expression naming a bounded per-task reasoning effort override.
                               nullable: true
                               type: string
+                            session:
+                              description: Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                              nullable: true
+                              properties:
+                                idleTtl:
+                                  description: Optional idle TTL override when creating a new session for `key`.
+                                  nullable: true
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                                key:
+                                  description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                                  type: string
+                                maxLifetime:
+                                  description: Optional maximum lifetime override when creating a new session for `key`.
+                                  nullable: true
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                                onClosed:
+                                  description: |-
+                                    What to do when a keyed session or keyed swarm already exists for `key` but
+                                    its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                                  enum:
+                                  - recreate
+                                  - drop
+                                  - reject
+                                  nullable: true
+                                  type: string
+                                onMissing:
+                                  description: |-
+                                    What to do when a keyed-session trigger or workflow step targets a key with
+                                    no existing session (SPEC-0005 Stage 2).
+                                  enum:
+                                  - create
+                                  - drop
+                                  nullable: true
+                                  type: string
+                              required:
+                              - key
+                              type: object
                           required:
                           - agent
                           - input
@@ -2202,6 +2397,45 @@ spec:
                                       description: CEL expression naming a bounded per-task reasoning effort override.
                                       nullable: true
                                       type: string
+                                    session:
+                                      description: Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                                      nullable: true
+                                      properties:
+                                        idleTtl:
+                                          description: Optional idle TTL override when creating a new session for `key`.
+                                          nullable: true
+                                          pattern: ^[0-9]+(s|m|h|d)$
+                                          type: string
+                                        key:
+                                          description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                                          type: string
+                                        maxLifetime:
+                                          description: Optional maximum lifetime override when creating a new session for `key`.
+                                          nullable: true
+                                          pattern: ^[0-9]+(s|m|h|d)$
+                                          type: string
+                                        onClosed:
+                                          description: |-
+                                            What to do when a keyed session or keyed swarm already exists for `key` but
+                                            its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                                          enum:
+                                          - recreate
+                                          - drop
+                                          - reject
+                                          nullable: true
+                                          type: string
+                                        onMissing:
+                                          description: |-
+                                            What to do when a keyed-session trigger or workflow step targets a key with
+                                            no existing session (SPEC-0005 Stage 2).
+                                          enum:
+                                          - create
+                                          - drop
+                                          nullable: true
+                                          type: string
+                                      required:
+                                      - key
+                                      type: object
                                   required:
                                   - agent
                                   - input
@@ -2553,6 +2787,45 @@ spec:
                                 description: CEL expression naming a bounded per-task reasoning effort override.
                                 nullable: true
                                 type: string
+                              session:
+                                description: Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                                nullable: true
+                                properties:
+                                  idleTtl:
+                                    description: Optional idle TTL override when creating a new session for `key`.
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  key:
+                                    description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                                    type: string
+                                  maxLifetime:
+                                    description: Optional maximum lifetime override when creating a new session for `key`.
+                                    nullable: true
+                                    pattern: ^[0-9]+(s|m|h|d)$
+                                    type: string
+                                  onClosed:
+                                    description: |-
+                                      What to do when a keyed session or keyed swarm already exists for `key` but
+                                      its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                                    enum:
+                                    - recreate
+                                    - drop
+                                    - reject
+                                    nullable: true
+                                    type: string
+                                  onMissing:
+                                    description: |-
+                                      What to do when a keyed-session trigger or workflow step targets a key with
+                                      no existing session (SPEC-0005 Stage 2).
+                                    enum:
+                                    - create
+                                    - drop
+                                    nullable: true
+                                    type: string
+                                required:
+                                - key
+                                type: object
                             required:
                             - agent
                             - input

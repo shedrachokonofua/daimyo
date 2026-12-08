@@ -24,7 +24,7 @@ use daimyo_types::ids::{
 use daimyo_types::jobs::JobKind;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::session::SessionState;
+use daimyo_types::session::{SessionClosedPolicy, SessionState, validate_session_key};
 use daimyo_types::swarm::{
     DEFAULT_SWARM_ITEM_LEASE_SECS, DEFAULT_SWARM_MAX_HOPS, DEFAULT_SWARM_MAX_MEMBERS,
     MAX_SWARM_ITEM_LEASE_SECS, MIN_SWARM_TURN_USD, OWNER_ALIAS, SwarmAuthorKind, SwarmEventKind,
@@ -101,6 +101,10 @@ pub struct CreateSwarm {
     pub members: Vec<CreateSwarmMember>,
     /// Caller-supplied idempotency key.
     pub idempotency_key: String,
+    /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
+    pub key: Option<String>,
+    /// Behavior when `key` matches a previously closed swarm (defaults to `Recreate`).
+    pub on_closed: SessionClosedPolicy,
 }
 
 /// Request to add one member session to a `Swarm`.
@@ -137,6 +141,8 @@ pub struct ListSwarms {
     pub project: ProjectName,
     /// Optional state filter.
     pub state: Option<SwarmState>,
+    /// Optional stable lookup key filter (SPEC-0005 Stage 2).
+    pub key: Option<String>,
     /// Page size.
     pub limit: u32,
     /// Keyset cursor (`id < cursor`).
@@ -281,6 +287,9 @@ pub struct SwarmView {
     /// Close time, if closed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Member roster.
     pub members: Vec<SwarmMemberView>,
 }
@@ -457,6 +466,40 @@ impl Swarms {
         validate_metadata(&metadata).map_err(invalid)?;
 
         let (owner, _) = resolve_session_owner(&mut tx, principal).await?;
+        if let Some(raw_key) = req.key.as_deref() {
+            validate_session_key(raw_key).map_err(invalid)?;
+            swarms::lock_key_scope(&mut tx, &req.org, &req.project, &owner, raw_key)
+                .await
+                .map_err(unavailable)?;
+            if let Some(existing) =
+                swarms::find_by_key_active(&mut tx, &req.org, &req.project, &owner, raw_key)
+                    .await
+                    .map_err(unavailable)?
+            {
+                let existing_id = existing.swarm_id().map_err(row_unreadable)?;
+                idempotency::insert(
+                    &mut tx,
+                    req.org.as_str(),
+                    SWARM_SCOPE,
+                    &req.idempotency_key,
+                    existing_id.as_str(),
+                )
+                .await
+                .map_err(unavailable)?;
+                let view = load_swarm_view(&mut tx, &existing).await?;
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(view);
+            }
+            if req.on_closed != SessionClosedPolicy::Recreate
+                && swarms::find_by_key_latest(&mut tx, &req.org, &req.project, &owner, raw_key)
+                    .await
+                    .map_err(unavailable)?
+                    .is_some()
+            {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail(format!("swarm key {raw_key:?} was previously closed")));
+            }
+        }
         let id = SwarmId::generate();
         let expires_at = Utc::now()
             + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::days(30));
@@ -477,6 +520,7 @@ impl Swarms {
                 max_concurrent_sessions: req.max_concurrent_sessions.map(|v| v as i32),
                 approvers: req.approvers.clone(),
                 metadata: metadata.clone(),
+                swarm_key: req.key.clone(),
             },
         )
         .await
@@ -594,6 +638,7 @@ impl Swarms {
                     org: Some(&query.org),
                     project: Some(&query.project),
                     state: query.state,
+                    key: query.key.as_deref(),
                     cursor: cursor.as_deref(),
                     limit: limit as i64,
                 },
@@ -787,6 +832,60 @@ impl Swarms {
         tx.commit().await.map_err(unavailable)?;
         crate::session::release_closed(&self.deps, sid, ended);
         Ok(view)
+    }
+
+    /// Posts a message to a swarm identified by `swarm_id` or active `swarm_key`
+    /// (used by Stage 2 `TriggerSpec.swarm`). Returns `Ok(None)` if the target
+    /// swarm does not exist or is closed so triggers drop cleanly without retry loops.
+    pub async fn post_to_target(
+        &self,
+        principal: &Principal,
+        org: &OrgName,
+        project: &ProjectName,
+        swarm_id: Option<&SwarmId>,
+        swarm_key: Option<&str>,
+        req: &PostSwarmMessage,
+    ) -> Result<Option<SwarmMessageResult>, Problem> {
+        let target_id = match (swarm_id, swarm_key) {
+            (Some(id), None) => {
+                let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                let Some(row) = swarms::get(&mut conn, id).await.map_err(unavailable)? else {
+                    return Ok(None);
+                };
+                if row.state != SwarmState::Open {
+                    return Ok(None);
+                }
+                id.clone()
+            }
+            (None, Some(key)) => {
+                validate_session_key(key).map_err(invalid)?;
+                let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                let (owner, _) = resolve_session_owner(&mut conn, principal).await?;
+                let found = match swarms::find_by_key_active(&mut conn, org, project, &owner, key)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    Some(row) => Some(row),
+                    None => swarms::find_by_key_active_in_project(&mut conn, org, project, key)
+                        .await
+                        .map_err(unavailable)?,
+                };
+                let Some(row) = found else {
+                    return Ok(None);
+                };
+                if row.state != SwarmState::Open {
+                    return Ok(None);
+                }
+                row.swarm_id().map_err(row_unreadable)?
+            }
+            _ => {
+                return Err(invalid(
+                    "swarm trigger target must set exactly one of id or key",
+                ));
+            }
+        };
+        let res = self.post_message(principal, &target_id, req).await?;
+        Ok(Some(res))
     }
 
     /// Posts a message to `id` (SPEC-0005 §5.3).
@@ -2412,6 +2511,7 @@ async fn load_swarm_view(
         created_at: row.created_at,
         updated_at: row.updated_at,
         ended_at: row.ended_at,
+        key: row.swarm_key.clone(),
         members,
     })
 }

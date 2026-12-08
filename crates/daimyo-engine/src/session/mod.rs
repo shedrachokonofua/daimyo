@@ -35,16 +35,20 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, ResolveError, resolve_endpoint};
-use daimyo_store::{agents, idempotency, orgs, revisions, session_steers, sessions, tasks};
-use daimyo_types::crd::{AgentSpec, OrgSpec};
+use daimyo_store::{agents, idempotency, orgs, revisions, session_steers, sessions, tasks, timers};
+use daimyo_types::crd::{AgentSpec, AgentTrust, OrgSpec};
 use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId, TaskId,
 };
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::session::SessionState;
+use daimyo_types::session::{
+    MAX_ALARM_MESSAGE_BYTES, MAX_SESSION_ALARM_SECS, MAX_SESSION_ALARMS, MIN_SESSION_ALARM_SECS,
+    SessionClosedPolicy, SessionMissingPolicy, SessionState, validate_session_key,
+};
 use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
@@ -119,6 +123,94 @@ pub struct CreateSession {
     /// The memory stores the caller attaches to the session (SPEC-0004),
     /// added to the ones the agent's spec lists.
     pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    /// Optional stable lookup key scoped to `(org, project, agent, owner)` (SPEC-0005 Stage 2).
+    pub key: Option<String>,
+    /// Behavior when `key` matches a previously closed session (defaults to `Recreate`).
+    pub on_closed: SessionClosedPolicy,
+}
+
+/// Request to deliver a turn to a keyed session, creating, reusing, recreating, or
+/// dropping according to `on_missing` and `on_closed` (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SendKeyedSession {
+    /// Owning organization.
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    pub project: ProjectName,
+    /// Agent to converse with.
+    pub agent: AgentName,
+    /// Turn operation on `agent`.
+    pub operation: OperationName,
+    /// Endpoint to resolve the revision from when creating; `stable` when absent.
+    pub endpoint: Option<String>,
+    /// Stable lookup key scoped to `(org, project, agent, owner)`.
+    pub key: String,
+    /// Behavior when no session exists for `key`.
+    pub on_missing: SessionMissingPolicy,
+    /// Behavior when the latest session for `key` is closed.
+    pub on_closed: SessionClosedPolicy,
+    /// Optional idle TTL override when creating a fresh session.
+    pub idle_ttl: Option<Duration>,
+    /// Optional max lifetime override when creating a fresh session.
+    pub max_lifetime: Option<Duration>,
+    /// Turn input payload.
+    pub input: Value,
+    /// Optional outcome grading config for this turn.
+    pub outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+    /// Caller-supplied idempotency key for the turn.
+    pub idempotency_key: String,
+    /// How the turn arrived (`Trigger`, `Workflow`, `Api`, ...).
+    pub trigger: TriggerKind,
+    /// Optional file inputs for this turn.
+    pub files: Vec<daimyo_types::files::FileInput>,
+    /// Request-time memory attachments applied if a new session is created.
+    pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    /// Spec-declared memory mounts (from a Workflow or Trigger spec) applied if a new session is created.
+    pub declared_memory: Vec<daimyo_types::memory::MemoryMount>,
+}
+
+/// Outcome of [`Sessions::send_to_keyed`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyedSessionOutcome {
+    /// A turn was queued (or replayed via idempotency) on the keyed session.
+    Started(Box<TurnView>),
+    /// No turn was started because policy (`onMissing: drop` or `onClosed: drop`) dropped it.
+    Dropped {
+        /// Machine-readable reason (`"missing"` or `"closed"`).
+        reason: String,
+    },
+}
+
+/// Request to schedule a durable `session_alarm` timer (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateSessionAlarm {
+    /// Seconds from now until the alarm fires (mutually exclusive with `fire_at`).
+    pub delay_seconds: Option<u64>,
+    /// Absolute UTC timestamp when the alarm fires (mutually exclusive with `delay_seconds`).
+    pub fire_at: Option<DateTime<Utc>>,
+    /// Message delivered back to the session when the alarm fires (<= 4 KiB).
+    pub message: String,
+    /// Optional opaque structured payload echoed in the alarm delivery (<= 8 KiB).
+    pub payload: Option<Value>,
+}
+
+/// API projection of an open durable `session_alarm` timer (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAlarmView {
+    /// Alarm (timer) id.
+    pub id: String,
+    /// Session id the alarm will wake.
+    pub session_id: SessionId,
+    /// When the alarm will fire.
+    pub due_at: DateTime<Utc>,
+    /// Message delivered when the alarm fires.
+    pub message: String,
+    /// Optional opaque structured payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    /// When the alarm was scheduled.
+    pub created_at: DateTime<Utc>,
 }
 
 /// A message for an existing session (§14.1).
@@ -194,6 +286,9 @@ pub struct SessionView {
     /// Member alias inside `swarm_id` (SPEC-0005).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_alias: Option<String>,
+    /// Optional stable lookup key scoped to `(org, project, agent, owner)` (SPEC-0005 Stage 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Background-job capability of the pinned revision (§11a.9).
     pub background_jobs: daimyo_types::jobs::BackgroundJobCapability,
     /// In-turn steer capability of the session's runtime (§14.1).
@@ -241,6 +336,7 @@ impl SessionView {
                 .map(|id| parse("swarm", id))
                 .transpose()?,
             swarm_alias: row.swarm_alias.clone(),
+            key: row.session_key.clone(),
             background_jobs: daimyo_types::jobs::BackgroundJobCapability {
                 supported: false,
                 kinds: Vec::new(),
@@ -311,6 +407,10 @@ pub struct ListSessions {
     pub forked_from: Option<SessionId>,
     /// Restrict to member sessions of one runtime swarm (SPEC-0005).
     pub swarm: Option<SwarmId>,
+    /// Restrict to sessions with this lookup key (SPEC-0005 Stage 2).
+    pub key: Option<String>,
+    /// Restrict to non-closed (`hot` or `cold`) sessions (SPEC-0005 Stage 2).
+    pub open_only: bool,
     /// Restrict to sessions whose id appears in this set.
     pub ids: Option<Vec<SessionId>>,
     /// Page size.
@@ -391,6 +491,10 @@ impl Sessions {
         first: Option<&Value>,
     ) -> Result<(SessionView, Option<TurnView>), Problem> {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
+        if let Some(raw_key) = req.key.as_deref() {
+            validate_session_key(raw_key)
+                .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+        }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
 
@@ -424,6 +528,89 @@ impl Sessions {
             let view = load_view(&mut tx, &id).await?;
             tx.commit().await.map_err(unavailable)?;
             return Ok((view, turn));
+        }
+
+        let (owner, parent_session) = resolve_session_owner(&mut tx, principal).await?;
+        let mut expired_to_release: Option<(SessionId, Vec<TaskId>)> = None;
+
+        if let Some(raw_key) = req.key.as_deref() {
+            sessions::lock_key_scope(&mut tx, &req.org, &req.project, &req.agent, &owner, raw_key)
+                .await
+                .map_err(unavailable)?;
+            if let Some(existing) = sessions::find_by_key_active(
+                &mut tx,
+                &req.org,
+                &req.project,
+                &req.agent,
+                &owner,
+                raw_key,
+            )
+            .await
+            .map_err(unavailable)?
+            {
+                let existing_id = existing.session_id().map_err(row_unreadable)?;
+                if Utc::now() >= existing.expires_at {
+                    let ended = close_in(&mut tx, &existing_id, &existing).await?;
+                    expired_to_release = Some((existing_id, ended));
+                } else {
+                    if first.is_none() {
+                        authorize_session(
+                            &self.deps,
+                            principal,
+                            Action::SessionRead,
+                            &existing,
+                            &caller,
+                        )
+                        .await?;
+                    }
+                    let turn = self
+                        .first_turn(
+                            &mut tx,
+                            principal,
+                            &existing,
+                            &caller,
+                            first,
+                            &req.idempotency_key,
+                            req.trigger,
+                            req.outcome.clone(),
+                        )
+                        .await?;
+                    idempotency::insert(
+                        &mut tx,
+                        req.org.as_str(),
+                        SESSION_SCOPE,
+                        &req.idempotency_key,
+                        existing_id.as_str(),
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                    let view = load_view(&mut tx, &existing_id).await?;
+                    tx.commit().await.map_err(unavailable)?;
+                    return Ok((view, turn));
+                }
+            }
+            if req.on_closed != SessionClosedPolicy::Recreate {
+                let had_closed = expired_to_release.is_some()
+                    || sessions::find_by_key_latest(
+                        &mut tx,
+                        &req.org,
+                        &req.project,
+                        &req.agent,
+                        &owner,
+                        raw_key,
+                    )
+                    .await
+                    .map_err(unavailable)?
+                    .is_some();
+                if had_closed {
+                    if let Some((expired_id, ended)) = expired_to_release {
+                        tx.commit().await.map_err(unavailable)?;
+                        supervise::release_closed(&self.deps, expired_id, ended);
+                    }
+                    return Err(Problem::new(ProblemKind::Conflict)
+                        .with_detail(format!("session key {raw_key:?} was previously closed")));
+                }
+            }
         }
 
         let revision = resolve(&mut tx, req, endpoint).await?;
@@ -481,7 +668,6 @@ impl Sessions {
         if first.is_some() {
             admission::workload_parent(&mut tx, principal).await?;
         }
-        let (owner, parent_session) = resolve_session_owner(&mut tx, principal).await?;
         let runtime = runtime_class(&compiled);
         admit_hot(&mut tx, &self.deps, &req.org, runtime, None).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
@@ -508,6 +694,11 @@ impl Sessions {
             .map_err(unavailable)?;
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &id, parent_session)
+                .await
+                .map_err(unavailable)?;
+        }
+        if let Some(raw_key) = req.key.as_deref() {
+            sessions::set_key(&mut tx, &id, raw_key)
                 .await
                 .map_err(unavailable)?;
         }
@@ -572,7 +763,313 @@ impl Sessions {
         .map_err(unavailable)?;
         let view = load_view(&mut tx, &id).await?;
         tx.commit().await.map_err(unavailable)?;
+        if let Some((expired_id, ended)) = expired_to_release {
+            supervise::release_closed(&self.deps, expired_id, ended);
+        }
         Ok((view, turn))
+    }
+
+    /// Delivers a turn to a keyed session, enforcing `on_missing` and `on_closed`
+    /// policies atomically (used by Workflow `AgentStep.session` and `AgentSpec.triggers`,
+    /// SPEC-0005 Stage 2).
+    pub async fn send_to_keyed(
+        &self,
+        principal: &Principal,
+        req: &SendKeyedSession,
+    ) -> Result<KeyedSessionOutcome, Problem> {
+        validate_session_key(&req.key)
+            .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+        let endpoint = req.endpoint.as_deref().unwrap_or("stable");
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        let (owner, parent_session) = resolve_session_owner(&mut tx, principal).await?;
+
+        if let Some(existing_task_id) =
+            idempotency::get(&mut tx, req.org.as_str(), TASK_SCOPE, &req.idempotency_key)
+                .await
+                .map_err(unavailable)?
+        {
+            let task_id = parse::<TaskId>("task", &existing_task_id)?;
+            let task = admission::load_row(&mut tx, &task_id).await?;
+            if let Some(sid_str) = task.session_id.as_deref() {
+                let sid = parse::<SessionId>("session", sid_str)?;
+                let row = load_row(&mut tx, &sid).await?;
+                authorize_session(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+                let view = load_view(&mut tx, &sid).await?;
+                let turn_num = u32::try_from(task.turn.unwrap_or(0)).unwrap_or(0);
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(KeyedSessionOutcome::Started(Box::new(TurnView {
+                    session: view,
+                    task: TaskView::from_row(&task).map_err(row_unreadable)?,
+                    turn: turn_num,
+                    steer: None,
+                })));
+            }
+        }
+
+        sessions::lock_key_scope(
+            &mut tx,
+            &req.org,
+            &req.project,
+            &req.agent,
+            &owner,
+            &req.key,
+        )
+        .await
+        .map_err(unavailable)?;
+
+        let mut expired_to_release: Option<(SessionId, Vec<TaskId>)> = None;
+        if let Some(existing) = sessions::find_by_key_active(
+            &mut tx,
+            &req.org,
+            &req.project,
+            &req.agent,
+            &owner,
+            &req.key,
+        )
+        .await
+        .map_err(unavailable)?
+        {
+            let existing_id = existing.session_id().map_err(row_unreadable)?;
+            if Utc::now() >= existing.expires_at {
+                let ended = close_in(&mut tx, &existing_id, &existing).await?;
+                expired_to_release = Some((existing_id, ended));
+            } else {
+                authorize_session(
+                    &self.deps,
+                    principal,
+                    Action::SessionUse,
+                    &existing,
+                    &caller,
+                )
+                .await?;
+                let turn = queue_turn(
+                    &self.deps,
+                    &mut tx,
+                    principal,
+                    &existing,
+                    &req.input,
+                    false,
+                    &req.idempotency_key,
+                    req.trigger,
+                    &req.files,
+                    req.outcome.clone(),
+                )
+                .await?;
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(KeyedSessionOutcome::Started(Box::new(turn)));
+            }
+        }
+
+        let had_closed = expired_to_release.is_some()
+            || sessions::find_by_key_latest(
+                &mut tx,
+                &req.org,
+                &req.project,
+                &req.agent,
+                &owner,
+                &req.key,
+            )
+            .await
+            .map_err(unavailable)?
+            .is_some();
+
+        if had_closed {
+            match req.on_closed {
+                SessionClosedPolicy::Drop => {
+                    tx.commit().await.map_err(unavailable)?;
+                    if let Some((expired_id, ended)) = expired_to_release {
+                        supervise::release_closed(&self.deps, expired_id, ended);
+                    }
+                    return Ok(KeyedSessionOutcome::Dropped {
+                        reason: "closed".to_owned(),
+                    });
+                }
+                SessionClosedPolicy::Reject => {
+                    tx.commit().await.map_err(unavailable)?;
+                    if let Some((expired_id, ended)) = expired_to_release {
+                        supervise::release_closed(&self.deps, expired_id, ended);
+                    }
+                    return Err(Problem::new(ProblemKind::Conflict)
+                        .with_detail(format!("session key {:?} was previously closed", req.key)));
+                }
+                SessionClosedPolicy::Recreate => {}
+            }
+        } else if req.on_missing == SessionMissingPolicy::Drop {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(KeyedSessionOutcome::Dropped {
+                reason: "missing".to_owned(),
+            });
+        }
+
+        // Create a fresh keyed session and queue the turn atomically.
+        let create_probe = CreateSession {
+            org: req.org.clone(),
+            project: req.project.clone(),
+            agent: req.agent.clone(),
+            operation: req.operation.clone(),
+            endpoint: req.endpoint.clone(),
+            idle_ttl: req.idle_ttl,
+            max_lifetime: req.max_lifetime,
+            message: None,
+            outcome: None,
+            idempotency_key: req.idempotency_key.clone(),
+            trigger: req.trigger,
+            memory: req.memory.clone(),
+            key: Some(req.key.clone()),
+            on_closed: req.on_closed,
+        };
+        let revision = resolve(&mut tx, &create_probe, endpoint).await?;
+        let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        require_operation(&compiled, &req.operation, &revision)?;
+        let spec = agent_spec(&mut tx, &create_probe).await?;
+        let sessions_spec = spec.sessions.clone().filter(|sessions| sessions.enabled);
+        let Some(sessions_spec) = sessions_spec else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("agent {} does not serve sessions", req.agent)));
+        };
+
+        let decision = authorize(
+            &self.deps,
+            principal,
+            Action::SessionCreate,
+            Resource::Operation {
+                org: req.org.clone(),
+                project: req.project.clone(),
+                agent: req.agent.clone(),
+                operation: req.operation.clone(),
+            },
+            &caller,
+        )
+        .await?;
+        if !decision.allowed {
+            return Err(denied(decision));
+        }
+        crate::memory::check_external_memory(
+            compiled.trust,
+            !req.memory.is_empty() || !req.declared_memory.is_empty(),
+        )?;
+        let mut attached = crate::memory::authorize_attachments(
+            &self.deps,
+            principal,
+            &req.org,
+            &req.project,
+            &req.memory,
+            None,
+        )
+        .await?;
+        let declared = crate::memory::resolve_declared(
+            &self.deps,
+            &req.org,
+            &req.project,
+            &req.declared_memory,
+        )
+        .await?;
+        for mount in declared {
+            if !attached
+                .iter()
+                .any(|existing| existing.store == mount.store)
+            {
+                attached.push(mount);
+            }
+        }
+
+        let idle = bounded(
+            req.idle_ttl.unwrap_or_else(|| sessions_spec.idle_ttl()),
+            Duration::from_secs(24 * 60 * 60),
+        );
+        let lifetime = bounded(
+            req.max_lifetime
+                .unwrap_or_else(|| sessions_spec.max_lifetime()),
+            Duration::from_secs(30 * 24 * 60 * 60),
+        );
+        admission::workload_parent(&mut tx, principal).await?;
+        let runtime = runtime_class(&compiled);
+        admit_hot(&mut tx, &self.deps, &req.org, runtime, None).await?;
+        let id = SessionId::generate();
+        let expires_at = Utc::now() + chrono_duration(lifetime);
+        sessions::insert(
+            &mut tx,
+            &sessions::NewSession {
+                id: id.clone(),
+                org: req.org.clone(),
+                project: req.project.clone(),
+                agent: req.agent.clone(),
+                revision: revision.clone(),
+                turn_operation: req.operation.clone(),
+                owner,
+                state: SessionState::Hot,
+                idle_ttl_s: i64::try_from(idle.as_secs()).unwrap_or(i64::MAX),
+                max_lifetime_s: i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX),
+                expires_at,
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        sessions::set_runtime(&mut tx, &id, runtime)
+            .await
+            .map_err(unavailable)?;
+        if let Some(parent_session) = &parent_session {
+            sessions::set_parent_session(&mut tx, &id, parent_session)
+                .await
+                .map_err(unavailable)?;
+        }
+        sessions::set_key(&mut tx, &id, &req.key)
+            .await
+            .map_err(unavailable)?;
+        crate::memory::record_attachments(
+            &mut tx,
+            &req.org,
+            &Workload::Session(id.clone()),
+            &attached,
+        )
+        .await
+        .map_err(unavailable)?;
+        emit_state(
+            &mut tx,
+            &req.org,
+            &req.project,
+            &req.agent,
+            &id,
+            SessionState::Hot,
+        )
+        .await?;
+        let row = load_row(&mut tx, &id).await?;
+        authorize_session(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+        let turn = queue_turn(
+            &self.deps,
+            &mut tx,
+            principal,
+            &row,
+            &req.input,
+            false,
+            &req.idempotency_key,
+            req.trigger,
+            &req.files,
+            req.outcome.clone(),
+        )
+        .await?;
+        audit::append_in(
+            &mut tx,
+            &AuditRecord {
+                org: req.org.clone(),
+                principal: principal.sub(),
+                act: daimyo_authz::act_chain(principal),
+                action: "session::create".to_owned(),
+                resource: format!("agents/{}/sessions/{id}", req.agent),
+                decision: audit::Decision::Allow,
+                policy_ids: decision.policy_ids,
+                request_id: None,
+                detail: json!({"revision": revision.to_string(), "key": req.key}),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        if let Some((expired_id, ended)) = expired_to_release {
+            supervise::release_closed(&self.deps, expired_id, ended);
+        }
+        Ok(KeyedSessionOutcome::Started(Box::new(turn)))
     }
 
     /// Queues `first` on the session `row` describes once `session::use` on
@@ -756,6 +1253,8 @@ impl Sessions {
                     state: query.state,
                     forked_from: query.forked_from.as_ref(),
                     swarm: query.swarm.as_ref(),
+                    key: query.key.as_deref(),
+                    open_only: query.open_only,
                     ids: ids_filter.as_deref(),
                     cursor: cursor.as_deref(),
                     limit: limit as i64,
@@ -974,6 +1473,206 @@ impl Sessions {
         tx.commit().await.map_err(unavailable)?;
         Ok(Warmed { view, launched })
     }
+
+    /// Schedules a durable `session_alarm` timer that will wake `id` (even from
+    /// `cold`) at `due_at` via `queue_completion_batch` (SPEC-0005 Stage 2).
+    pub async fn create_alarm(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &CreateSessionAlarm,
+    ) -> Result<SessionAlarmView, Problem> {
+        let now = Utc::now();
+        let due_at = match (req.delay_seconds, req.fire_at) {
+            (Some(secs), None) => {
+                if !(MIN_SESSION_ALARM_SECS..=MAX_SESSION_ALARM_SECS).contains(&secs) {
+                    return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                        "delaySeconds must be between {MIN_SESSION_ALARM_SECS} and {MAX_SESSION_ALARM_SECS}"
+                    )));
+                }
+                now + chrono::Duration::seconds(secs as i64)
+            }
+            (None, Some(at)) => {
+                let delta = (at - now).num_seconds();
+                if delta < MIN_SESSION_ALARM_SECS as i64 || delta > MAX_SESSION_ALARM_SECS as i64 {
+                    return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                        "fireAt must be between {MIN_SESSION_ALARM_SECS}s and {MAX_SESSION_ALARM_SECS}s in the future"
+                    )));
+                }
+                at
+            }
+            (Some(_), Some(_)) => {
+                return Err(Problem::new(ProblemKind::InvalidInput)
+                    .with_detail("set either delaySeconds or fireAt, not both"));
+            }
+            (None, None) => {
+                return Err(Problem::new(ProblemKind::InvalidInput)
+                    .with_detail("either delaySeconds or fireAt is required"));
+            }
+        };
+        if req.message.trim().is_empty() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("alarm message must not be empty"));
+        }
+        if req.message.len() > MAX_ALARM_MESSAGE_BYTES {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "alarm message exceeds {MAX_ALARM_MESSAGE_BYTES} bytes"
+            )));
+        }
+        if let Some(payload) = &req.payload {
+            let encoded = serde_json::to_vec(payload).map_err(|err| {
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("alarm payload did not serialize: {err}"))
+            })?;
+            if encoded.len() > daimyo_types::swarm::MAX_SWARM_METADATA_BYTES {
+                return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                    "alarm payload exceeds {} bytes",
+                    daimyo_types::swarm::MAX_SWARM_METADATA_BYTES
+                )));
+            }
+        }
+
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, id).await?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        authorize_session_alarm(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+        let (state, _) = sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        if state.is_terminal() || now >= row.expires_at {
+            return Err(closed(id));
+        }
+        let open_count = timers::count_open_session_alarms(&mut tx, id.as_str())
+            .await
+            .map_err(unavailable)?;
+        if open_count >= MAX_SESSION_ALARMS as i64 {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "session {id} already has the maximum of {MAX_SESSION_ALARMS} open alarms"
+            )));
+        }
+        let alarm_id = ulid::Ulid::generate().to_string();
+        let stored_payload = json!({
+            "message": req.message,
+            "payload": req.payload,
+        });
+        timers::insert_with_payload(
+            &mut tx,
+            &alarm_id,
+            &row.org_id,
+            due_at,
+            timers::KIND_SESSION_ALARM,
+            id.as_str(),
+            Some(&stored_payload),
+        )
+        .await
+        .map_err(unavailable)?;
+        daimyo_store::log_wake::notify_work(&mut tx, "timers")
+            .await
+            .map_err(unavailable)?;
+        let inserted = timers::get(&mut tx, &alarm_id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| unavailable("inserted alarm vanished"))?;
+        tx.commit().await.map_err(unavailable)?;
+        alarm_view_from_row(id, &inserted)
+    }
+
+    /// Lists open (unfired, uncanceled) `session_alarm` timers for `id`, soonest first.
+    pub async fn list_alarms(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+    ) -> Result<Vec<SessionAlarmView>, Problem> {
+        let (row, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let row = load_row(&mut conn, id).await?;
+            let caller = admission::caller_context(&mut conn, principal).await;
+            (row, caller)
+        };
+        authorize_session_alarm(&self.deps, principal, Action::SessionRead, &row, &caller).await?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let rows = timers::list_session_alarms(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
+        rows.iter().map(|r| alarm_view_from_row(id, r)).collect()
+    }
+
+    /// Cancels one open `session_alarm` timer for `id`.
+    pub async fn cancel_alarm(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        alarm_id: &str,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, id).await?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        authorize_session_alarm(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+        let canceled = timers::cancel_session_alarm(&mut tx, id.as_str(), alarm_id)
+            .await
+            .map_err(unavailable)?;
+        if !canceled {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("open alarm {alarm_id} not found for session {id}")));
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
+}
+
+/// Authorizes managing or listing alarms on `row`: allowed for the session's own
+/// non-external workload token, or any caller authorized for `action` on the session.
+async fn authorize_session_alarm(
+    deps: &EngineDeps,
+    principal: &Principal,
+    action: Action,
+    row: &sessions::SessionRow,
+    caller: &daimyo_authz::AuthzContext,
+) -> Result<(), Problem> {
+    if let Principal::Workload {
+        workload: Workload::Session(sid),
+        trust,
+        ..
+    } = principal
+        && sid.as_str() == row.id
+    {
+        if *trust == AgentTrust::External {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("external sessions may not manage alarms"));
+        }
+        return Ok(());
+    }
+    authorize_session(deps, principal, action, row, caller)
+        .await
+        .map(drop)
+}
+
+fn alarm_view_from_row(
+    session_id: &SessionId,
+    row: &timers::TimerRow,
+) -> Result<SessionAlarmView, Problem> {
+    let message = row
+        .payload
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let payload = row
+        .payload
+        .as_ref()
+        .and_then(|v| v.get("payload"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    Ok(SessionAlarmView {
+        id: row.id.clone(),
+        session_id: session_id.clone(),
+        due_at: row.due_at,
+        message,
+        payload,
+        created_at: row.created_at,
+    })
 }
 
 /// Replays a session's events across every turn, then follows them live (§14.1).
@@ -1872,6 +2571,9 @@ pub(crate) async fn close_in(
         .await
         .map_err(unavailable)?;
     jobs::suppress_wakes(conn, id).await.map_err(unavailable)?;
+    timers::cancel_all_session_alarms(conn, id.as_str())
+        .await
+        .map_err(unavailable)?;
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;

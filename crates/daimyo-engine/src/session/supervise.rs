@@ -1439,20 +1439,18 @@ impl Guard {
             // `admitted` state start new model work only inside the session
             // budget. A spend reading still missing after the grace fails
             // closed, saying so rather than calling the budget spent.
-            if self.deliveries_enabled() {
-                // The refusal is recorded on the deliveries themselves:
-                // refused rows stop pinning the session and stop waking
-                // turns until a later admission re-evaluates them (§11a.9).
-                if let Ok(mut conn) = self.deps.store.engine_conn().await {
-                    let session = self.session()?;
-                    let _ = crate::session::jobs::refuse_turn_claims(
-                        &mut conn,
-                        &session,
-                        task.as_str(),
-                        &message,
-                    )
-                    .await;
-                }
+            // The refusal is recorded on any claimed deliveries themselves:
+            // refused rows stop pinning the session and stop waking turns
+            // until a later admission re-evaluates them (§11a.9).
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let session = self.session()?;
+                let _ = crate::session::jobs::refuse_turn_claims(
+                    &mut conn,
+                    &session,
+                    task.as_str(),
+                    &message,
+                )
+                .await;
             }
             return self
                 .finish_turn(
@@ -1726,9 +1724,6 @@ impl Guard {
     /// Returns completions claimed by a turn that ended without consuming
     /// them, so a later admitted turn can deliver the same receipts.
     async fn release_job_claims(&self, task: &TaskId) {
-        if !self.deliveries_enabled() {
-            return;
-        }
         let Ok(mut conn) = self.deps.store.engine_conn().await else {
             return;
         };
@@ -1740,9 +1735,6 @@ impl Guard {
 
     /// Refuses the batch a job turn held when it ended without a result.
     async fn refuse_job_claims(&self, task: &TaskId, reason: &str) {
-        if !self.deliveries_enabled() {
-            return;
-        }
         let Ok(mut conn) = self.deps.store.engine_conn().await else {
             return;
         };
@@ -1923,9 +1915,7 @@ impl Guard {
                 },
             ),
             Terminal::Result(result) => {
-                if self.deliveries_enabled() {
-                    let _ = crate::session::jobs::acknowledge_turn(&self.deps, turn).await;
-                }
+                let _ = crate::session::jobs::acknowledge_turn(&self.deps, turn).await;
                 let valid = self.result_valid(turn, result);
                 if valid {
                     match self.grade_turn(task, turn, result).await? {
@@ -2644,9 +2634,7 @@ impl Guard {
             model: turn.model.clone(),
             reasoning_effort: turn.reasoning_effort.clone(),
         };
-        if self.deliveries_enabled()
-            && let Some(session_context) = context.session.as_mut()
-        {
+        if let Some(session_context) = context.session.as_mut() {
             let mut tx = self
                 .deps
                 .store
@@ -2659,7 +2647,7 @@ impl Guard {
                 &session,
                 turn,
                 session_context,
-                true,
+                self.deliveries_enabled(),
             )
             .await?;
             tx.commit().await.map_err(|e| e.to_string())?;
@@ -4282,9 +4270,6 @@ impl Guard {
 
     /// Live jobs or runnable deliveries pin the pod even when the parent is idle.
     async fn jobs_pin(&self) -> Result<bool, String> {
-        if !crate::session::jobs::opted_in(&self.compiled.config_contents) {
-            return Ok(false);
-        }
         let mut tx = self
             .deps
             .store

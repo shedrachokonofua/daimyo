@@ -36,6 +36,39 @@ pub fn validate_agent_cel(agent: &AgentSpec) -> Vec<Condition> {
                 "triggers[{index}].input expression is invalid: {err}"
             )));
         }
+        if trigger.session.is_some() && trigger.swarm.is_some() {
+            conditions.push(cel_invalid(format!(
+                "triggers[{index}] cannot set both `session` and `swarm`"
+            )));
+        }
+        if let Some(session) = &trigger.session
+            && let Err(err) = Expr::compile(&session.key)
+        {
+            conditions.push(cel_invalid(format!(
+                "triggers[{index}].session.key expression is invalid: {err}"
+            )));
+        }
+        if let Some(swarm) = &trigger.swarm {
+            if swarm.id.is_some() == swarm.key.is_some() {
+                conditions.push(cel_invalid(format!(
+                    "triggers[{index}].swarm must set exactly one of `id` or `key`"
+                )));
+            }
+            if let Some(id_expr) = &swarm.id
+                && let Err(err) = Expr::compile(id_expr)
+            {
+                conditions.push(cel_invalid(format!(
+                    "triggers[{index}].swarm.id expression is invalid: {err}"
+                )));
+            }
+            if let Some(key_expr) = &swarm.key
+                && let Err(err) = Expr::compile(key_expr)
+            {
+                conditions.push(cel_invalid(format!(
+                    "triggers[{index}].swarm.key expression is invalid: {err}"
+                )));
+            }
+        }
     }
     for (index, schedule) in agent.schedules.iter().enumerate() {
         if let Some(input) = &schedule.input
@@ -257,6 +290,78 @@ mod tests {
             conditions[0].message.contains("triggers[0].filter"),
             "{}",
             conditions[0].message
+        );
+    }
+
+    #[test]
+    fn agent_trigger_session_and_swarm_cel_validation() {
+        // Valid keyed session trigger.
+        let valid_session: AgentSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "harness": {"kind": "molecule", "model": "opus"},
+            "operations": [{"name": "triage"}],
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.grafana",
+                "operation": "triage",
+                "session": {
+                    "key": "'incident:' + event.data.groupKey",
+                    "onMissing": "create",
+                    "onClosed": "recreate"
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(validate_agent_cel(&valid_session).is_empty());
+
+        // Valid keyed swarm trigger.
+        let valid_swarm: AgentSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "harness": {"kind": "molecule", "model": "opus"},
+            "operations": [{"name": "triage"}],
+            "triggers": [{
+                "subject": "daimyo.seven30.swarms.>",
+                "filter": "event.data.authorKind == 'user'",
+                "operation": "triage",
+                "swarm": {
+                    "key": "'eng:' + event.data.swarm",
+                    "to": ["coordinator"]
+                }
+            }]
+        }))
+        .unwrap();
+        assert!(validate_agent_cel(&valid_swarm).is_empty());
+
+        // Invalid: both session and swarm set, plus bad CEL in session.key and neither swarm.id nor swarm.key.
+        let invalid: AgentSpec = serde_json::from_value(json!({
+            "project": "inquest",
+            "harness": {"kind": "molecule", "model": "opus"},
+            "operations": [{"name": "triage"}],
+            "triggers": [{
+                "subject": "daimyo.seven30.ext.grafana",
+                "operation": "triage",
+                "session": { "key": "event.data." },
+                "swarm": { "to": ["lead"] }
+            }]
+        }))
+        .unwrap();
+        let conds = validate_agent_cel(&invalid);
+        assert!(
+            conds
+                .iter()
+                .any(|c| c.message.contains("triggers[0].session.key")),
+            "{conds:?}"
+        );
+        assert!(
+            conds
+                .iter()
+                .any(|c| c.message.contains("cannot set both `session` and `swarm`")),
+            "{conds:?}"
+        );
+        assert!(
+            conds
+                .iter()
+                .any(|c| c.message.contains("must set exactly one of `id` or `key`")),
+            "{conds:?}"
         );
     }
 

@@ -170,6 +170,7 @@ fn parse_kind(value: &str) -> Result<JobKind> {
         "agent_call" => Ok(JobKind::AgentCall),
         "swarm_message" => Ok(JobKind::SwarmMessage),
         "swarm_item" => Ok(JobKind::SwarmItem),
+        "session_alarm" => Ok(JobKind::SessionAlarm),
         other => Err(StoreError::InvalidValue {
             entity: "session job kind",
             value: other.to_owned(),
@@ -1469,6 +1470,11 @@ pub async fn enqueue_swarm_delivery(
     result_payload: Value,
 ) -> Result<String> {
     let now = Utc::now();
+    let origin_task = if kind == JobKind::SessionAlarm {
+        "alarm"
+    } else {
+        "swarm"
+    };
     let job = BackgroundJob {
         id: scoped_job_id(session, daimyo_types::jobs::ENGINE_GENERATION, native_id),
         session: session.clone(),
@@ -1477,7 +1483,7 @@ pub async fn enqueue_swarm_delivery(
         revision: 1,
         kind,
         mode: None,
-        origin_task: "swarm".to_owned(),
+        origin_task: origin_task.to_owned(),
         origin_turn: 0,
         parent_tool_call_id: native_id.to_owned(),
         parent_job_id: None,
@@ -1510,4 +1516,28 @@ pub async fn enqueue_swarm_delivery(
     .execute(&mut *conn)
     .await?;
     Ok(delivery_id)
+}
+
+/// Whether `session` holds any `pending` or `claimed` non-native delivery
+/// (`agent_call`, `swarm_message`, `swarm_item`, or `session_alarm`).
+///
+/// Used so cold sessions wake and deliver engine-owned wakes (swarms and alarms)
+/// even when the agent does not opt in to native `backgroundJobs` (SPEC-0005).
+pub async fn has_non_native_deliveries(
+    conn: &mut PgConnection,
+    session: &SessionId,
+) -> Result<bool> {
+    let exists = sqlx::query_scalar!(
+        r#"SELECT EXISTS (
+               SELECT 1 FROM session_job_deliveries d
+               JOIN session_jobs j ON j.id = d.job_id
+               WHERE d.session_id = $1
+                 AND d.state IN ('pending', 'claimed')
+                 AND j.kind NOT IN ('subagent', 'command')
+           ) AS "exists!""#,
+        session.as_str()
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(exists)
 }

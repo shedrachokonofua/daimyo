@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, owner, state, ttl_s, expires_at, budget_usd, member_turn_budget_usd, settled_spend_usd, max_hops, max_members, max_concurrent_sessions, approvers, metadata, seq, created_at, updated_at, ended_at FROM swarms WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR project = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR id < $4) ORDER BY id DESC LIMIT $5",
+  "query": "SELECT id, org_id, project, owner, state, ttl_s, expires_at, budget_usd, member_turn_budget_usd, settled_spend_usd, max_hops, max_members, max_concurrent_sessions, approvers, metadata, seq, created_at, updated_at, ended_at, swarm_key FROM swarms WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR project = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR id < $4) AND ($6::text IS NULL OR swarm_key = $6) ORDER BY id DESC LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -211,6 +211,17 @@
             "name": "ended_at"
           }
         }
+      },
+      {
+        "ordinal": 19,
+        "name": "swarm_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "swarms",
+            "name": "swarm_key"
+          }
+        }
       }
     ],
     "parameters": {
@@ -219,7 +230,8 @@
         "Text",
         "Text",
         "Text",
-        "Int8"
+        "Int8",
+        "Text"
       ]
     },
     "nullable": [
@@ -241,8 +253,9 @@
       false,
       false,
       false,
+      true,
       true
     ]
   },
-  "hash": "e6de81359c9725b956683f97a6dd0e15c62aa5d74991f2d908a84b451d2c9586"
+  "hash": "085a5ba647d442e957d23c717e718dc322df03ec0242a85ce2eca42f330fe50a"
 }

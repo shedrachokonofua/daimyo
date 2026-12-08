@@ -92,6 +92,19 @@ impl ApiEndpoint {
             Self::Direct { token, .. } => builder.bearer_auth(token),
         })
     }
+
+    /// Starts a `DELETE` request to `rel_path`, attaching bearer auth when direct.
+    pub fn delete(
+        &self,
+        client: &reqwest::Client,
+        rel_path: &str,
+    ) -> Result<reqwest::RequestBuilder, String> {
+        let builder = client.delete(self.url(rel_path)?);
+        Ok(match self {
+            Self::Loopback => builder,
+            Self::Direct { token, .. } => builder.bearer_auth(token),
+        })
+    }
 }
 
 /// Verifies a `reqwest::Response` is 2xx, surfacing only RFC 9457 Problem

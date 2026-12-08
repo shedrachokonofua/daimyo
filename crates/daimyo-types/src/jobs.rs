@@ -39,11 +39,13 @@ pub enum JobKind {
     SwarmMessage,
     /// An engine-delivered work-item assignment or unblock wake in a runtime swarm (SPEC-0005).
     SwarmItem,
+    /// A durable Postgres `session_alarm` timer firing into its session (SPEC-0005 Stage 2).
+    SessionAlarm,
 }
 
 impl JobKind {
     /// Kinds a native runtime may report and advertise, in declaration order.
-    /// `agent_call`, `swarm_message`, and `swarm_item` are engine-owned and never native.
+    /// `agent_call`, `swarm_message`, `swarm_item`, and `session_alarm` are engine-owned and never native.
     pub const NATIVE: [JobKind; 2] = [Self::Subagent, Self::Command];
 
     /// Whether this kind runs natively inside the session pod/Wasm runtime.
@@ -51,7 +53,7 @@ impl JobKind {
         matches!(self, Self::Subagent | Self::Command)
     }
 
-    /// The wire name: `subagent`, `command`, `agent_call`, `swarm_message` or `swarm_item`.
+    /// The wire name: `subagent`, `command`, `agent_call`, `swarm_message`, `swarm_item`, or `session_alarm`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Subagent => "subagent",
@@ -59,6 +61,7 @@ impl JobKind {
             Self::AgentCall => "agent_call",
             Self::SwarmMessage => "swarm_message",
             Self::SwarmItem => "swarm_item",
+            Self::SessionAlarm => "session_alarm",
         }
     }
 }

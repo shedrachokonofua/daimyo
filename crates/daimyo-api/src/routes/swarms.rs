@@ -17,7 +17,7 @@ use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId, SwarmItemId,
 };
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::session::SessionState;
+use daimyo_types::session::{SessionClosedPolicy, SessionState};
 use daimyo_types::swarm::{SwarmAuthorKind, SwarmEventKind, SwarmItemStatus, SwarmState};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -108,6 +108,13 @@ pub struct CreateSwarmRequest {
     /// Initial member roster; eagerly validated and created cold unless `warm: true`.
     #[serde(default)]
     pub members: Vec<CreateSwarmMemberRequest>,
+    /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Behavior when `key` matches a previously closed swarm (`recreate` default, `drop`, or `reject`).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub on_closed: Option<SessionClosedPolicy>,
 }
 
 /// Query parameters of `GET /v1/orgs/{org}/projects/{project}/swarms`.
@@ -119,6 +126,9 @@ pub struct ListSwarmsQuery {
     #[serde(default)]
     #[param(value_type = Option<String>)]
     pub state: Option<SwarmState>,
+    /// Restrict to swarms with this lookup key (SPEC-0005 Stage 2).
+    #[serde(default)]
+    pub key: Option<String>,
     /// Maximum swarms per page (default 50, max 200).
     #[serde(default)]
     pub limit: Option<u32>,
@@ -360,6 +370,9 @@ pub struct SwarmDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub ended_at: Option<DateTime<Utc>>,
+    /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// Member roster.
     pub members: Vec<SwarmMemberDoc>,
 }
@@ -522,6 +535,8 @@ pub async fn create_swarm(
         metadata: body.metadata,
         members,
         idempotency_key: key,
+        key: body.key,
+        on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
     };
     match state.swarms().create(&principal, &req).await {
         Ok(view) => (StatusCode::CREATED, Json(swarm_doc(&view))).into_response(),
@@ -557,6 +572,7 @@ pub async fn list_swarms(
         org: path.org,
         project: path.project,
         state: query.state,
+        key: query.key,
         limit: query.limit.unwrap_or(50).clamp(1, 200),
         cursor,
     };
@@ -1266,6 +1282,7 @@ pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
         created_at: view.created_at,
         updated_at: view.updated_at,
         ended_at: view.ended_at,
+        key: view.key.clone(),
         members: view.members.iter().map(member_doc).collect(),
     }
 }

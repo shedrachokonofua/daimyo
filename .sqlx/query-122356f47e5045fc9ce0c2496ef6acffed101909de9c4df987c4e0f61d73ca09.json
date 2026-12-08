@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd FROM sessions WHERE id = $1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key FROM sessions WHERE org_id = $1 AND project = $2 AND agent = $3 AND owner = $4 AND session_key = $5 AND state <> 'closed' LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -387,10 +387,25 @@
             "name": "swarm_turn_budget_usd"
           }
         }
+      },
+      {
+        "ordinal": 35,
+        "name": "session_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "session_key"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
         "Text"
       ]
     },
@@ -429,8 +444,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "3b8a08cea8e4ca279504d13723b2d18e8ff97b6ab173b9549bdb4306c6ad0bd6"
+  "hash": "122356f47e5045fc9ce0c2496ef6acffed101909de9c4df987c4e0f61d73ca09"
 }

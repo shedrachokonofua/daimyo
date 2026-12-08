@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE sessions SET lease_owner = $1, lease_expires_at = $2, updated_at = now() WHERE id IN ( SELECT id FROM sessions WHERE state = 'hot' AND retiring_pod_handle IS NULL AND (lease_expires_at IS NULL OR lease_expires_at < now()) AND NOT (id = ANY($4::text[])) ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $3 ) RETURNING id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key FROM sessions WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL AND ($3::text IS NULL OR id <> $3) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
   "describe": {
     "columns": [
       {
@@ -387,14 +387,24 @@
             "name": "swarm_turn_budget_usd"
           }
         }
+      },
+      {
+        "ordinal": 35,
+        "name": "session_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "session_key"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Text",
-        "Timestamptz",
-        "Int8",
-        "TextArray"
+        "Text",
+        "Text"
       ]
     },
     "nullable": [
@@ -432,8 +442,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "8d91c596794c79a8162f7c256688872c602293012b10bca6542630edb4e7e1e4"
+  "hash": "18860c244cad4104b99afda95ab4f3bbf1098c4929f4dd444c5958cdc68aa737"
 }

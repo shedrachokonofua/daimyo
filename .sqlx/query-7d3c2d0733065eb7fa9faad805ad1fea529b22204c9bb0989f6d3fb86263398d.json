@@ -1,0 +1,448 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key FROM sessions WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "org_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "project",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "project"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "agent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "agent"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "revision",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "turn_operation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "turn_operation"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "owner"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "idle_ttl_s",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "idle_ttl_s"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "max_lifetime_s",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "max_lifetime_s"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "workspace_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "workspace_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "workspace_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "workspace_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "checkpoint",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "checkpoint"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "snapshot_seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "snapshot_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "next_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "next_turn"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "pod_handle",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "pod_handle"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "grants_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "grants_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "last_activity_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "last_activity_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "evict_requested_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "evict_requested_at"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "warmed_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "warmed_at"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "warm_trigger",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "warm_trigger"
+          }
+        }
+      },
+      {
+        "ordinal": 22,
+        "name": "lease_owner",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "lease_owner"
+          }
+        }
+      },
+      {
+        "ordinal": 23,
+        "name": "lease_expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "lease_expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "ended_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "ended_at"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "forked_from",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_from"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "forked_at_turn",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "forked_at_turn"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "parent_session",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "parent_session"
+          }
+        }
+      },
+      {
+        "ordinal": 30,
+        "name": "runtime",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "runtime"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "swarm_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_id"
+          }
+        }
+      },
+      {
+        "ordinal": 32,
+        "name": "swarm_alias",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_alias"
+          }
+        }
+      },
+      {
+        "ordinal": 33,
+        "name": "swarm_reply_to",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_reply_to"
+          }
+        }
+      },
+      {
+        "ordinal": 34,
+        "name": "swarm_turn_budget_usd",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "swarm_turn_budget_usd"
+          }
+        }
+      },
+      {
+        "ordinal": 35,
+        "name": "session_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "session_key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "7d3c2d0733065eb7fa9faad805ad1fea529b22204c9bb0989f6d3fb86263398d"
+}

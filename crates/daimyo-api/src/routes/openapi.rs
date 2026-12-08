@@ -24,8 +24,9 @@ use crate::routes::sandboxes::{CreateSandboxRequest, ExecEventDoc, ExecRequestDo
 use crate::routes::schedules::{ScheduleDoc, ScheduleRunDoc, ScheduleTarget};
 use crate::routes::session_files::{FileEntryDoc, FileListingDoc};
 use crate::routes::sessions::{
-    CreateSessionRequest, ImportSessionDoc, ImportSessionsRequest, ImportTurnDoc,
-    ImportedSessionDoc, ImportedSessionsDoc, SendMessageRequest, SessionDoc, SteerDoc, TurnDoc,
+    CreateSessionAlarmRequest, CreateSessionRequest, ImportSessionDoc, ImportSessionsRequest,
+    ImportTurnDoc, ImportedSessionDoc, ImportedSessionsDoc, SendMessageRequest, SessionAlarmDoc,
+    SessionAlarmListDoc, SessionDoc, SessionStateFilter, SteerDoc, TurnDoc,
 };
 use crate::routes::swarms::{
     CreateSwarmItemRequest, CreateSwarmMemberRequest, CreateSwarmRequest, PatchSwarmItemRequest,
@@ -57,6 +58,9 @@ use crate::state::ApiState;
         crate::routes::sessions::list_sessions,
         crate::routes::sessions::get_session,
         crate::routes::sessions::send_message,
+        crate::routes::sessions::create_alarm,
+        crate::routes::sessions::list_alarms,
+        crate::routes::sessions::cancel_alarm,
         crate::routes::sessions::session_events,
         crate::routes::sessions::session_recent_events,
         crate::routes::sessions::close_session,
@@ -262,6 +266,10 @@ use crate::state::ApiState;
         SessionDoc,
         Page<SessionDoc>,
         CreateSessionRequest,
+        SessionStateFilter,
+        CreateSessionAlarmRequest,
+        SessionAlarmDoc,
+        SessionAlarmListDoc,
         ImportSessionsRequest,
         ImportSessionDoc,
         ImportTurnDoc,

@@ -423,6 +423,8 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 metadata: Some(json!({"campaign": "pentest-1"})),
                 members: vec![h.member("foreign-agent", None, false)],
                 idempotency_key: "k-foreign".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -446,6 +448,8 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 metadata: None,
                 members: vec![h.member("recon", Some("owner"), false)],
                 idempotency_key: "k-owner-alias".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -471,6 +475,8 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 metadata: None,
                 members: vec![ext_with_mem],
                 idempotency_key: "k-ext-mem".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -498,6 +504,8 @@ async fn swarm_create_cold_born_and_eager_validation() {
                     h.member("verifier", None, false),
                 ],
                 idempotency_key: "k-valid".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -561,6 +569,8 @@ async fn swarm_messaging_hop_cap_and_owner_reset() {
                 metadata: None,
                 members: vec![h.member("recon", None, true), h.member("auth", None, false)],
                 idempotency_key: "k-hops".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -736,6 +746,8 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                     h.member("verifier", None, true),
                 ],
                 idempotency_key: "k-items".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -992,6 +1004,8 @@ async fn swarm_max_concurrent_sessions_and_quiescence_idle() {
                     h.member("verifier", None, false),
                 ],
                 idempotency_key: "k-conc".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -1047,6 +1061,8 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                     h.member("auth", None, false),
                 ],
                 idempotency_key: "k-leases".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
             },
         )
         .await
@@ -1204,4 +1220,507 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
     conn.close().await.unwrap();
     assert_eq!(outbox_data["authorKind"], "service");
     assert_eq!(outbox_data["authorPrincipal"], h.owner().sub());
+}
+
+#[tokio::test]
+async fn stage2_keyed_sessions_and_swarms_lifecycle() {
+    use daimyo_engine::session::{
+        CreateSession, KeyedSessionOutcome, ListSessions, SendKeyedSession,
+    };
+    use daimyo_engine::swarm::ListSwarms;
+    use daimyo_types::session::{SessionClosedPolicy, SessionMissingPolicy};
+    use daimyo_types::task::TriggerKind;
+
+    let h = SwarmHarness::new().await;
+    let sessions = h.sessions();
+    let swarms = h.swarms();
+
+    // 1. Keyed Sessions::create reuses active session and queues subsequent messages.
+    let s1 = sessions
+        .create(
+            &h.owner(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new("recon").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: Some(json!({"prompt": "alert fired 1"})),
+                outcome: None,
+                idempotency_key: "keyed-s-1".into(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: Some("incident:talos-oom".into()),
+                on_closed: SessionClosedPolicy::Recreate,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1.key.as_deref(), Some("incident:talos-oom"));
+
+    let s1_reused = sessions
+        .create(
+            &h.owner(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new("recon").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: Some(json!({"prompt": "alert fired 2"})),
+                outcome: None,
+                idempotency_key: "keyed-s-2".into(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: Some("incident:talos-oom".into()),
+                on_closed: SessionClosedPolicy::Recreate,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s1_reused.id, s1.id, "same active key must reuse session");
+
+    // 2. ListSessions ?key= & ?state=open filters.
+    let open_page = sessions
+        .list(
+            &h.owner(),
+            &ListSessions {
+                org: Some(h.org.clone()),
+                key: Some("incident:talos-oom".into()),
+                open_only: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_page.items.len(), 1);
+    assert_eq!(open_page.items[0].id, s1.id);
+
+    // 3. Close session -> open_only returns 0, onClosed: reject fails 409, onClosed: drop drops!
+    sessions.close(&h.owner(), &s1.id).await.unwrap();
+    let open_after_close = sessions
+        .list(
+            &h.owner(),
+            &ListSessions {
+                org: Some(h.org.clone()),
+                key: Some("incident:talos-oom".into()),
+                open_only: true,
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(open_after_close.items.is_empty());
+
+    let reject_err = sessions
+        .create(
+            &h.owner(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new("recon").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: None,
+                outcome: None,
+                idempotency_key: "keyed-s-3".into(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: Some("incident:talos-oom".into()),
+                on_closed: SessionClosedPolicy::Reject,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reject_err.kind, ProblemKind::Conflict);
+
+    // 4. send_to_keyed: onMissing: drop on unknown key drops cleanly; onClosed: drop drops cleanly; onClosed: recreate creates a new session.
+    let dropped_missing = sessions
+        .send_to_keyed(
+            &h.owner(),
+            &SendKeyedSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new("recon").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                key: "incident:never-existed".into(),
+                on_missing: SessionMissingPolicy::Drop,
+                on_closed: SessionClosedPolicy::Drop,
+                idle_ttl: None,
+                max_lifetime: None,
+                input: json!({"status": "resolved"}),
+                outcome: None,
+                idempotency_key: "k-drop-missing".into(),
+                trigger: TriggerKind::Trigger,
+                files: Vec::new(),
+                memory: Vec::new(),
+                declared_memory: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dropped_missing,
+        KeyedSessionOutcome::Dropped {
+            reason: "missing".into()
+        }
+    );
+
+    let dropped_closed = sessions
+        .send_to_keyed(
+            &h.owner(),
+            &SendKeyedSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new("recon").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                key: "incident:talos-oom".into(),
+                on_missing: SessionMissingPolicy::Drop,
+                on_closed: SessionClosedPolicy::Drop,
+                idle_ttl: None,
+                max_lifetime: None,
+                input: json!({"status": "resolved"}),
+                outcome: None,
+                idempotency_key: "k-drop-closed".into(),
+                trigger: TriggerKind::Trigger,
+                files: Vec::new(),
+                memory: Vec::new(),
+                declared_memory: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dropped_closed,
+        KeyedSessionOutcome::Dropped {
+            reason: "closed".into()
+        }
+    );
+
+    let recreated = sessions
+        .send_to_keyed(
+            &h.owner(),
+            &SendKeyedSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new("recon").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                key: "incident:talos-oom".into(),
+                on_missing: SessionMissingPolicy::Create,
+                on_closed: SessionClosedPolicy::Recreate,
+                idle_ttl: None,
+                max_lifetime: None,
+                input: json!({"status": "firing-again"}),
+                outcome: None,
+                idempotency_key: "k-recreate".into(),
+                trigger: TriggerKind::Trigger,
+                files: Vec::new(),
+                memory: Vec::new(),
+                declared_memory: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+    let KeyedSessionOutcome::Started(recreated_turn) = recreated else {
+        panic!("expected recreated turn");
+    };
+    assert_ne!(
+        recreated_turn.session.id, s1.id,
+        "recreate must allocate a fresh session after close"
+    );
+    assert_eq!(
+        recreated_turn.session.key.as_deref(),
+        Some("incident:talos-oom")
+    );
+
+    // 5. Keyed Swarms: create, reuse, list ?key=, post_to_target, onClosed: reject vs recreate.
+    let w1 = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(3.0),
+                member_turn_budget_usd: Some(1.0),
+                max_hops: None,
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![h.member("recon", None, false)],
+                idempotency_key: "kw-1".into(),
+                key: Some("swarm:inc-99".into()),
+                on_closed: SessionClosedPolicy::Recreate,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(w1.key.as_deref(), Some("swarm:inc-99"));
+
+    let w1_reused = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(3.0),
+                member_turn_budget_usd: Some(1.0),
+                max_hops: None,
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![h.member("recon", None, false)],
+                idempotency_key: "kw-2".into(),
+                key: Some("swarm:inc-99".into()),
+                on_closed: SessionClosedPolicy::Recreate,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(w1_reused.id, w1.id);
+
+    let listed = swarms
+        .list(
+            &h.owner(),
+            &ListSwarms {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                state: None,
+                key: Some("swarm:inc-99".into()),
+                limit: 10,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].id, w1.id);
+
+    let posted = swarms
+        .post_to_target(
+            &h.owner(),
+            &h.org,
+            &h.project,
+            None,
+            Some("swarm:inc-99"),
+            &PostSwarmMessage {
+                to: vec!["recon".into()],
+                body: "follow-up alert".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: "kw-post-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(posted.is_some());
+
+    swarms.close(&h.owner(), &w1.id).await.unwrap();
+    let reject_swarm = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: None,
+                member_turn_budget_usd: None,
+                max_hops: None,
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: Vec::new(),
+                idempotency_key: "kw-3".into(),
+                key: Some("swarm:inc-99".into()),
+                on_closed: SessionClosedPolicy::Reject,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reject_swarm.kind, ProblemKind::Conflict);
+}
+
+#[tokio::test]
+async fn stage2_session_alarms_cold_wake_and_close_cancel() {
+    use daimyo_engine::session::{CreateSession, CreateSessionAlarm};
+    use daimyo_types::jobs::JobKind;
+    use daimyo_types::session::{SessionClosedPolicy, format_session_alarm};
+    use daimyo_types::task::TriggerKind;
+
+    let h = SwarmHarness::new().await;
+    let sessions = h.sessions();
+
+    // Create an ordinary session WITHOUT backgroundJobs opted in!
+    let s = sessions
+        .create(
+            &h.owner(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new("recon").unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: None,
+                outcome: None,
+                idempotency_key: "alarm-s-1".into(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: None,
+                on_closed: SessionClosedPolicy::Recreate,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Delay below minimum (5s) is rejected.
+    let too_short = sessions
+        .create_alarm(
+            &h.owner(),
+            &s.id,
+            &CreateSessionAlarm {
+                delay_seconds: Some(2),
+                fire_at: None,
+                message: "too soon".into(),
+                payload: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(too_short.kind, ProblemKind::InvalidInput);
+
+    // Session's own non-external workload token can schedule & list alarms.
+    let self_workload = Principal::Workload {
+        trust: daimyo_types::crd::AgentTrust::default(),
+        org: h.org.clone(),
+        project: h.project.clone(),
+        agent: AgentName::new("recon").unwrap(),
+        workload: Workload::Session(s.id.clone()),
+        revision: RevisionId::new("r-1").unwrap(),
+        act: None,
+        swarm: None,
+    };
+    let a1 = sessions
+        .create_alarm(
+            &self_workload,
+            &s.id,
+            &CreateSessionAlarm {
+                delay_seconds: Some(60),
+                fire_at: None,
+                message: "check post-merge health".into(),
+                payload: Some(json!({"issueIid": 42})),
+            },
+        )
+        .await
+        .unwrap();
+    let a2 = sessions
+        .create_alarm(
+            &h.owner(),
+            &s.id,
+            &CreateSessionAlarm {
+                delay_seconds: Some(120),
+                fire_at: None,
+                message: "second alarm".into(),
+                payload: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // External session workload is denied (403).
+    let ext_workload = Principal::Workload {
+        trust: daimyo_types::crd::AgentTrust::External,
+        org: h.org.clone(),
+        project: h.project.clone(),
+        agent: AgentName::new("recon").unwrap(),
+        workload: Workload::Session(s.id.clone()),
+        revision: RevisionId::new("r-1").unwrap(),
+        act: None,
+        swarm: None,
+    };
+    let ext_err = sessions
+        .create_alarm(
+            &ext_workload,
+            &s.id,
+            &CreateSessionAlarm {
+                delay_seconds: Some(60),
+                fire_at: None,
+                message: "blocked".into(),
+                payload: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ext_err.kind, ProblemKind::PolicyDenied);
+
+    let listed = sessions.list_alarms(&self_workload, &s.id).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, a1.id);
+
+    // Cancel a2.
+    sessions
+        .cancel_alarm(&self_workload, &s.id, &a2.id)
+        .await
+        .unwrap();
+    let listed = sessions.list_alarms(&h.owner(), &s.id).await.unwrap();
+    assert_eq!(listed.len(), 1);
+
+    // Move the non-opted-in session cold and enqueue a SessionAlarm delivery (as fire_due_timers does),
+    // then verify wake_cold wakes it from cold -> hot and queues a job-origin turn!
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("UPDATE sessions SET state = 'cold' WHERE id = $1")
+        .bind(s.id.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let xml = format_session_alarm(
+        &a1.id,
+        &a1.due_at.to_rfc3339(),
+        &a1.message,
+        a1.payload.as_ref(),
+    );
+    daimyo_store::session_jobs::enqueue_swarm_delivery(
+        &mut conn,
+        &s.id,
+        h.org.as_str(),
+        JobKind::SessionAlarm,
+        &format!("alarm-{}", a1.id),
+        "session alarm",
+        &xml,
+        json!({"alarmId": a1.id, "xml": xml}),
+    )
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let woke = daimyo_engine::session::jobs::wake_cold(&h.deps, &s.id)
+        .await
+        .expect("wake_cold succeeds for non-opted-in session with SessionAlarm");
+    assert!(woke, "cold non-opted-in session must wake on SessionAlarm");
+
+    let refreshed = sessions.get(&h.owner(), &s.id).await.unwrap();
+    assert_eq!(refreshed.state, SessionState::Hot);
+
+    // Closing the session cancels any remaining open alarms.
+    sessions.close(&h.owner(), &s.id).await.unwrap();
+    let remaining = sessions.list_alarms(&h.owner(), &s.id).await.unwrap();
+    assert!(remaining.is_empty(), "close must cancel open alarms");
 }

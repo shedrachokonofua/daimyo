@@ -364,7 +364,13 @@ async fn answer(grants: &GrantsFile, ask: &AskState, message: &Value) -> Option<
         Some("ping") => Some(ok_reply(id, json!({}))),
         Some("tools/list") => Some(ok_reply(
             id,
-            json!({ "tools": tools(grants.memory.as_ref(), grants.swarm.is_some()) }),
+            json!({
+                "tools": tools(
+                    grants.memory.as_ref(),
+                    grants.swarm.is_some(),
+                    grants.session_alarms && grants.workload.session().is_some(),
+                )
+            }),
         )),
         Some("tools/call") => Some(tool_call(grants, ask, id, &params).await),
         Some(other) => Some(error_reply(
@@ -392,7 +398,7 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn tools(memory: Option<&MemorySync>, in_swarm: bool) -> Vec<Value> {
+fn tools(memory: Option<&MemorySync>, in_swarm: bool, session_alarms: bool) -> Vec<Value> {
     let mut tools = Vec::new();
     if !stores(memory).is_empty() {
         tools.push(memory_search_tool());
@@ -403,6 +409,9 @@ fn tools(memory: Option<&MemorySync>, in_swarm: bool) -> Vec<Value> {
     }
     if in_swarm {
         tools.extend(daimyo_workload::swarm::tools());
+    }
+    if session_alarms {
+        tools.extend(daimyo_workload::alarms::tools());
     }
     tools.push(crate::ask::tool());
     tools
@@ -431,6 +440,40 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
             http_client(),
             &ApiEndpoint::Loopback,
             swarm,
+            name,
+            params.get("arguments"),
+        )
+        .await
+        {
+            Ok(text) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+            ),
+            Err(error) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+            ),
+        };
+    }
+    if daimyo_workload::alarms::is_alarm_tool(name) {
+        let Some(session_id) = grants.workload.session() else {
+            return error_reply(
+                id,
+                METHOD_NOT_FOUND,
+                format!("'{name}' is only available to session workloads"),
+            );
+        };
+        if !grants.session_alarms {
+            return error_reply(
+                id,
+                METHOD_NOT_FOUND,
+                format!("'{name}' is not enabled for this session"),
+            );
+        }
+        return match daimyo_workload::alarms::call(
+            http_client(),
+            &ApiEndpoint::Loopback,
+            session_id,
             name,
             params.get("arguments"),
         )

@@ -342,7 +342,7 @@ pub async fn complete(
         SET state = 'succeeded', output = $4::jsonb, ended_at = now(),
             updated_at = now()
         WHERE workflow_run_id = $1 AND step_path = $2 AND attempt = $3
-          AND state = 'running'
+          AND state IN ('running', 'pending')
         "#,
         workflow_run_id,
         step_path,

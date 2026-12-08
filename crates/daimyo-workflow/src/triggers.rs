@@ -39,7 +39,9 @@ use tracing::{info, warn};
 use crate::WorkflowAdmission;
 use crate::admission::{AuthzSource, StartTriggeredOutcome, TriggerKeyPolicy};
 use crate::engine::{WorkflowDeps, WorkflowEngine};
-use crate::launcher::CreateTaskRequest;
+use crate::launcher::{
+    CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, SwarmTriggerRequest,
+};
 use crate::view::StartWorkflow;
 
 /// How often an idle consumer loop rescans for new orgs.
@@ -57,7 +59,7 @@ const ACK_WAIT: Duration = Duration::from_secs(30);
 ///
 /// The work queue of external events, and the task and workflow state
 /// streams that `Agent`/`Workflow` triggers and `waitEvent` steps watch.
-fn consumers(org: &OrgName) -> [(String, String, String, DeliverPolicy); 3] {
+fn consumers(org: &OrgName) -> [(String, String, String, DeliverPolicy); 4] {
     [
         (
             format!("TRIGGERS-{org}"),
@@ -69,6 +71,12 @@ fn consumers(org: &OrgName) -> [(String, String, String, DeliverPolicy); 3] {
             format!("TASKS-{org}"),
             format!("state-triggers-{org}"),
             format!("daimyo.{org}.tasks.>"),
+            DeliverPolicy::New,
+        ),
+        (
+            format!("TASKS-{org}"),
+            format!("swarm-triggers-{org}"),
+            format!("daimyo.{org}.swarms.>"),
             DeliverPolicy::New,
         ),
         (
@@ -719,7 +727,7 @@ impl TriggerConsumer {
     }
 
     /// Evaluates one agent trigger whose subject matched against `event`,
-    /// starting a task on a match.
+    /// starting a task, keyed session turn, or swarm post on a match.
     async fn agent_trigger(
         &self,
         org: &OrgName,
@@ -737,6 +745,121 @@ impl TriggerConsumer {
         let _: OperationName = operation.parse().map_err(|err| {
             TriggerFailure::Drop(format!("trigger names an invalid operation: {err}"))
         })?;
+        if let Some(session_target) = &trigger.session {
+            let key = eval_string_expr(&session_target.key, event, "trigger.session.key")
+                .map_err(TriggerFailure::Drop)?;
+            daimyo_types::session::validate_session_key(&key).map_err(TriggerFailure::Drop)?;
+            // Converge separate triggers targeting the same (project, agent, key) onto
+            // one deterministic owner so firing + resolved + follow-up events share state.
+            let session_principal = Principal::Service {
+                org: org.clone(),
+                id: format!("trigger:{project}/{agent}"),
+            };
+            match self
+                .deps
+                .tasks
+                .start_session_turn(
+                    &session_principal,
+                    SessionTurnRequest {
+                        org: org.clone(),
+                        project: project.clone(),
+                        agent: agent.clone(),
+                        operation: trigger.operation.clone(),
+                        endpoint: None,
+                        key,
+                        on_missing: session_target.on_missing.unwrap_or_default(),
+                        on_closed: session_target.on_closed.unwrap_or_default(),
+                        idle_ttl: session_target.idle_ttl.map(|d| d.to_std()),
+                        max_lifetime: session_target.max_lifetime.map(|d| d.to_std()),
+                        input,
+                        idempotency_key: format!("{}/{agent}/{operation}", event.id),
+                        trigger: TriggerInfo::new(TriggerKind::Trigger, principal.sub()),
+                        memory: trigger.memory.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(SessionTurnOutcome::Started(started)) => {
+                    info!(org = %org, agent = %agent, task_id = %started.id, "agent trigger queued keyed session turn");
+                    return Ok(());
+                }
+                Ok(SessionTurnOutcome::Dropped { reason }) => {
+                    info!(org = %org, agent = %agent, %reason, "agent trigger dropped by keyed session policy");
+                    return Ok(());
+                }
+                Err(problem) if retryable(&problem) => return Err(TriggerFailure::Retry),
+                Err(problem) => {
+                    return Err(TriggerFailure::Drop(
+                        problem.detail.unwrap_or(problem.title),
+                    ));
+                }
+            }
+        }
+        if let Some(swarm_target) = &trigger.swarm {
+            let swarm_id = match &swarm_target.id {
+                Some(source) => {
+                    let raw = eval_string_expr(source, event, "trigger.swarm.id")
+                        .map_err(TriggerFailure::Drop)?;
+                    Some(raw.parse::<daimyo_types::ids::SwarmId>().map_err(|err| {
+                        TriggerFailure::Drop(format!(
+                            "trigger.swarm.id is not a valid swarm id: {err}"
+                        ))
+                    })?)
+                }
+                None => None,
+            };
+            let swarm_key = match &swarm_target.key {
+                Some(source) => {
+                    let raw = eval_string_expr(source, event, "trigger.swarm.key")
+                        .map_err(TriggerFailure::Drop)?;
+                    daimyo_types::session::validate_session_key(&raw)
+                        .map_err(TriggerFailure::Drop)?;
+                    Some(raw)
+                }
+                None => None,
+            };
+            let body = match &input {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            let swarm_principal = Principal::Service {
+                org: org.clone(),
+                id: format!("trigger:{project}/{agent}"),
+            };
+            match self
+                .deps
+                .tasks
+                .post_swarm_trigger(
+                    &swarm_principal,
+                    SwarmTriggerRequest {
+                        org: org.clone(),
+                        project: project.clone(),
+                        swarm_id,
+                        swarm_key,
+                        to: swarm_target.to.clone(),
+                        body,
+                        metadata: Some(json!({
+                            "eventId": event.id,
+                            "eventType": event.r#type,
+                            "source": event.source,
+                        })),
+                        idempotency_key: format!("{}/{agent}/swarm", event.id),
+                    },
+                )
+                .await
+            {
+                Ok(posted) => {
+                    info!(org = %org, agent = %agent, posted, "agent trigger processed swarm target");
+                    return Ok(());
+                }
+                Err(problem) if retryable(&problem) => return Err(TriggerFailure::Retry),
+                Err(problem) => {
+                    return Err(TriggerFailure::Drop(
+                        problem.detail.unwrap_or(problem.title),
+                    ));
+                }
+            }
+        }
         match self
             .deps
             .tasks
@@ -910,6 +1033,21 @@ fn eval_input(source: &str, event: &CloudEvent) -> Result<Value, String> {
     let expr = daimyo_expr::Expr::compile(source).map_err(|err| err.to_string())?;
     expr.eval(&event_scope(event), "trigger.input")
         .map_err(|err| err.to_string())
+}
+
+/// Evaluates one CEL string expression against the event.
+fn eval_string_expr(source: &str, event: &CloudEvent, field: &str) -> Result<String, String> {
+    let expr = daimyo_expr::Expr::compile(source).map_err(|err| err.to_string())?;
+    match expr
+        .eval(&event_scope(event), field)
+        .map_err(|err| err.to_string())?
+    {
+        Value::String(s) if !s.trim().is_empty() => Ok(s),
+        Value::String(_) => Err(format!("{field} evaluated to an empty string")),
+        other => Err(format!(
+            "{field} evaluated to {other}, expected a non-empty string"
+        )),
+    }
 }
 
 /// The CEL scope of an event: `event` is the CloudEvent as JSON (§11.1).

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE timers\n        SET canceled_at = now()\n        WHERE id = $1 AND kind = 'session_alarm' AND target_id = $2\n          AND fired_at IS NULL AND canceled_at IS NULL\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c4284ea749bf4a032930704f176eb3fb2b9bb63f8a60f4b2a72316bc791fd91"
+}

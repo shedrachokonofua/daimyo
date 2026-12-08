@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n               SELECT 1 FROM session_job_deliveries d\n               JOIN session_jobs j ON j.id = d.job_id\n               WHERE d.session_id = $1\n                 AND d.state IN ('pending', 'claimed')\n                 AND j.kind NOT IN ('subagent', 'command')\n           ) AS \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ae9d87cacfe415f8d1cdb0569aabb237a7c701a3549380a89d5bcdfe650c4aef"
+}

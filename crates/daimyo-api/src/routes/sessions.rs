@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SessionId};
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::session::SessionState;
+use daimyo_types::session::{SessionClosedPolicy, SessionState};
 use serde_json::json;
 
 /// How often a caught-up session stream re-reads the log when no wake
@@ -23,8 +23,8 @@ use crate::dto::{Page, TaskView as TaskDoc};
 use crate::extract::{Bytes, Json, Path, Query};
 use crate::state::{ApiState, not_found};
 use daimyo_engine::session::{
-    CreateSession, ImportSession, ImportSessions, ImportTurn, ListSessions, SendMessage,
-    SessionView,
+    CreateSession, CreateSessionAlarm, ImportSession, ImportSessions, ImportTurn, ListSessions,
+    SendMessage, SessionAlarmView, SessionView,
 };
 
 /// Path parameters of the session-creation route.
@@ -72,6 +72,14 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     #[schema(value_type = Vec<Object>)]
     pub memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    /// Optional stable lookup key scoped to `(org, project, agent, owner)` (SPEC-0005 Stage 2).
+    /// Creating with an active key reuses that session (and queues `message` if supplied).
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Behavior when `key` matches a previously closed session (`recreate` default, `drop`, or `reject`).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub on_closed: Option<SessionClosedPolicy>,
 }
 /// Query of `GET /v1/sessions/{id}/jobs/{job_id}/output`.
 #[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -208,6 +216,73 @@ pub struct SessionDoc {
     /// Member alias inside `swarm_id`, when this session is a swarm member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_alias: Option<String>,
+    /// Optional stable lookup key scoped to `(org, project, agent, owner)` (SPEC-0005 Stage 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// State filter accepted by `GET /v1/sessions` (`open` matches `hot` or `cold`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionStateFilter {
+    /// Hot sessions.
+    Hot,
+    /// Cold sessions.
+    Cold,
+    /// Closed sessions.
+    Closed,
+    /// Non-closed (`hot` or `cold`) sessions.
+    Open,
+}
+
+/// Request body of `POST /v1/sessions/{id}/alarms` (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionAlarmRequest {
+    /// Seconds from now until the alarm fires (5..=2592000; mutually exclusive with `fireAt`).
+    #[serde(default)]
+    pub delay_seconds: Option<u64>,
+    /// Absolute UTC RFC3339 timestamp when the alarm fires (mutually exclusive with `delaySeconds`).
+    #[serde(default)]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub fire_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Message delivered back to the session when the alarm fires (<= 4 KiB).
+    pub message: String,
+    /// Optional opaque structured JSON payload echoed in the alarm delivery (<= 8 KiB).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub payload: Option<serde_json::Value>,
+}
+
+/// One open durable `session_alarm` timer as returned by the API (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAlarmDoc {
+    /// Alarm (timer) id.
+    pub id: String,
+    /// Session id the alarm will wake.
+    #[schema(value_type = String)]
+    pub session_id: SessionId,
+    /// When the alarm will fire.
+    #[schema(value_type = String, format = DateTime)]
+    pub due_at: chrono::DateTime<chrono::Utc>,
+    /// Message delivered when the alarm fires.
+    pub message: String,
+    /// Optional opaque structured payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub payload: Option<serde_json::Value>,
+    /// When the alarm was scheduled.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Response of `GET /v1/sessions/{id}/alarms`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAlarmListDoc {
+    /// Open alarms for the session, soonest first.
+    pub items: Vec<SessionAlarmDoc>,
 }
 
 /// Query parameters of `GET /v1/sessions`.
@@ -223,10 +298,10 @@ pub struct ListSessionsQuery {
     #[serde(default)]
     #[param(value_type = Option<String>)]
     pub agent: Option<AgentName>,
-    /// Restrict to one state.
+    /// Restrict to one state (`hot`, `cold`, `closed`, or `open` for `hot` + `cold`).
     #[serde(default)]
     #[param(value_type = Option<String>)]
-    pub state: Option<SessionState>,
+    pub state: Option<SessionStateFilter>,
     /// Restrict to sessions forked from this one (§11a.7).
     #[serde(default)]
     #[param(value_type = Option<String>)]
@@ -235,6 +310,9 @@ pub struct ListSessionsQuery {
     #[serde(default)]
     #[param(value_type = Option<String>)]
     pub swarm: Option<daimyo_types::ids::SwarmId>,
+    /// Restrict to sessions with this lookup key (SPEC-0005 Stage 2).
+    #[serde(default)]
+    pub key: Option<String>,
     /// Restrict to sessions with these comma-separated ids (at most 200).
     #[serde(default)]
     pub id: Option<String>,
@@ -301,6 +379,8 @@ pub async fn create_session(
         idempotency_key: key,
         trigger: daimyo_types::task::TriggerKind::Api,
         outcome,
+        key: body.key,
+        on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
     };
     match state.sessions().create(&principal, &request).await {
         Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
@@ -469,12 +549,21 @@ pub async fn list_sessions(
             Ok(ids) => ids,
             Err(problem) => return crate::problem_response(problem),
         };
+    let (state_filter, open_only) = match query.state {
+        Some(SessionStateFilter::Hot) => (Some(SessionState::Hot), false),
+        Some(SessionStateFilter::Cold) => (Some(SessionState::Cold), false),
+        Some(SessionStateFilter::Closed) => (Some(SessionState::Closed), false),
+        Some(SessionStateFilter::Open) => (None, true),
+        None => (None, false),
+    };
     let request = ListSessions {
         org: query.org,
         agent: query.agent,
-        state: query.state,
+        state: state_filter,
         forked_from: query.forked_from,
         swarm: query.swarm,
+        key: query.key,
+        open_only,
         ids,
         limit: query.limit.unwrap_or(50).clamp(1, 200),
         cursor: match crate::dto::decode_cursor(query.cursor) {
@@ -1329,6 +1418,124 @@ fn session_doc(view: &SessionView) -> SessionDoc {
         },
         swarm_id: view.swarm_id.clone(),
         swarm_alias: view.swarm_alias.clone(),
+        key: view.key.clone(),
+    }
+}
+
+fn alarm_doc(view: &SessionAlarmView) -> SessionAlarmDoc {
+    SessionAlarmDoc {
+        id: view.id.clone(),
+        session_id: view.session_id.clone(),
+        due_at: view.due_at,
+        message: view.message.clone(),
+        payload: view.payload.clone(),
+        created_at: view.created_at,
+    }
+}
+
+/// `POST /v1/sessions/{id}/alarms`.
+///
+/// Schedules a durable `session_alarm` timer that wakes the session (even if
+/// `cold`) at `dueAt` via `queue_completion_batch` (SPEC-0005 Stage 2).
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/alarms",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = CreateSessionAlarmRequest,
+    responses(
+        (status = 201, description = "The scheduled alarm.", body = SessionAlarmDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied or external workload.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Session is closed or open alarm limit reached.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid delay, fireAt, message, or payload.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn create_alarm(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    Json(body): Json<CreateSessionAlarmRequest>,
+) -> Response {
+    let req = CreateSessionAlarm {
+        delay_seconds: body.delay_seconds,
+        fire_at: body.fire_at,
+        message: body.message,
+        payload: body.payload,
+    };
+    match state
+        .sessions()
+        .create_alarm(&principal, &session, &req)
+        .await
+    {
+        Ok(view) => (StatusCode::CREATED, Json(alarm_doc(&view))).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions/{id}/alarms`.
+///
+/// Lists open (unfired, uncanceled) durable `session_alarm` timers for the session.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/alarms",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "Open alarms for the session.", body = SessionAlarmListDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied or external workload.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_alarms(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+) -> Response {
+    match state.sessions().list_alarms(&principal, &session).await {
+        Ok(items) => Json(SessionAlarmListDoc {
+            items: items.iter().map(alarm_doc).collect(),
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/sessions/{id}/alarms/{alarm_id}`.
+///
+/// Cancels one open durable `session_alarm` timer before it fires.
+#[utoipa::path(
+    delete,
+    path = "/v1/sessions/{id}/alarms/{alarm_id}",
+    tag = "sessions",
+    params(
+        ("id" = String, Path, description = "Session id"),
+        ("alarm_id" = String, Path, description = "Alarm id"),
+    ),
+    responses(
+        (status = 204, description = "The alarm was canceled."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied or external workload.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session or open alarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn cancel_alarm(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, alarm_id)): Path<(SessionId, String)>,
+) -> Response {
+    match state
+        .sessions()
+        .cancel_alarm(&principal, &session, &alarm_id)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
     }
 }
 

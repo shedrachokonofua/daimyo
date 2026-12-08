@@ -1042,7 +1042,7 @@ pub async fn counts(conn: &mut PgConnection, session: &SessionId) -> JobCounts {
             JobKind::Subagent => counts.subagent = counts.subagent.saturating_add(1),
             JobKind::Command => counts.command = counts.command.saturating_add(1),
             JobKind::AgentCall => counts.agent_call = counts.agent_call.saturating_add(1),
-            JobKind::SwarmMessage | JobKind::SwarmItem => {}
+            JobKind::SwarmMessage | JobKind::SwarmItem | JobKind::SessionAlarm => {}
         }
     }
     counts
@@ -1142,7 +1142,12 @@ pub async fn select_next(
         return Ok(Some(turn));
     }
     if !enabled {
-        return Ok(None);
+        let has_non_native = daimyo_store::session_jobs::has_non_native_deliveries(conn, session)
+            .await
+            .map_err(|err| err.to_string())?;
+        if !has_non_native {
+            return Ok(None);
+        }
     }
     select_completion(deps, conn, session).await
 }
@@ -1187,7 +1192,10 @@ pub async fn wake_cold(deps: &EngineDeps, session: &SessionId) -> Result<bool, S
     let compiled = crate::session::load_revision(&mut tx, &org, &agent, &revision)
         .await
         .map_err(|err| err.detail.unwrap_or(err.title))?;
-    if !opted_in(&compiled.config_contents) {
+    let has_non_native = daimyo_store::session_jobs::has_non_native_deliveries(&mut tx, session)
+        .await
+        .map_err(|err| err.to_string())?;
+    if !opted_in(&compiled.config_contents) && row.swarm_id.is_none() && !has_non_native {
         return Ok(false);
     }
     let queued = select_completion(deps, &mut tx, session).await?;
@@ -1293,19 +1301,21 @@ pub async fn attach_context(
     context: &mut SessionContext,
     enabled: bool,
 ) -> Result<(), String> {
-    if !enabled {
-        return Ok(());
+    if !enabled && !is_job_turn(turn) {
+        let has_non_native = daimyo_store::session_jobs::has_non_native_deliveries(conn, session)
+            .await
+            .map_err(|err| err.to_string())?;
+        if !has_non_native {
+            return Ok(());
+        }
     }
     sessions::lock_state(conn, session)
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("session {session} is gone"))?;
-    let Some(generation) = store::generation(conn, session)
+    let generation = store::generation(conn, session)
         .await
-        .map_err(|err| err.to_string())?
-    else {
-        return Ok(());
-    };
+        .map_err(|err| err.to_string())?;
     let task = turn.task_id().map_err(|err| err.to_string())?;
     let mut deliveries = store::load_claimed(conn, session, task.as_str())
         .await
@@ -1330,6 +1340,14 @@ pub async fn attach_context(
             .map_err(|err| err.to_string())?;
         }
     }
+    if !enabled && deliveries.is_empty() {
+        return Ok(());
+    }
+    let Some(generation) = generation.or_else(|| {
+        (!deliveries.is_empty()).then(|| daimyo_types::jobs::ENGINE_GENERATION.to_owned())
+    }) else {
+        return Ok(());
+    };
     context.background_jobs = Some(SessionBackgroundContext {
         generation,
         deliveries,
@@ -2168,6 +2186,7 @@ mod tests {
             swarm_alias: None,
             swarm_reply_to: None,
             swarm_turn_budget_usd: None,
+            session_key: None,
         };
         assert_eq!(
             owner_principal(&row, "user:ada").unwrap(),

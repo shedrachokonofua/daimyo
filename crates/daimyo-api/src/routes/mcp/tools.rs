@@ -605,6 +605,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                         },
                         "required": ["rubric"],
                     },
+                    "key": { "type": "string", "description": "optional stable lookup key scoped to (org, project, agent, owner)" },
+                    "onClosed": { "type": "string", "enum": ["recreate", "drop", "reject"] },
                 },
                 "required": ["org", "project", "agent", "operation"],
             }),
@@ -665,9 +667,10 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "properties": {
                     "org": { "type": "string" },
                     "agent": { "type": "string" },
-                    "state": { "type": "string", "enum": ["hot", "cold", "closed"] },
+                    "state": { "type": "string", "enum": ["hot", "cold", "closed", "open"] },
                     "forkedFrom": { "type": "string" },
                     "swarm": { "type": "string", "description": "restrict to member sessions of one swarm" },
+                    "key": { "type": "string", "description": "restrict to sessions with this lookup key" },
                     "limit": { "type": "integer" },
                     "cursor": { "type": "string" },
                 },
@@ -714,6 +717,8 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                         },
                     },
                     "idempotencyKey": { "type": "string" },
+                    "key": { "type": "string", "description": "optional stable lookup key scoped to (org, project, owner)" },
+                    "onClosed": { "type": "string", "enum": ["recreate", "drop", "reject"] },
                 },
                 "required": ["org", "project"],
             }),
@@ -1652,6 +1657,9 @@ struct SessionCreateArgs {
     outcome: Option<Value>,
     #[serde(default)]
     memory: Vec<daimyo_types::memory::MemoryAttachment>,
+    key: Option<String>,
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
+    on_closed: Option<daimyo_types::session::SessionClosedPolicy>,
 }
 
 /// `session_create {org, project, agent, operation, message?, outcome?, …}`.
@@ -1682,6 +1690,10 @@ async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                     .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
                 trigger: daimyo_types::task::TriggerKind::Mcp,
                 outcome,
+                key: args.key,
+                on_closed: args
+                    .on_closed
+                    .unwrap_or(daimyo_types::session::SessionClosedPolicy::Recreate),
             },
         )
         .await?;
@@ -1861,19 +1873,31 @@ async fn session_events_tail(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result
 struct SessionsListArgs {
     org: Option<OrgName>,
     agent: Option<AgentName>,
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
-    state: Option<daimyo_types::session::SessionState>,
+    state: Option<String>,
     forked_from: Option<daimyo_types::ids::SessionId>,
     swarm: Option<daimyo_types::ids::SwarmId>,
+    key: Option<String>,
     limit: Option<u32>,
     cursor: Option<String>,
 }
 
-/// `sessions_list {org?, agent?, state?, forkedFrom?, swarm?, limit?, cursor?}`.
+/// `sessions_list {org?, agent?, state?, forkedFrom?, swarm?, key?, limit?, cursor?}`.
 async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionsListArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
     let cursor = crate::dto::decode_cursor(args.cursor)?;
+    let (state_filter, open_only) = match args.state.as_deref() {
+        None => (None, false),
+        Some("hot") => (Some(daimyo_types::session::SessionState::Hot), false),
+        Some("cold") => (Some(daimyo_types::session::SessionState::Cold), false),
+        Some("closed") => (Some(daimyo_types::session::SessionState::Closed), false),
+        Some("open") => (None, true),
+        Some(other) => {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "state must be one of hot, cold, closed, or open (got {other:?})"
+            )));
+        }
+    };
     let mut page = state
         .sessions()
         .list(
@@ -1881,9 +1905,11 @@ async fn sessions_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
             &daimyo_engine::session::ListSessions {
                 org: args.org,
                 agent: args.agent,
-                state: args.state,
+                state: state_filter,
                 forked_from: args.forked_from,
                 swarm: args.swarm,
+                key: args.key,
+                open_only,
                 ids: None,
                 limit: args.limit.unwrap_or(50).clamp(1, 200),
                 cursor,
@@ -1942,6 +1968,9 @@ struct SwarmCreateArgs {
     metadata: Option<Value>,
     members: Option<Vec<SwarmMemberArg>>,
     idempotency_key: Option<String>,
+    key: Option<String>,
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
+    on_closed: Option<daimyo_types::session::SessionClosedPolicy>,
 }
 
 /// `swarm_create {org?, project, ...}`.
@@ -2006,6 +2035,10 @@ async fn swarm_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         idempotency_key: args
             .idempotency_key
             .unwrap_or_else(|| format!("mcp-swarm-{}", TaskId::generate())),
+        key: args.key,
+        on_closed: args
+            .on_closed
+            .unwrap_or(daimyo_types::session::SessionClosedPolicy::Recreate),
     };
     let view = state.swarms().create(principal, &req).await?;
     Ok(serde_json::to_value(crate::routes::swarms::swarm_doc(&view)).unwrap_or(Value::Null))

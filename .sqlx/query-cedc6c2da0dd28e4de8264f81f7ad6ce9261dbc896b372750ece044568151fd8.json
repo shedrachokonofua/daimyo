@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd FROM sessions WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL AND ($3::text IS NULL OR id <> $3) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key FROM sessions WHERE ($1::text IS NULL OR org_id = $1) AND ($2::text IS NULL OR agent = $2) AND ($3::text IS NULL OR state = $3) AND ($4::text IS NULL OR forked_from = $4) AND ($5::text IS NULL OR id < $5) AND ($7::text IS NULL OR swarm_id = $7) AND ($8::text IS NULL OR session_key = $8) AND (NOT $9 OR state <> 'closed') ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, CASE WHEN $4::text IS NULL THEN id END DESC, created_at ASC, id ASC LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -387,13 +387,30 @@
             "name": "swarm_turn_budget_usd"
           }
         }
+      },
+      {
+        "ordinal": 35,
+        "name": "session_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "session_key"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Text",
         "Text",
-        "Text"
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Text",
+        "Bool"
       ]
     },
     "nullable": [
@@ -431,8 +448,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "33d417f4944330a3c97f4627442559eb98722ea5bfe237a5f24dfcdf4011cc3d"
+  "hash": "cedc6c2da0dd28e4de8264f81f7ad6ce9261dbc896b372750ece044568151fd8"
 }

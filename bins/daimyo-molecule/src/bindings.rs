@@ -161,6 +161,9 @@ fn is_meta_tool(name: &str) -> bool {
             | crate::swarm::MCP_SWARM_ITEM_CREATE
             | crate::swarm::MCP_SWARM_ITEM_UPDATE
             | crate::swarm::MCP_SWARM_ITEM_LIST
+            | crate::alarms::MCP_SESSION_ALARM_SET
+            | crate::alarms::MCP_SESSION_ALARM_LIST
+            | crate::alarms::MCP_SESSION_ALARM_CANCEL
             | ASK_USER_TOOL
             | UPLOAD_ARTIFACT_TOOL
     )
@@ -1033,7 +1036,10 @@ impl McpTools {
             .memory
             .as_ref()
             .is_some_and(|m| !m.mounts.is_empty());
-        has_memory || current.file.swarm.is_some() || !current.file.calls.is_empty()
+        has_memory
+            || current.file.swarm.is_some()
+            || (current.file.session_alarms && current.file.workload.session().is_some())
+            || !current.file.calls.is_empty()
     }
 
     fn append_daimyo_specs(&self, specs: &mut Vec<ToolSpec>) {
@@ -1043,6 +1049,9 @@ impl McpTools {
         }
         if current.file.swarm.is_some() {
             specs.extend(crate::swarm::tool_specs());
+        }
+        if current.file.session_alarms && current.file.workload.session().is_some() {
+            specs.extend(crate::alarms::tool_specs());
         }
         if current
             .file
@@ -1186,6 +1195,9 @@ impl ToolProvider for McpTools {
             }
             other if crate::swarm::is_swarm_meta_tool(other) => {
                 crate::swarm::exec_swarm_tool(&self.grants, other, &args_json).await
+            }
+            other if crate::alarms::is_alarm_meta_tool(other) => {
+                crate::alarms::exec_alarm_tool(&self.grants, other, &args_json).await
             }
             ASK_USER_TOOL => {
                 let ask = self

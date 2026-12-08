@@ -7,9 +7,10 @@
 //! resumes onto the same task.
 
 use async_trait::async_trait;
-use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, TaskId};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SwarmId, TaskId};
 use daimyo_types::principal::Principal;
-use daimyo_types::problem::Problem;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::session::{SessionClosedPolicy, SessionMissingPolicy};
 use daimyo_types::task::{TaskState, TriggerInfo};
 use serde_json::Value;
 
@@ -44,6 +45,73 @@ pub struct CreateTaskRequest {
     pub deadline: Option<std::time::Duration>,
 }
 
+/// A request to send a turn to a keyed session from a workflow `agent` step or
+/// an `Agent.spec.triggers[]` entry (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionTurnRequest {
+    /// Organization the session belongs to.
+    pub org: OrgName,
+    /// Project the agent belongs to.
+    pub project: ProjectName,
+    /// Agent to converse with.
+    pub agent: AgentName,
+    /// Operation to execute.
+    pub operation: OperationName,
+    /// Endpoint to resolve the revision from when creating; `None` means `stable`.
+    pub endpoint: Option<String>,
+    /// Evaluated stable session lookup key.
+    pub key: String,
+    /// Behavior when no session exists for `key`.
+    pub on_missing: SessionMissingPolicy,
+    /// Behavior when the latest session for `key` is closed.
+    pub on_closed: SessionClosedPolicy,
+    /// Optional idle TTL override when creating a fresh session.
+    pub idle_ttl: Option<std::time::Duration>,
+    /// Optional max lifetime override when creating a fresh session.
+    pub max_lifetime: Option<std::time::Duration>,
+    /// Turn input payload.
+    pub input: Value,
+    /// Idempotency key for the turn.
+    pub idempotency_key: String,
+    /// How the turn arrived.
+    pub trigger: TriggerInfo,
+    /// Spec-declared memory mounts applied when creating a fresh session.
+    pub memory: Vec<daimyo_types::memory::MemoryMount>,
+}
+
+/// Outcome of [`TaskLauncher::start_session_turn`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionTurnOutcome {
+    /// A turn task started (or replayed via idempotency) on the keyed session.
+    Started(TaskRef),
+    /// No turn was started because policy (`onMissing: drop` or `onClosed: drop`) dropped it.
+    Dropped {
+        /// Machine-readable drop reason (`"missing"` or `"closed"`).
+        reason: String,
+    },
+}
+
+/// A request to post a trigger event into a runtime swarm (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwarmTriggerRequest {
+    /// Organization the swarm belongs to.
+    pub org: OrgName,
+    /// Project the swarm belongs to.
+    pub project: ProjectName,
+    /// Static or CEL-evaluated swarm id (mutually exclusive with `swarm_key`).
+    pub swarm_id: Option<SwarmId>,
+    /// Active swarm key (mutually exclusive with `swarm_id`).
+    pub swarm_key: Option<String>,
+    /// Target recipient aliases inside the swarm.
+    pub to: Vec<String>,
+    /// Message text body.
+    pub body: String,
+    /// Optional opaque JSON metadata.
+    pub metadata: Option<Value>,
+    /// Idempotency key for the swarm message.
+    pub idempotency_key: String,
+}
+
 /// The task an agent step created, or the one its idempotency key already had.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRef {
@@ -75,6 +143,28 @@ pub trait TaskLauncher: Send + Sync {
         principal: &Principal,
         req: CreateTaskRequest,
     ) -> Result<TaskRef, Problem>;
+
+    /// Delivers a turn to a keyed session (SPEC-0005 Stage 2), creating/reusing/dropping
+    /// according to `req.on_missing` and `req.on_closed`.
+    async fn start_session_turn(
+        &self,
+        _principal: &Principal,
+        _req: SessionTurnRequest,
+    ) -> Result<SessionTurnOutcome, Problem> {
+        Err(Problem::new(ProblemKind::Unavailable)
+            .with_detail("keyed session turns are not configured on this launcher"))
+    }
+
+    /// Posts a trigger message into a runtime swarm (SPEC-0005 Stage 2).
+    /// Returns `Ok(true)` if posted, `Ok(false)` if the target swarm was missing or closed.
+    async fn post_swarm_trigger(
+        &self,
+        _principal: &Principal,
+        _req: SwarmTriggerRequest,
+    ) -> Result<bool, Problem> {
+        Err(Problem::new(ProblemKind::Unavailable)
+            .with_detail("swarm triggers are not configured on this launcher"))
+    }
 
     /// The task's state, with its result once terminal.
     ///

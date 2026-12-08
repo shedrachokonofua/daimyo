@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, due_at, kind, target_id, fired_at, created_at\n        FROM timers\n        WHERE due_at <= $1 AND fired_at IS NULL\n        ORDER BY due_at\n        FOR UPDATE SKIP LOCKED\n        LIMIT $2\n        ",
+  "query": "\n        SELECT id, org_id, due_at, kind, target_id, payload, fired_at, canceled_at, created_at\n        FROM timers\n        WHERE kind = 'session_alarm' AND target_id = $1\n          AND fired_at IS NULL AND canceled_at IS NULL\n        ORDER BY due_at ASC, id ASC\n        ",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "fired_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,18 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
+        "name": "canceled_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "canceled_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -83,8 +105,7 @@
     ],
     "parameters": {
       "Left": [
-        "Timestamptz",
-        "Int8"
+        "Text"
       ]
     },
     "nullable": [
@@ -94,8 +115,10 @@
       false,
       false,
       true,
+      true,
+      true,
       false
     ]
   },
-  "hash": "ff041c22f83761e14f40e751f1f150eb70fc228607635b93eabfa7e24d85d22f"
+  "hash": "484bc1bbcb556bd6053184280ea0cde29d14609625245b07d8180298212b8779"
 }

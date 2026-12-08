@@ -392,6 +392,11 @@ impl Broker {
                     file.background_calls = context.session.is_some()
                         && !file.calls.is_empty()
                         && background_jobs_enabled(&mut conn, context).await?;
+                    // Durable session alarms (SPEC-0005 Stage 2) are granted to
+                    // non-external session workloads so they can sleep cold and
+                    // wake themselves later.
+                    file.session_alarms = context.session.is_some()
+                        && context.trust != daimyo_types::crd::AgentTrust::External;
                     // The policy block is what makes the sidecar enforce tool
                     // permissions at all: without it, only the bare allowlists
                     // apply and no `ask` or `deny` is honoured (§9.4).

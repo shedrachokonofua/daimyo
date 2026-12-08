@@ -399,6 +399,7 @@ mod tests {
             memory: None,
             calls: vec![],
             swarm: None,
+            session_alarms: false,
         }
     }
 

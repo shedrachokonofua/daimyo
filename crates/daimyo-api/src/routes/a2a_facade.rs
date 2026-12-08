@@ -849,6 +849,8 @@ async fn session_turn(
                         idempotency_key: key.clone(),
                         trigger: TriggerKind::A2a,
                         outcome: None,
+                        key: None,
+                        on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                     },
                 )
                 .await;

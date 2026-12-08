@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 pub mod agents;
+pub mod alarms;
 pub mod api;
 pub mod artifacts;
 pub mod bindings;

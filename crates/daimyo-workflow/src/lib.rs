@@ -30,7 +30,10 @@ pub use engine::{
     reconcile_terminal_tasks,
 };
 pub use error::TriggerError;
-pub use launcher::{CreateTaskRequest, TaskLauncher, TaskRef, TaskSnapshot};
+pub use launcher::{
+    CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, SwarmTriggerRequest, TaskLauncher,
+    TaskRef, TaskSnapshot,
+};
 pub use schedule::{
     Fire, ScheduleDeps, ScheduleMetrics, Skip, fire_due, run as run_schedules,
     run_with_backstop as run_schedules_with_backstop, schedule_input, schedule_principal,

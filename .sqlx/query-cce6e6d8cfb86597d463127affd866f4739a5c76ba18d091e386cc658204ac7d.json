@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, org_id, due_at, kind, target_id, fired_at, created_at\n        FROM timers\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id, org_id, due_at, kind, target_id, payload, fired_at, canceled_at, created_at\n        FROM timers\n        WHERE due_at <= $1 AND fired_at IS NULL AND canceled_at IS NULL\n        ORDER BY due_at\n        ",
   "describe": {
     "columns": [
       {
@@ -60,6 +60,17 @@
       },
       {
         "ordinal": 5,
+        "name": "payload",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "payload"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
         "name": "fired_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -70,7 +81,18 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
+        "name": "canceled_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "timers",
+            "name": "canceled_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -83,7 +105,7 @@
     ],
     "parameters": {
       "Left": [
-        "Text"
+        "Timestamptz"
       ]
     },
     "nullable": [
@@ -93,8 +115,10 @@
       false,
       false,
       true,
+      true,
+      true,
       false
     ]
   },
-  "hash": "d4982ff84b93e83701eff58b2a375f2d1635f60d4832ba60cead2f09d703f923"
+  "hash": "cce6e6d8cfb86597d463127affd866f4739a5c76ba18d091e386cc658204ac7d"
 }

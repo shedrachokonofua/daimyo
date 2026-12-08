@@ -90,6 +90,15 @@ struct FakeInner {
     quota_full: bool,
     /// How many starts quota admission refused.
     quota_refusals: usize,
+    /// Recorded keyed session turns: `(principal_sub, key, on_missing, on_closed)`.
+    session_turns: Vec<(
+        String,
+        String,
+        daimyo_types::session::SessionMissingPolicy,
+        daimyo_types::session::SessionClosedPolicy,
+    )>,
+    /// Keys that `start_session_turn` should treat as missing.
+    missing_session_keys: std::collections::HashSet<String>,
 }
 
 struct FakeTask {
@@ -113,6 +122,8 @@ impl FakeLauncher {
                 canceled: Vec::new(),
                 quota_full: false,
                 quota_refusals: 0,
+                session_turns: Vec::new(),
+                missing_session_keys: std::collections::HashSet::new(),
             }),
         })
     }
@@ -179,6 +190,25 @@ impl FakeLauncher {
     fn quota_refusals(&self) -> usize {
         self.inner.lock().expect("lock").quota_refusals
     }
+
+    fn mark_session_missing(&self, key: &str) {
+        self.inner
+            .lock()
+            .expect("lock")
+            .missing_session_keys
+            .insert(key.to_owned());
+    }
+
+    fn session_turns(
+        &self,
+    ) -> Vec<(
+        String,
+        String,
+        daimyo_types::session::SessionMissingPolicy,
+        daimyo_types::session::SessionClosedPolicy,
+    )> {
+        self.inner.lock().expect("lock").session_turns.clone()
+    }
 }
 
 #[async_trait]
@@ -230,6 +260,45 @@ impl TaskLauncher for FakeLauncher {
             .starts
             .push(format!("{} {}", req.operation, req.idempotency_key));
         Ok(TaskRef { id })
+    }
+
+    async fn start_session_turn(
+        &self,
+        principal: &Principal,
+        req: daimyo_workflow::SessionTurnRequest,
+    ) -> Result<daimyo_workflow::SessionTurnOutcome, Problem> {
+        let mut inner = self.inner.lock().expect("lock");
+        inner.session_turns.push((
+            principal.sub(),
+            req.key.clone(),
+            req.on_missing,
+            req.on_closed,
+        ));
+        if req.on_missing == daimyo_types::session::SessionMissingPolicy::Drop
+            && inner.missing_session_keys.contains(&req.key)
+        {
+            return Ok(daimyo_workflow::SessionTurnOutcome::Dropped {
+                reason: "missing".to_owned(),
+            });
+        }
+        let id = TaskId::generate();
+        let script_key = format!("{}/{}", req.agent, req.operation);
+        let output = inner
+            .scripts
+            .get(&script_key)
+            .cloned()
+            .unwrap_or_else(|| json!({"ok": true}));
+        inner.tasks.insert(
+            id.to_string(),
+            FakeTask {
+                state: TaskState::Succeeded,
+                output,
+            },
+        );
+        inner
+            .starts
+            .push(format!("session:{} {}", req.key, req.idempotency_key));
+        Ok(daimyo_workflow::SessionTurnOutcome::Started(TaskRef { id }))
     }
 
     async fn task_state(&self, task: &TaskId) -> Result<daimyo_workflow::TaskSnapshot, Problem> {
@@ -2947,4 +3016,223 @@ async fn call_steps_execute_mcp_and_http_deterministically_with_zero_agent_tasks
         by_id["file_issue"].output,
         Some(json!({"iid": 101, "state": "opened"}))
     );
+}
+
+#[tokio::test]
+async fn workflow_agent_step_keyed_session_convergence_and_drop() {
+    let fresh = fresh_store().await;
+    let launcher =
+        FakeLauncher::new(&[("inquest-planner/triage", json!({"action": "open_issue"}))]);
+    launcher.mark_session_missing("incident:unknown-alert");
+    let deps = Arc::new(WorkflowDeps {
+        store: fresh.store.share(),
+        tasks: launcher.clone(),
+        replica_id: "r1".to_owned(),
+        secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
+        http: daimyo_workflow::default_call_http_client(),
+    });
+    let mut tx = fresh.store.engine_tx().await.expect("tx");
+    workflows::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        "inquest-triage",
+        &json!({
+            "project": PROJECT,
+            "input": {"schema": {"type": "object"}},
+            "steps": [
+                {
+                    "id": "plan",
+                    "agent": {
+                        "agent": "inquest-planner",
+                        "operation": "triage",
+                        "input": "input",
+                        "session": {
+                            "key": "'incident:' + input.groupKey",
+                            "onMissing": "create",
+                            "onClosed": "recreate"
+                        }
+                    }
+                }
+            ]
+        }),
+        1,
+    )
+    .await
+    .unwrap();
+    workflows::upsert(
+        &mut tx,
+        ORG,
+        PROJECT,
+        "inquest-resolved",
+        &json!({
+            "project": PROJECT,
+            "input": {"schema": {"type": "object"}},
+            "steps": [
+                {
+                    "id": "notify",
+                    "agent": {
+                        "agent": "inquest-planner",
+                        "operation": "triage",
+                        "input": "input",
+                        "session": {
+                            "key": "'incident:' + input.groupKey",
+                            "onMissing": "drop",
+                            "onClosed": "drop"
+                        }
+                    }
+                }
+            ]
+        }),
+        1,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let admission = WorkflowAdmission::new(deps.clone(), Arc::new(BaselineAuthz));
+
+    let r1 = admission
+        .start(
+            &Principal::Service {
+                org: ORG.parse().unwrap(),
+                id: "trigger:daimyo.seven30.ext.grafana.firing".into(),
+            },
+            StartWorkflow {
+                org: ORG.parse().unwrap(),
+                project: PROJECT.parse().unwrap(),
+                workflow: "inquest-triage".into(),
+                input: json!({"groupKey": "oom-1"}),
+                idempotency_key: Some(ulid::Ulid::generate().to_string()),
+                trigger: TriggerInfo::new(
+                    TriggerKind::Trigger,
+                    "trigger:daimyo.seven30.ext.grafana.firing",
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    daimyo_workflow::advance_until_idle(&deps, &r1.id)
+        .await
+        .unwrap();
+
+    let r2 = admission
+        .start(
+            &Principal::Service {
+                org: ORG.parse().unwrap(),
+                id: "trigger:daimyo.seven30.ext.grafana.resolved".into(),
+            },
+            StartWorkflow {
+                org: ORG.parse().unwrap(),
+                project: PROJECT.parse().unwrap(),
+                workflow: "inquest-resolved".into(),
+                input: json!({"groupKey": "unknown-alert"}),
+                idempotency_key: Some(ulid::Ulid::generate().to_string()),
+                trigger: TriggerInfo::new(
+                    TriggerKind::Trigger,
+                    "trigger:daimyo.seven30.ext.grafana.resolved",
+                ),
+            },
+        )
+        .await
+        .unwrap();
+    daimyo_workflow::advance_until_idle(&deps, &r2.id)
+        .await
+        .unwrap();
+
+    let recorded = launcher.session_turns();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0].0, format!("workflow:{PROJECT}/inquest-triage"));
+    assert_eq!(recorded[0].1, "incident:oom-1");
+    assert_eq!(
+        recorded[1].0,
+        format!("workflow:{PROJECT}/inquest-resolved")
+    );
+    assert_eq!(recorded[1].1, "incident:unknown-alert");
+
+    let mut tx = fresh.store.engine_tx().await.unwrap();
+    let run1 = workflow_runs::get(&mut tx, &r1.id).await.unwrap().unwrap();
+    let run2 = workflow_runs::get(&mut tx, &r2.id).await.unwrap().unwrap();
+    assert_eq!(run1.state, WorkflowRunState::Succeeded);
+    assert_eq!(run2.state, WorkflowRunState::Succeeded);
+    let steps2 = workflow_steps::list_by_run(&mut tx, &r2.id).await.unwrap();
+    assert_eq!(steps2.len(), 1);
+    assert_eq!(steps2[0].task_id, None, "dropped step starts zero tasks");
+    assert_eq!(
+        steps2[0].output,
+        Some(json!({"dropped": true, "reason": "missing"}))
+    );
+}
+
+#[tokio::test]
+async fn fire_due_timers_enqueues_session_alarm_delivery() {
+    use chrono::Utc;
+    use daimyo_store::timers;
+
+    let fresh = fresh_store().await;
+    let launcher = FakeLauncher::new(&[]);
+    let deps = Arc::new(WorkflowDeps {
+        store: fresh.store.share(),
+        tasks: launcher,
+        replica_id: "r1".to_owned(),
+        secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
+        http: daimyo_workflow::default_call_http_client(),
+    });
+
+    let sid = daimyo_types::ids::SessionId::generate();
+    let alarm_id = ulid::Ulid::generate().to_string();
+    let mut tx = fresh.store.engine_tx().await.unwrap();
+    daimyo_store::sessions::insert(
+        &mut tx,
+        &daimyo_store::sessions::NewSession {
+            id: sid.clone(),
+            org: ORG.parse().unwrap(),
+            project: PROJECT.parse().unwrap(),
+            agent: "planner".parse().unwrap(),
+            revision: "r-1".parse().unwrap(),
+            turn_operation: "triage".parse().unwrap(),
+            owner: "user:alice".into(),
+            state: daimyo_types::session::SessionState::Cold,
+            idle_ttl_s: 300,
+            max_lifetime_s: 3600,
+            expires_at: Utc::now() + chrono::Duration::hours(1),
+        },
+    )
+    .await
+    .unwrap();
+    timers::insert_with_payload(
+        &mut tx,
+        &alarm_id,
+        ORG,
+        Utc::now() - chrono::Duration::seconds(1),
+        timers::KIND_SESSION_ALARM,
+        sid.as_str(),
+        Some(&json!({
+            "message": "verify post-merge health",
+            "payload": {"goalId": 99}
+        })),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let fired = daimyo_workflow::fire_due_timers(&deps).await.unwrap();
+    assert_eq!(fired, 1);
+
+    let mut tx = fresh.store.engine_tx().await.unwrap();
+    let timer = timers::get(&mut tx, &alarm_id).await.unwrap().unwrap();
+    assert!(timer.fired_at.is_some());
+    let pending = daimyo_store::session_jobs::pending_delivery_ids(&mut tx, &sid)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    let jobs = daimyo_store::session_jobs::list(&mut tx, &sid)
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, daimyo_types::jobs::JobKind::SessionAlarm);
+    let xml = jobs[0].result.as_ref().unwrap()["xml"].as_str().unwrap();
+    assert!(xml.contains("<session_alarm"), "{xml}");
+    assert!(xml.contains("verify post-merge health"), "{xml}");
+    assert!(xml.contains("\"goalId\": 99"), "{xml}");
 }

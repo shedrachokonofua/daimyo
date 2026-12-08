@@ -801,3 +801,197 @@ async fn swarm_mcp_tools_end_to_end() {
     let closed = mcp_call("swarm_close", json!({ "swarmId": swarm_id })).await;
     assert_eq!(closed["state"], "closed");
 }
+
+#[tokio::test]
+async fn stage2_keyed_sessions_swarms_and_alarms_http_roundtrip() {
+    let fx = Fixture::new().await;
+    let user = fx.user_token("shdrch");
+
+    // 1. Keyed session create + reuse + ?state=open&key= filter.
+    let (status, s1) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/sessions"),
+            &user,
+            Some("ks-1"),
+            Some(json!({
+                "operation": OPERATION,
+                "key": "inc:http-1"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "create keyed session: {s1}");
+    assert_eq!(s1["key"], "inc:http-1");
+    let sid = s1["id"].as_str().unwrap().to_owned();
+
+    let (status, s1_again) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/sessions"),
+            &user,
+            Some("ks-2"),
+            Some(json!({
+                "operation": OPERATION,
+                "key": "inc:http-1"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(s1_again["id"], sid, "same active key reuses session");
+
+    let (status, listed) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/sessions?org={ORG}&state=open&key=inc:http-1"),
+            &user,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "list open keyed sessions: {listed}");
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["items"][0]["id"], sid);
+
+    // 2. Durable session alarms: owner & own non-external session workload succeed; external workload 403.
+    let (status, a1) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/sessions/{sid}/alarms"),
+            &user,
+            None,
+            Some(json!({
+                "delaySeconds": 60,
+                "message": "check post-deploy",
+                "payload": {"pr": 48}
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create alarm as owner: {a1}");
+    let alarm_id = a1["id"].as_str().unwrap().to_owned();
+
+    let self_tok = fx
+        .task_issuer
+        .issue(TaskClaims {
+            trust: AgentTrust::default(),
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new(AGENT).unwrap(),
+            workload: Workload::Session(SessionId::new(&sid).unwrap()),
+            revision: RevisionId::new("r-1").unwrap(),
+            operation: OperationName::new(OPERATION).unwrap(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            aud: "daimyo".to_owned(),
+            exp: chrono::Utc::now() + chrono::Duration::hours(1),
+            act: None,
+            swarm: None,
+        })
+        .await
+        .unwrap();
+    let (status, alarms_list) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/sessions/{sid}/alarms"),
+            &self_tok,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list alarms as self workload: {alarms_list}"
+    );
+    assert_eq!(alarms_list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(alarms_list["items"][0]["id"], alarm_id);
+
+    let ext_tok = fx
+        .task_issuer
+        .issue(TaskClaims {
+            trust: AgentTrust::External,
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new(PROJECT).unwrap(),
+            agent: AgentName::new(AGENT).unwrap(),
+            workload: Workload::Session(SessionId::new(&sid).unwrap()),
+            revision: RevisionId::new("r-1").unwrap(),
+            operation: OperationName::new(OPERATION).unwrap(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            aud: "daimyo".to_owned(),
+            exp: chrono::Utc::now() + chrono::Duration::hours(1),
+            act: None,
+            swarm: None,
+        })
+        .await
+        .unwrap();
+    let (status, _) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/sessions/{sid}/alarms"),
+            &ext_tok,
+            None,
+            Some(json!({"delaySeconds": 60, "message": "forbidden"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = fx
+        .json_req(
+            "DELETE",
+            &format!("/v1/sessions/{sid}/alarms/{alarm_id}"),
+            &self_tok,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, alarms_after) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/sessions/{sid}/alarms"),
+            &user,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(alarms_after["items"].as_array().unwrap().is_empty());
+
+    // 3. Keyed swarm create + reuse + ?key= filter.
+    let (status, w1) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            &user,
+            Some("ksw-1"),
+            Some(json!({ "key": "board:inc-1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create keyed swarm: {w1}");
+    assert_eq!(w1["key"], "board:inc-1");
+    let wid = w1["id"].as_str().unwrap().to_owned();
+
+    let (status, w1_again) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            &user,
+            Some("ksw-2"),
+            Some(json!({ "key": "board:inc-1" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(w1_again["id"], wid);
+
+    let (status, listed_swarms) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms?key=board:inc-1"),
+            &user,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed_swarms["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed_swarms["items"][0]["id"], wid);
+}

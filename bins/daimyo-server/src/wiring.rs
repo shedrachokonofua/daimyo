@@ -978,6 +978,75 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
         Ok(daimyo_workflow::TaskRef { id: view.id })
     }
 
+    async fn start_session_turn(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        req: daimyo_workflow::SessionTurnRequest,
+    ) -> Result<daimyo_workflow::SessionTurnOutcome, daimyo_types::problem::Problem> {
+        let sessions = daimyo_engine::session::Sessions::new(self.deps.clone());
+        match sessions
+            .send_to_keyed(
+                principal,
+                &daimyo_engine::session::SendKeyedSession {
+                    org: req.org,
+                    project: req.project,
+                    agent: req.agent,
+                    operation: req.operation,
+                    endpoint: req.endpoint,
+                    key: req.key,
+                    on_missing: req.on_missing,
+                    on_closed: req.on_closed,
+                    idle_ttl: req.idle_ttl,
+                    max_lifetime: req.max_lifetime,
+                    input: req.input,
+                    outcome: None,
+                    idempotency_key: req.idempotency_key,
+                    trigger: req.trigger.kind,
+                    files: Vec::new(),
+                    memory: Vec::new(),
+                    declared_memory: req.memory,
+                },
+            )
+            .await?
+        {
+            daimyo_engine::session::KeyedSessionOutcome::Started(turn) => {
+                Ok(daimyo_workflow::SessionTurnOutcome::Started(
+                    daimyo_workflow::TaskRef { id: turn.task.id },
+                ))
+            }
+            daimyo_engine::session::KeyedSessionOutcome::Dropped { reason } => {
+                Ok(daimyo_workflow::SessionTurnOutcome::Dropped { reason })
+            }
+        }
+    }
+
+    async fn post_swarm_trigger(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        req: daimyo_workflow::SwarmTriggerRequest,
+    ) -> Result<bool, daimyo_types::problem::Problem> {
+        let swarms = daimyo_engine::Swarms::new(self.deps.clone());
+        let posted = swarms
+            .post_to_target(
+                principal,
+                &req.org,
+                &req.project,
+                req.swarm_id.as_ref(),
+                req.swarm_key.as_deref(),
+                &daimyo_engine::swarm::PostSwarmMessage {
+                    to: req.to,
+                    body: req.body,
+                    files: Vec::new(),
+                    correlation_id: None,
+                    metadata: req.metadata,
+                    steer: None,
+                    idempotency_key: req.idempotency_key,
+                },
+            )
+            .await?;
+        Ok(posted.is_some())
+    }
+
     async fn task_state(
         &self,
         task: &daimyo_types::ids::TaskId,

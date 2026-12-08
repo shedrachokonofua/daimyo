@@ -423,6 +423,13 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             endpoint: Some("\"canary\"".to_owned()),
             model: Some("\"moira/frontier\"".to_owned()),
             reasoning_effort: Some("\"high\"".to_owned()),
+            session: Some(daimyo_types::crd::SessionTargetSpec {
+                key: "'incident:' + input.id".to_owned(),
+                on_missing: Some(daimyo_types::session::SessionMissingPolicy::Create),
+                on_closed: Some(daimyo_types::session::SessionClosedPolicy::Recreate),
+                idle_ttl: Some(duration("15m")),
+                max_lifetime: Some(duration("7d")),
+            }),
         }),
         StepKind::Approval(ApprovalStep {
             title: "\"title\"".to_owned(),

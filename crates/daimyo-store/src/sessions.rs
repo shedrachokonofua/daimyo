@@ -77,6 +77,7 @@ macro_rules! session_row {
             swarm_alias: row.swarm_alias,
             swarm_reply_to: row.swarm_reply_to,
             swarm_turn_budget_usd: row.swarm_turn_budget_usd,
+            session_key: row.session_key,
         })
     }};
 }
@@ -160,6 +161,8 @@ pub struct SessionRow {
     pub swarm_reply_to: Option<String>,
     /// Optional per-turn spend cap override (USD) for this swarm member.
     pub swarm_turn_budget_usd: Option<f64>,
+    /// Optional stable lookup key scoped to `(org, project, agent, owner)` (SPEC-0005 Stage 2).
+    pub session_key: Option<String>,
 }
 
 impl SessionRow {
@@ -214,6 +217,10 @@ pub struct SessionFilter<'a> {
     pub forked_from: Option<&'a SessionId>,
     /// Restrict to member sessions of one swarm (SPEC-0005).
     pub swarm: Option<&'a SwarmId>,
+    /// Restrict to sessions with this lookup key (SPEC-0005 Stage 2).
+    pub key: Option<&'a str>,
+    /// Restrict to non-closed (`hot` or `cold`) sessions (SPEC-0005 Stage 2).
+    pub open_only: bool,
     /// Restrict to sessions whose id appears in this set.
     pub ids: Option<&'a [String]>,
     /// Keyset cursor: sessions with a smaller id.
@@ -254,7 +261,7 @@ pub async fn get(conn: &mut PgConnection, id: &SessionId) -> Result<Option<Sessi
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn, parent_session, runtime, \
-                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
          FROM sessions WHERE id = $1",
         id.as_str()
     )
@@ -278,7 +285,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     evict_requested_at, warmed_at, warm_trigger, \
                     lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                     forked_from, forked_at_turn, parent_session, runtime, \
-                    swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
+                    swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
              FROM sessions \
              WHERE ($1::text IS NULL OR org_id = $1) \
                AND ($2::text IS NULL OR agent = $2) \
@@ -286,6 +293,8 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                AND ($4::text IS NULL OR forked_from = $4) \
                AND ($5::text IS NULL OR id < $5) \
                AND ($8::text IS NULL OR swarm_id = $8) \
+               AND ($9::text IS NULL OR session_key = $9) \
+               AND (NOT $10 OR state <> 'closed') \
                AND id = ANY($7::text[]) \
              ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, \
                       CASE WHEN $4::text IS NULL THEN id END DESC, \
@@ -300,6 +309,8 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
         .bind(filter.limit)
         .bind(ids)
         .bind(filter.swarm.map(SwarmId::as_str))
+        .bind(filter.key)
+        .bind(filter.open_only)
         .fetch_all(conn)
         .await?;
         return rows
@@ -342,6 +353,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                     swarm_alias: row.try_get("swarm_alias")?,
                     swarm_reply_to: row.try_get("swarm_reply_to")?,
                     swarm_turn_budget_usd: row.try_get("swarm_turn_budget_usd")?,
+                    session_key: row.try_get("session_key")?,
                 })
             })
             .collect();
@@ -353,7 +365,7 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn, parent_session, runtime, \
-                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
          FROM sessions \
          WHERE ($1::text IS NULL OR org_id = $1) \
            AND ($2::text IS NULL OR agent = $2) \
@@ -361,6 +373,8 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
            AND ($4::text IS NULL OR forked_from = $4) \
            AND ($5::text IS NULL OR id < $5) \
            AND ($7::text IS NULL OR swarm_id = $7) \
+           AND ($8::text IS NULL OR session_key = $8) \
+           AND (NOT $9 OR state <> 'closed') \
          ORDER BY CASE WHEN $4::text IS NULL THEN 0 ELSE 1 END, \
                   CASE WHEN $4::text IS NULL THEN id END DESC, \
                   created_at ASC, id ASC \
@@ -371,7 +385,9 @@ pub async fn list(conn: &mut PgConnection, filter: &SessionFilter<'_>) -> Result
         filter.forked_from.map(SessionId::as_str),
         filter.cursor,
         filter.limit,
-        filter.swarm.map(SwarmId::as_str)
+        filter.swarm.map(SwarmId::as_str),
+        filter.key,
+        filter.open_only
     )
     .fetch_all(conn)
     .await?;
@@ -896,7 +912,7 @@ pub async fn claim_hot(
                    evict_requested_at, warmed_at, warm_trigger, \
                    lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                    forked_from, forked_at_turn, parent_session, runtime, \
-                   swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd",
+                   swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key",
         owner,
         expires_at,
         limit,
@@ -923,7 +939,7 @@ pub async fn expired_idle(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn, parent_session, runtime, \
-                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
          FROM sessions \
          WHERE state = 'hot' AND evict_requested_at IS NULL AND idle_ttl_s > 0 \
            AND last_activity_at + make_interval(secs => idle_ttl_s) < $1 \
@@ -1046,7 +1062,7 @@ pub async fn pick_eviction_victim(
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn, parent_session, runtime, \
-                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
          FROM sessions \
          WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL \
            AND ($2::text IS NULL OR id <> $2) \
@@ -1092,7 +1108,7 @@ pub async fn pick_eviction_victim_runtime(
                 evict_requested_at, warmed_at, warm_trigger, \
                 lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
                 forked_from, forked_at_turn, parent_session, runtime, \
-                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
          FROM sessions \
          WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL \
            AND ($3::text IS NULL OR id <> $3) \
@@ -1689,4 +1705,107 @@ pub async fn set_swarm(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Advisory lock class serializing keyed session create/lookup (`b"skey"`).
+const SESSION_KEY_LOCK_CLASS: i32 = 0x736b_6579;
+
+/// Serializes keyed session lookup/create/recreate for one `(org, project, agent, owner, key)`
+/// scope until the caller's transaction ends (SPEC-0005 Stage 2).
+pub async fn lock_key_scope(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    owner: &str,
+    key: &str,
+) -> Result<()> {
+    let scope = format!(
+        "{}/{}/{}/{owner}/{key}",
+        org.as_str(),
+        project.as_str(),
+        agent.as_str()
+    );
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(SESSION_KEY_LOCK_CLASS)
+        .bind(scope)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Sets the optional lookup key on a newly inserted session (SPEC-0005 Stage 2).
+pub async fn set_key(conn: &mut PgConnection, id: &SessionId, key: &str) -> Result<()> {
+    sqlx::query!(
+        "UPDATE sessions SET session_key = $2, updated_at = now() WHERE id = $1",
+        id.as_str(),
+        key
+    )
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Finds the active (non-closed) session for `(org, project, agent, owner, key)`.
+pub async fn find_by_key_active(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    owner: &str,
+    key: &str,
+) -> Result<Option<SessionRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
+         FROM sessions \
+         WHERE org_id = $1 AND project = $2 AND agent = $3 AND owner = $4 \
+           AND session_key = $5 AND state <> 'closed' \
+         LIMIT 1",
+        org.as_str(),
+        project.as_str(),
+        agent.as_str(),
+        owner,
+        key
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| session_row!(row)).transpose()
+}
+
+/// Finds the most recent session (open or closed) for `(org, project, agent, owner, key)`.
+pub async fn find_by_key_latest(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    agent: &AgentName,
+    owner: &str,
+    key: &str,
+) -> Result<Option<SessionRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, \
+                idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, \
+                snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, \
+                evict_requested_at, warmed_at, warm_trigger, \
+                lease_owner, lease_expires_at, created_at, updated_at, ended_at, \
+                forked_from, forked_at_turn, parent_session, runtime, \
+                swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key \
+         FROM sessions \
+         WHERE org_id = $1 AND project = $2 AND agent = $3 AND owner = $4 \
+           AND session_key = $5 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+        org.as_str(),
+        project.as_str(),
+        agent.as_str(),
+        owner,
+        key
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| session_row!(row)).transpose()
 }

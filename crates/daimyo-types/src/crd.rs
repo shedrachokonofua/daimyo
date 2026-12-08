@@ -1269,7 +1269,42 @@ where
         ))),
     }
 }
-/// A trigger starting tasks from NATS events (§6.1).
+/// Addresses a keyed session from a trigger or workflow `agent` step (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTargetSpec {
+    /// CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+    pub key: String,
+    /// Policy when no session exists for `key` (`create` default, or `drop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_missing: Option<crate::session::SessionMissingPolicy>,
+    /// Policy when the latest session for `key` is `closed` (`recreate` default, `drop`, or `reject`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_closed: Option<crate::session::SessionClosedPolicy>,
+    /// Optional idle TTL override when creating a new session for `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl: Option<Duration>,
+    /// Optional maximum lifetime override when creating a new session for `key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime: Option<Duration>,
+}
+
+/// Addresses a standing or keyed runtime swarm from an `Agent` trigger (SPEC-0005 Stage 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmTriggerTarget {
+    /// CEL expression producing a standing swarm id (mutually exclusive with `key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// CEL expression producing a keyed swarm's `key` (mutually exclusive with `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Recipient aliases (`["owner"]`, `[alias...]`, or `[]` for log-only).
+    #[serde(default)]
+    pub to: Vec<String>,
+}
+
+/// A trigger starting tasks (or waking a keyed session/swarm) from NATS events (§6.1, SPEC-0005).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TriggerSpec {
     /// NATS subject to listen on.
@@ -1287,6 +1322,12 @@ pub struct TriggerSpec {
     /// trigger names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<crate::memory::MemoryMount>,
+    /// Route matching events into a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionTargetSpec>,
+    /// Route matching events into a standing or keyed runtime swarm (SPEC-0005 Stage 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmTriggerTarget>,
 }
 
 /// Which revision an endpoint routes to (§6.1).
@@ -4063,6 +4104,9 @@ impl StepKind {
                 if let Some(effort) = &step.reasoning_effort {
                     out.push((format!("{path}.agent.reasoningEffort"), effort.as_str()));
                 }
+                if let Some(session) = &step.session {
+                    out.push((format!("{path}.agent.session.key"), session.key.as_str()));
+                }
             }
             Self::Approval(_) => {}
             Self::WaitEvent(step) => {
@@ -4293,6 +4337,9 @@ pub struct AgentStep {
     /// step names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory: Vec<crate::memory::MemoryMount>,
+    /// Send this step as a turn on a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionTargetSpec>,
 }
 
 /// A `approval` step (§11.1, §11.4).

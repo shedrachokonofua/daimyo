@@ -53,6 +53,8 @@ pub struct SwarmRow {
     pub updated_at: DateTime<Utc>,
     /// When the swarm reached `closed`.
     pub ended_at: Option<DateTime<Utc>>,
+    /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
+    pub swarm_key: Option<String>,
 }
 
 impl SwarmRow {
@@ -95,6 +97,7 @@ macro_rules! swarm_row {
             created_at: row.created_at,
             updated_at: row.updated_at,
             ended_at: row.ended_at,
+            swarm_key: row.swarm_key,
         })
     }};
 }
@@ -128,6 +131,8 @@ pub struct NewSwarm {
     pub approvers: Vec<String>,
     /// Opaque JSONB metadata object.
     pub metadata: Value,
+    /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
+    pub swarm_key: Option<String>,
 }
 
 /// Filters for [`list`].
@@ -139,6 +144,8 @@ pub struct SwarmFilter<'a> {
     pub project: Option<&'a ProjectName>,
     /// Restrict to one state.
     pub state: Option<SwarmState>,
+    /// Restrict to swarms with this lookup key (SPEC-0005 Stage 2).
+    pub key: Option<&'a str>,
     /// Keyset cursor: swarms with a smaller id.
     pub cursor: Option<&'a str>,
     /// Maximum number of rows.
@@ -260,8 +267,8 @@ pub async fn insert(conn: &mut PgConnection, swarm: &NewSwarm) -> Result<()> {
     sqlx::query!(
         "INSERT INTO swarms (id, org_id, project, owner, state, ttl_s, expires_at, \
          budget_usd, member_turn_budget_usd, max_hops, max_members, max_concurrent_sessions, \
-         approvers, metadata) \
-         VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+         approvers, metadata, swarm_key) \
+         VALUES ($1, $2, $3, $4, 'open', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         swarm.id.as_str(),
         swarm.org.as_str(),
         swarm.project.as_str(),
@@ -275,6 +282,7 @@ pub async fn insert(conn: &mut PgConnection, swarm: &NewSwarm) -> Result<()> {
         swarm.max_concurrent_sessions,
         &swarm.approvers,
         swarm.metadata,
+        swarm.swarm_key.as_deref(),
     )
     .execute(conn)
     .await?;
@@ -287,7 +295,7 @@ pub async fn get(conn: &mut PgConnection, id: &SwarmId) -> Result<Option<SwarmRo
         "SELECT id, org_id, project, owner, state, ttl_s, expires_at, \
                 budget_usd, member_turn_budget_usd, settled_spend_usd, \
                 max_hops, max_members, max_concurrent_sessions, approvers, \
-                metadata, seq, created_at, updated_at, ended_at \
+                metadata, seq, created_at, updated_at, ended_at, swarm_key \
          FROM swarms WHERE id = $1",
         id.as_str()
     )
@@ -302,7 +310,7 @@ pub async fn lock(conn: &mut PgConnection, id: &SwarmId) -> Result<Option<SwarmR
         "SELECT id, org_id, project, owner, state, ttl_s, expires_at, \
                 budget_usd, member_turn_budget_usd, settled_spend_usd, \
                 max_hops, max_members, max_concurrent_sessions, approvers, \
-                metadata, seq, created_at, updated_at, ended_at \
+                metadata, seq, created_at, updated_at, ended_at, swarm_key \
          FROM swarms WHERE id = $1 FOR UPDATE",
         id.as_str()
     )
@@ -317,18 +325,20 @@ pub async fn list(conn: &mut PgConnection, filter: &SwarmFilter<'_>) -> Result<V
         "SELECT id, org_id, project, owner, state, ttl_s, expires_at, \
                 budget_usd, member_turn_budget_usd, settled_spend_usd, \
                 max_hops, max_members, max_concurrent_sessions, approvers, \
-                metadata, seq, created_at, updated_at, ended_at \
+                metadata, seq, created_at, updated_at, ended_at, swarm_key \
          FROM swarms \
          WHERE ($1::text IS NULL OR org_id = $1) \
            AND ($2::text IS NULL OR project = $2) \
            AND ($3::text IS NULL OR state = $3) \
            AND ($4::text IS NULL OR id < $4) \
+           AND ($6::text IS NULL OR swarm_key = $6) \
          ORDER BY id DESC LIMIT $5",
         filter.org.map(OrgName::as_str),
         filter.project.map(ProjectName::as_str),
         filter.state.map(|s| s.as_str()),
         filter.cursor,
         filter.limit,
+        filter.key,
     )
     .fetch_all(conn)
     .await?;
@@ -364,7 +374,7 @@ pub async fn expired_open(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
         "SELECT id, org_id, project, owner, state, ttl_s, expires_at, \
                 budget_usd, member_turn_budget_usd, settled_spend_usd, \
                 max_hops, max_members, max_concurrent_sessions, approvers, \
-                metadata, seq, created_at, updated_at, ended_at \
+                metadata, seq, created_at, updated_at, ended_at, swarm_key \
          FROM swarms \
          WHERE state = 'open' AND expires_at <= $1 \
          ORDER BY expires_at ASC LIMIT 64",
@@ -373,6 +383,107 @@ pub async fn expired_open(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
     .fetch_all(conn)
     .await?;
     rows.into_iter().map(|row| swarm_row!(row)).collect()
+}
+
+/// Advisory lock class serializing keyed swarm create/lookup (`b"wkey"`).
+const SWARM_KEY_LOCK_CLASS: i32 = 0x776b_6579;
+
+/// Serializes keyed swarm lookup/create/recreate for one `(org, project, owner, key)`
+/// scope until the caller's transaction ends (SPEC-0005 Stage 2).
+pub async fn lock_key_scope(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    owner: &str,
+    key: &str,
+) -> Result<()> {
+    let scope = format!("{}/{}/{owner}/{key}", org.as_str(), project.as_str());
+    sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext($2))")
+        .bind(SWARM_KEY_LOCK_CLASS)
+        .bind(scope)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Finds the active (non-closed) swarm for `(org, project, owner, key)`.
+pub async fn find_by_key_active(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    owner: &str,
+    key: &str,
+) -> Result<Option<SwarmRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, owner, state, ttl_s, expires_at, \
+                budget_usd, member_turn_budget_usd, settled_spend_usd, \
+                max_hops, max_members, max_concurrent_sessions, approvers, \
+                metadata, seq, created_at, updated_at, ended_at, swarm_key \
+         FROM swarms \
+         WHERE org_id = $1 AND project = $2 AND owner = $3 \
+           AND swarm_key = $4 AND state <> 'closed' \
+         LIMIT 1",
+        org.as_str(),
+        project.as_str(),
+        owner,
+        key
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| swarm_row!(row)).transpose()
+}
+
+/// Finds the active (non-closed) swarm for `(org, project, key)` across any owner
+/// (used by triggers that look up a keyed swarm in the same org/project).
+pub async fn find_by_key_active_in_project(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    key: &str,
+) -> Result<Option<SwarmRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, owner, state, ttl_s, expires_at, \
+                budget_usd, member_turn_budget_usd, settled_spend_usd, \
+                max_hops, max_members, max_concurrent_sessions, approvers, \
+                metadata, seq, created_at, updated_at, ended_at, swarm_key \
+         FROM swarms \
+         WHERE org_id = $1 AND project = $2 \
+           AND swarm_key = $3 AND state <> 'closed' \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+        org.as_str(),
+        project.as_str(),
+        key
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| swarm_row!(row)).transpose()
+}
+
+/// Finds the most recent swarm (open, closing, or closed) for `(org, project, owner, key)`.
+pub async fn find_by_key_latest(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    owner: &str,
+    key: &str,
+) -> Result<Option<SwarmRow>> {
+    let row = sqlx::query!(
+        "SELECT id, org_id, project, owner, state, ttl_s, expires_at, \
+                budget_usd, member_turn_budget_usd, settled_spend_usd, \
+                max_hops, max_members, max_concurrent_sessions, approvers, \
+                metadata, seq, created_at, updated_at, ended_at, swarm_key \
+         FROM swarms \
+         WHERE org_id = $1 AND project = $2 AND owner = $3 \
+           AND swarm_key = $4 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+        org.as_str(),
+        project.as_str(),
+        owner,
+        key
+    )
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| swarm_row!(row)).transpose()
 }
 
 /// Sum of reserved spend across all active (non-terminal) turns in `swarm`.

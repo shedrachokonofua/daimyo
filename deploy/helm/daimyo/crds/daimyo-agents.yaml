@@ -1096,7 +1096,7 @@ spec:
                 default: []
                 description: Event triggers.
                 items:
-                  description: A trigger starting tasks from NATS events (§6.1).
+                  description: A trigger starting tasks (or waking a keyed session/swarm) from NATS events (§6.1, SPEC-0005).
                   properties:
                     filter:
                       description: CEL filter deciding whether to start a task.
@@ -1155,9 +1155,67 @@ spec:
                       description: Operation to run.
                       pattern: ^[a-z][a-z0-9-]{0,62}$
                       type: string
+                    session:
+                      description: Route matching events into a keyed session instead of a one-shot task (SPEC-0005 Stage 2).
+                      nullable: true
+                      properties:
+                        idleTtl:
+                          description: Optional idle TTL override when creating a new session for `key`.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        key:
+                          description: CEL expression computing the stable session lookup key (e.g. `"incident:" + event.data.groupKey`).
+                          type: string
+                        maxLifetime:
+                          description: Optional maximum lifetime override when creating a new session for `key`.
+                          nullable: true
+                          pattern: ^[0-9]+(s|m|h|d)$
+                          type: string
+                        onClosed:
+                          description: |-
+                            What to do when a keyed session or keyed swarm already exists for `key` but
+                            its latest row is `closed` (or expired) (SPEC-0005 Stage 2).
+                          enum:
+                          - recreate
+                          - drop
+                          - reject
+                          nullable: true
+                          type: string
+                        onMissing:
+                          description: |-
+                            What to do when a keyed-session trigger or workflow step targets a key with
+                            no existing session (SPEC-0005 Stage 2).
+                          enum:
+                          - create
+                          - drop
+                          nullable: true
+                          type: string
+                      required:
+                      - key
+                      type: object
                     subject:
                       description: NATS subject to listen on.
                       type: string
+                    swarm:
+                      description: Route matching events into a standing or keyed runtime swarm (SPEC-0005 Stage 2).
+                      nullable: true
+                      properties:
+                        id:
+                          description: CEL expression producing a standing swarm id (mutually exclusive with `key`).
+                          nullable: true
+                          type: string
+                        key:
+                          description: CEL expression producing a keyed swarm's `key` (mutually exclusive with `id`).
+                          nullable: true
+                          type: string
+                        to:
+                          default: []
+                          description: Recipient aliases (`["owner"]`, `[alias...]`, or `[]` for log-only).
+                          items:
+                            type: string
+                          type: array
+                      type: object
                   required:
                   - operation
                   - subject

@@ -123,13 +123,19 @@ At turn admission for any task with `swarm_id IS NOT NULL`:
 5. Record `tasks.swarm_reserved_usd = effective` and clamp the turn's LiteLLM virtual key `budgetUsd` to `effective`.
 6. On terminal task settlement, atomically add settled spend to `swarms.settled_spend_usd` (and the nonterminal reservation automatically drops out).
 
-## 6. Stage 2 — Addressable Sessions & Workflow Integration (Post-Stage 1)
+## 6. Stage 2 — Addressable Sessions, Workflow Integration & Durable Alarms (Implemented)
 
-Tracked here as normative direction for Stage 2 after Stage 1 runs in production:
-- Optional `key` on `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` (and `POST .../swarms`), scoped to `(org, project, agent, owner, key)`, unifying REST/MCP with `a2a_contexts`, with `onMissing: create | drop` and `onClosed: recreate | drop | reject` + `?key=` / `?state=open` filters.
-- Workflow step targeting a keyed `Session` (`key: <CEL>`, `outputSchema`) or bounded keyed `Swarm`, keeping deterministic CEL write gates in the Workflow.
-- Multiple converging triggers (`firing`, `resolved`, `goal.landed`) routing to one `(agent, owner, key)` reusing `0075`–`0076` trigger key + batch tables.
-- `session_alarm` timer kind on Postgres `timers` (sidecar `daimyo` MCP).
-- `session: "new" | "<key>"` + optional `notify: false` on `<agent>_<operation>` tools.
-- `workflow_run` engine-owned background `JobKind` + wiring 0-LLM `call.rs` into `ScriptCall`.
-- `daimyoctl swarm`, Orion swarm UI, optional `:pause`/`:resume`, and no-dream scratch `MemoryStore` once SPEC-0004 §10 lands.
+- **Keyed Sessions & Keyed Swarms (`0080_keyed_sessions_and_alarms.sql`):**
+  - Optional `key` (`sessions.session_key`, `swarms.swarm_key`) and `onClosed` (`recreate` default | `drop` | `reject`) on `POST /v1/orgs/{org}/projects/{project}/agents/{agent}/sessions` and `POST /v1/orgs/{org}/projects/{project}/swarms`, plus MCP `session_create` / `swarm_create`.
+  - Unique active key scoped to `(org_id, project, agent, owner, session_key)` for sessions and `(org_id, project, owner, swarm_key)` for swarms (`WHERE state <> 'closed'`), serialized by transaction-scoped advisory locks (`sessions::lock_key_scope`, `swarms::lock_key_scope`).
+  - `?key=` filter on `GET /v1/sessions` and `GET /v1/orgs/{org}/projects/{project}/swarms`, plus `?state=open` (`hot | cold`) on `GET /v1/sessions` and MCP `sessions_list`.
+- **Workflow `AgentStep.session` & Converging Multi-Trigger Routing:**
+  - `SessionTargetSpec` (`{ key: <CEL>, onMissing?: create|drop, onClosed?: recreate|drop|reject, idleTtl?, maxLifetime? }`) supported on both `WorkflowStep::Agent` (`agent.session`) and `AgentSpec.triggers[].session`.
+  - `SwarmTriggerTarget` (`{ id?: <CEL>, key?: <CEL>, to: [alias…] }`) supported on `AgentSpec.triggers[].swarm`.
+  - Converging deterministic owners: separate triggers targeting the same keyed session normalize owner to `trigger:{project}/{agent}` (for `AgentSpec.triggers`) or `workflow:{project}/{workflow}` (for trigger-started `Workflow` runs) so firing, resolved, and follow-up events share the same session while `onMissing: drop` / `onClosed: drop` burn zero LLM tokens.
+  - Added `swarm-triggers-{org}` JetStream consumer (`daimyo.{org}.swarms.>`) on `TASKS-<org>` so triggers can match swarm events and filter on verified `event.data.authorKind == "user"`.
+- **Durable `session_alarm` Timers (`timers.kind = 'session_alarm'`):**
+  - REST routes: `POST /v1/sessions/{id}/alarms`, `GET /v1/sessions/{id}/alarms`, `DELETE /v1/sessions/{id}/alarms/{alarm_id}` (callable by session owner or the session's own non-external workload token; 5s..=30d; max 32 open alarms per session; automatically canceled on session close).
+  - Built-in workload MCP tools `session_alarm_set`, `session_alarm_list`, `session_alarm_cancel` wired into both `daimyo-sidecar` (`/daimyo/mcp`) and `daimyo-molecule` (`mcp__daimyo__session_alarm_*`) when `grants.sessionAlarms == true` (non-external session workloads only).
+  - `WorkflowEngine::fire_due_timers` enqueues `JobKind::SessionAlarm` onto `session_job_deliveries` wrapped in `<session_alarm ...>` XML and wakes cold/hot sessions; `wake_cold` and `supervise.rs` now deliver non-native engine wakes (`SwarmMessage`, `SwarmItem`, `SessionAlarm`) even when native `backgroundJobs` is not opted in.
+- **Deferred post-Stage 2 follow-ups:** `session: "new" | "<key>"` on `<agent>_<operation>` tools, `workflow_run` background `JobKind`, `daimyoctl swarm` CLI, Orion swarm UI, and no-dream scratch `MemoryStore` once SPEC-0004 §10 lands.

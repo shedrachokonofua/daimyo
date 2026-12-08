@@ -466,7 +466,10 @@ fn render_completions_notice(completions: &[JobDelivery]) -> String {
 /// without pointing at the native `jobs output` tool.
 fn rendered_completion(delivery: &JobDelivery, budget: usize) -> String {
     let job = &delivery.job;
-    if matches!(job.kind, JobKind::SwarmMessage | JobKind::SwarmItem) {
+    if matches!(
+        job.kind,
+        JobKind::SwarmMessage | JobKind::SwarmItem | JobKind::SessionAlarm
+    ) {
         if let Some(xml) = job
             .result
             .as_ref()

@@ -115,6 +115,8 @@ impl Sessions {
             outcome: None,
             idempotency_key: String::new(),
             trigger: TriggerKind::Api,
+            key: None,
+            on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
         };
         let revision = super::resolve(&mut tx, &create, "stable").await?;
         let compiled = super::load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
