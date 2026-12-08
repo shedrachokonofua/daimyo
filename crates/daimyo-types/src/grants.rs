@@ -186,6 +186,11 @@ pub struct JournalSink {
         deserialize_with = "crate::contract::one_or_many"
     )]
     pub resume_guard: Vec<crate::contract::InterruptedToolCall>,
+    /// When true, only event segments (`events-*.jsonl`) are flushed to S3 and
+    /// `/workspace` is NOT scanned or archived into tar.zst journal objects
+    /// (used when `/workspace` lives on a durable block PVC with CSI snapshots).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub event_only: bool,
 }
 
 /// Existing grant Secret used as a Kubernetes TokenRequest lifetime bound.

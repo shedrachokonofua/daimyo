@@ -156,6 +156,8 @@ fn kind_of(request: &Request<Body>) -> &'static str {
     match request.uri().path().trim_end_matches('/') {
         path if path.ends_with("/secrets") => "Secret",
         path if path.ends_with("/configmaps") => "ConfigMap",
+        path if path.ends_with("/persistentvolumeclaims") => "PersistentVolumeClaim",
+        path if path.ends_with("/volumesnapshots") => "VolumeSnapshot",
         _ => "Pod",
     }
 }
@@ -875,22 +877,53 @@ fn the_tasks_role_grants_each_secret_verb_the_backend_uses() {
 /// a server that crashed) before any handle was recorded.
 #[tokio::test]
 async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
-    let objects = manifest::task_objects(&spec(), &config());
+    let spec = spec();
+    let objects = manifest::task_objects(&spec, &config());
+    let pvc_name = crate::workspace_pvc_name(&spec.target.workload);
+    let snap_name = crate::workspace_snapshot_name(&spec.target.workload, "cold-1");
+    let pvc = manifest::workspace_pvc(
+        "seven30-tasks",
+        &spec.target,
+        &pvc_name,
+        "ceph-rbd",
+        "20Gi",
+        None,
+    );
+    let snap = manifest::workspace_snapshot(
+        "seven30-tasks",
+        &spec.target,
+        &pvc_name,
+        &snap_name,
+        "ceph-rbd-snapshot",
+    );
     let mut failed = pending_pod();
     failed.status = Some(k8s_openapi::api::core::v1::PodStatus {
         phase: Some("Failed".to_owned()),
         ..Default::default()
     });
-    let list = |kind: &str, item: serde_json::Value| {
-        json!({"kind": kind, "apiVersion": "v1", "metadata": {}, "items": [item]}).to_string()
+    let list = |api_version: &str, kind: &str, item: serde_json::Value| {
+        json!({"kind": kind, "apiVersion": api_version, "metadata": {}, "items": [item]}).to_string()
     };
     let (client, mut seen) = recording(vec![
-        Step::Body(StatusCode::OK, list("PodList", json!(failed))),
-        Step::Body(StatusCode::OK, list("SecretList", json!(objects.secret))),
+        Step::Body(StatusCode::OK, list("v1", "PodList", json!(failed))),
         Step::Body(
             StatusCode::OK,
-            list("ConfigMapList", json!(objects.config_map)),
+            list("v1", "SecretList", json!(objects.secret)),
         ),
+        Step::Body(
+            StatusCode::OK,
+            list("v1", "ConfigMapList", json!(objects.config_map)),
+        ),
+        Step::Body(
+            StatusCode::OK,
+            list("v1", "PersistentVolumeClaimList", json!(pvc)),
+        ),
+        Step::Body(
+            StatusCode::OK,
+            list("snapshot.storage.k8s.io/v1", "VolumeSnapshotList", json!(snap)),
+        ),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
         Step::Body(StatusCode::OK, status("Success", 200)),
         Step::Body(StatusCode::OK, status("Success", 200)),
         Step::Body(StatusCode::OK, status("Success", 200)),
@@ -907,6 +940,8 @@ async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
         object(crate::TaskObjectKind::Pod, name.clone()),
         object(crate::TaskObjectKind::Secret, format!("{name}-grants")),
         object(crate::TaskObjectKind::ConfigMap, format!("{name}-config")),
+        object(crate::TaskObjectKind::PersistentVolumeClaim, pvc_name.clone()),
+        object(crate::TaskObjectKind::VolumeSnapshot, snap_name.clone()),
     ];
     assert_eq!(found, expected);
     for object in &found {
@@ -915,25 +950,42 @@ async fn labelled_task_objects_are_listed_and_deleted_without_a_handle() {
             .await
             .unwrap();
     }
-    let seen = paths(&mut seen, 6).await;
-    for (index, kind) in ["pods", "secrets", "configmaps"].into_iter().enumerate() {
+    let seen = paths(&mut seen, 10).await;
+    for (index, kind) in [
+        "pods",
+        "secrets",
+        "configmaps",
+        "persistentvolumeclaims",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
             seen[index].starts_with(&format!("GET /api/v1/namespaces/seven30-tasks/{kind}?"))
                 && seen[index].contains("labelSelector=daimyo.shdr.ch"),
             "{seen:?}"
         );
     }
+    assert!(
+        seen[4].starts_with(
+            "GET /apis/snapshot.storage.k8s.io/v1/namespaces/seven30-tasks/volumesnapshots?"
+        ) && seen[4].contains("labelSelector=daimyo.shdr.ch"),
+        "{seen:?}"
+    );
     for (index, path) in [
-        format!("pods/{name}"),
-        format!("secrets/{name}-grants"),
-        format!("configmaps/{name}-config"),
+        format!("/api/v1/namespaces/seven30-tasks/pods/{name}?"),
+        format!("/api/v1/namespaces/seven30-tasks/secrets/{name}-grants?"),
+        format!("/api/v1/namespaces/seven30-tasks/configmaps/{name}-config?"),
+        format!("/api/v1/namespaces/seven30-tasks/persistentvolumeclaims/{pvc_name}?"),
+        format!(
+            "/apis/snapshot.storage.k8s.io/v1/namespaces/seven30-tasks/volumesnapshots/{snap_name}?"
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         assert!(
-            seen[3 + index]
-                .starts_with(&format!("DELETE /api/v1/namespaces/seven30-tasks/{path}?")),
+            seen[5 + index].starts_with(&format!("DELETE {path}")),
             "{seen:?}"
         );
     }
@@ -966,6 +1018,8 @@ async fn a_forbidden_kind_is_skipped_and_the_listable_ones_are_reaped() {
         Step::Body(StatusCode::OK, list("PodList", json!([failed]))),
         Step::Body(StatusCode::FORBIDDEN, status("Forbidden", 403)),
         Step::Body(StatusCode::OK, list("ConfigMapList", json!([]))),
+        Step::Body(StatusCode::FORBIDDEN, status("Forbidden", 403)),
+        Step::Body(StatusCode::NOT_FOUND, status("NotFound", 404)),
         Step::Body(StatusCode::OK, status("Success", 200)),
     ]);
     let backend = KataPodBackend::new(client, config());
@@ -983,9 +1037,9 @@ async fn a_forbidden_kind_is_skipped_and_the_listable_ones_are_reaped() {
         .delete_task_object("seven30-tasks", &found[0])
         .await
         .unwrap();
-    let seen = paths(&mut seen, 4).await;
+    let seen = paths(&mut seen, 6).await;
     assert!(
-        seen[3].starts_with(&format!(
+        seen[5].starts_with(&format!(
             "DELETE /api/v1/namespaces/seven30-tasks/pods/{name}?"
         )),
         "{seen:?}"
@@ -1013,4 +1067,77 @@ async fn a_failed_start_whose_cleanup_fails_is_not_retried_as_capacity() {
         "{error}"
     );
     assert_eq!(paths(&mut seen, 4).await.len(), 4);
+}
+
+#[tokio::test]
+async fn workspace_pvc_and_volume_snapshot_lifecycle_hits_expected_k8s_apis() {
+    let spec = spec();
+    let claim = crate::workspace_pvc_name(&spec.target.workload);
+    let snap = crate::workspace_snapshot_name(&spec.target.workload, "cold-1");
+    let ready_snap = json!({
+        "apiVersion": "snapshot.storage.k8s.io/v1",
+        "kind": "VolumeSnapshot",
+        "metadata": { "name": snap, "namespace": "seven30-tasks" },
+        "status": { "readyToUse": true }
+    })
+    .to_string();
+    let (client, mut seen) = recording(vec![
+        not_found(),
+        Step::EchoCreated,
+        Step::EchoCreated,
+        Step::Body(StatusCode::OK, ready_snap),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+        Step::Body(StatusCode::OK, status("Success", 200)),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    backend
+        .ensure_workspace_pvc(
+            "seven30-tasks",
+            &spec.target,
+            &claim,
+            "ceph-rbd",
+            "20Gi",
+            None,
+        )
+        .await
+        .unwrap();
+    backend
+        .snapshot_workspace_pvc(
+            "seven30-tasks",
+            &spec.target,
+            &claim,
+            &snap,
+            "ceph-rbd-snapshot",
+            true,
+        )
+        .await
+        .unwrap();
+    backend
+        .delete_workspace_pvc("seven30-tasks", &claim)
+        .await
+        .unwrap();
+    backend
+        .delete_workspace_snapshot("seven30-tasks", &snap)
+        .await
+        .unwrap();
+
+    let seen = paths(&mut seen, 6).await;
+    assert!(seen[0].starts_with(&format!(
+        "GET /api/v1/namespaces/seven30-tasks/persistentvolumeclaims/{claim}"
+    )));
+    assert!(seen[1].starts_with(
+        "POST /api/v1/namespaces/seven30-tasks/persistentvolumeclaims?"
+    ));
+    assert!(seen[2].starts_with(
+        "POST /apis/snapshot.storage.k8s.io/v1/namespaces/seven30-tasks/volumesnapshots?"
+    ));
+    assert!(seen[3].starts_with(&format!(
+        "GET /apis/snapshot.storage.k8s.io/v1/namespaces/seven30-tasks/volumesnapshots/{snap}"
+    )));
+    assert!(seen[4].starts_with(&format!(
+        "DELETE /api/v1/namespaces/seven30-tasks/persistentvolumeclaims/{claim}?"
+    )));
+    assert!(seen[5].starts_with(&format!(
+        "DELETE /apis/snapshot.storage.k8s.io/v1/namespaces/seven30-tasks/volumesnapshots/{snap}?"
+    )));
 }

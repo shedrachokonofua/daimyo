@@ -58,10 +58,15 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), LaunchError> {
         let mut objects = self.task_objects(namespace).await?;
         objects.sort_by_key(|object| object.kind);
-        for object in objects
-            .iter()
-            .filter(|object| object.task == workload.as_str())
-        {
+        // Never remove persistent workspace PVCs or VolumeSnapshots during an
+        // unrecorded pod retry; those live across cold/hot cycles until close.
+        for object in objects.iter().filter(|object| {
+            object.task == workload.as_str()
+                && matches!(
+                    object.kind,
+                    TaskObjectKind::Pod | TaskObjectKind::Secret | TaskObjectKind::ConfigMap
+                )
+        }) {
             self.delete_task_object(namespace, object).await?;
         }
         Ok(())
@@ -158,6 +163,58 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), LaunchError> {
         Ok(())
     }
+
+    /// Whether this backend supports persistent block workspace PVCs and CSI
+    /// `VolumeSnapshot` thin clones for Pod sessions.
+    fn supports_workspace_pvc(&self) -> bool {
+        false
+    }
+
+    /// Creates `pvc` in `namespace` if it does not already exist, optionally
+    /// thin-cloning from `from_snapshot`.
+    async fn ensure_workspace_pvc(
+        &self,
+        _namespace: &str,
+        _target: &crate::LaunchTarget,
+        _pvc: &str,
+        _storage_class: &str,
+        _size: &str,
+        _from_snapshot: Option<&str>,
+    ) -> Result<(), LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend does not support workspace PVCs".to_owned(),
+        ))
+    }
+
+    /// Creates a CSI `VolumeSnapshot` of `pvc` named `snapshot_name`,
+    /// optionally waiting until `status.readyToUse == true`.
+    async fn snapshot_workspace_pvc(
+        &self,
+        _namespace: &str,
+        _target: &crate::LaunchTarget,
+        _pvc: &str,
+        _snapshot_name: &str,
+        _snapshot_class: &str,
+        _wait_ready: bool,
+    ) -> Result<(), LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend does not support workspace VolumeSnapshots".to_owned(),
+        ))
+    }
+
+    /// Deletes a persistent workspace PVC in `namespace`; missing is success.
+    async fn delete_workspace_pvc(&self, _namespace: &str, _pvc: &str) -> Result<(), LaunchError> {
+        Ok(())
+    }
+
+    /// Deletes a workspace `VolumeSnapshot` in `namespace`; missing is success.
+    async fn delete_workspace_snapshot(
+        &self,
+        _namespace: &str,
+        _snapshot_name: &str,
+    ) -> Result<(), LaunchError> {
+        Ok(())
+    }
 }
 
 /// What kind of object a [`TaskObject`] is.
@@ -169,6 +226,10 @@ pub enum TaskObjectKind {
     Secret,
     /// The config ConfigMap.
     ConfigMap,
+    /// A session's persistent workspace PVC.
+    PersistentVolumeClaim,
+    /// A session's CSI workspace `VolumeSnapshot`.
+    VolumeSnapshot,
 }
 
 /// One labelled object [`Backend::task_objects`] found.

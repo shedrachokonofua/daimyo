@@ -213,10 +213,12 @@ impl Sessions {
         // or goes cold when nothing is queued. A pod that is live again —
         // a turn ran to completion, a warm relaunch won the race — refuses
         // the rewind with nothing changed.
-        let pod = sessions::get(&mut tx, id)
+        let current = sessions::get(&mut tx, id)
             .await
-            .map_err(unavailable)?
-            .and_then(|current| current.pod_handle);
+            .map_err(unavailable)?;
+        let pod = current
+            .as_ref()
+            .and_then(|current| current.pod_handle.clone());
         if let Some(pod) = pod {
             match deps.backend.locate(&Handle(pod)).await {
                 Ok(None) => {}
@@ -233,11 +235,48 @@ impl Sessions {
             }
         }
 
-        // Cutting the workspace needs the journal's turn tags, exactly as a
-        // fork below the latest turn does. A session with no journal yet has
-        // nothing to cut.
-        if req.restore == Restore::Both && i64::from(req.to_turn) < i64::from(latest) {
-            cut_manifest(deps, &row, req.to_turn).await?;
+        // Cutting the workspace needs the journal's turn tags for S3-backed
+        // sessions. For PVC-backed sessions, `Restore::Both` deletes the
+        // current PVC and points `workspace_snapshot` at the turn-boundary
+        // `VolumeSnapshot` `ws-<session>-t<to_turn>` (or clears both for
+        // `to_turn == 0`), while `Restore::Conversation` leaves the PVC intact.
+        let current_pvc = current.as_ref().and_then(|c| c.workspace_pvc.as_deref());
+        let is_pvc_session = current_pvc.is_some()
+            || current
+                .as_ref()
+                .and_then(|c| c.workspace_snapshot.as_ref())
+                .is_some();
+        if req.restore == Restore::Both {
+            if is_pvc_session {
+                let namespace = daimyo_types::crd::tasks_namespace(&org);
+                if req.to_turn == 0 {
+                    if let Some(pvc) = current_pvc {
+                        deps.backend
+                            .delete_workspace_pvc(&namespace, pvc)
+                            .await
+                            .map_err(unavailable)?;
+                    }
+                    sessions::clear_workspace_volume(&mut tx, id)
+                        .await
+                        .map_err(unavailable)?;
+                } else if i64::from(req.to_turn) < i64::from(latest) {
+                    let target_snap = daimyo_launcher::workspace_snapshot_name(
+                        &daimyo_types::workload::Workload::Session(id.clone()),
+                        &format!("t{}", req.to_turn),
+                    );
+                    if let Some(pvc) = current_pvc {
+                        deps.backend
+                            .delete_workspace_pvc(&namespace, pvc)
+                            .await
+                            .map_err(unavailable)?;
+                    }
+                    sessions::clear_workspace_pvc(&mut tx, id, Some(&target_snap))
+                        .await
+                        .map_err(unavailable)?;
+                }
+            } else if i64::from(req.to_turn) < i64::from(latest) {
+                cut_manifest(deps, &row, req.to_turn).await?;
+            }
         }
 
         let dropped: Vec<&tasks::TaskRow> = turns

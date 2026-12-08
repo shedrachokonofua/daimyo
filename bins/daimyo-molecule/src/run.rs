@@ -3363,6 +3363,7 @@ mod tests {
             interval_secs: 5,
             start_sequence: 1,
             resume_guard: Vec::new(),
+            event_only: false,
         };
 
         // First pod: write workspace artifact + mid-turn task checkpoint, journal event + sync.

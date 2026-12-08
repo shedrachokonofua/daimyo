@@ -9,6 +9,7 @@
 //! sandboxes under `LockKey::SandboxReaper`.
 #![warn(missing_docs)]
 
+mod backend;
 mod error;
 mod exec;
 mod manifest;
@@ -19,9 +20,13 @@ mod session_pod;
 mod tests;
 mod ttl;
 
+pub use backend::{
+    AgentSandboxBackend, KataPodSandboxBackend, SandboxBackend, SandboxLaunchRequest, WarmPoolSpec,
+    resolve_warm_pool, sandbox_claim_manifest,
+};
 pub use error::{Result, SandboxError};
 pub use exec::{BoxStream, EntryKind as PodEntryKind, ListingEntry};
-pub use manifest::{PodRequest, pod_name, sandbox_pod};
+pub use manifest::{PodRequest, WARMPOOL_SENTINEL, pod_name, sandbox_labels, sandbox_pod};
 pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
 pub use service::{
     CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEvent, ExecRequest, PolicySource, SandboxConfig,

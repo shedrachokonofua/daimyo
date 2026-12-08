@@ -25,6 +25,37 @@ impl Default for Caps {
     }
 }
 
+/// Persistent block PVC workspace configuration for Pod sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePvcConfig {
+    /// Kubernetes `StorageClass` name (e.g. `"ceph-rbd"`). Empty uses the
+    /// cluster's default storage class.
+    pub storage_class: String,
+    /// CSI `VolumeSnapshotClass` name (e.g. `"ceph-rbd-snapshot"`). Empty
+    /// disables CSI turn-boundary snapshots and grace-period compaction.
+    pub snapshot_class: String,
+    /// Minimum virtual capacity requested for each session PVC (e.g. `"20Gi"`);
+    /// actual request is `max(default_size, agent.resources.workspace)`.
+    pub default_size: String,
+    /// How long a cold session keeps its detached PVC before compacting it into
+    /// a `VolumeSnapshot` and deleting the PVC (default 24 h).
+    pub pvc_grace: Duration,
+    /// How often the compactor scans for cold PVCs past `pvc_grace` (default 5 m).
+    pub compaction_interval: Duration,
+}
+
+impl Default for WorkspacePvcConfig {
+    fn default() -> Self {
+        Self {
+            storage_class: String::new(),
+            snapshot_class: String::new(),
+            default_size: "20Gi".to_owned(),
+            pvc_grace: Duration::from_secs(86_400),
+            compaction_interval: Duration::from_secs(300),
+        }
+    }
+}
+
 /// How one engine replica behaves.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EngineConfig {
@@ -128,6 +159,9 @@ pub struct EngineConfig {
     pub memory_upkeep: daimyo_types::memory::Upkeep,
     /// How often the upkeep loop looks for what is due.
     pub memory_upkeep_interval: Duration,
+    /// Persistent block PVC workspace settings for Pod sessions (`None` keeps
+    /// ephemeral `emptyDir` + S3 workspace snapshots).
+    pub workspace_pvc: Option<WorkspacePvcConfig>,
 }
 
 impl Default for EngineConfig {
@@ -169,6 +203,7 @@ impl Default for EngineConfig {
             memory_dream_transcripts: 1000,
             memory_upkeep: daimyo_types::memory::Upkeep::default(),
             memory_upkeep_interval: Duration::from_secs(5 * 60),
+            workspace_pvc: None,
         }
     }
 }

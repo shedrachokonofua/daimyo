@@ -1,6 +1,6 @@
 //! An in-process backend for tests: one echo agent per task, no cluster.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -27,6 +27,16 @@ pub struct FakeBackend {
     grants: Mutex<HashMap<String, GrantsFile>>,
     bindings: Mutex<HashMap<String, SecretBinding>>,
     next_binding: std::sync::atomic::AtomicU64,
+    /// Whether this fake backend advertises persistent block PVC support.
+    workspace_pvc_enabled: bool,
+    /// `(namespace, pvc_name) -> optional source VolumeSnapshot` created by tests.
+    pvcs: Mutex<BTreeMap<(String, String), Option<String>>>,
+    /// `(namespace, pvc_name) -> workload id` for orphan-reaping tests.
+    pvc_owners: Mutex<BTreeMap<(String, String), String>>,
+    /// `(namespace, snapshot_name) -> source pvc_name` created by tests.
+    snapshots: Mutex<BTreeMap<(String, String), String>>,
+    /// `(namespace, snapshot_name) -> workload id` for orphan-reaping tests.
+    snapshot_owners: Mutex<BTreeMap<(String, String), String>>,
 }
 
 impl FakeBackend {
@@ -39,7 +49,28 @@ impl FakeBackend {
             grants: Mutex::new(HashMap::new()),
             bindings: Mutex::new(HashMap::new()),
             next_binding: std::sync::atomic::AtomicU64::new(1),
+            workspace_pvc_enabled: false,
+            pvcs: Mutex::new(BTreeMap::new()),
+            pvc_owners: Mutex::new(BTreeMap::new()),
+            snapshots: Mutex::new(BTreeMap::new()),
+            snapshot_owners: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Enables simulated PVC / `VolumeSnapshot` workspace storage for tests.
+    pub fn with_workspace_pvcs(mut self) -> Self {
+        self.workspace_pvc_enabled = true;
+        self
+    }
+
+    /// Live workspace PVCs currently tracked by this fake backend.
+    pub fn workspace_pvcs(&self) -> BTreeMap<(String, String), Option<String>> {
+        self.pvcs.lock().expect("fake backend lock").clone()
+    }
+
+    /// Live workspace `VolumeSnapshot`s currently tracked by this fake backend.
+    pub fn workspace_snapshots(&self) -> BTreeMap<(String, String), String> {
+        self.snapshots.lock().expect("fake backend lock").clone()
     }
 
     /// Spawns agents that prove the background-job contract on `daimyo/jobs`.
@@ -126,6 +157,23 @@ impl Backend for FakeBackend {
     }
 
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if let crate::WorkspaceVolume::Pvc {
+            claim_name,
+            from_snapshot,
+            storage_class,
+            size,
+        } = &spec.workspace
+        {
+            self.ensure_workspace_pvc(
+                &spec.namespace,
+                &spec.target,
+                claim_name,
+                storage_class,
+                size,
+                from_snapshot.as_deref(),
+            )
+            .await?;
+        }
         let url = if self.jobs {
             EchoAgent::spawn_with_jobs().await
         } else {
@@ -209,6 +257,125 @@ impl Backend for FakeBackend {
             .lock()
             .expect("fake backend lock")
             .insert(task, grants.clone());
+        Ok(())
+    }
+
+    async fn task_objects(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<crate::TaskObject>, LaunchError> {
+        let mut out = Vec::new();
+        for ((ns, name), task) in self.pvc_owners.lock().expect("fake backend lock").iter() {
+            if ns == namespace {
+                out.push(crate::TaskObject {
+                    kind: crate::TaskObjectKind::PersistentVolumeClaim,
+                    name: name.clone(),
+                    task: task.clone(),
+                });
+            }
+        }
+        for ((ns, name), task) in self
+            .snapshot_owners
+            .lock()
+            .expect("fake backend lock")
+            .iter()
+        {
+            if ns == namespace {
+                out.push(crate::TaskObject {
+                    kind: crate::TaskObjectKind::VolumeSnapshot,
+                    name: name.clone(),
+                    task: task.clone(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete_task_object(
+        &self,
+        namespace: &str,
+        object: &crate::TaskObject,
+    ) -> Result<(), LaunchError> {
+        match object.kind {
+            crate::TaskObjectKind::PersistentVolumeClaim => {
+                self.delete_workspace_pvc(namespace, &object.name).await
+            }
+            crate::TaskObjectKind::VolumeSnapshot => {
+                self.delete_workspace_snapshot(namespace, &object.name)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn supports_workspace_pvc(&self) -> bool {
+        self.workspace_pvc_enabled
+    }
+
+    async fn ensure_workspace_pvc(
+        &self,
+        namespace: &str,
+        target: &crate::LaunchTarget,
+        pvc: &str,
+        _storage_class: &str,
+        _size: &str,
+        from_snapshot: Option<&str>,
+    ) -> Result<(), LaunchError> {
+        let key = (namespace.to_owned(), pvc.to_owned());
+        let mut pvcs = self.pvcs.lock().expect("fake backend lock");
+        pvcs.entry(key.clone())
+            .or_insert_with(|| from_snapshot.map(str::to_owned));
+        self.pvc_owners
+            .lock()
+            .expect("fake backend lock")
+            .entry(key)
+            .or_insert_with(|| target.workload.to_string());
+        Ok(())
+    }
+
+    async fn snapshot_workspace_pvc(
+        &self,
+        namespace: &str,
+        target: &crate::LaunchTarget,
+        pvc: &str,
+        snapshot_name: &str,
+        _snapshot_class: &str,
+        _wait_ready: bool,
+    ) -> Result<(), LaunchError> {
+        let key = (namespace.to_owned(), snapshot_name.to_owned());
+        let mut snapshots = self.snapshots.lock().expect("fake backend lock");
+        snapshots.insert(key.clone(), pvc.to_owned());
+        self.snapshot_owners
+            .lock()
+            .expect("fake backend lock")
+            .insert(key, target.workload.to_string());
+        Ok(())
+    }
+
+    async fn delete_workspace_pvc(&self, namespace: &str, pvc: &str) -> Result<(), LaunchError> {
+        let key = (namespace.to_owned(), pvc.to_owned());
+        self.pvcs.lock().expect("fake backend lock").remove(&key);
+        self.pvc_owners
+            .lock()
+            .expect("fake backend lock")
+            .remove(&key);
+        Ok(())
+    }
+
+    async fn delete_workspace_snapshot(
+        &self,
+        namespace: &str,
+        snapshot_name: &str,
+    ) -> Result<(), LaunchError> {
+        let key = (namespace.to_owned(), snapshot_name.to_owned());
+        self.snapshots
+            .lock()
+            .expect("fake backend lock")
+            .remove(&key);
+        self.snapshot_owners
+            .lock()
+            .expect("fake backend lock")
+            .remove(&key);
         Ok(())
     }
 }

@@ -81,6 +81,7 @@ fn spec() -> LaunchSpec {
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
         mounts: Vec::new(),
+        workspace: crate::WorkspaceVolume::EmptyDir,
     }
 }
 
@@ -995,7 +996,21 @@ fn the_workspace_restore_runs_before_the_file_inputs_are_fetched() {
     let mut spec = spec();
     spec.restore = Some(Url::parse("https://s3.example/sessions/w-3.tar.zst").unwrap());
     spec.files = Some(json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}]).to_string());
+
+    // By default 2+ sidecar init steps collapse into one `bootstrap` container
+    // (which restores the workspace before writing `/workspace/inputs`).
     let pod = manifest::task_objects(&spec, &config()).pod;
+    let init = pod.spec.unwrap().init_containers.unwrap();
+    let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]);
+    let cmd = init[0].command.as_ref().unwrap();
+    assert!(cmd.iter().any(|arg| arg == "--restore-url"));
+    assert!(cmd.iter().any(|arg| arg == "--inputs-list"));
+
+    // Legacy sequential order remains available when `combined_bootstrap` is disabled.
+    let mut legacy = config();
+    legacy.combined_bootstrap = false;
+    let pod = manifest::task_objects(&spec, &legacy).pod;
     let init = pod.spec.unwrap().init_containers.unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
@@ -1214,41 +1229,29 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
         );
     }
 
-    // The fetch runs between the restore and the file inputs.
+    // With combined_bootstrap (default), restore + memory + inputs collapse
+    // into one `bootstrap` init container ahead of the native sidecar.
     let init = rendered.init_containers.as_ref().unwrap();
     let names: Vec<&str> = init
         .iter()
         .map(|container| container.name.as_str())
         .collect();
-    assert_eq!(
-        names,
-        vec![
-            "restore-workspace",
-            manifest::MEMORY_CONTAINER,
-            manifest::INPUTS_CONTAINER,
-            SIDECAR_CONTAINER,
-        ]
-    );
+    assert_eq!(names, vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]);
 
-    // It runs the sidecar's inputs fetcher against /memory with the engine's
-    // presigned list riding in the argv: no credential of its own.
-    let fetch = init
+    let boot = init
         .iter()
-        .find(|container| container.name == manifest::MEMORY_CONTAINER)
-        .expect("the fetch-memory container");
-    let command = fetch.command.as_ref().expect("it runs the sidecar");
-    let expected: [String; 6] = [
-        SIDECAR_BIN,
-        "inputs",
-        "--list",
-        spec.memory_fetch.as_deref().expect("the fetch list"),
-        "--dir",
-        memory::MEMORY_ROOT,
-    ]
-    .map(str::to_owned);
-    assert_eq!(command, &expected);
-    // The fetch container writes every store, including the read-access one.
-    let mounts = fetch.volume_mounts.as_ref().expect("it mounts the stores");
+        .find(|container| container.name == manifest::BOOTSTRAP_CONTAINER)
+        .expect("the combined bootstrap container");
+    let command = boot.command.as_ref().expect("it runs the sidecar");
+    assert_eq!(command[0], SIDECAR_BIN);
+    assert_eq!(command[1], "bootstrap");
+    assert!(command.windows(2).any(|w| w == [
+        "--memory-list",
+        spec.memory_fetch.as_deref().expect("the fetch list")
+    ]));
+    assert!(command.windows(2).any(|w| w == ["--memory-dir", memory::MEMORY_ROOT]));
+    // The bootstrap container writes workspace, spool, and every memory store.
+    let mounts = boot.volume_mounts.as_ref().expect("it mounts the stores");
     assert_eq!(
         mounts
             .iter()
@@ -1259,10 +1262,42 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
             ))
             .collect::<Vec<_>>(),
         vec![
+            ("workspace", "/workspace", Some(false)),
+            ("sidecar-spool", "/sidecar-spool", Some(false)),
             (NOTES_VOLUME, "/memory/notes", Some(false)),
             (REFS_VOLUME, "/memory/refs", Some(false)),
         ]
     );
+
+    // With combined_bootstrap disabled, the legacy 3-step sequential order holds.
+    let mut legacy = config();
+    legacy.combined_bootstrap = false;
+    let legacy_pod = manifest::task_objects(&spec, &legacy).pod;
+    let legacy_init = legacy_pod.spec.as_ref().unwrap().init_containers.as_ref().unwrap();
+    let legacy_names: Vec<&str> = legacy_init.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        legacy_names,
+        vec![
+            "restore-workspace",
+            manifest::MEMORY_CONTAINER,
+            manifest::INPUTS_CONTAINER,
+            SIDECAR_CONTAINER,
+        ]
+    );
+    let legacy_fetch = legacy_init
+        .iter()
+        .find(|container| container.name == manifest::MEMORY_CONTAINER)
+        .expect("the fetch-memory container");
+    let expected: [String; 6] = [
+        SIDECAR_BIN,
+        "inputs",
+        "--list",
+        spec.memory_fetch.as_deref().expect("the fetch list"),
+        "--dir",
+        memory::MEMORY_ROOT,
+    ]
+    .map(str::to_owned);
+    assert_eq!(legacy_fetch.command.as_ref().unwrap(), &expected);
 
     // The sidecar mounts only the writable store: it diffs that mount
     // against the baseline, syncs it back and brings it up to date (§11c.3).
@@ -1459,7 +1494,46 @@ fn a_fetch_list_too_long_for_an_argument_is_mounted_as_a_file() {
     let mut spec = memory_spec();
     let short = spec.memory_fetch.clone().expect("the memory list");
     spec.files = Some(long.clone());
+    // Default combined bootstrap passes the oversized inputs list as a mounted
+    // file while keeping the short memory list inline.
     let objects = manifest::task_objects(&spec, &config());
+    let init = objects
+        .pod
+        .spec
+        .as_ref()
+        .and_then(|pod| pod.init_containers.as_ref())
+        .expect("init containers");
+    let boot = init
+        .iter()
+        .find(|container| container.name == manifest::BOOTSTRAP_CONTAINER)
+        .expect("the bootstrap init container");
+    let boot_cmd = boot.command.as_ref().expect("it runs the sidecar");
+    assert!(
+        boot_cmd
+            .windows(2)
+            .any(|w| w == ["--inputs-list-file", "/fetch/inputs.json.zst"])
+    );
+    assert!(
+        boot_cmd
+            .windows(2)
+            .any(|w| w == ["--memory-list", short.as_str()])
+    );
+    assert!(
+        boot_cmd.iter().all(|arg| arg.len() < 128 * 1024),
+        "no argument is too long to start"
+    );
+    assert!(
+        boot.volume_mounts
+            .as_ref()
+            .expect("mounts")
+            .iter()
+            .any(|mount| mount.mount_path == "/fetch" && mount.read_only == Some(true))
+    );
+
+    // Legacy separate init containers also mount only the oversized list.
+    let mut legacy = config();
+    legacy.combined_bootstrap = false;
+    let objects = manifest::task_objects(&spec, &legacy);
 
     let init = objects
         .pod
@@ -1812,4 +1886,168 @@ fn configured_nix_preserves_custom_path_and_omits_empty_substituters() {
         .collect();
     assert_eq!(conf_vars.len(), 1, "no duplicate NIX_CONF_DIR entries");
     assert_eq!(conf_vars[0].value.as_deref(), Some("/etc/nix"));
+}
+
+#[test]
+fn init_resources_match_agent_limits_with_sidecar_floor_and_zero_extra_quota() {
+    // Large agent: init containers burst to the agent's CPU/memory limits
+    // while keeping small requests so pod effective quota does not grow.
+    let mut large = spec();
+    large.resources.cpu = "4".to_owned();
+    large.resources.memory = "8Gi".to_owned();
+    large.restore = Some(Url::parse("https://s3.example/ws.tar.zst").unwrap());
+    let pod = manifest::task_objects(&large, &config()).pod.spec.unwrap();
+    let restore = pod
+        .init_containers
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "restore-workspace")
+        .unwrap();
+    let res = restore.resources.unwrap();
+    assert_eq!(res.requests.as_ref().unwrap()["cpu"], Quantity("50m".to_owned()));
+    assert_eq!(
+        res.requests.as_ref().unwrap()["memory"],
+        Quantity("64Mi".to_owned())
+    );
+    assert_eq!(res.limits.as_ref().unwrap()["cpu"], Quantity("4".to_owned()));
+    assert_eq!(
+        res.limits.as_ref().unwrap()["memory"],
+        Quantity("8Gi".to_owned())
+    );
+
+    // Tiny agent below sidecar floor (500m / 256Mi): init containers stay floored.
+    let mut small = spec();
+    small.resources.cpu = "250m".to_owned();
+    small.resources.memory = "128Mi".to_owned();
+    small.restore = Some(Url::parse("https://s3.example/ws.tar.zst").unwrap());
+    let pod = manifest::task_objects(&small, &config()).pod.spec.unwrap();
+    let restore = pod
+        .init_containers
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "restore-workspace")
+        .unwrap();
+    let res = restore.resources.unwrap();
+    assert_eq!(res.limits.as_ref().unwrap()["cpu"], Quantity("500m".to_owned()));
+    assert_eq!(
+        res.limits.as_ref().unwrap()["memory"],
+        Quantity("256Mi".to_owned())
+    );
+}
+
+#[test]
+fn bootstrap_pod_manifest_combines_two_or_more_init_steps_and_sets_fast_probes() {
+    // Single step (only files) stays a standalone fetch-inputs container.
+    let mut single = spec();
+    single.files = Some(json!([{"url": "https://s3.example/a.txt", "path": "a.txt"}]).to_string());
+    let single_init = manifest::task_objects(&single, &config())
+        .pod
+        .spec
+        .unwrap()
+        .init_containers
+        .unwrap();
+    assert_eq!(
+        single_init.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec![manifest::INPUTS_CONTAINER, SIDECAR_CONTAINER]
+    );
+
+    // Journal restore + files collapses into `bootstrap` with spool + workspace.
+    let mut combined = single;
+    combined.journal_restore = Some(crate::JournalRestore {
+        manifest: Url::parse("https://s3.example/journal/manifest.json").unwrap(),
+        objects: vec![Url::parse("https://s3.example/journal/1.tar.zst").unwrap()],
+    });
+    let pod = manifest::task_objects(&combined, &config()).pod.spec.unwrap();
+    let init = pod.init_containers.unwrap();
+    assert_eq!(
+        init.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec![manifest::BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER]
+    );
+    let boot_cmd = init[0].command.as_ref().unwrap();
+    assert!(boot_cmd.windows(2).any(|w| w == [
+        "--journal-manifest",
+        "https://s3.example/journal/manifest.json"
+    ]));
+    assert!(boot_cmd.windows(2).any(|w| w == [
+        "--journal-object",
+        "https://s3.example/journal/1.tar.zst"
+    ]));
+    let sidecar = &init[1];
+    assert_eq!(sidecar.readiness_probe.as_ref().unwrap().period_seconds, Some(1));
+    assert_eq!(sidecar.startup_probe.as_ref().unwrap().period_seconds, Some(1));
+    assert_eq!(sidecar.startup_probe.as_ref().unwrap().failure_threshold, Some(30));
+    assert_eq!(
+        pod.containers[0].readiness_probe.as_ref().unwrap().period_seconds,
+        Some(1)
+    );
+}
+
+#[test]
+fn workspace_pvc_manifest_renders_claim_volume_and_snapshot_datasource() {
+    let mut launch = spec();
+    let claim = crate::workspace_pvc_name(&launch.target.workload);
+    assert_eq!(claim, format!("ws-{}", TASK.to_lowercase()));
+    let snap = crate::workspace_snapshot_name(&launch.target.workload, "cold-1");
+    assert_eq!(snap, format!("ws-{}-cold-1", TASK.to_lowercase()));
+
+    launch.workspace = crate::WorkspaceVolume::Pvc {
+        claim_name: claim.clone(),
+        from_snapshot: Some(snap.clone()),
+        storage_class: "ceph-rbd".to_owned(),
+        size: "20Gi".to_owned(),
+    };
+    let pod = manifest::task_objects(&launch, &config()).pod.spec.unwrap();
+    let vol = pod
+        .volumes
+        .unwrap()
+        .into_iter()
+        .find(|v| v.name == "workspace")
+        .expect("workspace volume");
+    assert!(vol.empty_dir.is_none());
+    let pvc_src = vol.persistent_volume_claim.expect("PVC volume source");
+    assert_eq!(pvc_src.claim_name, claim);
+    assert_eq!(pvc_src.read_only, Some(false));
+
+    let pvc = manifest::workspace_pvc(
+        "seven30-tasks",
+        &launch.target,
+        &claim,
+        "ceph-rbd",
+        "20Gi",
+        Some(&snap),
+    );
+    assert_eq!(pvc.metadata.name.as_deref(), Some(claim.as_str()));
+    assert_eq!(
+        pvc.metadata.labels.as_ref().unwrap()[LABEL_TASK],
+        TASK
+    );
+    let pvc_spec = pvc.spec.unwrap();
+    assert_eq!(pvc_spec.storage_class_name.as_deref(), Some("ceph-rbd"));
+    assert_eq!(
+        pvc_spec.access_modes.as_deref(),
+        Some(&["ReadWriteOnce".to_owned()][..])
+    );
+    let ds = pvc_spec.data_source.expect("snapshot dataSource");
+    assert_eq!(ds.api_group.as_deref(), Some("snapshot.storage.k8s.io"));
+    assert_eq!(ds.kind, "VolumeSnapshot");
+    assert_eq!(ds.name, snap);
+    assert_eq!(
+        pvc_spec.resources.unwrap().requests.unwrap()["storage"],
+        Quantity("20Gi".to_owned())
+    );
+
+    let vs = manifest::workspace_snapshot(
+        "seven30-tasks",
+        &launch.target,
+        &claim,
+        &snap,
+        "ceph-rbd-snapshot",
+    );
+    let vs_json = serde_json::to_value(&vs).unwrap();
+    assert_eq!(vs_json["apiVersion"], "snapshot.storage.k8s.io/v1");
+    assert_eq!(vs_json["kind"], "VolumeSnapshot");
+    assert_eq!(vs_json["metadata"]["name"], snap);
+    assert_eq!(vs_json["metadata"]["labels"][LABEL_TASK], TASK);
+    assert_eq!(vs_json["spec"]["source"]["persistentVolumeClaimName"], claim);
+    assert_eq!(vs_json["spec"]["volumeSnapshotClassName"], "ceph-rbd-snapshot");
 }

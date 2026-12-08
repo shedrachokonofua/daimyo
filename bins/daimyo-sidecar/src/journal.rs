@@ -437,7 +437,9 @@ impl SharedJournal {
         // coalesced waiters can tell whether their events were covered.
         let covered_seq = self.lock_state().next_sequence.saturating_sub(1);
         self.flush_locked(sync_guard).await?;
-        self.archive_state_locked(sync_guard).await?;
+        if !self.sink.event_only {
+            self.archive_state_locked(sync_guard).await?;
+        }
         let mut state = self.lock_state();
         if covered_seq > state.synced_through {
             state.synced_through = covered_seq;
@@ -1799,6 +1801,7 @@ mod streaming_tests {
             interval_secs: 60,
             start_sequence: 1,
             resume_guard: Vec::new(),
+            event_only: false,
         };
         let mut journal = Journal::open(sink, ws.clone(), staging.clone())
             .await
@@ -1965,6 +1968,7 @@ mod streaming_tests {
             interval_secs: 60,
             start_sequence: 1,
             resume_guard: Vec::new(),
+            event_only: false,
         };
         let handle = Arc::new(
             SharedJournal::open(sink, ws.clone(), staging.clone())

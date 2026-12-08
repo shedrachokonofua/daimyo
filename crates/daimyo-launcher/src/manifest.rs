@@ -5,21 +5,25 @@ use std::collections::BTreeMap;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::{
     Capabilities, ConfigMap, ConfigMapVolumeSource, Container, EmptyDirVolumeSource, EnvVar,
-    ExecAction, HTTPGetAction, KeyToPath, LocalObjectReference, PersistentVolumeClaimVolumeSource,
-    Pod, PodSecurityContext, PodSpec, Probe, ResourceRequirements, SeccompProfile, Secret,
-    SecretVolumeSource, SecurityContext, Volume, VolumeMount,
+    ExecAction, HTTPGetAction, KeyToPath, LocalObjectReference, PersistentVolumeClaim,
+    PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, Pod, PodSecurityContext, PodSpec,
+    Probe, ResourceRequirements, SeccompProfile, Secret, SecretVolumeSource, SecurityContext,
+    TypedLocalObjectReference, Volume, VolumeMount, VolumeResourceRequirements,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use kube::api::DynamicObject;
 use sha2::{Digest, Sha256};
 
 use daimyo_types::contract::{env, ports};
+use daimyo_types::crd::Resources;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::memory::MEMORY_ROOT;
 
 use crate::spec::{
-    DEFAULT_NIX_STORE_SIZE_LIMIT, JournalRestore, KataConfig, LaunchSpec, NixConfig,
+    DEFAULT_NIX_STORE_SIZE_LIMIT, JournalRestore, KataConfig, LaunchSpec, LaunchTarget, NixConfig,
+    WorkspaceVolume,
 };
 
 /// Label carrying the org name.
@@ -103,6 +107,9 @@ const RESTORE_JOURNAL_CONTAINER: &str = "restore-journal";
 pub const INPUTS_CONTAINER: &str = "fetch-inputs";
 /// Name of the init container that fetches the mounted memory stores (§11c.3).
 pub const MEMORY_CONTAINER: &str = "fetch-memory";
+/// Name of the combined init container that runs workspace restore, memory
+/// fetch (in parallel) and input fetch in a single Kata container lifecycle.
+pub const BOOTSTRAP_CONTAINER: &str = "bootstrap";
 /// Name of the init container that copies the static `nix` binary and
 /// initializes `/nix` when `config.nix.image` is configured.
 pub const INSTALL_NIX_CONTAINER: &str = "install-nix";
@@ -374,20 +381,28 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
     };
     let memory = memory_volumes(spec);
     let mut init = Vec::new();
-    if spec.restore.is_some() {
-        init.push(restore(cfg, &sidecar_image, spec));
-    }
-    if let Some(journal) = &spec.journal_restore {
-        init.push(restore_journal(cfg, &sidecar_image, journal));
-    }
-    if spec.memory_fetch.is_some() {
-        init.push(fetch_memory(cfg, &sidecar_image, spec, &memory));
-    }
-    if spec.files.is_some() {
-        init.push(fetch_inputs(cfg, &sidecar_image, spec));
+    let sidecar_init_steps = usize::from(spec.restore.is_some())
+        + usize::from(spec.journal_restore.is_some())
+        + usize::from(spec.memory_fetch.is_some())
+        + usize::from(spec.files.is_some());
+    if cfg.combined_bootstrap && sidecar_init_steps >= 2 {
+        init.push(bootstrap(cfg, &sidecar_image, spec, &memory));
+    } else {
+        if spec.restore.is_some() {
+            init.push(restore(cfg, &sidecar_image, spec));
+        }
+        if let Some(journal) = &spec.journal_restore {
+            init.push(restore_journal(cfg, &sidecar_image, spec, journal));
+        }
+        if spec.memory_fetch.is_some() {
+            init.push(fetch_memory(cfg, &sidecar_image, spec, &memory));
+        }
+        if spec.files.is_some() {
+            init.push(fetch_inputs(cfg, &sidecar_image, spec));
+        }
     }
     if let Some(nix) = &cfg.nix {
-        init.push(install_nix(cfg, nix));
+        init.push(install_nix(cfg, spec, nix));
     }
     init.push(sidecar(cfg, &sidecar_image, spec, &memory));
     let mut volumes = vec![
@@ -539,11 +554,115 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVol
         // Exec, not httpGet: kubelet httpGet targets the pod IP, which the
         // loopback-only sidecar never answers. `daimyo-sidecar probe` GETs
         // http://127.0.0.1:15000/readyz from inside the pod.
+        startup_probe: Some(exec_startup_probe(sidecar_argv(&["probe"]))),
         readiness_probe: Some(exec_probe(sidecar_argv(&["probe"]))),
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(mounts),
         resources: Some(small_resources()),
         ..Container::default()
+    }
+}
+
+/// Combined init container running workspace/journal restore, memory fetch (in
+/// parallel), and turn file inputs inside a single Kata container lifecycle.
+fn bootstrap(
+    cfg: &KataConfig,
+    image: &str,
+    spec: &LaunchSpec,
+    memory: &[MemoryVolume],
+) -> Container {
+    let mut args = vec!["bootstrap".to_owned()];
+    let mut mounts = Vec::new();
+    let needs_workspace =
+        spec.restore.is_some() || spec.journal_restore.is_some() || spec.files.is_some();
+    let needs_spool = spec.restore.is_some() || spec.journal_restore.is_some();
+    if let Some(url) = &spec.restore {
+        args.push("--restore-url".to_owned());
+        args.push(url.as_str().to_owned());
+    }
+    if let Some(journal) = &spec.journal_restore {
+        args.push("--journal-manifest".to_owned());
+        args.push(journal.manifest.as_str().to_owned());
+        for url in &journal.objects {
+            args.push("--journal-object".to_owned());
+            args.push(url.as_str().to_owned());
+        }
+    }
+    if needs_workspace {
+        args.push("--workspace-dir".to_owned());
+        args.push(WORKSPACE_MOUNT.to_owned());
+        mounts.push(VolumeMount {
+            name: WORKSPACE_VOLUME.to_owned(),
+            mount_path: WORKSPACE_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        });
+    }
+    if needs_spool {
+        mounts.push(VolumeMount {
+            name: SPOOL_VOLUME.to_owned(),
+            mount_path: SPOOL_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        });
+    }
+    let mut uses_fetch_volume = false;
+    if let Some(list) = &spec.memory_fetch {
+        let [flag, value] = bootstrap_list_argument("--memory", list, MEMORY_LIST_KEY);
+        if list.len() > MAX_LIST_ARG_BYTES {
+            uses_fetch_volume = true;
+        }
+        args.push(flag);
+        args.push(value);
+        args.push("--memory-dir".to_owned());
+        args.push(MEMORY_ROOT.to_owned());
+        for volume in memory {
+            mounts.push(VolumeMount {
+                name: volume.name.clone(),
+                mount_path: volume.dir.clone(),
+                read_only: Some(false),
+                ..VolumeMount::default()
+            });
+        }
+    }
+    if let Some(list) = &spec.files {
+        let [flag, value] = bootstrap_list_argument("--inputs", list, INPUTS_LIST_KEY);
+        if list.len() > MAX_LIST_ARG_BYTES {
+            uses_fetch_volume = true;
+        }
+        args.push(flag);
+        args.push(value);
+        args.push("--inputs-dir".to_owned());
+        args.push(INPUTS_MOUNT.to_owned());
+    }
+    if uses_fetch_volume {
+        mounts.push(fetch_mount());
+    }
+    let env = needs_spool.then(|| {
+        vec![EnvVar {
+            name: "DAIMYO_SIDECAR_SPOOL".to_owned(),
+            value: Some(SPOOL_MOUNT.to_owned()),
+            value_from: None,
+        }]
+    });
+    Container {
+        name: BOOTSTRAP_CONTAINER.to_owned(),
+        image: Some(image.to_owned()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(sidecar_argv(&args)),
+        env,
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(mounts),
+        resources: Some(init_resources(&spec.resources)),
+        ..Container::default()
+    }
+}
+
+fn bootstrap_list_argument(prefix: &str, list: &str, key: &str) -> [String; 2] {
+    if list.len() > MAX_LIST_ARG_BYTES {
+        [format!("{prefix}-list-file"), format!("{FETCH_MOUNT}/{key}")]
+    } else {
+        [format!("{prefix}-list"), list.to_owned()]
     }
 }
 
@@ -588,7 +707,7 @@ fn restore(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
                 ..VolumeMount::default()
             },
         ]),
-        resources: Some(small_resources()),
+        resources: Some(init_resources(&spec.resources)),
         ..Container::default()
     }
 }
@@ -636,7 +755,7 @@ fn fetch_memory(
         ])),
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(mounts),
-        resources: Some(small_resources()),
+        resources: Some(init_resources(&spec.resources)),
         ..Container::default()
     }
 }
@@ -647,7 +766,12 @@ fn fetch_memory(
 /// spool holds each download. The engine presigned one GET for the manifest
 /// and one per archive of the chain it names, so the container needs no
 /// credential of its own and cannot reach outside the URLs it was handed.
-fn restore_journal(cfg: &KataConfig, image: &str, journal: &JournalRestore) -> Container {
+fn restore_journal(
+    cfg: &KataConfig,
+    image: &str,
+    spec: &LaunchSpec,
+    journal: &JournalRestore,
+) -> Container {
     let mut args = vec![
         "restore-journal".to_owned(),
         "--manifest".to_owned(),
@@ -684,7 +808,7 @@ fn restore_journal(cfg: &KataConfig, image: &str, journal: &JournalRestore) -> C
                 ..VolumeMount::default()
             },
         ]),
-        resources: Some(small_resources()),
+        resources: Some(init_resources(&spec.resources)),
         ..Container::default()
     }
 }
@@ -722,7 +846,7 @@ fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
         ])),
         security_context: Some(restricted_security_context()),
         volume_mounts: Some(mounts),
-        resources: Some(small_resources()),
+        resources: Some(init_resources(&spec.resources)),
         ..Container::default()
     }
 }
@@ -730,7 +854,7 @@ fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
 /// Init container that copies the static `nix` binary + CA bundle into
 /// `/opt/daimyo/nix` and initializes the writable single-user `/nix` store
 /// under uid/gid 65534 before the agent container starts.
-fn install_nix(cfg: &KataConfig, nix: &NixConfig) -> Container {
+fn install_nix(cfg: &KataConfig, spec: &LaunchSpec, nix: &NixConfig) -> Container {
     Container {
         name: INSTALL_NIX_CONTAINER.to_owned(),
         image: Some(nix.image.clone()),
@@ -751,7 +875,7 @@ fn install_nix(cfg: &KataConfig, nix: &NixConfig) -> Container {
                 ..VolumeMount::default()
             },
         ]),
-        resources: Some(small_resources()),
+        resources: Some(init_resources(&spec.resources)),
         ..Container::default()
     }
 }
@@ -903,22 +1027,36 @@ fn http_probe(path: &str, port: u16) -> Probe {
             scheme: Some("HTTP".to_owned()),
             ..HTTPGetAction::default()
         }),
-        period_seconds: Some(2),
+        period_seconds: Some(1),
         timeout_seconds: Some(1),
         failure_threshold: Some(3),
         ..Probe::default()
     }
 }
 
-/// An exec probe running `command` inside the container.
+/// An exec readiness probe running `command` inside the container.
 fn exec_probe(command: Vec<String>) -> Probe {
     Probe {
         exec: Some(ExecAction {
             command: Some(command),
         }),
-        period_seconds: Some(2),
+        period_seconds: Some(1),
         timeout_seconds: Some(1),
         failure_threshold: Some(3),
+        ..Probe::default()
+    }
+}
+
+/// An exec startup probe running `command` every second until the native
+/// sidecar finishes binding its loopback listeners.
+fn exec_startup_probe(command: Vec<String>) -> Probe {
+    Probe {
+        exec: Some(ExecAction {
+            command: Some(command),
+        }),
+        period_seconds: Some(1),
+        timeout_seconds: Some(1),
+        failure_threshold: Some(30),
         ..Probe::default()
     }
 }
@@ -965,6 +1103,87 @@ fn small_resources() -> ResourceRequirements {
         requests: Some(quantities("50m", "64Mi")),
         limits: Some(quantities("500m", "256Mi")),
         ..ResourceRequirements::default()
+    }
+}
+
+/// Resources for one-shot init containers (`bootstrap`, `restore-*`,
+/// `fetch-*`, `install-nix`).
+///
+/// Kubernetes computes a Pod's effective quota/scheduling envelope as
+/// `max(sum(app + sidecar), max(regular_init))`. Giving one-shot init
+/// containers the agent container's own CPU and memory limits (floored at the
+/// sidecar's `500m`/`256Mi`) unlocks multi-core zstd decompression and tar
+/// extraction while consuming **zero** additional org `ResourceQuota`.
+fn init_resources(agent: &Resources) -> ResourceRequirements {
+    let cpu_limit = max_cpu_quantity(&agent.cpu, "500m");
+    let mem_limit = max_mem_quantity(&agent.memory, "256Mi");
+    ResourceRequirements {
+        requests: Some(quantities("50m", "64Mi")),
+        limits: Some(quantities(cpu_limit, mem_limit)),
+        ..ResourceRequirements::default()
+    }
+}
+
+fn max_cpu_quantity<'a>(candidate: &'a str, floor: &'a str) -> &'a str {
+    match (parse_cpu_millis(candidate), parse_cpu_millis(floor)) {
+        (Some(c), Some(f)) if c >= f => candidate,
+        _ => floor,
+    }
+}
+
+/// Returns the larger of two Kubernetes memory/storage quantities (`floor` on
+/// parse ambiguity).
+pub fn max_storage_quantity<'a>(candidate: &'a str, floor: &'a str) -> &'a str {
+    max_mem_quantity(candidate, floor)
+}
+
+fn max_mem_quantity<'a>(candidate: &'a str, floor: &'a str) -> &'a str {
+    match (parse_mem_bytes(candidate), parse_mem_bytes(floor)) {
+        (Some(c), Some(f)) if c >= f => candidate,
+        _ => floor,
+    }
+}
+
+pub(crate) fn parse_cpu_millis(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if let Some(m) = raw.strip_suffix('m') {
+        m.parse::<u64>().ok()
+    } else if let Ok(whole) = raw.parse::<u64>() {
+        whole.checked_mul(1000)
+    } else if let Ok(frac) = raw.parse::<f64>() {
+        (frac.is_finite() && frac >= 0.0).then_some((frac * 1000.0).round() as u64)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_mem_bytes(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    let (num, mult): (&str, u64) = if let Some(v) = raw.strip_suffix("Ki") {
+        (v, 1024)
+    } else if let Some(v) = raw.strip_suffix("Mi") {
+        (v, 1024 * 1024)
+    } else if let Some(v) = raw.strip_suffix("Gi") {
+        (v, 1024 * 1024 * 1024)
+    } else if let Some(v) = raw.strip_suffix("Ti") {
+        (v, 1024_u64.pow(4))
+    } else if let Some(v) = raw.strip_suffix('K') {
+        (v, 1_000)
+    } else if let Some(v) = raw.strip_suffix('M') {
+        (v, 1_000_000)
+    } else if let Some(v) = raw.strip_suffix('G') {
+        (v, 1_000_000_000)
+    } else if let Some(v) = raw.strip_suffix('T') {
+        (v, 1_000_000_000_000)
+    } else {
+        (raw, 1)
+    };
+    if let Ok(whole) = num.parse::<u64>() {
+        whole.checked_mul(mult)
+    } else if let Ok(frac) = num.parse::<f64>() {
+        (frac.is_finite() && frac >= 0.0).then_some((frac * mult as f64).round() as u64)
+    } else {
+        None
     }
 }
 
@@ -1016,14 +1235,102 @@ fn config_volume(spec: &LaunchSpec) -> Volume {
 }
 
 fn workspace_volume(spec: &LaunchSpec) -> Volume {
-    Volume {
-        name: WORKSPACE_VOLUME.to_owned(),
-        empty_dir: Some(EmptyDirVolumeSource {
-            size_limit: Some(Quantity(spec.resources.workspace.clone())),
-            ..EmptyDirVolumeSource::default()
-        }),
-        ..Volume::default()
+    match &spec.workspace {
+        WorkspaceVolume::EmptyDir => Volume {
+            name: WORKSPACE_VOLUME.to_owned(),
+            empty_dir: Some(EmptyDirVolumeSource {
+                size_limit: Some(Quantity(spec.resources.workspace.clone())),
+                ..EmptyDirVolumeSource::default()
+            }),
+            ..Volume::default()
+        },
+        WorkspaceVolume::Pvc { claim_name, .. } => Volume {
+            name: WORKSPACE_VOLUME.to_owned(),
+            persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                claim_name: claim_name.clone(),
+                read_only: Some(false),
+            }),
+            ..Volume::default()
+        },
     }
+}
+
+/// Builds the labels shared by a workload's persistent workspace objects.
+pub(crate) fn target_labels(target: &LaunchTarget) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (LABEL_ORG.to_owned(), target.org.to_string()),
+        (LABEL_PROJECT.to_owned(), target.project.to_string()),
+        (LABEL_AGENT.to_owned(), target.agent.to_string()),
+        (LABEL_TASK.to_owned(), target.workload.to_string()),
+    ])
+}
+
+/// Builds a persistent block `PersistentVolumeClaim` for a session's
+/// `/workspace`, optionally thin-cloning from `from_snapshot`.
+pub(crate) fn workspace_pvc(
+    namespace: &str,
+    target: &LaunchTarget,
+    pvc_name: &str,
+    storage_class: &str,
+    size: &str,
+    from_snapshot: Option<&str>,
+) -> PersistentVolumeClaim {
+    let data_source = from_snapshot.map(|snapshot| TypedLocalObjectReference {
+        api_group: Some("snapshot.storage.k8s.io".to_owned()),
+        kind: "VolumeSnapshot".to_owned(),
+        name: snapshot.to_owned(),
+    });
+    PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: Some(pvc_name.to_owned()),
+            namespace: Some(namespace.to_owned()),
+            labels: Some(target_labels(target)),
+            ..ObjectMeta::default()
+        },
+        spec: Some(PersistentVolumeClaimSpec {
+            access_modes: Some(vec!["ReadWriteOnce".to_owned()]),
+            storage_class_name: (!storage_class.is_empty()).then(|| storage_class.to_owned()),
+            data_source,
+            resources: Some(VolumeResourceRequirements {
+                requests: Some(BTreeMap::from([(
+                    "storage".to_owned(),
+                    Quantity(size.to_owned()),
+                )])),
+                ..VolumeResourceRequirements::default()
+            }),
+            ..PersistentVolumeClaimSpec::default()
+        }),
+        ..PersistentVolumeClaim::default()
+    }
+}
+
+/// Builds a CSI `VolumeSnapshot` (`snapshot.storage.k8s.io/v1`) of `pvc_name`.
+pub(crate) fn workspace_snapshot(
+    namespace: &str,
+    target: &LaunchTarget,
+    pvc_name: &str,
+    snapshot_name: &str,
+    snapshot_class: &str,
+) -> DynamicObject {
+    let mut spec = serde_json::json!({
+        "source": {
+            "persistentVolumeClaimName": pvc_name,
+        },
+    });
+    if !snapshot_class.is_empty() {
+        spec["volumeSnapshotClassName"] = serde_json::Value::String(snapshot_class.to_owned());
+    }
+    serde_json::from_value(serde_json::json!({
+        "apiVersion": "snapshot.storage.k8s.io/v1",
+        "kind": "VolumeSnapshot",
+        "metadata": {
+            "name": snapshot_name,
+            "namespace": namespace,
+            "labels": target_labels(target),
+        },
+        "spec": spec,
+    }))
+    .expect("static VolumeSnapshot manifest deserializes")
 }
 
 /// In-memory emptyDir holding the live copy of the grants file. Only the

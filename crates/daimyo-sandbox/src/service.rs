@@ -8,10 +8,9 @@ use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Api;
-use kube::api::{DeleteParams, ListParams, PostParams, ResourceExt};
+use kube::api::{ListParams, ResourceExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, Decision, Resource};
@@ -24,18 +23,18 @@ use daimyo_types::ids::OrgName;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 
+use crate::backend::{
+    AgentSandboxBackend, KataPodSandboxBackend, READY_TIMEOUT, SandboxBackend,
+    SandboxLaunchRequest, WarmPoolSpec,
+};
 use crate::error::{Result, SandboxError};
 use crate::exec::{BoxStream, Target};
-use crate::manifest::{self, PodRequest};
+use crate::manifest;
 
 /// How long an exec runs unless the caller asks for less (S3).
 pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// How often the reaper looks for expired sandboxes.
 pub const REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-/// How long `create` waits for the pod to start running.
-const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
-/// How often the pod is read while waiting for it to run.
-const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long past its launch timeout a `creating` sandbox waits before the
 /// reaper resolves it: a launch still alive fails its own row at
 /// `READY_TIMEOUT`, so the margin only covers that failure (G18).
@@ -109,6 +108,9 @@ pub struct SandboxConfig {
     /// Empty means no pull secrets; the server falls back to the launcher's
     /// secrets when its own `[sandbox]` section names none.
     pub image_pull_secrets: Vec<String>,
+    /// Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
+    /// by `agent-sandbox` `SandboxClaim` + `SandboxWarmPool`.
+    pub warm_pools: BTreeMap<String, WarmPoolSpec>,
 }
 
 impl Default for SandboxConfig {
@@ -118,6 +120,7 @@ impl Default for SandboxConfig {
             priority_class: String::new(),
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),
+            warm_pools: BTreeMap::new(),
         }
     }
 }
@@ -228,7 +231,7 @@ struct RevisionPermits {
 pub struct SandboxService {
     kube: kube::Client,
     store: Store,
-    cfg: SandboxConfig,
+    backend: Arc<dyn SandboxBackend>,
     policies: Arc<dyn PolicySource>,
 }
 
@@ -245,10 +248,30 @@ impl SandboxService {
         cfg: SandboxConfig,
         policies: Arc<dyn PolicySource>,
     ) -> Self {
+        let backend: Arc<dyn SandboxBackend> = if cfg.warm_pools.is_empty() {
+            Arc::new(KataPodSandboxBackend::new(kube.clone(), cfg))
+        } else {
+            Arc::new(AgentSandboxBackend::new(kube.clone(), cfg))
+        };
         Self {
             kube,
             store,
-            cfg,
+            backend,
+            policies,
+        }
+    }
+
+    /// Builds a service backed by a caller-supplied [`SandboxBackend`].
+    pub fn with_backend(
+        kube: kube::Client,
+        store: Store,
+        backend: Arc<dyn SandboxBackend>,
+        policies: Arc<dyn PolicySource>,
+    ) -> Self {
+        Self {
+            kube,
+            store,
+            backend,
             policies,
         }
     }
@@ -536,16 +559,22 @@ impl SandboxService {
             .pods(org)
             .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
             .await?;
-        let pods: BTreeMap<String, Pod> = listed
-            .items
-            .into_iter()
-            .map(|pod| (pod.name_any(), pod))
-            .collect();
+        let mut by_name: BTreeMap<String, Pod> = BTreeMap::new();
+        let mut by_sandbox_id: BTreeMap<String, Pod> = BTreeMap::new();
+        for pod in listed.items {
+            if let Some(id) = pod.labels().get(manifest::LABEL_SANDBOX)
+                && id != manifest::WARMPOOL_SENTINEL
+            {
+                by_sandbox_id.insert(id.clone(), pod.clone());
+            }
+            by_name.insert(pod.name_any(), pod);
+        }
         let mut resolved = 0;
         for row in rows {
             let name = pod_of(row);
-            let done = if pods.get(&name).is_some_and(pod_running) {
-                self.mark_ready(&row.id, org, &name).await?
+            let matched = by_sandbox_id.get(&row.id).or_else(|| by_name.get(&name));
+            let done = if let Some(pod) = matched.filter(|pod| pod_running(pod)) {
+                self.mark_ready(&row.id, org, &pod.name_any()).await?
             } else {
                 self.fail(&row.id, org).await
             };
@@ -669,18 +698,13 @@ impl SandboxService {
             .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-        let pod = manifest::sandbox_pod(
-            &PodRequest {
-                org,
-                id: &id,
-                image: &image,
-                resources: &class.resources,
-                ttl_seconds: ttl.num_seconds(),
-                owner_task: principal.workload().map(|workload| workload.as_str()),
-                env: &class.env,
-            },
-            &self.cfg,
-        );
+        let custom_image = req.image.is_some();
+        let owner_task = principal.workload().map(|workload| workload.to_string());
+        let launch_class = req.class.clone();
+        let launch_image = image.clone();
+        let launch_resources = class.resources.clone();
+        let launch_env = class.env.clone();
+        let ttl_seconds = ttl.num_seconds();
         // The launch runs in its own task: a caller that goes away (an MCP
         // client timing out, a proxy closing the request) drops this future,
         // and a launch dropped mid-way left the row `creating` with its pod
@@ -688,7 +712,25 @@ impl SandboxService {
         let service = self.clone();
         let (launch_id, launch_org) = (id.clone(), org.clone());
         let launched = tokio::spawn(async move {
-            let result = service.launch(&launch_id, &launch_org, pod).await;
+            let req = SandboxLaunchRequest {
+                org: &launch_org,
+                id: &launch_id,
+                class: &launch_class,
+                image: &launch_image,
+                custom_image,
+                resources: &launch_resources,
+                ttl_seconds,
+                expires_at,
+                owner_task: owner_task.as_deref(),
+                env: &launch_env,
+            };
+            let result = match service.backend.launch(&req).await {
+                Ok(pod_name) => service
+                    .mark_ready(&launch_id, &launch_org, &pod_name)
+                    .await
+                    .map(|_| ()),
+                Err(err) => Err(err),
+            };
             if result.is_err() {
                 service.fail(&launch_id, &launch_org).await;
             }
@@ -963,34 +1005,6 @@ impl SandboxService {
         })
     }
 
-    /// Creates the pod and waits for it to run, recording `ready`.
-    async fn launch(&self, id: &str, org: &OrgName, pod: Pod) -> Result<()> {
-        let pods = self.pods(org);
-        let name = manifest::pod_name(id);
-        match pods.create(&PostParams::default(), &pod).await {
-            Ok(_) => {}
-            Err(kube::Error::Api(status)) if status.code == 409 => {}
-            Err(err) => return Err(err.into()),
-        }
-        let deadline = Instant::now() + READY_TIMEOUT;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(SandboxError::Exec(format!("pod {name} did not start")));
-            }
-            match pods.get(&name).await {
-                Ok(pod) if pod_running(&pod) => break,
-                Ok(pod) if pod_failed(&pod) => {
-                    return Err(SandboxError::Exec(format!("pod {name} failed to start")));
-                }
-                Ok(_) => {}
-                Err(err) => return Err(err.into()),
-            }
-            tokio::time::sleep(POLL_INTERVAL).await;
-        }
-        self.mark_ready(id, org, &name).await?;
-        Ok(())
-    }
-
     /// Records `ready` for a sandbox whose pod is running and emits the change,
     /// returning whether the row moved: `false` when it was no longer
     /// `creating`, since a delete or the stale-create sweep got there first.
@@ -1013,10 +1027,10 @@ impl SandboxService {
     }
 
     /// Records `failed` when a pod could not be started, returning whether the
-    /// row moved. The pod it may have left behind goes first: a failed sandbox
-    /// holds no quota slot, so nothing may keep running for it (G2-D2).
+    /// row moved. The pod (or SandboxClaim) it may have left behind goes first:
+    /// a failed sandbox holds no quota slot, so nothing may keep running for it (G2-D2).
     async fn fail(&self, id: &str, org: &OrgName) -> bool {
-        self.remove_pod(org, &manifest::pod_name(id)).await;
+        self.remove_sandbox_objects(org, id, None).await;
         let Ok(mut tx) = self.store.org_tx(org).await else {
             return false;
         };
@@ -1044,7 +1058,8 @@ impl SandboxService {
         changed
     }
 
-    /// Deletes the pod and records `deleted`, emitting both state changes.
+    /// Deletes the pod (and any SandboxClaim) and records `deleted`, emitting
+    /// both state changes.
     async fn destroy(&self, row: &SandboxRow) -> Result<()> {
         let org = OrgName::new(&row.org_id).map_err(|source| {
             daimyo_store::StoreError::invalid_id("org", row.org_id.clone(), source)
@@ -1062,14 +1077,9 @@ impl SandboxService {
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-        if let Some(pod) = &row.pod {
-            let pods = self.pods(&org);
-            match pods.delete(pod, &DeleteParams::default()).await {
-                Ok(_) => {}
-                Err(kube::Error::Api(status)) if status.code == 404 => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
+        self.backend
+            .delete(&org, &row.id, row.pod.as_deref())
+            .await?;
         let mut tx = self.store.org_tx(&org).await?;
         let changed = sandboxes::transition(
             &mut tx,
@@ -1123,7 +1133,7 @@ impl SandboxService {
         Ok(())
     }
 
-    /// Deletes one org's sandbox pods that no live row accounts for.
+    /// Deletes one org's sandbox pods (and claims) that no live row accounts for.
     async fn reap_org_orphans(&self, org: &OrgName) -> Result<usize> {
         let pods = self.pods(org);
         let listed = pods
@@ -1134,6 +1144,12 @@ impl SandboxService {
             let Some(id) = pod.labels().get(manifest::LABEL_SANDBOX) else {
                 continue;
             };
+            // Pre-warmed `SandboxWarmPool` pods carry the sentinel label so
+            // `daimyo-sandbox-egress-deny` matches them before claim; they are
+            // owned by the agent-sandbox controller, never orphans.
+            if id == manifest::WARMPOOL_SENTINEL {
+                continue;
+            }
             let mut conn = self.store.engine_conn().await?;
             let row = sandboxes::get(&mut conn, id).await?;
             drop(conn);
@@ -1141,14 +1157,33 @@ impl SandboxService {
                 continue;
             }
             let name = pod.name_any();
-            match pods.delete(&name, &DeleteParams::default()).await {
-                Ok(_) => {
+            match self.backend.delete(org, id, Some(&name)).await {
+                Ok(()) => {
                     tracing::info!(%org, sandbox = %id, pod = %name, "deleted an orphan sandbox pod");
                     reaped += 1;
                 }
-                Err(kube::Error::Api(status)) if status.code == 404 => {}
                 Err(err) => {
                     tracing::warn!(%org, sandbox = %id, pod = %name, error = %err, "deleting an orphan sandbox pod failed");
+                }
+            }
+        }
+        for (claim_name, id) in self.backend.list_claims(org).await? {
+            if id == manifest::WARMPOOL_SENTINEL {
+                continue;
+            }
+            let mut conn = self.store.engine_conn().await?;
+            let row = sandboxes::get(&mut conn, &id).await?;
+            drop(conn);
+            if !row.is_none_or(|row| row.state == SandboxState::Deleted) {
+                continue;
+            }
+            match self.backend.delete_claim(org, &claim_name).await {
+                Ok(()) => {
+                    tracing::info!(%org, sandbox = %id, claim = %claim_name, "deleted an orphan SandboxClaim");
+                    reaped += 1;
+                }
+                Err(err) => {
+                    tracing::warn!(%org, sandbox = %id, claim = %claim_name, error = %err, "deleting an orphan SandboxClaim failed");
                 }
             }
         }
@@ -1185,15 +1220,12 @@ impl SandboxService {
         Ok(())
     }
 
-    /// Deletes a sandbox pod, tolerating one already gone. A failure is logged:
-    /// the reaper removes what this misses when the row expires.
-    async fn remove_pod(&self, org: &OrgName, name: &str) {
-        match self.pods(org).delete(name, &DeleteParams::default()).await {
-            Ok(_) => {}
-            Err(kube::Error::Api(status)) if status.code == 404 => {}
-            Err(err) => {
-                tracing::warn!(%org, pod = %name, error = %err, "deleting a sandbox pod failed");
-            }
+    /// Deletes a sandbox's pod and any `SandboxClaim`, tolerating objects
+    /// already gone. A failure is logged: the reaper removes what this misses
+    /// when the row expires.
+    async fn remove_sandbox_objects(&self, org: &OrgName, id: &str, pod_name: Option<&str>) {
+        if let Err(err) = self.backend.delete(org, id, pod_name).await {
+            tracing::warn!(%org, sandbox = %id, pod = ?pod_name, error = %err, "deleting sandbox objects failed");
         }
     }
 
@@ -1275,7 +1307,8 @@ impl SandboxService {
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         if changed {
             tracing::warn!(%org, sandbox = %row.id, reason, "a sandbox pod was lost");
-            self.remove_pod(org, &pod_of(row)).await;
+            self.remove_sandbox_objects(org, &row.id, Some(&pod_of(row)))
+                .await;
         }
         Ok(changed)
     }
@@ -1427,14 +1460,14 @@ fn view(row: &SandboxRow) -> SandboxView {
     }
 }
 
-fn pod_running(pod: &Pod) -> bool {
+pub(crate) fn pod_running(pod: &Pod) -> bool {
     pod.status
         .as_ref()
         .and_then(|status| status.phase.as_deref())
         == Some("Running")
 }
 
-fn pod_failed(pod: &Pod) -> bool {
+pub(crate) fn pod_failed(pod: &Pod) -> bool {
     matches!(
         pod.status
             .as_ref()

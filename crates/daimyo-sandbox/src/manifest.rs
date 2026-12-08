@@ -18,6 +18,10 @@ use crate::service::SandboxConfig;
 pub const LABEL_ORG: &str = "daimyo.shdr.ch/org";
 /// Label carrying the sandbox id.
 pub const LABEL_SANDBOX: &str = "daimyo.shdr.ch/sandbox";
+/// Sentinel value for `LABEL_SANDBOX` placed on pre-warmed `SandboxWarmPool`
+/// pods so `daimyo-sandbox-egress-deny` matches them before claim while the
+/// orphan reaper leaves idle warm-pool pods untouched.
+pub const WARMPOOL_SENTINEL: &str = "warmpool";
 /// Label carrying the owning task id, present only for task-owned sandboxes.
 pub const LABEL_OWNER_TASK: &str = "daimyo.shdr.ch/owner-task";
 
@@ -98,15 +102,24 @@ pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
     }
 }
 
-fn labels(req: &PodRequest<'_>) -> BTreeMap<String, String> {
+/// Builds the standard Daimyo labels attached to a sandbox Pod or `SandboxClaim`.
+pub fn sandbox_labels(
+    org: &OrgName,
+    id: &str,
+    owner_task: Option<&str>,
+) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::from([
-        (LABEL_ORG.to_owned(), req.org.to_string()),
-        (LABEL_SANDBOX.to_owned(), req.id.to_owned()),
+        (LABEL_ORG.to_owned(), org.to_string()),
+        (LABEL_SANDBOX.to_owned(), id.to_owned()),
     ]);
-    if let Some(task) = req.owner_task {
+    if let Some(task) = owner_task {
         labels.insert(LABEL_OWNER_TASK.to_owned(), task.to_owned());
     }
     labels
+}
+
+fn labels(req: &PodRequest<'_>) -> BTreeMap<String, String> {
+    sandbox_labels(req.org, req.id, req.owner_task)
 }
 
 fn pod_security_context() -> PodSecurityContext {

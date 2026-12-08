@@ -77,6 +77,48 @@ pub enum Runtime {
     Molecule,
 }
 
+/// How a pod's `/workspace` volume is backed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceVolume {
+    /// Ephemeral `emptyDir` bounded by `resources.workspace` (default).
+    #[default]
+    EmptyDir,
+    /// Persistent thin-provisioned block volume (`PersistentVolumeClaim`, e.g.
+    /// Ceph RBD attached via `virtio-blk`) surviving cold/hot transitions.
+    Pvc {
+        /// PVC name inside the task namespace (`ws-<session_id_lower>`).
+        claim_name: String,
+        /// Optional `VolumeSnapshot` name to thin-clone from when creating the
+        /// PVC for the first time (e.g. post-compaction resume, fork, rewind).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_snapshot: Option<String>,
+        /// StorageClass name (e.g. `ceph-rbd`).
+        storage_class: String,
+        /// Virtual capacity requested for the PVC (e.g. `20Gi`).
+        size: String,
+    },
+}
+
+impl WorkspaceVolume {
+    /// Whether this workspace is backed by a persistent block PVC.
+    pub fn is_pvc(&self) -> bool {
+        matches!(self, Self::Pvc { .. })
+    }
+}
+
+/// Deterministic PVC name for a session's persistent workspace: `ws-<id>`,
+/// lowercased for RFC 1123 DNS-label validity.
+pub fn workspace_pvc_name(workload: &Workload) -> String {
+    format!("ws-{workload}").to_lowercase()
+}
+
+/// Deterministic `VolumeSnapshot` name for a session checkpoint or compaction:
+/// `ws-<id>-<suffix>`, lowercased for RFC 1123 validity.
+pub fn workspace_snapshot_name(workload: &Workload, suffix: &str) -> String {
+    format!("ws-{workload}-{suffix}").to_lowercase()
+}
+
 /// Everything a backend needs to start one task (§8.3).
 ///
 /// `grants` holds secrets, so this type's `Debug` output redacts it.
@@ -133,6 +175,14 @@ pub struct LaunchSpec {
     /// can name a file there (§9.6). A molecule run takes none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<daimyo_types::mounts::AgentMount>,
+    /// How `/workspace` itself is backed (`emptyDir` by default, or a
+    /// persistent block `PersistentVolumeClaim` for Pod coding sessions).
+    #[serde(default, skip_serializing_if = "is_empty_dir")]
+    pub workspace: WorkspaceVolume,
+}
+
+fn is_empty_dir(volume: &WorkspaceVolume) -> bool {
+    matches!(volume, WorkspaceVolume::EmptyDir)
 }
 
 /// The presigned journal objects a relaunched pod restores (§8.7).
@@ -178,6 +228,7 @@ impl std::fmt::Debug for LaunchSpec {
                 &self.workspace_readonly_in_sidecar,
             )
             .field("mounts", &self.mounts)
+            .field("workspace", &self.workspace)
             .finish()
     }
 }
@@ -246,6 +297,10 @@ pub struct KataConfig {
     /// Always-on static Nix configuration injected into every Kata task and
     /// session pod; `None` leaves Nix unconfigured.
     pub nix: Option<NixConfig>,
+    /// Collapse 2+ sidecar init steps (`restore`, `restore-journal`,
+    /// `fetch-memory`, `fetch-inputs`) into one combined `bootstrap` init
+    /// container that runs workspace restore and memory fetch in parallel.
+    pub combined_bootstrap: bool,
 }
 
 impl Default for KataConfig {
@@ -260,6 +315,7 @@ impl Default for KataConfig {
             start_timeout_secs: 300,
             otlp_traces_endpoint: None,
             nix: None,
+            combined_bootstrap: true,
         }
     }
 }

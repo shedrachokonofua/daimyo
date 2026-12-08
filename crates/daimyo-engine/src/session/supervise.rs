@@ -204,22 +204,15 @@ impl SessionEngine {
         loop {
             if scan {
                 wake.drain();
-                // A cold parent whose background call finished is warmed first,
-                // so the claim below picks the now-hot session up (§11a.9).
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    () = self.wake_cold() => {}
-                }
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    () = self.sweep_expired_swarms() => {}
-                }
+                // Claim newly warmed / hot sessions first so `:warm` and queued
+                // messages start their supervisors immediately without waiting
+                // behind cold-wake or swarm expiry scans.
                 let excluded: Vec<&str> = held.values().map(|id| id.as_str()).collect();
                 let batch = tokio::select! {
                     _ = shutdown.cancelled() => break,
                     batch = self.claim(&excluded) => batch,
                 };
-                scan = batch.len() as i64 >= CLAIM_BATCH;
+                let mut rescan = batch.len() as i64 >= CLAIM_BATCH;
                 for session in batch {
                     deferred.remove(&session);
                     let failed = failures.get(&session).copied().unwrap_or(0);
@@ -232,6 +225,21 @@ impl SessionEngine {
                     ));
                     held.insert(task.id(), session);
                 }
+                // A cold parent whose background call finished is warmed after
+                // the immediate claim pass; if anything woke, trigger an
+                // immediate rescan so it is claimed on the very next pass (§11a.9).
+                let woke_any = tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    woke = self.wake_cold() => woke,
+                };
+                if woke_any {
+                    rescan = true;
+                }
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    () = self.sweep_expired_swarms() => {}
+                }
+                scan = rescan;
                 let next = deferred_claim_deadline(&mut deferred, Instant::now(), backstop);
                 wait.as_mut().reset(next);
                 continue;
@@ -303,7 +311,7 @@ impl SessionEngine {
     /// between the child's terminal commit and the wake is recovered. A
     /// session the hot-slot limit refuses stays cold with its completion
     /// pending and is retried on the next pass.
-    async fn wake_cold(&self) {
+    async fn wake_cold(&self) -> bool {
         let pending = match self.deps.store.engine_tx().await {
             Ok(mut tx) => {
                 let pending = sessions_with_pending(&mut tx).await;
@@ -312,17 +320,20 @@ impl SessionEngine {
             }
             Err(err) => {
                 warn!(error = %err, "cold session discovery could not open a transaction");
-                return;
+                return false;
             }
         };
+        let mut woke = false;
         for session in pending {
             match crate::session::jobs::wake_cold(&self.deps, &session).await {
-                Ok(_) => {}
+                Ok(true) => woke = true,
+                Ok(false) => {}
                 Err(err) => {
                     warn!(%session, error = %err, "waking a cold session for a job completion failed");
                 }
             }
         }
+        woke
     }
 
     /// Closes open runtime swarms whose TTL deadline has passed (SPEC-0005).
@@ -885,6 +896,10 @@ impl Guard {
     /// `None` when the pod could not start: the session is cold then (see
     /// [`Self::fail_start`]) and this supervisor is done.
     async fn ensure_pod(&mut self) -> Result<Option<url::Url>, String> {
+        // Capture claim timestamps before any S3 `journal_manifest()` or locate
+        // I/O so the cold-resume `claim` metric measures real claim latency.
+        let claimed_at = Utc::now();
+        let claimed_instant = Instant::now();
         self.resume = None;
         if let Some(handle) = self.row.pod_handle.clone().map(Handle) {
             match self.deps.backend.locate(&handle).await {
@@ -944,7 +959,24 @@ impl Guard {
         // Where this launch spends its time (§15.4): `prepare` runs from here
         // to the backend call, `total` to the pod being ready.
         let launch_started = Instant::now();
-        let journal_manifest = self.journal_manifest().await;
+        let pvc_cfg = self.uses_pvc_workspace().cloned();
+        let pvc_backed = pvc_cfg.is_some()
+            && (self.row.workspace_pvc.is_some() || self.row.workspace_snapshot.is_some());
+        let skip_s3_restore = pvc_backed
+            || (pvc_cfg.is_some()
+                && self.row.workspace_ref.is_none()
+                && self.row.forked_from.is_none());
+        let fresh_pvc_without_history = pvc_cfg.is_some()
+            && self.resume_turn.is_none()
+            && self.row.workspace_pvc.is_none()
+            && self.row.workspace_snapshot.is_none()
+            && self.row.workspace_ref.is_none()
+            && self.row.forked_from.is_none();
+        let journal_manifest = if fresh_pvc_without_history {
+            None
+        } else {
+            self.journal_manifest().await
+        };
         // On a normal cold resume (no in-flight turn recovery), when a session's
         // journal chain has accumulated increments and a proven covering cold
         // snapshot (`workspace-N.tar.zst`) is strictly smaller than the full
@@ -953,46 +985,48 @@ impl Guard {
         // compacted base generation automatically.
         let mut restore = None;
         let mut journal_restore = None;
-        if self.resume_turn.is_none()
-            && let Some(manifest) = journal_manifest.as_ref()
-            && let Some(chain) = manifest.restore_chain()
-            && !chain.increments.is_empty()
-        {
-            let chain_bytes = chain.base.bytes.saturating_add(
-                chain
-                    .increments
-                    .iter()
-                    .map(|increment| increment.bytes)
-                    .sum::<u64>(),
-            );
-            let snapshot_bytes = self.row.workspace_bytes.unwrap_or(0);
-            if snapshot_bytes > 0
-                && (snapshot_bytes as u64) < chain_bytes
-                && let Some(url) = self.covered_snapshot().await?
+        if !skip_s3_restore {
+            if self.resume_turn.is_none()
+                && let Some(manifest) = journal_manifest.as_ref()
+                && let Some(chain) = manifest.restore_chain()
+                && !chain.increments.is_empty()
             {
-                tracing::info!(
-                    session = %self.row.id,
-                    chain_bytes,
-                    chain_increments = chain.increments.len(),
-                    snapshot_bytes,
-                    "preferring proven covering cold snapshot over multi-increment journal chain",
+                let chain_bytes = chain.base.bytes.saturating_add(
+                    chain
+                        .increments
+                        .iter()
+                        .map(|increment| increment.bytes)
+                        .sum::<u64>(),
                 );
-                restore = Some(url);
-            }
-        }
-        if restore.is_none() {
-            journal_restore = match &journal_manifest {
-                Some(manifest) => {
-                    crate::journal::restore(
-                        &self.deps,
-                        &self.bucket().await?,
-                        &self.journal_prefix(),
-                        manifest,
-                    )
-                    .await
+                let snapshot_bytes = self.row.workspace_bytes.unwrap_or(0);
+                if snapshot_bytes > 0
+                    && (snapshot_bytes as u64) < chain_bytes
+                    && let Some(url) = self.covered_snapshot().await?
+                {
+                    tracing::info!(
+                        session = %self.row.id,
+                        chain_bytes,
+                        chain_increments = chain.increments.len(),
+                        snapshot_bytes,
+                        "preferring proven covering cold snapshot over multi-increment journal chain",
+                    );
+                    restore = Some(url);
                 }
-                None => None,
-            };
+            }
+            if restore.is_none() {
+                journal_restore = match &journal_manifest {
+                    Some(manifest) => {
+                        crate::journal::restore(
+                            &self.deps,
+                            &self.bucket().await?,
+                            &self.journal_prefix(),
+                            manifest,
+                        )
+                        .await
+                    }
+                    None => None,
+                };
+            }
         }
         if let Some(turn) = self.resume_turn.clone() {
             match self
@@ -1013,10 +1047,10 @@ impl Guard {
         }
         // A fork restores its copied journal chain; otherwise the saved
         // workspace snapshot remains the cold path (§11a.2, §8.7).
-        if restore.is_none() && journal_restore.is_none() {
+        if !skip_s3_restore && restore.is_none() && journal_restore.is_none() {
             restore = self.restore_url().await?;
         }
-        let resumed = restore.is_some() || journal_restore.is_some();
+        let resumed = restore.is_some() || journal_restore.is_some() || pvc_backed;
         // A cold→hot transition this supervisor is the first to serve
         // starts the cold-resume span (§15.4): the stamp names when the
         // turn or `:warm` woke the session, and the restore names the size
@@ -1033,7 +1067,7 @@ impl Guard {
                     journal_restore.as_ref().and(journal_manifest.as_ref()),
                     &self.row,
                 ),
-                claimed: Instant::now(),
+                claimed: claimed_instant,
                 ready: None,
             };
             // Once per resume: a launch retry keeps this span, so `launch`
@@ -1041,14 +1075,51 @@ impl Guard {
             self.observe_cold_resume_stage(
                 &resume,
                 "claim",
-                (Utc::now() - warmed_at)
+                (claimed_at - warmed_at)
                     .to_std()
                     .map_or(0.0, |span| span.as_secs_f64()),
             );
             self.cold_resume = Some(resume);
         }
-        let (inputs, presigned) = self.next_turn_inputs().await?;
-        let (set, grants_expire) = match self.mint_set().await {
+        // Run independent launch preparation I/O in parallel: presigning the
+        // next turn's file inputs, minting grants, and resolving memory mounts.
+        // Using `tokio::join!` (rather than cancelling mid-flight) ensures any
+        // successfully minted credentials are explicitly torn down on error.
+        let memory_fut = async {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| (false, e.to_string()))?;
+            let org = self.org().map_err(|e| (false, e))?;
+            let project = self.project().map_err(|e| (false, e))?;
+            let session = self.session().map_err(|e| (false, e))?;
+            let mounts = crate::memory::workload_mounts(
+                &mut tx,
+                &org,
+                &self.compiled.memory,
+                &Workload::Session(session),
+            )
+            .await
+            .map_err(|e| (false, e.to_string()))?;
+            drop(tx);
+            crate::memory::resolve_mounts(&self.deps, &org, &project, &mounts)
+                .await
+                .map_err(|e| (true, e.to_string()))
+        };
+        let (inputs_res, mint_res, memory_res) =
+            tokio::join!(self.next_turn_inputs(), self.mint_set(), memory_fut);
+        let (inputs, presigned) = match inputs_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                if mint_res.is_ok() {
+                    self.tear_down().await;
+                }
+                return Err(err);
+            }
+        };
+        let (set, grants_expire) = match mint_res {
             Ok(minted) => minted,
             // The broker rolled back what it minted; a mint failure is a
             // start failure, retried like one and then failing the turns.
@@ -1061,7 +1132,9 @@ impl Guard {
                 return Ok(None);
             }
         };
-        let set = self.with_journal_sink(set, &journal_manifest).await;
+        let set = self
+            .with_journal_sink(set, &journal_manifest, pvc_cfg.is_some())
+            .await;
         if set.file.journal.is_none()
             && self
                 .resume
@@ -1076,40 +1149,16 @@ impl Guard {
             self.tear_down().await;
             return Err(error.to_owned());
         }
-        // The memory mounts are resolved here for the same reason as they are
-        // for a task: a store may have gained documents since the session was
-        // opened, and a relaunch fetches the versions current now (§11c.3).
-        // What it mounts is what the session holds: the stores its agent's
-        // spec lists and the ones attached when it was created (SPEC-0004).
-        let mounts = {
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
-            crate::memory::workload_mounts(
-                &mut tx,
-                &self.org()?,
-                &self.compiled.memory,
-                &Workload::Session(self.session()?),
-            )
-            .await
-            .map_err(|e| e.to_string())?
-        };
-        let memory = match crate::memory::resolve_mounts(
-            &self.deps,
-            &self.org()?,
-            &self.project()?,
-            &mounts,
-        )
-        .await
-        {
+        let memory = match memory_res {
             Ok(memory) => memory,
-            Err(err) => {
+            Err((true, err)) => {
                 self.fail_start(&format!("resolving the memory mounts failed: {err}"))
                     .await?;
                 return Ok(None);
+            }
+            Err((false, err)) => {
+                self.tear_down().await;
+                return Err(err);
             }
         };
         let generation = if self.deliveries_enabled() {
@@ -1134,6 +1183,32 @@ impl Guard {
         } else {
             None
         };
+        let workspace = if let Some(pvc_cfg) = &pvc_cfg {
+            let workload = Workload::Session(self.session()?);
+            let claim_name = self
+                .row
+                .workspace_pvc
+                .clone()
+                .unwrap_or_else(|| daimyo_launcher::workspace_pvc_name(&workload));
+            let from_snapshot = if self.row.workspace_pvc.is_some() {
+                None
+            } else {
+                self.row.workspace_snapshot.clone()
+            };
+            let size = daimyo_launcher::max_storage_quantity(
+                &self.compiled.resources.workspace,
+                &pvc_cfg.default_size,
+            )
+            .to_owned();
+            daimyo_launcher::WorkspaceVolume::Pvc {
+                claim_name,
+                from_snapshot,
+                storage_class: pvc_cfg.storage_class.clone(),
+                size,
+            }
+        } else {
+            daimyo_launcher::WorkspaceVolume::EmptyDir
+        };
         let mut spec = self.launch_spec(
             set.file,
             restore,
@@ -1141,6 +1216,7 @@ impl Guard {
             presigned,
             memory,
             generation.as_deref(),
+            workspace,
         )?;
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec).await?;
         let prepared = Instant::now();
@@ -1165,8 +1241,13 @@ impl Guard {
         let (handle, url) = match started {
             Ok(started) => started,
             Err(err @ daimyo_launcher::LaunchError::Restore { .. }) => {
-                let fallback = if matches!(&err, daimyo_launcher::LaunchError::Restore { container, .. } if container == "restore-journal")
-                {
+                let fallback = if matches!(
+                    &err,
+                    daimyo_launcher::LaunchError::Restore { container, .. }
+                        if container == "restore-journal"
+                            || (container == daimyo_launcher::BOOTSTRAP_CONTAINER
+                                && spec.journal_restore.is_some())
+                ) {
                     match self.covered_snapshot().await {
                         Ok(fallback) => fallback,
                         Err(proof_error) => {
@@ -1270,6 +1351,11 @@ impl Guard {
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
             .await
             .map_err(|e| e.to_string())?;
+        if let daimyo_launcher::WorkspaceVolume::Pvc { claim_name, .. } = &spec.workspace {
+            sessions::set_workspace_pvc(&mut tx, &session, claim_name)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         if self.cold_resume.is_some() {
             // The resumed pod is up: the stamp has been served, so its
             // relaunch while hot never starts a second span (§15.4).
@@ -1305,6 +1391,11 @@ impl Guard {
         }
         self.row.pod_handle = Some(handle.0);
         self.row.grants_expires_at = Some(grants_expire);
+        if let daimyo_launcher::WorkspaceVolume::Pvc { claim_name, .. } = &spec.workspace {
+            self.row.workspace_pvc = Some(claim_name.clone());
+            self.row.workspace_snapshot = None;
+            self.row.workspace_pvc_detached_at = None;
+        }
         self.inputs_loaded = inputs;
         self.resumed = resumed;
         self.adopt.extend(self.resume_turn.take());
@@ -1513,6 +1604,47 @@ impl Guard {
         // The turn's last memory writes reach the store before the next turn
         // starts (§11c.3). Best effort and metered.
         self.sync_memory().await;
+        // Async best-effort turn-boundary VolumeSnapshot for O(1) rewind/fork.
+        if let (Some(turn_num), Some(pvc), Some(pvc_cfg)) = (
+            turn.turn
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
+            self.row.workspace_pvc.clone(),
+            self.uses_pvc_workspace().cloned(),
+        ) && !pvc_cfg.snapshot_class.is_empty()
+            && let Ok(target) = self.launch_target()
+            && let Ok(org) = self.org()
+        {
+            let namespace = daimyo_types::crd::tasks_namespace(&org);
+            let snap_name = daimyo_launcher::workspace_snapshot_name(
+                &target.workload,
+                &format!("t{turn_num}"),
+            );
+            let snapshot_class = pvc_cfg.snapshot_class;
+            let backend = self.deps.backend.clone();
+            let session_id = self.row.id.clone();
+            tokio::spawn(async move {
+                if let Err(err) = backend
+                    .snapshot_workspace_pvc(
+                        &namespace,
+                        &target,
+                        &pvc,
+                        &snap_name,
+                        &snapshot_class,
+                        false,
+                    )
+                    .await
+                {
+                    warn!(
+                        session = %session_id,
+                        turn = turn_num,
+                        snapshot = %snap_name,
+                        error = %err,
+                        "async turn-boundary VolumeSnapshot failed"
+                    );
+                }
+            });
+        }
         let mut tx = self
             .deps
             .store
@@ -2810,6 +2942,7 @@ impl Guard {
         &self,
         mut set: MintedSet,
         manifest: &Option<daimyo_archive::journal::Manifest>,
+        event_only: bool,
     ) -> MintedSet {
         let start_sequence = manifest.as_ref().map_or(1, |m| m.last_sequence + 1);
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
@@ -2838,7 +2971,10 @@ impl Guard {
             )
             .await
         {
-            Ok(sink) => set.file = set.file.clone().with_journal(sink),
+            Ok(mut sink) => {
+                sink.event_only = event_only;
+                set.file = set.file.clone().with_journal(sink);
+            }
             Err(err) => warn!(error = %err, "no session journal sink"),
         }
         set
@@ -2934,6 +3070,12 @@ impl Guard {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(());
         };
+        if self.row.workspace_pvc.is_some() {
+            // PVC-backed workspace survives pod teardown in place; skip S3
+            // tar.zst archive upload and only flush memory mounts.
+            self.sync_memory().await;
+            return Ok(());
+        }
         if let Some((key, seq)) = save_workspace(&self.deps, &self.row, &handle).await? {
             self.row.workspace_ref = Some(key);
             self.row.snapshot_seq = seq;
@@ -3329,6 +3471,12 @@ impl Guard {
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        let detached_at = current.workspace_pvc.is_some().then(Utc::now);
+        if let Some(at) = detached_at {
+            sessions::mark_workspace_pvc_detached(&mut tx, &session, at)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         self.emit(&mut tx, SessionState::Cold).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         // A warmed row remains unclaimable while this lease is renewed, even
@@ -3342,6 +3490,9 @@ impl Guard {
         self.release_lease().await;
         self.row.state = SessionState::Cold;
         self.row.evict_requested_at = None;
+        if let Some(at) = detached_at {
+            self.row.workspace_pvc_detached_at = Some(at);
+        }
         Ok(true)
     }
 
@@ -3459,6 +3610,11 @@ impl Guard {
             sessions::clear_eviction(&mut tx, &session)
                 .await
                 .map_err(|e| e.to_string())?;
+            if self.row.workspace_pvc.is_some() {
+                sessions::mark_workspace_pvc_detached(&mut tx, &session, Utc::now())
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             self.emit(&mut tx, SessionState::Cold).await?;
         }
         let turns = sessions::turns(&mut tx, &session)
@@ -4126,7 +4282,19 @@ impl Guard {
         })
     }
 
+    /// Whether this Pod session should use persistent block PVC workspaces.
+    fn uses_pvc_workspace(&self) -> Option<&crate::config::WorkspacePvcConfig> {
+        if crate::supervisor::launch_runtime(&self.compiled) != daimyo_launcher::Runtime::Pod {
+            return None;
+        }
+        if !self.deps.backend.supports_workspace_pvc() {
+            return None;
+        }
+        self.deps.cfg.workspace_pvc.as_ref()
+    }
+
     /// The launch spec: the session id is the pod's workload identity (X2).
+    #[allow(clippy::too_many_arguments)]
     fn launch_spec(
         &self,
         grants: GrantsFile,
@@ -4135,6 +4303,7 @@ impl Guard {
         files: Option<String>,
         memory: crate::memory::ResolvedMounts,
         generation: Option<&str>,
+        workspace: daimyo_launcher::WorkspaceVolume,
     ) -> Result<daimyo_launcher::LaunchSpec, String> {
         let mut env = agent_env(&self.session()?, &grants, &memory.pod, generation);
         crate::supervisor::mounts_env(&mut env, &self.compiled.mounts);
@@ -4159,6 +4328,7 @@ impl Guard {
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: true,
             mounts: self.compiled.mounts.clone(),
+            workspace,
         })
     }
 
@@ -4578,6 +4748,93 @@ async fn release_closed_resources(deps: &EngineDeps, session: &SessionId) {
     // Cooling, a vanished pod and a rewind use tear_down_pod instead: the
     // sandboxes outlive the pod and only closing authorizes their removal.
     crate::completion::cleanup_workload_sandboxes(deps, &Workload::Session(session.clone())).await;
+    release_workspace_volume(deps, session).await;
+}
+
+/// Deletes the persistent workspace PVC (and any unreferenced VolumeSnapshot)
+/// belonging to a closed session. Failures are logged and retried by the
+/// orphan task-object reaper.
+async fn release_workspace_volume(deps: &EngineDeps, session: &SessionId) {
+    let row = match deps.store.engine_tx().await {
+        Ok(mut tx) => match sessions::get(&mut tx, session).await {
+            Ok(row) => {
+                let _ = tx.commit().await;
+                row
+            }
+            Err(err) => {
+                warn!(%session, error = %err, "reading closed session for workspace cleanup failed");
+                return;
+            }
+        },
+        Err(err) => {
+            warn!(%session, error = %err, "opening transaction for workspace cleanup failed");
+            return;
+        }
+    };
+    let Some(row) = row else {
+        return;
+    };
+    let Ok(org) = row.org() else {
+        return;
+    };
+    let namespace = daimyo_types::crd::tasks_namespace(&org);
+    let mut pvc_ok = true;
+    if let Some(pvc) = &row.workspace_pvc {
+        if let Err(err) = deps.backend.delete_workspace_pvc(&namespace, pvc).await {
+            warn!(%session, %pvc, error = %err, "deleting closed session workspace PVC failed");
+            pvc_ok = false;
+        }
+    } else if deps.cfg.workspace_pvc.is_some()
+        && deps.backend.supports_workspace_pvc()
+        && row.runtime == "pod"
+    {
+        // Best-effort cleanup if a first start created the PVC before failing.
+        let deterministic = daimyo_launcher::workspace_pvc_name(&Workload::Session(session.clone()));
+        if let Err(err) = deps
+            .backend
+            .delete_workspace_pvc(&namespace, &deterministic)
+            .await
+        {
+            warn!(%session, pvc = %deterministic, error = %err, "deleting closed session workspace PVC failed");
+            pvc_ok = false;
+        }
+    }
+    if let Some(snap) = &row.workspace_snapshot {
+        let referenced = match deps.store.engine_tx().await {
+            Ok(mut tx) => match sessions::any_referencing_snapshot(&mut tx, &org, snap, Some(session)).await {
+                Ok(referenced) => {
+                    let _ = tx.commit().await;
+                    referenced
+                }
+                Err(err) => {
+                    warn!(%session, snapshot = %snap, error = %err, "checking snapshot references failed; preserving snapshot");
+                    true
+                }
+            },
+            Err(err) => {
+                warn!(%session, snapshot = %snap, error = %err, "opening tx for snapshot reference check failed; preserving snapshot");
+                true
+            }
+        };
+        if !referenced
+            && let Err(err) = deps
+                .backend
+                .delete_workspace_snapshot(&namespace, snap)
+                .await
+        {
+            warn!(%session, snapshot = %snap, error = %err, "deleting closed session workspace VolumeSnapshot failed");
+        }
+    }
+    if pvc_ok
+        && (row.workspace_pvc.is_some() || row.workspace_snapshot.is_some())
+        && let Ok(mut tx) = deps.store.engine_tx().await
+    {
+        if let Err(err) = sessions::clear_workspace_volume(&mut tx, session).await {
+            warn!(%session, error = %err, "clearing closed session workspace columns failed");
+        } else {
+            let _ = tx.commit().await;
+        }
+    }
 }
 
 /// Releases a closed session's pod exactly once across replicas: takes the
@@ -4667,6 +4924,10 @@ async fn save_workspace(
     row: &sessions::SessionRow,
     handle: &Handle,
 ) -> Result<Option<(String, i32)>, String> {
+    if row.workspace_pvc.is_some() {
+        sync_pod_memory(deps, row, handle).await;
+        return Ok(None);
+    }
     let Some(archive) = &deps.archive else {
         return Ok(None);
     };

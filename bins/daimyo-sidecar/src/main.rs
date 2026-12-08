@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 use daimyo_sidecar::config::SidecarConfig;
 use daimyo_sidecar::error::Error;
 use daimyo_sidecar::{
-    conformance, inputs, install_crypto_provider, install_grants, journal, memory, server, snapshot,
+    bootstrap, conformance, inputs, install_crypto_provider, install_grants, journal, memory,
+    server, snapshot,
 };
 
 fn main() -> ExitCode {
@@ -109,6 +110,7 @@ Connection: close\r
 async fn run() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("bootstrap") => bootstrap::bootstrap_command(&args[1..]).await,
         Some("snapshot") => snapshot::snapshot_command(&args[1..]).await,
         Some("restore") => snapshot::restore_command(&args[1..]).await,
         Some("restore-journal") => journal::restore_journal_command(&args[1..]).await,

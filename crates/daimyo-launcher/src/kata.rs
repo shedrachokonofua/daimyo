@@ -5,8 +5,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use daimyo_types::grants::{GrantsFile, SecretBinding};
-use k8s_openapi::api::core::v1::{ConfigMap, ContainerStateTerminated, Pod, Secret};
-use kube::api::{Api, DeleteParams, ListParams, Patch, PatchParams, PostParams, Preconditions};
+use k8s_openapi::api::core::v1::{
+    ConfigMap, ContainerStateTerminated, PersistentVolumeClaim, Pod, Secret,
+};
+use kube::api::{
+    Api, ApiResource, DeleteParams, DynamicObject, GroupVersionKind, ListParams, Patch,
+    PatchParams, PostParams, Preconditions,
+};
 use kube::{Client, Resource, ResourceExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,14 +20,17 @@ use url::Url;
 
 use crate::backend::{Backend, Handle, TaskObject, TaskObjectKind};
 use crate::error::LaunchError;
-use crate::manifest::{self, AGENT_CONTAINER, SIDECAR_CONTAINER};
-use crate::spec::{KataConfig, LaunchSpec, agent_url};
+use crate::manifest::{self, AGENT_CONTAINER, BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER};
+use crate::spec::{KataConfig, LaunchSpec, WorkspaceVolume, agent_url};
 
 /// How long `start` waits for the sidecar and the agent to answer `/readyz`.
 pub const START_TIMEOUT: Duration = Duration::from_secs(300);
 /// How often the pod is read and `/readyz` probed while waiting for
 /// readiness: a task is `running` at most this long after it is ready.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_millis(150);
+/// How long `snapshot_workspace_pvc(..., wait_ready = true)` waits for CSI
+/// `status.readyToUse == true`.
+const SNAPSHOT_READY_TIMEOUT: Duration = Duration::from_secs(120);
 /// The termination grace Kubernetes gives a pod whose spec sets none.
 const DEFAULT_TERMINATION_GRACE: Duration = Duration::from_secs(30);
 /// How long past a deleted pod's grace period `finish` keeps waiting for the
@@ -285,6 +293,23 @@ impl Backend for KataPodBackend {
     }
 
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        if let WorkspaceVolume::Pvc {
+            claim_name,
+            from_snapshot,
+            storage_class,
+            size,
+        } = &spec.workspace
+        {
+            self.ensure_workspace_pvc(
+                &spec.namespace,
+                &spec.target,
+                claim_name,
+                storage_class,
+                size,
+                from_snapshot.as_deref(),
+            )
+            .await?;
+        }
         let objects = manifest::task_objects(spec, &self.cfg);
         let handle = PodHandle {
             namespace: spec.namespace.clone(),
@@ -498,6 +523,19 @@ impl Backend for KataPodBackend {
                 TaskObjectKind::ConfigMap,
                 labelled::<ConfigMap>(&self.client, namespace, TaskObjectKind::ConfigMap).await,
             ),
+            (
+                TaskObjectKind::PersistentVolumeClaim,
+                labelled::<PersistentVolumeClaim>(
+                    &self.client,
+                    namespace,
+                    TaskObjectKind::PersistentVolumeClaim,
+                )
+                .await,
+            ),
+            (
+                TaskObjectKind::VolumeSnapshot,
+                labelled_volume_snapshots(&self.client, namespace).await,
+            ),
         ];
         let mut objects = Vec::new();
         let mut listed = false;
@@ -508,7 +546,9 @@ impl Backend for KataPodBackend {
                     listed = true;
                     objects.extend(found);
                 }
-                Err(LaunchError::Kubernetes(kube::Error::Api(status))) if status.code == 403 => {
+                Err(LaunchError::Kubernetes(kube::Error::Api(status)))
+                    if status.code == 403 || status.code == 404 =>
+                {
                     listed = true;
                     let first = self
                         .forbidden
@@ -519,6 +559,7 @@ impl Backend for KataPodBackend {
                         tracing::warn!(
                             %namespace,
                             ?kind,
+                            code = status.code,
                             message = %status.message,
                             "task objects of this kind are not listable; skipping them"
                         );
@@ -556,8 +597,162 @@ impl Backend for KataPodBackend {
                 )
                 .await
             }
+            TaskObjectKind::PersistentVolumeClaim => {
+                delete(
+                    &Api::<PersistentVolumeClaim>::namespaced(client, namespace),
+                    &object.name,
+                )
+                .await
+            }
+            TaskObjectKind::VolumeSnapshot => {
+                self.delete_workspace_snapshot(namespace, &object.name)
+                    .await
+            }
         }
     }
+
+    fn supports_workspace_pvc(&self) -> bool {
+        true
+    }
+
+    async fn ensure_workspace_pvc(
+        &self,
+        namespace: &str,
+        target: &crate::LaunchTarget,
+        pvc: &str,
+        storage_class: &str,
+        size: &str,
+        from_snapshot: Option<&str>,
+    ) -> Result<(), LaunchError> {
+        let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), namespace);
+        if pvcs
+            .get_opt(pvc)
+            .await
+            .map_err(LaunchError::Kubernetes)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let manifest =
+            manifest::workspace_pvc(namespace, target, pvc, storage_class, size, from_snapshot);
+        create(&pvcs, &manifest).await?;
+        Ok(())
+    }
+
+    async fn snapshot_workspace_pvc(
+        &self,
+        namespace: &str,
+        target: &crate::LaunchTarget,
+        pvc: &str,
+        snapshot_name: &str,
+        snapshot_class: &str,
+        wait_ready: bool,
+    ) -> Result<(), LaunchError> {
+        let api = volume_snapshot_api(self.client.clone(), namespace);
+        let obj =
+            manifest::workspace_snapshot(namespace, target, pvc, snapshot_name, snapshot_class);
+        match api.create(&PostParams::default(), &obj).await {
+            Ok(_) => {}
+            Err(kube::Error::Api(status)) if status.is_already_exists() => {}
+            Err(error) => return Err(create_error(error)),
+        }
+        if !wait_ready {
+            return Ok(());
+        }
+        let deadline = Instant::now() + SNAPSHOT_READY_TIMEOUT;
+        loop {
+            let current = api
+                .get(snapshot_name)
+                .await
+                .map_err(LaunchError::Kubernetes)?;
+            if volume_snapshot_ready(&current) {
+                return Ok(());
+            }
+            if let Some(err_msg) = volume_snapshot_error(&current) {
+                return Err(LaunchError::Handle(format!(
+                    "VolumeSnapshot {namespace}/{snapshot_name} failed: {err_msg}"
+                )));
+            }
+            if Instant::now() >= deadline {
+                return Err(LaunchError::Handle(format!(
+                    "VolumeSnapshot {namespace}/{snapshot_name} did not become ready within {SNAPSHOT_READY_TIMEOUT:?}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    async fn delete_workspace_pvc(&self, namespace: &str, pvc: &str) -> Result<(), LaunchError> {
+        delete(
+            &Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), namespace),
+            pvc,
+        )
+        .await
+    }
+
+    async fn delete_workspace_snapshot(
+        &self,
+        namespace: &str,
+        snapshot_name: &str,
+    ) -> Result<(), LaunchError> {
+        let api = volume_snapshot_api(self.client.clone(), namespace);
+        match api.delete(snapshot_name, &DeleteParams::default()).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(status)) if status.is_not_found() => Ok(()),
+            Err(error) => Err(LaunchError::Kubernetes(error)),
+        }
+    }
+}
+
+fn volume_snapshot_api(client: Client, namespace: &str) -> Api<DynamicObject> {
+    let ar = ApiResource::from_gvk(&GroupVersionKind::gvk(
+        "snapshot.storage.k8s.io",
+        "v1",
+        "VolumeSnapshot",
+    ));
+    Api::namespaced_with(client, namespace, &ar)
+}
+
+async fn labelled_volume_snapshots(
+    client: &Client,
+    namespace: &str,
+) -> Result<Vec<TaskObject>, LaunchError> {
+    let api = volume_snapshot_api(client.clone(), namespace);
+    let list = api
+        .list(&ListParams::default().labels(manifest::LABEL_TASK))
+        .await
+        .map_err(LaunchError::Kubernetes)?;
+    Ok(list
+        .items
+        .into_iter()
+        .filter_map(|object| {
+            let task = object.labels().get(manifest::LABEL_TASK)?.clone();
+            Some(TaskObject {
+                kind: TaskObjectKind::VolumeSnapshot,
+                name: object.name_any(),
+                task,
+            })
+        })
+        .collect())
+}
+
+fn volume_snapshot_ready(snapshot: &DynamicObject) -> bool {
+    snapshot
+        .data
+        .get("status")
+        .and_then(|status| status.get("readyToUse"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn volume_snapshot_error(snapshot: &DynamicObject) -> Option<String> {
+    snapshot
+        .data
+        .get("status")
+        .and_then(|status| status.get("error"))
+        .and_then(|err| err.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
 }
 
 /// The objects of kind `K` in `namespace` that carry the task label.
@@ -1196,7 +1391,7 @@ pub(crate) fn restore_failure(pod: &Pod) -> Option<LaunchError> {
     for container in statuses {
         if !matches!(
             container.name.as_str(),
-            "restore-workspace" | "restore-journal"
+            "restore-workspace" | "restore-journal" | BOOTSTRAP_CONTAINER
         ) {
             continue;
         }

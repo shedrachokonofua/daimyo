@@ -43,7 +43,7 @@ spec:
           path: /readyz
           port: 8080
           scheme: HTTP
-        periodSeconds: 2
+        periodSeconds: 1
         timeoutSeconds: 1
       resources:
         limits:
@@ -86,7 +86,7 @@ spec:
             - /daimyo-sidecar
             - probe
         failureThreshold: 3
-        periodSeconds: 2
+        periodSeconds: 1
         timeoutSeconds: 1
       resources:
         limits:
@@ -108,6 +108,14 @@ spec:
         runAsUser: 65534
         seccompProfile:
           type: RuntimeDefault
+      startupProbe:
+        exec:
+          command:
+            - /daimyo-sidecar
+            - probe
+        failureThreshold: 30
+        periodSeconds: 1
+        timeoutSeconds: 1
       volumeMounts:
         - mountPath: /grants
           name: grants

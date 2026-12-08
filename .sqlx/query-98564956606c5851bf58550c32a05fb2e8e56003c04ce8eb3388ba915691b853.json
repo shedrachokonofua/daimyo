@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS ( SELECT 1 FROM sessions WHERE org_id = $1 AND workspace_snapshot = $2 AND state <> 'closed' AND ($3::text IS NULL OR id <> $3) ) AS \"exists!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "98564956606c5851bf58550c32a05fb2e8e56003c04ce8eb3388ba915691b853"
+}

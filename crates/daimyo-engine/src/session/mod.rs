@@ -21,6 +21,7 @@ pub mod fork;
 pub mod import;
 pub mod rewind;
 pub mod workspace;
+pub mod workspace_compaction;
 pub use fork::ForkSession;
 pub use import::{ImportSession, ImportSessions, ImportTurn, ImportedSession};
 pub use rewind::{Restore, Rewind, RewindMessage, RewindSession};

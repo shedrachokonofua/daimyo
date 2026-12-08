@@ -164,6 +164,59 @@ impl Backend for RoutedBackend {
     ) -> Result<(), LaunchError> {
         self.pod.delete_task_object(namespace, object).await
     }
+
+    fn supports_workspace_pvc(&self) -> bool {
+        self.pod.supports_workspace_pvc()
+    }
+
+    async fn ensure_workspace_pvc(
+        &self,
+        namespace: &str,
+        target: &LaunchTarget,
+        pvc: &str,
+        storage_class: &str,
+        size: &str,
+        from_snapshot: Option<&str>,
+    ) -> Result<(), LaunchError> {
+        self.pod
+            .ensure_workspace_pvc(namespace, target, pvc, storage_class, size, from_snapshot)
+            .await
+    }
+
+    async fn snapshot_workspace_pvc(
+        &self,
+        namespace: &str,
+        target: &LaunchTarget,
+        pvc: &str,
+        snapshot_name: &str,
+        snapshot_class: &str,
+        wait_ready: bool,
+    ) -> Result<(), LaunchError> {
+        self.pod
+            .snapshot_workspace_pvc(
+                namespace,
+                target,
+                pvc,
+                snapshot_name,
+                snapshot_class,
+                wait_ready,
+            )
+            .await
+    }
+
+    async fn delete_workspace_pvc(&self, namespace: &str, pvc: &str) -> Result<(), LaunchError> {
+        self.pod.delete_workspace_pvc(namespace, pvc).await
+    }
+
+    async fn delete_workspace_snapshot(
+        &self,
+        namespace: &str,
+        snapshot_name: &str,
+    ) -> Result<(), LaunchError> {
+        self.pod
+            .delete_workspace_snapshot(namespace, snapshot_name)
+            .await
+    }
 }
 
 #[cfg(test)]

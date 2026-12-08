@@ -43,7 +43,7 @@ spec:
           path: /readyz
           port: 8080
           scheme: HTTP
-        periodSeconds: 2
+        periodSeconds: 1
         timeoutSeconds: 1
       resources:
         limits:
@@ -86,8 +86,8 @@ spec:
       name: restore-workspace
       resources:
         limits:
-          cpu: 500m
-          memory: 256Mi
+          cpu: "1"
+          memory: 2Gi
         requests:
           cpu: 50m
           memory: 64Mi
@@ -125,7 +125,7 @@ spec:
             - /daimyo-sidecar
             - probe
         failureThreshold: 3
-        periodSeconds: 2
+        periodSeconds: 1
         timeoutSeconds: 1
       resources:
         limits:
@@ -147,6 +147,14 @@ spec:
         runAsUser: 65534
         seccompProfile:
           type: RuntimeDefault
+      startupProbe:
+        exec:
+          command:
+            - /daimyo-sidecar
+            - probe
+        failureThreshold: 30
+        periodSeconds: 1
+        timeoutSeconds: 1
       volumeMounts:
         - mountPath: /grants
           name: grants

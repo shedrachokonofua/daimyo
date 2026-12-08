@@ -3840,6 +3840,7 @@ mod tests {
                     output: None,
                 },
             ],
+            event_only: false,
         };
         let journal = Journal::open(sink, work.clone(), spool.clone())
             .await

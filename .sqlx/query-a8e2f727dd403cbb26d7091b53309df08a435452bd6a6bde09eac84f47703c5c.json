@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key FROM sessions WHERE org_id = $1 AND state = 'hot' AND evict_requested_at IS NULL AND ($2::text IS NULL OR id <> $2) AND NOT EXISTS ( SELECT 1 FROM tasks WHERE tasks.session_id = sessions.id AND tasks.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') ) AND NOT EXISTS ( SELECT 1 FROM session_jobs WHERE session_jobs.session_id = sessions.id AND session_jobs.state IN ('running', 'stopping') AND session_jobs.kind <> 'agent_call' ) AND NOT EXISTS ( SELECT 1 FROM session_job_deliveries WHERE session_job_deliveries.session_id = sessions.id AND session_job_deliveries.state IN ('pending', 'claimed') ) ORDER BY last_activity_at, id FOR UPDATE SKIP LOCKED LIMIT 1",
+  "query": "SELECT id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at, workspace_ref, workspace_bytes, workspace_pvc, workspace_snapshot, workspace_pvc_detached_at, checkpoint, snapshot_seq, next_turn, pod_handle, grants_expires_at, last_activity_at, evict_requested_at, warmed_at, warm_trigger, lease_owner, lease_expires_at, created_at, updated_at, ended_at, forked_from, forked_at_turn, parent_session, runtime, swarm_id, swarm_alias, swarm_reply_to, swarm_turn_budget_usd, session_key FROM sessions WHERE id = $1",
   "describe": {
     "columns": [
       {
@@ -148,6 +148,39 @@
       },
       {
         "ordinal": 13,
+        "name": "workspace_pvc",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "workspace_pvc"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "workspace_snapshot",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "workspace_snapshot"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "workspace_pvc_detached_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "workspace_pvc_detached_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
         "name": "checkpoint",
         "type_info": "Jsonb",
         "origin": {
@@ -158,7 +191,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 17,
         "name": "snapshot_seq",
         "type_info": "Int4",
         "origin": {
@@ -169,7 +202,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 18,
         "name": "next_turn",
         "type_info": "Int4",
         "origin": {
@@ -180,7 +213,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 19,
         "name": "pod_handle",
         "type_info": "Jsonb",
         "origin": {
@@ -191,7 +224,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 20,
         "name": "grants_expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -202,7 +235,7 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 21,
         "name": "last_activity_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -213,7 +246,7 @@
         }
       },
       {
-        "ordinal": 19,
+        "ordinal": 22,
         "name": "evict_requested_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -224,7 +257,7 @@
         }
       },
       {
-        "ordinal": 20,
+        "ordinal": 23,
         "name": "warmed_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -235,7 +268,7 @@
         }
       },
       {
-        "ordinal": 21,
+        "ordinal": 24,
         "name": "warm_trigger",
         "type_info": "Text",
         "origin": {
@@ -246,7 +279,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 25,
         "name": "lease_owner",
         "type_info": "Text",
         "origin": {
@@ -257,7 +290,7 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 26,
         "name": "lease_expires_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -268,7 +301,7 @@
         }
       },
       {
-        "ordinal": 24,
+        "ordinal": 27,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -279,7 +312,7 @@
         }
       },
       {
-        "ordinal": 25,
+        "ordinal": 28,
         "name": "updated_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -290,7 +323,7 @@
         }
       },
       {
-        "ordinal": 26,
+        "ordinal": 29,
         "name": "ended_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -301,7 +334,7 @@
         }
       },
       {
-        "ordinal": 27,
+        "ordinal": 30,
         "name": "forked_from",
         "type_info": "Text",
         "origin": {
@@ -312,7 +345,7 @@
         }
       },
       {
-        "ordinal": 28,
+        "ordinal": 31,
         "name": "forked_at_turn",
         "type_info": "Int4",
         "origin": {
@@ -323,7 +356,7 @@
         }
       },
       {
-        "ordinal": 29,
+        "ordinal": 32,
         "name": "parent_session",
         "type_info": "Text",
         "origin": {
@@ -334,7 +367,7 @@
         }
       },
       {
-        "ordinal": 30,
+        "ordinal": 33,
         "name": "runtime",
         "type_info": "Text",
         "origin": {
@@ -345,7 +378,7 @@
         }
       },
       {
-        "ordinal": 31,
+        "ordinal": 34,
         "name": "swarm_id",
         "type_info": "Text",
         "origin": {
@@ -356,7 +389,7 @@
         }
       },
       {
-        "ordinal": 32,
+        "ordinal": 35,
         "name": "swarm_alias",
         "type_info": "Text",
         "origin": {
@@ -367,7 +400,7 @@
         }
       },
       {
-        "ordinal": 33,
+        "ordinal": 36,
         "name": "swarm_reply_to",
         "type_info": "Text",
         "origin": {
@@ -378,7 +411,7 @@
         }
       },
       {
-        "ordinal": 34,
+        "ordinal": 37,
         "name": "swarm_turn_budget_usd",
         "type_info": "Float8",
         "origin": {
@@ -389,7 +422,7 @@
         }
       },
       {
-        "ordinal": 35,
+        "ordinal": 38,
         "name": "session_key",
         "type_info": "Text",
         "origin": {
@@ -402,7 +435,6 @@
     ],
     "parameters": {
       "Left": [
-        "Text",
         "Text"
       ]
     },
@@ -418,6 +450,9 @@
       false,
       false,
       false,
+      true,
+      true,
+      true,
       true,
       true,
       true,
@@ -445,5 +480,5 @@
       true
     ]
   },
-  "hash": "cbf8988d1a41545010e435de57c86748234968cf1ab640aa0098a6f7a0fc74f7"
+  "hash": "a8e2f727dd403cbb26d7091b53309df08a435452bd6a6bde09eac84f47703c5c"
 }

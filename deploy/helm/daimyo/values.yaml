@@ -345,6 +345,15 @@ config:
     # -- Seconds a session workspace snapshot may run in the sidecar before the
     # engine abandons it and tears the pod down anyway (spec §11a.2).
     snapshotTimeoutSecs: 120
+    # -- Backing volume for Pod session `/workspace`: `emptyDir` (default,
+    # ephemeral + S3 snapshots) or `pvc` (thin block PVC + CSI VolumeSnapshots).
+    workspace:
+      kind: emptyDir
+      storageClass: ""
+      snapshotClass: ""
+      defaultSize: 20Gi
+      pvcGraceSecs: 86400
+      compactionIntervalSecs: 300
   # -- Always-on static Nix runtime injected into every Kata task and session
   # pod (strictly outside `/workspace` so it never enters the session journal).
   # Empty `image` leaves Nix injection disabled.
@@ -361,6 +370,13 @@ config:
   sandbox:
     # -- `runtimeClassName` for sandbox pods; empty uses `launcher.runtimeClass`.
     runtimeClass: ""
+    # -- Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
+    # by `agent-sandbox` `SandboxTemplate` / `SandboxWarmPool` resources in `<org>-tasks`.
+    # Example:
+    #   "personal/dev":
+    #     template: dev-sandbox
+    #     warmpool: dev-sandbox
+    warmPools: {}
   harness:
     # -- Built-in harness images declarative agents compile onto (spec §6.3),
     # keyed by kind (`claude-code`, `omp`, `strands`), each pinned to a digest.
