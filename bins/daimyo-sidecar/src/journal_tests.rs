@@ -114,6 +114,7 @@ fn tool_call(id: &str) -> AgentEvent {
         name: "shell".to_owned(),
         args: json!({"command": "echo hi"}),
         server: None,
+        msg: None,
     }
 }
 

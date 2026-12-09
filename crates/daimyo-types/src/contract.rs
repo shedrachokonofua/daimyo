@@ -276,6 +276,10 @@ pub enum AgentEvent {
         /// replay guard of a resumed pod matches on it (§8.7).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server: Option<String>,
+        /// Model response/message identity that requested this call, matching
+        /// `msg` on `text` / `reasoning` events from the same completion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        msg: Option<String>,
     },
     /// A tool call finished.
     ToolResult {
@@ -593,6 +597,13 @@ mod tests {
             let event: AgentEvent = serde_json::from_value(identified.clone()).unwrap();
             assert_eq!(serde_json::to_value(event).unwrap(), identified);
         }
+        let legacy_call =
+            json!({"type": "tool_call", "id": "t1", "name": "read", "args": {"path": "a"}});
+        let event: AgentEvent = serde_json::from_value(legacy_call.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), legacy_call);
+        let identified_call = json!({"type": "tool_call", "id": "t1", "name": "read", "args": {"path": "a"}, "msg": "resp_123"});
+        let event: AgentEvent = serde_json::from_value(identified_call.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), identified_call);
     }
 
     #[test]
@@ -630,6 +641,7 @@ mod tests {
                     name: "read".into(),
                     args: json!({"path": "a"}),
                     server: None,
+                    msg: None,
                 },
                 "tool_call",
             ),

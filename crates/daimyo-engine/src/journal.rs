@@ -137,6 +137,7 @@ pub(crate) async fn interrupted_calls(
                     name,
                     args,
                     server,
+                    ..
                 }) => open.push(InterruptedToolCall {
                     id,
                     name,

@@ -103,9 +103,12 @@ describe("fromPiOmp", () => {
 
   test("emits each tool call and tool result of a recorded omp stream once", async () => {
     const { events } = await drain(fromPiOmp(fixtureLines(`${import.meta.dir}/../fixtures/omp-steps.jsonl`)));
-    const calls = events.filter((e) => e["type"] === "tool_call").map((e) => e["id"]);
+    const toolCalls = events.filter((e) => e["type"] === "tool_call");
+    const calls = toolCalls.map((e) => e["id"]);
+    const msgs = toolCalls.map((e) => e["msg"]);
     const results = events.filter((e) => e["type"] === "tool_result").map((e) => e["id"]);
     expect(calls).toEqual(["call_1", "call_2", "call_3", "call_4", "call_5"]);
+    expect(msgs).toEqual(["chatcmpl_1", "chatcmpl_2", "chatcmpl_3", "chatcmpl_4", "chatcmpl_5"]);
     expect(results).toEqual(calls);
   });
 });
@@ -130,6 +133,7 @@ describe("live adapter deltas", () => {
     ]);
     expect(deltas).toHaveLength(14);
     expect(events.filter((event) => event["type"] === "tool_call")).toHaveLength(1);
+    expect(events.find((event) => event["type"] === "tool_call")).toMatchObject({ msg: "omp-msg-1" });
     expect(events.filter((event) => event["type"] === "tool_result")).toHaveLength(1);
     expect(events).toContainEqual({ type: "reasoning", msg: "omp-msg-1", block: 0, text: "Think 😀 now" });
     expect(events).toContainEqual({ type: "text", msg: "omp-msg-1", block: 1, text: "Hi 😀!" });
@@ -171,6 +175,7 @@ describe("live adapter deltas", () => {
     expect(events).toContainEqual({ type: "text", msg: "claude-msg-1", block: 1, text: "Hi 😀!" });
     expect(events).toContainEqual({ type: "text", msg: "claude-msg-2", block: 0, text: "Next 😀!" });
     expect(events.filter((event) => event["type"] === "tool_call")).toHaveLength(1);
+    expect(events.find((event) => event["type"] === "tool_call")).toMatchObject({ msg: "claude-msg-1" });
     expect(events.filter((event) => event["type"] === "tool_result")).toHaveLength(1);
     expect(result).toBe("Next 😀!");
   });

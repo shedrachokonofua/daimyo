@@ -277,6 +277,89 @@ impl ServedModelTracker {
     }
 }
 
+/// Origin of a tool call's parent model completion recorded by [`ModelCallIds`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolCallOrigin {
+    /// Upstream gateway/provider response ID (SSE chunk `"id"` or `x-litellm-call-id`).
+    Upstream(String),
+    /// 1-based synthetic sequence number when the upstream omitted both IDs.
+    Synthetic(u64),
+}
+
+#[derive(Default)]
+struct ModelCallIdsInner {
+    active_slot: Option<Arc<Mutex<Option<String>>>>,
+    next_synthetic: u64,
+    tool_calls: HashMap<String, ToolCallOrigin>,
+}
+
+/// Thread-safe bridge carrying upstream model response IDs (SSE `"id"` or
+/// `x-litellm-call-id`) from [`ResilientOpenAiProvider`] to
+/// [`crate::bindings::Events`].
+#[derive(Clone, Default)]
+pub struct ModelCallIds {
+    inner: Arc<Mutex<ModelCallIdsInner>>,
+}
+
+impl ModelCallIds {
+    /// Creates an empty tracker.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a newly primed `ToolChoice::Auto` call as the active turn slot
+    /// and returns its 1-based synthetic sequence fallback.
+    pub fn begin_turn(&self, slot: Arc<Mutex<Option<String>>>) -> u64 {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_slot = Some(slot);
+        guard.next_synthetic = guard.next_synthetic.saturating_add(1);
+        guard.next_synthetic
+    }
+
+    /// Returns the active `ToolChoice::Auto` call's captured upstream response ID,
+    /// if the upstream provided one (SSE `"id"` or `x-litellm-call-id`).
+    pub fn current_id(&self) -> Option<String> {
+        let slot = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.active_slot.clone()
+        }?;
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Records the parent completion origin for every non-empty tool call ID in `calls`.
+    pub fn record_tool_calls(&self, origin: ToolCallOrigin, calls: &[ToolCall]) {
+        if calls.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for call in calls {
+            if !call.id.is_empty() {
+                guard.tool_calls.insert(call.id.clone(), origin.clone());
+            }
+        }
+    }
+
+    /// Removes and returns the recorded parent origin for `call_id`.
+    pub fn take_tool_call(&self, call_id: &str) -> Option<ToolCallOrigin> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .tool_calls
+            .remove(call_id)
+    }
+}
+
 /// Backoff tuning parameters for [`ResilientOpenAiProvider`].
 #[derive(Clone, Copy, Debug)]
 pub struct RetryTiming {
@@ -331,6 +414,8 @@ pub struct ProviderConfig {
     pub metrics: Arc<RunnerMetrics>,
     /// Captures actual `served_model` and `was_fallback` for spans & terminal metadata.
     pub served: ServedModelTracker,
+    /// Bridges captured upstream response IDs (`id` / `x-litellm-call-id`) to event emission.
+    pub call_ids: ModelCallIds,
     /// Backoff timing bounds.
     pub timing: RetryTiming,
 }
@@ -354,6 +439,7 @@ pub struct ResilientOpenAiProvider {
     deadline: Instant,
     metrics: Arc<RunnerMetrics>,
     served: ServedModelTracker,
+    call_ids: ModelCallIds,
     timing: RetryTiming,
 }
 
@@ -384,6 +470,7 @@ impl ResilientOpenAiProvider {
             deadline: cfg.deadline,
             metrics: cfg.metrics,
             served: cfg.served,
+            call_ids: cfg.call_ids,
             timing: cfg.timing,
         }
     }
@@ -549,12 +636,21 @@ impl ModelProvider for ResilientOpenAiProvider {
 
                 match send_result {
                     Ok(response) if response.status().is_success() => {
-                        let mut stream =
-                            OpenAiSseStream::new(response.bytes_stream(), candidate.clone());
+                        let header_call_id = header_raw(response.headers(), "x-litellm-call-id");
+                        let mut stream = OpenAiSseStream::new(
+                            response.bytes_stream(),
+                            candidate.clone(),
+                            header_call_id,
+                            Some(self.call_ids.clone()),
+                        );
                         // Peek before returning so a pre-first-delta empty
                         // `content_filter` can be retried once cleanly.
                         match stream.prime().await {
                             PrimeOutcome::Ready => {
+                                if request.tool_choice == ToolChoice::Auto {
+                                    let seq = self.call_ids.begin_turn(stream.id_slot());
+                                    stream.set_synthetic_seq(seq);
+                                }
                                 self.record_served(candidate, "ok");
                                 return Ok(Box::new(stream));
                             }
@@ -964,6 +1060,13 @@ fn header_str(headers: &http::HeaderMap, names: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+/// Case-preserving trimmed header value lookup (used for response/request IDs
+/// that must match `LiteLLM_SpendLogs.request_id` verbatim).
+fn header_raw(headers: &http::HeaderMap, name: &str) -> Option<String> {
+    let val = headers.get(name)?.to_str().ok()?.trim();
+    (!val.is_empty()).then(|| val.to_owned())
 }
 
 /// Parses an HTTP `Retry-After` header (seconds or RFC 2822 HTTP-date).
@@ -1429,6 +1532,7 @@ fn parse_sse_frame(frame: &str) -> anyhow::Result<Option<SseEvent>> {
 
 #[derive(Default)]
 struct Accumulated {
+    response_id: Option<String>,
     text: String,
     reasoning: String,
     tool_calls: Vec<ToolCall>,
@@ -1523,10 +1627,15 @@ impl Accumulated {
         Ok(())
     }
 
-    fn completion(&mut self) -> anyhow::Result<Completion> {
+    fn completion(&mut self, fallback_id: Option<&str>) -> anyhow::Result<Completion> {
         self.close_tools()?;
+        let id = self
+            .response_id
+            .take()
+            .or_else(|| fallback_id.map(str::to_owned))
+            .unwrap_or_default();
         Ok(Completion {
-            id: String::new(),
+            id,
             message: Message {
                 role: Role::Assistant,
                 content: std::mem::take(&mut self.text),
@@ -1567,6 +1676,15 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
     }
     if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
         return Mapped::End(Err(anyhow::anyhow!("model error: {err}")));
+    }
+    if acc.response_id.is_none()
+        && let Some(id) = data
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        acc.response_id = Some(id.to_owned());
     }
     let choice = data.get("choices").and_then(|c| c.get(0));
     if let Some(usage) = data
@@ -1701,12 +1819,18 @@ struct OpenAiSseStream {
     pending: VecDeque<ModelDelta>,
     error: Option<anyhow::Error>,
     served_model: String,
+    header_call_id: Option<String>,
+    id_slot: Arc<Mutex<Option<String>>>,
+    call_ids: Option<ModelCallIds>,
+    synthetic_seq: Option<u64>,
 }
 
 impl OpenAiSseStream {
     fn new<E>(
         bytes: impl futures::Stream<Item = Result<bytes::Bytes, E>> + Send + 'static,
         served_model: String,
+        header_call_id: Option<String>,
+        call_ids: Option<ModelCallIds>,
     ) -> Self
     where
         E: std::error::Error + Send + Sync + 'static,
@@ -1714,6 +1838,7 @@ impl OpenAiSseStream {
         let bytes = bytes
             .map(|chunk| chunk.map(|b| b.to_vec()).map_err(network_error))
             .boxed();
+        let initial_id = header_call_id.clone();
         Self {
             bytes: tokio::sync::Mutex::new(bytes),
             parser: SseParser::default(),
@@ -1722,7 +1847,32 @@ impl OpenAiSseStream {
             pending: VecDeque::new(),
             error: None,
             served_model,
+            header_call_id,
+            id_slot: Arc::new(Mutex::new(initial_id)),
+            call_ids,
+            synthetic_seq: None,
         }
+    }
+
+    fn id_slot(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.id_slot)
+    }
+
+    fn set_synthetic_seq(&mut self, seq: u64) {
+        self.synthetic_seq = Some(seq);
+    }
+
+    fn sync_response_id(&self) {
+        let resolved = self
+            .acc
+            .response_id
+            .as_deref()
+            .or(self.header_call_id.as_deref())
+            .map(str::to_owned);
+        *self
+            .id_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolved;
     }
 
     async fn next_event(&mut self) -> Option<SseEvent> {
@@ -1788,6 +1938,7 @@ impl OpenAiSseStream {
         {
             return PrimeOutcome::EmptyContentFilter;
         }
+        self.sync_response_id();
         PrimeOutcome::Ready
     }
 }
@@ -1806,7 +1957,12 @@ impl ModelCompletionStream for OpenAiSseStream {
                 self.done = true;
                 return Ok(None);
             };
-            match map_openai_event(&event.event, &event.data, &mut self.acc) {
+            let had_id = self.acc.response_id.is_some();
+            let mapped = map_openai_event(&event.event, &event.data, &mut self.acc);
+            if !had_id && self.acc.response_id.is_some() {
+                self.sync_response_id();
+            }
+            match mapped {
                 Mapped::Deltas(deltas) => self.pending.extend(deltas),
                 Mapped::Nothing => continue,
                 Mapped::End(result) => {
@@ -1834,6 +1990,7 @@ impl ModelCompletionStream for OpenAiSseStream {
                 }
             }
         }
+        self.sync_response_id();
         if let Some(mut err) = self.error.take() {
             if !self.acc.text.is_empty()
                 && let Some(failure) = err.downcast_mut::<ModelFailure>()
@@ -1862,7 +2019,23 @@ impl ModelCompletionStream for OpenAiSseStream {
             }
             .into());
         }
-        self.acc.completion()
+        let completion = self.acc.completion(self.header_call_id.as_deref())?;
+        if !completion.message.tool_calls.is_empty()
+            && let Some(ref call_ids) = self.call_ids
+        {
+            if !completion.id.is_empty() {
+                call_ids.record_tool_calls(
+                    ToolCallOrigin::Upstream(completion.id.clone()),
+                    &completion.message.tool_calls,
+                );
+            } else if let Some(seq) = self.synthetic_seq {
+                call_ids.record_tool_calls(
+                    ToolCallOrigin::Synthetic(seq),
+                    &completion.message.tool_calls,
+                );
+            }
+        }
+        Ok(completion)
     }
 }
 
@@ -1990,6 +2163,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: metrics.clone(),
             served: served.clone(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         });
 
@@ -2099,6 +2273,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: metrics.clone(),
             served: served1.clone(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         });
         let mut s1 = p1.complete(simple_request("turn 1")).await.unwrap();
@@ -2130,6 +2305,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: metrics.clone(),
             served: served2.clone(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         });
         let mut s2 = p2.complete(simple_request("turn 2")).await.unwrap();
@@ -2213,6 +2389,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: metrics.clone(),
             served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         });
         let mut s_a = p_a.complete(simple_request("a")).await.unwrap();
@@ -2236,6 +2413,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics,
             served: served_b.clone(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         });
         let mut s_b = p_b.complete(simple_request("b")).await.unwrap();
@@ -2318,6 +2496,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: Arc::new(RunnerMetrics::new()),
             served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         });
 
@@ -2378,6 +2557,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: metrics.clone(),
             served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         });
 
@@ -2425,6 +2605,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: Arc::new(RunnerMetrics::new()),
             served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
             timing: fast_timing(),
         })
     }
@@ -2435,7 +2616,7 @@ mod tests {
                 .into_iter()
                 .map(|c| Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(c))),
         );
-        OpenAiSseStream::new(byte_stream, "test-model".to_owned())
+        OpenAiSseStream::new(byte_stream, "test-model".to_owned(), None, None)
     }
 
     #[tokio::test]
@@ -2925,6 +3106,148 @@ mod tests {
                 .count()
                 <= 64
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn response_id_capture_prefers_sse_id_falls_back_to_header_then_synthetic() {
+        let turn_num = Arc::new(AtomicUsize::new(0));
+        let tn = turn_num.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let tn = tn.clone();
+                async move {
+                    let n = tn.fetch_add(1, SeqCst);
+                    match n {
+                        // Call 0: empty content_filter (retried) with decoy id that must NOT stick.
+                        0 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "text/event-stream")
+                            .header("x-litellm-call-id", "decoy-retry-id")
+                            .body(axum::body::Body::from(
+                                "data: {\"id\":\"resp_decoy\",\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n\
+                                 data: [DONE]\n\n",
+                            ))
+                            .unwrap(),
+                        // Call 1 (retry winner): both SSE id AND x-litellm-call-id; SSE id wins.
+                        // Tool-only response with two parallel calls.
+                        1 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "text/event-stream")
+                            .header("x-litellm-call-id", "Header-Fallback-Ignored")
+                            .body(axum::body::Body::from(
+                                "data: {\"id\":\"resp_06693f_sse\",\"choices\":[{\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n\
+                                 data: {\"id\":\"resp_06693f_sse\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}}]},\"finish_reason\":null}]}\n\n\
+                                 data: {\"id\":\"resp_06693f_sse\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
+                                 data: [DONE]\n\n",
+                            ))
+                            .unwrap(),
+                        // Call 2 (ToolChoice::None compaction): must NOT clobber active turn slot.
+                        2 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "text/event-stream")
+                            .body(axum::body::Body::from(
+                                "data: {\"id\":\"resp_compaction\",\"choices\":[{\"delta\":{\"content\":\"summary\"},\"finish_reason\":\"stop\"}]}\n\n\
+                                 data: [DONE]\n\n",
+                            ))
+                            .unwrap(),
+                        // Call 3: SSE omits id -> case-preserved x-litellm-call-id wins.
+                        3 => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "text/event-stream")
+                            .header("X-LiteLLM-Call-Id", "Call-MixedCase-99")
+                            .body(axum::body::Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_c\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
+                                 data: [DONE]\n\n",
+                            ))
+                            .unwrap(),
+                        // Call 4: neither SSE id nor header -> clears previous slot, records synthetic seq 3.
+                        _ => axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(http::header::CONTENT_TYPE, "text/event-stream")
+                            .body(axum::body::Body::from(
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_d\",\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n\
+                                 data: [DONE]\n\n",
+                            ))
+                            .unwrap(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let call_ids = ModelCallIds::new();
+        let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base,
+            primary_model: "chatgpt/gpt-6.2-sol".to_owned(),
+            api_key: "sk-test".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: BTreeMap::new(),
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(30),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: call_ids.clone(),
+            timing: fast_timing(),
+        });
+
+        // 1) Retry after content_filter + SSE id available immediately after prime() (before next_delta).
+        let mut s1 = provider.complete(simple_request("turn 1")).await.unwrap();
+        assert_eq!(call_ids.current_id().as_deref(), Some("resp_06693f_sse"));
+        while s1.next_delta().await.unwrap().is_some() {}
+        let c1 = s1.finish().await.unwrap();
+        assert_eq!(c1.id, "resp_06693f_sse");
+        assert_eq!(
+            call_ids.take_tool_call("call_a"),
+            Some(ToolCallOrigin::Upstream("resp_06693f_sse".to_owned()))
+        );
+        assert_eq!(
+            call_ids.take_tool_call("call_b"),
+            Some(ToolCallOrigin::Upstream("resp_06693f_sse".to_owned()))
+        );
+
+        // 2) Compaction call (ToolChoice::None) must NOT overwrite active turn id or bump synthetic seq.
+        let mut compact_req = simple_request("compact");
+        compact_req.tool_choice = ToolChoice::None;
+        let mut s_compact = provider.complete(compact_req).await.unwrap();
+        assert_eq!(call_ids.current_id().as_deref(), Some("resp_06693f_sse"));
+        while s_compact.next_delta().await.unwrap().is_some() {}
+        assert_eq!(s_compact.finish().await.unwrap().id, "resp_compaction");
+        assert_eq!(call_ids.current_id().as_deref(), Some("resp_06693f_sse"));
+
+        // 3) Header fallback preserves exact case.
+        let mut s2 = provider.complete(simple_request("turn 2")).await.unwrap();
+        assert_eq!(call_ids.current_id().as_deref(), Some("Call-MixedCase-99"));
+        while s2.next_delta().await.unwrap().is_some() {}
+        let c2 = s2.finish().await.unwrap();
+        assert_eq!(c2.id, "Call-MixedCase-99");
+        assert_eq!(
+            call_ids.take_tool_call("call_c"),
+            Some(ToolCallOrigin::Upstream("Call-MixedCase-99".to_owned()))
+        );
+
+        // 4) No SSE id and no header -> active slot clears to None (no Call 2 leakage),
+        //    Completion.id is empty, and tool call gets Synthetic(3) (since compaction did not bump seq).
+        let mut s3 = provider.complete(simple_request("turn 3")).await.unwrap();
+        assert_eq!(call_ids.current_id(), None);
+        while s3.next_delta().await.unwrap().is_some() {}
+        let c3 = s3.finish().await.unwrap();
+        assert!(c3.id.is_empty());
+        assert_eq!(
+            call_ids.take_tool_call("call_d"),
+            Some(ToolCallOrigin::Synthetic(3))
+        );
+
         server.abort();
     }
 }

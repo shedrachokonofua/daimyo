@@ -10,7 +10,7 @@ export type TextDeltaEvent = {
   offset: number;
   text: string;
 };
-export type ToolCallEvent = { type: "tool_call"; id: string; name: string; args?: unknown };
+export type ToolCallEvent = { type: "tool_call"; id: string; name: string; args?: unknown; msg?: string };
 export type ToolResultContentBlock = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export type ToolResultEvent = {
   type: "tool_result"; id: string; ok: boolean; summary: string;
@@ -51,8 +51,14 @@ export function TextDelta(init: Omit<TextDeltaEvent, "type">): TextDeltaEvent {
 }
 
 /** A tool call started. */
-export function ToolCall(init: { id: string; name: string; args?: unknown }): ToolCallEvent {
-  return { type: "tool_call", id: init.id, name: init.name, args: init.args };
+export function ToolCall(init: { id: string; name: string; args?: unknown; msg?: string }): ToolCallEvent {
+  return {
+    type: "tool_call",
+    id: init.id,
+    name: init.name,
+    args: init.args,
+    ...(init.msg !== undefined ? { msg: init.msg } : {}),
+  };
 }
 
 /** A tool call finished. */

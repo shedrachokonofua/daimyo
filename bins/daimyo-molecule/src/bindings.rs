@@ -43,6 +43,7 @@ use crate::mcp_ext::{
     McpEventHub, PendingMrtr, build_contract_tool_result_with_work, rmcp_result_to_tool_output,
     save_pending_mrtr,
 };
+use crate::model::{ModelCallIds, ToolCallOrigin};
 
 pub use molecule_mcp::{CodeModeContext, ElicitationCallback};
 
@@ -1409,6 +1410,9 @@ pub struct Events {
     call_names: std::sync::Mutex<HashMap<String, String>>,
     checkpoint_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
     work_dir: Option<std::path::PathBuf>,
+    call_ids: Option<ModelCallIds>,
+    resolved_msgs: std::sync::Mutex<HashMap<(String, String), String>>,
+    active_guest_msg: std::sync::Mutex<HashMap<String, String>>,
 }
 
 impl Events {
@@ -1423,6 +1427,9 @@ impl Events {
             call_names: std::sync::Mutex::new(HashMap::new()),
             checkpoint_tx: None,
             work_dir: None,
+            call_ids: None,
+            resolved_msgs: std::sync::Mutex::new(HashMap::new()),
+            active_guest_msg: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1438,12 +1445,80 @@ impl Events {
         self.work_dir = Some(work_dir);
         self
     }
+
+    /// Bridges upstream model response IDs from [`crate::model::ResilientOpenAiProvider`]
+    /// onto emitted `TextDelta`, `Reasoning`, `Text`, and `ToolCall` events.
+    pub fn with_model_call_ids(mut self, call_ids: ModelCallIds) -> Self {
+        self.call_ids = Some(call_ids);
+        self
+    }
+
+    /// Resolves a guest-synthesized message ID (`model-N`) to the active upstream
+    /// response ID (`resp_...` / `chatcmpl-...` / `x-litellm-call-id`), caching
+    /// the binding per `(path, guest_msg)` so streaming deltas and authoritative
+    /// `Text`/`Reasoning` finals always share the exact same `msg` key.
+    fn resolve_msg(&self, path: &str, guest_msg: String, lock_fallback: bool) -> String {
+        let Some(call_ids) = &self.call_ids else {
+            return guest_msg;
+        };
+        self.active_guest_msg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.to_owned(), guest_msg.clone());
+        let key = (path.to_owned(), guest_msg.clone());
+        let mut resolved = self
+            .resolved_msgs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = resolved.get(&key) {
+            return existing.clone();
+        }
+        if let Some(real_id) = call_ids.current_id() {
+            resolved.insert(key, real_id.clone());
+            return real_id;
+        }
+        if lock_fallback {
+            resolved.insert(key, guest_msg.clone());
+        }
+        guest_msg
+    }
+
+    fn resolve_tool_call_msg(&self, path: &str, call_id: &str) -> Option<String> {
+        let call_ids = self.call_ids.as_ref()?;
+        match call_ids.take_tool_call(call_id)? {
+            ToolCallOrigin::Upstream(id) => Some(id),
+            ToolCallOrigin::Synthetic(seq) => {
+                let active_guest = self
+                    .active_guest_msg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(path)
+                    .cloned();
+                if let Some(guest_msg) = active_guest {
+                    let bound = self
+                        .resolved_msgs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&(path.to_owned(), guest_msg.clone()))
+                        .cloned();
+                    Some(bound.unwrap_or(guest_msg))
+                } else {
+                    Some(format!("model-{seq}"))
+                }
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl EventSink for Events {
-    async fn emit(&self, path: &str, event: Event) {
+    async fn emit(&self, path: &str, mut event: Event) {
         if let Some(native_id) = path.split('/').find(|part| part.starts_with("job-")) {
+            if let Event::ToolCall(call) = &event
+                && let Some(call_ids) = &self.call_ids
+            {
+                let _ = call_ids.take_tool_call(&call.id);
+            }
             if let Some(jobs) = &self.jobs
                 && let Some(text) = event_text(&event)
             {
@@ -1457,8 +1532,28 @@ impl EventSink for Events {
             }
             return;
         }
-        let is_full = match &event {
+        let mut tool_msg: Option<String> = None;
+        let is_full = match &mut event {
+            Event::Delta(delta) => {
+                // `DeltaKind::ToolOutput` carries the tool call ID in `delta.msg`;
+                // only model-output delta kinds carry a model message ID.
+                match delta.kind {
+                    DeltaKind::Text | DeltaKind::Reasoning => {
+                        delta.msg = self.resolve_msg(path, std::mem::take(&mut delta.msg), true);
+                    }
+                    DeltaKind::ToolArgs => {
+                        delta.msg = self.resolve_msg(path, std::mem::take(&mut delta.msg), false);
+                    }
+                    DeltaKind::ToolOutput => {}
+                }
+                false
+            }
+            Event::Text(text) | Event::Reasoning(text) => {
+                text.msg = self.resolve_msg(path, std::mem::take(&mut text.msg), true);
+                false
+            }
             Event::ToolCall(call) => {
+                tool_msg = self.resolve_tool_call_msg(path, &call.id);
                 let resolved = if call.name == MCP_CALL {
                     unwrap_mcp_call(&call.args_json)
                         .map(|(n, _)| n)
@@ -1473,6 +1568,10 @@ impl EventSink for Events {
                 false
             }
             Event::ToolResult(result) => {
+                self.active_guest_msg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(path);
                 let name = self
                     .call_names
                     .lock()
@@ -1483,7 +1582,9 @@ impl EventSink for Events {
             }
             _ => false,
         };
-        if let Some(mapped) = map_event_with_scope(event, is_full, self.work_dir.as_deref()) {
+        if let Some(mapped) =
+            map_event_with_scope(event, is_full, self.work_dir.as_deref(), tool_msg)
+        {
             let _ = self.tx.send(mapped);
         }
     }
@@ -1500,13 +1601,14 @@ fn event_text(event: &Event) -> Option<String> {
 /// One molecule event as an agent contract event (SPEC-0003 §6.4).
 /// Usage is recorded on model-call spans; checkpoints are persisted directly.
 pub fn map_event(event: Event) -> Option<AgentEvent> {
-    map_event_with_scope(event, true, None)
+    map_event_with_scope(event, true, None, None)
 }
 
 fn map_event_with_scope(
     event: Event,
     is_full_tool_result: bool,
     work_dir: Option<&std::path::Path>,
+    tool_msg: Option<String>,
 ) -> Option<AgentEvent> {
     Some(match event {
         Event::Text(text) => AgentEvent::Text {
@@ -1546,6 +1648,7 @@ fn map_event_with_scope(
                 id: call.id,
                 name,
                 server,
+                msg: tool_msg,
             }
         }
         Event::ToolResult(result) => {
@@ -2040,6 +2143,17 @@ mod tests {
             .map(str::to_owned);
         let message: Value = serde_json::from_slice(&body).unwrap_or_default();
         let result = match message["method"].as_str() {
+            Some("server/discover") => {
+                return axum::Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "Method not found: server/discover",
+                    }
+                }))
+                .into_response();
+            }
             Some("initialize") => {
                 fake.initializes.fetch_add(1, SeqCst);
                 tokio::time::sleep(fake.connect_delay).await;
@@ -2589,6 +2703,7 @@ mod tests {
                 name: "mcp__web__search".to_owned(),
                 args: serde_json::json!({"q": "wasm"}),
                 server: Some("web".to_owned()),
+                msg: None,
             }
         );
         // A search is journaled under no MCP server.
@@ -2615,6 +2730,7 @@ mod tests {
                 name: "mcp__web__search".to_owned(),
                 args: serde_json::json!({"q": "wasm"}),
                 server: Some("web".to_owned()),
+                msg: None,
             }
         );
         let long = "é".repeat(4000);
@@ -3084,6 +3200,24 @@ mod tests {
                     async move {
                         let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
                         let res = match msg["method"].as_str() {
+                            Some("server/discover") => json!({
+                                "resultType": "complete",
+                                "supportedVersions": ["2026-07-28"],
+                                "capabilities": {
+                                    "tools": {},
+                                    "resources": {},
+                                    "prompts": {},
+                                    "extensions": {
+                                        "io.modelcontextprotocol/events": {},
+                                        "io.modelcontextprotocol/skills": {}
+                                    }
+                                },
+                                "ttlMs": 60000,
+                                "cacheScope": "public",
+                                "_meta": {
+                                    "io.modelcontextprotocol/serverInfo": {"name": "rich", "version": "1"}
+                                }
+                            }),
                             Some("initialize") => json!({
                                 "protocolVersion": msg["params"]["protocolVersion"],
                                 "capabilities": {
@@ -3216,6 +3350,19 @@ mod tests {
                         use axum::response::IntoResponse;
                         let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
                         let res = match msg["method"].as_str() {
+                            Some("server/discover") => json!({
+                                "resultType": "complete",
+                                "supportedVersions": ["2026-07-28"],
+                                "capabilities": {
+                                    "tools": {},
+                                    "extensions": {"io.modelcontextprotocol/tasks": {}}
+                                },
+                                "ttlMs": 60000,
+                                "cacheScope": "public",
+                                "_meta": {
+                                    "io.modelcontextprotocol/serverInfo": {"name": "mrtr-srv", "version": "1"}
+                                }
+                            }),
                             Some("initialize") => json!({
                                 "protocolVersion": "2026-07-28",
                                 "capabilities": {
@@ -3480,6 +3627,19 @@ mod tests {
                     let id = msg["id"].clone();
                     let method = msg["method"].as_str();
                     let result = match method {
+                        Some("server/discover") => json!({
+                            "resultType": "complete",
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {
+                                "tools": {},
+                                "extensions": { "io.modelcontextprotocol/tasks": {} }
+                            },
+                            "ttlMs": 60000,
+                            "cacheScope": "public",
+                            "_meta": {
+                                "io.modelcontextprotocol/serverInfo": { "name": "elicit", "version": "1.0" }
+                            }
+                        }),
                         Some("initialize") => json!({
                             "protocolVersion": "2026-07-28",
                             "capabilities": {
@@ -3837,6 +3997,17 @@ mod tests {
         ) -> axum::response::Response {
             let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
             let result = match msg["method"].as_str() {
+                Some("server/discover") => {
+                    return axum::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "error": {
+                            "code": -32601,
+                            "message": "Method not found: server/discover",
+                        }
+                    }))
+                    .into_response();
+                }
                 Some("initialize") => json!({
                     "protocolVersion": msg["params"]["protocolVersion"],
                     "capabilities": {"tools": {}},
@@ -4009,5 +4180,254 @@ mod tests {
         mcp_server.abort();
         s3_server.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn events_propagate_real_model_call_ids_and_preserve_tool_output_ids() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let call_ids = ModelCallIds::new();
+        let sink = Events::new(tx, None).with_model_call_ids(call_ids.clone());
+
+        // Turn 1: tool-only turn with upstream SSE id and 2 parallel calls (one wrapped via MCP_CALL).
+        let slot1 = Arc::new(std::sync::Mutex::new(Some("resp_turn_1".to_owned())));
+        call_ids.begin_turn(slot1);
+        sink.emit(
+            "root",
+            Event::Delta(molecule_host::hooks::Delta {
+                msg: "model-1".to_owned(),
+                block: 0,
+                kind: DeltaKind::ToolArgs,
+                offset: 0,
+                text: r#"{"q":"wasm"}"#.to_owned(),
+            }),
+        )
+        .await;
+        let turn1_calls = vec![
+            ToolCall {
+                id: "call_1".to_owned(),
+                name: MCP_CALL.to_owned(),
+                args_json: r#"{"server":"web","tool":"search","arguments":{"q":"wasm"}}"#
+                    .to_owned(),
+            },
+            ToolCall {
+                id: "call_2".to_owned(),
+                name: "bash".to_owned(),
+                args_json: r#"{"command":"ls"}"#.to_owned(),
+            },
+        ];
+        call_ids.record_tool_calls(
+            ToolCallOrigin::Upstream("resp_turn_1".to_owned()),
+            &turn1_calls,
+        );
+        for call in turn1_calls {
+            sink.emit("root", Event::ToolCall(call)).await;
+        }
+        // ToolOutput delta carries tool call ID in `msg` and must NEVER be rewritten!
+        sink.emit(
+            "root",
+            Event::Delta(molecule_host::hooks::Delta {
+                msg: "call_2".to_owned(),
+                block: 0,
+                kind: DeltaKind::ToolOutput,
+                offset: 0,
+                text: "Cargo.toml\n".to_owned(),
+            }),
+        )
+        .await;
+        sink.emit(
+            "root",
+            Event::ToolResult(molecule_host::hooks::ToolResult {
+                id: "call_1".to_owned(),
+                output: "hits".to_owned(),
+                blocks: Vec::new(),
+                is_error: false,
+            }),
+        )
+        .await;
+        sink.emit(
+            "root",
+            Event::ToolResult(molecule_host::hooks::ToolResult {
+                id: "call_2".to_owned(),
+                output: "Cargo.toml\n".to_owned(),
+                blocks: Vec::new(),
+                is_error: false,
+            }),
+        )
+        .await;
+
+        // Turn 2: provider omitted both SSE id and header -> falls back to synthetic `model-2`
+        // consistently across Reasoning delta, Reasoning final, and ToolCall!
+        let slot2 = Arc::new(std::sync::Mutex::new(None));
+        let seq2 = call_ids.begin_turn(slot2);
+        assert_eq!(seq2, 2);
+        sink.emit(
+            "root",
+            Event::Delta(molecule_host::hooks::Delta {
+                msg: "model-2".to_owned(),
+                block: 0,
+                kind: DeltaKind::Reasoning,
+                offset: 0,
+                text: "checking".to_owned(),
+            }),
+        )
+        .await;
+        let turn2_calls = vec![ToolCall {
+            id: "call_3".to_owned(),
+            name: "read".to_owned(),
+            args_json: r#"{"path":"Cargo.toml"}"#.to_owned(),
+        }];
+        call_ids.record_tool_calls(ToolCallOrigin::Synthetic(seq2), &turn2_calls);
+        sink.emit(
+            "root",
+            Event::Reasoning(molecule_host::hooks::TextEvent {
+                msg: "model-2".to_owned(),
+                block: 0,
+                text: "checking".to_owned(),
+            }),
+        )
+        .await;
+        sink.emit(
+            "root",
+            Event::ToolCall(turn2_calls.into_iter().next().unwrap()),
+        )
+        .await;
+        sink.emit(
+            "root",
+            Event::ToolResult(molecule_host::hooks::ToolResult {
+                id: "call_3".to_owned(),
+                output: "[workspace]".to_owned(),
+                blocks: Vec::new(),
+                is_error: false,
+            }),
+        )
+        .await;
+
+        // Turn 3: final answer with real SSE id (`resp_turn_3`) rewritten on both TextDelta & Text.
+        let slot3 = Arc::new(std::sync::Mutex::new(Some("resp_turn_3".to_owned())));
+        call_ids.begin_turn(slot3);
+        sink.emit(
+            "root",
+            Event::Delta(molecule_host::hooks::Delta {
+                msg: "model-3".to_owned(),
+                block: 0,
+                kind: DeltaKind::Text,
+                offset: 0,
+                text: "All done.".to_owned(),
+            }),
+        )
+        .await;
+        sink.emit(
+            "root",
+            Event::Text(molecule_host::hooks::TextEvent {
+                msg: "model-3".to_owned(),
+                block: 0,
+                text: "All done.".to_owned(),
+            }),
+        )
+        .await;
+
+        drop(sink);
+        let mut emitted = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            emitted.push(ev);
+        }
+
+        // Turn 1: no synthetic empty reasoning; ToolArgs + both ToolCalls carry `resp_turn_1`;
+        // ToolOutput delta preserves `call_2`.
+        assert!(
+            !emitted
+                .iter()
+                .any(|ev| matches!(ev, AgentEvent::Reasoning { text, .. } if text.is_empty()))
+        );
+        assert_eq!(
+            emitted[0],
+            AgentEvent::TextDelta {
+                msg: "resp_turn_1".to_owned(),
+                block: 0,
+                kind: ContractDeltaKind::ToolArgs,
+                offset: 0,
+                text: r#"{"q":"wasm"}"#.to_owned(),
+            }
+        );
+        assert_eq!(
+            emitted[1],
+            AgentEvent::ToolCall {
+                id: "call_1".to_owned(),
+                name: "mcp__web__search".to_owned(),
+                args: json!({"q": "wasm"}),
+                server: Some("web".to_owned()),
+                msg: Some("resp_turn_1".to_owned()),
+            }
+        );
+        assert_eq!(
+            emitted[2],
+            AgentEvent::ToolCall {
+                id: "call_2".to_owned(),
+                name: "bash".to_owned(),
+                args: json!({"command": "ls"}),
+                server: None,
+                msg: Some("resp_turn_1".to_owned()),
+            }
+        );
+        assert_eq!(
+            emitted[3],
+            AgentEvent::TextDelta {
+                msg: "call_2".to_owned(),
+                block: 0,
+                kind: ContractDeltaKind::ToolOutput,
+                offset: 0,
+                text: "Cargo.toml\n".to_owned(),
+            }
+        );
+
+        // Turn 2: synthetic fallback `model-2` stays identical across delta, reasoning, and tool_call.
+        assert_eq!(
+            emitted[6],
+            AgentEvent::TextDelta {
+                msg: "model-2".to_owned(),
+                block: 0,
+                kind: ContractDeltaKind::Reasoning,
+                offset: 0,
+                text: "checking".to_owned(),
+            }
+        );
+        assert_eq!(
+            emitted[7],
+            AgentEvent::Reasoning {
+                text: "checking".to_owned(),
+                msg: Some("model-2".to_owned()),
+                block: Some(0),
+            }
+        );
+        assert_eq!(
+            emitted[8],
+            AgentEvent::ToolCall {
+                id: "call_3".to_owned(),
+                name: "read".to_owned(),
+                args: json!({"path": "Cargo.toml"}),
+                server: None,
+                msg: Some("model-2".to_owned()),
+            }
+        );
+
+        // Turn 3: TextDelta and final Text share `resp_turn_3`.
+        assert_eq!(
+            emitted[10],
+            AgentEvent::TextDelta {
+                msg: "resp_turn_3".to_owned(),
+                block: 0,
+                kind: ContractDeltaKind::Text,
+                offset: 0,
+                text: "All done.".to_owned(),
+            }
+        );
+        assert_eq!(
+            emitted[11],
+            AgentEvent::Text {
+                text: "All done.".to_owned(),
+                msg: Some("resp_turn_3".to_owned()),
+                block: Some(0),
+            }
+        );
     }
 }

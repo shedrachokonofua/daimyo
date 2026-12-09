@@ -48,8 +48,8 @@ use crate::memory::{
 };
 use crate::metrics::RunnerMetrics;
 use crate::model::{
-    ModelCooldowns, ProviderConfig, ResilientOpenAiProvider, RetryTiming, ServedModelInfo,
-    ServedModelTracker,
+    ModelCallIds, ModelCooldowns, ProviderConfig, ResilientOpenAiProvider, RetryTiming,
+    ServedModelInfo, ServedModelTracker,
 };
 
 /// Where a run keeps molecule's serialized session state, inside its
@@ -2107,11 +2107,16 @@ fn cap_forwarded_event(work: &Path, event: AgentEvent, max_bytes: usize) -> Agen
             text: clip_text(&text, preview_budget),
         },
         AgentEvent::ToolCall {
-            id, name, server, ..
+            id,
+            name,
+            server,
+            msg,
+            ..
         } => AgentEvent::ToolCall {
             id,
             name,
             server,
+            msg,
             args: json!({
                 "truncated": true,
                 "bytes": raw_len,
@@ -2296,6 +2301,9 @@ impl molecule_host::hooks::ModelCompletionStream for TracedModelStream {
 
     async fn finish(&mut self) -> anyhow::Result<molecule_host::hooks::Completion> {
         let completion = self.inner.finish().await?;
+        if !completion.id.is_empty() {
+            self.span.record("response_id", completion.id.as_str());
+        }
         self.span
             .record("input_tokens", completion.usage.input_tokens);
         self.span
@@ -2324,6 +2332,7 @@ impl molecule_host::hooks::ModelProvider for TimedModel {
             requested_model = self.inner.model_name(),
             served_model = tracing::field::Empty,
             was_fallback = tracing::field::Empty,
+            response_id = tracing::field::Empty,
             input_tokens = tracing::field::Empty,
             output_tokens = tracing::field::Empty,
             cached_input_tokens = tracing::field::Empty
@@ -2895,6 +2904,7 @@ impl Turn {
             session: start.session,
         };
 
+        let call_ids = ModelCallIds::new();
         let model_inner: Arc<dyn molecule_host::hooks::ModelProvider> =
             Arc::new(ResilientOpenAiProvider::new(ProviderConfig {
                 client: run.shared.model_client.clone(),
@@ -2911,6 +2921,7 @@ impl Turn {
                 deadline: Instant::now() + remaining,
                 metrics: run.shared.metrics.clone(),
                 served,
+                call_ids: call_ids.clone(),
                 timing: RetryTiming::default(),
             }));
 
@@ -2933,7 +2944,8 @@ impl Turn {
             .event_sink(Arc::new(
                 Events::new(events_tx, run.jobs.clone())
                     .with_checkpoints(checkpoint_tx)
-                    .with_work_dir(run.dirs.work.clone()),
+                    .with_work_dir(run.dirs.work.clone())
+                    .with_model_call_ids(call_ids),
             ))
             .git_remote(Arc::new(GrantGit::new(
                 run.grants.clone(),
@@ -3968,6 +3980,7 @@ mod tests {
                     name: "mcp__ops__deploy".to_owned(),
                     args: json!({"env": "prod"}),
                     server: Some("ops".to_owned()),
+                    msg: None,
                 },
             }])
             .await
@@ -4121,6 +4134,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: Arc::new(RunnerMetrics::new()),
             served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
             timing: RetryTiming::default(),
         });
         let mut stream = provider.complete(make_req(Some("high"))).await.unwrap();
@@ -4148,6 +4162,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(30),
             metrics: Arc::new(RunnerMetrics::new()),
             served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
             timing: RetryTiming::default(),
         });
         let mut stream2 = direct.complete(make_req(None)).await.unwrap();

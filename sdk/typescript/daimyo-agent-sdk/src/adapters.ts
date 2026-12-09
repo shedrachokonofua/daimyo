@@ -633,7 +633,13 @@ export async function* fromPiOmp(lines: AsyncIterable<unknown>): AsyncGenerator<
       calls.add(callId);
       yield {
         frame: "event",
-        event: { type: "tool_call", id: callId, name: toolName, args: event["args"] ?? {} },
+        event: {
+          type: "tool_call",
+          id: callId,
+          name: toolName,
+          args: event["args"] ?? {},
+          ...(assistantId ? { msg: assistantId } : {}),
+        },
       };
     } else if (type === "tool_execution_end") {
       const callId = stringField(event, "toolCallId") ?? "unknown";
@@ -685,6 +691,7 @@ function messageToEvents(message: Record<string, unknown>, msg: string): Array<R
         id: stringField(b, "id") ?? crypto.randomUUID(),
         name: stringField(b, "name") ?? "tool",
         args: b["arguments"] ?? {},
+        msg,
       });
     }
   }
@@ -795,7 +802,7 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
           const id = stringField(b, "id") ?? crypto.randomUUID();
           const name = stringField(b, "name") ?? "tool";
           toolCalls.set(id, { name, args: b["input"] ?? {} });
-          yield { frame: "event", event: { type: "tool_call", id, name, args: b["input"] ?? {} } };
+          yield { frame: "event", event: { type: "tool_call", id, name, args: b["input"] ?? {}, msg } };
           if (name === "Agent" || name === "Task") {
             const input = record(b["input"]);
             const agent = input ? stringField(input, "subagent_type") ?? name : name;
