@@ -133,6 +133,66 @@ pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Op
     }))
 }
 
+/// Reads one workflow row together with its content-addressed `spec_hash` in a
+/// single query so admission pins the exact spec it validated.
+pub async fn get_with_spec_hash(
+    conn: &mut PgConnection,
+    org_id: &str,
+    name: &str,
+) -> Result<Option<(WorkflowRow, Option<String>)>> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Value,
+            i64,
+            Option<String>,
+            DateTime<Utc>,
+            Option<String>,
+        ),
+    >(
+        "SELECT project, name, spec, generation, not_ready_reason, updated_at, spec_hash \
+         FROM workflows \
+         WHERE org_id = $1 AND name = $2",
+    )
+    .bind(org_id)
+    .bind(name)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(
+        |(project, name, spec, generation, not_ready_reason, updated_at, spec_hash)| {
+            (
+                WorkflowRow {
+                    project,
+                    name,
+                    spec,
+                    generation,
+                    not_ready_reason,
+                    updated_at,
+                },
+                spec_hash,
+            )
+        },
+    ))
+}
+
+/// Reads an immutable workflow spec snapshot by its content hash.
+pub async fn get_snapshot(
+    conn: &mut PgConnection,
+    org_id: &str,
+    spec_hash: &str,
+) -> Result<Option<Value>> {
+    let spec = sqlx::query_scalar::<_, Value>(
+        "SELECT spec FROM workflow_snapshots WHERE org_id = $1 AND spec_hash = $2",
+    )
+    .bind(org_id)
+    .bind(spec_hash)
+    .fetch_optional(conn)
+    .await?;
+    Ok(spec)
+}
+
 /// Lists every workflow of an org's project, ordered by name.
 pub async fn list_by_project(
     conn: &mut PgConnection,

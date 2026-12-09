@@ -3994,3 +3994,235 @@ async fn workflow_swarm_output_schema_parses_typed_result_and_rejects_invalid() 
     );
     assert_eq!(world.drain(&run_bad, 8).await, WorkflowRunState::Failed);
 }
+
+#[tokio::test]
+async fn workflow_run_pins_spec_snapshot_across_path_changing_upgrade_and_generation_reset() {
+    let world = World::new(&[
+        ("siege/old-follow-up", json!({"branch": "old"})),
+        ("siege/new-follow-up", json!({"branch": "new"})),
+    ])
+    .await;
+
+    // Gen 1: approval at `steps.high_risk_gate.then.approve_remediation`, followed by `old-follow-up`.
+    world
+        .mirror(
+            "upgrade-pin",
+            spec(json!([
+                {
+                    "id": "high_risk_gate",
+                    "condition": "true",
+                    "then": [
+                        {
+                            "id": "approve_remediation",
+                            "approval": {
+                                "title": "\"Approve old remediation\"",
+                                "assignees": ["user:shdrch"],
+                                "form": {"type": "object"},
+                                "decisions": ["approve", "skip"]
+                            }
+                        },
+                        {
+                            "id": "follow_up",
+                            "agent": {
+                                "agent": "siege",
+                                "operation": "old-follow-up",
+                                "input": "{\"decision\": steps.approve_remediation.output.decision}"
+                            }
+                        }
+                    ]
+                }
+            ])),
+        )
+        .await;
+
+    let run_old = world.start("upgrade-pin", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_old)
+        .await
+        .expect("advance to approval");
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let approval_id = workflow_steps::list_by_run(&mut tx, &run_old)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|s| s.approval_id)
+        .expect("open approval created on gen 1");
+    drop(tx);
+
+    // Upgrade workflow to a path-changing spec (gen 2), then simulate delete+recreate back at gen 1
+    // with a totally different graph (`route.else.*` + `new-follow-up`).
+    let new_spec = spec(json!([
+        {
+            "id": "route",
+            "condition": "false",
+            "then": [],
+            "else": [{
+                "id": "follow_up",
+                "agent": {
+                    "agent": "siege",
+                    "operation": "new-follow-up",
+                    "input": "{\"moved\": true}"
+                }
+            }]
+        }
+    ]));
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query("DELETE FROM workflows WHERE org_id = $1 AND name = $2")
+        .bind(ORG)
+        .bind("upgrade-pin")
+        .execute(&mut *tx)
+        .await
+        .expect("delete workflow");
+    daimyo_store::workflows::upsert(&mut tx, ORG, PROJECT, "upgrade-pin", &new_spec, 1)
+        .await
+        .expect("recreate at gen 1");
+    tx.commit().await.expect("commit recreated workflow");
+
+    // Resolving the old approval must continue strictly on the pinned old snapshot.
+    world
+        .approvals()
+        .resolve(
+            &user(),
+            &approval_id,
+            Resolution {
+                decision: "approve".to_owned(),
+                values: json!({}),
+            },
+        )
+        .await
+        .expect("resolve old approval");
+
+    assert_eq!(world.drain(&run_old, 12).await, WorkflowRunState::Succeeded);
+    let old_ops: Vec<String> = world
+        .launcher
+        .start_inputs()
+        .into_iter()
+        .map(|(_, op, _)| op)
+        .collect();
+    assert_eq!(old_ops, vec!["old-follow-up"]);
+
+    // Verify no ghost `steps.route` step was created on `run_old`.
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let old_paths: Vec<String> = workflow_steps::list_by_run(&mut tx, &run_old)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.step_path)
+        .collect();
+    drop(tx);
+    assert!(
+        !old_paths.iter().any(|p| p.starts_with("steps.route")),
+        "old run must never walk the new graph, got paths: {old_paths:?}"
+    );
+
+    // A newly started run uses the recreated spec cleanly.
+    let run_new = world.start("upgrade-pin", json!({})).await;
+    assert_eq!(world.drain(&run_new, 12).await, WorkflowRunState::Succeeded);
+    let all_ops: Vec<String> = world
+        .launcher
+        .start_inputs()
+        .into_iter()
+        .map(|(_, op, _)| op)
+        .collect();
+    assert_eq!(all_ops, vec!["old-follow-up", "new-follow-up"]);
+}
+
+#[tokio::test]
+async fn unrecoverable_legacy_null_hash_run_fails_cleanly_releases_swarm_and_advances_waiter() {
+    let world = World::new(&[]).await;
+    let swarm_spec = spec(json!([{
+        "id": "investigate",
+        "swarm": {
+            "key": "\"inc-legacy-release\"",
+            "onBusy": "queue",
+            "closeOnComplete": false,
+            "members": [{ "agent": "siege", "operation": "plan", "alias": "lead", "warm": true }],
+            "to": ["lead"],
+            "prompt": "input.msg"
+        }
+    }]));
+    world.mirror("legacy-swarm", swarm_spec).await;
+
+    // Run A acquires the keyed swarm; Run B queues behind it in `pending`.
+    let run_a = world.start("legacy-swarm", json!({"msg": "first"})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_a)
+        .await
+        .expect("start run A");
+
+    let run_b = world.start("legacy-swarm", json!({"msg": "second"})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &run_b)
+        .await
+        .expect("queue run B");
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let step_b_before = workflow_steps::list_by_run(&mut tx, &run_b)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(step_b_before.state, WorkflowStepState::Pending);
+    let swarm_id = step_b_before.swarm_id.clone().expect("queued swarm id");
+
+    // Simulate a sleeping pre-migration legacy run (`spec_hash = NULL`, `needs_advance = false`)
+    // even while `workflows.generation` still matches run A's generation — generation equality
+    // alone must NOT be trusted.
+    sqlx::query("UPDATE workflow_runs SET spec_hash = NULL, needs_advance = false WHERE id = $1")
+        .bind(&run_a)
+        .execute(&mut *tx)
+        .await
+        .expect("clear spec_hash on run A");
+    daimyo_store::workflow_runs::flag_for_advance(&mut tx, &run_a)
+        .await
+        .expect("wake sleeping legacy run");
+    tx.commit().await.expect("commit");
+
+    // Advancing run A must fail fast, cancel its orphaned swarm step, and flag run B.
+    assert_eq!(world.drain(&run_a, 8).await, WorkflowRunState::Failed);
+
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let step_a_after = workflow_steps::list_by_run(&mut tx, &run_a)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(step_a_after.state, WorkflowStepState::Canceled);
+    let run_b_row = daimyo_store::workflow_runs::get(&mut tx, &run_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        run_b_row.needs_advance,
+        "releasing swarm on legacy run failure must flag the queued waiter"
+    );
+    drop(tx);
+
+    // Once the swarm goes quiescent, Run B is admitted and completes cleanly.
+    world.launcher.settle_swarm(
+        &swarm_id,
+        vec![json!({"seq": 5, "body": "old"})],
+        vec![],
+        0.0,
+    );
+    daimyo_workflow::advance_until_idle(&world.deps, &run_b)
+        .await
+        .expect("admit run B");
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let step_b_running = workflow_steps::list_by_run(&mut tx, &run_b)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(step_b_running.state, WorkflowStepState::Running);
+    let kickoff_b = step_b_running.input.as_ref().unwrap()["kickoffSeq"]
+        .as_i64()
+        .unwrap();
+    drop(tx);
+
+    world.launcher.settle_swarm(
+        &swarm_id,
+        vec![json!({"seq": kickoff_b + 1, "body": "recovered"})],
+        vec![],
+        0.05,
+    );
+    assert_eq!(world.drain(&run_b, 8).await, WorkflowRunState::Succeeded);
+}

@@ -660,7 +660,25 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         cancel_orphans(deps, orphans).await;
         return Ok(());
     }
-    let spec = load_spec(&mut tx, &run).await?;
+    let spec = match load_spec_checked(&mut tx, &run).await {
+        Ok(spec) => spec,
+        Err(LoadSpecError::Transient(err)) => return Err(err),
+        Err(LoadSpecError::Permanent(reason)) => {
+            warn!(run = %run.id, workflow = %run.workflow, error = %reason, "failing run with unrecoverable spec snapshot");
+            finish_run(
+                &mut tx,
+                &run,
+                WorkflowRunState::Failed,
+                Some(&reason),
+                None,
+                &mut orphans,
+            )
+            .await?;
+            tx.commit().await.map_err(into_problem)?;
+            cancel_orphans(deps, orphans).await;
+            return Ok(());
+        }
+    };
     if spec.is_script() {
         // A script run's graph is the runner job (§11.5). Its calls arrive
         // through `script::report_call`; here the engine only starts the
@@ -1483,26 +1501,85 @@ async fn wake_queued_swarms(conn: &mut PgConnection, swarm_id: &str) -> Result<(
     Ok(())
 }
 
+enum LoadSpecError {
+    /// Unrecoverable snapshot error (missing pin/snapshot or unreadable JSON):
+    /// the run must be failed cleanly and its active resources released.
+    Permanent(String),
+    /// Transient store error: keep the run retryable.
+    Transient(Problem),
+}
+
+async fn load_spec_checked(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+) -> Result<WorkflowSpec, LoadSpecError> {
+    let Some(hash) = workflow_runs::spec_hash(conn, &run.id)
+        .await
+        .map_err(|err| LoadSpecError::Transient(into_problem(err)))?
+    else {
+        return Err(LoadSpecError::Permanent(format!(
+            "workflow run {} has no pinned spec snapshot for {} generation {}",
+            run.id, run.workflow, run.generation
+        )));
+    };
+    let Some(raw_spec) = workflows::get_snapshot(conn, &run.org_id, &hash)
+        .await
+        .map_err(|err| LoadSpecError::Transient(into_problem(err)))?
+    else {
+        return Err(LoadSpecError::Permanent(format!(
+            "workflow snapshot {hash} for {} is missing",
+            run.workflow
+        )));
+    };
+    serde_json::from_value(raw_spec).map_err(|err| {
+        LoadSpecError::Permanent(format!(
+            "workflow snapshot {hash} for {} cannot be deserialized: {err}",
+            run.workflow
+        ))
+    })
+}
+
 pub(crate) async fn load_spec(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
 ) -> Result<WorkflowSpec, Problem> {
-    let row = workflows::get(conn, &run.org_id, &run.workflow)
-        .await
-        .map_err(into_problem)?
-        .ok_or_else(|| into_problem(format!("workflow {} is gone", run.workflow)))?;
-    // The run pins `generation` (§11). The mirrored row is the current spec;
-    // a moved generation is logged and the mirrored spec is what executes,
-    // because historical spec snapshots are not stored.
-    if row.generation != run.generation {
-        warn!(
-            run = %run.id,
-            pinned = run.generation,
-            current = row.generation,
-            "workflow generation moved since the run started"
-        );
+    match load_spec_checked(conn, run).await {
+        Ok(spec) => Ok(spec),
+        Err(LoadSpecError::Transient(err)) => Err(err),
+        Err(LoadSpecError::Permanent(reason)) => {
+            Err(Problem::new(ProblemKind::Conflict).with_detail(reason))
+        }
     }
-    serde_json::from_value(row.spec).map_err(into_problem)
+}
+
+/// Fails and cleans up an active (`pending` or `running`) step whose path no
+/// longer exists in the run's spec, so it can never remain stranded or block
+/// queued waiters on a keyed swarm.
+async fn fail_orphaned_step(
+    conn: &mut PgConnection,
+    run: &WorkflowRunRow,
+    row: &WorkflowStepRow,
+    orphans: &mut Vec<Orphan>,
+) -> Result<bool, Problem> {
+    if let Some(approval_id) = &row.approval_id
+        && approvals::cancel(conn, approval_id)
+            .await
+            .map_err(into_problem)?
+        && let Some(approval) = approvals::get(conn, approval_id)
+            .await
+            .map_err(into_problem)?
+    {
+        crate::approvals::audit_terminal_approval(conn, &approval, "canceled").await?;
+        emit_approval_state(conn, run, approval_id, &row.step_path, "canceled", None).await?;
+    }
+    let error = format!("step path {} is missing from workflow spec", row.step_path);
+    if !fail_step(conn, run, row, &error).await? {
+        return Ok(false);
+    }
+    if let Some(child) = stop_step_work(conn, run, row, orphans).await? {
+        cancel_runs(conn, vec![child], orphans).await?;
+    }
+    Ok(true)
 }
 
 /// Completes running steps whose task, approval, timer or child workflow
@@ -1519,6 +1596,12 @@ async fn reconcile(
     let mut changed = false;
     for row in rows {
         if row.state == WorkflowStepState::Pending {
+            if graph::find_step(spec, &row.step_path).is_none() {
+                if fail_orphaned_step(conn, run, row, orphans).await? {
+                    changed = true;
+                }
+                continue;
+            }
             if row.step_type == "swarm" {
                 // Queued on a busy keyed swarm (`onBusy: queue`): step timeout
                 // starts only once admitted (`started_at = now()`); run.deadline
@@ -1544,6 +1627,9 @@ async fn reconcile(
             continue;
         }
         let Some(step) = graph::find_step(spec, &row.step_path) else {
+            if fail_orphaned_step(conn, run, row, orphans).await? {
+                changed = true;
+            }
             continue;
         };
         match &step.kind {
@@ -2325,7 +2411,7 @@ async fn start_child(
     name: &str,
     input: Value,
 ) -> Result<String, StartError> {
-    let child_row = workflows::get(conn, &parent.org_id, name)
+    let (child_row, child_spec_hash) = workflows::get_with_spec_hash(conn, &parent.org_id, name)
         .await
         .map_err(into_problem)?
         .ok_or_else(|| StartError::Step(format!("workflow {name} is not mirrored")))?;
@@ -2353,6 +2439,11 @@ async fn start_child(
     )
     .await
     .map_err(into_problem)?;
+    if let Some(hash) = child_spec_hash.as_deref() {
+        workflow_runs::set_spec_hash(conn, &id, hash)
+            .await
+            .map_err(into_problem)?;
+    }
     let org: OrgName = parent.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = parent.project.parse().map_err(into_problem)?;
     emit_run(conn, &org, &project, name, &id, "pending", None).await?;

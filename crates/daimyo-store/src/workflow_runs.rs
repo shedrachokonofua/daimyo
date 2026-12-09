@@ -202,6 +202,27 @@ pub async fn insert(conn: &mut PgConnection, run: &NewWorkflowRun) -> Result<()>
     Ok(())
 }
 
+/// Reads the immutable `spec_hash` pinned on workflow run `id`, if present.
+pub async fn spec_hash(conn: &mut PgConnection, id: &str) -> Result<Option<String>> {
+    let hash = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT spec_hash FROM workflow_runs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(hash.flatten())
+}
+
+/// Pins the immutable `spec_hash` on workflow run `id`.
+pub async fn set_spec_hash(conn: &mut PgConnection, id: &str, spec_hash: &str) -> Result<()> {
+    sqlx::query("UPDATE workflow_runs SET spec_hash = $2 WHERE id = $1")
+        .bind(id)
+        .bind(spec_hash)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Reads one workflow run row.
 pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<WorkflowRunRow>> {
     let row = sqlx::query!(

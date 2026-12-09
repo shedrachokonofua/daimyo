@@ -157,10 +157,11 @@ impl WorkflowAdmission {
                 .await
                 .map(|view| StartTriggeredOutcome::Started(Box::new(view)));
         }
-        let row = workflows::get(&mut tx, req.org.as_str(), &req.workflow)
-            .await
-            .map_err(into_problem)?
-            .ok_or_else(|| not_found("workflow", &req.workflow))?;
+        let (row, spec_hash) =
+            workflows::get_with_spec_hash(&mut tx, req.org.as_str(), &req.workflow)
+                .await
+                .map_err(into_problem)?
+                .ok_or_else(|| not_found("workflow", &req.workflow))?;
         if row.project != req.project.as_str() {
             return Err(not_found("workflow", &req.workflow));
         }
@@ -225,6 +226,11 @@ impl WorkflowAdmission {
         )
         .await
         .map_err(into_problem)?;
+        if let Some(hash) = spec_hash.as_deref() {
+            workflow_runs::set_spec_hash(&mut tx, &id, hash)
+                .await
+                .map_err(into_problem)?;
+        }
         if let Some(key) = &req.idempotency_key {
             idempotency::insert(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
                 .await
@@ -347,11 +353,7 @@ impl WorkflowAdmission {
             .await
             .map_err(into_problem)?
             .ok_or_else(|| not_found("workflow run", run_id))?;
-        let source = workflows::get(&mut tx, run.org_id.as_str(), &run.workflow)
-            .await
-            .map_err(into_problem)?
-            .ok_or_else(|| not_found("workflow", &run.workflow))?;
-        let spec: WorkflowSpec = serde_json::from_value(source.spec).map_err(into_problem)?;
+        let spec = crate::engine::load_spec(&mut tx, &run).await?;
         if spec.script.is_none() {
             return Err(invalid_input(
                 "the workflow run is not a script",
