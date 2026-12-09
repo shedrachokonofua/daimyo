@@ -674,8 +674,7 @@ impl MoleculeHandle {
         })
     }
 
-    /// The socket address the runner URL names, used by tests.
-    #[cfg(test)]
+    /// The socket address the runner URL names, when the runner is a raw IP.
     fn socket_addr(&self) -> Result<SocketAddr, LaunchError> {
         let url = self.runner_url()?;
         let host = url.host_str().ok_or_else(|| {
@@ -863,6 +862,31 @@ impl MoleculeBackend {
     pub fn new(runners: MoleculeRunners) -> Self {
         Self { runners }
     }
+
+    /// True when `handle` points to a raw ephemeral Pod IP that failed to
+    /// connect or timed out AND the configured runner pool currently resolves
+    /// to a non-empty set of live runners that no longer contains that IP.
+    ///
+    /// - A draining/unready pod drops out of ready headless-Service DNS yet
+    ///   keeps serving `:8090`, so direct `get_run`/`delete_run` succeeds and
+    ///   never reaches this check.
+    /// - A total DNS or pool outage leaves `resolve_runners()` failing or
+    ///   empty, so this returns `false` and the caller keeps retrying.
+    /// - A hostname-based handle (`socket_addr().is_err()`) returns `false`
+    ///   because the recreated StatefulSet pod will reuse that DNS name and
+    ///   answer with a new `boot_id` or `404`.
+    async fn raw_ip_is_gone(&self, handle: &MoleculeHandle, error: &reqwest::Error) -> bool {
+        if !(error.is_connect() || error.is_timeout()) {
+            return false;
+        }
+        let Ok(addr) = handle.socket_addr() else {
+            return false;
+        };
+        match self.runners.resolve_runners().await {
+            Ok(runners) if !runners.is_empty() => !runners.iter().any(|r| r.addr == addr),
+            _ => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -956,17 +980,21 @@ impl Backend for MoleculeBackend {
     async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
         let handle = MoleculeHandle::from_json(&handle.0)?;
         let base = handle.runner_url()?;
-        // Contact the handle's persisted runner directly rather than gating on
-        // ready headless-Service DNS: a draining or temporarily unready runner
-        // drops out of ready DNS while still serving live turns. Only a live
-        // runner answering 404 or a mismatched boot_id proves the run is gone;
-        // any transport, connect, or DNS error is unknown and retryable.
+        // Contact the handle's persisted runner directly first rather than
+        // gating on ready headless-Service DNS: a draining or temporarily
+        // unready runner drops out of ready DNS while still serving live turns.
+        // If a raw ephemeral Pod IP fails to connect or times out AND the live
+        // runner pool resolves non-empty without that IP, the old pod is gone.
         match self.runners.get_run(&base, &handle.task).await {
             Ok(info) if info.boot_id == handle.boot_id => Ok(Some(handle.a2a_url()?)),
             // A restarted runner has a new boot id: its runs are gone.
             Ok(_) => Ok(None),
             Err(RunnerError::NotFound(_)) => Ok(None),
-            // Transport / connect / DNS failure is unknown, never proof of death.
+            Err(RunnerError::Transport(error)) if self.raw_ip_is_gone(&handle, &error).await => {
+                Ok(None)
+            }
+            // Listed runner unreachable, hostname DNS error, or empty/failed
+            // pool discovery: unknown, keep retrying.
             Err(error) => Err(LaunchError::Molecule(error.to_string())),
         }
     }
@@ -975,12 +1003,18 @@ impl Backend for MoleculeBackend {
         let handle = MoleculeHandle::from_json(&handle.0)?;
         let base = handle.runner_url()?;
         // Contact the persisted runner directly so draining/unready runners
-        // still receive teardown. Only a live 204/404 or TCP ConnectionRefused
-        // proves teardown is complete; DNS or timeout errors stay retryable.
+        // still receive teardown. Live 204/404, TCP ConnectionRefused, or an
+        // unreachable raw Pod IP absent from a healthy resolved pool proves
+        // teardown is complete; DNS errors on hostnames or total pool outages
+        // stay retryable.
         match self.runners.delete_run(&base, &handle.task).await {
             Ok(()) => Ok(()),
             Err(RunnerError::NotFound(_)) => Ok(()),
-            Err(RunnerError::Transport(error)) if is_connection_refused(&error) => Ok(()),
+            Err(RunnerError::Transport(error))
+                if is_connection_refused(&error) || self.raw_ip_is_gone(&handle, &error).await =>
+            {
+                Ok(())
+            }
             Err(error) => Err(LaunchError::Molecule(error.to_string())),
         }
     }

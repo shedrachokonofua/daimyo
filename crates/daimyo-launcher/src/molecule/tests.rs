@@ -776,6 +776,47 @@ async fn locate_errors_when_a_listed_runner_does_not_answer() {
 }
 
 #[tokio::test]
+async fn locate_returns_none_for_unreachable_raw_ip_absent_from_live_pool() {
+    // Live pool resolves to a replacement runner on `live_addr`, while the
+    // handle still points at a dead pod's old IP/port (`dead_addr`).
+    let (_fake, live_addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(live_addr);
+    let dead = dead_port().await;
+    let dead_addr: SocketAddr = format!("127.0.0.1:{dead}").parse().unwrap();
+    let handle = Handle(handle_json(dead_addr, BOOT));
+    assert_eq!(backend.locate(&handle).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn locate_keeps_retrying_when_pool_dns_fails_for_unreachable_raw_ip() {
+    let dead = dead_port().await;
+    let dead_addr: SocketAddr = format!("127.0.0.1:{dead}").parse().unwrap();
+    let handle = Handle(handle_json(dead_addr, BOOT));
+    let broken_pool = MoleculeBackend::new(MoleculeRunners::new(
+        "nonexistent-molecule-pool.invalid".to_owned(),
+        8090,
+        TOKEN.to_owned(),
+    ));
+    let error = broken_pool
+        .locate(&handle)
+        .await
+        .expect_err("failed pool resolution must stay retryable");
+    assert!(matches!(error, LaunchError::Molecule(_)), "{error}");
+}
+
+#[tokio::test]
+async fn finish_succeeds_for_unreachable_raw_ip_absent_from_live_pool() {
+    let (_fake, live_addr) = FakeRunner::spawn().await;
+    let backend = FakeRunner::backend(live_addr);
+    let dead = dead_port().await;
+    let dead_addr: SocketAddr = format!("127.0.0.1:{dead}").parse().unwrap();
+    backend
+        .finish(&Handle(handle_json(dead_addr, BOOT)))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn finish_is_idempotent_and_gone_runners_are_finished() {
     let (fake, addr) = FakeRunner::spawn().await;
     let backend = FakeRunner::backend(addr);
