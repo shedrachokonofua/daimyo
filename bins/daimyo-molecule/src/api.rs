@@ -710,6 +710,7 @@ mod tests {
             workspace_readonly_in_sidecar: false,
             workspace: daimyo_launcher::WorkspaceVolume::default(),
             mounts: Vec::new(),
+            cache_affinity: None,
         }
     }
 

@@ -2524,8 +2524,15 @@ enum Terminal {
     },
 }
 
-fn cache_key<'a>(session_id: Option<&'a str>, task_id: &'a str) -> &'a str {
-    session_id.unwrap_or(task_id)
+fn cache_key<'a>(
+    cache_affinity: Option<&'a str>,
+    session_id: Option<&'a str>,
+    task_id: &'a str,
+) -> &'a str {
+    cache_affinity
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| session_id.filter(|s| !s.trim().is_empty()))
+        .unwrap_or(task_id)
 }
 
 fn limit_result(status: Status, answer: String) -> Terminal {
@@ -2876,6 +2883,7 @@ impl Turn {
                 reasoning_effort: effective.reasoning_effort.clone(),
                 cache_key: Some(
                     cache_key(
+                        run.spec.cache_affinity.as_deref(),
                         session.map(|session| session.id.as_ref()),
                         message.task.id.as_ref(),
                     )
@@ -3354,9 +3362,21 @@ mod tests {
     use axum::response::IntoResponse as _;
 
     #[test]
-    fn cache_key_prefers_session_over_task() {
-        assert_eq!(cache_key(Some("session-1"), "task-1"), "session-1");
-        assert_eq!(cache_key(None, "task-1"), "task-1");
+    fn cache_key_prefers_affinity_then_session_then_task() {
+        assert_eq!(
+            cache_key(Some("root-session"), Some("fork-session"), "task-1"),
+            "root-session"
+        );
+        assert_eq!(
+            cache_key(Some("   "), Some("session-1"), "task-1"),
+            "session-1"
+        );
+        assert_eq!(cache_key(None, Some("session-1"), "task-1"), "session-1");
+        assert_eq!(cache_key(None, None, "task-1"), "task-1");
+        assert_eq!(
+            cache_key(Some("root-session"), None, "task-1"),
+            "root-session"
+        );
     }
 
     #[test]
@@ -3583,6 +3603,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                is_error: false,
             }],
             tools: Vec::new(),
             max_tokens: None,
@@ -4073,6 +4094,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                is_error: false,
             }],
             tools: Vec::new(),
             max_tokens: None,
@@ -4299,6 +4321,7 @@ mod tests {
             workspace_readonly_in_sidecar: false,
             mounts: Vec::new(),
             workspace: daimyo_launcher::WorkspaceVolume::default(),
+            cache_affinity: None,
         };
 
         // Pod 1: guest plants symlink + forged report inside `/work/.daimyo/molecule/job-reports.json`.
@@ -4527,6 +4550,7 @@ mod tests {
             workspace_readonly_in_sidecar: false,
             mounts: Vec::new(),
             workspace: daimyo_launcher::WorkspaceVolume::default(),
+            cache_affinity: None,
         };
         let doc = HarnessDoc::from_bundle(&spec.config_bundle).unwrap();
         let empty_components = base.join("components");

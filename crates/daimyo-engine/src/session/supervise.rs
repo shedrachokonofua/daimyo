@@ -581,6 +581,9 @@ struct Guard {
     cold_resume: Option<ColdResume>,
     /// An old pod detached by a cold commit whose cleanup was interrupted.
     retiring_pod: Option<Value>,
+    /// Root session ID resolved across `forked_from` / `parent_session` for
+    /// prompt-cache affinity; `None` for original root sessions.
+    cache_affinity: Option<String>,
     archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
@@ -621,6 +624,13 @@ impl Guard {
             pod_row.revision = revision.clone();
         }
         let compiled = load_compiled(&mut tx, &pod_row).await?;
+        let cache_affinity = resolve_cache_affinity(
+            &mut *tx,
+            &row.id,
+            row.forked_from.as_deref(),
+            row.parent_session.as_deref(),
+        )
+        .await;
         drop(tx);
         Ok(Self {
             deps: deps.clone(),
@@ -647,6 +657,7 @@ impl Guard {
             resume: None,
             cold_resume: None,
             retiring_pod,
+            cache_affinity,
             archive_tx,
         })
     }
@@ -4339,6 +4350,7 @@ impl Guard {
             workspace_readonly_in_sidecar: true,
             mounts: self.compiled.mounts.clone(),
             workspace,
+            cache_affinity: self.cache_affinity.clone(),
         })
     }
 
@@ -5241,6 +5253,69 @@ fn budget_gate(reading: Result<f64, String>, budget: f64, waited: chrono::Durati
     }
 }
 
+/// Maximum hops followed through `forked_from` / `parent_session` when
+/// resolving a session's root cache affinity key.
+const MAX_CACHE_AFFINITY_DEPTH: usize = 32;
+
+/// Abstraction over session lineage lookup so root cache-affinity resolution
+/// can be unit tested without a database.
+trait SessionLinkLookup {
+    async fn parent_links(&mut self, id: &str) -> Option<(Option<String>, Option<String>)>;
+}
+
+impl SessionLinkLookup for sqlx::PgConnection {
+    async fn parent_links(&mut self, id: &str) -> Option<(Option<String>, Option<String>)> {
+        let session_id = SessionId::new(id).ok()?;
+        match sessions::get(self, &session_id).await {
+            Ok(Some(parent)) => Some((parent.forked_from, parent.parent_session)),
+            Ok(None) => None,
+            Err(err) => {
+                warn!(ancestor = %id, error = %err, "failed to load ancestor session for cache affinity");
+                None
+            }
+        }
+    }
+}
+
+/// Walks `forked_from` / `parent_session` pointers up to the root session ID
+/// so forked and child sessions inherit their root session's prompt-cache
+/// affinity shard while keeping distinct `session.id`s for billing and logs.
+///
+/// Returns `None` when neither link is set (or on a self-link), keeping
+/// original root sessions' `LaunchSpec` unchanged so the runner falls back to
+/// `session.id`.
+async fn resolve_cache_affinity<L: SessionLinkLookup + ?Sized>(
+    lookup: &mut L,
+    session_id: &str,
+    forked_from: Option<&str>,
+    parent_session: Option<&str>,
+) -> Option<String> {
+    let first = forked_from
+        .filter(|s| !s.is_empty())
+        .or_else(|| parent_session.filter(|s| !s.is_empty()))?;
+    let mut visited = std::collections::HashSet::with_capacity(8);
+    visited.insert(session_id.to_owned());
+    let mut root = session_id.to_owned();
+    let mut cursor = first.to_owned();
+    for _ in 0..MAX_CACHE_AFFINITY_DEPTH {
+        if !visited.insert(cursor.clone()) {
+            break;
+        }
+        root = cursor.clone();
+        let Some((next_forked, next_parent)) = lookup.parent_links(&cursor).await else {
+            break;
+        };
+        let Some(next) = next_forked
+            .filter(|s| !s.is_empty())
+            .or_else(|| next_parent.filter(|s| !s.is_empty()))
+        else {
+            break;
+        };
+        cursor = next;
+    }
+    (root != session_id).then_some(root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -5248,6 +5323,7 @@ mod tests {
         retry_backoff,
     };
     use chrono::{Duration as Span, Utc};
+    use std::collections::HashMap;
     use std::time::Duration;
 
     #[test]
@@ -5520,5 +5596,88 @@ mod tests {
         assert_eq!((result.bytes, result.sha256.as_str()), (92, "ab12"));
         assert!(super::snapshot_result(b"").is_none());
         assert!(super::snapshot_result(b"{\"level\":\"INFO\"}\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn resolve_cache_affinity_walks_forks_and_parents_safely() {
+        struct MapLookup(HashMap<String, (Option<String>, Option<String>)>);
+
+        impl super::SessionLinkLookup for MapLookup {
+            async fn parent_links(&mut self, id: &str) -> Option<(Option<String>, Option<String>)> {
+                self.0.get(id).cloned()
+            }
+        }
+
+        let mut links = HashMap::new();
+        links.insert("root".to_owned(), (None, None));
+        links.insert("fork-1".to_owned(), (Some("root".to_owned()), None));
+        links.insert("child-2".to_owned(), (None, Some("fork-1".to_owned())));
+        links.insert("fork-3".to_owned(), (Some("child-2".to_owned()), None));
+        links.insert(
+            "fork-with-parent".to_owned(),
+            (Some("fork-1".to_owned()), Some("other".to_owned())),
+        );
+        // Cycle: cyc-a -> cyc-b -> cyc-a
+        links.insert("cyc-a".to_owned(), (Some("cyc-b".to_owned()), None));
+        links.insert("cyc-b".to_owned(), (Some("cyc-a".to_owned()), None));
+        // Deep chain (> MAX_CACHE_AFFINITY_DEPTH = 32)
+        for i in 1..=40 {
+            links.insert(format!("deep-{i}"), (Some(format!("deep-{}", i - 1)), None));
+        }
+        links.insert("deep-0".to_owned(), (None, None));
+
+        let mut lookup = MapLookup(links);
+
+        // Original root session has no affinity override (runner falls back to session.id).
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "root", None, None).await,
+            None
+        );
+        // Direct fork and direct child resolve to root.
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "fork-1", Some("root"), None).await,
+            Some("root".to_owned())
+        );
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "child-2", None, Some("fork-1")).await,
+            Some("root".to_owned())
+        );
+        // Multi-hop mixed fork + parent chain resolves all the way to root.
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "fork-3", Some("child-2"), None).await,
+            Some("root".to_owned())
+        );
+        // When both forked_from and parent_session are present, forked_from lineage wins.
+        assert_eq!(
+            super::resolve_cache_affinity(
+                &mut lookup,
+                "fork-with-parent",
+                Some("fork-1"),
+                Some("other")
+            )
+            .await,
+            Some("root".to_owned())
+        );
+        // Deleted/missing ancestor still returns the ancestor id so sibling forks share it.
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "orphan-fork", Some("deleted-root"), None)
+                .await,
+            Some("deleted-root".to_owned())
+        );
+        // Self-loop returns None.
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "self", Some("self"), None).await,
+            None
+        );
+        // Two-node cycle terminates safely without infinite loop.
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "cyc-a", Some("cyc-b"), None).await,
+            Some("cyc-b".to_owned())
+        );
+        // Chain deeper than MAX_CACHE_AFFINITY_DEPTH (32) terminates after 32 hops.
+        assert_eq!(
+            super::resolve_cache_affinity(&mut lookup, "deep-40", Some("deep-39"), None).await,
+            Some("deep-8".to_owned())
+        );
     }
 }

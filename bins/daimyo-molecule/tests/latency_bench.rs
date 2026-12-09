@@ -155,6 +155,7 @@ fn make_spec(
         workspace_readonly_in_sidecar: false,
         mounts: Vec::new(),
         workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
+        cache_affinity: None,
     }
 }
 

@@ -2335,6 +2335,7 @@ impl Supervisor {
             workspace_readonly_in_sidecar: journalled,
             mounts: self.compiled.mounts.clone(),
             workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
+            cache_affinity: None,
         }
     }
 }

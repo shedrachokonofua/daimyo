@@ -27,7 +27,7 @@ use futures::{StreamExt, stream};
 use molecule_host::bindings::molecule::model::chat::{DeltaKind as ModelDeltaKind, ErrorKind};
 use molecule_host::hooks::{
     ChatRequest, Completion, ContentBlock, Message, ModelCompletionStream, ModelDelta,
-    ModelFailure, ModelProvider, Role, ToolCall, ToolSpec, Usage,
+    ModelFailure, ModelProvider, Role, ToolCall, ToolChoice, ToolSpec, Usage,
 };
 use rand::RngExt;
 use serde_json::Value;
@@ -53,6 +53,9 @@ const DEFAULT_QUOTA_COOLDOWN: Duration = Duration::from_secs(60);
 const SERVER_ERROR_COOLDOWN: Duration = Duration::from_secs(15);
 /// Scoped cooldown for 401/403 authentication/authorization failures.
 const AUTH_ERROR_COOLDOWN: Duration = Duration::from_secs(300);
+/// Maximum length (in Unicode scalar values) accepted by OpenAI-compatible
+/// `prompt_cache_key` fields before hashing to a 64-hex-char SHA-256 digest.
+const MAX_CACHE_KEY_CHARS: usize = 64;
 
 /// Builds the shared outbound HTTP client for model calls with a distinct
 /// `daimyo-molecule/<version>` `User-Agent`.
@@ -390,20 +393,35 @@ impl ResilientOpenAiProvider {
     }
 
     fn build_request_body(&self, model: &str, request: &ChatRequest) -> Value {
+        let is_fallback = model != self.primary_model;
         let mut body = serde_json::json!({
             "model": model,
-            "messages": openai_messages(&request.messages),
+            "messages": openai_messages(&request.messages, !is_fallback),
             "stream": true,
             "stream_options": { "include_usage": true },
         });
         if let Some(temp) = self.temperature {
             body["temperature"] = serde_json::json!(temp);
         }
-        if let Some(key) = &request.cache_key {
-            body["prompt_cache_key"] = Value::String(key.clone());
+        if let Some(key) = request.cache_key.as_deref().and_then(normalize_cache_key) {
+            body["prompt_cache_key"] = Value::String(key);
         }
+        let has_tool_history = request
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
         if !request.tools.is_empty() {
             body["tools"] = openai_tools(&request.tools);
+            match request.tool_choice {
+                ToolChoice::Auto => {}
+                ToolChoice::None => {
+                    body["tool_choice"] = Value::String("none".to_owned());
+                }
+            }
+        } else if has_tool_history {
+            // OpenAI-compatible proxies backed by Anthropic/Bedrock reject
+            // histories with tool_calls/tool results unless `tools` is present.
+            body["tools"] = Value::Array(Vec::new());
         }
         if let Some(effort) = &request.reasoning_effort
             && !effort.is_empty()
@@ -503,6 +521,11 @@ impl ModelProvider for ResilientOpenAiProvider {
             }
 
             let body = self.build_request_body(candidate, &request);
+            let affinity_header = request
+                .cache_key
+                .as_deref()
+                .and_then(normalize_cache_key)
+                .map(|key| cache_key_header_value(&key));
             let call_started = Instant::now();
             let concurrency_budget = self
                 .timing
@@ -512,14 +535,17 @@ impl ModelProvider for ResilientOpenAiProvider {
             let mut server_retried = false;
 
             loop {
-                let send_result = self
+                let mut req = self
                     .client
                     .post(&self.upstream_endpoint)
                     .header("Accept", "text/event-stream")
-                    .bearer_auth(&self.api_key)
-                    .json(&body)
-                    .send()
-                    .await;
+                    .bearer_auth(&self.api_key);
+                if let Some(ref key) = affinity_header {
+                    req = req
+                        .header("x-session-affinity", key)
+                        .header("x-session-id", key);
+                }
+                let send_result = req.json(&body).send().await;
 
                 match send_result {
                     Ok(response) if response.status().is_success() => {
@@ -901,6 +927,33 @@ fn normalize_base(url: &str) -> String {
     url.trim_end_matches('/').to_owned()
 }
 
+/// Normalizes a prompt-cache / session-affinity key so it never exceeds
+/// providers' 64-character `prompt_cache_key` limit. Keys longer than 64
+/// Unicode scalar values are hashed to a deterministic 64-char SHA-256 hex
+/// digest.
+fn normalize_cache_key(key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_CACHE_KEY_CHARS {
+        Some(trimmed.to_owned())
+    } else {
+        Some(hex::encode(Sha256::digest(trimmed.as_bytes())))
+    }
+}
+
+/// Returns a header-safe affinity token derived from an already-normalized
+/// cache key (hashing to ASCII hex only if the key contains non-HTTP-header
+/// bytes).
+fn cache_key_header_value(normalized_key: &str) -> String {
+    if http::HeaderValue::from_str(normalized_key).is_ok() {
+        normalized_key.to_owned()
+    } else {
+        hex::encode(Sha256::digest(normalized_key.as_bytes()))
+    }
+}
+
 fn header_str(headers: &http::HeaderMap, names: &[&str]) -> Option<String> {
     for name in names {
         if let Some(val) = headers.get(*name).and_then(|v| v.to_str().ok()) {
@@ -983,9 +1036,25 @@ fn is_budget_exhausted(lower: &str) -> bool {
 }
 
 fn is_context_overflow(lower: &str) -> bool {
+    // Never mistake rate-limit / TPM throttling messages for context overflow.
+    if lower.contains("please wait")
+        || lower.contains("tokens per min")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("too many tokens")
+        || lower.contains("too many requests")
+    {
+        return false;
+    }
     lower.contains("context_length")
         || lower.contains("context length")
+        || lower.contains("maximum context length")
+        || lower.contains("context window exceeded")
         || lower.contains("prompt is too long")
+        || lower.contains("prompt too long")
+        || lower.contains("prompt 超长")
+        || lower.contains("configured input limit")
+        || lower.contains("input is too long")
 }
 
 fn classify_http_error(
@@ -1000,7 +1069,7 @@ fn classify_http_error(
     if is_budget_exhausted(&lower) {
         return ErrorAction::BudgetExhausted;
     }
-    if is_context_overflow(&lower) {
+    if status != 429 && is_context_overflow(&lower) {
         return ErrorAction::Overflow;
     }
 
@@ -1063,10 +1132,27 @@ fn classify_http_error(
 
             ErrorAction::Quota429 { cooldown, shared }
         }
+        402 => {
+            // HTTP 402 Payment Required indicates quota/credit exhaustion,
+            // never an authentication failure: cool scoped and allow failover.
+            let doc = serde_json::from_str::<Value>(body).ok();
+            let retry_after =
+                retry_after_header.or_else(|| doc.as_ref().and_then(parse_body_retry_after));
+            let cooldown = doc
+                .as_ref()
+                .and_then(parse_earliest_reset)
+                .or(retry_after)
+                .unwrap_or(DEFAULT_QUOTA_COOLDOWN)
+                .clamp(MIN_COOLDOWN, MAX_COOLDOWN);
+            ErrorAction::Quota429 {
+                cooldown,
+                shared: false,
+            }
+        }
         500 | 502..=504 | 529 => ErrorAction::ServerError {
             retry_after: retry_after_header,
         },
-        401..=403 => ErrorAction::AuthError,
+        401 | 403 => ErrorAction::AuthError,
         _ => ErrorAction::NonRetryable,
     }
 }
@@ -1185,7 +1271,7 @@ fn openai_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> Value {
     Value::Array(parts)
 }
 
-fn openai_messages(messages: &[Message]) -> Value {
+fn openai_messages(messages: &[Message], replay_reasoning: bool) -> Value {
     Value::Array(
         messages
             .iter()
@@ -1198,6 +1284,12 @@ fn openai_messages(messages: &[Message]) -> Value {
                         msg["content"] = Value::String(m.content.clone());
                     }
                     if !m.tool_calls.is_empty() {
+                        if replay_reasoning
+                            && let Some(reasoning) = m.reasoning.as_deref()
+                            && !reasoning.is_empty()
+                        {
+                            msg["reasoning_content"] = Value::String(reasoning.to_owned());
+                        }
                         msg["tool_calls"] = Value::Array(
                             m.tool_calls
                                 .iter()
@@ -1236,20 +1328,24 @@ struct SseEvent {
     data: Value,
 }
 
+/// Incremental SSE frame splitter operating on raw bytes before UTF-8 decoding
+/// so multibyte UTF-8 characters split across TCP chunks never corrupt frames.
 #[derive(Default)]
 struct SseParser {
-    buf: String,
-    queue: VecDeque<SseEvent>,
+    buf: Vec<u8>,
+    queue: VecDeque<anyhow::Result<SseEvent>>,
 }
 
 impl SseParser {
     fn feed(&mut self, bytes: &[u8]) {
-        self.buf.push_str(&String::from_utf8_lossy(bytes));
-        while let Some((idx, sep_len)) = find_frame_sep(&self.buf) {
-            let frame = self.buf[..idx].to_owned();
-            self.buf.drain(..idx + sep_len);
-            if let Some(ev) = parse_sse_frame(&frame) {
-                self.queue.push_back(ev);
+        self.buf.extend_from_slice(bytes);
+        while let Some(end) = find_frame_end(&self.buf) {
+            let frame: Vec<u8> = self.buf.drain(..end).collect();
+            let decoded = String::from_utf8_lossy(&frame);
+            match parse_sse_frame(&decoded) {
+                Ok(Some(ev)) => self.queue.push_back(Ok(ev)),
+                Ok(None) => {}
+                Err(err) => self.queue.push_back(Err(err)),
             }
         }
     }
@@ -1257,32 +1353,52 @@ impl SseParser {
     fn flush(&mut self) {
         if !self.buf.is_empty() {
             let frame = std::mem::take(&mut self.buf);
-            if let Some(ev) = parse_sse_frame(&frame) {
-                self.queue.push_back(ev);
+            let decoded = String::from_utf8_lossy(&frame);
+            match parse_sse_frame(&decoded) {
+                Ok(Some(ev)) => self.queue.push_back(Ok(ev)),
+                Ok(None) => {}
+                Err(err) => self.queue.push_back(Err(err)),
             }
         }
     }
 
-    fn pop(&mut self) -> Option<SseEvent> {
+    fn pop(&mut self) -> Option<anyhow::Result<SseEvent>> {
         self.queue.pop_front()
     }
 }
 
-fn find_frame_sep(buf: &str) -> Option<(usize, usize)> {
-    let lf = buf.find("\n\n").map(|i| (i, 2));
-    let crlf = buf.find("\r\n\r\n").map(|i| (i, 4));
-    match (lf, crlf) {
-        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
+/// Index just past the first blank line (two adjacent CR/LF/CRLF line
+/// terminators), or `None` while the frame is still partial.
+fn find_frame_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut broke = false;
+    while i < buf.len() {
+        let next = match buf[i] {
+            b'\r' if buf.get(i + 1) == Some(&b'\n') => i + 2,
+            b'\r' | b'\n' => i + 1,
+            _ => {
+                broke = false;
+                i += 1;
+                continue;
+            }
+        };
+        if broke {
+            return Some(next);
+        }
+        broke = true;
+        i = next;
     }
+    None
 }
 
-fn parse_sse_frame(frame: &str) -> Option<SseEvent> {
+fn parse_sse_frame(frame: &str) -> anyhow::Result<Option<SseEvent>> {
     let mut event = String::new();
     let mut data = Vec::new();
     for line in frame.lines() {
         let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("data:") {
             data.push(rest.strip_prefix(' ').unwrap_or(rest));
         } else if let Some(rest) = line.strip_prefix("event:") {
@@ -1290,17 +1406,25 @@ fn parse_sse_frame(frame: &str) -> Option<SseEvent> {
         }
     }
     let text = data.join("\n");
-    if text.is_empty() {
-        return None;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
-    if text == "[DONE]" {
-        return Some(SseEvent {
+    if trimmed == "[DONE]" {
+        return Ok(Some(SseEvent {
             event: "done".to_owned(),
             data: Value::Null,
-        });
+        }));
     }
-    let data = serde_json::from_str(&text).unwrap_or(Value::Null);
-    Some(SseEvent { event, data })
+    if trimmed == "null" {
+        return Ok(None);
+    }
+    let data: Value = serde_json::from_str(trimmed)
+        .map_err(|err| network_error(format!("malformed SSE JSON frame: {err}")))?;
+    if data.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(SseEvent { event, data }))
 }
 
 #[derive(Default)]
@@ -1314,9 +1438,55 @@ struct Accumulated {
     truncated: bool,
     finish_reason: Option<String>,
     open_tools: BTreeMap<u32, ToolCall>,
+    next_tool_index: u32,
+    last_tool_index: Option<u32>,
 }
 
 impl Accumulated {
+    fn resolve_tool_index(
+        &mut self,
+        explicit_index: Option<u32>,
+        batch_pos: u32,
+        batch_len: usize,
+        id: &str,
+        name: &str,
+    ) -> u32 {
+        if let Some(idx) = explicit_index {
+            self.next_tool_index = self.next_tool_index.max(idx.saturating_add(1));
+            self.last_tool_index = Some(idx);
+            return idx;
+        }
+        if !id.is_empty()
+            && let Some((&idx, _)) = self
+                .open_tools
+                .iter()
+                .find(|(_, call)| !call.id.is_empty() && call.id == id)
+        {
+            self.last_tool_index = Some(idx);
+            return idx;
+        }
+        // Continuation fragments with neither `index` nor `id`/`name` attach
+        // to the matching batch slot or the most recently opened tool call.
+        if id.is_empty() && name.is_empty() {
+            if batch_len > 1 && self.open_tools.contains_key(&batch_pos) {
+                self.last_tool_index = Some(batch_pos);
+                return batch_pos;
+            }
+            if let Some(last) = self.last_tool_index {
+                return last;
+            }
+        }
+        let idx = if !self.open_tools.contains_key(&batch_pos) && batch_pos >= self.next_tool_index
+        {
+            batch_pos
+        } else {
+            self.next_tool_index
+        };
+        self.next_tool_index = idx.saturating_add(1);
+        self.last_tool_index = Some(idx);
+        idx
+    }
+
     fn push_args_at(&mut self, block: u32, id: &str, name: &str, args: &str) {
         let call = self.open_tools.entry(block).or_insert_with(|| ToolCall {
             id: String::new(),
@@ -1336,18 +1506,26 @@ impl Accumulated {
         !self.text.is_empty() || !self.tool_calls.is_empty() || !self.open_tools.is_empty()
     }
 
-    fn close_tools(&mut self) {
-        for (_, mut call) in std::mem::take(&mut self.open_tools) {
-            if call.name.is_empty() {
-                call.name = "tool".to_owned();
+    fn close_tools(&mut self) -> anyhow::Result<()> {
+        for (position, call) in std::mem::take(&mut self.open_tools) {
+            if call.name.trim().is_empty() {
+                return Err(ModelFailure {
+                    kind: ErrorKind::Network,
+                    message: format!(
+                        "incomplete tool call at index {position}: missing function name"
+                    ),
+                    partial_text: (!self.text.is_empty()).then(|| self.text.clone()),
+                }
+                .into());
             }
             self.tool_calls.push(call);
         }
+        Ok(())
     }
 
-    fn completion(&mut self) -> Completion {
-        self.close_tools();
-        Completion {
+    fn completion(&mut self) -> anyhow::Result<Completion> {
+        self.close_tools()?;
+        Ok(Completion {
             id: String::new(),
             message: Message {
                 role: Role::Assistant,
@@ -1357,14 +1535,24 @@ impl Accumulated {
                     .then(|| std::mem::take(&mut self.reasoning)),
                 tool_calls: std::mem::take(&mut self.tool_calls),
                 tool_call_id: None,
+                is_error: false,
             },
             usage: Usage {
                 input_tokens: self.input_tokens,
                 output_tokens: self.output_tokens,
                 cached_input_tokens: self.cached_input_tokens,
             },
-        }
+        })
     }
+}
+
+fn parse_cached_input_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .pointer("/prompt_tokens_details/cached_tokens")
+        .or_else(|| usage.pointer("/prompt_cache_hit_tokens"))
+        .or_else(|| usage.pointer("/cached_tokens"))
+        .or_else(|| usage.pointer("/cache_read_input_tokens"))
+        .and_then(Value::as_u64)
 }
 
 enum Mapped {
@@ -1377,26 +1565,38 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
     if event == "done" {
         return Mapped::End(Ok(()));
     }
-    if let Some(err) = data.get("error") {
+    if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
         return Mapped::End(Err(anyhow::anyhow!("model error: {err}")));
     }
-    if let Some(usage) = data.get("usage").filter(|u| !u.is_null()) {
-        acc.input_tokens = usage
+    let choice = data.get("choices").and_then(|c| c.get(0));
+    if let Some(usage) = data
+        .get("usage")
+        .filter(|u| !u.is_null())
+        .or_else(|| choice.and_then(|c| c.get("usage")).filter(|u| !u.is_null()))
+    {
+        if let Some(input) = usage
             .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
             .and_then(Value::as_u64)
-            .unwrap_or(0);
-        acc.output_tokens = usage
+        {
+            acc.input_tokens = input;
+        }
+        if let Some(output) = usage
             .get("completion_tokens")
+            .or_else(|| usage.get("output_tokens"))
             .and_then(Value::as_u64)
-            .unwrap_or(0);
-        acc.cached_input_tokens = usage
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64);
+        {
+            acc.output_tokens = output;
+        }
+        if let Some(cached) = parse_cached_input_tokens(usage) {
+            acc.cached_input_tokens = Some(cached);
+        }
     }
-    let Some(choice) = data.get("choices").and_then(|c| c.get(0)) else {
+    let Some(choice) = choice else {
         return Mapped::Nothing;
     };
-    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+    let finish_reason = choice.get("finish_reason").and_then(Value::as_str);
+    if let Some(reason) = finish_reason {
         acc.finish_reason = Some(reason.to_owned());
         if reason == "length" {
             acc.truncated = true;
@@ -1408,7 +1608,7 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
         .pointer("/delta/tool_calls")
         .and_then(Value::as_array)
     {
-        for call in calls {
+        for (batch_idx, call) in calls.iter().enumerate() {
             let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
             let name = call
                 .pointer("/function/name")
@@ -1421,7 +1621,12 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
             if id.is_empty() && name.is_empty() && args.is_empty() {
                 continue;
             }
-            let position = call.get("index").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let explicit_index = call
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let position =
+                acc.resolve_tool_index(explicit_index, batch_idx as u32, calls.len(), id, name);
             acc.push_args_at(position, id, name, args);
             if !args.is_empty() {
                 deltas.push(ModelDelta {
@@ -1456,6 +1661,26 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
             kind: ModelDeltaKind::Text,
             text: text.to_owned(),
         });
+    }
+    let refusal = choice
+        .pointer("/delta/refusal")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !refusal.is_empty() {
+        acc.text.push_str(refusal);
+        deltas.push(ModelDelta {
+            block,
+            kind: ModelDeltaKind::Text,
+            text: refusal.to_owned(),
+        });
+    }
+    if let Some(reason @ ("error" | "network_error")) = finish_reason {
+        return Mapped::End(Err(ModelFailure {
+            kind: ErrorKind::Network,
+            message: format!("model stream terminated with finish_reason {reason}"),
+            partial_text: (!acc.text.is_empty()).then(|| acc.text.clone()),
+        }
+        .into()));
     }
     if !deltas.is_empty() {
         return Mapped::Deltas(deltas);
@@ -1501,24 +1726,36 @@ impl OpenAiSseStream {
     }
 
     async fn next_event(&mut self) -> Option<SseEvent> {
-        if let Some(event) = self.parser.pop() {
-            return Some(event);
-        }
-        let bytes = self.bytes.get_mut();
-        while let Some(chunk) = bytes.next().await {
-            match chunk {
-                Ok(chunk) => self.parser.feed(&chunk),
-                Err(err) => {
+        loop {
+            if let Some(item) = self.parser.pop() {
+                match item {
+                    Ok(event) => return Some(event),
+                    Err(err) => {
+                        self.error = Some(err);
+                        return None;
+                    }
+                }
+            }
+            let bytes = self.bytes.get_mut();
+            match bytes.next().await {
+                Some(Ok(chunk)) => self.parser.feed(&chunk),
+                Some(Err(err)) => {
                     self.error = Some(err);
                     return None;
                 }
-            }
-            if let Some(event) = self.parser.pop() {
-                return Some(event);
+                None => {
+                    self.parser.flush();
+                    return match self.parser.pop() {
+                        Some(Ok(event)) => Some(event),
+                        Some(Err(err)) => {
+                            self.error = Some(err);
+                            None
+                        }
+                        None => None,
+                    };
+                }
             }
         }
-        self.parser.flush();
-        self.parser.pop()
     }
 
     /// Reads until the first delta or stream end so an empty `content_filter`
@@ -1597,7 +1834,13 @@ impl ModelCompletionStream for OpenAiSseStream {
                 }
             }
         }
-        if let Some(err) = self.error.take() {
+        if let Some(mut err) = self.error.take() {
+            if !self.acc.text.is_empty()
+                && let Some(failure) = err.downcast_mut::<ModelFailure>()
+                && failure.partial_text.is_none()
+            {
+                failure.partial_text = Some(std::mem::take(&mut self.acc.text));
+            }
             return Err(err);
         }
         if self.acc.finish_reason.is_none() {
@@ -1619,7 +1862,7 @@ impl ModelCompletionStream for OpenAiSseStream {
             }
             .into());
         }
-        Ok(self.acc.completion())
+        self.acc.completion()
     }
 }
 
@@ -1643,6 +1886,7 @@ mod tests {
                 reasoning: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                is_error: false,
             }],
             tools: Vec::new(),
             max_tokens: None,
@@ -2154,6 +2398,532 @@ mod tests {
                 .with_label_values(&["server_error"])
                 .get(),
             1
+        );
+        server.abort();
+    }
+
+    fn test_provider(base: String, primary: &str, fallbacks: Vec<&str>) -> ResilientOpenAiProvider {
+        let mut fb_map = BTreeMap::new();
+        if !fallbacks.is_empty() {
+            fb_map.insert(
+                primary.to_owned(),
+                fallbacks.into_iter().map(str::to_owned).collect(),
+            );
+        }
+        ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base,
+            primary_model: primary.to_owned(),
+            api_key: "sk-test".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: fb_map,
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(30),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            timing: fast_timing(),
+        })
+    }
+
+    fn sse_stream_from_chunks(chunks: Vec<Vec<u8>>) -> OpenAiSseStream {
+        let byte_stream = stream::iter(
+            chunks
+                .into_iter()
+                .map(|c| Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(c))),
+        );
+        OpenAiSseStream::new(byte_stream, "test-model".to_owned())
+    }
+
+    #[tokio::test]
+    async fn sse_split_multibyte_utf8_across_chunks_decodes_cleanly() {
+        // 🦀 is 4 UTF-8 bytes: F0 9F A6 80; split 2+2 across TCP chunks.
+        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"hi 🦀!\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        let raw = frame.as_bytes();
+        let emoji_pos = raw.windows(4).position(|w| w == "🦀".as_bytes()).unwrap();
+        let split_at = emoji_pos + 2;
+        let mut stream =
+            sse_stream_from_chunks(vec![raw[..split_at].to_vec(), raw[split_at..].to_vec()]);
+
+        let mut seen = String::new();
+        while let Some(delta) = stream.next_delta().await.unwrap() {
+            if delta.kind == ModelDeltaKind::Text {
+                seen.push_str(&delta.text);
+            }
+        }
+        let completion = stream.finish().await.unwrap();
+        assert_eq!(seen, "hi 🦀!");
+        assert_eq!(completion.message.content, "hi 🦀!");
+        assert!(!completion.message.content.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn sse_ignores_keepalives_and_errors_on_malformed_json() {
+        // Valid stream with comment keepalive, blank lines, and `data: null`.
+        let valid_chunks = vec![
+            b": keepalive\n\n\n\ndata: null\n\ndata:   \n\n".to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                .to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let mut ok_stream = sse_stream_from_chunks(valid_chunks);
+        while ok_stream.next_delta().await.unwrap().is_some() {}
+        assert_eq!(ok_stream.finish().await.unwrap().message.content, "ok");
+
+        // Malformed non-keepalive JSON in `data:` must fail as ErrorKind::Network.
+        let bad_chunks = vec![
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"part\"},\"finish_reason\":null}]}\n\n"
+                .to_vec(),
+            b"data: {\"choices\":[broken\n\n".to_vec(),
+        ];
+        let mut bad_stream = sse_stream_from_chunks(bad_chunks);
+        while bad_stream.next_delta().await.unwrap().is_some() {}
+        let err = bad_stream.finish().await.unwrap_err();
+        let failure = err
+            .downcast_ref::<ModelFailure>()
+            .expect("expected ModelFailure");
+        assert_eq!(failure.kind, ErrorKind::Network);
+        assert_eq!(failure.partial_text.as_deref(), Some("part"));
+    }
+
+    #[test]
+    fn build_request_body_serializes_tool_choice_and_empty_tools_guard() {
+        let provider = test_provider(
+            "http://127.0.0.1:4000/v1".to_owned(),
+            "moira/strong",
+            vec![],
+        );
+        let tool = ToolSpec {
+            name: "read_file".to_owned(),
+            title: None,
+            description: "Read a file".to_owned(),
+            parameters_json: r#"{"type":"object"}"#.to_owned(),
+            output_schema_json: None,
+            annotations_json: None,
+        };
+
+        // ToolChoice::None with tools -> emits "tool_choice": "none".
+        let mut req_none = simple_request("wrap up");
+        req_none.tools = vec![tool.clone()];
+        req_none.tool_choice = ToolChoice::None;
+        let body_none = provider.build_request_body("moira/strong", &req_none);
+        assert!(body_none.get("tools").is_some());
+        assert_eq!(body_none["tool_choice"], json!("none"));
+
+        // ToolChoice::Auto with tools -> emits tools and omits default tool_choice.
+        let mut req_auto = simple_request("go");
+        req_auto.tools = vec![tool];
+        req_auto.tool_choice = ToolChoice::Auto;
+        let body_auto = provider.build_request_body("moira/strong", &req_auto);
+        assert!(body_auto.get("tools").is_some());
+        assert!(body_auto.get("tool_choice").is_none());
+
+        // Empty tools WITHOUT tool history -> omits "tools".
+        let req_plain = simple_request("hello");
+        let body_plain = provider.build_request_body("moira/strong", &req_plain);
+        assert!(body_plain.get("tools").is_none());
+
+        // Empty tools WITH tool history -> explicitly emits "tools": [].
+        let mut req_hist = simple_request("summarize");
+        req_hist.messages.push(Message {
+            role: Role::Assistant,
+            content: String::new(),
+            blocks: Vec::new(),
+            reasoning: None,
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                args_json: r#"{"path":"a"}"#.to_owned(),
+            }],
+            tool_call_id: None,
+            is_error: false,
+        });
+        req_hist.messages.push(Message {
+            role: Role::Tool,
+            content: "contents".to_owned(),
+            blocks: Vec::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+            is_error: false,
+        });
+        let body_hist = provider.build_request_body("moira/strong", &req_hist);
+        assert_eq!(body_hist["tools"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn missing_tool_call_index_does_not_collide_and_nameless_call_fails_finish() {
+        // Two parallel tool calls without `index` (across separate chunks + continuation by id).
+        let chunks = vec![
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"a\\\":\"}}]},\"finish_reason\":null}]}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c2\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"b\\\":2}\"}}]},\"finish_reason\":null}]}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"arguments\":\"1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n".to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let mut stream = sse_stream_from_chunks(chunks);
+        while stream.next_delta().await.unwrap().is_some() {}
+        let completion = stream.finish().await.unwrap();
+        assert_eq!(completion.message.tool_calls.len(), 2);
+        assert_eq!(completion.message.tool_calls[0].id, "c1");
+        assert_eq!(completion.message.tool_calls[0].name, "read");
+        assert_eq!(completion.message.tool_calls[0].args_json, r#"{"a":1}"#);
+        assert_eq!(completion.message.tool_calls[1].id, "c2");
+        assert_eq!(completion.message.tool_calls[1].name, "write");
+        assert_eq!(completion.message.tool_calls[1].args_json, r#"{"b":2}"#);
+
+        // Same-chunk parallel calls with no `index`.
+        let same_chunk = vec![
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"p1\",\"function\":{\"name\":\"foo\",\"arguments\":\"{}\"}},{\"id\":\"p2\",\"function\":{\"name\":\"bar\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n".to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let mut stream2 = sse_stream_from_chunks(same_chunk);
+        while stream2.next_delta().await.unwrap().is_some() {}
+        let comp2 = stream2.finish().await.unwrap();
+        assert_eq!(comp2.message.tool_calls.len(), 2);
+        assert_eq!(comp2.message.tool_calls[0].name, "foo");
+        assert_eq!(comp2.message.tool_calls[1].name, "bar");
+
+        // Nameless tool call must NOT invent `"tool"`; must fail finish() as ErrorKind::Network.
+        let nameless = vec![
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bad1\",\"function\":{\"arguments\":\"{\\\"x\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n".to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        let mut bad_stream = sse_stream_from_chunks(nameless);
+        while bad_stream.next_delta().await.unwrap().is_some() {}
+        let err = bad_stream.finish().await.unwrap_err();
+        let failure = err
+            .downcast_ref::<ModelFailure>()
+            .expect("expected ModelFailure");
+        assert_eq!(failure.kind, ErrorKind::Network);
+        assert!(failure.message.contains("missing function name"));
+    }
+
+    #[tokio::test]
+    async fn finish_reason_error_and_delta_refusal_handled_properly() {
+        for reason in ["error", "network_error"] {
+            let payload = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}},\"finish_reason\":{reason:?}}}]}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            let mut stream = sse_stream_from_chunks(vec![payload.into_bytes()]);
+            while stream.next_delta().await.unwrap().is_some() {}
+            let err = stream.finish().await.unwrap_err();
+            let failure = err
+                .downcast_ref::<ModelFailure>()
+                .expect("expected ModelFailure");
+            assert_eq!(failure.kind, ErrorKind::Network);
+            assert_eq!(failure.partial_text.as_deref(), Some("partial"));
+        }
+
+        // delta.refusal surfaces into visible assistant text.
+        let refusal = b"data: {\"choices\":[{\"delta\":{\"refusal\":\"Cannot comply.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let mut stream = sse_stream_from_chunks(vec![refusal.to_vec()]);
+        let mut text_deltas = Vec::new();
+        while let Some(delta) = stream.next_delta().await.unwrap() {
+            if delta.kind == ModelDeltaKind::Text {
+                text_deltas.push(delta.text);
+            }
+        }
+        let done = stream.finish().await.unwrap();
+        assert_eq!(text_deltas, vec!["Cannot comply."]);
+        assert_eq!(done.message.content, "Cannot comply.");
+    }
+
+    #[tokio::test]
+    async fn usage_parses_multi_provider_cached_tokens_and_choice_usage() {
+        let cases = [
+            (
+                "openai",
+                r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":80}}}"#,
+                100,
+                10,
+                Some(80),
+            ),
+            (
+                "deepseek",
+                r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":20,"prompt_cache_hit_tokens":150}}"#,
+                200,
+                20,
+                Some(150),
+            ),
+            (
+                "zai",
+                r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":30,"cached_tokens":250}}"#,
+                300,
+                30,
+                Some(250),
+            ),
+            (
+                "anthropic_proxy",
+                r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}],"usage":{"prompt_tokens":400,"completion_tokens":40,"cache_read_input_tokens":350}}"#,
+                400,
+                40,
+                Some(350),
+            ),
+            (
+                "moonshot_choice_usage",
+                r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"stop","usage":{"prompt_tokens":500,"completion_tokens":50,"cached_tokens":450}}]}"#,
+                500,
+                50,
+                Some(450),
+            ),
+        ];
+
+        for (label, json_frame, want_in, want_out, want_cached) in cases {
+            let body = format!("data: {json_frame}\n\ndata: [DONE]\n\n");
+            let mut stream = sse_stream_from_chunks(vec![body.into_bytes()]);
+            while stream.next_delta().await.unwrap().is_some() {}
+            let done = stream.finish().await.unwrap();
+            assert_eq!(done.usage.input_tokens, want_in, "{label}");
+            assert_eq!(done.usage.output_tokens, want_out, "{label}");
+            assert_eq!(done.usage.cached_input_tokens, want_cached, "{label}");
+        }
+    }
+
+    #[test]
+    fn http_402_and_overflow_classification_rules() {
+        // 402 is quota/billing (scoped Quota429), NEVER AuthError.
+        assert_eq!(
+            classify_http_error(
+                402,
+                "moira/strong",
+                None,
+                None,
+                None,
+                "insufficient credits"
+            ),
+            ErrorAction::Quota429 {
+                cooldown: DEFAULT_QUOTA_COOLDOWN,
+                shared: false,
+            }
+        );
+        assert_eq!(
+            classify_http_error(
+                402,
+                "moira/strong",
+                None,
+                None,
+                Some(Duration::from_secs(120)),
+                "payment required"
+            ),
+            ErrorAction::Quota429 {
+                cooldown: Duration::from_secs(120),
+                shared: false,
+            }
+        );
+        // 401 and 403 remain AuthError.
+        assert_eq!(
+            classify_http_error(401, "moira/strong", None, None, None, "invalid api key"),
+            ErrorAction::AuthError
+        );
+        assert_eq!(
+            classify_http_error(403, "moira/strong", None, None, None, "forbidden"),
+            ErrorAction::AuthError
+        );
+
+        // HTTP 429 is NEVER Overflow even if body mentions tokens or length.
+        for body in [
+            "too many tokens",
+            "Rate limit reached: tokens per min exceeded, please wait",
+            "rate_limit: maximum context length reached",
+        ] {
+            let action = classify_http_error(429, "moira/strong", None, None, None, body);
+            assert!(
+                matches!(action, ErrorAction::Quota429 { .. }),
+                "429 body `{body}` must not be Overflow, got {action:?}"
+            );
+        }
+
+        // Non-429 rate-limit/TPM prose is also excluded from Overflow.
+        assert_eq!(
+            classify_http_error(
+                400,
+                "moira/strong",
+                None,
+                None,
+                None,
+                "tokens per min limit exceeded, please wait"
+            ),
+            ErrorAction::NonRetryable
+        );
+
+        // Broadened overflow taxonomy triggers Overflow on 400/413.
+        for msg in [
+            "prompt too long",
+            "Prompt 超长, please reduce input",
+            "request exceeds configured input limit",
+            "context window exceeded",
+            "maximum context length is 128000 tokens",
+            "input is too long for requested model",
+        ] {
+            assert_eq!(
+                classify_http_error(400, "moira/strong", None, None, None, msg),
+                ErrorAction::Overflow,
+                "expected Overflow for `{msg}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reasoning_content_replayed_on_primary_tool_turn_and_stripped_on_fallback() {
+        let seen_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sb = seen_bodies.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let sb = sb.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_owned();
+                    sb.lock().unwrap().push(body);
+                    if model == "moira/kimi" {
+                        return (
+                            StatusCode::PAYMENT_REQUIRED,
+                            axum::Json(json!({ "error": { "message": "insufficient credits" } })),
+                        )
+                            .into_response();
+                    }
+                    ok_sse("fallback-succeeded")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = test_provider(base, "moira/kimi", vec!["moira/claude"]);
+        let mut req = simple_request("continue");
+        req.messages.push(Message {
+            role: Role::Assistant,
+            content: String::new(),
+            blocks: Vec::new(),
+            reasoning: Some("chain of thought for tool".to_owned()),
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "read".to_owned(),
+                args_json: r#"{"path":"a"}"#.to_owned(),
+            }],
+            tool_call_id: None,
+            is_error: false,
+        });
+        req.messages.push(Message {
+            role: Role::Tool,
+            content: "file contents".to_owned(),
+            blocks: Vec::new(),
+            reasoning: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+            is_error: false,
+        });
+        // Non-tool-call assistant turn should NOT replay reasoning_content even on primary.
+        req.messages.push(Message {
+            role: Role::Assistant,
+            content: "done".to_owned(),
+            blocks: Vec::new(),
+            reasoning: Some("plain turn reasoning".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            is_error: false,
+        });
+
+        let mut stream = provider.complete(req).await.unwrap();
+        while stream.next_delta().await.unwrap().is_some() {}
+        assert_eq!(
+            stream.finish().await.unwrap().message.content,
+            "fallback-succeeded"
+        );
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        // Primary attempt (moira/kimi) replays reasoning_content on the tool-call assistant turn only.
+        assert_eq!(bodies[0]["model"], "moira/kimi");
+        assert_eq!(
+            bodies[0]["messages"][1]["reasoning_content"],
+            json!("chain of thought for tool")
+        );
+        assert!(bodies[0]["messages"][3].get("reasoning_content").is_none());
+
+        // Fallback attempt (moira/claude) strips reasoning_content completely.
+        assert_eq!(bodies[1]["model"], "moira/claude");
+        assert!(bodies[1]["messages"][1].get("reasoning_content").is_none());
+        assert!(bodies[1]["messages"][3].get("reasoning_content").is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_key_clamped_to_64_chars_and_sent_as_affinity_headers() {
+        let seen = Arc::new(Mutex::new(
+            Vec::<(Value, Option<String>, Option<String>)>::new(),
+        ));
+        let seen_c = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(
+                move |headers: http::HeaderMap, axum::Json(body): axum::Json<Value>| {
+                    let seen = seen_c.clone();
+                    async move {
+                        let aff = headers
+                            .get("x-session-affinity")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let sid = headers
+                            .get("x-session-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        seen.lock().unwrap().push((body, aff, sid));
+                        ok_sse("ok")
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = test_provider(base, "moira/strong", vec![]);
+
+        // Short key (<= 64 chars) passed through verbatim in body + both headers.
+        let mut short_req = simple_request("short");
+        short_req.cache_key = Some("01JROOTSESSION000000000000".to_owned());
+        let mut s1 = provider.complete(short_req).await.unwrap();
+        while s1.next_delta().await.unwrap().is_some() {}
+        s1.finish().await.unwrap();
+
+        // Long key (> 64 chars) hashed to 64-char SHA-256 hex in body + both headers.
+        let long_key = "session-".repeat(12); // 96 chars
+        let expected_hash = hex::encode(Sha256::digest(long_key.as_bytes()));
+        assert_eq!(expected_hash.len(), 64);
+        let mut long_req = simple_request("long");
+        long_req.cache_key = Some(long_key);
+        let mut s2 = provider.complete(long_req).await.unwrap();
+        while s2.next_delta().await.unwrap().is_some() {}
+        s2.finish().await.unwrap();
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].0["prompt_cache_key"],
+            json!("01JROOTSESSION000000000000")
+        );
+        assert_eq!(recorded[0].1.as_deref(), Some("01JROOTSESSION000000000000"));
+        assert_eq!(recorded[0].2.as_deref(), Some("01JROOTSESSION000000000000"));
+
+        assert_eq!(recorded[1].0["prompt_cache_key"], json!(expected_hash));
+        assert_eq!(recorded[1].1.as_deref(), Some(expected_hash.as_str()));
+        assert_eq!(recorded[1].2.as_deref(), Some(expected_hash.as_str()));
+        assert!(
+            recorded[1].0["prompt_cache_key"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 64
         );
         server.abort();
     }

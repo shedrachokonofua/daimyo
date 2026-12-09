@@ -82,6 +82,7 @@ fn spec() -> LaunchSpec {
         workspace_readonly_in_sidecar: false,
         mounts: Vec::new(),
         workspace: crate::WorkspaceVolume::EmptyDir,
+        cache_affinity: None,
     }
 }
 
@@ -2100,4 +2101,25 @@ fn workspace_pvc_manifest_renders_claim_volume_and_snapshot_datasource() {
         vs_json["spec"]["volumeSnapshotClassName"],
         "ceph-rbd-snapshot"
     );
+}
+
+#[test]
+fn launch_spec_cache_affinity_serde_is_backward_compatible() {
+    let original = spec();
+    let mut encoded = serde_json::to_value(&original).unwrap();
+    assert!(
+        encoded.get("cache_affinity").is_none(),
+        "None cache_affinity must be omitted for original sessions/tasks"
+    );
+    let decoded: LaunchSpec = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(decoded.cache_affinity, None);
+
+    encoded["cache_affinity"] = json!("01JROOTSESSION000000000000");
+    let with_affinity: LaunchSpec = serde_json::from_value(encoded).unwrap();
+    assert_eq!(
+        with_affinity.cache_affinity.as_deref(),
+        Some("01JROOTSESSION000000000000")
+    );
+    let reencoded = serde_json::to_value(&with_affinity).unwrap();
+    assert_eq!(reencoded["cache_affinity"], "01JROOTSESSION000000000000");
 }

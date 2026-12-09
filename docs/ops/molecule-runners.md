@@ -82,7 +82,7 @@ without updating `agentComponent` strands the pool unable to serve new
 revisions, so treat both as one deploy.
 
 For a fresh checkout, run `bash scripts/prepare-molecule.sh` before invoking
-Cargo directly. It clones revision `674205b7d362e2ab324ddcd491a152bfc9db4acc`
+Cargo directly. It clones revision `38fe927f1acf5e85cfd9b35c28610b70d636faa0`
 into the ignored `.daimyo-sources/molecule` tree. `.cargo/config.toml` uses
 that repo-relative tree for both native Molecule crates. The lint, build,
 test and sqlx:prepare tasks, `scripts/cargo.sh`, and CI Rust jobs prepare it

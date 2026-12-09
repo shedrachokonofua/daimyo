@@ -179,6 +179,11 @@ pub struct LaunchSpec {
     /// persistent block `PersistentVolumeClaim` for Pod coding sessions).
     #[serde(default, skip_serializing_if = "is_empty_dir")]
     pub workspace: WorkspaceVolume,
+    /// Root session identifier used for LLM prompt-cache / router affinity
+    /// across forked and child sessions. When `None`, runners fall back to
+    /// the session's own id (or task id for one-shot tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_affinity: Option<String>,
 }
 
 fn is_empty_dir(volume: &WorkspaceVolume) -> bool {
@@ -229,6 +234,7 @@ impl std::fmt::Debug for LaunchSpec {
             )
             .field("mounts", &self.mounts)
             .field("workspace", &self.workspace)
+            .field("cache_affinity", &self.cache_affinity)
             .finish()
     }
 }

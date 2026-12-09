@@ -54,6 +54,7 @@ pub(crate) fn spec(runtime: Runtime) -> LaunchSpec {
         workspace_readonly_in_sidecar: false,
         mounts: Vec::new(),
         workspace: crate::WorkspaceVolume::EmptyDir,
+        cache_affinity: None,
     }
 }
 

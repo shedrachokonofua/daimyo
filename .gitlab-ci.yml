@@ -663,7 +663,7 @@ build:daimyo-nix:
 tag-unchanged:
   stage: publish
   image:
-    name: quay.io/skopeo/stable:latest@sha256:4c137163f3c9b553155b2abef5baa7f0009f7dde2dd05e701826ff50319d8dcb
+    name: quay.io/skopeo/stable:latest@sha256:2d55d2055726ea4646bf53793e6d9faf13ad59e50202c91b20b89649c5d8ac94
     entrypoint: [""]
   interruptible: false
   cache: []
