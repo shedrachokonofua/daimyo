@@ -26,10 +26,6 @@ variables:
   SQLX_OFFLINE: "true"
   CARGO_TERM_COLOR: "always"
   RUST_BACKTRACE: "1"
-  # Nested Buildah on the k8s runners: keep vfs until the substrate changes
-  # (colony found overlay adds ~90s per image on these runners).
-  STORAGE_DRIVER: "vfs"
-  BUILDAH_FORMAT: "docker"
 
 # Cancel superseded pipelines before they compete for runners and the shared
 # registry-backed layer cache.
@@ -71,15 +67,16 @@ default:
   image: $CI_REGISTRY_IMAGE/ci:latest
   interruptible: true
 
-.buildah:
-  image: quay.io/buildah/stable:latest
-  tags:
-    - buildah
+.buildkit:
+  image:
+    name: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+    entrypoint: [""]
   cache: []
   before_script:
-    - buildah --version
-    - uname -m
-    - echo "$CI_REGISTRY_PASSWORD" | buildah login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - export DOCKER_CONFIG="${CI_PROJECT_DIR}/.docker"
+    - mkdir -p "$DOCKER_CONFIG"
+    - AUTH="$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')"
+    - printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$AUTH" > "$DOCKER_CONFIG/config.json"
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
@@ -115,8 +112,8 @@ default:
 # retain stable layers across pods/nodes; the 24h TTL refreshes apt metadata
 # and the cargo-chef dependency layer. Usage: IMAGE, DOCKERFILE, CONTEXT set
 # by the job; extra args in BUILD_ARGS.
-.buildah-image:
-  extends: .buildah
+.buildkit-image:
+  extends: .buildkit
   stage: images
   # Images build per commit without waiting for check/test, so a red lint on
   # main never blocks the cluster e2e that needs this commit's images. The
@@ -126,31 +123,57 @@ default:
   # or a busy main never yields a complete image set to deploy.
   interruptible: false
   script:
-    - CACHE_IMAGE="$IMAGE/cache"
-    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h $BUILD_ARGS -f "$DOCKERFILE" -t "$IMAGE:$CI_COMMIT_SHA" "$CONTEXT"
-    - buildah push "$IMAGE:$CI_COMMIT_SHA"
     - |
-      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
-        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:main"
-        buildah push "$IMAGE:main"
+      set -eu
+      NAMES="${IMAGE}:${CI_COMMIT_SHA}"
+      if [ "${CI_COMMIT_BRANCH:-}" = "$CI_DEFAULT_BRANCH" ]; then
+        NAMES="${NAMES},${IMAGE}:main"
       fi
-    - |
-      if [ -n "$CI_COMMIT_TAG" ]; then
-        buildah tag "$IMAGE:$CI_COMMIT_SHA" "$IMAGE:$CI_COMMIT_TAG"
-        buildah push "$IMAGE:$CI_COMMIT_TAG"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        NAMES="${NAMES},${IMAGE}:${CI_COMMIT_TAG}"
       fi
+      DOCKERFILE_DIR="$(dirname "$DOCKERFILE")"
+      DOCKERFILE_NAME="$(basename "$DOCKERFILE")"
+      buildctl --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        build \
+        --frontend dockerfile.v0 \
+        --local "context=${CONTEXT}" \
+        --local "dockerfile=${DOCKERFILE_DIR}" \
+        --opt "filename=${DOCKERFILE_NAME}" \
+        --opt platform=linux/amd64 \
+        ${BUILD_ARGS:-} \
+        --import-cache "type=registry,ref=${IMAGE}:buildcache" \
+        --export-cache "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+        --output "type=image,\"name=${NAMES}\",push=true"
 
 # The CI image publishes :latest from any pipeline that changes its inputs,
 # so a pipeline's check/test jobs run on the image its own change produced.
 # Tag pipelines reuse the :latest that main built (tags are cut from green
 # main, which always builds the image first when deploy/ci changed).
 .ci-image:
-  extends: .buildah
+  extends: .buildkit
   stage: prepare
   script:
-    - CACHE_IMAGE="$IMAGE/cache"
-    - buildah bud --platform linux/amd64 --layers=true --cache-from "$CACHE_IMAGE" --cache-to "$CACHE_IMAGE" --cache-ttl=24h -f "$DOCKERFILE" -t "$IMAGE:latest" .
-    - buildah push "$IMAGE:latest"
+    - |
+      set -eu
+      DOCKERFILE_DIR="$(dirname "$DOCKERFILE")"
+      DOCKERFILE_NAME="$(basename "$DOCKERFILE")"
+      buildctl --addr "$BUILDKIT_HOST" \
+        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
+        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
+        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
+        build \
+        --frontend dockerfile.v0 \
+        --local context=. \
+        --local "dockerfile=${DOCKERFILE_DIR}" \
+        --opt "filename=${DOCKERFILE_NAME}" \
+        --opt platform=linux/amd64 \
+        --import-cache "type=registry,ref=${IMAGE}:buildcache" \
+        --export-cache "type=registry,ref=${IMAGE}:buildcache,mode=max" \
+        --output "type=image,name=${IMAGE}:latest,push=true"
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
@@ -416,27 +439,27 @@ ts-test:
     - bunx tsc --noEmit
 
 build:daimyo-server:
-  extends: [.buildah-image, .isolated-rust-image-rules]
+  extends: [.buildkit-image, .isolated-rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-server
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target server --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+    BUILD_ARGS: --opt target=server --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 build:daimyo-sidecar:
-  extends: [.buildah-image, .rust-image-rules]
+  extends: [.buildkit-image, .rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-sidecar
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target sidecar --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+    BUILD_ARGS: --opt target=sidecar --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 # The molecule runner (spec 2026-10-25-molecule-runtime-design.md, D-M1): the
 # `molecule` Dockerfile target also builds the wasm components stage from
 # so/molecule at MOLECULE_REV, so this job rebuilds when that rev (Cargo.toml)
 # changes, not only when the runner's Rust changes.
 build:daimyo-molecule:
-  extends: [.buildah-image, .rust-image-rules]
+  extends: [.buildkit-image, .rust-image-rules]
   # A cold build (a new molecule pin, or layers past the 24h cache TTL)
   # compiles every wasm command, CPython included, and the runner: pipeline
   # 8654 hit the 1h default with the image built but not yet pushed.
@@ -445,19 +468,19 @@ build:daimyo-molecule:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-molecule
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target molecule --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+    BUILD_ARGS: --opt target=molecule --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 build:daimyoctl:
-  extends: [.buildah-image, .isolated-rust-image-rules]
+  extends: [.buildkit-image, .isolated-rust-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyoctl
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --target ctl --build-arg DAIMYO_GIT_SHA=$CI_COMMIT_SHA --build-arg MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+    BUILD_ARGS: --opt target=ctl --opt build-arg:DAIMYO_GIT_SHA=$CI_COMMIT_SHA --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 # Python example agents: the SDK plus the example's own directory.
 .python-agent:
-  extends: .buildah-image
+  extends: .buildkit-image
   variables:
     DOCKERFILE: examples/$AGENT/Dockerfile
     IMAGE: $CI_REGISTRY_IMAGE/$AGENT
@@ -498,7 +521,7 @@ build:score-evaluator:
 # The memory eval harness and its issuer (scripts/memory_eval/README.md). The
 # image's verify stage runs the harness's unit tests.
 build:memory-eval:
-  extends: .buildah-image
+  extends: .buildkit-image
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/memory-eval
     DOCKERFILE: scripts/memory_eval/Dockerfile
@@ -549,7 +572,7 @@ build:notes-agent:
       changes: { paths: [sdk/python/**/*, examples/notes-agent/**/*] }
 
 build:echo-agent-ts:
-  extends: .buildah-image
+  extends: .buildkit-image
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/echo-agent-ts
     DOCKERFILE: examples/echo-agent-ts/Dockerfile
@@ -565,7 +588,7 @@ build:echo-agent-ts:
 # claude-code one against the real CLI). Deploy by pinning the pushed
 # digests in the Helm values `config.harness.images`.
 .harness-image:
-  extends: .buildah-image
+  extends: .buildkit-image
   variables:
     DOCKERFILE: harness/$HARNESS/Dockerfile
     CONTEXT: .
@@ -595,7 +618,7 @@ build:harness-omp-dev:
     - build:harness-omp
   variables:
     HARNESS: omp-dev
-    BUILD_ARGS: --build-arg OMP_IMAGE=$CI_REGISTRY_IMAGE/daimyo-harness-omp:$CI_COMMIT_SHA
+    BUILD_ARGS: --opt build-arg:OMP_IMAGE=$CI_REGISTRY_IMAGE/daimyo-harness-omp:$CI_COMMIT_SHA
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -628,26 +651,26 @@ build:workflow-runner:
       changes: { paths: [deploy/images/shell/**/*, deploy/images/browser/**/*] }
 
 build:sandbox-shell:
-  extends: [.buildah-image, .sandbox-image-rules]
+  extends: [.buildkit-image, .sandbox-image-rules]
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/sandbox-shell
     DOCKERFILE: deploy/images/shell/Dockerfile
     CONTEXT: deploy/images/shell
 
 build:sandbox-browser:
-  extends: [.buildah-image, .sandbox-image-rules]
+  extends: [.buildkit-image, .sandbox-image-rules]
   needs:
     - build:sandbox-shell
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/sandbox-browser
     DOCKERFILE: deploy/images/browser/Dockerfile
     CONTEXT: deploy/images/browser
-    BUILD_ARGS: --build-arg SHELL_IMAGE=$CI_REGISTRY_IMAGE/sandbox-shell:$CI_COMMIT_SHA
+    BUILD_ARGS: --opt build-arg:SHELL_IMAGE=$CI_REGISTRY_IMAGE/sandbox-shell:$CI_COMMIT_SHA
 
 # Static-Nix init image injected into every Kata task and session pod when
 # `config.nix.image` is configured.
 build:daimyo-nix:
-  extends: .buildah-image
+  extends: .buildkit-image
   variables:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-nix
     DOCKERFILE: deploy/images/nix/Dockerfile

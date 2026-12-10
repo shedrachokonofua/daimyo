@@ -18,12 +18,14 @@
 
 FROM docker.io/library/rust:1.97-bookworm
 
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        postgresql-client \
-    && rm -rf /var/lib/apt/lists/*
+        postgresql-client
 
 COPY --from=docker.io/library/nats:2.11-alpine /usr/local/bin/nats-server /usr/local/bin/nats-server
 
@@ -44,7 +46,8 @@ RUN curl -fsSL https://bun.sh/install | BUN_INSTALL=/usr/local/bun bash -s -- "b
     && ln -sf /usr/local/bun/bin/bun /usr/local/bin/bun \
     && ln -sf /usr/local/bun/bin/bunx /usr/local/bin/bunx \
     && bun --version
-RUN uv python install 3.12 \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv python install 3.12 \
     && uv venv /opt/awscli --python 3.12 \
     && uv pip install --python /opt/awscli/bin/python awscli \
     && ln -sf /opt/awscli/bin/aws /usr/local/bin/aws \

@@ -37,7 +37,9 @@ RUN MOLECULE_GIT_URL="$MOLECULE_GIT_URL" bash scripts/prepare-molecule.sh
 # ---------------------------------------------------------------------------
 FROM docker.io/library/rust:1.97-bookworm AS planner
 WORKDIR /src
-RUN cargo install --locked --version 0.1.71 cargo-chef
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install --locked --version 0.1.71 cargo-chef
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml .cargo/config.toml
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
@@ -52,12 +54,14 @@ FROM docker.io/library/rust:1.97-bookworm AS cacher
 WORKDIR /src
 ENV SQLX_OFFLINE=true \
     CARGO_TERM_COLOR=never
-RUN cargo install --locked --version 0.1.71 cargo-chef
+COPY --from=planner /usr/local/cargo/bin/cargo-chef /usr/local/cargo/bin/cargo-chef
 COPY --from=planner /tmp/recipe.json /tmp/recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml .cargo/config.toml
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
-RUN cargo chef cook --release --recipe-path /tmp/recipe.json
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo chef cook --release --recipe-path /tmp/recipe.json
 # Chef synthesizes path-dependency stubs; restore the real patched host/WIT
 # before any binary builder inherits this stage.
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
@@ -72,7 +76,9 @@ FROM cacher AS builder-sidecar
 COPY crates/ crates/
 COPY bins/ bins/
 COPY .sqlx/ .sqlx/
-RUN cargo build --release --bin daimyo-sidecar \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --bin daimyo-sidecar \
     && strip target/release/daimyo-sidecar \
     && ls -la target/release/daimyo-sidecar
 
@@ -80,7 +86,9 @@ FROM cacher AS builder-server
 COPY crates/ crates/
 COPY bins/ bins/
 COPY .sqlx/ .sqlx/
-RUN cargo build --release --bin daimyo-server \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --bin daimyo-server \
     && strip target/release/daimyo-server \
     && ls -la target/release/daimyo-server
 
@@ -90,7 +98,9 @@ COPY bins/ bins/
 COPY .sqlx/ .sqlx/
 # The commit daimyoctl pairs its default conformance sidecar image with.
 ARG DAIMYO_GIT_SHA=""
-RUN cargo build --release --bin daimyoctl \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --bin daimyoctl \
     && strip target/release/daimyoctl \
     && ls -la target/release/daimyoctl
 
@@ -103,23 +113,28 @@ RUN cargo build --release --bin daimyoctl \
 # the bookworm builder's, so this stage is separate from `cacher`/`builder`.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/rust:1.99.0-trixie AS components
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
-       ca-certificates curl perl pkg-config unzip xz-utils \
-    && rm -rf /var/lib/apt/lists/*
+       ca-certificates curl perl pkg-config unzip xz-utils
 RUN rustup target add wasm32-wasip1 wasm32-wasip2
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
 # Only target/components leaves this step: the toolchains, every command's
 # build tree and the cargo caches would otherwise be committed into the
 # layer, which overflowed the buildah runner's scratch disk (pipelines 9128
 # and 9152, "no space left on device" while committing this step).
-RUN cd /molecule \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/root/.cache \
+    --mount=type=cache,target=/root/.npm \
+    cd /molecule \
     && bash tools/fetch-tool.sh wasi-sdk \
     && bash tools/fetch-tool.sh cmake \
     && scripts/build-components.sh \
     && mv target/components /tmp/components \
     && rm -rf target .tools commands/*/target commands/*/.tools commands/*/node_modules \
-       "$CARGO_HOME/registry" "$CARGO_HOME/git" /root/.cache /root/.npm \
     && mkdir target \
     && mv /tmp/components target/components
 # The agent is not a command: molecule's Registry loads every top-level
@@ -145,7 +160,9 @@ FROM cacher AS builder-molecule
 COPY crates/ crates/
 COPY bins/ bins/
 COPY .sqlx/ .sqlx/
-RUN cargo build --release --bin daimyo-molecule \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --bin daimyo-molecule \
     && strip target/release/daimyo-molecule \
     && ls -la target/release/daimyo-molecule
 
