@@ -60,7 +60,8 @@ COPY sdk/typescript/daimyo-agent-sdk/tests/fake-mcp.ts /opt/daimyo/sdk/typescrip
 COPY sdk/typescript/daimyo-agent-sdk/tests/harness-run.ts /opt/daimyo/sdk/typescript/daimyo-agent-sdk/tests/harness-run.ts
 COPY harness/strands/strands-runner.test.ts harness/strands/result-enrich.test.ts harness/strands/image-normalize.test.ts /opt/daimyo/harness/strands/
 WORKDIR /opt/daimyo/harness/strands
-RUN HOME=/tmp bun test strands-runner.test.ts result-enrich.test.ts image-normalize.test.ts \
+# Clear BuildKit's build-span TRACEPARENT/TRACESTATE so verify tests run without inherited OTel trace context.
+RUN env -u TRACEPARENT -u TRACESTATE HOME=/tmp bun test strands-runner.test.ts result-enrich.test.ts image-normalize.test.ts \
     && echo "strands-0.6.0" > /strands-verified
 
 FROM runtime
