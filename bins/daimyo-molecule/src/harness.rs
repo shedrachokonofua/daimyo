@@ -584,14 +584,119 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
+/// Extracts a JSON value from a structured answer using the exact same rules
+/// as `molecule::react::extract_answer_json`:
+/// 1. Direct JSON parse of the trimmed answer.
+/// 2. A single unambiguous fenced code block (```` ```json ```` / ```` ``` ```` / `~~~`),
+///    preferring `json`-tagged fences when present.
+/// 3. A single unambiguous outermost JSON object (`{...}`) or array (`[...]`)
+///    embedded in prose.
+///
+/// Keeping host settlement aligned with Molecule's in-loop schema validator
+/// ensures any answer `molecule::react::check_answer` accepted (such as a
+/// markdown-fenced JSON object or JSON followed by a brief note) settles as a
+/// parsed JSON `Value` instead of falling back to `Value::String`.
+pub fn extract_answer_json(answer: &str) -> Result<Value, String> {
+    let trimmed = answer.trim();
+    let direct_err = match serde_json::from_str::<Value>(trimmed) {
+        Ok(value) => return Ok(value),
+        Err(err) => err,
+    };
+
+    // 1. Scan fenced code blocks embedded in prose.
+    let mut json_tagged: Vec<Value> = Vec::new();
+    let mut untagged: Vec<Value> = Vec::new();
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i].trim_start();
+        let fence = if line.starts_with("```") {
+            Some("```")
+        } else if line.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        if let Some(marker) = fence {
+            let info = line[marker.len()..].trim();
+            let is_json_tag = info.eq_ignore_ascii_case("json");
+            let mut body_lines = Vec::new();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < lines.len() {
+                if lines[j].trim_start().starts_with(marker)
+                    && lines[j].trim_start()[marker.len()..].trim().is_empty()
+                {
+                    closed = true;
+                    break;
+                }
+                body_lines.push(lines[j]);
+                j += 1;
+            }
+            if closed {
+                let candidate = body_lines.join("\n");
+                if let Ok(val) = serde_json::from_str::<Value>(candidate.trim()) {
+                    if is_json_tag {
+                        json_tagged.push(val);
+                    } else {
+                        untagged.push(val);
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if json_tagged.len() == 1 {
+        return Ok(json_tagged.pop().unwrap());
+    }
+    if json_tagged.len() > 1 {
+        return Err("answer contains multiple JSON fenced blocks".to_owned());
+    }
+    if untagged.len() == 1 {
+        return Ok(untagged.pop().unwrap());
+    }
+    if untagged.len() > 1 {
+        return Err("answer contains multiple JSON fenced blocks".to_owned());
+    }
+
+    // 2. Scan for a single unambiguous outermost JSON object or array in prose.
+    let mut candidates: Vec<Value> = Vec::new();
+    let mut offset = 0;
+    while offset < trimmed.len() {
+        let ch = trimmed[offset..].chars().next().unwrap();
+        if ch == '{' || ch == '[' {
+            let mut de =
+                serde_json::Deserializer::from_str(&trimmed[offset..]).into_iter::<Value>();
+            if let Some(Ok(val)) = de.next()
+                && matches!(val, Value::Object(_) | Value::Array(_))
+            {
+                let consumed = de.byte_offset().max(ch.len_utf8());
+                candidates.push(val);
+                offset += consumed;
+                continue;
+            }
+        }
+        offset += ch.len_utf8();
+    }
+    if candidates.len() == 1 {
+        return Ok(candidates.pop().unwrap());
+    }
+    if candidates.len() > 1 {
+        return Err("answer contains multiple JSON objects/arrays".to_owned());
+    }
+
+    Err(format!("answer is not JSON: {direct_err}"))
+}
+
 /// The operation's result from the agent's final answer: the parsed JSON
-/// object for a structured operation (the engine's schema check judges it;
-/// text that is no JSON is passed on as is so that check fails with
-/// `schema`), else `{"text": answer}`.
+/// value for a structured operation (the engine's schema check judges it;
+/// text that yields no unambiguous JSON is passed on as is so that check fails
+/// with `schema`), else `{"text": answer}`.
 pub fn result_of(operation: &Operation, answer: &str) -> Value {
     if operation.structured {
-        return serde_json::from_str(answer.trim())
-            .unwrap_or_else(|_| Value::String(answer.to_owned()));
+        return extract_answer_json(answer).unwrap_or_else(|_| Value::String(answer.to_owned()));
     }
     serde_json::json!({ "text": answer })
 }
@@ -1013,5 +1118,52 @@ mod tests {
         assert_eq!(eff_task.reasoning_effort.as_deref(), Some("low"));
         assert_eq!(eff_task.temperature, Some(0.1));
         assert_eq!(eff_task.max_turns, Some(8));
+    }
+
+    #[test]
+    fn result_of_extracts_fenced_and_prose_wrapped_structured_json() {
+        let structured = Operation {
+            name: "run".to_owned(),
+            output_schema: Some(json!({"type": "object", "required": ["cards"]})),
+            structured: true,
+            prompt_template: None,
+            harness: None,
+        };
+
+        // 1. Direct JSON passes straight through.
+        assert_eq!(
+            result_of(&structured, r#"{"cards": []}"#),
+            json!({"cards": []})
+        );
+
+        // 2. Markdown ```json fence with nested escaped ```orion-table inside body string
+        // (regression from orion-feed-markets 01M9E9ZPZPV7Q47E5H6WQD9KB6).
+        let fenced = "```json\n{\"cards\": [{\"key\": \"markets:today\", \"body\": \"Close.\\n```orion-table\\n{\\\"columns\\\": [\\\"name\\\"]}\\n```\"}]}\n```";
+        assert_eq!(
+            result_of(&structured, fenced),
+            json!({"cards": [{"key": "markets:today", "body": "Close.\n```orion-table\n{\"columns\": [\"name\"]}\n```"}]})
+        );
+
+        // 3. Prose before/after a single unambiguous JSON object
+        // (regression from orion-feed-sports 01M9FAADB4R739777SVGVHGF4S).
+        let trailing_prose = "{\"cards\": []}\n\nThe ESPN scoreboard data is unavailable.";
+        assert_eq!(result_of(&structured, trailing_prose), json!({"cards": []}));
+
+        let fenced_in_prose = "Summary:\n~~~json\n{\"cards\": [{\"key\": \"k\"}]}\n~~~\nDone.";
+        assert_eq!(
+            result_of(&structured, fenced_in_prose),
+            json!({"cards": [{"key": "k"}]})
+        );
+
+        // 4. Ambiguous multiple JSON objects stay raw string so schema validation rejects them.
+        let ambiguous = r#"{"cards": []} and {"cards": [1]}"#;
+        assert_eq!(
+            result_of(&structured, ambiguous),
+            Value::String(ambiguous.to_owned())
+        );
+
+        // 5. Unstructured operation always wraps in {"text": ...}.
+        let plain = ask();
+        assert_eq!(result_of(&plain, fenced), json!({"text": fenced}));
     }
 }

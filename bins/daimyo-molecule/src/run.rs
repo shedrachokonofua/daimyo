@@ -2014,19 +2014,9 @@ fn stage_input_json(work: &Path, input: &Value) -> Result<(), String> {
 }
 
 /// Validates a structured operation's final answer against its declared JSON
-/// Schema, stripping optional markdown ```` ```json ```` fences first.
+/// Schema using the same JSON extraction rules as `molecule::react::check_answer`.
 fn validate_structured_answer(answer: &str, schema: &Value) -> Result<Value, String> {
-    let trimmed = answer.trim();
-    let json_text = trimmed
-        .strip_prefix("```json\n")
-        .or_else(|| trimmed.strip_prefix("```json\r\n"))
-        .or_else(|| trimmed.strip_prefix("```\n"))
-        .or_else(|| trimmed.strip_prefix("```\r\n"))
-        .and_then(|text| text.strip_suffix("```"))
-        .map(str::trim)
-        .unwrap_or(trimmed);
-    let instance: Value =
-        serde_json::from_str(json_text).map_err(|error| format!("answer is not JSON: {error}"))?;
+    let instance = crate::harness::extract_answer_json(answer)?;
     let validator =
         jsonschema::validator_for(schema).map_err(|error| format!("invalid schema: {error}"))?;
     let errors: Vec<String> = validator

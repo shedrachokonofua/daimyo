@@ -479,11 +479,22 @@ impl ResilientOpenAiProvider {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    #[cfg(test)]
     fn build_request_body(&self, model: &str, request: &ChatRequest) -> Value {
+        let wire_names = WireToolNames::from_request(request);
+        self.build_request_body_with_names(model, request, &wire_names)
+    }
+
+    fn build_request_body_with_names(
+        &self,
+        model: &str,
+        request: &ChatRequest,
+        wire_names: &WireToolNames,
+    ) -> Value {
         let is_fallback = model != self.primary_model;
         let mut body = serde_json::json!({
             "model": model,
-            "messages": openai_messages(&request.messages, !is_fallback),
+            "messages": openai_messages(&request.messages, !is_fallback, wire_names),
             "stream": true,
             "stream_options": { "include_usage": true },
         });
@@ -498,7 +509,7 @@ impl ResilientOpenAiProvider {
             .iter()
             .any(|m| m.role == Role::Tool || !m.tool_calls.is_empty());
         if !request.tools.is_empty() {
-            body["tools"] = openai_tools(&request.tools);
+            body["tools"] = openai_tools(&request.tools, wire_names);
             match request.tool_choice {
                 ToolChoice::Auto => {}
                 ToolChoice::None => {
@@ -569,6 +580,7 @@ impl ModelProvider for ResilientOpenAiProvider {
             );
         }
 
+        let wire_names = WireToolNames::from_request(&request);
         let estimated_tokens = estimate_request_tokens(&request);
         let mut last_error: Option<anyhow::Error> = None;
         let mut overflow_skipped_any = false;
@@ -607,7 +619,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                 }
             }
 
-            let body = self.build_request_body(candidate, &request);
+            let body = self.build_request_body_with_names(candidate, &request, &wire_names);
             let affinity_header = request
                 .cache_key
                 .as_deref()
@@ -642,6 +654,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                             candidate.clone(),
                             header_call_id,
                             Some(self.call_ids.clone()),
+                            wire_names.clone(),
                         );
                         // Peek before returning so a pre-first-delta empty
                         // `content_filter` can be retried once cleanly.
@@ -1305,7 +1318,131 @@ fn network_error(error: impl std::fmt::Display) -> anyhow::Error {
     .into()
 }
 
-fn openai_tools(tools: &[ToolSpec]) -> Value {
+/// Maximum tool function name length accepted by OpenAI/Anthropic/Bedrock (`^[a-zA-Z0-9_-]{1,64}$`).
+const MAX_WIRE_TOOL_NAME_LEN: usize = 64;
+
+fn is_valid_wire_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_WIRE_TOOL_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn sanitize_wire_tool_base(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = if cleaned.is_empty() {
+        "tool".to_owned()
+    } else {
+        cleaned
+    };
+    if cleaned.len() <= MAX_WIRE_TOOL_NAME_LEN {
+        return cleaned;
+    }
+    let digest = Sha256::digest(raw.as_bytes());
+    let suffix = hex::encode(&digest[..4]);
+    let prefix_len = MAX_WIRE_TOOL_NAME_LEN - suffix.len() - 1;
+    format!("{}_{suffix}", &cleaned[..prefix_len])
+}
+
+/// Deterministic, bijective mapping between Molecule's canonical tool names
+/// (e.g. `mcp__mnemo__mnemo.search_messages`, or overlong agent/MCP names) and
+/// OpenAI-compatible wire function names (`^[a-zA-Z0-9_-]{1,64}$`).
+///
+/// Built per request so outbound `tools[]` and historical `messages[].tool_calls[]`
+/// always carry valid wire names while inbound `Completion.message.tool_calls[]`
+/// restore canonical names for policy, audit, journal, and MCP dispatch.
+#[derive(Clone, Debug, Default)]
+struct WireToolNames {
+    to_wire: HashMap<String, String>,
+    to_canonical: HashMap<String, String>,
+}
+
+impl WireToolNames {
+    fn from_request(request: &ChatRequest) -> Self {
+        let mut names = Self::default();
+        // Pass 1: reserve already-valid active tool names so they are never displaced.
+        for tool in &request.tools {
+            if is_valid_wire_tool_name(&tool.name) {
+                names.reserve_identity(&tool.name);
+            }
+        }
+        // Pass 2: sanitize invalid/overlong active tool names.
+        for tool in &request.tools {
+            names.register(&tool.name);
+        }
+        // Pass 3: register historical assistant tool_calls (valid first, then sanitized)
+        // so replay histories stay valid even if a server overflowed or disconnected.
+        for msg in &request.messages {
+            for call in &msg.tool_calls {
+                if is_valid_wire_tool_name(&call.name) {
+                    names.reserve_identity(&call.name);
+                }
+            }
+        }
+        for msg in &request.messages {
+            for call in &msg.tool_calls {
+                names.register(&call.name);
+            }
+        }
+        names
+    }
+
+    fn reserve_identity(&mut self, canonical: &str) {
+        if self.to_wire.contains_key(canonical) || self.to_canonical.contains_key(canonical) {
+            return;
+        }
+        self.to_wire
+            .insert(canonical.to_owned(), canonical.to_owned());
+        self.to_canonical
+            .insert(canonical.to_owned(), canonical.to_owned());
+    }
+
+    fn register(&mut self, canonical: &str) {
+        if self.to_wire.contains_key(canonical) {
+            return;
+        }
+        let base = sanitize_wire_tool_base(canonical);
+        let wire = if !self.to_canonical.contains_key(&base) {
+            base
+        } else {
+            let mut n = 2usize;
+            loop {
+                let tag = format!("_{n}");
+                let keep = base.len().min(MAX_WIRE_TOOL_NAME_LEN - tag.len());
+                let candidate = format!("{}{tag}", &base[..keep]);
+                if !self.to_canonical.contains_key(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        };
+        self.to_wire.insert(canonical.to_owned(), wire.clone());
+        self.to_canonical.insert(wire, canonical.to_owned());
+    }
+
+    fn to_wire<'a>(&'a self, canonical: &'a str) -> &'a str {
+        self.to_wire
+            .get(canonical)
+            .map(String::as_str)
+            .unwrap_or(canonical)
+    }
+
+    fn to_canonical<'a>(&'a self, wire: &'a str) -> Option<&'a str> {
+        self.to_canonical.get(wire).map(String::as_str)
+    }
+}
+
+fn openai_tools(tools: &[ToolSpec], wire_names: &WireToolNames) -> Value {
     Value::Array(
         tools
             .iter()
@@ -1313,7 +1450,7 @@ fn openai_tools(tools: &[ToolSpec]) -> Value {
                 serde_json::json!({
                     "type": "function",
                     "function": {
-                        "name": t.name,
+                        "name": wire_names.to_wire(&t.name),
                         "description": t.description,
                         "parameters": loose_json(&t.parameters_json),
                     },
@@ -1374,7 +1511,11 @@ fn openai_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> Value {
     Value::Array(parts)
 }
 
-fn openai_messages(messages: &[Message], replay_reasoning: bool) -> Value {
+fn openai_messages(
+    messages: &[Message],
+    replay_reasoning: bool,
+    wire_names: &WireToolNames,
+) -> Value {
     Value::Array(
         messages
             .iter()
@@ -1401,7 +1542,7 @@ fn openai_messages(messages: &[Message], replay_reasoning: bool) -> Value {
                                         "id": c.id,
                                         "type": "function",
                                         "function": {
-                                            "name": c.name,
+                                            "name": wire_names.to_wire(&c.name),
                                             "arguments": c.args_json,
                                         },
                                     })
@@ -1823,6 +1964,7 @@ struct OpenAiSseStream {
     id_slot: Arc<Mutex<Option<String>>>,
     call_ids: Option<ModelCallIds>,
     synthetic_seq: Option<u64>,
+    wire_names: WireToolNames,
 }
 
 impl OpenAiSseStream {
@@ -1831,6 +1973,7 @@ impl OpenAiSseStream {
         served_model: String,
         header_call_id: Option<String>,
         call_ids: Option<ModelCallIds>,
+        wire_names: WireToolNames,
     ) -> Self
     where
         E: std::error::Error + Send + Sync + 'static,
@@ -1851,6 +1994,7 @@ impl OpenAiSseStream {
             id_slot: Arc::new(Mutex::new(initial_id)),
             call_ids,
             synthetic_seq: None,
+            wire_names,
         }
     }
 
@@ -2019,7 +2163,12 @@ impl ModelCompletionStream for OpenAiSseStream {
             }
             .into());
         }
-        let completion = self.acc.completion(self.header_call_id.as_deref())?;
+        let mut completion = self.acc.completion(self.header_call_id.as_deref())?;
+        for call in &mut completion.message.tool_calls {
+            if let Some(canonical) = self.wire_names.to_canonical(&call.name) {
+                call.name = canonical.to_owned();
+            }
+        }
         if !completion.message.tool_calls.is_empty()
             && let Some(ref call_ids) = self.call_ids
         {
@@ -2616,7 +2765,13 @@ mod tests {
                 .into_iter()
                 .map(|c| Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(c))),
         );
-        OpenAiSseStream::new(byte_stream, "test-model".to_owned(), None, None)
+        OpenAiSseStream::new(
+            byte_stream,
+            "test-model".to_owned(),
+            None,
+            None,
+            WireToolNames::default(),
+        )
     }
 
     #[tokio::test]
@@ -3248,6 +3403,129 @@ mod tests {
             Some(ToolCallOrigin::Synthetic(3))
         );
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn wire_tool_names_sanitize_invalid_and_overlong_and_round_trip() {
+        let dotted = "mcp__mnemo__mnemo.search_messages";
+        let already_valid = "mcp__mnemo__mnemo_get_message";
+        let colliding_dotted = "mcp__mnemo__mnemo.get_message";
+        let overlong =
+            "mcp__very_long_server_name__extremely_long_upstream_mcp_tool_name_past_64_chars";
+
+        let make_spec = |name: &str| ToolSpec {
+            name: name.to_owned(),
+            title: None,
+            description: format!("Tool {name}"),
+            parameters_json: r#"{"type":"object"}"#.to_owned(),
+            output_schema_json: None,
+            annotations_json: None,
+        };
+
+        let mut req = simple_request("check messages");
+        req.tools = vec![
+            make_spec("bash"),
+            make_spec(dotted),
+            make_spec(already_valid),
+            make_spec(colliding_dotted),
+            make_spec(overlong),
+        ];
+        req.messages.push(Message {
+            role: Role::Assistant,
+            content: String::new(),
+            blocks: Vec::new(),
+            reasoning: None,
+            tool_calls: vec![
+                ToolCall {
+                    id: "h1".to_owned(),
+                    name: dotted.to_owned(),
+                    args_json: "{}".to_owned(),
+                },
+                ToolCall {
+                    id: "h2".to_owned(),
+                    name: "mcp__disconnected__foo.bar".to_owned(),
+                    args_json: "{}".to_owned(),
+                },
+            ],
+            tool_call_id: None,
+            is_error: false,
+        });
+
+        let provider = test_provider(
+            "http://127.0.0.1:4000/v1".to_owned(),
+            "moira/frontier",
+            vec![],
+        );
+        let wire_names = WireToolNames::from_request(&req);
+        let body = provider.build_request_body_with_names("moira/frontier", &req, &wire_names);
+
+        let sent_tools: Vec<String> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        for name in &sent_tools {
+            assert!(
+                is_valid_wire_tool_name(name),
+                "sent tool name `{name}` must match ^[a-zA-Z0-9_-]{{1,64}}$"
+            );
+        }
+        assert_eq!(sent_tools[0], "bash");
+        assert_eq!(sent_tools[1], "mcp__mnemo__mnemo_search_messages");
+        // Already-valid name keeps its identity; dotted sibling gets collision suffix _2.
+        assert_eq!(sent_tools[2], already_valid);
+        assert_eq!(sent_tools[3], "mcp__mnemo__mnemo_get_message_2");
+        assert_eq!(sent_tools[4].len(), MAX_WIRE_TOOL_NAME_LEN);
+
+        // Historical tool_calls in messages[] are sanitized identically.
+        let hist_calls = body["messages"][1]["tool_calls"].as_array().unwrap();
+        assert_eq!(
+            hist_calls[0]["function"]["name"],
+            "mcp__mnemo__mnemo_search_messages"
+        );
+        assert_eq!(
+            hist_calls[1]["function"]["name"],
+            "mcp__disconnected__foo_bar"
+        );
+
+        // End-to-end streaming round-trip restores canonical names on Completion.
+        let seen_body = Arc::new(Mutex::new(None::<Value>));
+        let seen_body_srv = Arc::clone(&seen_body);
+        let overlong_wire = sent_tools[4].clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(payload): axum::Json<Value>| {
+                let seen_body_srv = Arc::clone(&seen_body_srv);
+                let overlong_wire = overlong_wire.clone();
+                async move {
+                    *seen_body_srv.lock().unwrap() = Some(payload);
+                    let sse = format!(
+                        "data: {{\"id\":\"resp_wire_1\",\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"function\":{{\"name\":\"mcp__mnemo__mnemo_search_messages\",\"arguments\":\"{{\\\"q\\\":\\\"hi\\\"}}\"}}}},{{\"index\":1,\"id\":\"c2\",\"function\":{{\"name\":\"mcp__mnemo__mnemo_get_message_2\",\"arguments\":\"{{}}\"}}}},{{\"index\":2,\"id\":\"c3\",\"function\":{{\"name\":\"{overlong_wire}\",\"arguments\":\"{{}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+                    );
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        sse,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let live_provider = test_provider(base, "moira/frontier", vec![]);
+        let mut stream = live_provider.complete(req).await.unwrap();
+        while stream.next_delta().await.unwrap().is_some() {}
+        let completion = stream.finish().await.unwrap();
+        assert_eq!(completion.message.tool_calls.len(), 3);
+        assert_eq!(completion.message.tool_calls[0].name, dotted);
+        assert_eq!(completion.message.tool_calls[1].name, colliding_dotted);
+        assert_eq!(completion.message.tool_calls[2].name, overlong);
+        assert!(seen_body.lock().unwrap().is_some());
         server.abort();
     }
 }
