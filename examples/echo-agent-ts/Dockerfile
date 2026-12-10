@@ -11,13 +11,15 @@ FROM docker.io/oven/bun:1.3.14-slim AS build
 WORKDIR /repo
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock* ./sdk/typescript/daimyo-agent-sdk/
 WORKDIR /repo/sdk/typescript/daimyo-agent-sdk
-RUN bun install --frozen-lockfile 2>/dev/null || bun install
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile 2>/dev/null || bun install
 COPY sdk/typescript/daimyo-agent-sdk/src /repo/sdk/typescript/daimyo-agent-sdk/src
 COPY sdk/typescript/daimyo-agent-sdk/fixtures /repo/sdk/typescript/daimyo-agent-sdk/fixtures
 
 WORKDIR /repo/examples/echo-agent-ts
 COPY examples/echo-agent-ts/package.json examples/echo-agent-ts/tsconfig.json examples/echo-agent-ts/agent.ts ./
-RUN bun install && bunx tsc --noEmit
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install && bunx tsc --noEmit
 
 FROM docker.io/oven/bun:1.3.14-slim AS runtime
 WORKDIR /repo/examples/echo-agent-ts

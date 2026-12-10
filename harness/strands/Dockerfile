@@ -15,9 +15,11 @@
 FROM docker.io/oven/bun:1.4.4-slim AS runtime
 ARG KUBECTL_VERSION=v1.36.5
 ARG TARGETARCH=amd64
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps ripgrep \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps ripgrep
 RUN set -eux; \
     curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
@@ -27,12 +29,14 @@ RUN set -eux; \
 
 WORKDIR /opt/daimyo/sdk/typescript/daimyo-agent-sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
 
 WORKDIR /opt/daimyo/harness/strands
 COPY harness/strands/package.json harness/strands/bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --production
 COPY harness/strands/main.ts harness/strands/strands-runner.ts harness/strands/result-enrich.ts harness/strands/image-normalize.ts ./
 
 # `tool`: the task's MCP tools from the shell, files by path (spec §9.6).

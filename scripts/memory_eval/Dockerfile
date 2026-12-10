@@ -8,8 +8,9 @@
 # to a mounted directory (`--out`) and the dataset cache to
 # `MEMORY_EVAL_CACHE`.
 FROM docker.io/library/python:3.12-slim AS runtime
-RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir cryptography==44.0.0 \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv /opt/venv \
+    && /opt/venv/bin/pip install cryptography==44.0.0 \
     && chmod -R a+rX /opt/venv
 COPY scripts/memory_eval /app/memory_eval
 RUN chmod -R a+rX /app

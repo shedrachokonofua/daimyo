@@ -18,7 +18,8 @@ ARG NIX_VERSION=2.34.10
 ARG NIX_NAR_URL=https://cache.nixos.org/nar/0k2md8naqk1ws7fsl3s1gy2xds77y59aazp0bv27xxrxiyrs57qr.nar.zst
 ARG NIX_NAR_SHA256=db59b1304710acee8afdae57580920cf8eb70a4033d214cd397cb18d7730f1bb
 
-RUN apk add --no-cache ca-certificates curl python3 zstd
+RUN --mount=type=cache,target=/var/cache/apk \
+    apk add --cache-dir=/var/cache/apk ca-certificates curl python3 zstd
 
 COPY extract-nar.py /tmp/extract-nar.py
 

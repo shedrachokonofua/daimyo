@@ -20,9 +20,11 @@ ARG OMP_VERSION=18.22.2
 # the cluster's minor and checksum-verified; bump deliberately.
 ARG KUBECTL_VERSION=v1.36.5
 ARG TARGETARCH=amd64
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq patch procps ripgrep \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq patch procps ripgrep
 RUN set -eux; \
     curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
@@ -31,7 +33,8 @@ RUN set -eux; \
     kubectl version --client
 WORKDIR /opt/daimyo/omp
 COPY harness/omp/package.json harness/omp/bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --production
 COPY harness/omp/upstream-source.sha256 /tmp/omp-upstream-source.sha256
 COPY harness/omp/patches/18.22.2 /tmp/omp-patch/18.22.2
 COPY harness/omp/patch.sha256 /tmp/omp-patch/patch.sha256
@@ -60,7 +63,8 @@ RUN set -eux; \
     HOME=/tmp omp --version
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
 # `tool`: the task's MCP tools from the shell, files by path (spec §9.6).
 # It runs from the SDK sources, like the runner; the image has no node.

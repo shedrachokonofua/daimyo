@@ -29,9 +29,11 @@ ARG CLAUDE_CODE_VERSION=2.1.123
 # minor and checksum-verified; bump deliberately.
 ARG KUBECTL_VERSION=v1.36.5
 ARG TARGETARCH=amd64
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps ripgrep \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl git jq procps ripgrep
 RUN set -eux; \
     curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
@@ -39,15 +41,16 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/kubectl; \
     kubectl version --client
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
-RUN npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-    && npm cache clean --force \
+RUN --mount=type=cache,target=/root/.npm \
+    npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && claude --version
 COPY harness/claude-code/install-native-jobs.ts /opt/daimyo/install-claude-native-jobs.ts
 RUN bun /opt/daimyo/install-claude-native-jobs.ts "$(npm root -g)/@anthropic-ai/claude-code/bin/claude.exe" /opt/daimyo/claude /usr/local/bin/claude \
     && claude --version
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534

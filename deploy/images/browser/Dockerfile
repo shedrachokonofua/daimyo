@@ -14,7 +14,10 @@ USER root
 
 # Chromium's shared-library dependencies on Debian bookworm, plus pip for the
 # Python Playwright package below.
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         libasound2 \
         libatk-bridge2.0-0 \
@@ -38,8 +41,7 @@ RUN apt-get update \
         libxkbcommon0 \
         libxrandr2 \
         python3-pip \
-        xvfb \
-    && rm -rf /var/lib/apt/lists/*
+        xvfb
 
 # Playwright and its Chromium build, installed system-wide so both node and
 # python scripts can drive it: the npm package (global, on NODE_PATH so a plain
@@ -51,9 +53,11 @@ RUN apt-get update \
 ARG PLAYWRIGHT_VERSION=1.57.0
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
     NODE_PATH=/usr/lib/node_modules
-RUN mkdir -p /ms-playwright \
+RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=cache,target=/root/.cache/pip \
+    mkdir -p /ms-playwright \
     && npm install -g "playwright@${PLAYWRIGHT_VERSION}" \
-    && pip3 install --no-cache-dir --break-system-packages "playwright==${PLAYWRIGHT_VERSION}" \
+    && pip3 install --break-system-packages "playwright==${PLAYWRIGHT_VERSION}" \
     && playwright install chromium \
     && chown -R 10001:10001 /ms-playwright \
     && chmod -R a+rX /ms-playwright \

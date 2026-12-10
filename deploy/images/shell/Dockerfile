@@ -11,9 +11,11 @@ FROM docker.io/library/debian:bookworm-slim
 # Playwright (installed in the browser image built FROM this one) needs
 # Node >= 20; bookworm ships Node 18, so take the active LTS from nodesource
 # (whose `nodejs` package already bundles npm).
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends \
         bash \
@@ -22,8 +24,7 @@ RUN apt-get update \
         git \
         nodejs \
         python3 \
-        unzip \
-    && rm -rf /var/lib/apt/lists/*
+        unzip
 
 # Bun: the official installer honours BUN_INSTALL, so the binary lands outside
 # any home directory and stays on PATH for the non-root user below.

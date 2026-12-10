@@ -5,12 +5,15 @@
 # Build from the repository root:
 #   buildah bud -f harness/workflow-runner/Dockerfile .
 FROM docker.io/oven/bun:1.3.14-slim AS runtime
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates python3 \
-    && rm -rf /var/lib/apt/lists/*
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates python3
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534

@@ -10,9 +10,10 @@ FROM docker.io/library/python:3.12-slim AS runtime
 COPY sdk/python/daimyo-agent-sdk /sdk/python/daimyo-agent-sdk
 COPY examples/browser-probe /app
 WORKDIR /app
-RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir /sdk/python/daimyo-agent-sdk \
-    && /opt/venv/bin/pip install --no-cache-dir --no-deps . \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv /opt/venv \
+    && /opt/venv/bin/pip install /sdk/python/daimyo-agent-sdk \
+    && /opt/venv/bin/pip install --no-deps . \
     && chmod -R a+rX /opt/venv /app
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONUNBUFFERED=1 \
