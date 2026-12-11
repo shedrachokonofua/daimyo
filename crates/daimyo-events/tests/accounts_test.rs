@@ -289,6 +289,7 @@ async fn a_missing_password_file_names_the_file() {
 
 #[tokio::test]
 async fn mtls_verify_and_map_isolates_org_accounts_and_applies_stream_policy() {
+    let _ = async_nats::rustls::crypto::aws_lc_rs::default_provider().install_default();
     use rcgen::{
         BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
         KeyPair, KeyUsagePurpose, SanType,
