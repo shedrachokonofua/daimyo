@@ -1666,6 +1666,7 @@ dependencies = [
  "daimyo-types",
  "futures",
  "parking_lot",
+ "rcgen",
  "serde",
  "serde_json",
  "sqlx",

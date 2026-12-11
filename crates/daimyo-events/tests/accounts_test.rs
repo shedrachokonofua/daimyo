@@ -12,7 +12,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use daimyo_events::{Error, NatsAuth, NatsConfig, NatsConn, NatsRouter, ensure_streams};
+use daimyo_events::{
+    Error, NatsAuth, NatsConfig, NatsConn, NatsRouter, NatsTls, StreamPolicy, ensure_streams,
+};
 use daimyo_types::ids::OrgName;
 
 /// The orgs with their own account; `DAIMYO` (user `daimyo`) is the default.
@@ -110,6 +112,7 @@ impl AccountsServer {
                 user: user.to_owned(),
                 password_file,
             },
+            tls: NatsTls::default(),
         }
     }
 
@@ -127,6 +130,7 @@ impl AccountsServer {
                     )
                 })
                 .collect(),
+            streams: StreamPolicy::default(),
         }
     }
 }
@@ -234,8 +238,10 @@ async fn connections_without_valid_credentials_are_refused() {
         default: NatsConn {
             url: server.url.clone(),
             auth: NatsAuth::None,
+            tls: NatsTls::default(),
         },
         orgs: HashMap::new(),
+        streams: StreamPolicy::default(),
     })
     .await;
     assert!(
@@ -251,6 +257,7 @@ async fn connections_without_valid_credentials_are_refused() {
     let wrong_router = NatsRouter::connect(&NatsConfig {
         default: wrong,
         orgs: HashMap::new(),
+        streams: StreamPolicy::default(),
     })
     .await;
     assert!(wrong_router.is_err(), "a wrong password must be refused");
@@ -266,8 +273,10 @@ async fn a_missing_password_file_names_the_file() {
                 user: "daimyo".to_owned(),
                 password_file: missing.clone(),
             },
+            tls: NatsTls::default(),
         },
         orgs: HashMap::new(),
+        streams: StreamPolicy::default(),
     })
     .await
     .err()
@@ -275,5 +284,222 @@ async fn a_missing_password_file_names_the_file() {
     assert!(
         matches!(&err, Error::PasswordFile { path, .. } if *path == missing),
         "{err}"
+    );
+}
+
+#[tokio::test]
+async fn mtls_verify_and_map_isolates_org_accounts_and_applies_stream_policy() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, KeyUsagePurpose, SanType,
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("daimyo-nats-mtls-{}-{nanos}", std::process::id(),));
+    std::fs::create_dir_all(dir.join("js")).expect("temp dir");
+
+    // Root CA
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("ca params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "daimyo nats test CA");
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("self-signed ca");
+    let ca_path = dir.join("ca.pem");
+    std::fs::write(&ca_path, ca_cert.pem()).expect("write ca");
+    let issuer = Issuer::new(ca_params, ca_key);
+
+    // Server cert for 127.0.0.1 / localhost
+    let mut srv_params =
+        CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+            .expect("server params");
+    srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let srv_key = KeyPair::generate().expect("server key");
+    let srv_cert = srv_params
+        .signed_by(&srv_key, &issuer)
+        .expect("server cert");
+    let srv_cert_path = dir.join("server.crt");
+    let srv_key_path = dir.join("server.key");
+    std::fs::write(&srv_cert_path, srv_cert.pem()).expect("write server cert");
+    std::fs::write(&srv_key_path, srv_key.serialize_pem()).expect("write server key");
+
+    let write_client = |name: &str, uri: &str| -> (PathBuf, PathBuf) {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("client params");
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        params.subject_alt_names = vec![SanType::URI(uri.try_into().expect("san uri"))];
+        params.distinguished_name.push(DnType::CommonName, name);
+        let key = KeyPair::generate().expect("client key");
+        let cert = params.signed_by(&key, &issuer).expect("client cert");
+        let cert_path = dir.join(format!("{name}.crt"));
+        let key_path = dir.join(format!("{name}.key"));
+        std::fs::write(&cert_path, cert.pem()).expect("write client cert");
+        std::fs::write(&key_path, key.serialize_pem()).expect("write client key");
+        (cert_path, key_path)
+    };
+
+    let default_uri = "spiffe://aether.shdr.ch/nats/daimyo/default";
+    let alpha_uri = "spiffe://aether.shdr.ch/nats/daimyo/org/alpha";
+    let beta_uri = "spiffe://aether.shdr.ch/nats/daimyo/org/beta";
+    let rogue_uri = "spiffe://aether.shdr.ch/nats/rogue";
+
+    let (default_cert, default_key) = write_client("default", default_uri);
+    let (alpha_cert, alpha_key) = write_client("alpha", alpha_uri);
+    let (beta_cert, beta_key) = write_client("beta", beta_uri);
+    let (rogue_cert, rogue_key) = write_client("rogue", rogue_uri);
+
+    let conf = dir.join("nats.conf");
+    std::fs::write(
+        &conf,
+        format!(
+            "listen: \"127.0.0.1:-1\"\n\
+             ports_file_dir: {dir:?}\n\
+             jetstream {{ store_dir: {js:?} }}\n\
+             tls {{\n\
+               cert_file: {srv_cert:?}\n\
+               key_file: {srv_key:?}\n\
+               ca_file: {ca:?}\n\
+               verify_and_map: true\n\
+             }}\n\
+             accounts {{\n\
+               DAIMYO: {{ jetstream: enabled, users: [{{ user: {default_uri:?} }}] }}\n\
+               alpha:  {{ jetstream: enabled, users: [{{ user: {alpha_uri:?} }}] }}\n\
+               beta:   {{ jetstream: enabled, users: [{{ user: {beta_uri:?} }}] }}\n\
+             }}\n",
+            dir = dir,
+            js = dir.join("js"),
+            srv_cert = srv_cert_path,
+            srv_key = srv_key_path,
+            ca = ca_path,
+        ),
+    )
+    .expect("write nats.conf");
+
+    let binary =
+        std::env::var("DAIMYO_TEST_NATS_SERVER").unwrap_or_else(|_| "nats-server".to_owned());
+    let child = Command::new(&binary)
+        .arg("-c")
+        .arg(&conf)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start nats-server");
+    let ports = dir.join(format!("nats-server_{}.ports", child.id()));
+    let mut server = AccountsServer {
+        child,
+        dir: dir.clone(),
+        url: String::new(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let raw_url = loop {
+        if let Ok(text) = std::fs::read_to_string(&ports)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
+            && let Some(url) = json["nats"][0].as_str()
+        {
+            break url.to_owned();
+        }
+        assert!(Instant::now() < deadline, "nats-server did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    server.url = raw_url.replacen("nats://", "tls://", 1);
+
+    let mk_conn = |cert: PathBuf, key: PathBuf| NatsConn {
+        url: server.url.clone(),
+        auth: NatsAuth::None,
+        tls: NatsTls {
+            ca_file: Some(ca_path.clone()),
+            client_cert_file: Some(cert),
+            client_key_file: Some(key),
+        },
+    };
+
+    let policy = StreamPolicy {
+        replicas: 1,
+        tasks_max_age: Duration::from_secs(24 * 60 * 60),
+        workflows_max_age: Duration::from_secs(7 * 24 * 60 * 60),
+        audit_max_age: Duration::from_secs(12 * 60 * 60),
+        triggers_max_age: Duration::from_secs(3 * 24 * 60 * 60),
+    };
+    let alpha = OrgName::new("alpha").expect("alpha");
+    let beta = OrgName::new("beta").expect("beta");
+    let cfg = NatsConfig {
+        default: mk_conn(default_cert, default_key),
+        orgs: HashMap::from([
+            (alpha.clone(), mk_conn(alpha_cert, alpha_key)),
+            (beta.clone(), mk_conn(beta_cert, beta_key)),
+        ]),
+        streams: policy.clone(),
+    };
+
+    let router = loop {
+        if let Ok(router) = NatsRouter::connect(&cfg).await
+            && router.default_context().query_account().await.is_ok()
+        {
+            break router;
+        }
+        assert!(Instant::now() < deadline, "mTLS jetstream did not start");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    router.ensure_streams(&alpha).await.expect("alpha streams");
+    router.ensure_streams(&beta).await.expect("beta streams");
+
+    // Verify custom StreamPolicy retention reached JetStream.
+    let tasks = router
+        .for_org(&alpha)
+        .get_stream("TASKS-alpha")
+        .await
+        .expect("TASKS-alpha");
+    assert_eq!(tasks.cached_info().config.max_age, policy.tasks_max_age);
+    let audit = router
+        .for_org(&alpha)
+        .get_stream("AUDIT-alpha")
+        .await
+        .expect("AUDIT-alpha");
+    assert_eq!(audit.cached_info().config.max_age, policy.audit_max_age);
+    let workflows = router
+        .for_org(&alpha)
+        .get_stream("WORKFLOWS-alpha")
+        .await
+        .expect("WORKFLOWS-alpha");
+    assert_eq!(
+        workflows.cached_info().config.max_age,
+        policy.workflows_max_age
+    );
+    let triggers = router
+        .for_org(&alpha)
+        .get_stream("TRIGGERS-alpha")
+        .await
+        .expect("TRIGGERS-alpha");
+    assert_eq!(
+        triggers.cached_info().config.max_age,
+        policy.triggers_max_age
+    );
+
+    // Account isolation holds under verify_and_map mTLS.
+    assert!(
+        router
+            .for_org(&beta)
+            .get_stream("TASKS-alpha")
+            .await
+            .is_err(),
+        "beta account must not see alpha streams"
+    );
+
+    // A valid CA-signed cert whose SAN is not listed in accounts{} is refused.
+    let rogue = NatsRouter::connect(&NatsConfig {
+        default: mk_conn(rogue_cert, rogue_key),
+        orgs: HashMap::new(),
+        streams: StreamPolicy::default(),
+    })
+    .await;
+    assert!(
+        rogue.is_err(),
+        "unmapped SAN must be rejected by verify_and_map"
     );
 }

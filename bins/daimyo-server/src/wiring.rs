@@ -9,7 +9,7 @@ use daimyo_broker::{
 };
 use daimyo_config::Controller;
 use daimyo_engine::{Engine, EngineConfig, EngineDeps};
-use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, ensure_streams};
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher};
 use daimyo_identity::{
     LocalSigner, OpenBao, OpenBaoAuthMethod, Signer, TaskTokenIssuer, TransitSigner,
 };
@@ -666,6 +666,7 @@ fn nats_config(config: &Config) -> NatsConfig {
         default: NatsConn {
             url: config.nats.default.url.clone(),
             auth: config.nats.default.auth.clone(),
+            tls: config.nats.default.tls.clone(),
         },
         orgs: config
             .nats
@@ -677,10 +678,12 @@ fn nats_config(config: &Config) -> NatsConfig {
                     NatsConn {
                         url: conn.url.clone(),
                         auth: conn.auth.clone(),
+                        tls: conn.tls.clone(),
                     },
                 )
             })
             .collect(),
+        streams: config.nats.streams.policy.clone(),
     }
 }
 
@@ -922,7 +925,7 @@ async fn ensure_streams_for_known_orgs(store: &Store, nats: &NatsRouter) {
         Ok(rows) => {
             for row in rows {
                 if let Ok(org) = OrgName::new(row.org_id)
-                    && let Err(err) = ensure_streams(nats.for_org(&org), &org).await
+                    && let Err(err) = nats.ensure_streams(&org).await
                 {
                     tracing::warn!(%org, error = %err, "could not ensure streams");
                 }

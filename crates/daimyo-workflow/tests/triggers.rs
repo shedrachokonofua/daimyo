@@ -66,8 +66,10 @@ async fn router() -> NatsRouter {
         default: NatsConn {
             url: nats_url(),
             auth: daimyo_events::NatsAuth::None,
+            tls: Default::default(),
         },
         orgs: Default::default(),
+        streams: Default::default(),
     })
     .await
     .expect("nats connects")

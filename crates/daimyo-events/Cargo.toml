@@ -23,4 +23,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 parking_lot.workspace = true
+rcgen.workspace = true
 sqlx.workspace = true

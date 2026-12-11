@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use daimyo_config::{HarnessImages, RUNNER_AGENT};
 use daimyo_engine::EngineConfig;
-use daimyo_events::NatsAuth;
+use daimyo_events::{NatsAuth, NatsTls, StreamPolicy};
 use daimyo_identity::OpenBaoAuthMethod;
 use daimyo_types::crd::{HarnessKind, SecretRef};
 use serde::Deserialize;
@@ -216,20 +216,76 @@ pub struct NatsSection {
     /// Per-org overrides, keyed by org name.
     #[serde(default)]
     pub orgs: std::collections::BTreeMap<String, NatsConnSection>,
+    /// Replication and retention policy for JetStream streams (`[nats.streams]`).
+    #[serde(default)]
+    pub streams: NatsStreamsSection,
+}
+
+/// Optional JetStream stream replication and retention overrides (`[nats.streams]`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "NatsStreamsToml")]
+pub struct NatsStreamsSection {
+    /// Resolved stream policy applied when reconciling per-org JetStream streams.
+    pub policy: StreamPolicy,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct NatsStreamsToml {
+    replicas: Option<std::num::NonZeroUsize>,
+    tasks_max_age: Option<daimyo_types::crd::Duration>,
+    workflows_max_age: Option<daimyo_types::crd::Duration>,
+    audit_max_age: Option<daimyo_types::crd::Duration>,
+    triggers_max_age: Option<daimyo_types::crd::Duration>,
+}
+
+impl TryFrom<NatsStreamsToml> for NatsStreamsSection {
+    type Error = String;
+
+    fn try_from(raw: NatsStreamsToml) -> Result<Self, String> {
+        let mut policy = StreamPolicy::default();
+        if let Some(replicas) = raw.replicas {
+            policy.replicas = replicas.get();
+        }
+        let non_zero = |field: &str,
+                        dur: daimyo_types::crd::Duration|
+         -> Result<std::time::Duration, String> {
+            if dur.as_secs() == 0 {
+                return Err(format!("nats.streams.{field} must be greater than 0s"));
+            }
+            Ok(dur.to_std())
+        };
+        if let Some(dur) = raw.tasks_max_age {
+            policy.tasks_max_age = non_zero("tasksMaxAge", dur)?;
+        }
+        if let Some(dur) = raw.workflows_max_age {
+            policy.workflows_max_age = non_zero("workflowsMaxAge", dur)?;
+        }
+        if let Some(dur) = raw.audit_max_age {
+            policy.audit_max_age = non_zero("auditMaxAge", dur)?;
+        }
+        if let Some(dur) = raw.triggers_max_age {
+            policy.triggers_max_age = non_zero("triggersMaxAge", dur)?;
+        }
+        Ok(Self { policy })
+    }
 }
 
 /// One NATS account's connection.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "NatsConnToml")]
 pub struct NatsConnSection {
-    /// Server URL, e.g. `nats://localhost:4222`.
+    /// Server URL, e.g. `nats://localhost:4222` or `tls://nats.internal:4222`.
     pub url: String,
     /// How the connection authenticates; the user selects the account (§7.5).
     pub auth: NatsAuth,
+    /// Optional TLS root CA and mutual-TLS client certificate/key paths.
+    pub tls: NatsTls,
 }
 
 /// [`NatsConnSection`] as written: `credsFile`, or `user` plus `passwordFile`,
-/// or neither (the server's default account, dev).
+/// or neither (single-account dev or mTLS `verify_and_map`), plus optional
+/// `caFile`, `clientCertFile`, and `clientKeyFile`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct NatsConnToml {
@@ -240,6 +296,12 @@ struct NatsConnToml {
     user: Option<String>,
     #[serde(default)]
     password_file: Option<PathBuf>,
+    #[serde(default)]
+    ca_file: Option<PathBuf>,
+    #[serde(default)]
+    client_cert_file: Option<PathBuf>,
+    #[serde(default)]
+    client_key_file: Option<PathBuf>,
 }
 
 impl TryFrom<NatsConnToml> for NatsConnSection {
@@ -260,7 +322,20 @@ impl TryFrom<NatsConnToml> for NatsConnSection {
                 return Err("nats `credsFile` excludes `user` and `passwordFile`".to_owned());
             }
         };
-        Ok(Self { url: raw.url, auth })
+        if raw.client_cert_file.is_some() != raw.client_key_file.is_some() {
+            return Err(
+                "nats `clientCertFile` and `clientKeyFile` must be set together".to_owned(),
+            );
+        }
+        Ok(Self {
+            url: raw.url,
+            auth,
+            tls: NatsTls {
+                ca_file: raw.ca_file,
+                client_cert_file: raw.client_cert_file,
+                client_key_file: raw.client_key_file,
+            },
+        })
     }
 }
 
@@ -1477,6 +1552,8 @@ mod tests {
             "user = \"u\"\n",
             "passwordFile = \"/p\"\n",
             "credsFile = \"/c\"\nuser = \"u\"\npasswordFile = \"/p\"\n",
+            "clientCertFile = \"/tls/tls.crt\"\n",
+            "clientKeyFile = \"/tls/tls.key\"\n",
         ] {
             let err = dev(&format!(
                 "[nats.orgs.\"x1\"]\nurl = \"nats://n:4222\"\n{bad}"
@@ -1484,6 +1561,99 @@ mod tests {
             .expect_err(bad);
             assert!(err.to_string().contains("nats `"), "{err}");
         }
+
+        let mtls = dev(
+            "[nats.orgs.\"personal\"]\nurl = \"tls://aether-nats:4222\"\n\
+             caFile = \"/tls/ca.crt\"\n\
+             clientCertFile = \"/tls/personal/tls.crt\"\n\
+             clientKeyFile = \"/tls/personal/tls.key\"\n\
+             [nats.streams]\nreplicas = 3\ntasksMaxAge = \"24h\"\n\
+             workflowsMaxAge = \"30d\"\nauditMaxAge = \"24h\"\ntriggersMaxAge = \"7d\"\n",
+        )
+        .unwrap();
+        assert_eq!(mtls.nats.orgs["personal"].auth, NatsAuth::None);
+        assert_eq!(
+            mtls.nats.orgs["personal"].tls.ca_file,
+            Some("/tls/ca.crt".into())
+        );
+        assert_eq!(
+            mtls.nats.orgs["personal"].tls.client_cert_file,
+            Some("/tls/personal/tls.crt".into())
+        );
+        assert_eq!(
+            mtls.nats.orgs["personal"].tls.client_key_file,
+            Some("/tls/personal/tls.key".into())
+        );
+        assert_eq!(mtls.nats.streams.policy.replicas, 3);
+        assert_eq!(
+            mtls.nats.streams.policy.tasks_max_age,
+            std::time::Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            mtls.nats.streams.policy.audit_max_age,
+            std::time::Duration::from_secs(24 * 60 * 60)
+        );
+        assert!(dev("[nats.streams]\nreplicas = 0\n").is_err());
+        assert!(dev("[nats.streams]\ntasksMaxAge = \"0s\"\n").is_err());
+    }
+
+    #[test]
+    fn chart_supports_external_mtls_nats_and_stream_policy() {
+        let docs = render_chart(&[
+            "--set",
+            "nats.enabled=false",
+            "--set",
+            "natsAccounts.enabled=false",
+            "--set",
+            "config.nats.default.url=tls://aether-nats.events.svc.cluster.local:4222",
+            "--set",
+            "config.nats.default.caFile=/var/run/daimyo/nats-ca/ca.crt",
+            "--set",
+            "config.nats.default.clientCertFile=/var/run/daimyo/nats-tls/default/tls.crt",
+            "--set",
+            "config.nats.default.clientKeyFile=/var/run/daimyo/nats-tls/default/tls.key",
+            "--set",
+            "config.nats.streams.replicas=3",
+            "--set",
+            "config.nats.streams.tasksMaxAge=24h",
+            "--set",
+            "config.nats.streams.auditMaxAge=24h",
+            "--set",
+            "config.nats.orgs.personal.url=tls://aether-nats.events.svc.cluster.local:4222",
+            "--set",
+            "config.nats.orgs.personal.caFile=/var/run/daimyo/nats-ca/ca.crt",
+            "--set",
+            "config.nats.orgs.personal.clientCertFile=/var/run/daimyo/nats-tls/personal/tls.crt",
+            "--set",
+            "config.nats.orgs.personal.clientKeyFile=/var/run/daimyo/nats-tls/personal/tls.key",
+        ]);
+        assert!(
+            !docs.iter().any(|doc| doc["kind"] == "StatefulSet"
+                && doc["metadata"]["name"] == "daimyo-nats")
+        );
+        let config = rendered_config(&docs);
+        assert_eq!(
+            config.nats.default.url,
+            "tls://aether-nats.events.svc.cluster.local:4222"
+        );
+        assert_eq!(config.nats.default.auth, NatsAuth::None);
+        assert_eq!(
+            config.nats.default.tls.ca_file,
+            Some("/var/run/daimyo/nats-ca/ca.crt".into())
+        );
+        assert_eq!(
+            config.nats.default.tls.client_cert_file,
+            Some("/var/run/daimyo/nats-tls/default/tls.crt".into())
+        );
+        assert_eq!(config.nats.streams.policy.replicas, 3);
+        assert_eq!(
+            config.nats.streams.policy.tasks_max_age,
+            std::time::Duration::from_secs(24 * 60 * 60)
+        );
+        assert_eq!(
+            config.nats.orgs["personal"].tls.client_cert_file,
+            Some("/var/run/daimyo/nats-tls/personal/tls.crt".into())
+        );
     }
 
     /// `helm template daimyo deploy/helm/daimyo` with `args`; `helm` comes

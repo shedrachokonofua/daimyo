@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
-use crate::nats::{NatsRouter, ensure_streams};
+use crate::nats::NatsRouter;
 
 /// Rows published in one pass.
 const BATCH: i64 = 100;
@@ -291,7 +291,8 @@ async fn publish_row(
     let streams_error = match ensured.get(&row.org_id) {
         Some(outcome) => outcome.clone(),
         None => {
-            let outcome = ensure_streams(js, &org)
+            let outcome = nats
+                .ensure_streams(&org)
                 .await
                 .err()
                 .map(|err| format!("ensuring streams: {err}"));

@@ -51,6 +51,41 @@ data:
     {{- with .Values.config.nats.default.credsFile }}
     credsFile = {{ . | quote }}
     {{- end }}
+    {{- with .Values.config.nats.default.user }}
+    user = {{ . | quote }}
+    {{- end }}
+    {{- with .Values.config.nats.default.passwordFile }}
+    passwordFile = {{ . | quote }}
+    {{- end }}
+    {{- end }}
+    {{- with .Values.config.nats.default.caFile }}
+    caFile = {{ . | quote }}
+    {{- end }}
+    {{- with .Values.config.nats.default.clientCertFile }}
+    clientCertFile = {{ . | quote }}
+    {{- end }}
+    {{- with .Values.config.nats.default.clientKeyFile }}
+    clientKeyFile = {{ . | quote }}
+    {{- end }}
+    {{- $ns := .Values.config.nats.streams | default dict }}
+    {{- if or $ns.replicas $ns.tasksMaxAge $ns.workflowsMaxAge $ns.auditMaxAge $ns.triggersMaxAge }}
+
+    [nats.streams]
+    {{- with $ns.replicas }}
+    replicas = {{ . }}
+    {{- end }}
+    {{- with $ns.tasksMaxAge }}
+    tasksMaxAge = {{ . | quote }}
+    {{- end }}
+    {{- with $ns.workflowsMaxAge }}
+    workflowsMaxAge = {{ . | quote }}
+    {{- end }}
+    {{- with $ns.auditMaxAge }}
+    auditMaxAge = {{ . | quote }}
+    {{- end }}
+    {{- with $ns.triggersMaxAge }}
+    triggersMaxAge = {{ . | quote }}
+    {{- end }}
     {{- end }}
     {{- range $org, $conn := .Values.config.nats.orgs }}
 
@@ -65,6 +100,15 @@ data:
     {{- with $conn.passwordFile }}
     passwordFile = {{ . | quote }}
     {{- end }}
+    {{- with $conn.caFile }}
+    caFile = {{ . | quote }}
+    {{- end }}
+    {{- with $conn.clientCertFile }}
+    clientCertFile = {{ . | quote }}
+    {{- end }}
+    {{- with $conn.clientKeyFile }}
+    clientKeyFile = {{ . | quote }}
+    {{- end }}
     {{- end }}
     {{- if .Values.natsAccounts.enabled }}
     {{- range .Values.orgs }}
@@ -74,6 +118,9 @@ data:
     url = {{ $.Values.config.nats.default.url | quote }}
     user = {{ printf "org-%s" .name | quote }}
     passwordFile = {{ printf "/etc/daimyo/secrets/nats/org-%s" .name | quote }}
+    {{- with $.Values.config.nats.default.caFile }}
+    caFile = {{ . | quote }}
+    {{- end }}
     {{- end }}
     {{- end }}
     {{- end }}

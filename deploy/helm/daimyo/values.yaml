@@ -318,9 +318,20 @@ config:
       # -- Optional credentials file for this account. Ignored when
       # `natsAccounts.enabled` (the server then logs in as user `daimyo`).
       credsFile: null
+      # -- Optional user + passwordFile when `natsAccounts.enabled=false`.
+      user: null
+      passwordFile: null
+      # -- Optional PEM root CA bundle for verifying the NATS server certificate (`tls://`).
+      caFile: null
+      # -- Optional PEM client certificate + key for mutual TLS (`verify_and_map: true`).
+      clientCertFile: null
+      clientKeyFile: null
+    # -- Optional JetStream stream replication & retention overrides
+    # (`replicas`, `tasksMaxAge`, `workflowsMaxAge`, `auditMaxAge`, `triggersMaxAge`).
+    streams: {}
     # -- Per-org NATS overrides, keyed by org name (plan decision P7): each
-    # `{url, credsFile}` or `{url, user, passwordFile}`. An override replaces
-    # the connection `natsAccounts` generates for that org.
+    # `{url, credsFile}`, `{url, user, passwordFile}`, or `{url, caFile, clientCertFile, clientKeyFile}`.
+    # An override replaces the connection `natsAccounts` generates for that org.
     orgs: {}
   signer:
     # -- `local` (PEM files / in-memory) or `transit` (OpenBao, key `daimyo-<org>`).

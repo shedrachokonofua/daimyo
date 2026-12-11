@@ -40,13 +40,59 @@ pub enum NatsAuth {
     },
 }
 
+/// TLS options for a NATS connection.
+///
+/// Setting any field requires TLS (`require_tls(true)`). `ca_file` verifies the
+/// server certificate against a custom root CA (for example `step-ca`); setting
+/// both `client_cert_file` and `client_key_file` enables mutual TLS so
+/// `nats-server` (`verify_and_map: true`) can authenticate the client directly
+/// from its certificate SAN without a static password.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NatsTls {
+    /// PEM root CA bundle used to verify the NATS server certificate.
+    pub ca_file: Option<PathBuf>,
+    /// PEM client certificate chain for mutual TLS.
+    pub client_cert_file: Option<PathBuf>,
+    /// PEM client private key matching [`Self::client_cert_file`].
+    pub client_key_file: Option<PathBuf>,
+}
+
+/// JetStream replication and retention settings for Daimyo's per-org streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamPolicy {
+    /// Replication factor (`num_replicas`) for every per-org stream.
+    pub replicas: usize,
+    /// Maximum age for `TASKS-<org>` messages.
+    pub tasks_max_age: Duration,
+    /// Maximum age for `WORKFLOWS-<org>` messages.
+    pub workflows_max_age: Duration,
+    /// Maximum age for `AUDIT-<org>` messages.
+    pub audit_max_age: Duration,
+    /// Maximum age for unacknowledged `TRIGGERS-<org>` work-queue messages.
+    pub triggers_max_age: Duration,
+}
+
+impl Default for StreamPolicy {
+    fn default() -> Self {
+        Self {
+            replicas: 1,
+            tasks_max_age: LIMITS_MAX_AGE,
+            workflows_max_age: LIMITS_MAX_AGE,
+            audit_max_age: LIMITS_MAX_AGE,
+            triggers_max_age: TRIGGERS_MAX_AGE,
+        }
+    }
+}
+
 /// Connection options for one NATS account (P7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NatsConn {
-    /// Server URL, e.g. `nats://localhost:4222`.
+    /// Server URL, e.g. `nats://localhost:4222` or `tls://nats.internal:4222`.
     pub url: String,
     /// How this connection authenticates; the user picks the account.
     pub auth: NatsAuth,
+    /// Optional TLS root CA and client certificate/key paths for TLS or mTLS.
+    pub tls: NatsTls,
 }
 
 /// Server config mapping each org to a NATS account (P7).
@@ -59,6 +105,8 @@ pub struct NatsConfig {
     pub default: NatsConn,
     /// Per-org connection overrides.
     pub orgs: HashMap<OrgName, NatsConn>,
+    /// Replication and retention policy applied when reconciling per-org streams.
+    pub streams: StreamPolicy,
 }
 
 /// A JetStream [`Context`] per distinct NATS connection, keyed by org (P7).
@@ -66,6 +114,7 @@ pub struct NatsConfig {
 pub struct NatsRouter {
     default: (async_nats::Client, Context),
     orgs: HashMap<OrgName, (async_nats::Client, Context)>,
+    streams: StreamPolicy,
 }
 
 impl NatsRouter {
@@ -76,7 +125,21 @@ impl NatsRouter {
         for (org, conn) in &cfg.orgs {
             orgs.insert(org.clone(), connect_context(conn).await?);
         }
-        Ok(Self { default, orgs })
+        Ok(Self {
+            default,
+            orgs,
+            streams: cfg.streams.clone(),
+        })
+    }
+
+    /// Creates or reconciles `org`'s JetStream streams using this router's [`StreamPolicy`].
+    pub async fn ensure_streams(&self, org: &OrgName) -> Result<()> {
+        ensure_streams_with(self.for_org(org), org, &self.streams).await
+    }
+
+    /// The [`StreamPolicy`] applied by [`Self::ensure_streams`].
+    pub fn stream_policy(&self) -> &StreamPolicy {
+        &self.streams
     }
 
     /// The JetStream context for `org`: its override, or the default account.
@@ -125,6 +188,20 @@ async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context
             options = options.user_and_password(user.clone(), password.to_owned());
         }
     }
+    if let Some(ca_file) = &conn.tls.ca_file {
+        options = options.add_root_certificates(ca_file.clone());
+    }
+    if let (Some(cert_file), Some(key_file)) =
+        (&conn.tls.client_cert_file, &conn.tls.client_key_file)
+    {
+        options = options.add_client_certificate(cert_file.clone(), key_file.clone());
+    }
+    if conn.tls.ca_file.is_some()
+        || conn.tls.client_cert_file.is_some()
+        || conn.tls.client_key_file.is_some()
+    {
+        options = options.require_tls(true);
+    }
     let client = options
         .connect(&conn.url)
         .await
@@ -138,26 +215,31 @@ async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context
 /// one. Live deltas use core NATS and must never overlap these streams.
 ///
 /// `TASKS` retains `daimyo.<org>.tasks.>`, `daimyo.<org>.sessions.>`,
-/// `daimyo.<org>.sandboxes.>` and `daimyo.<org>.swarms.>` (execution events) for 30 days. `WORKFLOWS`
-/// retains `daimyo.<org>.workflows.>` and `daimyo.<org>.approvals.>` for 30
-/// days. `TRIGGERS` is a work queue over `daimyo.<org>.ext.>` with a 7 day max
-/// age. `AUDIT` retains `daimyo.<org>.audit` for 30 days; the PostgreSQL hash
-/// chain stays the audit source of truth (§15.2). Every stream deduplicates
-/// message ids for at least two minutes, `TRIGGERS` for 15 minutes.
+/// `daimyo.<org>.sandboxes.>` and `daimyo.<org>.swarms.>` (execution events). `WORKFLOWS`
+/// retains `daimyo.<org>.workflows.>` and `daimyo.<org>.approvals.>`. `TRIGGERS`
+/// is a work queue over `daimyo.<org>.ext.>`. `AUDIT` retains `daimyo.<org>.audit`;
+/// the PostgreSQL hash chain stays the audit source of truth (§15.2). Every stream
+/// deduplicates message ids for at least two minutes, `TRIGGERS` for 15 minutes.
 ///
 /// A missing stream is created. An existing stream whose subjects, retention,
-/// max age or duplicate window differ from the above is updated in place, so
-/// new subjects reach running deployments; its other settings are kept. A
-/// second call is a no-op.
+/// max age, duplicate window or replica count differ from the policy is updated
+/// in place, so new settings reach running deployments; its other settings are
+/// kept. A second call is a no-op.
 pub async fn ensure_streams(js: &Context, org: &OrgName) -> Result<()> {
-    for config in stream_configs(org) {
+    ensure_streams_with(js, org, &StreamPolicy::default()).await
+}
+
+/// Creates or reconciles the org's streams using an explicit [`StreamPolicy`].
+pub async fn ensure_streams_with(js: &Context, org: &OrgName, policy: &StreamPolicy) -> Result<()> {
+    for config in stream_configs(org, policy) {
         ensure_one(js, config).await?;
     }
     Ok(())
 }
 
-/// The §12.2 stream configs for `org`.
-fn stream_configs(org: &OrgName) -> [Config; 4] {
+/// The §12.2 stream configs for `org` under `policy`.
+fn stream_configs(org: &OrgName, policy: &StreamPolicy) -> [Config; 4] {
+    let replicas = policy.replicas.max(1);
     [
         Config {
             name: stream_name(org, "TASKS"),
@@ -167,7 +249,8 @@ fn stream_configs(org: &OrgName) -> [Config; 4] {
                 format!("daimyo.{org}.sandboxes.>"),
                 format!("daimyo.{org}.swarms.>"),
             ],
-            max_age: LIMITS_MAX_AGE,
+            num_replicas: replicas,
+            max_age: policy.tasks_max_age,
             duplicate_window: DUPLICATE_WINDOW,
             ..Default::default()
         },
@@ -177,7 +260,8 @@ fn stream_configs(org: &OrgName) -> [Config; 4] {
                 format!("daimyo.{org}.workflows.>"),
                 format!("daimyo.{org}.approvals.>"),
             ],
-            max_age: LIMITS_MAX_AGE,
+            num_replicas: replicas,
+            max_age: policy.workflows_max_age,
             duplicate_window: DUPLICATE_WINDOW,
             ..Default::default()
         },
@@ -185,14 +269,16 @@ fn stream_configs(org: &OrgName) -> [Config; 4] {
             name: stream_name(org, "TRIGGERS"),
             subjects: vec![format!("daimyo.{org}.ext.>")],
             retention: RetentionPolicy::WorkQueue,
-            max_age: TRIGGERS_MAX_AGE,
+            num_replicas: replicas,
+            max_age: policy.triggers_max_age,
             duplicate_window: TRIGGERS_DUPLICATE_WINDOW,
             ..Default::default()
         },
         Config {
             name: stream_name(org, "AUDIT"),
             subjects: vec![format!("daimyo.{org}.audit")],
-            max_age: LIMITS_MAX_AGE,
+            num_replicas: replicas,
+            max_age: policy.audit_max_age,
             duplicate_window: DUPLICATE_WINDOW,
             ..Default::default()
         },
@@ -214,6 +300,7 @@ async fn ensure_one(js: &Context, wanted: Config) -> Result<()> {
             let mut updated = current.clone();
             updated.subjects = wanted.subjects;
             updated.retention = wanted.retention;
+            updated.num_replicas = wanted.num_replicas;
             updated.max_age = wanted.max_age;
             updated.duplicate_window = wanted.duplicate_window;
             js.update_stream(updated)
@@ -235,6 +322,7 @@ async fn ensure_one(js: &Context, wanted: Config) -> Result<()> {
 fn owned_settings_match(current: &Config, wanted: &Config) -> bool {
     current.subjects == wanted.subjects
         && current.retention == wanted.retention
+        && current.num_replicas == wanted.num_replicas
         && current.max_age == wanted.max_age
         && current.duplicate_window == wanted.duplicate_window
 }
@@ -320,7 +408,7 @@ mod tests {
         for name in ["alpha", "beta"] {
             let org = OrgName::new(name).expect("org");
             let live = format!("daimyo.{org}.live.>");
-            for config in stream_configs(&org) {
+            for config in stream_configs(&org, &StreamPolicy::default()) {
                 for subject in &config.subjects {
                     assert!(
                         !subjects_overlap(subject, &live),

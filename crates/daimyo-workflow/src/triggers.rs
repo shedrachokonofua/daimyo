@@ -188,7 +188,8 @@ impl TriggerConsumer {
     /// they published is reached.
     pub async fn poll_org(&self, org: &OrgName) -> Result<usize, crate::error::TriggerError> {
         let js = self.nats.for_org(org);
-        daimyo_events::ensure_streams(js, org)
+        self.nats
+            .ensure_streams(org)
             .await
             .map_err(|err| crate::error::TriggerError::Messaging(err.to_string()))?;
         let mut handled = 0;

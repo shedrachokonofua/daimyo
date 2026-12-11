@@ -97,7 +97,7 @@ pub async fn receive_webhook(
         data,
     );
     let js = state.nats.for_org(&path.org);
-    if let Err(err) = daimyo_events::ensure_streams(js, &path.org).await {
+    if let Err(err) = state.nats.ensure_streams(&path.org).await {
         return crate::problem_response(unavailable(format!(
             "the trigger stream is unavailable: {err}"
         )));

@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::error::{Error, Result};
-use crate::nats::{NatsRouter, ensure_streams, stream_name};
+use crate::nats::{NatsRouter, stream_name};
 
 /// Replay page size.
 const PAGE: i64 = 100;
@@ -296,7 +296,7 @@ async fn open_tail(
     })?;
     let filter = format!("daimyo.{org}.tasks.{project}.{agent}.{task}.>");
     let js = nats.for_org(org);
-    ensure_streams(js, org).await?;
+    nats.ensure_streams(org).await?;
     let stream = js
         .get_stream(stream_name(org, "TASKS"))
         .await
@@ -362,7 +362,7 @@ async fn drive_workflow(
     tx: tokio::sync::mpsc::Sender<Result<(u64, CloudEvent)>>,
 ) -> Result<()> {
     let js = nats.for_org(&org);
-    ensure_streams(js, &org).await?;
+    nats.ensure_streams(&org).await?;
     let stream = js
         .get_stream(stream_name(&org, "WORKFLOWS"))
         .await
