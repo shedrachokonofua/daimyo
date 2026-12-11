@@ -137,11 +137,13 @@ async fn require_canary(
     }
 }
 
-/// The fake model: canned OpenAI-compatible responses.
+/// The fake model: canned OpenAI- and Anthropic-compatible responses.
 fn model_router() -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/messages/count_tokens", post(count_tokens))
 }
 
 /// The Daimyo API subset an agent may call: task creation and artifacts. Child
@@ -171,12 +173,25 @@ async fn models() -> Json<Value> {
     }))
 }
 
-/// The canned chat completion.
+/// The canned reply both protocols return.
+const FAKE_MODEL_REPLY: &str = "Daimyo conformance fake model reply.";
+
+/// The canned chat completion, streamed or not.
 async fn chat_completions(Json(body): Json<Value>) -> Response {
     if !body.is_object() {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": {"message": "request body must be a JSON object"}})),
+        )
+            .into_response();
+    }
+    if body.get("stream").and_then(Value::as_bool) == Some(true) {
+        return (
+            [
+                (header::CONTENT_TYPE, "text/event-stream"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            openai_sse(),
         )
             .into_response();
     }
@@ -187,12 +202,137 @@ async fn chat_completions(Json(body): Json<Value>) -> Response {
         "model": "daimyo-fake-model",
         "choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": "Daimyo conformance fake model reply."},
+            "message": {"role": "assistant", "content": FAKE_MODEL_REPLY},
             "finish_reason": "stop",
         }],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
     }))
     .into_response()
+}
+
+/// The OpenAI Chat Completions SSE chunks Strands / OpenAI-streaming harnesses
+/// read from `/v1/chat/completions` when `stream: true`.
+fn openai_sse() -> String {
+    let chunk = |delta: Value, finish_reason: Value, usage: Option<Value>| {
+        let mut obj = json!({
+            "id": "chatcmpl-fake",
+            "object": "chat.completion.chunk",
+            "created": 1_700_000_000_u64,
+            "model": "daimyo-fake-model",
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish_reason,
+            }],
+        });
+        if let Some(u) = usage {
+            obj["usage"] = u;
+        }
+        format!("data: {obj}\n\n")
+    };
+    format!(
+        "{}{}{}data: [DONE]\n\n",
+        chunk(
+            json!({"role": "assistant", "content": ""}),
+            Value::Null,
+            None
+        ),
+        chunk(json!({"content": FAKE_MODEL_REPLY}), Value::Null, None),
+        chunk(
+            json!({}),
+            json!("stop"),
+            Some(json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2})),
+        ),
+    )
+}
+
+/// The canned Anthropic message, streamed or not.
+async fn anthropic_messages(Json(body): Json<Value>) -> Response {
+    if !body.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "request body must be a JSON object"}})),
+        )
+            .into_response();
+    }
+    if body.get("stream").and_then(Value::as_bool) != Some(true) {
+        return Json(json!({
+            "id": "msg_fake",
+            "type": "message",
+            "role": "assistant",
+            "model": "daimyo-fake-model",
+            "content": [{"type": "text", "text": FAKE_MODEL_REPLY}],
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }))
+        .into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        anthropic_sse(),
+    )
+        .into_response()
+}
+
+/// The events Claude Code reads from `/v1/messages`; one text block, no tools,
+/// so a harness turn ends after the model's answer.
+fn anthropic_sse() -> String {
+    let events = [
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_fake",
+                "type": "message",
+                "role": "assistant",
+                "model": "daimyo-fake-model",
+                "content": [],
+                "stop_reason": null,
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 0},
+            },
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "text", "text": ""},
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "text_delta", "text": FAKE_MODEL_REPLY},
+        }),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn", "stop_sequence": null},
+            "usage": {"output_tokens": 1},
+        }),
+        json!({"type": "message_stop"}),
+    ];
+    events.iter().fold(String::new(), |mut body, event| {
+        body.push_str("event: ");
+        body.push_str(event["type"].as_str().expect("events have a type"));
+        body.push_str("\ndata: ");
+        body.push_str(&event.to_string());
+        body.push_str("\n\n");
+        body
+    })
+}
+
+/// The canned token count.
+async fn count_tokens(Json(body): Json<Value>) -> Response {
+    if !body.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "request body must be a JSON object"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"input_tokens": 1})).into_response()
 }
 
 /// What the fake API remembers across calls.
@@ -424,6 +564,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(completion["object"], "chat.completion");
+        let streamed = http
+            .post(format!("{base_model}/v1/chat/completions"))
+            .bearer_auth("agent-supplied")
+            .json(&json!({"model": "daimyo-fake-model", "messages": [], "stream": true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            streamed
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream"),
+        );
+        let sse_body = streamed.text().await.unwrap();
+        assert!(sse_body.contains(FAKE_MODEL_REPLY));
+        assert!(sse_body.contains("data: [DONE]"));
+        let anthropic = http
+            .post(format!("{base_model}/v1/messages"))
+            .bearer_auth("agent-supplied")
+            .json(&json!({"model": "daimyo-fake-model", "messages": [], "stream": true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(
+            anthropic
+                .text()
+                .await
+                .unwrap()
+                .contains("event: message_stop")
+        );
         let task: Value = http
             .post(format!(
                 "{base_api}/v1/orgs/o/projects/p/agents/a/operations/say/tasks"
