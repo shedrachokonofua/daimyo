@@ -64,6 +64,10 @@ pub struct GrantsFile {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub session_alarms: bool,
+    /// Organization name the workload belongs to (used by built-in org-scoped
+    /// API tools such as sandbox creation). Absent on older grants files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
     /// SandboxClass names the workload may create sandboxes from (WS-9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandboxes: Vec<String>,
@@ -83,8 +87,15 @@ impl GrantsFile {
             memory: None,
             swarm: None,
             session_alarms: false,
+            org: None,
             sandboxes: Vec::new(),
         }
+    }
+
+    /// Sets the organization name for this workload.
+    pub fn with_org(mut self, org: impl Into<String>) -> Self {
+        self.org = Some(org.into());
+        self
     }
 
     /// Sets the SandboxClass names permitted for this workload (WS-9).

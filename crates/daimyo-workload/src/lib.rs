@@ -14,4 +14,5 @@ pub mod alarms;
 pub mod api;
 pub mod ask;
 pub mod memory;
+pub mod sandbox;
 pub mod swarm;

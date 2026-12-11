@@ -297,6 +297,7 @@ fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpToo
         calls: vec![],
         swarm: None,
         session_alarms: false,
+        org: None,
         sandboxes: Vec::new(),
     }
 }

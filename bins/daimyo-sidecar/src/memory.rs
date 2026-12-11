@@ -401,6 +401,7 @@ async fn answer(grants: &GrantsFile, ask: &AskState, message: &Value) -> Option<
                     grants.memory.as_ref(),
                     grants.swarm.is_some(),
                     grants.session_alarms && grants.workload.session().is_some(),
+                    &grants.sandboxes,
                 )
             }),
         )),
@@ -430,7 +431,12 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn tools(memory: Option<&MemorySync>, in_swarm: bool, session_alarms: bool) -> Vec<Value> {
+fn tools(
+    memory: Option<&MemorySync>,
+    in_swarm: bool,
+    session_alarms: bool,
+    sandboxes: &[String],
+) -> Vec<Value> {
     let mut tools = Vec::new();
     if !stores(memory).is_empty() {
         tools.push(memory_search_tool());
@@ -444,6 +450,9 @@ fn tools(memory: Option<&MemorySync>, in_swarm: bool, session_alarms: bool) -> V
     }
     if session_alarms {
         tools.extend(daimyo_workload::alarms::tools());
+    }
+    if !sandboxes.is_empty() {
+        tools.extend(daimyo_workload::sandbox::tools(sandboxes));
     }
     tools.push(crate::ask::tool());
     tools
@@ -506,6 +515,33 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
             http_client(),
             &ApiEndpoint::Loopback,
             session_id,
+            name,
+            params.get("arguments"),
+        )
+        .await
+        {
+            Ok(text) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+            ),
+            Err(error) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+            ),
+        };
+    }
+    if daimyo_workload::sandbox::is_sandbox_tool(name) {
+        if grants.sandboxes.is_empty() {
+            return error_reply(
+                id,
+                METHOD_NOT_FOUND,
+                format!("'{name}' is not granted to this workload"),
+            );
+        }
+        return match daimyo_workload::sandbox::call(
+            daimyo_workload::sandbox::sandbox_http_client(),
+            &ApiEndpoint::Loopback,
+            grants,
             name,
             params.get("arguments"),
         )

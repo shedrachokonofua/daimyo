@@ -31,4 +31,5 @@ pub mod pool;
 pub mod result_enrich;
 pub mod run;
 pub mod s3;
+pub mod sandbox;
 pub mod swarm;

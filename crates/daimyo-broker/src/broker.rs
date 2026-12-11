@@ -387,7 +387,8 @@ impl Broker {
             Ok(issued) => {
                 let assembled = async {
                     let policies = self.tool_policies_from_meta(&meta, context, &issued)?;
-                    let mut file = GrantsFile::new(context.workload.clone(), issued);
+                    let mut file = GrantsFile::new(context.workload.clone(), issued)
+                        .with_org(context.org.as_str());
                     file.agent_call_limits = self.cfg.agent_call_limits;
                     let declared_calls = revision_calls(meta.rev_row.as_ref(), context);
                     if !declared_calls.is_empty() {
