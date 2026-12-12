@@ -9313,7 +9313,7 @@ async fn session_turns_publish_live_deltas_and_skip_storing_them() {
             url: std::env::var("DAIMYO_TEST_NATS_URL")
                 .unwrap_or_else(|_| "nats://localhost:4222".to_owned()),
             auth: daimyo_events::NatsAuth::None,
-            tls: Default::default(),
+            tls: daimyo_events::NatsTls::from_test_env(),
         },
         orgs: Default::default(),
         streams: Default::default(),

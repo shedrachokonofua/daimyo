@@ -385,7 +385,7 @@ impl Fixture {
             default: NatsConn {
                 url: nats_url(),
                 auth: daimyo_events::NatsAuth::None,
-                tls: Default::default(),
+                tls: daimyo_events::NatsTls::from_test_env(),
             },
             orgs: Default::default(),
             streams: Default::default(),
@@ -2809,7 +2809,7 @@ async fn a_scrape_refreshes_the_sandbox_approval_and_trigger_gauges() {
         default: NatsConn {
             url: nats_url(),
             auth: daimyo_events::NatsAuth::None,
-            tls: Default::default(),
+            tls: daimyo_events::NatsTls::from_test_env(),
         },
         orgs: Default::default(),
         streams: Default::default(),

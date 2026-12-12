@@ -29,7 +29,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STATE="${DAIMYO_DEV_STATE:-$HOME/.local/share/daimyo-dev}"
 NS=daimyo-dev
 PG_HOST="daimyo-dev-pg.${NS}.svc.cluster.local"
-NATS_HOST="daimyo-dev-nats.${NS}.svc.cluster.local"
+NATS_CLUSTER_URL="tls://aether-nats.events.svc.cluster.local:4222"
+NATS_TLS_SECRET="daimyo-dev-nats-tls"
 S3_HOST="daimyo-dev-s3.${NS}.svc.cluster.local"
 # PostgreSQL comes from this repo's flake, which adds pgvector to it.
 PKGS=("$ROOT#postgres" nixpkgs#nats-server nixpkgs#seaweedfs)
@@ -81,8 +82,11 @@ cluster_up() {
   rm -f "$ROOT/deploy/dev/k8s/.init.sql"
   kubectl apply -k "$ROOT/deploy/dev/k8s" -n "$NS"
   kubectl rollout status statefulset/daimyo-dev-pg -n "$NS" --timeout=300s
-  kubectl rollout status statefulset/daimyo-dev-nats -n "$NS" --timeout=180s
   kubectl rollout status statefulset/daimyo-dev-s3 -n "$NS" --timeout=180s
+  kubectl get secret -n "$NS" "$NATS_TLS_SECRET" >/dev/null || {
+    echo "missing $NATS_TLS_SECRET Secret in $NS (provisioned by aether daimyo_dev.tf)" >&2
+    return 1
+  }
   kubectl delete job -n "$NS" daimyo-dev-s3-init --ignore-not-found
   kubectl apply -k "$ROOT/deploy/dev/k8s" -n "$NS"
   kubectl wait -n "$NS" --for=condition=complete job/daimyo-dev-s3-init --timeout=180s
@@ -156,7 +160,8 @@ down() {
 status() {
   if cluster_mode; then
     printf 'mode     cluster\n'
-    kubectl get pods -n "$NS" -l 'app in (daimyo-dev-pg,daimyo-dev-nats,daimyo-dev-s3)' --no-headers 2>/dev/null ||
+    printf 'nats     shared (%s)\n' "$NATS_CLUSTER_URL"
+    kubectl get pods -n "$NS" -l 'app in (daimyo-dev-pg,daimyo-dev-s3)' --no-headers 2>/dev/null ||
       echo "no dev pods in $NS"
     return
   fi
@@ -178,10 +183,23 @@ env_vars() {
       echo "the dev bucket daimyo-dev could not be created at ${S3_HOST}; run scripts/dev-native.sh up" >&2
       return 1
     fi
+    local tls_dir="$STATE/nats-tls"
+    mkdir -p "$tls_dir"
+    chmod 700 "$tls_dir"
+    if ! kubectl get secret -n "$NS" "$NATS_TLS_SECRET" >/dev/null 2>&1; then
+      echo "$NATS_TLS_SECRET Secret is missing in $NS (provisioned by aether daimyo_dev.tf)" >&2
+      return 1
+    fi
+    kubectl get secret -n "$NS" "$NATS_TLS_SECRET" -o jsonpath='{.data.ca\.crt}' | base64 -d >"$tls_dir/ca.crt"
+    kubectl get secret -n "$NS" "$NATS_TLS_SECRET" -o jsonpath='{.data.tls\.crt}' | base64 -d >"$tls_dir/tls.crt"
+    (umask 077; kubectl get secret -n "$NS" "$NATS_TLS_SECRET" -o jsonpath='{.data.tls\.key}' | base64 -d >"$tls_dir/tls.key")
     cat <<EOF
 export DAIMYO_TEST_DATABASE_URL=postgres://daimyo:daimyo@${PG_HOST}:5432/daimyo
 export DATABASE_URL=postgres://daimyo:daimyo@${PG_HOST}:5432/daimyo
-export DAIMYO_TEST_NATS_URL=nats://${NATS_HOST}:4222
+export DAIMYO_TEST_NATS_URL=${NATS_CLUSTER_URL}
+export DAIMYO_TEST_NATS_CA_FILE=${tls_dir}/ca.crt
+export DAIMYO_TEST_NATS_CLIENT_CERT_FILE=${tls_dir}/tls.crt
+export DAIMYO_TEST_NATS_CLIENT_KEY_FILE=${tls_dir}/tls.key
 export DAIMYO_TEST_S3_URL=http://${S3_HOST}:9000
 export AWS_ACCESS_KEY_ID=${key}
 export AWS_SECRET_ACCESS_KEY=${secret}

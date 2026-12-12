@@ -21,7 +21,29 @@ async fn committed_wakes_cross_nats_and_rolled_back_ones_do_not() {
     let url = create_test_database(&base).await.expect("test database");
     Store::migrate(&url).await.expect("migrate");
     let store = Store::connect(&url, &url).await.expect("store");
-    let client = async_nats::connect(&nats_url).await.expect("nats connects");
+    let client = {
+        let mut options = async_nats::ConnectOptions::new();
+        let env_path = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        };
+        let ca = env_path("DAIMYO_TEST_NATS_CA_FILE");
+        let cert = env_path("DAIMYO_TEST_NATS_CLIENT_CERT_FILE");
+        let key = env_path("DAIMYO_TEST_NATS_CLIENT_KEY_FILE");
+        if nats_url.starts_with("tls://") || ca.is_some() || cert.is_some() || key.is_some() {
+            let _ = async_nats::rustls::crypto::aws_lc_rs::default_provider().install_default();
+            options = options.require_tls(true);
+        }
+        if let Some(ca) = ca {
+            options = options.add_root_certificates(ca);
+        }
+        if let (Some(cert), Some(key)) = (cert, key) {
+            options = options.add_client_certificate(cert, key);
+        }
+        options.connect(&nats_url).await.expect("nats connects")
+    };
     store.wake_over_nats(client.clone());
 
     // Another replica sees the wire: one message per release, payloads

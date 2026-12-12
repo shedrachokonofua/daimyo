@@ -108,7 +108,7 @@ fn nats_config() -> NatsConfig {
         default: NatsConn {
             url: nats_url(),
             auth: daimyo_events::NatsAuth::None,
-            tls: Default::default(),
+            tls: daimyo_events::NatsTls::from_test_env(),
         },
         orgs: HashMap::new(),
         streams: Default::default(),

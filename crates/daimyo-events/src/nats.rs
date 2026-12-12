@@ -57,6 +57,27 @@ pub struct NatsTls {
     pub client_key_file: Option<PathBuf>,
 }
 
+impl NatsTls {
+    /// Reads optional TLS/mTLS file paths from the dev/test environment
+    /// (`DAIMYO_TEST_NATS_CA_FILE`, `DAIMYO_TEST_NATS_CLIENT_CERT_FILE`,
+    /// `DAIMYO_TEST_NATS_CLIENT_KEY_FILE`). Unset or empty variables stay `None`,
+    /// keeping plaintext local/CI test brokers unchanged.
+    #[must_use]
+    pub fn from_test_env() -> Self {
+        let path = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            ca_file: path("DAIMYO_TEST_NATS_CA_FILE"),
+            client_cert_file: path("DAIMYO_TEST_NATS_CLIENT_CERT_FILE"),
+            client_key_file: path("DAIMYO_TEST_NATS_CLIENT_KEY_FILE"),
+        }
+    }
+}
+
 /// JetStream replication and retention settings for Daimyo's per-org streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamPolicy {
@@ -188,6 +209,14 @@ async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context
             options = options.user_and_password(user.clone(), password.to_owned());
         }
     }
+    let wants_tls = conn.url.starts_with("tls://")
+        || conn.tls.ca_file.is_some()
+        || conn.tls.client_cert_file.is_some()
+        || conn.tls.client_key_file.is_some();
+    if wants_tls {
+        let _ = async_nats::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        options = options.require_tls(true);
+    }
     if let Some(ca_file) = &conn.tls.ca_file {
         options = options.add_root_certificates(ca_file.clone());
     }
@@ -195,12 +224,6 @@ async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context
         (&conn.tls.client_cert_file, &conn.tls.client_key_file)
     {
         options = options.add_client_certificate(cert_file.clone(), key_file.clone());
-    }
-    if conn.tls.ca_file.is_some()
-        || conn.tls.client_cert_file.is_some()
-        || conn.tls.client_key_file.is_some()
-    {
-        options = options.require_tls(true);
     }
     let client = options
         .connect(&conn.url)
