@@ -22,6 +22,33 @@ stages:
   - publish
   - verify
 
+include:
+  - component: $CI_SERVER_FQDN/so/ci-templates/ci-image@1
+    inputs:
+      job_name: build:ci
+      stage: prepare
+      context: "."
+      dockerfile: deploy/ci/Dockerfile
+      input_paths: deploy/ci
+      rules:
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes:
+            - deploy/ci/**
+  - component: $CI_SERVER_FQDN/so/ci-templates/oci-promote@1
+    inputs:
+      job_name: tag-unchanged
+      stage: publish
+      mode: tag-unchanged
+      source_tag: main
+      images: "daimyo-server daimyo-sidecar daimyoctl daimyo-molecule daimyo-nix echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-strands daimyo-harness-workflow-runner"
+      rules:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
+    inputs:
+      charts: deploy/helm/daimyo
+      check_stage: check
+      publish_stage: publish
+
 variables:
   SQLX_OFFLINE: "true"
   CARGO_TERM_COLOR: "always"
@@ -69,7 +96,7 @@ default:
 
 .buildkit:
   image:
-    name: docker.io/moby/buildkit:v0.35.1-rootless@sha256:7d02292556e66feea6d2d89b7ec143503b57e4f59a4efc6b7ece8547e4d3e5be
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.0@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
     entrypoint: [""]
   cache: []
   before_script:
@@ -149,41 +176,15 @@ default:
         --export-cache "type=registry,ref=${IMAGE}:buildcache,mode=max" \
         --output "type=image,\"name=${NAMES}\",push=true"
 
-# The CI image publishes :latest from any pipeline that changes its inputs,
-# so a pipeline's check/test jobs run on the image its own change produced.
-# Tag pipelines reuse the :latest that main built (tags are cut from green
-# main, which always builds the image first when deploy/ci changed).
-.ci-image:
-  extends: .buildkit
-  stage: prepare
-  script:
-    - |
-      set -eu
-      DOCKERFILE_DIR="$(dirname "$DOCKERFILE")"
-      DOCKERFILE_NAME="$(basename "$DOCKERFILE")"
-      buildctl --addr "$BUILDKIT_HOST" \
-        --tlscacert "$BUILDKIT_TLS_CA_CERT" \
-        --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
-        --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
-        build \
-        --frontend dockerfile.v0 \
-        --local context=. \
-        --local "dockerfile=${DOCKERFILE_DIR}" \
-        --opt "filename=${DOCKERFILE_NAME}" \
-        --opt platform=linux/amd64 \
-        --import-cache "type=registry,ref=${IMAGE}:buildcache" \
-        --export-cache "type=registry,ref=${IMAGE}:buildcache,mode=max" \
-        --output "type=image,name=${IMAGE}:latest,push=true"
+# build:ci is provided by so/ci-templates/ci-image@1 above.
+# helm-test already covers deploy/helm/daimyo render invariants; disable duplicate chart:check.
+chart:check:
   rules:
-    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes:
-        - deploy/ci/**
+    - when: never
 
-build:ci:
-  extends: .ci-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/ci
-    DOCKERFILE: deploy/ci/Dockerfile
+# Wait for the whole images stage before tagging unchanged images as $CI_COMMIT_SHA.
+tag-unchanged:
+  needs: null
 
 # Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
 # pipeline whose dependencies did not change reuses the previous compile.
@@ -302,7 +303,7 @@ build:
 helm-test:
   stage: check
   image:
-    name: docker.io/alpine/helm:4.3.0
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.0@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
     entrypoint: [""]
   script:
     - sh deploy/helm/storage-secret-test.sh
@@ -680,47 +681,4 @@ build:daimyo-nix:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [deploy/images/nix/**/*] }
 
-# Every image not rebuilt in this pipeline gets this commit's SHA tag,
-# pointing at its current :main (registry-side, no pull/push of layers).
-# Runs only when every image build in the pipeline succeeded.
-tag-unchanged:
-  stage: publish
-  image:
-    name: quay.io/skopeo/stable:v1.25.1-immutable@sha256:497c4983a5dd1bfb85d953edabb534f6d34ddee7db19871d45a3f8eff0173281
-    entrypoint: [""]
-  interruptible: false
-  cache: []
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  script:
-    - echo "$CI_REGISTRY_PASSWORD" | skopeo login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - |
-      for n in daimyo-server daimyo-sidecar daimyoctl daimyo-molecule daimyo-nix echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-strands daimyo-harness-workflow-runner; do
-        ref="$CI_REGISTRY_IMAGE/$n"
-        if skopeo inspect --raw "docker://$ref:$CI_COMMIT_SHA" >/dev/null 2>&1; then
-          echo "$n: built in this pipeline"
-        elif skopeo inspect --raw "docker://$ref:main" >/dev/null 2>&1; then
-          skopeo copy --all "docker://$ref:main" "docker://$ref:$CI_COMMIT_SHA" && echo "$n: tagged :main as $CI_COMMIT_SHA"
-        else
-          echo "$n: no :main yet, skipped"
-        fi
-      done
-
-# Publish the Daimyo Helm chart as an OCI artifact pinned to the main commit SHA
-# so aether k8s-apps can pull it remotely without a local sibling checkout.
-chart-publish:
-  stage: publish
-  image:
-    name: docker.io/alpine/helm:4.3.0
-    entrypoint: [""]
-  needs: []
-  cache: []
-  rules:
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  script:
-    - helm lint deploy/helm/daimyo
-    - export CHART_VERSION="0.1.0-g${CI_COMMIT_SHA}"
-    - printf "%s" "$CI_REGISTRY_PASSWORD" | helm registry login "$CI_REGISTRY" --username "$CI_REGISTRY_USER" --password-stdin
-    - mkdir -p chart-dist
-    - helm package deploy/helm/daimyo --destination chart-dist --version "$CHART_VERSION" --app-version "$CI_COMMIT_SHA"
-    - helm push "chart-dist/daimyo-${CHART_VERSION}.tgz" "oci://${CI_REGISTRY_IMAGE}/charts"
+# tag-unchanged (oci-promote@1) and chart:publish (helm-chart@1) are included above.
