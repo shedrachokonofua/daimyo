@@ -1319,6 +1319,86 @@ async fn a_turn_whose_tool_result_carries_content_blocks_succeeds_with_its_full_
     assert_eq!(tool_result["result"][1]["mimeType"], json!("image/png"));
 }
 
+#[tokio::test]
+async fn monthly_budget_checks_new_session_turns_but_allows_replays() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(3600), 3).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let session = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .unwrap();
+    send(&sessions, &harness, &session.id, 1).await;
+
+    // The pinned revision projects $5 per turn. The org now has only $4.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let mut spec = daimyo_store::orgs::get(&mut conn, ORG)
+        .await
+        .unwrap()
+        .unwrap()
+        .spec;
+    spec["budget"] = json!({"monthlyUsd": 4.0});
+    daimyo_store::orgs::upsert(&mut conn, ORG, &spec, 2)
+        .await
+        .unwrap();
+    send(&sessions, &harness, &session.id, 1).await;
+    let error = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 2}))))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(error.extra["scope"], "org");
+    assert_eq!(error.extra["remainingUsd"], 4.0);
+
+    // Project limits take precedence even for deliveries to an existing session.
+    daimyo_store::projects::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        &json!({"budget":{"monthlyUsd": 2.0}}),
+        2,
+    )
+    .await
+    .unwrap();
+    let mut job = seeded_background_job(
+        &session.id,
+        "gen",
+        "native",
+        "origin",
+        daimyo_types::jobs::JobState::Succeeded,
+    );
+    job.id = "job-1".into();
+    for (trigger, input) in [
+        (daimyo_types::task::TriggerKind::Api, json!({"n": 2})),
+        (
+            daimyo_types::task::TriggerKind::Job,
+            json!({"jobIds":["job-1"], "deliveries":[{"id":"delivery-1","job":job}]}),
+        ),
+    ] {
+        let error = sessions
+            .send(
+                &principal,
+                &session.id,
+                &SendMessage {
+                    input,
+                    interrupt: false,
+                    steer: None,
+                    idempotency_key: "turn-2".to_owned(),
+                    trigger,
+                    files: Vec::new(),
+                    outcome: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ProblemKind::BudgetExceeded);
+        assert_eq!(error.status(), 402);
+        assert_eq!(error.extra["scope"], "project");
+        assert_eq!(error.extra["remainingUsd"], 2.0);
+    }
+    assert_eq!(harness.turns(&session.id).await.len(), 1);
+}
+
 /// The one rejection eviction cannot help: the org's only hot session is
 /// mid-message, so there is no idle victim and the create is rejected
 /// exactly as before. (The all-idle case evicts instead — see

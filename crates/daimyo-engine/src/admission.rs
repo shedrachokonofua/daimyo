@@ -434,7 +434,7 @@ impl Admission {
         // 6. Budget: the projected spend must fit the project and org monthly
         // remainder (Q3, §8.2 step 6).
         if let Some((scope, remaining_usd)) =
-            budget_exceeded(&mut tx, req, &compiled, &req.operation).await?
+            budget_exceeded(&mut tx, &req.org, &req.project, &compiled).await?
         {
             insert_task(
                 &mut tx,
@@ -478,10 +478,7 @@ impl Admission {
             {
                 hook.on_task_terminal(task.as_str()).await;
             }
-            return Err(Problem::new(ProblemKind::BudgetExceeded)
-                .with_detail(message)
-                .with_extra("scope", json!(scope))
-                .with_extra("remainingUsd", json!(remaining_usd)));
+            return Err(budget_problem(&scope, remaining_usd));
         }
 
         // Admitted: the row is inserted `pending` and moved to `admitted` in
@@ -1637,25 +1634,24 @@ fn agent_quota_of(spec: &Value) -> Result<Option<u32>, Problem> {
 /// The projection is the sum of the task's model-grant `budgetUsd`; a task with
 /// no model budget spends nothing and is always admitted. The project scope
 /// is checked before the org scope, so the tighter remainder reports first.
-async fn budget_exceeded(
+pub(crate) async fn budget_exceeded(
     conn: &mut PgConnection,
-    req: &CreateTask,
+    org: &OrgName,
+    project: &ProjectName,
     revision: &CompiledRevision,
-    operation: &OperationName,
 ) -> Result<Option<(String, f64)>, Problem> {
-    let _ = operation;
     let projected = projected_spend(revision);
     if projected <= 0.0 {
         return Ok(None);
     }
     let month = current_month();
 
-    if let Some(project_row) = projects::get(conn, req.org.as_str(), req.project.as_str())
+    if let Some(project_row) = projects::get(conn, org.as_str(), project.as_str())
         .await
         .map_err(unavailable)?
         && let Some(monthly) = project_budget_of(&project_row.spec)?
     {
-        let spent = ledger::month_total(conn, &req.org, Some(&req.project), month)
+        let spent = ledger::month_total(conn, org, Some(project), month)
             .await
             .map_err(unavailable)?;
         let remaining = monthly - decimal_to_f64(spent);
@@ -1664,14 +1660,14 @@ async fn budget_exceeded(
         }
     }
 
-    let org_monthly = orgs::get(conn, req.org.as_str())
+    let org_monthly = orgs::get(conn, org.as_str())
         .await
         .map_err(unavailable)?
         .map(|row| org_budget_of(&row.spec))
         .transpose()?
         .flatten();
     if let Some(monthly) = org_monthly {
-        let spent = ledger::month_total(conn, &req.org, None, month)
+        let spent = ledger::month_total(conn, org, None, month)
             .await
             .map_err(unavailable)?;
         let remaining = monthly - decimal_to_f64(spent);
@@ -1681,6 +1677,15 @@ async fn budget_exceeded(
     }
 
     Ok(None)
+}
+
+pub(crate) fn budget_problem(scope: &str, remaining_usd: f64) -> Problem {
+    Problem::new(ProblemKind::BudgetExceeded)
+        .with_detail(format!(
+            "the {scope} budget remainder is {remaining_usd} USD"
+        ))
+        .with_extra("scope", json!(scope))
+        .with_extra("remainingUsd", json!(remaining_usd))
 }
 
 /// The task's projected spend: the sum of its model-grant `budgetUsd` (Q3).

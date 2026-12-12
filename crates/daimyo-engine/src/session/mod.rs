@@ -2115,6 +2115,20 @@ async fn queue_turn_inner(
     if row.state.is_terminal() {
         return Err(closed(&session));
     }
+    let revision = parse::<RevisionId>("revision", &row.revision)?;
+    let compiled = load_revision(conn, &org, &agent, &revision).await?;
+    let operation_spec = require_operation(&compiled, &operation, &revision)?;
+    validate_turn_input(input, trigger, &operation_spec.input_schema, &operation)?;
+
+    // Replaying an existing task costs nothing. Check new turns (including
+    // job deliveries) before warming a cold session or reserving swarm spend.
+    if let Some((scope, remaining)) =
+        admission::budget_exceeded(conn, &org, &project, &compiled).await?
+    {
+        deps.metrics.observe_rejection("budget");
+        return Err(admission::budget_problem(&scope, remaining));
+    }
+
     // Interrupt/close lock the session before its turn. Match that order even
     // when the sender is this session's running turn; retain both through commit.
     let workload_parent = match preadmitted {
@@ -2138,11 +2152,6 @@ async fn queue_turn_inner(
         }
     }
     sessions::touch(conn, &session).await.map_err(unavailable)?;
-
-    let revision = parse::<RevisionId>("revision", &row.revision)?;
-    let compiled = load_revision(conn, &org, &agent, &revision).await?;
-    let operation_spec = require_operation(&compiled, &operation, &revision)?;
-    validate_turn_input(input, trigger, &operation_spec.input_schema, &operation)?;
 
     // The turn's inputs are checked here, exactly as a task's are at
     // admission: an unreadable or missing object queues no turn (§11c.2).
