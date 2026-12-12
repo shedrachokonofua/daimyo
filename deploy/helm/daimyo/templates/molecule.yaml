@@ -233,7 +233,7 @@ spec:
     - metadata:
         name: runs
         labels:
-          {{- include "daimyo.labels" . | nindent 10 }}
+          {{- include "daimyo.selectorLabels" . | nindent 10 }}
           app.kubernetes.io/component: molecule
       spec:
         accessModes:
