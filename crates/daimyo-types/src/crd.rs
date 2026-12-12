@@ -937,6 +937,9 @@ pub struct HttpGrant {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct McpGrant {
+    /// Allow the harness to start if this server cannot be discovered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     /// Upstream Streamable HTTP URL of the MCP server.
     pub url: Url,
     /// How the sidecar authenticates to the server; absent for a server
@@ -1728,6 +1731,9 @@ pub struct HarnessTools {
     /// Web fetch and web search.
     #[serde(default)]
     pub web: HarnessTool,
+    /// Set false to disable the built-in ask_user tool.
+    #[serde(default, rename = "askUser", skip_serializing_if = "Option::is_none")]
+    pub ask_user: Option<bool>,
 }
 
 impl HarnessTools {
@@ -3248,6 +3254,7 @@ spec:
                 bash: HarnessTool::Toggle(true),
                 files: HarnessTool::Toggle(true),
                 web: HarnessTool::Toggle(true),
+                ..HarnessTools::default()
             }
         );
         assert_eq!(

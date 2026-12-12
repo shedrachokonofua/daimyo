@@ -560,6 +560,17 @@ fn document(
         "tools": serde_json::to_value(&harness.tools).expect("harness tools serialize"),
         "operations": rendered_operations,
     });
+    // Derive dependencies from the pinned grants. No user-maintained list,
+    // and no assumptions about which individual tools a turn will use.
+    let required: Vec<_> = agent
+        .grants
+        .iter()
+        .filter(|grant| grant.mcp.as_ref().is_some_and(|mcp| !mcp.optional))
+        .map(|grant| &grant.name)
+        .collect();
+    if !required.is_empty() {
+        document["requiredMcpServers"] = json!(required);
+    }
     if let Some(sessions) = agent
         .sessions
         .as_ref()

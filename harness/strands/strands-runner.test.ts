@@ -93,6 +93,7 @@ function makeAgent(
     maxTurns?: number;
     tools?: Record<string, unknown>;
     skills?: Record<string, Record<string, string>>;
+    requiredMcpServers?: string[];
     mcpServers?: Array<{ name: string; url: string }>;
     permission?: { url: string; waitMs?: number };
     structuredSchema?: Record<string, unknown>;
@@ -117,6 +118,7 @@ function makeAgent(
       harness: {
         kind: "strands",
         model: "moira/strong",
+        requiredMcpServers: opts.requiredMcpServers,
         systemPrompt: opts.systemPrompt ?? "You are Orion.",
         ...(opts.systemPromptMode ? { systemPromptMode: opts.systemPromptMode } : {}),
         ...(opts.timezone ? { timezone: opts.timezone } : {}),
@@ -188,6 +190,24 @@ describe("daimyo strands harness", () => {
     const secondCall = JSON.stringify(fake!.calls()[1]?.body["messages"]);
     expect(secondCall).toContain("GOT:");
     expect(secondCall).toContain("pong:hello");
+  }, 30_000);
+
+  test("required server failures stop the turn before the model and a later turn retries", async () => {
+    const mcp = startFakeMcp();
+    let online = false;
+    const proxy = Bun.serve({ port: 0, fetch: (req) => online ? fetch(mcp.url, req) : new Response(null, { status: 503 }) });
+    cleanups.push(() => { proxy.stop(true); mcp.stop(); });
+    const agent = makeAgent(() => ({ kind: "text", text: "Done." }), {
+      requiredMcpServers: ["home"],
+      mcpServers: [{ name: "home", url: `http://127.0.0.1:${proxy.port}/mcp` }],
+    });
+    const first = await runTask(agent, "ask", { prompt: "Start" });
+    expect(first.state).toBe("failed");
+    expect(first.terminal).toMatchObject({ message: "Required MCP server unavailable: home" });
+    expect(fake!.calls()).toHaveLength(0);
+    online = true;
+    expect((await runTask(agent, "ask", { prompt: "Retry" })).state).toBe("completed");
+    expect(mcp.calls()).toHaveLength(0);
   }, 30_000);
 
   test("accepted ask_user ends the turn blocked with awaiting_input", async () => {

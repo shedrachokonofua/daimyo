@@ -384,6 +384,9 @@ spec:
                             type: object
                           nullable: true
                           type: array
+                        optional:
+                          description: Allow the harness to start if this server cannot be discovered.
+                          type: boolean
                         tools:
                           description: |-
                             The grant's tool entries (§9.1, §9.4): its allowlist, each entry a

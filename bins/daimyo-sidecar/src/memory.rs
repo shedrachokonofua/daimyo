@@ -402,6 +402,7 @@ async fn answer(grants: &GrantsFile, ask: &AskState, message: &Value) -> Option<
                     grants.swarm.is_some(),
                     grants.session_alarms && grants.workload.session().is_some(),
                     &grants.sandboxes,
+                    grants.ask_user != Some(false),
                 )
             }),
         )),
@@ -436,6 +437,7 @@ fn tools(
     in_swarm: bool,
     session_alarms: bool,
     sandboxes: &[String],
+    ask_user: bool,
 ) -> Vec<Value> {
     let mut tools = Vec::new();
     if !stores(memory).is_empty() {
@@ -454,13 +456,15 @@ fn tools(
     if !sandboxes.is_empty() {
         tools.extend(daimyo_workload::sandbox::tools(sandboxes));
     }
-    tools.push(crate::ask::tool());
+    if ask_user {
+        tools.push(crate::ask::tool());
+    }
     tools
 }
 
 async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    if name == crate::ask::TOOL {
+    if name == crate::ask::TOOL && grants.ask_user != Some(false) {
         return match crate::ask::call(ask, &grants.workload, params.get("arguments")).await {
             Ok((text, is_error)) => ok_reply(
                 id,

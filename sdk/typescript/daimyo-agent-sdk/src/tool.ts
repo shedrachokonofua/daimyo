@@ -29,21 +29,18 @@
 
 import { mkdir, readFile, stat } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { Mcp, type Json, type Server, type Tool } from "./mcp-client.ts";
 import { MCP_SERVERS, mounts } from "./env.ts";
 
 /** A tool call's JSON body may not exceed the sidecar's 4 MiB request cap. */
 const INLINE_LIMIT = 2_500_000;
 /** Text results longer than this are written to a file, not printed. */
 const PRINT_LIMIT = 20_000;
-const PROTOCOL = "2025-06-18";
 /** The key of a file argument (spec §9.6). */
 const FILE_KEY = "$file";
 /** The argument naming where a result is saved (spec §9.6). */
 const OUT_KEY = "$out";
 
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-type Server = { name: string; url: string };
-type Tool = { name: string; description?: string; inputSchema?: Json };
 type Block = {
   type: string;
   text?: string;
@@ -76,119 +73,6 @@ function server(grant: string): Server {
     fail(`No grant named "${grant}". Grants: ${all.map((entry) => entry.name).join(", ")}`);
   }
   return found;
-}
-
-/** The JSON-RPC message answering `id`, from a JSON body or an SSE stream. */
-async function rpcReply(res: Response, id: number): Promise<Record<string, Json>> {
-  const type = res.headers.get("content-type") ?? "";
-  if (!type.includes("text/event-stream")) {
-    const body = await res.text();
-    try {
-      const parsed = JSON.parse(body) as Record<string, Json> | Record<string, Json>[];
-      const list = Array.isArray(parsed) ? parsed : [parsed];
-      const reply = list.find((entry) => entry["id"] === id) ?? list[0];
-      if (reply) return reply;
-    } catch {
-      // Reported below.
-    }
-    fail(`The server answered ${res.status} with something that is not JSON-RPC: ${body.slice(0, 300)}`);
-  }
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-    buffer += decoder.decode(chunk, { stream: true }).replace(/\r\n/g, "\n");
-    let end: number;
-    while ((end = buffer.indexOf("\n\n")) !== -1) {
-      const frame = buffer.slice(0, end);
-      buffer = buffer.slice(end + 2);
-      const data = frame
-        .split("\n")
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""))
-        .join("\n");
-      if (!data) continue;
-      try {
-        const message = JSON.parse(data) as Record<string, Json>;
-        if (message["id"] === id) return message;
-      } catch {
-        // Not a JSON-RPC frame (a keep-alive or a progress note): skip it.
-      }
-    }
-  }
-  fail(
-    "The stream ended without an answer. The result may be too large for the gateway: ask for less, or save it with --to when the tool offers that.",
-  );
-}
-
-class Mcp {
-  private session: string | null = null;
-  private next = 1;
-  constructor(
-    private readonly target: Server,
-    private readonly timeoutMs: number,
-  ) {}
-
-  private async post(body: Json, id: number | null): Promise<Record<string, Json> | null> {
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-      "mcp-protocol-version": PROTOCOL,
-    };
-    if (this.session) headers["mcp-session-id"] = this.session;
-    const text = JSON.stringify(body);
-    if (text.length > 4_000_000) {
-      fail(
-        "These arguments are over the 4 MiB limit of one tool call. A file goes by path (key=@path) on a tool that takes one; see `tool describe`.",
-      );
-    }
-    const res = await fetch(this.target.url, {
-      method: "POST",
-      headers,
-      body: text,
-      signal: this.timeoutMs > 0 ? AbortSignal.timeout(this.timeoutMs) : undefined,
-    }).catch((error: Error) => fail(`${this.target.name}: ${error.message}`));
-    const session = res.headers.get("mcp-session-id");
-    if (session) this.session = session;
-    if (id === null) {
-      await res.body?.cancel();
-      return null;
-    }
-    if (!res.ok && !(res.headers.get("content-type") ?? "").includes("json")) {
-      fail(`${this.target.name} answered ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    }
-    return rpcReply(res, id);
-  }
-
-  async request(method: string, params: Json): Promise<Json> {
-    const id = this.next++;
-    const reply = await this.post({ jsonrpc: "2.0", id, method, params }, id);
-    const error = reply?.["error"] as { code?: number; message?: string } | undefined;
-    if (error) fail(`${this.target.name}: ${error.message ?? JSON.stringify(error)}`);
-    return (reply?.["result"] ?? null) as Json;
-  }
-
-  async open(): Promise<void> {
-    await this.request("initialize", {
-      protocolVersion: PROTOCOL,
-      capabilities: {},
-      clientInfo: { name: "daimyo-tool", version: "1" },
-    });
-    await this.post({ jsonrpc: "2.0", method: "notifications/initialized" }, null);
-  }
-
-  async tools(): Promise<Tool[]> {
-    const all: Tool[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = (await this.request("tools/list", cursor ? { cursor } : {})) as {
-        tools?: Tool[];
-        nextCursor?: string;
-      };
-      all.push(...(page.tools ?? []));
-      cursor = page.nextCursor;
-    } while (cursor);
-    return all;
-  }
 }
 
 /** How the harness spells a tool name: lowercase, anything else an underscore. */
@@ -485,4 +369,4 @@ const run = commands[command ?? ""];
 if (!run) {
   fail("Usage: tool list [GRANT] | tool describe GRANT TOOL | tool call GRANT TOOL [key=value]… [--to PATH]");
 }
-await run(args);
+await run(args).catch((error: Error) => fail(error.message));

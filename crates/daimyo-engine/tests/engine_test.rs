@@ -3980,6 +3980,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                 git: None,
                 http: None,
                 mcp: Some(McpGrant {
+                    optional: false,
                     url: "http://web-mcp.example.svc:8000/mcp".parse().unwrap(),
                     auth: Some(GrantAuth::TaskToken {
                         audience: "web".to_owned(),

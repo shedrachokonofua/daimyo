@@ -25,6 +25,9 @@ use crate::workload::Workload;
 pub struct GrantsFile {
     /// The workload these grants belong to.
     pub workload: Workload,
+    /// An explicit false disables the built-in question tool in pod harnesses.
+    #[serde(default, rename = "askUser", skip_serializing_if = "Option::is_none")]
+    pub ask_user: Option<bool>,
     /// The issued grants.
     pub grants: Vec<IssuedGrant>,
     /// Resolved child-task tools declared by the pinned revision (§11a).
@@ -78,6 +81,7 @@ impl GrantsFile {
     pub fn new(workload: Workload, grants: Vec<IssuedGrant>) -> Self {
         Self {
             workload,
+            ask_user: None,
             grants,
             calls: Vec::new(),
             agent_call_limits: AgentCallLimits::default(),

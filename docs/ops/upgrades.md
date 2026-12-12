@@ -5,6 +5,25 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## MCP discovery and unattended agents
+
+Apply the Agent and Workflow CRDs in `deploy/helm/daimyo/crds/` first.
+Helm does not upgrade existing CRDs. Upgrade the server, broker, sidecar
+and runner images before applying agent charts with the new fields.
+Reconcile agents to compile new revisions. Previously compiled revisions
+without server requirements retain best-effort discovery. No database
+migration is needed.
+
+Molecule, Claude Code, omp and Strands require each granted MCP server to
+initialize and list tools by default. Set `optional: true` inside a grant's
+`mcp` block if the agent can proceed without that server. Runners can reuse
+cached catalogs or connections. Discovery does not guarantee later calls
+will succeed or require the agent to invoke any particular tool.
+
+Independently, set `harness.tools.askUser: false` to remove the built-in
+question tool from discovery and reject direct calls on every operation
+of an unattended agent. Existing agents keep their usual question behavior.
+
 ## Outbox rows deleted on publish; compressed archives (no migrations)
 
 Branch `feat/outbox-delete-zstd-archives`, 2026-12-01. SPEC-0001 §6.5,

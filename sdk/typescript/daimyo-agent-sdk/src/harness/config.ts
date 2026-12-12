@@ -26,7 +26,7 @@ export type ToolGroup = "bash" | "files" | "web";
 export type HarnessToolSetting = boolean | { policy: ToolPolicyName; when?: string };
 
 /** Built-in tool groups the agent enables; everything else stays off. */
-export type HarnessTools = Record<ToolGroup, HarnessToolSetting>;
+export type HarnessTools = Record<ToolGroup, HarnessToolSetting> & { askUser?: boolean };
 
 /** A group resolved to what the runner needs: whether the CLI gets it, and
  * the policy the sidecar's decision endpoint applies to its calls (§9.4). */
@@ -95,6 +95,8 @@ export type HarnessConfig = {
   /** omp task-agent definition name → markdown (`agents/<name>.md` of the bundle); omp only. */
   agents: Record<string, string>;
   tools: HarnessTools;
+  /** Derived from the revision's MCP grants. Absent in older bundles. */
+  requiredMcpServers?: string[];
   maxTurns?: number;
   /** Session background jobs the revision enables (§11a.9); absent is off. */
   backgroundJobs?: { enabled: true; budgetUsd: number };
@@ -192,6 +194,11 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
   if (!KINDS.includes(kind as HarnessKind)) throw new Error(`harness config: unknown kind ${JSON.stringify(kind)}`);
 
   const tools = object(harness["tools"] ?? {}, "tools");
+  const askUser = tools["askUser"];
+  if (askUser !== undefined && typeof askUser !== "boolean") throw new Error("harness config: tools.askUser must be boolean");
+  const required = harness["requiredMcpServers"] ?? [];
+  if (!Array.isArray(required)) throw new Error("harness config: requiredMcpServers must be an array");
+  const requiredMcpServers = required.map((name, index) => string(name, `requiredMcpServers[${index}]`));
   const skills: Record<string, Record<string, string>> = {};
   for (const [name, files] of Object.entries(object(harness["skills"] ?? {}, "skills"))) {
     const entries: Record<string, string> = {};
@@ -285,7 +292,9 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     defaultSkills,
     agents,
     backgroundJobs: parsedBackgroundJobs,
+    requiredMcpServers,
     tools: {
+      ...(askUser === undefined ? {} : { askUser }),
       bash: toolSetting(tools["bash"], "bash"),
       files: toolSetting(tools["files"], "files"),
       web: toolSetting(tools["web"], "web"),

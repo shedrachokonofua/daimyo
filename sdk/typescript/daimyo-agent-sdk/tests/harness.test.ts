@@ -25,6 +25,7 @@ import {
 import { parseStructured, renderPrompt } from "../src/harness/prompt.ts";
 import { createHarnessAgent } from "../src/harness/runner.ts";
 import { claudeMcpConfig } from "../src/mcp.ts";
+import { startFakeMcp } from "./fake-mcp.ts";
 import { resultOf, statusDataOf, statusOf, type Frame } from "./frames.ts";
 
 const FIXTURES = `${import.meta.dir}/../fixtures`;
@@ -54,6 +55,7 @@ const TASK = {
 };
 
 type Overrides = {
+  requiredMcpServers?: string[];
   tools?: { bash?: unknown; files?: unknown; web?: unknown };
   maxTurns?: number;
   backgroundJobs?: { enabled: boolean; budgetUsd: number };
@@ -67,6 +69,7 @@ function harnessConfig(kind: HarnessKind = "claude-code", overrides: Overrides =
   return parseHarnessConfig({
     harness: {
       kind,
+      requiredMcpServers: overrides.requiredMcpServers,
       model: "moira/strong",
       systemPrompt: overrides.systemPrompt ?? "You research topics and write cited reports.",
       ...(overrides.systemPromptMode === undefined ? {} : { systemPromptMode: overrides.systemPromptMode }),
@@ -351,6 +354,30 @@ describe("persistent session lifecycle", () => {
     ["claude-code", "claude-harness.jsonl"],
     ["omp", "pi-omp.jsonl"],
   ];
+
+  test.each(fixtures)("%s: failed required discovery stops the turn before CLI invocation", async (kind, fixture) => {
+    const agent = agentFor(`${FIXTURES}/${fixture}`, {
+      kind, requiredMcpServers: ["web"], mcpServers: [{ name: "web", url: silentEndpoint() }],
+    });
+    const outcome = await run(agent, { prompt: "Continue" });
+    expect(outcome.state).toBe("failed");
+    expect(outcome.terminal).toEqual({ message: "Required MCP server unavailable: web" });
+    expect(existsSync(record)).toBe(false);
+  });
+
+  test.each(fixtures)("%s: optional server failure and unused tools allow completion", async (kind, fixture) => {
+    const server = startFakeMcp();
+    try {
+      const agent = agentFor(`${FIXTURES}/${fixture}`, {
+        kind, requiredMcpServers: ["web"],
+        mcpServers: [{ name: "web", url: server.url }, { name: "extra", url: silentEndpoint() }],
+      });
+      expect((await run(agent, { prompt: "Continue" })).state).toBe("completed");
+      expect(server.calls()).toEqual([]);
+    } finally {
+      server.stop();
+    }
+  });
 
   test.each(fixtures)("%s: a deadline thirty days away does not expire immediately", async (kind, fixture) => {
     const agent = agentFor(`${FIXTURES}/${fixture}`, { kind });

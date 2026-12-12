@@ -48,6 +48,7 @@ import { Agent } from "../agent.ts";
 import type { TaskContext } from "../context.ts";
 import { journalEnabled, modelBaseUrl, SESSION_ID, workspace } from "../env.ts";
 import { Blocked, TaskFailure } from "../events.ts";
+import { checkMcpServers } from "../mcp-client.ts";
 import { mcpServersFromEnv } from "../mcp.ts";
 import type { McpServer } from "../env.ts";
 import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
@@ -433,13 +434,14 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   const proxy = startModelProxy(baseUrl, claudeJobs
     ? { subagentModel: { alias: CLAUDE_SUBAGENT_MODEL_ALIAS, target: config.models?.subagent ?? config.model } }
     : {});
+  const mcpServers = options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]);
   const driver = createDriver({
     config,
     stateDir,
     workspace: cwd,
     modelBaseUrl: proxy.url,
     modelLimits: options.modelLimits,
-    mcpServers: options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]),
+    mcpServers,
     env: { ...env, HOME: home, TMPDIR: tmp },
     binary: options.binary ?? env["DAIMYO_HARNESS_BINARY"],
   });
@@ -475,6 +477,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
       inputSchema: operation.inputSchema,
       description: `Runs ${config.kind} on the operation's prompt.`,
     })(async (ctx, input) => {
+      await checkMcpServers(mcpServers, config.requiredMcpServers ?? [], ctx.signal);
       const effective = effectiveOperationHarness(config, operation, ctx.task);
       const turnLimits: Limits = {
         maxTurns: effective.maxTurns,

@@ -38,6 +38,9 @@ pub struct HarnessDoc {
     /// The built-in tool groups.
     #[serde(default)]
     pub tools: daimyo_types::crd::HarnessTools,
+    /// Non-optional MCP grant names derived by the revision compiler.
+    #[serde(default)]
+    pub required_mcp_servers: Vec<String>,
     /// Maximum model turns per run.
     #[serde(default)]
     pub max_turns: Option<u32>,

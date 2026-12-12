@@ -826,6 +826,7 @@ function recordToolNames(target: Set<string>, tools: ReadonlyArray<{ name: strin
 }
 
 export type BuildStrandsMcpOptions = {
+  required?: readonly string[];
   timeoutMs?: number;
   directServerMax?: number;
   directTotalMax?: number;
@@ -849,10 +850,11 @@ export async function buildStrandsMcpClients(
   const directServerMax = opts.directServerMax ?? DEFAULT_MCP_DIRECT_SERVER_MAX;
   const directTotalMax = opts.directTotalMax ?? DEFAULT_MCP_DIRECT_TOTAL_MAX;
 
+  const required = new Set(opts.required);
   const probed = await Promise.all(
     servers.map(async (server) => {
       const probe = new LongTimeoutMcpClient(
-        { url: server.url, prefix: "", continueOnError: true },
+        { url: server.url, prefix: "", continueOnError: !required.has(server.name) },
         timeoutMs,
       );
       try {
@@ -878,9 +880,11 @@ export async function buildStrandsMcpClients(
   const clients: McpClient[] = [];
   const allClients: McpClient[] = [];
   const onDemand = new OnDemandMcpCatalog();
+  const connected = new Set<string>();
   let directCount = 0;
 
   for (const { server, probe, tools } of ordered) {
+    connected.add(server.name);
     if (tools.length === 0) {
       allClients.push(probe);
       clients.push(probe);
@@ -898,7 +902,7 @@ export async function buildStrandsMcpClients(
     if (collides) {
       await probe.disconnect().catch(() => {});
       const prefixed = new LongTimeoutMcpClient(
-        { url: server.url, prefix: server.name, continueOnError: true },
+        { url: server.url, prefix: server.name, continueOnError: !required.has(server.name) },
         timeoutMs,
       );
       try {
@@ -910,6 +914,7 @@ export async function buildStrandsMcpClients(
         clients.push(prefixed);
         allClients.push(prefixed);
       } catch {
+        connected.delete(server.name);
         await prefixed.disconnect().catch(() => {});
       }
     } else {
@@ -919,6 +924,12 @@ export async function buildStrandsMcpClients(
       probe.onToolsChanged = (_oldTools, newTools) => recordToolNames(toolNames, newTools);
       clients.push(probe);
       allClients.push(probe);
+    }
+  }
+  for (const name of required) {
+    if (!connected.has(name)) {
+      await Promise.all(allClients.map((client) => client.disconnect().catch(() => {})));
+      throw new Error(`Required MCP server unavailable: ${name}`);
     }
   }
   return { clients, allClients, toolNames, onDemand };
@@ -1256,6 +1267,10 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     sharedMcpPromise ??= buildStrandsMcpClients(configuredMcp, {
       directServerMax: options.mcpDirectServerMax,
       directTotalMax: options.mcpDirectTotalMax,
+      required: config.requiredMcpServers,
+    }).catch((error) => {
+      sharedMcpPromise = undefined;
+      throw error;
     });
     return sharedMcpPromise;
   };

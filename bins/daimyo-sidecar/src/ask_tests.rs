@@ -83,6 +83,10 @@ fn http() -> reqwest::Client {
 /// Starts a session sidecar whose only grant is the Daimyo API, so the
 /// built-in endpoint must be served without any `mcp` grant or memory mount.
 async fn rig() -> Rig {
+    rig_with_ask(None).await
+}
+
+async fn rig_with_ask(allow: Option<bool>) -> Rig {
     let api = Arc::new(Api {
         turn: parking_lot::Mutex::new(TURN_ONE.to_owned()),
         down: AtomicBool::new(false),
@@ -96,7 +100,7 @@ async fn rig() -> Rig {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let grants = GrantsFile::new(
+    let mut grants = GrantsFile::new(
         Workload::Session(SESSION.parse().unwrap()),
         vec![IssuedGrant::DaimyoApi {
             name: "api".into(),
@@ -104,6 +108,7 @@ async fn rig() -> Rig {
             token: SecretString::new("task-token"),
         }],
     );
+    grants.ask_user = allow;
     let config = SidecarConfig::from_grants(grants).unwrap();
     let server = SERVER.lock().await;
     let shutdown = CancellationToken::new();
@@ -157,6 +162,16 @@ fn ask(id: u64, arguments: Value) -> Value {
 
 fn text(body: &Value) -> &str {
     body["result"]["content"][0]["text"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn disabled_questions_are_neither_listed_nor_callable() {
+    let rig = rig_with_ask(Some(false)).await;
+    let list = rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).await;
+    assert_eq!(list["result"]["tools"], json!([]));
+    let reply = rpc(&ask(2, json!({"question":"placeholder"}))).await;
+    assert!(reply.get("error").is_some(), "{reply}");
+    assert!(rig.api.lookups.lock().is_empty());
 }
 
 #[tokio::test]

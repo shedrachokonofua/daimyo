@@ -383,6 +383,7 @@ mod tests {
             });
         }
         GrantsFile {
+            ask_user: None,
             agent_call_limits: Default::default(),
             background_calls: false,
             workload: daimyo_types::workload::Workload::Task(

@@ -1722,6 +1722,7 @@ mod tests {
                 bash: daimyo_types::tool_policy::HarnessTool::Toggle(true),
                 files: daimyo_types::tool_policy::HarnessTool::Toggle(true),
                 web: daimyo_types::tool_policy::HarnessTool::Toggle(true),
+                ..HarnessTools::default()
             },
             max_turns: Some(200),
             child_max_turns: None,
@@ -3141,6 +3142,44 @@ mod tests {
                 .contains("harness.reasoningEffort is not supported")),
             "{failure:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_dependencies_and_ask_user_are_independent_of_harness_kind() {
+        for kind in HarnessKind::ALL {
+            let mut spec = if kind.is_molecule() {
+                molecule_agent()
+            } else {
+                harness_agent()
+            };
+            let harness = spec.harness.as_mut().unwrap();
+            harness.kind = kind;
+            if !kind.is_molecule() {
+                harness.image = Some(format!("registry.example/daimyo-harness-{kind}@{DIGEST}"));
+            }
+            harness.tools.ask_user = Some(false);
+            spec.grants.push(
+                serde_json::from_value(
+                    json!({"name":"home","mcp":{"url":"http://home.test/mcp","tools":["*"]}}),
+                )
+                .unwrap(),
+            );
+            spec.grants.push(
+                serde_json::from_value(
+                    json!({"name":"extra","mcp":{"url":"http://extra.test/mcp","optional":true}}),
+                )
+                .unwrap(),
+            );
+            let compiled = if kind.is_molecule() {
+                compile_molecule(&spec).await
+            } else {
+                compile(&spec).await
+            }
+            .unwrap();
+            let doc = &compiled.config_contents["harness"];
+            assert_eq!(doc["tools"]["askUser"], false);
+            assert_eq!(doc["requiredMcpServers"], json!(["home"]));
+        }
     }
 
     #[tokio::test]

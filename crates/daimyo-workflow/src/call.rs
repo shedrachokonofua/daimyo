@@ -995,6 +995,7 @@ mod tests {
                     git: None,
                     http: None,
                     mcp: Some(McpGrant {
+                        optional: false,
                         url: Url::parse(&format!("{}/mcp", server.uri())).unwrap(),
                         auth: Some(GrantAuth::Secret {
                             secret: SecretRef {
@@ -1019,6 +1020,7 @@ mod tests {
                     git: None,
                     http: None,
                     mcp: Some(McpGrant {
+                        optional: false,
                         url: Url::parse(&format!("{}/mcp-sse", server.uri())).unwrap(),
                         auth: None,
                         tools: None,

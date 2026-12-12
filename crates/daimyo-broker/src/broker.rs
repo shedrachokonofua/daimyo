@@ -389,6 +389,14 @@ impl Broker {
                     let policies = self.tool_policies_from_meta(&meta, context, &issued)?;
                     let mut file = GrantsFile::new(context.workload.clone(), issued)
                         .with_org(context.org.as_str());
+                    file.ask_user = meta
+                        .rev_row
+                        .as_ref()
+                        .and_then(|row| {
+                            row.compiled
+                                .pointer("/configContents/harness/tools/askUser")
+                        })
+                        .and_then(serde_json::Value::as_bool);
                     file.agent_call_limits = self.cfg.agent_call_limits;
                     let declared_calls = revision_calls(meta.rev_row.as_ref(), context);
                     if !declared_calls.is_empty() {

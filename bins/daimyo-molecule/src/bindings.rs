@@ -793,6 +793,9 @@ pub struct McpTools {
     work_dir: Option<PathBuf>,
     timezone: Option<String>,
     agent_name: String,
+    allow_ask_user: bool,
+    scope: McpScope,
+    cache: Arc<McpToolCache>,
     agent_caller: Arc<AgentCaller>,
     artifact_uploader: Arc<ArtifactUploader>,
     turn_parent_task: std::sync::Mutex<String>,
@@ -822,7 +825,7 @@ impl McpTools {
             file_roots: Arc::clone(&file_roots),
         });
         let inner = Arc::new(
-            McpToolProvider::new(source, scope, cache)
+            McpToolProvider::new(source, scope.clone(), cache.clone())
                 .with_meta_names(MetaToolNames::with_namespace("daimyo"))
                 .with_client_name("daimyo-molecule")
                 .with_interceptor(interceptor),
@@ -839,6 +842,9 @@ impl McpTools {
             work_dir: None,
             timezone: None,
             agent_name: String::new(),
+            allow_ask_user: true,
+            scope,
+            cache,
             agent_caller,
             artifact_uploader,
             turn_parent_task: std::sync::Mutex::new(String::new()),
@@ -975,6 +981,40 @@ impl McpTools {
         self
     }
 
+    /// Controls both discovery and invocation of the built-in question tool.
+    pub fn with_ask_user(mut self, allow: bool) -> Self {
+        self.allow_ask_user = allow;
+        self
+    }
+
+    /// Discovery normally skips unavailable servers. Check required grants
+    /// before the first model call, including deferred and cached catalogs.
+    pub async fn check_servers(&self, required: &[String]) -> Result<(), String> {
+        if required.is_empty() {
+            return Ok(());
+        }
+        let tools = self.inner.granted_tools().await;
+        let current = self.grants.current();
+        for server in required {
+            if tools.iter().any(|tool| tool.server == *server) {
+                continue;
+            }
+            // An empty or fully filtered catalog can still have loaded normally.
+            let listed = current.file.grants.iter().any(|grant| match grant {
+                IssuedGrant::Mcp { name, upstream, .. } if name == server => {
+                    let key =
+                        crate::mcp_cache::McpCacheKey::new(self.scope.clone(), name, upstream);
+                    self.cache.peek(&key).is_some()
+                }
+                _ => false,
+            });
+            if !listed {
+                return Err(format!("Required MCP server unavailable: {server}"));
+            }
+        }
+        Ok(())
+    }
+
     /// Installs per-turn delegation and `ask_user` state.
     pub fn set_turn_extras(
         &self,
@@ -993,7 +1033,8 @@ impl McpTools {
         *self
             .turn_ask
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ask_state);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (self.allow_ask_user && !is_memory_agent(&self.agent_name)).then_some(ask_state);
     }
 
     /// Installs the per-turn sink that receives uploaded artifact metadata for
@@ -1007,12 +1048,10 @@ impl McpTools {
 
     /// Whether `mcp__daimyo__ask_user` is offered on this turn.
     fn offers_ask_user(&self) -> bool {
-        !is_memory_agent(&self.agent_name)
-            && self
-                .turn_ask
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some()
+        self.turn_ask
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Whether `mcp__daimyo__upload_artifact` is offered on this turn: requires
@@ -2378,6 +2417,50 @@ mod tests {
             }
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn required_servers_must_load_but_no_call_is_mandatory() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (fake, url) = fake_mcp("brief", std::time::Duration::ZERO).await;
+        let (extra, second) = fake_mcp("lookup", std::time::Duration::ZERO).await;
+        let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![
+            mcp_grant("home", &url, None),
+            mcp_grant("extra", &second, None),
+        ])));
+        let mcp = mcp_tools(grants);
+        fake.failing_lists.store(true, SeqCst);
+        extra.failing.store(true, SeqCst);
+        let required = ["home".to_owned()];
+        assert_eq!(
+            mcp.check_servers(&required).await.unwrap_err(),
+            "Required MCP server unavailable: home"
+        );
+        fake.failing_lists.store(false, SeqCst);
+        mcp.check_servers(&required).await.unwrap();
+        assert_eq!(FakeMcp::count(&fake.calls), 0);
+        assert!(mcp.check_servers(&["extra".to_owned()]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn questions_can_be_disabled_without_server_requirements() {
+        let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![])));
+        let mcp = mcp_tools(grants).with_ask_user(false);
+        let ask = Arc::new(TurnAskState::new());
+        mcp.set_turn_extras("task".to_owned(), CancellationToken::new(), ask.clone());
+        assert!(
+            !mcp.list()
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.name == ASK_USER_TOOL)
+        );
+        assert!(
+            mcp.invoke(ASK_USER_TOOL.into(), r#"{"question":"placeholder"}"#.into())
+                .await
+                .is_err()
+        );
+        assert!(ask.take_blocked_details().is_none());
     }
 
     #[tokio::test]

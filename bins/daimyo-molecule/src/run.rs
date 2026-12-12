@@ -1155,7 +1155,8 @@ impl Run {
         )
         .with_dirs(dirs.work.clone(), dirs.skills.clone())
         .with_timezone(doc.timezone.clone())
-        .with_agent_name(spec.target.agent.to_string());
+        .with_agent_name(spec.target.agent.to_string())
+        .with_ask_user(doc.tools.ask_user.unwrap_or(true));
         if let (Some(journal_handle), Some(annotations)) = (&journal, journal_annotations) {
             mcp = mcp.with_journal(journal_handle.clone(), annotations);
         }
@@ -2728,6 +2729,12 @@ impl Turn {
             Ok(prompt) => prompt,
             Err(error) => return failed(error),
         };
+        if let Err(message) = run.mcp.check_servers(&run.doc.required_mcp_servers).await {
+            return Terminal::Failed {
+                message,
+                budget: false,
+            };
+        }
         if let Err(error) = self.place_deliveries(deliveries, &message.task.id).await {
             return failed(error);
         }
