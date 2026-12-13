@@ -48,6 +48,7 @@ include:
       charts: deploy/helm/daimyo
       check_stage: check
       publish_stage: publish
+      publish_needs: [chart:check]
 
 variables:
   SQLX_OFFLINE: "true"
