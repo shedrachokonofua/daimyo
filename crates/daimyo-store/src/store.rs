@@ -290,6 +290,30 @@ impl Store {
             Ok(None)
         }
     }
+
+    /// Acquires a blocking session-level advisory lock scoped to one budget
+    /// `(org_id, budget_id)` on a dedicated connection. Dropping the returned
+    /// guard closes the connection and releases the lock automatically across
+    /// all replicas.
+    pub async fn lock_budget_mutation(
+        &self,
+        org_id: &str,
+        budget_id: &str,
+    ) -> Result<BudgetMutationLock> {
+        let mut conn = PgConnection::connect(&self.engine_url).await?;
+        let lock_key = format!("daimyo:budget-mut:{org_id}:{budget_id}");
+        sqlx::query("SELECT pg_advisory_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut conn)
+            .await?;
+        Ok(BudgetMutationLock { _conn: conn })
+    }
+}
+
+/// RAII guard holding a per-budget session-level PostgreSQL advisory lock on a
+/// dedicated connection; released automatically when dropped.
+pub struct BudgetMutationLock {
+    _conn: PgConnection,
 }
 
 /// Pool options whose connections hand their committed wake marks to `wakes`

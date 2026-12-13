@@ -318,6 +318,89 @@ pub async fn insert(conn: &mut PgConnection, new: &NewBudget<'_>) -> Result<Budg
     Ok(row_to_budget(row))
 }
 
+/// Updates limit, enabled flag, version, mutation key, and provider state on an
+/// existing budget only if its current version matches `expected_version`
+/// (compare-and-set defense-in-depth).
+#[allow(clippy::too_many_arguments)]
+pub async fn update_applied_cas(
+    conn: &mut PgConnection,
+    org_id: &str,
+    id: &str,
+    expected_version: i64,
+    limit_microusd: i64,
+    enabled: bool,
+    last_mutation_key: Option<&str>,
+    provider_state: &str,
+    provider_spend_microusd: Option<i64>,
+) -> Result<Option<BudgetRow>> {
+    let row = sqlx::query(
+        "UPDATE budgets
+         SET limit_microusd = $4,
+             enabled = $5,
+             version = version + 1,
+             last_mutation_key = COALESCE($6, last_mutation_key),
+             provider_state = $7,
+             provider_spend_microusd = COALESCE($8, provider_spend_microusd),
+             provider_as_of = CASE WHEN $8 IS NOT NULL THEN now() ELSE provider_as_of END,
+             updated_at = now()
+         WHERE org_id = $1 AND id = $2 AND version = $3
+         RETURNING org_id, id, parent_id, period, period_start, period_end, limit_microusd,
+                   settled_microusd, enabled, version, last_mutation_key, provider_state,
+                   litellm_user_id, provider_spend_microusd, provider_as_of, created_by,
+                   created_at, updated_at",
+    )
+    .bind(org_id)
+    .bind(id)
+    .bind(expected_version)
+    .bind(limit_microusd)
+    .bind(enabled)
+    .bind(last_mutation_key)
+    .bind(provider_state)
+    .bind(provider_spend_microusd)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(row_to_budget))
+}
+
+/// Lists every descendant budget below `root_id` in `org_id` (excluding `root_id` itself).
+pub async fn list_descendants(
+    conn: &mut PgConnection,
+    org_id: &str,
+    root_id: &str,
+) -> Result<Vec<BudgetRow>> {
+    let rows = sqlx::query(
+        "WITH RECURSIVE tree AS (
+             SELECT org_id, id, parent_id, period, period_start, period_end, limit_microusd,
+                    settled_microusd, enabled, version, last_mutation_key, provider_state,
+                    litellm_user_id, provider_spend_microusd, provider_as_of, created_by,
+                    created_at, updated_at, 1 AS depth
+             FROM budgets
+             WHERE org_id = $1 AND parent_id = $2
+             UNION ALL
+             SELECT b.org_id, b.id, b.parent_id, b.period, b.period_start, b.period_end,
+                    b.limit_microusd, b.settled_microusd, b.enabled, b.version,
+                    b.last_mutation_key, b.provider_state, b.litellm_user_id,
+                    b.provider_spend_microusd, b.provider_as_of, b.created_by,
+                    b.created_at, b.updated_at, t.depth + 1
+             FROM budgets b
+             JOIN tree t ON b.org_id = t.org_id AND b.parent_id = t.id
+             WHERE t.depth < $3
+         )
+         SELECT org_id, id, parent_id, period, period_start, period_end, limit_microusd,
+                settled_microusd, enabled, version, last_mutation_key, provider_state,
+                litellm_user_id, provider_spend_microusd, provider_as_of, created_by,
+                created_at, updated_at
+         FROM tree
+         ORDER BY depth ASC, id ASC",
+    )
+    .bind(org_id)
+    .bind(root_id)
+    .bind(MAX_BUDGET_DEPTH as i32)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().map(row_to_budget).collect())
+}
+
 /// Updates limit, enabled flag, version, mutation key, and provider state on an existing budget.
 #[allow(clippy::too_many_arguments)]
 pub async fn update_applied(

@@ -598,17 +598,23 @@ pub async fn fund_budget(
         Ok(v) => v,
         Err(problem) => return crate::problem_response(problem),
     };
-    let idempotency_key = headers
+    let Some(idempotency_key) = headers
         .get("idempotency-key")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+        .map(str::to_owned)
+    else {
+        return crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail("Idempotency-Key header is required for budget fund"),
+        );
+    };
     let req = FundBudget {
         limit_microusd,
         add_microusd,
         if_match,
-        idempotency_key,
+        idempotency_key: Some(idempotency_key),
         enabled: parsed.enabled,
     };
     match state.budgets().fund(&principal, &org, &id, &req).await {

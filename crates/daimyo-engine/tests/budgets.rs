@@ -1393,3 +1393,312 @@ async fn swarm_member_background_job_spend_counts_against_swarm_budget() {
         .expect_err("exhausted swarm budget must refuse turn");
     assert_eq!(err.kind, ProblemKind::BudgetExceeded);
 }
+
+fn put_lifetime(
+    org: &OrgName,
+    id: &str,
+    limit: i64,
+    key: &str,
+    if_none_match: bool,
+    if_match: Option<i64>,
+    parent: Option<&str>,
+) -> PutBudget {
+    PutBudget {
+        org: org.clone(),
+        id: id.into(),
+        parent_id: parent.map(Into::into),
+        period: BudgetPeriod::Lifetime,
+        limit_microusd: limit,
+        enabled: true,
+        idempotency_key: key.into(),
+        if_none_match,
+        if_match,
+        if_period_start: None,
+    }
+}
+
+/// 1.1 (`RVD1`): concurrent guarded PUTs with the same `If-Match` must behave
+/// as a true compare-and-set: exactly one succeeds (version 2), the loser gets
+/// 412 PreconditionFailed, and LiteLLM holds the winner's limit.
+#[tokio::test]
+async fn put_if_match_is_compare_and_set_under_concurrent_slow_gateway() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let p = h.principal();
+    b.put(
+        &p,
+        &put_lifetime(&h.org, "b-cas", 1_000_000, "c", true, None, None),
+    )
+    .await
+    .unwrap();
+
+    h.gateway.state.lock().unwrap().upsert_delay_ms = 350;
+    let pa = put_lifetime(&h.org, "b-cas", 5_000_000, "k-a", false, Some(1), None);
+    let pb = put_lifetime(&h.org, "b-cas", 7_000_000, "k-b", false, Some(1), None);
+    let (r1, r2) = tokio::join!(b.put(&p, &pa), b.put(&p, &pb));
+
+    let (winner, loser) = match (r1, r2) {
+        (Ok(w), Err(l)) => (w, l),
+        (Err(l), Ok(w)) => (w, l),
+        (Ok(a), Ok(b)) => panic!(
+            "both guarded If-Match=1 PUTs succeeded: a.v={} b.v={}",
+            a.version, b.version
+        ),
+        (Err(a), Err(b)) => panic!("both guarded PUTs failed: a={a:?} b={b:?}"),
+    };
+    assert_eq!(winner.version, 2);
+    assert_eq!(loser.kind, ProblemKind::PreconditionFailed);
+
+    let v = b.get(&p, &h.org, "b-cas").await.unwrap();
+    assert_eq!(v.version, 2);
+    assert_eq!(v.limit_microusd, winner.limit_microusd);
+    let gw = h
+        .gateway
+        .state
+        .lock()
+        .unwrap()
+        .users
+        .get(&v.litellm_user_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        gw.max_budget_microusd,
+        Some(winner.limit_microusd.parse::<i64>().unwrap())
+    );
+}
+
+/// 1.2 (`RVD2`): if a create PUT fails during the gateway call, an identical
+/// retry with the same `Idempotency-Key` and `If-None-Match: *` recovers the
+/// budget to `synced` and allows subsequent task admissions.
+#[tokio::test]
+async fn create_retry_after_provider_failure_recovers_budget_and_allows_admission() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let p = h.principal();
+
+    h.gateway.state.lock().unwrap().fail_upserts = 1;
+    let req = put_lifetime(
+        &h.org,
+        "b-recover",
+        2_000_000,
+        "create-rec",
+        true,
+        None,
+        None,
+    );
+
+    let first = b
+        .put(&p, &req)
+        .await
+        .expect_err("first create fails at gateway");
+    assert_eq!(first.kind, ProblemKind::Unavailable);
+
+    // Identical retry recovers via provider upsert and returns the created budget.
+    let retry = b
+        .put(&p, &req)
+        .await
+        .expect("identical retry must recover budget");
+    assert_eq!(retry.version, 1);
+    assert_eq!(retry.provider_state, "synced");
+    assert_eq!(retry.limit_microusd, "2000000");
+
+    // Third identical retry replays cleanly.
+    let third = b
+        .put(&p, &req)
+        .await
+        .expect("third identical retry replays");
+    assert_eq!(third.version, 1);
+
+    // A different key with If-None-Match: * is properly refused with 412.
+    let dup = b
+        .put(
+            &p,
+            &put_lifetime(
+                &h.org,
+                "b-recover",
+                2_000_000,
+                "create-other",
+                true,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect_err("different key with If-None-Match must be refused");
+    assert_eq!(dup.kind, ProblemKind::PreconditionFailed);
+
+    // Task admission on the recovered budget succeeds.
+    Admission::new(h.deps.clone())
+        .create_task(&p, &h.task_req("t-rec", "b-recover", "op"))
+        .await
+        .expect("admission succeeds on recovered budget");
+}
+
+/// 1.1 (`RVD3`): concurrent `fund` `+1.00` top-ups serialize without losing an
+/// increment, keyed retries are idempotent, and unkeyed `fund` is rejected.
+#[tokio::test]
+async fn fund_add_is_atomic_under_concurrency_and_requires_idempotency_key() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let p = h.principal();
+
+    b.put(
+        &p,
+        &put_lifetime(&h.org, "b-fund", 1_000_000, "c", true, None, None),
+    )
+    .await
+    .unwrap();
+    h.gateway.state.lock().unwrap().upsert_delay_ms = 250;
+
+    let fa = FundBudget {
+        limit_microusd: None,
+        add_microusd: Some(1_000_000),
+        if_match: None,
+        idempotency_key: Some("f-1".into()),
+        enabled: None,
+    };
+    let fb = FundBudget {
+        limit_microusd: None,
+        add_microusd: Some(1_000_000),
+        if_match: None,
+        idempotency_key: Some("f-2".into()),
+        enabled: None,
+    };
+    let (ra, rb) = tokio::join!(
+        b.fund(&p, &h.org, "b-fund", &fa),
+        b.fund(&p, &h.org, "b-fund", &fb)
+    );
+    ra.expect("fund 1 succeeds");
+    rb.expect("fund 2 succeeds");
+
+    let v = b.get(&p, &h.org, "b-fund").await.unwrap();
+    assert_eq!(v.limit_microusd, "3000000", "both +1.00 top-ups must apply");
+    let gw = h
+        .gateway
+        .state
+        .lock()
+        .unwrap()
+        .users
+        .get(&v.litellm_user_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(gw.max_budget_microusd, Some(3_000_000));
+
+    // Retrying f-1 is idempotent and must not add another $1.00.
+    h.gateway.state.lock().unwrap().upsert_delay_ms = 0;
+    let replay = b
+        .fund(&p, &h.org, "b-fund", &fa)
+        .await
+        .expect("fund replay");
+    assert_eq!(replay.limit_microusd, "3000000");
+
+    // Unkeyed fund is refused rather than generating a random key that doubles on retry.
+    let unkeyed = FundBudget {
+        limit_microusd: None,
+        add_microusd: Some(1_000_000),
+        if_match: None,
+        idempotency_key: None,
+        enabled: None,
+    };
+    let err = b
+        .fund(&p, &h.org, "b-fund", &unkeyed)
+        .await
+        .expect_err("unkeyed fund must be refused");
+    assert_eq!(err.kind, ProblemKind::InvalidInput);
+}
+
+/// 1.9: disabling a budget immediately fences its LiteLLM shared user AND its
+/// descendants' shared users (setting `max_budget = 0`) so live keys stop paid
+/// work in one call.
+#[tokio::test]
+async fn disable_budget_fences_live_shared_users_on_self_and_descendants() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let p = h.principal();
+
+    let parent = b
+        .put(
+            &p,
+            &put_lifetime(&h.org, "b-dis-p", 5_000_000, "cp", true, None, None),
+        )
+        .await
+        .unwrap();
+    let child = b
+        .put(
+            &p,
+            &put_lifetime(
+                &h.org,
+                "b-dis-c",
+                3_000_000,
+                "cc",
+                true,
+                None,
+                Some("b-dis-p"),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Before disable, both shared users have positive limits in LiteLLM.
+    {
+        let gw = h.gateway.state.lock().unwrap();
+        assert_eq!(
+            gw.users[&parent.litellm_user_id].max_budget_microusd,
+            Some(5_000_000)
+        );
+        assert_eq!(
+            gw.users[&child.litellm_user_id].max_budget_microusd,
+            Some(3_000_000)
+        );
+    }
+
+    let disabled = b
+        .disable(&p, &h.org, "b-dis-p")
+        .await
+        .expect("disable parent");
+    assert!(!disabled.enabled);
+
+    // After disable, BOTH parent and descendant shared users are fenced to 0 in LiteLLM.
+    {
+        let gw = h.gateway.state.lock().unwrap();
+        assert_eq!(
+            gw.users[&parent.litellm_user_id].max_budget_microusd,
+            Some(0),
+            "disabling parent budget must fence its LiteLLM shared user"
+        );
+        assert_eq!(
+            gw.users[&child.litellm_user_id].max_budget_microusd,
+            Some(0),
+            "disabling parent budget must fence descendant LiteLLM shared users"
+        );
+    }
+
+    // Re-enabling parent via fund restores limits on parent and active children.
+    let reenabled = b
+        .fund(
+            &p,
+            &h.org,
+            "b-dis-p",
+            &FundBudget {
+                limit_microusd: Some(5_000_000),
+                add_microusd: None,
+                if_match: None,
+                idempotency_key: Some("reenable-p".into()),
+                enabled: Some(true),
+            },
+        )
+        .await
+        .expect("re-enable parent");
+    assert!(reenabled.enabled);
+    {
+        let gw = h.gateway.state.lock().unwrap();
+        assert_eq!(
+            gw.users[&parent.litellm_user_id].max_budget_microusd,
+            Some(5_000_000)
+        );
+        assert_eq!(
+            gw.users[&child.litellm_user_id].max_budget_microusd,
+            Some(3_000_000)
+        );
+    }
+}
