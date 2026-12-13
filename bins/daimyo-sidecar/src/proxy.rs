@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -140,6 +141,24 @@ pub struct Clients {
     pub(crate) ask: Arc<crate::ask::AskState>,
     /// Per-model cooldown expiry instants for `fallbackModels` failover.
     pub(crate) model_cooldowns: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Number of in-flight `git-receive-pack` pushes currently being proxied.
+    pub(crate) in_flight_git_writes: Arc<AtomicUsize>,
+}
+
+/// RAII counter for an in-flight `git-receive-pack` request.
+struct GitWriteGuard(Arc<AtomicUsize>);
+
+impl GitWriteGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for GitWriteGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Clients {
@@ -159,7 +178,13 @@ impl Clients {
             agents: Arc::default(),
             ask: Arc::default(),
             model_cooldowns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            in_flight_git_writes: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Number of `git-receive-pack` pushes currently in flight.
+    pub fn in_flight_git_writes(&self) -> usize {
+        self.in_flight_git_writes.load(Ordering::Acquire)
     }
 
     /// Resolves `$file` and `$out` paths inside `roots` instead of the
@@ -402,6 +427,40 @@ pub async fn forward(
         )
         .await;
     }
+    if let crate::config::PathRule::Git {
+        refs,
+        expected_old_sha,
+        ..
+    } = &route.rule
+        && method == http::Method::POST
+        && is_git_receive_pack_target(target)
+    {
+        let _guard = GitWriteGuard::enter(&clients.in_flight_git_writes);
+        if refs.is_some() || expected_old_sha.is_some() {
+            return forward_scoped_git_receive_pack(
+                route,
+                target,
+                &clients.buffered,
+                upstream_uri,
+                request,
+                method,
+                refs.as_deref(),
+                expected_old_sha.as_deref(),
+                started,
+            )
+            .await;
+        }
+        return forward_plain(
+            route,
+            target,
+            &clients.streaming,
+            upstream_uri,
+            request,
+            method,
+            started,
+        )
+        .await;
+    }
     if route.bind.port() == ports::MODEL
         && !route.fallbacks.is_empty()
         && method == http::Method::POST
@@ -441,6 +500,95 @@ pub async fn forward(
         started,
     )
     .await
+}
+
+/// Whether `target` (path + optional query) addresses `git-receive-pack`.
+fn is_git_receive_pack_target(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or(target);
+    path.ends_with("/git-receive-pack")
+}
+
+/// Validates a scoped `git-receive-pack` push's pkt-line ref updates before
+/// forwarding any bytes upstream (decision 137, §8.6).
+#[allow(clippy::too_many_arguments)]
+async fn forward_scoped_git_receive_pack(
+    route: &ProxyRoute,
+    target: &str,
+    client: &BufferedClient,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    refs: Option<&[daimyo_types::git_pattern::RefPattern]>,
+    expected_old_sha: Option<&str>,
+    started: Instant,
+) -> Response<ProxyBody> {
+    let (mut parts, body) = request.into_parts();
+    if let Some(encoding) = parts.headers.get(header::CONTENT_ENCODING)
+        && !encoding
+            .to_str()
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+    {
+        record(&method, target, StatusCode::FORBIDDEN, 0, started);
+        return problem(
+            StatusCode::FORBIDDEN,
+            "compressed git-receive-pack cannot be validated against scoped git refs",
+        );
+    }
+    let bytes = match Limited::new(body, crate::git_receive::MAX_GIT_PUSH_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => {
+            if error
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()
+            {
+                record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+                return problem(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "git-receive-pack body exceeds scoped validation limit",
+                );
+            }
+            record(&method, target, StatusCode::BAD_REQUEST, 0, started);
+            return problem(
+                StatusCode::BAD_REQUEST,
+                "failed to read git-receive-pack body",
+            );
+        }
+    };
+    if let Err(reason) =
+        crate::git_receive::validate_receive_pack_body(&bytes, refs, expected_old_sha)
+    {
+        tracing::warn!(%target, %reason, "refused scoped git push");
+        record(&method, target, StatusCode::FORBIDDEN, 0, started);
+        return problem(StatusCode::FORBIDDEN, "git push refused by ref scope");
+    }
+
+    parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(X_API_KEY);
+    parts.headers.remove(header::HOST);
+    parts.headers.remove(header::TRANSFER_ENCODING);
+    parts
+        .headers
+        .insert(header::CONTENT_LENGTH, http::HeaderValue::from(bytes.len()));
+    route.credential.apply(&mut parts.headers);
+    let mut upstream = Request::from_parts(parts, Full::new(bytes));
+    *upstream.uri_mut() = upstream_uri;
+
+    match client.request(upstream).await {
+        Ok(response) => {
+            let status = response.status();
+            let resp_bytes = response.body().size_hint().lower();
+            record(&method, target, status, resp_bytes, started);
+            response.map(ProxyBody::upstream)
+        }
+        Err(error) => {
+            record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+            tracing::debug!(error = %error, "upstream git-receive-pack request failed");
+            problem(StatusCode::BAD_GATEWAY, "bad gateway")
+        }
+    }
 }
 
 /// The unfiltered path every other grant takes.

@@ -792,13 +792,82 @@ pub enum GitAccess {
     Write,
 }
 
-/// A git grant declaration (§9.1).
+/// A git grant declaration (§9.1, decision 137).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct GitGrant {
     /// Exact repository path or namespace pattern (`so/sub/*` includes subgroups).
     pub repo: String,
     /// Access level.
     pub access: GitAccess,
+    /// Optional write ref allowlist: fully qualified literal refs or a single
+    /// terminal `/*` after a non-empty namespace. Write-only; requires an
+    /// exact repository path (no repo wildcard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    /// Optional exact old commit SHA required on compare-and-update pushes for
+    /// a single literal ref (adopted MR author branches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_old_sha: Option<String>,
+    /// Require fast-forward updates on the scoped ref.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_forward_only: bool,
+}
+
+impl GitGrant {
+    /// Validates repository pattern, write ref scoping, and adopted-branch constraints.
+    pub fn validate(&self) -> Result<crate::git_pattern::RepoPattern, String> {
+        let repo_pattern = crate::git_pattern::RepoPattern::parse(&self.repo)?;
+        if let Some(refs) = &self.refs {
+            if self.access != GitAccess::Write {
+                return Err("git grant refs is only permitted with write access".to_owned());
+            }
+            if refs.is_empty() {
+                return Err("git grant refs must not be empty".to_owned());
+            }
+            if repo_pattern.is_wildcard() {
+                return Err(
+                    "git grant refs cannot be combined with a wildcard repository pattern"
+                        .to_owned(),
+                );
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for raw in refs {
+                crate::git_pattern::RefPattern::parse(raw)?;
+                if !seen.insert(raw.as_str()) {
+                    return Err(format!("duplicate git ref entry {raw:?}"));
+                }
+            }
+        }
+        if let Some(sha) = &self.expected_old_sha {
+            if self.access != GitAccess::Write {
+                return Err("git grant expectedOldSha requires write access".to_owned());
+            }
+            crate::git_pattern::validate_expected_old_sha(sha)?;
+            let Some(refs) = &self.refs else {
+                return Err(
+                    "git grant expectedOldSha requires refs with a single literal ref".to_owned(),
+                );
+            };
+            if refs.len() != 1
+                || !crate::git_pattern::RefPattern::parse(&refs[0])
+                    .is_ok_and(|pattern| pattern.is_literal())
+            {
+                return Err(
+                    "git grant expectedOldSha requires exactly one literal ref in refs".to_owned(),
+                );
+            }
+        }
+        if self.fast_forward_only {
+            if self.access != GitAccess::Write {
+                return Err("git grant fastForwardOnly requires write access".to_owned());
+            }
+            if self.refs.is_none() {
+                return Err("git grant fastForwardOnly requires scoped refs".to_owned());
+            }
+        }
+        Ok(repo_pattern)
+    }
 }
 
 /// A reference to a secret in OpenBao.

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use daimyo_types::contract::ports;
 use daimyo_types::crd::GitAccess;
-use daimyo_types::git_pattern::{RepoPattern, split_git_path};
+use daimyo_types::git_pattern::{RefPattern, RepoPattern, split_git_path};
 use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, SecretString};
 use daimyo_types::tool_files::McpFileRule;
 use http::{HeaderMap, HeaderName};
@@ -122,6 +122,12 @@ pub enum PathRule {
         pattern: RepoPattern,
         /// Whether the grant may push.
         access: GitAccess,
+        /// Optional write ref allowlist enforced on `git-receive-pack`.
+        refs: Option<Vec<RefPattern>>,
+        /// Optional required old commit SHA for single-ref compare-and-update pushes.
+        expected_old_sha: Option<String>,
+        /// Require fast-forward updates on the scoped ref.
+        fast_forward_only: bool,
     },
     /// Only `/<grant-name>/<prefix>…`, forwarded with the `/<grant-name>` stripped.
     Http {
@@ -148,12 +154,27 @@ impl PartialEq for PathRule {
             (Self::Any, Self::Any) => true,
             (Self::Kubernetes { ca_pem }, Self::Kubernetes { ca_pem: other }) => ca_pem == other,
             (
-                Self::Git { pattern, access },
+                Self::Git {
+                    pattern,
+                    access,
+                    refs,
+                    expected_old_sha,
+                    fast_forward_only,
+                },
                 Self::Git {
                     pattern: other_pattern,
                     access: other_access,
+                    refs: other_refs,
+                    expected_old_sha: other_expected_old_sha,
+                    fast_forward_only: other_ff,
                 },
-            ) => pattern == other_pattern && access == other_access,
+            ) => {
+                pattern == other_pattern
+                    && access == other_access
+                    && refs == other_refs
+                    && expected_old_sha == other_expected_old_sha
+                    && fast_forward_only == other_ff
+            }
             (
                 Self::Http { name, prefixes },
                 Self::Http {
@@ -180,7 +201,9 @@ impl PathRule {
         };
         let target = match self {
             PathRule::Any | PathRule::Kubernetes { .. } => path.to_owned(),
-            PathRule::Git { pattern, access } => {
+            PathRule::Git {
+                pattern, access, ..
+            } => {
                 let (repo, service) = split_git_path(path)?;
                 if !pattern.matches_repo(repo) {
                     return None;
@@ -482,6 +505,9 @@ impl SidecarConfig {
                     repo,
                     access,
                     token,
+                    refs,
+                    expected_old_sha,
+                    fast_forward_only,
                 } => {
                     // Compile and admission validate the pattern; a grants
                     // file that still carries a bad one serves no route.
@@ -493,6 +519,45 @@ impl SidecarConfig {
                         );
                         continue;
                     };
+                    let parsed_refs = match refs {
+                        Some(list) => {
+                            if *access != GitAccess::Write
+                                || list.is_empty()
+                                || pattern.is_wildcard()
+                            {
+                                tracing::warn!(
+                                    grant = %name,
+                                    "git grant has invalid ref scope; not routing it"
+                                );
+                                continue;
+                            }
+                            let Ok(parsed) = list
+                                .iter()
+                                .map(|raw| RefPattern::parse(raw))
+                                .collect::<Result<Vec<_>, _>>()
+                            else {
+                                tracing::warn!(
+                                    grant = %name,
+                                    "git grant ref pattern is invalid; not routing it"
+                                );
+                                continue;
+                            };
+                            Some(parsed)
+                        }
+                        None => None,
+                    };
+                    if let Some(sha) = expected_old_sha
+                        && (daimyo_types::git_pattern::validate_expected_old_sha(sha).is_err()
+                            || !parsed_refs
+                                .as_ref()
+                                .is_some_and(|r| r.len() == 1 && r[0].is_literal()))
+                    {
+                        tracing::warn!(
+                            grant = %name,
+                            "git grant has invalid expectedOldSha; not routing it"
+                        );
+                        continue;
+                    }
                     route(
                         ports::GIT,
                         name,
@@ -501,6 +566,9 @@ impl SidecarConfig {
                         PathRule::Git {
                             pattern,
                             access: *access,
+                            refs: parsed_refs,
+                            expected_old_sha: expected_old_sha.clone(),
+                            fast_forward_only: *fast_forward_only,
                         },
                         None,
                     )?
@@ -740,6 +808,9 @@ mod tests {
         PathRule::Git {
             pattern: RepoPattern::parse(repo).unwrap(),
             access,
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
         }
     }
 

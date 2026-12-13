@@ -609,6 +609,9 @@ impl Broker {
                         })
                     }
                     (None, Some(git_grant), None, None, None, None, None) => {
+                        git_grant.validate().map_err(|error| {
+                            BrokerError::Grant(format!("grant {}: {error}", spec.name))
+                        })?;
                         let (token, external_ref) = self
                             .git_identity(
                                 store,
@@ -628,6 +631,9 @@ impl Broker {
                             repo: git_grant.repo.clone(),
                             access: git_grant.access,
                             token,
+                            refs: git_grant.refs.clone(),
+                            expected_old_sha: git_grant.expected_old_sha.clone(),
+                            fast_forward_only: git_grant.fast_forward_only,
                         })
                     }
                     (None, None, Some(http), None, None, None, None) => {

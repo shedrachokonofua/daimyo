@@ -247,6 +247,16 @@ impl Drop for Sidecar {
 
 /// Starts a sidecar with one git grant of `access` for `repo`.
 async fn start_sidecar(upstream: &str, repo: &str, access: GitAccess) -> Sidecar {
+    start_sidecar_scoped(upstream, repo, access, None, None).await
+}
+
+async fn start_sidecar_scoped(
+    upstream: &str,
+    repo: &str,
+    access: GitAccess,
+    refs: Option<Vec<String>>,
+    expected_old_sha: Option<String>,
+) -> Sidecar {
     let grants = GrantsFile::new(
         daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
         vec![IssuedGrant::Git {
@@ -255,9 +265,16 @@ async fn start_sidecar(upstream: &str, repo: &str, access: GitAccess) -> Sidecar
             repo: repo.into(),
             access,
             token: SecretString::new(GIT_TOKEN),
+            refs,
+            expected_old_sha,
+            fast_forward_only: false,
         }],
     );
     let config = SidecarConfig::from_grants(grants).unwrap();
+    start_sidecar_config(config).await
+}
+
+async fn start_sidecar_config(config: SidecarConfig) -> Sidecar {
     let shutdown = CancellationToken::new();
     let (tx, rx) = std::sync::mpsc::channel();
     let stop = shutdown.clone();
@@ -610,5 +627,191 @@ async fn git_group_grant_refuses_a_repository_outside_the_group() {
     assert!(
         stderr.contains("403") || stderr.contains("forbidden") || stderr.contains("denied"),
         "the failure is the sidecar's 403: {stderr}"
+    );
+}
+
+/// Decision 137 acceptance: push inside granted ref succeeds; push outside,
+/// mixed push, and branch deletion are refused without changing any remote ref.
+#[tokio::test]
+async fn scoped_git_grant_enforces_allowed_refs_on_receive_pack() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("scoped-refs");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("seven30/routefit");
+    let bare = scratch.0.join("seven30/routefit.git");
+    let upstream = spawn_backend(backend).await;
+    let allowed_ref = "refs/heads/cicada/v2/action-42";
+    let _sidecar = start_sidecar_scoped(
+        &upstream,
+        "seven30/routefit",
+        GitAccess::Write,
+        Some(vec![allowed_ref.to_owned()]),
+        None,
+    )
+    .await;
+
+    let work = scratch.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(
+        &work,
+        &[
+            "clone",
+            &format!("http://127.0.0.1:{}/seven30/routefit.git", ports::GIT),
+            ".",
+        ],
+    )
+    .await;
+    git(&work, &["config", "user.email", "agent@daimyo.test"]).await;
+    git(&work, &["config", "user.name", "daimyo agent"]).await;
+    std::fs::write(work.join("fix.txt"), "hello\n").unwrap();
+    git(&work, &["add", "fix.txt"]).await;
+    git(&work, &["commit", "-m", "initial"]).await;
+    let first_sha = git(&work, &["rev-parse", "HEAD"]).await;
+
+    // 1. Push to disallowed ref `main` is refused.
+    let denied_main = git_output(&work, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(
+        !denied_main.status.success(),
+        "push to main must be refused"
+    );
+    assert!(
+        !git_output(&bare, &["show-ref", "--verify", "refs/heads/main"])
+            .await
+            .status
+            .success(),
+        "refs/heads/main must not exist on remote"
+    );
+
+    // 2. Push to granted ref succeeds.
+    git(&work, &["push", "origin", &format!("HEAD:{allowed_ref}")]).await;
+    assert_eq!(git(&bare, &["rev-parse", allowed_ref]).await, first_sha);
+
+    // 3. Mixed push (one allowed + one disallowed) is refused atomically.
+    std::fs::write(work.join("fix.txt"), "second\n").unwrap();
+    git(&work, &["add", "fix.txt"]).await;
+    git(&work, &["commit", "-m", "second"]).await;
+    let mixed = git_output(
+        &work,
+        &[
+            "push",
+            "origin",
+            &format!("HEAD:{allowed_ref}"),
+            "HEAD:refs/heads/other",
+        ],
+    )
+    .await;
+    assert!(!mixed.status.success(), "mixed push must be refused");
+    assert_eq!(
+        git(&bare, &["rev-parse", allowed_ref]).await,
+        first_sha,
+        "mixed push must not advance the allowed ref either"
+    );
+
+    // 4. Deletion of the allowed ref is refused.
+    let delete = git_output(&work, &["push", "origin", &format!(":{allowed_ref}")]).await;
+    assert!(
+        !delete.status.success(),
+        "deleting a scoped ref must be refused"
+    );
+    assert_eq!(git(&bare, &["rev-parse", allowed_ref]).await, first_sha);
+}
+
+/// Live revocation acceptance: once `install-grants` removes the Git grant,
+/// the very next push is refused and `/drain-status` reflects the new digest.
+#[tokio::test]
+async fn push_after_live_grant_revoke_is_refused() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("revoke-git");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("seven30/routefit");
+    let upstream = spawn_backend(backend).await;
+
+    let mounted_path = scratch.0.join("mounted-grants.json");
+    let live_dir = scratch.0.join("live");
+    let live_path = live_dir.join("grants.json");
+    let workload =
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap());
+    let initial = GrantsFile::new(
+        workload.clone(),
+        vec![IssuedGrant::Git {
+            name: "repo".into(),
+            upstream: upstream.parse().unwrap(),
+            repo: "seven30/routefit".into(),
+            access: GitAccess::Write,
+            token: SecretString::new(GIT_TOKEN),
+            refs: Some(vec!["refs/heads/cicada/action-99".into()]),
+            expected_old_sha: None,
+            fast_forward_only: false,
+        }],
+    );
+    let initial_bytes = serde_json::to_vec(&initial).unwrap();
+    std::fs::write(&mounted_path, &initial_bytes).unwrap();
+    let mut config = SidecarConfig::from_grants_at(mounted_path.clone(), initial).unwrap();
+    config.live_path = Some(live_path);
+    let _sidecar = start_sidecar_config(config).await;
+
+    let work = scratch.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(
+        &work,
+        &[
+            "clone",
+            &format!("http://127.0.0.1:{}/seven30/routefit.git", ports::GIT),
+            ".",
+        ],
+    )
+    .await;
+    git(&work, &["config", "user.email", "agent@daimyo.test"]).await;
+    git(&work, &["config", "user.name", "daimyo agent"]).await;
+    std::fs::write(work.join("a.txt"), "one\n").unwrap();
+    git(&work, &["add", "a.txt"]).await;
+    git(&work, &["commit", "-m", "one"]).await;
+    git(
+        &work,
+        &["push", "origin", "HEAD:refs/heads/cicada/action-99"],
+    )
+    .await;
+
+    // Revoke grants live via install-grants with an empty grant list.
+    let revoked = GrantsFile::new(workload, Vec::new());
+    let revoked_bytes = serde_json::to_vec(&revoked).unwrap();
+    let expected_sha = crate::install_grants::sha256_hex(&initial_bytes);
+    crate::install_grants::install(&revoked_bytes, &expected_sha, &mounted_path, &live_dir)
+        .expect("install revoked grants");
+
+    // `/drain-status` reports the new grants digest and 0 in-flight writes.
+    let status_out = TokioCommand::new("curl")
+        .args([
+            "-fsS",
+            &format!("http://127.0.0.1:{}/drain-status", ports::READINESS),
+        ])
+        .output()
+        .await
+        .expect("curl drain-status");
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(
+        status_json["grantsSha256"],
+        crate::install_grants::sha256_hex(&revoked_bytes)
+    );
+    assert_eq!(status_json["inFlightGitWrites"], 0);
+    assert_eq!(status_json["scopedGitWrites"], true);
+
+    // Next push must be refused immediately.
+    std::fs::write(work.join("a.txt"), "two\n").unwrap();
+    git(&work, &["add", "a.txt"]).await;
+    git(&work, &["commit", "-m", "two"]).await;
+    let after_revoke = git_output(
+        &work,
+        &["push", "origin", "HEAD:refs/heads/cicada/action-99"],
+    )
+    .await;
+    assert!(
+        !after_revoke.status.success(),
+        "push after grant revoke must be refused"
     );
 }

@@ -1197,8 +1197,9 @@ pub fn validate_git_grants(grants: &[GrantSpec], allowed: &[String]) -> Result<(
         .collect::<Result<Vec<_>, _>>()?;
     for grant in grants {
         let Some(git) = &grant.git else { continue };
-        let pattern = RepoPattern::parse(&git.repo)
-            .map_err(|error| format!("git grant {:?} repo {:?}: {error}", grant.name, git.repo))?;
+        let pattern = git
+            .validate()
+            .map_err(|error| format!("git grant {:?}: {error}", grant.name))?;
         if !allowed.is_empty() && !allowed.iter().any(|scope| pattern.within(scope)) {
             return Err(format!(
                 "git grant {:?} repo {:?} is outside org git.allowedRepos",

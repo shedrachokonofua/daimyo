@@ -265,6 +265,23 @@ pub enum IssuedGrant {
         access: GitAccess,
         /// The org's Git bot token.
         token: SecretString,
+        /// Optional write ref allowlist enforced on `git-receive-pack` (decision 137).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refs: Option<Vec<String>>,
+        /// Optional required old commit SHA for single-ref compare-and-update pushes.
+        #[serde(
+            default,
+            rename = "expectedOldSha",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expected_old_sha: Option<String>,
+        /// Require fast-forward updates on the scoped ref.
+        #[serde(
+            default,
+            rename = "fastForwardOnly",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        fast_forward_only: bool,
     },
     /// An HTTP API credential, proxied on port 15004.
     Http {
@@ -490,6 +507,9 @@ mod tests {
                     repo: "seven30/plan-artifacts".into(),
                     access: GitAccess::Write,
                     token: SecretString::new("glpat-secret"),
+                    refs: Some(vec!["refs/heads/cicada/action-1".into()]),
+                    expected_old_sha: None,
+                    fast_forward_only: false,
                 },
                 IssuedGrant::Http {
                     name: "gitlab-issues".into(),

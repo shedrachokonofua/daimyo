@@ -181,6 +181,22 @@ impl GrantsWatch {
         }
         state.grants.clone()
     }
+
+    /// Refreshes the grants file from disk and returns the SHA-256 hex digest
+    /// of the bytes currently enforced.
+    pub fn current_sha256(&self) -> String {
+        let grants = self.current();
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.bytes.is_empty() {
+            crate::install_grants::sha256_hex(&state.bytes)
+        } else {
+            let serialized = serde_json::to_vec(&grants).unwrap_or_default();
+            crate::install_grants::sha256_hex(&serialized)
+        }
+    }
 }
 
 #[cfg(test)]

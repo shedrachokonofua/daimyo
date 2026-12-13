@@ -2658,6 +2658,9 @@ mod tests {
             repo: repo.to_owned(),
             access,
             token: SecretString::new("t0k".to_owned()),
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
         }
     }
 

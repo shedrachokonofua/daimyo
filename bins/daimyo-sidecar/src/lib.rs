@@ -16,6 +16,7 @@ pub mod conformance;
 pub mod decision;
 pub mod error;
 pub mod files;
+pub mod git_receive;
 pub mod grants;
 pub mod inputs;
 pub mod install_grants;

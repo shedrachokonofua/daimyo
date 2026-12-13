@@ -135,6 +135,9 @@ fn git_grant(access: GitAccess) -> GrantSpec {
         git: Some(GitGrant {
             repo: "seven30/plan-artifacts".into(),
             access,
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
         }),
         http: None,
         mcp: None,
@@ -597,6 +600,7 @@ async fn git_grant_uses_the_org_gitlab_token_and_default_base_url() {
                 repo,
                 access,
                 token,
+                ..
             } => Some((name, upstream, repo, access, token)),
             _ => None,
         })
@@ -1064,6 +1068,9 @@ async fn mint_rejects_a_grant_that_sets_mcp_and_another_kind() {
     grant.git = Some(GitGrant {
         repo: "seven30/plan-artifacts".into(),
         access: GitAccess::Read,
+        refs: None,
+        expected_old_sha: None,
+        fast_forward_only: false,
     });
 
     let err = broker

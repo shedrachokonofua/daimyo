@@ -23,6 +23,11 @@ impl RepoPattern {
         })
     }
 
+    /// Whether this pattern is a group wildcard (`ns/*`).
+    pub fn is_wildcard(&self) -> bool {
+        matches!(self, Self::Group(_))
+    }
+
     /// Match a repository path that has already been validated.
     pub fn matches_repo(&self, repo: &str) -> bool {
         match self {
@@ -68,6 +73,125 @@ pub fn split_git_path(path: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((repo, rest))
+}
+
+/// A validated Git ref pattern for scoped write grants (decision 137, §8.6).
+///
+/// Accepts fully qualified literal refs (`refs/heads/feature/x`) or a single
+/// terminal `/*` after a non-empty namespace (`refs/heads/*`,
+/// `refs/heads/cicada/*`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RefPattern {
+    /// An exact fully qualified ref name, e.g. `refs/heads/cicada/v2/action-42`.
+    Literal(String),
+    /// A namespace prefix ending in `/`, e.g. `refs/heads/cicada/` for `refs/heads/cicada/*`.
+    Prefix(String),
+}
+
+impl RefPattern {
+    /// Parses a scoped write ref pattern.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if !s.starts_with("refs/") {
+            return Err(format!("git ref {s:?} must start with \"refs/\""));
+        }
+        if s.bytes().any(|b| b.is_ascii_control() || b == b' ')
+            || s.contains("..")
+            || s.contains("@{")
+            || s.contains("//")
+            || s.contains(['\\', '?', '[', '~', '^', ':'])
+            || s.ends_with('/')
+            || s.ends_with('.')
+        {
+            return Err(format!("invalid git ref pattern {s:?}"));
+        }
+        if let Some(prefix) = s.strip_suffix("/*") {
+            if prefix.contains('*') {
+                return Err(format!(
+                    "git ref pattern {s:?} may only use a single terminal /* wildcard"
+                ));
+            }
+            // Require at least `refs/<namespace>/*` (two segments before `/*`).
+            let rest = prefix.strip_prefix("refs/").unwrap_or("");
+            if rest.is_empty() || !valid_ref_segments(rest) {
+                return Err(format!(
+                    "git ref wildcard {s:?} must follow a non-empty namespace (e.g. refs/heads/*)"
+                ));
+            }
+            return Ok(Self::Prefix(format!("{prefix}/")));
+        }
+        if s.contains('*') {
+            return Err(format!(
+                "git ref pattern {s:?} may only use a single terminal /* wildcard"
+            ));
+        }
+        let rest = s.strip_prefix("refs/").unwrap_or("");
+        // Literal ref needs at least `refs/<namespace>/<name>`.
+        if !rest.contains('/') || !valid_ref_segments(rest) {
+            return Err(format!(
+                "literal git ref {s:?} must be fully qualified (e.g. refs/heads/main)"
+            ));
+        }
+        Ok(Self::Literal(s.to_owned()))
+    }
+
+    /// Whether this pattern is a literal ref (not a wildcard prefix).
+    pub fn is_literal(&self) -> bool {
+        matches!(self, Self::Literal(_))
+    }
+
+    /// Whether `refname` is permitted by this pattern.
+    pub fn matches_ref(&self, refname: &str) -> bool {
+        if !valid_literal_ref(refname) {
+            return false;
+        }
+        match self {
+            Self::Literal(exact) => exact == refname,
+            Self::Prefix(prefix) => refname.starts_with(prefix) && refname.len() > prefix.len(),
+        }
+    }
+
+    /// Whether every ref matched by `self` is also matched by `allowed`.
+    pub fn within(&self, allowed: &RefPattern) -> bool {
+        match (self, allowed) {
+            (Self::Literal(child), Self::Literal(parent)) => child == parent,
+            (Self::Literal(child), Self::Prefix(parent)) => {
+                child.starts_with(parent) && child.len() > parent.len()
+            }
+            (Self::Prefix(child), Self::Prefix(parent)) => {
+                child == parent || child.starts_with(parent)
+            }
+            (Self::Prefix(_), Self::Literal(_)) => false,
+        }
+    }
+}
+
+fn valid_ref_segments(rest: &str) -> bool {
+    rest.split('/').all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && !seg.ends_with('.')
+            && !seg.ends_with(".lock")
+            && seg != "@"
+    })
+}
+
+/// Validates a concrete ref name sent on a Git push.
+pub fn valid_literal_ref(s: &str) -> bool {
+    RefPattern::parse(s).is_ok_and(|p| p.is_literal())
+}
+
+/// Validates an `expectedOldSha` commit hash (40 or 64 hex chars, non-zero).
+pub fn validate_expected_old_sha(sha: &str) -> Result<(), String> {
+    let valid_len = sha.len() == 40 || sha.len() == 64;
+    if !valid_len || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "expectedOldSha {sha:?} must be 40 (or 64) hex characters"
+        ));
+    }
+    if sha.bytes().all(|b| b == b'0') {
+        return Err("expectedOldSha must not be the all-zero OID".to_owned());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
