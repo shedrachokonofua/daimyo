@@ -20,7 +20,9 @@ use url::Url;
 
 use crate::backend::{Backend, Handle, TaskObject, TaskObjectKind};
 use crate::error::LaunchError;
-use crate::manifest::{self, AGENT_CONTAINER, BOOTSTRAP_CONTAINER, SIDECAR_CONTAINER};
+use crate::manifest::{
+    self, AGENT_CONTAINER, BOOTSTRAP_CONTAINER, RESULT_READER_CONTAINER, SIDECAR_CONTAINER,
+};
 use crate::spec::{KataConfig, LaunchSpec, WorkspaceVolume, agent_url};
 
 /// How long `start` waits for the sidecar and the agent to answer `/readyz`.
@@ -43,6 +45,11 @@ const INSTALL_GRANTS_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `read_grants` waits for the sidecar to print its effective
 /// grants file.
 const READ_GRANTS_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `wait_command` waits for `daimyo-sidecar read-result` to return.
+const READ_RESULT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum consecutive transient Kubernetes API errors tolerated by
+/// `wait_command` before failing the command task (1.8).
+const MAX_WAIT_COMMAND_TRANSIENT_ERRORS: usize = 10;
 
 /// Launches each task as a Kata pod with a native sidecar (§8.3, §22).
 ///
@@ -352,65 +359,7 @@ impl Backend for KataPodBackend {
         spec: &LaunchSpec,
         cmd: &daimyo_types::command_task::CommandTaskSpec,
     ) -> Result<Handle, LaunchError> {
-        let mut objects = manifest::task_objects(spec, &self.cfg);
-        let input_json = serde_json::to_string(&cmd.input).unwrap_or_else(|_| "{}".to_owned());
-        objects
-            .config_map
-            .data
-            .get_or_insert_with(std::collections::BTreeMap::new)
-            .insert("input.json".to_owned(), input_json);
-
-        if let Some(pod_spec) = objects.pod.spec.as_mut() {
-            pod_spec.restart_policy = Some("Never".to_owned());
-            pod_spec.volumes.get_or_insert_with(Vec::new).push(
-                k8s_openapi::api::core::v1::Volume {
-                    name: "command-output".to_owned(),
-                    empty_dir: Some(k8s_openapi::api::core::v1::EmptyDirVolumeSource::default()),
-                    ..Default::default()
-                },
-            );
-            for container in &mut pod_spec.containers {
-                if container.name == "agent" {
-                    container.command = Some(cmd.command.clone());
-                    container.args = None;
-                    container.readiness_probe = None;
-                    let env = container.env.get_or_insert_with(Vec::new);
-                    env.push(k8s_openapi::api::core::v1::EnvVar {
-                        name: "DAIMYO_INPUT_PATH".to_owned(),
-                        value: Some("/workspace/input.json".to_owned()),
-                        ..Default::default()
-                    });
-                    env.push(k8s_openapi::api::core::v1::EnvVar {
-                        name: "DAIMYO_OUTPUT_DIR".to_owned(),
-                        value: Some("/workspace/output".to_owned()),
-                        ..Default::default()
-                    });
-                    let mounts = container.volume_mounts.get_or_insert_with(Vec::new);
-                    mounts.push(k8s_openapi::api::core::v1::VolumeMount {
-                        name: "config".to_owned(),
-                        mount_path: "/workspace/input.json".to_owned(),
-                        sub_path: Some("input.json".to_owned()),
-                        read_only: Some(true),
-                        ..Default::default()
-                    });
-                    mounts.push(k8s_openapi::api::core::v1::VolumeMount {
-                        name: "command-output".to_owned(),
-                        mount_path: "/workspace/output".to_owned(),
-                        read_only: Some(false),
-                        ..Default::default()
-                    });
-                } else if container.name == "sidecar" {
-                    container.volume_mounts.get_or_insert_with(Vec::new).push(
-                        k8s_openapi::api::core::v1::VolumeMount {
-                            name: "command-output".to_owned(),
-                            mount_path: "/workspace/output".to_owned(),
-                            read_only: Some(true),
-                            ..Default::default()
-                        },
-                    );
-                }
-            }
-        }
+        let objects = manifest::command_task_objects(spec, cmd, &self.cfg);
 
         let handle = PodHandle {
             namespace: spec.namespace.clone(),
@@ -468,39 +417,58 @@ impl Backend for KataPodBackend {
         let pod_handle: PodHandle = serde_json::from_value(handle.0.clone())
             .map_err(|err| LaunchError::Handle(err.to_string()))?;
         let pods = Api::<Pod>::namespaced(self.client.clone(), &pod_handle.namespace);
-        let exit_code = loop {
-            match pods.get(&pod_handle.pod).await {
-                Ok(pod) => {
-                    if let Some(statuses) = pod
-                        .status
-                        .as_ref()
-                        .and_then(|s| s.container_statuses.as_ref())
-                        && let Some(agent) = statuses.iter().find(|c| c.name == "agent")
-                        && let Some(term) = agent.state.as_ref().and_then(|s| s.terminated.as_ref())
-                    {
-                        break term.exit_code;
-                    }
-                    if let Some(phase) = pod.status.as_ref().and_then(|s| s.phase.as_deref())
-                        && matches!(phase, "Succeeded" | "Failed")
-                    {
-                        break if phase == "Succeeded" { 0 } else { 1 };
+        let pod_name = pod_handle.pod.clone();
+        let exit_code = wait_for_agent_exit(
+            || {
+                let pods = pods.clone();
+                let pod_name = pod_name.clone();
+                async move {
+                    match pods.get(&pod_name).await {
+                        Ok(pod) => Ok(extract_agent_exit_code(&pod)),
+                        Err(kube::Error::Api(status))
+                            if status.is_not_found() || status.code == 410 =>
+                        {
+                            Err(WaitPollError::Vanished(format!(
+                                "command pod {pod_name} vanished"
+                            )))
+                        }
+                        Err(error) => Err(WaitPollError::Transient(LaunchError::Kubernetes(error))),
                     }
                 }
-                Err(kube::Error::Api(status)) if status.is_not_found() => {
-                    return Err(LaunchError::PodVanished(format!(
-                        "command pod {} vanished",
-                        pod_handle.pod
-                    )));
-                }
-                Err(error) => return Err(LaunchError::Kubernetes(error)),
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        };
+            },
+            Duration::from_millis(500),
+            MAX_WAIT_COMMAND_TRANSIENT_ERRORS,
+        )
+        .await?;
+
+        // Capture the bounded regular result file (<= 64 KiB, no symlinks) from
+        // the read-only `result-reader` container before the caller tears down
+        // the pod (§8.6, 1.8).
+        let read_args = vec![
+            "read-result".to_owned(),
+            "--dir".to_owned(),
+            "/workspace/output".to_owned(),
+            "--path".to_owned(),
+            cmd.result_path.clone(),
+        ];
+        let exec_res = tokio::time::timeout(
+            READ_RESULT_TIMEOUT,
+            self.exec_in_container(handle, RESULT_READER_CONTAINER, &read_args, None),
+        )
+        .await
+        .map_err(|_| {
+            LaunchError::Handle(format!(
+                "timed out capturing command result {}",
+                cmd.result_path
+            ))
+        })??;
+        let captured = parse_captured_result(&exec_res.stdout)?;
+
         let stderr = pods
             .logs(
                 &pod_handle.pod,
                 &kube::api::LogParams {
-                    container: Some("agent".to_owned()),
+                    container: Some(AGENT_CONTAINER.to_owned()),
                     tail_lines: Some(64),
                     limit_bytes: Some(8192),
                     ..Default::default()
@@ -514,9 +482,9 @@ impl Backend for KataPodBackend {
             class: cmd.class.clone(),
             image: cmd.image.clone(),
             result_path: cmd.result_path.clone(),
-            result_digest: None,
-            result_bytes: None,
-            result: None,
+            result_digest: captured.digest,
+            result_bytes: captured.bytes,
+            result: captured.value,
             stderr,
         })
     }
@@ -998,6 +966,17 @@ impl KataPodBackend {
         args: &[String],
         stdin: Option<&[u8]>,
     ) -> Result<std::process::Output, LaunchError> {
+        self.exec_in_container(handle, SIDECAR_CONTAINER, args, stdin)
+            .await
+    }
+
+    async fn exec_in_container(
+        &self,
+        handle: &Handle,
+        container: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
+    ) -> Result<std::process::Output, LaunchError> {
         use kube::api::AttachParams;
         use tokio::io::AsyncWriteExt;
 
@@ -1008,7 +987,7 @@ impl KataPodBackend {
                 &handle.pod,
                 manifest::sidecar_argv(args),
                 &AttachParams {
-                    container: Some(SIDECAR_CONTAINER.to_owned()),
+                    container: Some(container.to_owned()),
                     stdin: stdin.is_some(),
                     stdout: true,
                     stderr: true,
@@ -1680,6 +1659,144 @@ fn classify_live_inputs_exec_error(error: LaunchError) -> LaunchError {
     error
 }
 
+enum WaitPollError {
+    Vanished(String),
+    Transient(LaunchError),
+}
+
+fn extract_agent_exit_code(pod: &Pod) -> Option<i32> {
+    if let Some(statuses) = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+        && let Some(agent) = statuses.iter().find(|c| c.name == AGENT_CONTAINER)
+        && let Some(term) = agent.state.as_ref().and_then(|s| s.terminated.as_ref())
+    {
+        return Some(term.exit_code);
+    }
+    if let Some(phase) = pod.status.as_ref().and_then(|s| s.phase.as_deref())
+        && matches!(phase, "Succeeded" | "Failed")
+    {
+        return Some(if phase == "Succeeded" { 0 } else { 1 });
+    }
+    None
+}
+
+async fn wait_for_agent_exit<F, Fut>(
+    mut poll: F,
+    base_interval: Duration,
+    max_consecutive_errors: usize,
+) -> Result<i32, LaunchError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<i32>, WaitPollError>>,
+{
+    let mut consecutive_errors = 0usize;
+    loop {
+        match poll().await {
+            Ok(Some(code)) => return Ok(code),
+            Ok(None) => {
+                consecutive_errors = 0;
+                tokio::time::sleep(base_interval).await;
+            }
+            Err(WaitPollError::Vanished(msg)) => {
+                return Err(LaunchError::PodVanished(msg));
+            }
+            Err(WaitPollError::Transient(err)) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= max_consecutive_errors.max(1) {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    error = %err,
+                    attempt = consecutive_errors,
+                    max = max_consecutive_errors,
+                    "transient error polling command pod; retrying"
+                );
+                let shift = (consecutive_errors.saturating_sub(1)).min(4) as u32;
+                let backoff = base_interval
+                    .saturating_mul(1u32 << shift)
+                    .min(Duration::from_secs(5));
+                tokio::time::sleep(backoff).await;
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct CapturedResult {
+    digest: Option<String>,
+    bytes: Option<u64>,
+    value: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ReadResultEnvelope {
+    Missing,
+    Ok {
+        bytes: u64,
+        sha256: String,
+        hex: String,
+    },
+}
+
+fn parse_captured_result(stdout: &[u8]) -> Result<CapturedResult, LaunchError> {
+    let env: ReadResultEnvelope = serde_json::from_slice(stdout)
+        .map_err(|err| LaunchError::Handle(format!("invalid read-result envelope: {err}")))?;
+    match env {
+        ReadResultEnvelope::Missing => Ok(CapturedResult {
+            digest: None,
+            bytes: None,
+            value: None,
+        }),
+        ReadResultEnvelope::Ok { bytes, sha256, hex } => {
+            if bytes as usize > daimyo_types::command_task::COMMAND_RESULT_MAX_BYTES {
+                return Err(LaunchError::Handle(format!(
+                    "command result exceeded {} byte limit",
+                    daimyo_types::command_task::COMMAND_RESULT_MAX_BYTES
+                )));
+            }
+            let raw = hex::decode(&hex)
+                .map_err(|err| LaunchError::Handle(format!("invalid result hex payload: {err}")))?;
+            if raw.len() > daimyo_types::command_task::COMMAND_RESULT_MAX_BYTES {
+                return Err(LaunchError::Handle(format!(
+                    "command result exceeded {} byte limit",
+                    daimyo_types::command_task::COMMAND_RESULT_MAX_BYTES
+                )));
+            }
+            if raw.len() as u64 != bytes {
+                return Err(LaunchError::Handle(format!(
+                    "captured result byte count mismatch ({} != {bytes})",
+                    raw.len()
+                )));
+            }
+            let computed = hex::encode(Sha256::digest(&raw));
+            if computed != sha256 {
+                return Err(LaunchError::Handle(format!(
+                    "captured result sha256 mismatch (computed {computed}, reported {sha256})"
+                )));
+            }
+            let value = match serde_json::from_slice::<serde_json::Value>(&raw) {
+                Ok(json) => json,
+                Err(_) => {
+                    let text = String::from_utf8(raw).map_err(|_| {
+                        LaunchError::Handle(
+                            "captured command result is neither valid JSON nor UTF-8".to_owned(),
+                        )
+                    })?;
+                    serde_json::Value::String(text)
+                }
+            };
+            Ok(CapturedResult {
+                digest: Some(computed),
+                bytes: Some(bytes),
+                value: Some(value),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 async fn check_inputs_response(
     response: reqwest::Response,
@@ -2048,5 +2165,236 @@ mod restore_tests {
         }))
         .unwrap();
         assert!(restore_failure(&pod).is_none());
+    }
+
+    #[test]
+    fn command_task_manifest_mounts_output_on_agent_sidecar_and_result_reader() {
+        use daimyo_types::command_task::CommandTaskSpec;
+        use daimyo_types::crd::Resources;
+        use daimyo_types::grants::GrantsFile;
+        use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
+        use daimyo_types::workload::Workload;
+
+        let workload = Workload::Task(TaskId::generate());
+        let spec = LaunchSpec {
+            runtime: crate::Runtime::Pod,
+            target: crate::LaunchTarget {
+                workload: workload.clone(),
+                org: OrgName::new("seven30").unwrap(),
+                project: ProjectName::new("cicada").unwrap(),
+                agent: AgentName::new("command-runner").unwrap(),
+            },
+            image: "registry.example/runner@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "512Mi".to_owned(),
+                workspace: "1Gi".to_owned(),
+                requests: None,
+            },
+            env: Default::default(),
+            grants: GrantsFile::new(workload, Vec::new()),
+            config_bundle: serde_json::json!({}),
+            deadline: Utc::now() + chrono::Duration::minutes(5),
+            sidecar_image: "registry.example/sidecar:v2".to_owned(),
+            namespace: "seven30-tasks".to_owned(),
+            restore: None,
+            journal_restore: None,
+            files: None,
+            memory_fetch: None,
+            workspace_readonly_in_sidecar: false,
+            mounts: Vec::new(),
+            workspace: WorkspaceVolume::EmptyDir,
+            cache_affinity: None,
+        };
+        let cmd = CommandTaskSpec {
+            class: "fixed-runner".to_owned(),
+            image: spec.image.clone(),
+            command: vec!["/bin/check".to_owned(), "--json".to_owned()],
+            result_path: "report.json".to_owned(),
+            input: serde_json::json!({"rev": "abc"}),
+            resources: spec.resources.clone(),
+            env: Default::default(),
+            effective_deadline_secs: 300,
+            grants: Vec::new(),
+        };
+        let objects = manifest::command_task_objects(&spec, &cmd, &KataConfig::default());
+        assert_eq!(
+            objects
+                .config_map
+                .data
+                .as_ref()
+                .and_then(|d| d.get("input.json"))
+                .map(String::as_str),
+            Some(r#"{"rev":"abc"}"#)
+        );
+        let pod_spec = objects.pod.spec.expect("pod spec");
+        assert_eq!(pod_spec.restart_policy.as_deref(), Some("Never"));
+
+        // Native sidecar lives in init_containers and mounts command-output read-only.
+        let sidecar = pod_spec
+            .init_containers
+            .as_ref()
+            .and_then(|c| c.iter().find(|c| c.name == SIDECAR_CONTAINER))
+            .expect("native sidecar in init_containers");
+        assert!(
+            sidecar
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.mount_path == "/workspace/output" && m.read_only == Some(true))
+        );
+
+        // Agent container runs cmd.command and mounts /workspace/output rw + /workspace/input.json ro.
+        let agent = pod_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .expect("agent container");
+        assert_eq!(agent.command.as_ref(), Some(&cmd.command));
+        assert!(agent.readiness_probe.is_none());
+        let agent_mounts = agent.volume_mounts.as_ref().unwrap();
+        assert!(
+            agent_mounts
+                .iter()
+                .any(|m| m.mount_path == "/workspace/output" && m.read_only == Some(false))
+        );
+        assert!(
+            agent_mounts
+                .iter()
+                .any(|m| m.mount_path == "/workspace/input.json" && m.read_only == Some(true))
+        );
+
+        // result-reader container holds /workspace/output read-only with zero secrets.
+        let reader = pod_spec
+            .containers
+            .iter()
+            .find(|c| c.name == RESULT_READER_CONTAINER)
+            .expect("result-reader container");
+        assert_eq!(
+            reader.command.as_ref(),
+            Some(&vec!["/daimyo-sidecar".to_owned(), "hold".to_owned()])
+        );
+        let reader_mounts = reader.volume_mounts.as_ref().unwrap();
+        assert_eq!(reader_mounts.len(), 1);
+        assert_eq!(reader_mounts[0].mount_path, "/workspace/output");
+        assert_eq!(reader_mounts[0].read_only, Some(true));
+    }
+
+    #[test]
+    fn parse_captured_result_verifies_digest_size_json_utf8_and_missing() {
+        let missing = parse_captured_result(br#"{"status":"missing"}"#).expect("missing ok");
+        assert_eq!(missing.digest, None);
+        assert_eq!(missing.bytes, None);
+        assert_eq!(missing.value, None);
+
+        let body = br#"{"assertion":"passed"}"#;
+        let digest = hex::encode(Sha256::digest(body));
+        let payload = serde_json::json!({
+            "status": "ok",
+            "bytes": body.len(),
+            "sha256": digest,
+            "hex": hex::encode(body),
+        });
+        let ok = parse_captured_result(payload.to_string().as_bytes()).expect("json ok");
+        assert_eq!(ok.digest.as_deref(), Some(digest.as_str()));
+        assert_eq!(ok.bytes, Some(body.len() as u64));
+        assert_eq!(ok.value, Some(serde_json::json!({"assertion": "passed"})));
+
+        // Plain UTF-8 text falls back to Value::String.
+        let text = b"plain output\n";
+        let text_digest = hex::encode(Sha256::digest(text));
+        let text_payload = serde_json::json!({
+            "status": "ok",
+            "bytes": text.len(),
+            "sha256": text_digest,
+            "hex": hex::encode(text),
+        });
+        let ok_text = parse_captured_result(text_payload.to_string().as_bytes()).expect("utf8 ok");
+        assert_eq!(
+            ok_text.value,
+            Some(serde_json::Value::String("plain output\n".to_owned()))
+        );
+
+        // Digest mismatch is rejected.
+        let bad_digest = serde_json::json!({
+            "status": "ok",
+            "bytes": body.len(),
+            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "hex": hex::encode(body),
+        });
+        assert!(parse_captured_result(bad_digest.to_string().as_bytes()).is_err());
+
+        // > 64 KiB payload is rejected.
+        let oversize = vec![b'x'; daimyo_types::command_task::COMMAND_RESULT_MAX_BYTES + 1];
+        let oversize_payload = serde_json::json!({
+            "status": "ok",
+            "bytes": oversize.len(),
+            "sha256": hex::encode(Sha256::digest(&oversize)),
+            "hex": hex::encode(&oversize),
+        });
+        assert!(parse_captured_result(oversize_payload.to_string().as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_agent_exit_retries_transient_errors_and_fails_fast_on_vanished() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 3 transient errors followed by running, then exit code 42 -> succeeds!
+        let attempts = AtomicUsize::new(0);
+        let code = wait_for_agent_exit(
+            || {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    match n {
+                        0..=2 => Err(WaitPollError::Transient(LaunchError::Handle(
+                            "transient 500".to_owned(),
+                        ))),
+                        3 => Ok(None),
+                        _ => Ok(Some(42)),
+                    }
+                }
+            },
+            Duration::from_millis(1),
+            5,
+        )
+        .await
+        .expect("transient errors should retry and succeed");
+        assert_eq!(code, 42);
+        assert_eq!(attempts.load(Ordering::SeqCst), 5);
+
+        // 404/Vanished fails immediately on first attempt without retrying.
+        let vanished_attempts = AtomicUsize::new(0);
+        let err = wait_for_agent_exit(
+            || {
+                vanished_attempts.fetch_add(1, Ordering::SeqCst);
+                async move { Err(WaitPollError::Vanished("pod gone".to_owned())) }
+            },
+            Duration::from_millis(1),
+            5,
+        )
+        .await
+        .expect_err("vanished pod must fail immediately");
+        assert!(matches!(err, LaunchError::PodVanished(_)));
+        assert_eq!(vanished_attempts.load(Ordering::SeqCst), 1);
+
+        // Exceeding max consecutive transient errors fails cleanly.
+        let exhaust_attempts = AtomicUsize::new(0);
+        let err = wait_for_agent_exit(
+            || {
+                exhaust_attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err(WaitPollError::Transient(LaunchError::Handle(
+                        "apiserver down".to_owned(),
+                    )))
+                }
+            },
+            Duration::from_millis(1),
+            3,
+        )
+        .await
+        .expect_err("exhausted retries must fail");
+        assert!(matches!(err, LaunchError::Handle(_)));
+        assert_eq!(exhaust_attempts.load(Ordering::SeqCst), 3);
     }
 }

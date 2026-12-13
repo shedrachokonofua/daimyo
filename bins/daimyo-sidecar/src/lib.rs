@@ -25,6 +25,7 @@ pub mod mcp;
 pub mod memory;
 pub mod policy;
 pub mod proxy;
+pub mod result_capture;
 pub mod s3;
 pub mod server;
 pub mod snapshot;

@@ -13,7 +13,7 @@ use daimyo_sidecar::config::SidecarConfig;
 use daimyo_sidecar::error::Error;
 use daimyo_sidecar::{
     bootstrap, conformance, inputs, install_crypto_provider, install_grants, journal, memory,
-    server, snapshot,
+    result_capture, server, snapshot,
 };
 
 fn main() -> ExitCode {
@@ -124,6 +124,8 @@ async fn run() -> Result<(), Error> {
         Some("memory-sync") => memory::sync_command(&args[1..]).await,
         Some("read-grants") => install_grants::read_grants_command(&args[1..]).await,
         Some("install-grants") => install_grants::install_grants_command(&args[1..]).await,
+        Some("read-result") => result_capture::read_result_command(&args[1..]).await,
+        Some("hold") => result_capture::hold_command().await,
         Some("conformance") => serve(conformance::from_env().await?).await,
         _ => serve(SidecarConfig::load(grants_arg(&args).as_deref())?).await,
     }

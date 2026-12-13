@@ -751,3 +751,546 @@ async fn command_task_recovered_by_id_after_restart() {
     assert_eq!(lookup.state, "succeeded");
     assert_eq!(lookup.mode.as_deref(), Some("command"));
 }
+
+struct FinishObservingBackend {
+    inner: Arc<FakeBackend>,
+    store: Store,
+    observed_state_at_finish: std::sync::Mutex<Option<(TaskState, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl daimyo_launcher::Backend for FinishObservingBackend {
+    async fn prepare_grants(
+        &self,
+        target: &daimyo_launcher::LaunchTarget,
+    ) -> Result<daimyo_types::grants::SecretBinding, daimyo_launcher::LaunchError> {
+        self.inner.prepare_grants(target).await
+    }
+
+    async fn start(
+        &self,
+        spec: &daimyo_launcher::LaunchSpec,
+    ) -> Result<(daimyo_launcher::Handle, Url), daimyo_launcher::LaunchError> {
+        self.inner.start(spec).await
+    }
+
+    async fn start_command(
+        &self,
+        spec: &daimyo_launcher::LaunchSpec,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<daimyo_launcher::Handle, daimyo_launcher::LaunchError> {
+        self.inner.start_command(spec, cmd).await
+    }
+
+    async fn wait_command(
+        &self,
+        handle: &daimyo_launcher::Handle,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<CommandTaskOutcome, daimyo_launcher::LaunchError> {
+        self.inner.wait_command(handle, cmd).await
+    }
+
+    async fn locate(
+        &self,
+        handle: &daimyo_launcher::Handle,
+    ) -> Result<Option<Url>, daimyo_launcher::LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &daimyo_launcher::Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, daimyo_launcher::LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &daimyo_launcher::Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), daimyo_launcher::LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+
+    async fn finish(
+        &self,
+        handle: &daimyo_launcher::Handle,
+    ) -> Result<(), daimyo_launcher::LaunchError> {
+        let task_raw = handle
+            .0
+            .get("task")
+            .and_then(|v| v.as_str())
+            .expect("task handle");
+        let task_str = task_raw.strip_prefix("task:").unwrap_or(task_raw);
+        let task_id: daimyo_types::ids::TaskId = task_str.parse().expect("task id");
+        let mut conn = self.store.engine_conn().await.expect("conn");
+        let row = daimyo_store::tasks::get(&mut conn, &task_id)
+            .await
+            .expect("get task")
+            .expect("task exists");
+        *self.observed_state_at_finish.lock().unwrap() = Some((row.state, row.result.is_some()));
+        self.inner.finish(handle).await
+    }
+}
+
+/// 1.8: terminal state and captured result MUST be persisted in Postgres BEFORE
+/// `backend.finish` tears down the command pod so a crash cannot lose the result.
+#[tokio::test]
+async fn command_task_persists_result_before_pod_teardown() {
+    let fake = Arc::new(FakeBackend::new());
+    let h = CommandHarness::new(Arc::clone(&fake)).await;
+    h.create_budget("b-persist-first").await;
+
+    let observer = Arc::new(FinishObservingBackend {
+        inner: Arc::clone(&fake),
+        store: h.store.clone(),
+        observed_state_at_finish: std::sync::Mutex::new(None),
+    });
+    let deps = Arc::new(EngineDeps {
+        store: h.deps.store.clone(),
+        live: None,
+        backend: observer.clone(),
+        broker: h.deps.broker.clone(),
+        archive: None,
+        metrics: h.deps.metrics.clone(),
+        a2a_http: h.deps.a2a_http.clone(),
+        authz: h.deps.authz.clone(),
+        cfg: h.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let admission = Admission::new(Arc::clone(&deps));
+    let principal = h.principal();
+
+    let created = admission
+        .create_command_task(
+            &principal,
+            &h.sample_request("b-persist-first", "k-persist"),
+        )
+        .await
+        .expect("admitted");
+
+    let shutdown = CancellationToken::new();
+    let engine = Engine::new(Arc::clone(&deps));
+    let handle = tokio::spawn({
+        let s = shutdown.clone();
+        async move { engine.run(s).await }
+    });
+
+    let done = wait_for_state(&admission, &principal, &created.id, TaskState::Succeeded).await;
+    // Give teardown a moment after Succeeded is persisted.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    shutdown.cancel();
+    let _ = handle.await;
+
+    assert_eq!(done.state, TaskState::Succeeded);
+    let observed = *observer.observed_state_at_finish.lock().unwrap();
+    assert_eq!(
+        observed,
+        Some((TaskState::Succeeded, true)),
+        "tasks.state=succeeded and tasks.result MUST already be persisted before backend.finish tears down the pod"
+    );
+}
+
+/// 1.8: canceling a command task while Admitted or Starting MUST end `Canceled`
+/// (not `Failed` with "grants were revoked before launch") and MUST NOT launch
+/// `start_command`.
+#[tokio::test]
+async fn command_task_cancel_while_starting_ends_canceled_and_does_not_launch() {
+    let fake = Arc::new(FakeBackend::new());
+    let h = CommandHarness::new(Arc::clone(&fake)).await;
+    h.create_budget("b-cancel-starting").await;
+    let admission = Admission::new(Arc::clone(&h.deps));
+    let principal = h.principal();
+
+    // Case A: task is already in Starting (no handle yet), then canceled before launch completes.
+    let created = admission
+        .create_command_task(
+            &principal,
+            &h.sample_request("b-cancel-starting", "k-cancel-starting"),
+        )
+        .await
+        .expect("admitted");
+    {
+        let mut conn = h.store.engine_conn().await.unwrap();
+        sqlx::query(
+            "UPDATE tasks SET state = 'starting', lease_owner = 'dead-replica', lease_expires_at = now() - interval '1 minute' WHERE id = $1",
+        )
+        .bind(created.id.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    admission
+        .cancel(&principal, &created.id, None)
+        .await
+        .expect("cancel requested");
+
+    let shutdown = CancellationToken::new();
+    let engine = Engine::new(Arc::clone(&h.deps));
+    let handle = tokio::spawn({
+        let s = shutdown.clone();
+        async move { engine.run(s).await }
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        let view = admission.get(&principal, &created.id).await.unwrap();
+        if view.state.is_terminal() {
+            break view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    shutdown.cancel();
+    let _ = handle.await;
+
+    assert_eq!(
+        ended.state,
+        TaskState::Canceled,
+        "cancel while Starting must end Canceled, not {:?}",
+        ended.state
+    );
+    assert_eq!(
+        fake.command_start_count(),
+        0,
+        "canceled command task must never call start_command"
+    );
+}
+
+struct ProjectForbidAuthz;
+
+#[async_trait::async_trait]
+impl AuthzSource for ProjectForbidAuthz {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+        let policies = [
+            (
+                "org-command-tasks".to_owned(),
+                r#"permit(principal is User, action == Action::"sandbox::create", resource is SandboxClass);"#.to_owned(),
+            ),
+            (
+                "forbid-project".to_owned(),
+                r#"forbid(principal is User, action == Action::"agent::invoke", resource is Operation) when { resource in Project::"cicada" };"#.to_owned(),
+            ),
+        ];
+        Ok(Arc::new(
+            Authorizer::for_org(&policies).expect("policies compile"),
+        ))
+    }
+}
+
+/// 1.8: missing project MUST be rejected (not silently skip quotas), and
+/// project-scoped Cedar forbid policies MUST deny command task admission.
+#[tokio::test]
+async fn command_task_missing_project_and_project_authz_denied() {
+    let fake = Arc::new(FakeBackend::new());
+    let h = CommandHarness::new(Arc::clone(&fake)).await;
+    h.create_budget("b-proj").await;
+    let admission = Admission::new(Arc::clone(&h.deps));
+    let principal = h.principal();
+
+    // Missing project must return NotFound.
+    let mut missing_proj = h.sample_request("b-proj", "k-missing-proj");
+    missing_proj.project = ProjectName::new("does-not-exist").unwrap();
+    let err = admission
+        .create_command_task(&principal, &missing_proj)
+        .await
+        .expect_err("missing project must be rejected");
+    assert_eq!(err.kind, ProblemKind::NotFound);
+
+    // Project forbid policy must return PolicyDenied even when SandboxCreate is allowed.
+    let forbid_deps = Arc::new(EngineDeps {
+        store: h.deps.store.clone(),
+        live: None,
+        backend: h.deps.backend.clone(),
+        broker: h.deps.broker.clone(),
+        archive: None,
+        metrics: h.deps.metrics.clone(),
+        a2a_http: h.deps.a2a_http.clone(),
+        authz: Arc::new(ProjectForbidAuthz),
+        cfg: h.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let forbid_admission = Admission::new(forbid_deps);
+    let err = forbid_admission
+        .create_command_task(&principal, &h.sample_request("b-proj", "k-forbid-proj"))
+        .await
+        .expect_err("project forbid policy must deny command task");
+    assert_eq!(err.kind, ProblemKind::PolicyDenied);
+}
+
+/// 1.8: Kubernetes grants on command tasks MUST reserve the grants Secret
+/// binding before minting instead of failing with missing Secret binding, and
+/// launch-time recheck MUST re-validate org grant policy before launch.
+#[tokio::test]
+async fn command_task_k8s_grant_binding_and_launch_policy_recheck() {
+    let fake = Arc::new(FakeBackend::new());
+    let h = CommandHarness::new(Arc::clone(&fake)).await;
+    h.create_budget("b-recheck").await;
+    let admission = Admission::new(Arc::clone(&h.deps));
+    let principal = h.principal();
+
+    // 1. Admit a command task with an allowed git grant, then tighten org policy
+    //    to remove the repo before engine launches it -> launch recheck MUST block start!
+    let mut git_req = h.sample_request("b-recheck", "k-recheck-git");
+    git_req.grants = vec![GrantSpec {
+        name: "repo".to_owned(),
+        model: None,
+        git: Some(GitGrant {
+            repo: "github.com/seven30/app".to_owned(),
+            access: daimyo_types::crd::GitAccess::Read,
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+        }),
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    }];
+    let admitted = admission
+        .create_command_task(&principal, &git_req)
+        .await
+        .expect("admitted while repo allowed");
+
+    // Tighten org policy so `github.com/seven30/*` is no longer allowed.
+    {
+        let mut conn = h.store.engine_conn().await.unwrap();
+        let org_row = daimyo_store::orgs::get(&mut conn, ORG)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut spec: OrgSpec = serde_json::from_value(org_row.spec).unwrap();
+        spec.git.as_mut().unwrap().allowed_repos = vec!["github.com/seven30/other".to_owned()];
+        daimyo_store::orgs::upsert(
+            &mut conn,
+            ORG,
+            &serde_json::to_value(&spec).unwrap(),
+            org_row.generation + 1,
+        )
+        .await
+        .unwrap();
+    }
+
+    let shutdown = CancellationToken::new();
+    let engine = Engine::new(Arc::clone(&h.deps));
+    let handle = tokio::spawn({
+        let s = shutdown.clone();
+        async move { engine.run(s).await }
+    });
+
+    let failed = wait_for_state(&admission, &principal, &admitted.id, TaskState::Failed).await;
+    shutdown.cancel();
+    let _ = handle.await;
+
+    assert_eq!(
+        fake.command_start_count(),
+        0,
+        "launch-time recheck must block pod start after org policy revokes repo"
+    );
+    assert!(
+        failed
+            .failure_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("policy"),
+        "expected policy failure message, got {:?}",
+        failed.failure_message
+    );
+
+    // 2. Enable org kubernetes service account and verify command task calls
+    //    `prepare_grants` (so it does NOT fail with "requires the task grants Secret binding").
+    {
+        let mut conn = h.store.engine_conn().await.unwrap();
+        let org_row = daimyo_store::orgs::get(&mut conn, ORG)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut spec: OrgSpec = serde_json::from_value(org_row.spec).unwrap();
+        spec.kubernetes = Some(daimyo_types::crd::KubernetesConfig {
+            service_accounts: vec!["runner".to_owned()],
+        });
+        daimyo_store::orgs::upsert(
+            &mut conn,
+            ORG,
+            &serde_json::to_value(&spec).unwrap(),
+            org_row.generation + 1,
+        )
+        .await
+        .unwrap();
+    }
+    let mut k8s_req = h.sample_request("b-recheck", "k-k8s-grant");
+    k8s_req.grants = vec![GrantSpec {
+        name: "cluster".to_owned(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: Some(daimyo_types::crd::KubernetesGrant {
+            service_account: "runner".to_owned(),
+        }),
+    }];
+    let k8s_task = admission
+        .create_command_task(&principal, &k8s_req)
+        .await
+        .expect("k8s grant admitted");
+
+    let shutdown2 = CancellationToken::new();
+    let engine2 = Engine::new(Arc::clone(&h.deps));
+    let handle2 = tokio::spawn({
+        let s = shutdown2.clone();
+        async move { engine2.run(s).await }
+    });
+    let ended = wait_for_state(&admission, &principal, &k8s_task.id, TaskState::Failed).await;
+    shutdown2.cancel();
+    let _ = handle2.await;
+
+    // Because FakeBroker has no K8s token issuer configured, it should reach the
+    // token issuer check ("not configured"), NOT fail early with "requires the task grants Secret binding"!
+    let msg = ended.failure_message.as_deref().unwrap_or("");
+    assert!(
+        !msg.contains("Secret binding"),
+        "command task must reserve grants Secret binding for k8s grants, got: {msg}"
+    );
+}
+
+/// §8.7 + Review §3 conformance case: lose the command admission response,
+/// mutate the SandboxClass, restart the engine before collection, replay the
+/// admission request by idempotency key, and verify one task, one execution,
+/// one measurement, and one final zero-cost charge.
+#[tokio::test]
+async fn command_task_conformance_lost_admit_class_change_restart_replay_one_zero_charge() {
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let fake = Arc::new(FakeBackend::new().with_command_gate(gate_rx));
+    let h = CommandHarness::new(Arc::clone(&fake)).await;
+    h.create_budget("b-conf").await;
+    let admission_1 = Admission::new(Arc::clone(&h.deps));
+    let principal = h.principal();
+
+    // 1. Admit command task; caller "loses" the response.
+    let req = h.sample_request("b-conf", "k-conf-lost");
+    let original = admission_1
+        .create_command_task(&principal, &req)
+        .await
+        .expect("initial admission succeeds");
+
+    // 2. Engine #1 launches the command pod (with frozen FIXED_IMAGE) and persists handle.
+    let shutdown_1 = CancellationToken::new();
+    let handle_1 = tokio::spawn({
+        let engine = Engine::new(Arc::clone(&h.deps));
+        let s = shutdown_1.clone();
+        async move { engine.run(s).await }
+    });
+    wait_for_state(&admission_1, &principal, &original.id, TaskState::Running).await;
+    assert_eq!(fake.command_start_count(), 1);
+
+    // 3. Mutate the SandboxClass to OTHER_IMAGE while the task is in flight.
+    let mutated_class = serde_json::to_value(SandboxClassSpec {
+        image: Some(OTHER_IMAGE.to_owned()),
+        image_repository: None,
+        resources: Resources {
+            cpu: "500m".to_owned(),
+            memory: "512Mi".to_owned(),
+            workspace: "1Gi".to_owned(),
+            requests: None,
+        },
+        default_ttl: CrdDuration::parse("5m").unwrap(),
+        max_ttl: CrdDuration::parse("10m").unwrap(),
+        env: Default::default(),
+    })
+    .unwrap();
+    {
+        let mut conn = h.store.engine_conn().await.unwrap();
+        daimyo_store::sandboxes::upsert_class(
+            &mut conn,
+            ORG,
+            "fixed-runner",
+            &mutated_class,
+            2,
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    // 4. Restart the controller before result collection.
+    shutdown_1.cancel();
+    let _ = handle_1.await;
+
+    let deps_2 = CommandHarness::build_deps(&h.store, Arc::clone(&fake), &h.org, "replica-conf-2");
+    let admission_2 = Admission::new(Arc::clone(&deps_2));
+
+    // 5. Caller replays the exact admission request by idempotency key after
+    //    both the class mutation and the restart -> recovers the same task!
+    let replayed = admission_2
+        .create_command_task(&principal, &req)
+        .await
+        .expect("idempotent replay must recover original task across class change + restart");
+    assert_eq!(replayed.id, original.id);
+    assert_eq!(replayed.command_image.as_deref(), Some(FIXED_IMAGE));
+
+    // 6. Start Engine #2 to adopt and finish collecting the measurement.
+    let shutdown_2 = CancellationToken::new();
+    let handle_2 = tokio::spawn({
+        let engine = Engine::new(Arc::clone(&deps_2));
+        let s = shutdown_2.clone();
+        async move { engine.run(s).await }
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _ = gate_tx.send(true);
+
+    let done = wait_for_state(&admission_2, &principal, &original.id, TaskState::Succeeded).await;
+
+    // 7. Wait for settlement to record the final zero-cost charge before
+    //    shutting down Engine #2.
+    let budgets = Budgets::new(Arc::clone(&deps_2));
+    let feed_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let feed = loop {
+        let feed = budgets
+            .list_costs(
+                &principal,
+                &h.org,
+                "b-conf",
+                &CostFeedQuery {
+                    after: None,
+                    limit: Some(20),
+                    snapshot: false,
+                },
+            )
+            .await
+            .expect("cost feed");
+        if !feed.items.is_empty() {
+            break feed;
+        }
+        assert!(
+            tokio::time::Instant::now() < feed_deadline,
+            "timed out waiting for zero-cost feed entry"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    shutdown_2.cancel();
+    let _ = handle_2.await;
+
+    assert_eq!(fake.command_start_count(), 1, "must execute exactly once");
+    let result = done.result.expect("measurement captured");
+    assert_eq!(result["image"], json!(FIXED_IMAGE));
+    assert_eq!(result["exitCode"], json!(0));
+    assert_eq!(result["resultDigest"].as_str().unwrap().len(), 64);
+
+    assert_eq!(feed.items.len(), 1);
+    assert_eq!(feed.items[0].task_id, original.id.as_str());
+    assert_eq!(feed.items[0].amount_microusd, "0");
+    assert!(feed.items[0].is_final);
+}
