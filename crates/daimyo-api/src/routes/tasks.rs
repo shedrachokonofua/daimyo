@@ -742,6 +742,9 @@ pub(super) fn task_doc(view: &TaskView) -> TaskDoc {
         grant_epoch: view.grant_epoch,
         accounting: view.accounting.clone(),
         assignment: view.assignment.clone(),
+        mode: view.mode.clone(),
+        command_class: view.command_class.clone(),
+        command_image: view.command_image.clone(),
     }
 }
 
@@ -811,6 +814,9 @@ mod tests {
             grant_epoch: None,
             accounting: None,
             assignment: None,
+            mode: None,
+            command_class: None,
+            command_image: None,
         };
 
         let without_cost = serde_json::to_value(task_doc(&view)).unwrap();

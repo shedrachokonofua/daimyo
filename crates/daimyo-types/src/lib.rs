@@ -7,6 +7,7 @@
 
 pub mod agent_result;
 pub mod budget;
+pub mod command_task;
 pub mod contract;
 pub mod crd;
 pub mod events;

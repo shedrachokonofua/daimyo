@@ -347,6 +347,180 @@ impl Backend for KataPodBackend {
         }
     }
 
+    async fn start_command(
+        &self,
+        spec: &LaunchSpec,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<Handle, LaunchError> {
+        let mut objects = manifest::task_objects(spec, &self.cfg);
+        let input_json = serde_json::to_string(&cmd.input).unwrap_or_else(|_| "{}".to_owned());
+        objects
+            .config_map
+            .data
+            .get_or_insert_with(std::collections::BTreeMap::new)
+            .insert("input.json".to_owned(), input_json);
+
+        if let Some(pod_spec) = objects.pod.spec.as_mut() {
+            pod_spec.restart_policy = Some("Never".to_owned());
+            pod_spec.volumes.get_or_insert_with(Vec::new).push(
+                k8s_openapi::api::core::v1::Volume {
+                    name: "command-output".to_owned(),
+                    empty_dir: Some(k8s_openapi::api::core::v1::EmptyDirVolumeSource::default()),
+                    ..Default::default()
+                },
+            );
+            for container in &mut pod_spec.containers {
+                if container.name == "agent" {
+                    container.command = Some(cmd.command.clone());
+                    container.args = None;
+                    container.readiness_probe = None;
+                    let env = container.env.get_or_insert_with(Vec::new);
+                    env.push(k8s_openapi::api::core::v1::EnvVar {
+                        name: "DAIMYO_INPUT_PATH".to_owned(),
+                        value: Some("/workspace/input.json".to_owned()),
+                        ..Default::default()
+                    });
+                    env.push(k8s_openapi::api::core::v1::EnvVar {
+                        name: "DAIMYO_OUTPUT_DIR".to_owned(),
+                        value: Some("/workspace/output".to_owned()),
+                        ..Default::default()
+                    });
+                    let mounts = container.volume_mounts.get_or_insert_with(Vec::new);
+                    mounts.push(k8s_openapi::api::core::v1::VolumeMount {
+                        name: "config".to_owned(),
+                        mount_path: "/workspace/input.json".to_owned(),
+                        sub_path: Some("input.json".to_owned()),
+                        read_only: Some(true),
+                        ..Default::default()
+                    });
+                    mounts.push(k8s_openapi::api::core::v1::VolumeMount {
+                        name: "command-output".to_owned(),
+                        mount_path: "/workspace/output".to_owned(),
+                        read_only: Some(false),
+                        ..Default::default()
+                    });
+                } else if container.name == "sidecar" {
+                    container.volume_mounts.get_or_insert_with(Vec::new).push(
+                        k8s_openapi::api::core::v1::VolumeMount {
+                            name: "command-output".to_owned(),
+                            mount_path: "/workspace/output".to_owned(),
+                            read_only: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+
+        let handle = PodHandle {
+            namespace: spec.namespace.clone(),
+            pod: objects.pod.name_any(),
+            secret: objects.secret.name_any(),
+            config_map: objects.config_map.name_any(),
+            agent_port: self.cfg.agent_port,
+            deadline: spec.deadline,
+        };
+        let secrets = Api::<Secret>::namespaced(self.client.clone(), &handle.namespace);
+        match secrets
+            .create(&PostParams::default(), &objects.secret)
+            .await
+        {
+            Ok(_) => {}
+            Err(kube::Error::Api(status)) if status.is_already_exists() => {
+                let secret = secrets
+                    .get(&objects.secret.name_any())
+                    .await
+                    .map_err(LaunchError::Kubernetes)?;
+                if secret.data != objects.secret.data {
+                    let patch = serde_json::json!({ "data": objects.secret.data });
+                    secrets
+                        .patch(
+                            &secret.name_any(),
+                            &PatchParams::default(),
+                            &Patch::Merge(&patch),
+                        )
+                        .await
+                        .map_err(LaunchError::Kubernetes)?;
+                }
+            }
+            Err(error) => return Err(create_error(error)),
+        }
+        create(
+            &Api::<ConfigMap>::namespaced(self.client.clone(), &handle.namespace),
+            &objects.config_map,
+        )
+        .await?;
+        create(
+            &Api::<Pod>::namespaced(self.client.clone(), &handle.namespace),
+            &objects.pod,
+        )
+        .await?;
+        Ok(Handle(
+            serde_json::to_value(&handle).expect("handle serializes"),
+        ))
+    }
+
+    async fn wait_command(
+        &self,
+        handle: &Handle,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<daimyo_types::command_task::CommandTaskOutcome, LaunchError> {
+        let pod_handle: PodHandle = serde_json::from_value(handle.0.clone())
+            .map_err(|err| LaunchError::Handle(err.to_string()))?;
+        let pods = Api::<Pod>::namespaced(self.client.clone(), &pod_handle.namespace);
+        let exit_code = loop {
+            match pods.get(&pod_handle.pod).await {
+                Ok(pod) => {
+                    if let Some(statuses) = pod
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.container_statuses.as_ref())
+                        && let Some(agent) = statuses.iter().find(|c| c.name == "agent")
+                        && let Some(term) = agent.state.as_ref().and_then(|s| s.terminated.as_ref())
+                    {
+                        break term.exit_code;
+                    }
+                    if let Some(phase) = pod.status.as_ref().and_then(|s| s.phase.as_deref())
+                        && matches!(phase, "Succeeded" | "Failed")
+                    {
+                        break if phase == "Succeeded" { 0 } else { 1 };
+                    }
+                }
+                Err(kube::Error::Api(status)) if status.is_not_found() => {
+                    return Err(LaunchError::PodVanished(format!(
+                        "command pod {} vanished",
+                        pod_handle.pod
+                    )));
+                }
+                Err(error) => return Err(LaunchError::Kubernetes(error)),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let stderr = pods
+            .logs(
+                &pod_handle.pod,
+                &kube::api::LogParams {
+                    container: Some("agent".to_owned()),
+                    tail_lines: Some(64),
+                    limit_bytes: Some(8192),
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()
+            .filter(|s| !s.is_empty());
+        Ok(daimyo_types::command_task::CommandTaskOutcome {
+            exit_code,
+            class: cmd.class.clone(),
+            image: cmd.image.clone(),
+            result_path: cmd.result_path.clone(),
+            result_digest: None,
+            result_bytes: None,
+            result: None,
+            stderr,
+        })
+    }
+
     async fn discard_unrecorded(
         &self,
         namespace: &str,

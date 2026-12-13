@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod attestations;
 pub mod audit;
 pub mod budgets;
+pub mod command_tasks;
 pub mod datasets;
 pub mod files;
 pub mod managed;
@@ -83,6 +84,10 @@ fn authenticated_routes(
         .route(
             "/v1/tasks/{id}/grant-state",
             get(tasks::get_task_grant_state),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/command-tasks",
+            post(command_tasks::create_command_task),
         )
         .route(
             "/v1/orgs/{org}/admissions/{key_digest}",

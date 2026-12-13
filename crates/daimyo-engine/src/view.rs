@@ -191,6 +191,15 @@ pub struct TaskView {
     /// Dispatch assignment UUID associated with this task, when present (§8.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<String>,
+    /// Execution mode (`"command"` for model-free command tasks; omitted for normal agent tasks, §8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Resolved `SandboxClass` name for command tasks (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_class: Option<String>,
+    /// Resolved container image digest for command tasks (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_image: Option<String>,
 }
 
 impl TaskView {
@@ -247,6 +256,9 @@ impl TaskView {
             grant_epoch: None,
             accounting: None,
             assignment: None,
+            mode: None,
+            command_class: None,
+            command_image: None,
         })
     }
 }
@@ -356,4 +368,16 @@ pub struct AdmissionLookupView {
     /// Canonical SHA-256 hex digest of effective grants (for tasks and sessions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_digest: Option<String>,
+    /// Execution mode (`"command"` for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Resolved `SandboxClass` name (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_class: Option<String>,
+    /// Resolved container image digest (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_image: Option<String>,
+    /// Effective deadline timestamp (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_deadline: Option<DateTime<Utc>>,
 }

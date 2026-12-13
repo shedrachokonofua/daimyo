@@ -48,6 +48,32 @@ pub trait Backend: Send + Sync {
     /// stream against.
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError>;
 
+    /// Launches a model-free batch command task without an A2A server (§8.6).
+    ///
+    /// Returns a durable [`Handle`] that [`Self::wait_command`] and [`Self::finish`]
+    /// can reattach to after a controller restart.
+    async fn start_command(
+        &self,
+        _spec: &LaunchSpec,
+        _cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<Handle, LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend does not support command tasks".to_owned(),
+        ))
+    }
+
+    /// Waits for a running command task to exit and captures its bounded
+    /// `resultPath` output (<= 64 KiB) with SHA-256 digest (§8.6).
+    async fn wait_command(
+        &self,
+        _handle: &Handle,
+        _cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<daimyo_types::command_task::CommandTaskOutcome, LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend does not support command tasks".to_owned(),
+        ))
+    }
+
     /// Removes an unrecorded launch before minting replacement credentials.
     /// Deterministic-name backends must remove all task objects, including
     /// those created before a crash could persist a handle.

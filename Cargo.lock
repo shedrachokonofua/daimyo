@@ -1726,6 +1726,7 @@ dependencies = [
  "daimyo-a2a",
  "daimyo-types",
  "futures-util",
+ "hex",
  "http",
  "insta",
  "k8s-openapi",

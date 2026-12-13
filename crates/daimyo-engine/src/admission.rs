@@ -144,6 +144,15 @@ impl Admission {
         self.create_task_inner(principal, req, false, &[]).await
     }
 
+    /// Admits a durable model-free command task (`POST .../command-tasks`, §8.6).
+    pub async fn create_command_task(
+        &self,
+        principal: &Principal,
+        req: &crate::command_task::CreateCommandTask,
+    ) -> Result<TaskView, Problem> {
+        crate::command_task::create_command_task(&self.deps, principal, req).await
+    }
+
     async fn create_task_inner(
         &self,
         principal: &Principal,
@@ -1024,6 +1033,18 @@ impl Admission {
                             .expect("accounting serializes")
                         })
                     });
+                let cmd_meta = daimyo_store::command_tasks::get_command_spec(&mut conn, &task_id)
+                    .await
+                    .map_err(unavailable)?;
+                let (mode, command_class, command_image, effective_deadline) = match cmd_meta {
+                    Some((m, Some(spec))) if m == "command" => (
+                        Some(m),
+                        Some(spec.class),
+                        Some(spec.image),
+                        Some(row.deadline),
+                    ),
+                    _ => (None, None, None, None),
+                };
                 authorize_task(
                     &self.deps,
                     &mut conn,
@@ -1042,6 +1063,10 @@ impl Admission {
                     accounting: acct,
                     revision: Some(row.revision),
                     effective_digest: gs.and_then(|g| g.effective_grant_digest),
+                    mode,
+                    command_class,
+                    command_image,
+                    effective_deadline,
                 })
             }
             "sessions" => {
@@ -1077,6 +1102,10 @@ impl Admission {
                     accounting: None,
                     revision: Some(row.revision),
                     effective_digest: grant_state.and_then(|g| g.effective_grant_digest),
+                    mode: None,
+                    command_class: None,
+                    command_image: None,
+                    effective_deadline: None,
                 })
             }
             "swarms" => {
@@ -1108,6 +1137,10 @@ impl Admission {
                     accounting: None,
                     revision: None,
                     effective_digest: None,
+                    mode: None,
+                    command_class: None,
+                    command_image: None,
+                    effective_deadline: None,
                 })
             }
             "swarm-messages" => {
@@ -1140,6 +1173,10 @@ impl Admission {
                     accounting: None,
                     revision: None,
                     effective_digest: None,
+                    mode: None,
+                    command_class: None,
+                    command_image: None,
+                    effective_deadline: None,
                 })
             }
             _ => unreachable!(),
@@ -1909,6 +1946,47 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     idempotency::request_hash(&shape)
 }
 
+/// Shared helper for command-task admission to authorize `Action::TaskRead`.
+pub(crate) async fn authorize_task_read(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &tasks::TaskRow,
+    caller: &AuthzContext,
+    request_id: Option<&str>,
+) -> Result<TaskView, Problem> {
+    authorize_task(
+        deps,
+        conn,
+        principal,
+        Action::TaskRead,
+        row,
+        caller,
+        request_id,
+    )
+    .await
+}
+
+/// Shared helper for command-task admission to authorize an arbitrary Cedar resource.
+pub(crate) async fn authorize_resource(
+    deps: &EngineDeps,
+    principal: &Principal,
+    action: Action,
+    resource: Resource,
+    caller: &AuthzContext,
+    request_id: Option<&str>,
+) -> Result<Decision, Problem> {
+    authorize(deps, principal, action, resource, caller, request_id).await
+}
+
+/// Shared helper for command-task admission to load a hydrated [`TaskView`].
+pub(crate) async fn load_task_view(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<TaskView, Problem> {
+    load_view(conn, task).await
+}
+
 /// Standard `idempotency-key-reused` problem carrying `code: "idempotency_conflict"` (§8.3).
 pub(crate) fn idempotency_conflict_problem() -> Problem {
     Problem::new(ProblemKind::IdempotencyKeyReused)
@@ -2390,6 +2468,17 @@ async fn view_of_without_cost(
                 label: acct.label,
                 operation: acct.operation,
             });
+        }
+    }
+    if let Some((mode, spec)) = daimyo_store::command_tasks::get_command_spec(conn, &view.id)
+        .await
+        .map_err(unavailable)?
+        && mode == "command"
+    {
+        view.mode = Some(mode);
+        if let Some(spec) = spec {
+            view.command_class = Some(spec.class);
+            view.command_image = Some(spec.image);
         }
     }
     if row.state.is_terminal()

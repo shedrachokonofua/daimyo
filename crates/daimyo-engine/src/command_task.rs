@@ -1,0 +1,958 @@
+//! Durable, model-free command task admission and supervision (§8.6).
+//!
+//! `POST /v1/orgs/{org}/projects/{project}/command-tasks` admits a regular
+//! durable task with `task_mode = 'command'`, reserved identity
+//! `command-runner/exec` (`r-1`), frozen `SandboxClass` settings, validated
+//! model-free grants, zero-cost accounting attribution, and full-body
+//! principal-scoped idempotency.
+
+#![allow(clippy::result_large_err)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{TimeDelta, Utc};
+use daimyo_authz::{Action, Resource};
+use daimyo_broker::MintContext;
+use daimyo_config::{
+    COMMAND_RUNNER_AGENT, COMMAND_RUNNER_OPERATION, COMMAND_RUNNER_REVISION, validate_git_grants,
+    validate_grant_names, validate_kubernetes_grants,
+};
+use daimyo_launcher::{Handle, LaunchSpec, LaunchTarget, Runtime, WorkspaceVolume};
+use daimyo_store::{command_tasks as cmd_store, idempotency, orgs, projects, sandboxes, tasks};
+use daimyo_types::budget::AccountingBinding;
+use daimyo_types::command_task::{CommandTaskSpec, validate_assignment_uuid, validate_result_path};
+use daimyo_types::crd::{
+    GrantSpec, OrgSpec, ProjectSpec, SANDBOX_TTL_MAX_SECS, SandboxClassSpec, image_repository_of,
+    is_strict_digest_image, repository_allows, tasks_namespace,
+};
+use daimyo_types::files::FileInput;
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::workload::Workload;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use crate::admission::{self, IDEMPOTENCY_SCOPE};
+use crate::deps::EngineDeps;
+use crate::events::TaskEvents;
+use crate::machine::{TaskInput, next_state};
+use crate::supervisor::SuperviseOutcome;
+use crate::view::TaskView;
+
+/// Poll interval for cancellation while a command task is running.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
+
+/// Request to admit a durable model-free command task (§8.6).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreateCommandTask {
+    /// Owning organization.
+    pub org: OrgName,
+    /// Owning project.
+    pub project: ProjectName,
+    /// Ready `SandboxClass` name.
+    pub class: String,
+    /// Caller-resolved digest image (`repository@sha256:<64 hex>`).
+    pub image: String,
+    /// Non-empty argument vector executed once.
+    pub command: Vec<String>,
+    /// File inputs staged read-only into `/workspace/inputs`.
+    pub files: Vec<FileInput>,
+    /// Explicit model-free grants validated directly against org policy (`[]` = no grants).
+    pub grants: Vec<GrantSpec>,
+    /// Positive requested deadline, capped at `SandboxClass.maxTtl` and platform max.
+    pub deadline: Duration,
+    /// Caller dispatch assignment UUID.
+    pub assignment: String,
+    /// Accounting binding (zero-cost attribution; budget must exist).
+    pub accounting: AccountingBinding,
+    /// Structured JSON input object passed to the command.
+    pub input: Value,
+    /// Relative path under the writable output directory to capture (<= 64 KiB).
+    pub result_path: String,
+    /// Caller-supplied idempotency key (required).
+    pub idempotency_key: String,
+    /// Optional request id for audit correlation.
+    pub request_id: Option<String>,
+}
+
+/// Canonical full-body idempotency hash for command task admission (§8.3, §8.6).
+pub(crate) fn command_request_hash(req: &CreateCommandTask) -> String {
+    let shape = json!({
+        "mode": "command",
+        "project": req.project.as_str(),
+        "class": &req.class,
+        "image": &req.image,
+        "command": &req.command,
+        "files": &req.files,
+        "grants": &req.grants,
+        "deadline": req.deadline.as_secs(),
+        "assignment": &req.assignment,
+        "accounting": &req.accounting,
+        "input": &req.input,
+        "resultPath": &req.result_path,
+    });
+    idempotency::request_hash(&shape)
+}
+
+/// Admits a durable, model-free command task (§8.6).
+pub(crate) async fn create_command_task(
+    deps: &Arc<EngineDeps>,
+    principal: &Principal,
+    req: &CreateCommandTask,
+) -> Result<TaskView, Problem> {
+    // 1. Structural input validation (before DB/policy work).
+    if req.idempotency_key.trim().is_empty() {
+        return Err(invalid("Idempotency-Key is required"));
+    }
+    if req.class.trim().is_empty() {
+        return Err(invalid("class must be non-empty"));
+    }
+    if req.command.is_empty() || req.command[0].is_empty() {
+        return Err(invalid("command must be a non-empty argument vector"));
+    }
+    if req.deadline.is_zero() {
+        return Err(invalid("deadline must be greater than zero"));
+    }
+    if !req.input.is_object() {
+        return Err(invalid("input must be a JSON object"));
+    }
+    validate_result_path(&req.result_path).map_err(invalid)?;
+    validate_assignment_uuid(&req.assignment).map_err(invalid)?;
+    req.accounting.validate().map_err(invalid)?;
+    if let Some(payer) = &req.accounting.budget_org
+        && payer != &req.org
+    {
+        return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+            "cross-org budget binding ({payer} != {}) is not configured",
+            req.org
+        )));
+    }
+    if matches!(principal, Principal::Workload { .. }) {
+        return Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_detail("workloads may not admit command tasks directly"));
+    }
+
+    let sub = principal.sub();
+    let hash = command_request_hash(req);
+    let key = idempotency::KeyRef {
+        org_id: req.org.as_str(),
+        scope: IDEMPOTENCY_SCOPE,
+        principal: &sub,
+        key: &req.idempotency_key,
+    };
+
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+
+    // 2. Early idempotency replay BEFORE resolving SandboxClass: retries
+    //    return the original admitted task even if the class later changed (§8.6).
+    if let Some((resource_id, held_hash)) = idempotency::held_with_hash(&mut tx, key)
+        .await
+        .map_err(unavailable)?
+    {
+        if held_hash.as_deref() != Some(hash.as_str()) {
+            return Err(admission::idempotency_conflict_problem());
+        }
+        let existing: TaskId = resource_id
+            .parse()
+            .map_err(|_| unavailable("stored task id is unreadable"))?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        let row = admission::load_row(&mut tx, &existing).await?;
+        let view = admission::authorize_task_read(
+            deps,
+            &mut tx,
+            principal,
+            &row,
+            &caller,
+            req.request_id.as_deref(),
+        )
+        .await?;
+        return Ok(view);
+    }
+
+    // 3. Authorize caller on the project's SandboxClass and org.
+    if principal.org() != &req.org {
+        return Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_detail(format!("cannot admit command tasks in org {}", req.org)));
+    }
+    let caller = admission::caller_context(&mut tx, principal).await;
+    let decision = admission::authorize_resource(
+        deps,
+        principal,
+        Action::SandboxCreate,
+        Resource::SandboxClass {
+            org: req.org.clone(),
+            class: req.class.clone(),
+        },
+        &caller,
+        req.request_id.as_deref(),
+    )
+    .await?;
+    if !decision.allowed {
+        return Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_detail(format!(
+                "principal is not permitted to run command tasks on sandbox class {}",
+                req.class
+            ))
+            .with_extra("policies", json!(decision.policy_ids)));
+    }
+
+    // 4. Resolve ready SandboxClass and verify pinned image digest (§8.6).
+    let class_row = sandboxes::get_class(&mut tx, req.org.as_str(), &req.class)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("sandbox class {} not found", req.class))
+        })?;
+    if !class_row.ready {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!("sandbox class {} is not ready", req.class)));
+    }
+    let class_spec: SandboxClassSpec = serde_json::from_value(class_row.spec).map_err(|err| {
+        unavailable(format!(
+            "sandbox class {} spec unreadable: {err}",
+            req.class
+        ))
+    })?;
+    let resolved_image = resolve_command_image(&class_spec, &req.image)?;
+
+    // 5. Cap requested deadline at SandboxClass.maxTtl and platform max (§8.6).
+    let requested_delta = TimeDelta::from_std(req.deadline)
+        .unwrap_or_else(|_| TimeDelta::seconds(SANDBOX_TTL_MAX_SECS as i64));
+    let platform_max = TimeDelta::seconds(SANDBOX_TTL_MAX_SECS as i64);
+    let effective_delta = requested_delta
+        .min(class_spec.max_ttl.to_time_delta())
+        .min(platform_max);
+    let effective_secs = u64::try_from(effective_delta.num_seconds().max(1)).unwrap_or(1);
+    let admitted_at = Utc::now();
+    let deadline_at = admitted_at + TimeDelta::seconds(effective_secs as i64);
+
+    // 6. Validate file inputs against caller read authority.
+    crate::files::check_inputs(&mut tx, deps.as_ref(), principal, &req.org, &req.files).await?;
+
+    // 7. Validate grants directly against org allowlists and reject any model grant (§8.6).
+    let org_row = orgs::get(&mut tx, req.org.as_str())
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("organization {} not found", req.org))
+        })?;
+    let org_spec: OrgSpec = serde_json::from_value(org_row.spec)
+        .map_err(|err| unavailable(format!("org {} spec unreadable: {err}", req.org)))?;
+    validate_command_grants(&req.grants, &org_spec)?;
+
+    // 8. Validate accounting budget exists in this org (zero-cost attribution).
+    if daimyo_store::budgets::get(&mut tx, req.org.as_str(), &req.accounting.budget_id)
+        .await
+        .map_err(unavailable)?
+        .is_none()
+    {
+        return Err(Problem::new(ProblemKind::NotFound)
+            .with_detail(format!("budget {} not found", req.accounting.budget_id)));
+    }
+
+    // 9. Claim principal-scoped idempotency key.
+    let task = TaskId::generate();
+    match idempotency::claim(&mut tx, key, task.as_str(), &hash)
+        .await
+        .map_err(unavailable)?
+    {
+        idempotency::Claim::Owned => {}
+        idempotency::Claim::Held {
+            resource_id,
+            request_hash: held,
+        } => {
+            if held.as_deref() != Some(hash.as_str()) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            let existing: TaskId = resource_id
+                .parse()
+                .map_err(|_| unavailable("stored task id is unreadable"))?;
+            return admission::load_task_view(&mut tx, &existing).await;
+        }
+    }
+
+    // 10. Org & project concurrent task quotas.
+    tasks::lock_admission(&mut tx, &req.org)
+        .await
+        .map_err(unavailable)?;
+    if let Some((scope, limit, active)) =
+        check_command_quotas(&mut tx, &req.org, &req.project, &org_spec).await?
+    {
+        idempotency::release(&mut tx, key, task.as_str())
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        deps.metrics.observe_rejection(&scope);
+        return Err(Problem::new(ProblemKind::QuotaExceeded)
+            .with_detail(format!(
+                "{active} {scope} tasks are active, the limit is {limit}"
+            ))
+            .with_extra("limit", json!(limit))
+            .with_extra("scope", json!(scope)));
+    }
+
+    // 11. Persist task row under reserved `command-runner/exec` (`r-1`) + frozen command spec.
+    let agent = AgentName::new(COMMAND_RUNNER_AGENT).expect("valid reserved agent");
+    let operation = OperationName::new(COMMAND_RUNNER_OPERATION).expect("valid reserved operation");
+    let revision = RevisionId::new(COMMAND_RUNNER_REVISION).expect("valid reserved revision");
+    let command_spec = CommandTaskSpec {
+        class: req.class.clone(),
+        image: resolved_image,
+        command: req.command.clone(),
+        result_path: req.result_path.clone(),
+        input: req.input.clone(),
+        resources: class_spec.resources,
+        env: class_spec.env,
+        effective_deadline_secs: effective_secs,
+        grants: req.grants.clone(),
+    };
+    let grant_digest = daimyo_types::grant_scope::effective_grant_digest(&req.grants);
+    let trigger = TriggerInfo::new(TriggerKind::Api, principal.sub());
+
+    tasks::insert(
+        &mut tx,
+        &tasks::NewTask {
+            id: task.clone(),
+            org: req.org.clone(),
+            project: req.project.clone(),
+            agent: agent.clone(),
+            operation: operation.clone(),
+            revision: revision.clone(),
+            state: TaskState::Pending,
+            input: req.input.clone(),
+            trigger: serde_json::to_value(&trigger).expect("trigger serializes"),
+            principal: principal.sub(),
+            act: daimyo_authz::act_chain(principal),
+            deadline: deadline_at,
+            session_id: None,
+            files: serde_json::to_value(&req.files).expect("files serialize"),
+            outcome: None,
+            endpoint: None,
+            config_version: 0,
+            fingerprint: Some(grant_digest.clone()),
+            turn: None,
+            parent_turn: None,
+            background_call: false,
+            model: None,
+            reasoning_effort: None,
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    tasks::set_runtime(&mut tx, &task, "pod")
+        .await
+        .map_err(unavailable)?;
+    cmd_store::set_command_spec(&mut tx, &task, &command_spec)
+        .await
+        .map_err(unavailable)?;
+    daimyo_store::grant_state::set_task_grants(&mut tx, &task, Some(&req.grants), &grant_digest)
+        .await
+        .map_err(unavailable)?;
+    daimyo_store::budgets::set_task_accounting(
+        &mut tx,
+        &task,
+        Some(req.accounting.budget_id.as_str()),
+        req.accounting.label.as_deref(),
+        req.accounting.operation.as_deref(),
+        Some(req.assignment.as_str()),
+    )
+    .await
+    .map_err(unavailable)?;
+
+    let events = TaskEvents::new(&req.org, &req.project, &agent, &task);
+    let (state, reason) = next_state(TaskState::Pending, TaskInput::Admit).expect("pending admits");
+    tasks::transition(
+        &mut tx,
+        &task,
+        TaskState::Pending,
+        state,
+        reason,
+        tasks::TaskPatch::default(),
+        events.state(state, reason),
+        &events.state_subject(),
+    )
+    .await
+    .map_err(unavailable)?;
+
+    crate::audit::append_in(
+        &mut tx,
+        &crate::audit::AuditRecord {
+            org: req.org.clone(),
+            principal: principal.sub(),
+            act: daimyo_authz::act_chain(principal),
+            action: "command_task::create".to_owned(),
+            resource: format!(
+                "orgs/{}/projects/{}/command-tasks/{task}",
+                req.org, req.project
+            ),
+            decision: crate::audit::Decision::Allow,
+            policy_ids: decision.policy_ids,
+            request_id: req.request_id.clone(),
+            detail: json!({
+                "task": task.as_str(),
+                "class": &req.class,
+                "image": &command_spec.image,
+            }),
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+
+    let view = admission::load_task_view(&mut tx, &task).await?;
+    tx.commit().await.map_err(unavailable)?;
+    Ok(view)
+}
+
+/// Supervises a durable model-free command task from `Admitted`/`Starting`/`Running`
+/// through completion, cancellation, deadline, or graceful shutdown/adoption (§8.6).
+pub(crate) async fn supervise_command_task(
+    deps: Arc<EngineDeps>,
+    task: TaskId,
+    spec: CommandTaskSpec,
+    shutdown: CancellationToken,
+) -> SuperviseOutcome {
+    let row = {
+        let Ok(mut conn) = deps.store.engine_conn().await else {
+            return SuperviseOutcome::LostLease;
+        };
+        match tasks::get(&mut conn, &task).await {
+            Ok(Some(row)) => row,
+            _ => return SuperviseOutcome::LostLease,
+        }
+    };
+    if row.state.is_terminal() {
+        return SuperviseOutcome::Terminal(row.state);
+    }
+    let Ok(org) = row.org() else {
+        return SuperviseOutcome::LostLease;
+    };
+    let Ok(project) = row.project.parse::<ProjectName>() else {
+        return SuperviseOutcome::LostLease;
+    };
+    let Ok(agent) = row.agent.parse::<AgentName>() else {
+        return SuperviseOutcome::LostLease;
+    };
+    let Ok(operation) = row.operation.parse::<OperationName>() else {
+        return SuperviseOutcome::LostLease;
+    };
+    let Ok(revision) = row.revision.parse::<RevisionId>() else {
+        return SuperviseOutcome::LostLease;
+    };
+    let events = TaskEvents::new(&org, &project, &agent, &task);
+
+    // 1. Ensure the command pod is started (or re-attach to the persisted handle
+    //    when adopting a task after a controller restart!).
+    let handle = if let Some(raw_handle) = row.backend_handle.clone() {
+        Handle(raw_handle)
+    } else {
+        // Move Admitted -> Starting.
+        if row.state == TaskState::Admitted
+            && !transition_task(
+                &deps,
+                &task,
+                TaskState::Admitted,
+                TaskInput::Launched,
+                tasks::TaskPatch::default(),
+                &events,
+                None,
+            )
+            .await
+        {
+            return SuperviseOutcome::LostLease;
+        }
+        // Check grants not revoked before launching.
+        let revoked = {
+            let Ok(mut conn) = deps.store.engine_conn().await else {
+                return SuperviseOutcome::LostLease;
+            };
+            daimyo_store::grant_state::get_task(&mut conn, &task)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|gs| gs.grant_revoked_epoch.is_some())
+        };
+        if revoked {
+            finish_terminal(
+                &deps,
+                &task,
+                TaskState::Starting,
+                TaskInput::AgentFailed,
+                tasks::TaskPatch {
+                    failure_message: Some("command task grants were revoked before launch".into()),
+                    ended: true,
+                    ..Default::default()
+                },
+                &events,
+            )
+            .await;
+            return SuperviseOutcome::Terminal(TaskState::Failed);
+        }
+
+        // Mint admitted model-free grants (guaranteed zero model keys) and presign file inputs.
+        let trigger: TriggerInfo = serde_json::from_value(row.trigger.clone())
+            .unwrap_or_else(|_| TriggerInfo::new(TriggerKind::Api, row.principal.clone()));
+        let mint_ctx = MintContext {
+            trust: Default::default(),
+            workload: Workload::Task(task.clone()),
+            org: org.clone(),
+            project: project.clone(),
+            agent: agent.clone(),
+            revision: revision.clone(),
+            deadline: row.deadline,
+            trigger,
+            session: None,
+            effective_model: None,
+            narrowed_models: None,
+            model_fallbacks: Default::default(),
+            swarm: None,
+            model_budget_cap_usd: None,
+            shared_user: None,
+        };
+        let minted = match deps
+            .broker
+            .mint_set(
+                &deps.store,
+                &mint_ctx,
+                Some(row.principal.as_str()),
+                &spec.grants,
+                &operation,
+                None,
+            )
+            .await
+        {
+            Ok(m) => m,
+            Err(err) => {
+                finish_terminal(
+                    &deps,
+                    &task,
+                    TaskState::Starting,
+                    TaskInput::StartFailed,
+                    tasks::TaskPatch {
+                        failure_message: Some(format!("minting command grants failed: {err}")),
+                        ended: true,
+                        ..Default::default()
+                    },
+                    &events,
+                )
+                .await;
+                return SuperviseOutcome::Terminal(TaskState::Failed);
+            }
+        };
+        let files = match crate::files::presign_inputs(&deps, &org, &row.files).await {
+            Ok(files) => files,
+            Err(err) => {
+                if let Ok(mut conn) = deps.store.engine_conn().await {
+                    let _ = deps
+                        .broker
+                        .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
+                        .await;
+                }
+                finish_terminal(
+                    &deps,
+                    &task,
+                    TaskState::Starting,
+                    TaskInput::StartFailed,
+                    tasks::TaskPatch {
+                        failure_message: Some(format!(
+                            "presigning command file inputs failed: {err}"
+                        )),
+                        ended: true,
+                        ..Default::default()
+                    },
+                    &events,
+                )
+                .await;
+                return SuperviseOutcome::Terminal(TaskState::Failed);
+            }
+        };
+
+        let launch_spec = LaunchSpec {
+            runtime: Runtime::Pod,
+            target: LaunchTarget {
+                workload: Workload::Task(task.clone()),
+                org: org.clone(),
+                project: project.clone(),
+                agent: agent.clone(),
+            },
+            image: spec.image.clone(),
+            resources: spec.resources.clone(),
+            env: spec.env.clone(),
+            grants: minted.file,
+            config_bundle: json!({}),
+            deadline: row.deadline,
+            sidecar_image: deps.cfg.sidecar_image.clone(),
+            namespace: tasks_namespace(&org),
+            restore: None,
+            journal_restore: None,
+            files,
+            memory_fetch: None,
+            workspace_readonly_in_sidecar: false,
+            mounts: Vec::new(),
+            workspace: WorkspaceVolume::EmptyDir,
+            cache_affinity: None,
+        };
+
+        let started_handle = match deps.backend.start_command(&launch_spec, &spec).await {
+            Ok(h) => h,
+            Err(err) => {
+                finish_terminal(
+                    &deps,
+                    &task,
+                    TaskState::Starting,
+                    TaskInput::StartFailed,
+                    tasks::TaskPatch {
+                        failure_message: Some(format!("launching command task failed: {err}")),
+                        ended: true,
+                        ..Default::default()
+                    },
+                    &events,
+                )
+                .await;
+                return SuperviseOutcome::Terminal(TaskState::Failed);
+            }
+        };
+
+        // Persist backend_handle and move Starting -> Running.
+        let running_patch = tasks::TaskPatch {
+            backend_handle: Some(started_handle.0.clone()),
+            ..Default::default()
+        };
+        if !transition_task(
+            &deps,
+            &task,
+            TaskState::Starting,
+            TaskInput::Streamed,
+            running_patch,
+            &events,
+            None,
+        )
+        .await
+        {
+            let _ = deps.backend.finish(&started_handle).await;
+            return SuperviseOutcome::LostLease;
+        }
+        started_handle
+    };
+
+    // 2. Wait for command exit, racing against cancellation, deadline, and graceful shutdown.
+    let wait_fut = deps.backend.wait_command(&handle, &spec);
+    tokio::pin!(wait_fut);
+
+    let remaining = (row.deadline - Utc::now())
+        .to_std()
+        .unwrap_or(Duration::ZERO);
+    let deadline_sleep = tokio::time::sleep(remaining);
+    tokio::pin!(deadline_sleep);
+
+    let mut cancel_tick = tokio::time::interval(CANCEL_POLL);
+    cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                // Graceful shutdown: leave the pod running and release our lease
+                // so a restarted controller adopts and finishes the command task!
+                if let Ok(mut tx) = deps.store.engine_tx().await {
+                    let _ = tasks::release_lease(&mut tx, &task, &deps.cfg.replica_id).await;
+                    let _ = tx.commit().await;
+                }
+                return SuperviseOutcome::Shutdown;
+            }
+            _ = &mut deadline_sleep => {
+                let _ = deps.backend.finish(&handle).await;
+                finish_cancel_or_timeout(
+                    &deps,
+                    &task,
+                    true,
+                    "command task exceeded its deadline",
+                    &events,
+                )
+                .await;
+                return SuperviseOutcome::Terminal(TaskState::TimedOut);
+            }
+            _ = cancel_tick.tick() => {
+                let canceled = match deps.store.engine_conn().await {
+                    Ok(mut conn) => tasks::cancel_requested(&mut conn, &task).await.unwrap_or(false),
+                    Err(_) => false,
+                };
+                if canceled {
+                    let _ = deps.backend.finish(&handle).await;
+                    finish_cancel_or_timeout(
+                        &deps,
+                        &task,
+                        false,
+                        "command task canceled",
+                        &events,
+                    )
+                    .await;
+                    return SuperviseOutcome::Terminal(TaskState::Canceled);
+                }
+                // Renew our lease while the command runs.
+                if let Ok(mut tx) = deps.store.engine_tx().await {
+                    let expires = Utc::now()
+                        + chrono::Duration::from_std(deps.cfg.lease_ttl)
+                            .unwrap_or_else(|_| chrono::Duration::seconds(30));
+                    let _ = tasks::renew_lease(&mut tx, &task, &deps.cfg.replica_id, expires).await;
+                    let _ = tx.commit().await;
+                }
+            }
+            result = &mut wait_fut => {
+                match result {
+                    Ok(outcome) => {
+                        let _ = deps.backend.finish(&handle).await;
+                        let result_json = serde_json::to_value(&outcome).expect("outcome serializes");
+                        finish_terminal(
+                            &deps,
+                            &task,
+                            TaskState::Running,
+                            TaskInput::Result { valid: true },
+                            tasks::TaskPatch {
+                                result: Some(result_json),
+                                ended: true,
+                                ..Default::default()
+                            },
+                            &events,
+                        )
+                        .await;
+                        return SuperviseOutcome::Terminal(TaskState::Succeeded);
+                    }
+                    Err(err) => {
+                        let _ = deps.backend.finish(&handle).await;
+                        finish_terminal(
+                            &deps,
+                            &task,
+                            TaskState::Running,
+                            TaskInput::AgentFailed,
+                            tasks::TaskPatch {
+                                failure_message: Some(format!("command task failed: {err}")),
+                                ended: true,
+                                ..Default::default()
+                            },
+                            &events,
+                        )
+                        .await;
+                        return SuperviseOutcome::Terminal(TaskState::Failed);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn resolve_command_image(class: &SandboxClassSpec, requested: &str) -> Result<String, Problem> {
+    match (&class.image, &class.image_repository) {
+        (Some(fixed), None) => {
+            if requested != fixed {
+                return Err(Problem::new(ProblemKind::ImageNotAllowed).with_detail(format!(
+                    "sandbox class has fixed image {fixed:?}; requested {requested:?} does not match"
+                )));
+            }
+            Ok(fixed.clone())
+        }
+        (None, Some(repository)) => {
+            let admitted = is_strict_digest_image(requested)
+                && image_repository_of(requested)
+                    .is_some_and(|named| repository_allows(repository, named));
+            if !admitted {
+                return Err(
+                    Problem::new(ProblemKind::ImageNotAllowed).with_detail(format!(
+                        "image {requested:?} is not a strict digest under repository {repository:?}"
+                    )),
+                );
+            }
+            Ok(requested.to_owned())
+        }
+        _ => Err(Problem::new(ProblemKind::Conflict)
+            .with_detail("sandbox class defines neither fixed image nor imageRepository")),
+    }
+}
+
+fn validate_command_grants(grants: &[GrantSpec], org_spec: &OrgSpec) -> Result<(), Problem> {
+    if grants.is_empty() {
+        return Ok(());
+    }
+    for grant in grants {
+        if grant.model.is_some() {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail(format!(
+                    "command tasks are model-free; model grant {:?} is forbidden",
+                    grant.name
+                ))
+                .with_extra("code", json!("model_grant_forbidden")));
+        }
+        let kinds = usize::from(grant.git.is_some())
+            + usize::from(grant.http.is_some())
+            + usize::from(grant.mcp.is_some())
+            + usize::from(grant.s3.is_some())
+            + usize::from(grant.tunnel.is_some())
+            + usize::from(grant.kubernetes.is_some());
+        if kinds != 1 {
+            return Err(invalid(format!(
+                "grant {:?} must declare exactly one grant kind",
+                grant.name
+            )));
+        }
+        for secret in grant.secret_refs() {
+            if let Err(why) = secret.check_in_org(&org_spec.secrets.openbao_path) {
+                return Err(Problem::new(ProblemKind::PolicyDenied)
+                    .with_detail(format!("grant {:?}: {why}", grant.name)));
+            }
+        }
+    }
+    validate_grant_names(grants).map_err(invalid)?;
+    let allowed_repos: Vec<String> = org_spec
+        .git
+        .as_ref()
+        .map(|g| g.allowed_repos.clone())
+        .unwrap_or_default();
+    validate_git_grants(grants, &allowed_repos).map_err(|msg| {
+        Problem::new(ProblemKind::PolicyDenied)
+            .with_detail(msg)
+            .with_extra("code", json!("grant_policy_denied"))
+    })?;
+    let allowed_k8s: Vec<String> = org_spec
+        .kubernetes
+        .as_ref()
+        .map(|k| k.service_accounts.clone())
+        .unwrap_or_default();
+    validate_kubernetes_grants(grants, &allowed_k8s).map_err(|msg| {
+        Problem::new(ProblemKind::PolicyDenied)
+            .with_detail(msg)
+            .with_extra("code", json!("grant_policy_denied"))
+    })?;
+    Ok(())
+}
+
+async fn check_command_quotas(
+    conn: &mut sqlx::postgres::PgConnection,
+    org: &OrgName,
+    project: &ProjectName,
+    org_spec: &OrgSpec,
+) -> Result<Option<(String, u32, i64)>, Problem> {
+    if let Some(limit) = org_spec.quotas.concurrent_tasks {
+        let active = tasks::count_active_by_org(conn, org)
+            .await
+            .map_err(unavailable)?;
+        if active >= i64::from(limit) {
+            return Ok(Some(("org".to_owned(), limit, active)));
+        }
+    }
+    if let Some(project_row) = projects::get(conn, org.as_str(), project.as_str())
+        .await
+        .map_err(unavailable)?
+        && let Ok(spec) = serde_json::from_value::<ProjectSpec>(project_row.spec)
+        && let Some(limit) = spec.quotas.as_ref().and_then(|q| q.concurrent_tasks)
+    {
+        let active = tasks::count_active_by_project(conn, org, project)
+            .await
+            .map_err(unavailable)?;
+        if active >= i64::from(limit) {
+            return Ok(Some(("project".to_owned(), limit, active)));
+        }
+    }
+    Ok(None)
+}
+
+async fn transition_task(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+    from: TaskState,
+    input: TaskInput,
+    patch: tasks::TaskPatch,
+    events: &TaskEvents,
+    message: Option<&str>,
+) -> bool {
+    let Ok((to, reason)) = next_state(from, input) else {
+        return false;
+    };
+    let mut event = events.state(to, reason);
+    if let Some(msg) = message {
+        event.data["message"] = json!(msg);
+    }
+    let Ok(mut tx) = deps.store.engine_tx().await else {
+        return false;
+    };
+    let res = tasks::transition(
+        &mut tx,
+        task,
+        from,
+        to,
+        reason,
+        patch,
+        event,
+        &events.state_subject(),
+    )
+    .await;
+    match res {
+        Ok(_) => {
+            if to.is_terminal() {
+                let _ = tasks::release_lease(&mut tx, task, &deps.cfg.replica_id).await;
+            }
+            tx.commit().await.is_ok()
+        }
+        Err(err) => {
+            warn!(%task, error = %err, "command task transition failed");
+            false
+        }
+    }
+}
+
+async fn finish_cancel_or_timeout(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+    deadline: bool,
+    message: &str,
+    events: &TaskEvents,
+) {
+    let _ = transition_task(
+        deps,
+        task,
+        TaskState::Running,
+        TaskInput::Cancel { deadline },
+        tasks::TaskPatch::default(),
+        events,
+        Some(message),
+    )
+    .await;
+    finish_terminal(
+        deps,
+        task,
+        TaskState::Canceling,
+        TaskInput::CancelDone { deadline },
+        tasks::TaskPatch {
+            failure_message: Some(message.to_owned()),
+            ended: true,
+            ..Default::default()
+        },
+        events,
+    )
+    .await;
+}
+
+async fn finish_terminal(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+    from: TaskState,
+    input: TaskInput,
+    patch: tasks::TaskPatch,
+    events: &TaskEvents,
+) {
+    let msg = patch.failure_message.clone();
+    let _ = transition_task(deps, task, from, input, patch, events, msg.as_deref()).await;
+    crate::completion::settle_terminal(deps, task).await;
+}
+
+fn invalid(detail: impl Into<String>) -> Problem {
+    Problem::new(ProblemKind::InvalidInput).with_detail(detail)
+}
+
+fn unavailable(err: impl std::fmt::Display) -> Problem {
+    Problem::new(ProblemKind::Unavailable).with_detail(err.to_string())
+}

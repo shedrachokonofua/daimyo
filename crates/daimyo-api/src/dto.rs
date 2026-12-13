@@ -304,6 +304,15 @@ pub struct TaskView {
     /// Dispatch assignment UUID associated with this task, when present (§8.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<String>,
+    /// Execution mode (`"command"` for model-free command tasks; omitted for agent tasks, §8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Resolved `SandboxClass` name for command tasks (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_class: Option<String>,
+    /// Resolved container image digest for command tasks (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_image: Option<String>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.
@@ -1022,6 +1031,19 @@ pub struct AdmissionLookupDoc {
     /// Canonical SHA-256 hex digest of effective grants (for tasks and sessions).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_digest: Option<String>,
+    /// Execution mode (`"command"` for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Resolved `SandboxClass` name (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_class: Option<String>,
+    /// Resolved container image digest (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_image: Option<String>,
+    /// Effective deadline timestamp (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub effective_deadline: Option<DateTime<Utc>>,
 }
 
 impl From<daimyo_engine::AdmissionLookupView> for AdmissionLookupDoc {
@@ -1034,6 +1056,10 @@ impl From<daimyo_engine::AdmissionLookupView> for AdmissionLookupDoc {
             accounting: v.accounting,
             revision: v.revision,
             effective_digest: v.effective_digest,
+            mode: v.mode,
+            command_class: v.command_class,
+            command_image: v.command_image,
+            effective_deadline: v.effective_deadline,
         }
     }
 }

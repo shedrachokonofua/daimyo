@@ -173,6 +173,16 @@ pub async fn supervise(
     shutdown: CancellationToken,
     reattach_timer: Option<ReattachTimer>,
 ) -> SuperviseOutcome {
+    // Model-free command tasks (`task_mode = 'command'`, §8.6) run directly
+    // through the batch launcher without loading an agent revision or A2A.
+    if let Ok(mut conn) = deps.store.engine_conn().await
+        && let Ok(Some((mode, Some(spec)))) =
+            daimyo_store::command_tasks::get_command_spec(&mut conn, &task).await
+        && mode == "command"
+    {
+        drop(conn);
+        return crate::command_task::supervise_command_task(deps, task, spec, shutdown).await;
+    }
     let mut supervisor = match Supervisor::load(&deps, &task, reattach_timer).await {
         Ok(supervisor) => supervisor,
         Err(err) => {

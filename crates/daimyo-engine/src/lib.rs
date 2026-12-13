@@ -10,6 +10,7 @@ pub(crate) mod admission;
 mod artifacts;
 mod audit;
 pub mod budgets;
+pub mod command_task;
 mod completion;
 mod config;
 mod datasets;
@@ -42,6 +43,7 @@ pub use admission::Admission;
 pub use artifacts::{ArtifactWritten, read_artifact, write_artifact};
 pub use audit::{AuditRecord, Decision, append_in};
 pub use budgets::Budgets;
+pub use command_task::CreateCommandTask;
 pub use completion::{
     cleanup_workload_sandboxes, reap_orphan_task_objects, reconcile_provisional, settle_terminal,
 };

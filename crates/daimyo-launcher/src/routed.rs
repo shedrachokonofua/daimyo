@@ -89,6 +89,22 @@ impl Backend for RoutedBackend {
         }
     }
 
+    async fn start_command(
+        &self,
+        spec: &LaunchSpec,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<Handle, LaunchError> {
+        self.pod.start_command(spec, cmd).await
+    }
+
+    async fn wait_command(
+        &self,
+        handle: &Handle,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<daimyo_types::command_task::CommandTaskOutcome, LaunchError> {
+        self.pod.wait_command(handle, cmd).await
+    }
+
     async fn discard_unrecorded(
         &self,
         namespace: &str,
