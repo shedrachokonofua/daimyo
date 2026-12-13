@@ -63,6 +63,14 @@ enum LiveInputs {
     Failed,
 }
 
+enum NextTurnInputsError {
+    AvailabilityHold {
+        turn: Box<tasks::TaskRow>,
+        message: String,
+    },
+    Other(String),
+}
+
 /// The cold resume in flight (§15.4): the session moved `cold` → `hot`, and
 /// this supervisor is serving the wake. Stamped by [`crate::session::warm`]
 /// in the store before the claim; the pod its launch serves owes an
@@ -1124,7 +1132,32 @@ impl Guard {
             tokio::join!(self.next_turn_inputs(), self.mint_set(), memory_fut);
         let (inputs, presigned) = match inputs_res {
             Ok(pair) => pair,
-            Err(err) => {
+            Err(NextTurnInputsError::AvailabilityHold { turn, message }) => {
+                if mint_res.is_ok() {
+                    self.tear_down().await;
+                }
+                if turn.state == TaskState::Pending {
+                    self.fail_pending_input_turn(
+                        &turn,
+                        &message,
+                        Some(FailureReason::AvailabilityHold),
+                    )
+                    .await?;
+                } else {
+                    self.fail_start_with_reason(&message, Some(FailureReason::AvailabilityHold))
+                        .await?;
+                    return Ok(None);
+                }
+                self.resume_turn = None;
+                if self.go_cold_unless_queued(None).await? {
+                    return Ok(None);
+                }
+                return Err(
+                    "retrying session launch for next queued turn after availability hold"
+                        .to_owned(),
+                );
+            }
+            Err(NextTurnInputsError::Other(err)) => {
                 if mint_res.is_ok() {
                     self.tear_down().await;
                 }
@@ -1355,6 +1388,14 @@ impl Guard {
                         .await?;
                     return Ok(None);
                 }
+            }
+            Err(err) if err.to_string().contains("availability hold:") => {
+                self.fail_start_with_reason(
+                    &err.to_string(),
+                    Some(FailureReason::AvailabilityHold),
+                )
+                .await?;
+                return Ok(None);
             }
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
                 // Usually transient (a full ResourceQuota, a node short of
@@ -3958,6 +3999,14 @@ impl Guard {
     /// (`start`); the grants are revoked and the session goes `cold`, so the
     /// next message warms it and launches again.
     async fn fail_start(&mut self, error: &str) -> Result<(), String> {
+        self.fail_start_with_reason(error, None).await
+    }
+
+    async fn fail_start_with_reason(
+        &mut self,
+        error: &str,
+        reason_override: Option<FailureReason>,
+    ) -> Result<(), String> {
         let session = self.session()?;
         warn!(%session, %error, "session pod did not start");
         self.lose_turns(&self.in_flight_turns().await?, None)
@@ -4002,7 +4051,12 @@ impl Guard {
                 TaskInput::Launched,
                 TaskInput::StartFailed,
             ] {
-                let (to, reason) = next_state(state, input).map_err(|err| err.to_string())?;
+                let (to, mut reason) = next_state(state, input).map_err(|err| err.to_string())?;
+                if to.is_terminal()
+                    && let Some(override_reason) = reason_override
+                {
+                    reason = Some(override_reason);
+                }
                 tasks::transition(
                     &mut tx,
                     &task,
@@ -4011,6 +4065,7 @@ impl Guard {
                     reason,
                     TaskPatch {
                         ended: to.is_terminal(),
+                        failure_reason: reason,
                         failure_message: to.is_terminal().then(|| error.to_owned()),
                         ..TaskPatch::default()
                     },
@@ -4479,6 +4534,10 @@ impl Guard {
             .clone()
             .map(Handle)
             .ok_or_else(|| "live input delivery has no pod handle".to_owned())?;
+        let turn_id = turn.task_id().map_err(|err| err.to_string())?;
+        let turn_empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
+        let prune_stale =
+            self.inputs_loaded.is_some() || crate::files::has_file_set_inputs(&turn.files);
         let mut error = String::new();
         for attempt in 0..3 {
             self.check_lease()?;
@@ -4486,7 +4545,15 @@ impl Guard {
                 return Ok(LiveInputs::Failed);
             }
             let operation = async {
-                match crate::files::presign_inputs(&self.deps, &self.org()?, &turn.files).await {
+                match crate::files::presign_inputs_for_task(
+                    &self.deps,
+                    &self.org()?,
+                    Some(&turn_id),
+                    &turn.files,
+                    prune_stale,
+                )
+                .await
+                {
                     Ok(Some(files)) => match serde_json::from_str::<Value>(&files) {
                         Ok(files) => self.deps.backend.fetch_inputs(&handle, &files).await,
                         Err(_) => Err(daimyo_launcher::LaunchError::Inputs(
@@ -4494,7 +4561,12 @@ impl Guard {
                         )),
                     },
                     Ok(None) => Ok(()),
-                    Err(error) => Err(daimyo_launcher::LaunchError::Inputs(error)),
+                    Err(crate::files::PresignInputsError::AvailabilityHold(msg)) => Err(
+                        daimyo_launcher::LaunchError::Inputs(format!("availability hold: {msg}")),
+                    ),
+                    Err(crate::files::PresignInputsError::Other(err)) => {
+                        Err(daimyo_launcher::LaunchError::Inputs(err))
+                    }
                 }
             };
             let result = tokio::select! {
@@ -4509,13 +4581,30 @@ impl Guard {
             }
             match result {
                 Ok(()) => {
-                    self.inputs_loaded = Some(turn.files.clone());
+                    self.inputs_loaded = if turn_empty {
+                        None
+                    } else {
+                        Some(turn.files.clone())
+                    };
                     return Ok(LiveInputs::Loaded);
                 }
                 Err(daimyo_launcher::LaunchError::InputsUnsupported) => {
                     return Ok(LiveInputs::Restart);
                 }
-                Err(err) => error = err.to_string(),
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if err_str.contains("availability hold:") {
+                        let message = crate::redact::failure_message(&err_str);
+                        self.fail_pending_input_turn(
+                            turn,
+                            &message,
+                            Some(FailureReason::AvailabilityHold),
+                        )
+                        .await?;
+                        return Ok(LiveInputs::Failed);
+                    }
+                    error = err_str;
+                }
             }
             let located = tokio::select! {
                 biased;
@@ -4552,7 +4641,7 @@ impl Guard {
         let message = crate::redact::failure_message(&format!(
             "input delivery failed after 3 attempts for {paths}: {error}"
         ));
-        self.fail_pending_input_turn(turn, &message).await?;
+        self.fail_pending_input_turn(turn, &message, None).await?;
         Ok(LiveInputs::Failed)
     }
 
@@ -4653,6 +4742,7 @@ impl Guard {
         &self,
         turn: &tasks::TaskRow,
         message: &str,
+        reason_override: Option<FailureReason>,
     ) -> Result<(), String> {
         let task = turn.task_id().map_err(|error| error.to_string())?;
         let events = turn_events(turn)?;
@@ -4679,7 +4769,12 @@ impl Guard {
             TaskInput::StartFailed,
         ] {
             self.check_lease()?;
-            let (to, reason) = next_state(state, input).map_err(|error| error.to_string())?;
+            let (to, mut reason) = next_state(state, input).map_err(|error| error.to_string())?;
+            if to.is_terminal()
+                && let Some(override_reason) = reason_override
+            {
+                reason = Some(override_reason);
+            }
             let transitioned = match tasks::transition(
                 &mut tx,
                 &task,
@@ -4688,6 +4783,7 @@ impl Guard {
                 reason,
                 TaskPatch {
                     ended: to.is_terminal(),
+                    failure_reason: reason,
                     failure_message: to.is_terminal().then(|| message.to_owned()),
                     ..TaskPatch::default()
                 },
@@ -4713,43 +4809,80 @@ impl Guard {
         Ok(())
     }
 
-    /// Whether `turn` carries file inputs the live pod did not fetch.
+    /// Whether `turn` carries file inputs the live pod did not fetch, OR the
+    /// live pod still holds stale staged inputs that must be pruned before
+    /// `turn` runs (§8.6, §18.4).
     fn inputs_stale(&self, turn: &tasks::TaskRow) -> bool {
-        let empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
-        !empty && self.inputs_loaded.as_ref() != Some(&turn.files)
+        let turn_empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
+        let loaded_non_empty = self
+            .inputs_loaded
+            .as_ref()
+            .is_some_and(|v| !v.as_array().map(Vec::is_empty).unwrap_or(true));
+        if turn_empty {
+            loaded_non_empty
+        } else {
+            self.inputs_loaded.as_ref() != Some(&turn.files)
+        }
     }
 
-    /// The next pending turn's file inputs, raw and presigned (§11c.2).
+    /// The next pending turn's file inputs, raw and presigned (§11c.2, §8.6).
     ///
     /// A pod launch copies the inputs of the turn it is about to serve, so the
     /// agent sees them before it starts; the URLs are signed here rather than
     /// at admission because a presigned GET outlives neither a queued turn nor
     /// a relaunch.
-    async fn next_turn_inputs(&self) -> Result<(Option<Value>, Option<String>), String> {
-        let files = match &self.resume_turn {
-            Some(turn) => turn.files.clone(),
+    async fn next_turn_inputs(
+        &self,
+    ) -> Result<(Option<Value>, Option<String>), NextTurnInputsError> {
+        let turn = match &self.resume_turn {
+            Some(turn) => turn.clone(),
             None => {
                 let mut tx = self
                     .deps
                     .store
                     .engine_tx()
                     .await
-                    .map_err(|e| e.to_string())?;
-                let turn = sessions::next_pending_turn(&mut tx, &self.session()?)
+                    .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
+                let turn = sessions::next_pending_turn(
+                    &mut tx,
+                    &self.session().map_err(NextTurnInputsError::Other)?,
+                )
+                .await
+                .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
+                tx.commit()
                     .await
-                    .map_err(|e| e.to_string())?;
-                tx.commit().await.map_err(|e| e.to_string())?;
+                    .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
                 let Some(turn) = turn else {
                     return Ok((None, None));
                 };
-                turn.files
+                turn
             }
         };
-        if files.as_array().map(Vec::is_empty).unwrap_or(true) {
+        if turn.files.as_array().map(Vec::is_empty).unwrap_or(true) {
             return Ok((None, None));
         }
-        let presigned = crate::files::presign_inputs(&self.deps, &self.org()?, &files).await?;
-        Ok((Some(files), presigned))
+        let turn_id = turn
+            .task_id()
+            .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
+        let org = self.org().map_err(NextTurnInputsError::Other)?;
+        let presigned = crate::files::presign_inputs_for_task(
+            &self.deps,
+            &org,
+            Some(&turn_id),
+            &turn.files,
+            false,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::files::PresignInputsError::AvailabilityHold(msg) => {
+                NextTurnInputsError::AvailabilityHold {
+                    turn: Box::new(turn.clone()),
+                    message: format!("availability hold: {msg}"),
+                }
+            }
+            crate::files::PresignInputsError::Other(msg) => NextTurnInputsError::Other(msg),
+        })?;
+        Ok((Some(turn.files), presigned))
     }
     fn launch_target(&self) -> Result<LaunchTarget, String> {
         Ok(LaunchTarget {

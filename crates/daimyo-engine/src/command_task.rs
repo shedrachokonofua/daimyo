@@ -623,7 +623,15 @@ pub(crate) async fn supervise_command_task(
                 return SuperviseOutcome::Terminal(TaskState::Failed);
             }
         };
-        let files = match crate::files::presign_inputs(&deps, &org, &row.files).await {
+        let files = match crate::files::presign_inputs_for_task(
+            &deps,
+            &org,
+            Some(&task),
+            &row.files,
+            false,
+        )
+        .await
+        {
             Ok(files) => files,
             Err(err) => {
                 if let Ok(mut conn) = deps.store.engine_conn().await {
@@ -632,15 +640,24 @@ pub(crate) async fn supervise_command_task(
                         .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
                         .await;
                 }
+                let (failure_reason, failure_message) = match err {
+                    crate::files::PresignInputsError::AvailabilityHold(msg) => (
+                        Some(daimyo_types::task::FailureReason::AvailabilityHold),
+                        format!("availability hold: {msg}"),
+                    ),
+                    other => (
+                        None,
+                        format!("presigning command file inputs failed: {other}"),
+                    ),
+                };
                 finish_terminal(
                     &deps,
                     &task,
                     TaskState::Starting,
                     TaskInput::StartFailed,
                     tasks::TaskPatch {
-                        failure_message: Some(format!(
-                            "presigning command file inputs failed: {err}"
-                        )),
+                        failure_reason,
+                        failure_message: Some(failure_message),
                         ended: true,
                         ..Default::default()
                     },
@@ -708,13 +725,18 @@ pub(crate) async fn supervise_command_task(
                         .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
                         .await;
                 }
+                let err_str = err.to_string();
+                let failure_reason = err_str
+                    .contains("availability hold:")
+                    .then_some(daimyo_types::task::FailureReason::AvailabilityHold);
                 finish_terminal(
                     &deps,
                     &task,
                     TaskState::Starting,
                     TaskInput::StartFailed,
                     tasks::TaskPatch {
-                        failure_message: Some(format!("launching command task failed: {err}")),
+                        failure_reason,
+                        failure_message: Some(format!("launching command task failed: {err_str}")),
                         ended: true,
                         ..Default::default()
                     },
@@ -1369,9 +1391,12 @@ async fn transition_task(
     events: &TaskEvents,
     message: Option<&str>,
 ) -> bool {
-    let Ok((to, reason)) = next_state(from, input) else {
+    let Ok((to, mut reason)) = next_state(from, input) else {
         return false;
     };
+    if patch.failure_reason == Some(daimyo_types::task::FailureReason::AvailabilityHold) {
+        reason = Some(daimyo_types::task::FailureReason::AvailabilityHold);
+    }
     let mut event = events.state(to, reason);
     if let Some(msg) = message {
         event.data["message"] = json!(msg);

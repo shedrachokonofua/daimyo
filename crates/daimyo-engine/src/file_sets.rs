@@ -2,6 +2,8 @@
 //! paged reads, pinned file delivery, and idempotent owner release (§8.6, §6.2,
 //! §4.2, §13, decision 150).
 
+#![allow(clippy::result_large_err)]
+
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};

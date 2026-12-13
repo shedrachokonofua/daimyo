@@ -933,11 +933,11 @@ pub(crate) async fn prepare(
 
         let mut had_initial_files = false;
         if let Some(files) = &spec.files {
-            let files: Vec<InputFile> = serde_json::from_str(files)
+            let payload = daimyo_sidecar::inputs::InputsPayload::parse_str(files)
                 .map_err(|error| CreateError::Invalid(format!("file inputs: {error}")))?;
-            if !files.is_empty() {
+            if !payload.files.is_empty() || !payload.verified_slots.is_empty() {
                 had_initial_files = true;
-                crate::files::fetch_inputs(&work_dir, &files)
+                crate::files::fetch_inputs_payload(&work_dir, &payload)
                     .await
                     .map_err(|error| prepare_error("fetching the file inputs", &error))?;
             }

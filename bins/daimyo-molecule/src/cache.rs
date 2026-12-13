@@ -1305,6 +1305,11 @@ mod tests {
                     .unwrap(),
                 path: "notes/doc.md".to_owned(),
                 modified: Some(1_700_000_000),
+                sha256: None,
+                size: None,
+                slot: None,
+                entry_path: None,
+                media: None,
             },
             InputFile {
                 url: Url::parse(&format!(
@@ -1313,6 +1318,11 @@ mod tests {
                 .unwrap(),
                 path: "notes/live.md".to_owned(),
                 modified: None,
+                sha256: None,
+                size: None,
+                slot: None,
+                entry_path: None,
+                media: None,
             },
         ];
         let stats1 = cache
@@ -1348,6 +1358,11 @@ mod tests {
                     .unwrap(),
                 path: "notes/doc.md".to_owned(),
                 modified: Some(1_700_000_000),
+                sha256: None,
+                size: None,
+                slot: None,
+                entry_path: None,
+                media: None,
             },
             InputFile {
                 url: Url::parse(&format!(
@@ -1356,6 +1371,11 @@ mod tests {
                 .unwrap(),
                 path: "notes/live.md".to_owned(),
                 modified: None,
+                sha256: None,
+                size: None,
+                slot: None,
+                entry_path: None,
+                media: None,
             },
         ];
         let stats2 = cache
@@ -1389,6 +1409,11 @@ mod tests {
             url: Url::parse(&format!("{base}/bucket/memory/doc.md?X-Amz-Signature=sig3")).unwrap(),
             path: "notes/doc.md".to_owned(),
             modified: Some(1_700_000_000),
+            sha256: None,
+            size: None,
+            slot: None,
+            entry_path: None,
+            media: None,
         }];
         let stats3 = cache
             .fetch_memory_files(&client, "seven30", &files3, &run3)
@@ -1408,6 +1433,11 @@ mod tests {
             url: Url::parse(&format!("{base}/bucket/memory/doc.md?X-Amz-Signature=sig4")).unwrap(),
             path: "notes/doc.md".to_owned(),
             modified: Some(1_700_000_099),
+            sha256: None,
+            size: None,
+            slot: None,
+            entry_path: None,
+            media: None,
         }];
         let stats4 = cache
             .fetch_memory_files(&client, "personal", &files4, &run4)
@@ -1448,6 +1478,11 @@ mod tests {
             url: Url::parse(&format!("{base}/b/{name}")).unwrap(),
             path: name.to_owned(),
             modified: Some(1_700_000_001),
+            sha256: None,
+            size: None,
+            slot: None,
+            entry_path: None,
+            media: None,
         };
 
         // Populate A (100B) then B (100B). Total = 200B <= 250B.
@@ -1597,6 +1632,11 @@ mod tests {
             url: Url::parse(&format!("{base}/doc.md")).unwrap(),
             path: "store/doc.md".to_owned(),
             modified: Some(1_700_000_010),
+            sha256: None,
+            size: None,
+            slot: None,
+            entry_path: None,
+            media: None,
         }];
         cache
             .fetch_memory_files(&client, "personal", &input, &tmp.0.join("r1"))

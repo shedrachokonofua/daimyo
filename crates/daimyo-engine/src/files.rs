@@ -1155,65 +1155,324 @@ pub async fn persist_pinned_inputs(
     Ok(())
 }
 
+/// Failure while presigning or verifying pinned task inputs (§8.6, §11c.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresignInputsError {
+    /// A required pinned input is missing, released without a consumer pin, or
+    /// fails byte/index digest verification; launch MUST be refused with
+    /// [`daimyo_types::task::FailureReason::AvailabilityHold`].
+    AvailabilityHold(String),
+    /// Any other transient or configuration failure.
+    Other(String),
+}
+
+impl std::fmt::Display for PresignInputsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AvailabilityHold(msg) => write!(f, "availability hold: {msg}"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PresignInputsError {}
+
+/// Returns whether a serialized `tasks.files` JSON array contains at least one
+/// `fileSet` input.
+pub fn has_file_set_inputs(task_files: &serde_json::Value) -> bool {
+    task_files
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|item| item.get("fileSet").is_some()))
+}
+
 /// The presigned GETs one task's file inputs are fetched with (§11c.2).
 ///
-/// The supervisor calls this at launch, so the URLs are fresh even for a task
-/// that queued a while, and a restarted or adopted replica presigns the same
-/// objects again. A `prefix` entry expands to every object under its
-/// directory, each landing at `<path>/<remainder>`; a `key` entry lands at
-/// `path`.
+/// Wrapper for callers that do not pass a task id or stale-slot pruning flag
+/// (legacy `key`/`prefix` inputs only).
 pub async fn presign_inputs(
     deps: &EngineDeps,
     org: &OrgName,
     task_files: &serde_json::Value,
 ) -> Result<Option<String>, String> {
+    presign_inputs_for_task(deps, org, None, task_files, false)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// Presigns and verifies one task's or turn's file inputs before staging
+/// (§8.6, §11c.2, §18.4).
+///
+/// For `fileSet` inputs:
+/// - Loads the exact pinned selection from `task_pinned_inputs` (never relists
+///   any S3 prefix to rebuild a file set).
+/// - Verifies that every referenced file set is still active or pinned to
+///   `task_id`.
+/// - Streams and verifies every retained blob's exact byte size and SHA-256
+///   against the pinned selection, and recomputes the canonical §4.2 selection
+///   index digest. Any missing or corrupt blob returns
+///   [`PresignInputsError::AvailabilityHold`].
+/// - Emits the verified envelope `{files, pruneStale, verifiedSlots}` so
+///   `fetch-inputs`, `bootstrap`, and `daimyo-sidecar` also re-verify every
+///   byte and slot digest before the workload executes.
+pub async fn presign_inputs_for_task(
+    deps: &EngineDeps,
+    org: &OrgName,
+    task_id: Option<&daimyo_types::ids::TaskId>,
+    task_files: &serde_json::Value,
+    prune_stale: bool,
+) -> Result<Option<String>, PresignInputsError> {
     let inputs: Vec<files::FileInput> = match serde_json::from_value(task_files.clone()) {
         Ok(inputs) => inputs,
-        Err(err) => return Err(format!("unreadable file inputs: {err}")),
+        Err(err) => {
+            return Err(PresignInputsError::Other(format!(
+                "unreadable file inputs: {err}"
+            )));
+        }
     };
     if inputs.is_empty() {
+        if prune_stale {
+            let envelope = json!({
+                "files": [],
+                "pruneStale": true,
+                "verifiedSlots": [],
+            });
+            return Ok(Some(envelope.to_string()));
+        }
         return Ok(None);
     }
-    let store = object_store(deps, org)
-        .await
-        .map_err(|err| format!("{err:?}"))?;
+
+    let has_file_sets = inputs.iter().any(|i| i.file_set.is_some());
+    let has_raw_inputs = inputs.iter().any(|i| i.key.is_some() || i.prefix.is_some());
+
     let mut out: Vec<serde_json::Value> = Vec::new();
-    for input in &inputs {
-        match (&input.key, &input.prefix) {
-            (Some(key), None) => {
-                let url = sign(deps, org, key, "GET")
-                    .await
-                    .map_err(|err| format!("{err:?}"))?;
-                out.push(json!({"url": url.as_str(), "path": input.path}));
-            }
-            (None, Some(prefix)) => {
-                let dir = input_dir(prefix).map_err(|err| format!("{err:?}"))?;
-                let mut listed = store.list(Some(&object_store::path::Path::from(dir.as_str())));
-                while let Some(item) = listed.next().await {
-                    let meta = item.map_err(|err| err.to_string())?;
-                    let key = meta.location.as_ref();
-                    let remainder = key.strip_prefix(dir.as_str()).unwrap_or(key);
-                    if remainder.is_empty() {
-                        continue;
-                    }
-                    let url = sign(deps, org, key, "GET")
-                        .await
-                        .map_err(|err| format!("{err:?}"))?;
-                    out.push(json!({
-                        "url": url.as_str(),
-                        "path": format!("{}/{}", input.path, remainder),
-                    }));
+    let mut verified_slots: Vec<serde_json::Value> = Vec::new();
+
+    if has_file_sets {
+        let tid = task_id.ok_or_else(|| {
+            PresignInputsError::AvailabilityHold(
+                "cannot stage fileSet inputs without a pinned task id".to_owned(),
+            )
+        })?;
+        let bucket = org_bucket(deps, org)
+            .await
+            .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
+        let archive = deps.archive.as_ref().ok_or_else(|| {
+            PresignInputsError::Other("file storage is not configured".to_owned())
+        })?;
+
+        // Load pinned selections and verify active/pinned retention state
+        // without holding a DB connection across S3 verification I/O.
+        let selections: Vec<PinnedFileSetSelection> = {
+            let mut tx = deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|err| PresignInputsError::Other(err.to_string()))?;
+            let pinned_row = daimyo_store::file_sets::get_task_pinned_inputs(
+                &mut tx,
+                org.as_str(),
+                tid.as_str(),
+            )
+            .await
+            .map_err(|err| PresignInputsError::Other(err.to_string()))?
+            .ok_or_else(|| {
+                PresignInputsError::AvailabilityHold(format!(
+                    "missing pinned file-set selection for task {tid}"
+                ))
+            })?;
+            let selections: Vec<PinnedFileSetSelection> =
+                serde_json::from_value(pinned_row.pinned_selection).map_err(|err| {
+                    PresignInputsError::AvailabilityHold(format!(
+                        "corrupt pinned file-set selection for task {tid}: {err}"
+                    ))
+                })?;
+
+            // Confirm every requested fileSet input is represented in the pinned selection.
+            for input in inputs.iter().filter(|i| i.file_set.is_some()) {
+                let set_id = input.file_set.as_deref().unwrap_or_default();
+                if !selections
+                    .iter()
+                    .any(|s| s.file_set_id == set_id && s.slot == input.path)
+                {
+                    return Err(PresignInputsError::AvailabilityHold(format!(
+                        "file set {set_id} at slot {} is missing from pinned selection for task {tid}",
+                        input.path
+                    )));
                 }
             }
-            _ => return Err("a file input names either a key or a prefix".to_owned()),
+
+            for sel in &selections {
+                let fs_row =
+                    daimyo_store::file_sets::get_file_set(&mut tx, org.as_str(), &sel.file_set_id)
+                        .await
+                        .map_err(|err| PresignInputsError::Other(err.to_string()))?
+                        .ok_or_else(|| {
+                            PresignInputsError::AvailabilityHold(format!(
+                                "pinned file set {} no longer exists",
+                                sel.file_set_id
+                            ))
+                        })?;
+                if fs_row.state != "active" {
+                    let pinned = daimyo_store::file_sets::is_pinned_for_task(
+                        &mut tx,
+                        org.as_str(),
+                        &sel.file_set_id,
+                        tid.as_str(),
+                    )
+                    .await
+                    .map_err(|err| PresignInputsError::Other(err.to_string()))?;
+                    if !pinned {
+                        return Err(PresignInputsError::AvailabilityHold(format!(
+                            "file set {} was released and is not pinned for task {tid}",
+                            sel.file_set_id
+                        )));
+                    }
+                }
+            }
+            selections
+        };
+
+        // Verify every retained blob's exact byte size and SHA-256 in S3 and
+        // recompute the canonical §4.2 selection digest before signing GETs.
+        let workspace = daimyo_archive::SessionWorkspace::new(archive.stores().clone());
+        for sel in &selections {
+            let mut verified_for_digest = Vec::with_capacity(sel.entries.len());
+            for entry in &sel.entries {
+                match daimyo_archive::verify_object_sha256(
+                    archive.stores(),
+                    &bucket,
+                    &entry.storage_key,
+                    MAX_OBJECT_BYTES as u64,
+                )
+                .await
+                {
+                    Ok(None) => {
+                        return Err(PresignInputsError::AvailabilityHold(format!(
+                            "missing retained file-set object {} in set {}",
+                            entry.path, sel.file_set_id
+                        )));
+                    }
+                    Ok(Some((actual_size, actual_sha256))) => {
+                        if actual_size != entry.size || actual_sha256 != entry.sha256 {
+                            return Err(PresignInputsError::AvailabilityHold(format!(
+                                "corrupt retained file-set object {} in set {}: expected {} bytes sha256 {}, got {} bytes sha256 {}",
+                                entry.path,
+                                sel.file_set_id,
+                                entry.size,
+                                entry.sha256,
+                                actual_size,
+                                actual_sha256
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        return Err(PresignInputsError::AvailabilityHold(format!(
+                            "failed to verify retained file-set object {} in set {}: {err}",
+                            entry.path, sel.file_set_id
+                        )));
+                    }
+                }
+                verified_for_digest.push(daimyo_types::file_sets::VerifiedFileSetEntry {
+                    path: entry.path.clone(),
+                    media: entry.media.clone(),
+                    size: entry.size,
+                    sha256: entry.sha256.clone(),
+                });
+                let url = workspace
+                    .presign_key(
+                        &bucket,
+                        &entry.storage_key,
+                        PRESIGN_TTL,
+                        "GET".parse().expect("method"),
+                    )
+                    .await
+                    .map_err(|err| PresignInputsError::Other(err.to_string()))?;
+                out.push(json!({
+                    "url": url.as_str(),
+                    "path": entry.dest_path,
+                    "sha256": entry.sha256,
+                    "size": entry.size,
+                    "slot": sel.slot,
+                    "entryPath": entry.path,
+                    "media": entry.media,
+                }));
+            }
+            let actual_digest =
+                daimyo_types::file_sets::file_set_index_digest(&verified_for_digest);
+            if actual_digest != sel.selection_digest {
+                return Err(PresignInputsError::AvailabilityHold(format!(
+                    "file-set selection digest mismatch for slot {} in set {}: expected {}, got {}",
+                    sel.slot, sel.file_set_id, sel.selection_digest, actual_digest
+                )));
+            }
+            verified_slots.push(json!({
+                "slot": sel.slot,
+                "indexDigest": sel.selection_digest,
+                "expectedCount": sel.entries.len(),
+            }));
         }
+    }
+
+    if has_raw_inputs {
+        let store = object_store(deps, org)
+            .await
+            .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
+        for input in &inputs {
+            if input.file_set.is_some() {
+                continue;
+            }
+            match (&input.key, &input.prefix) {
+                (Some(key), None) => {
+                    let url = sign(deps, org, key, "GET")
+                        .await
+                        .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
+                    out.push(json!({"url": url.as_str(), "path": input.path}));
+                }
+                (None, Some(prefix)) => {
+                    let dir = input_dir(prefix)
+                        .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
+                    let mut listed =
+                        store.list(Some(&object_store::path::Path::from(dir.as_str())));
+                    while let Some(item) = listed.next().await {
+                        let meta =
+                            item.map_err(|err| PresignInputsError::Other(err.to_string()))?;
+                        let key = meta.location.as_ref();
+                        let remainder = key.strip_prefix(dir.as_str()).unwrap_or(key);
+                        if remainder.is_empty() {
+                            continue;
+                        }
+                        let url = sign(deps, org, key, "GET")
+                            .await
+                            .map_err(|err| PresignInputsError::Other(format!("{err:?}")))?;
+                        out.push(json!({
+                            "url": url.as_str(),
+                            "path": format!("{}/{}", input.path, remainder),
+                        }));
+                    }
+                }
+                _ => {
+                    return Err(PresignInputsError::Other(
+                        "a file input names exactly one of fileSet, key, or prefix".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    if prune_stale || !verified_slots.is_empty() {
+        let envelope = json!({
+            "files": out,
+            "pruneStale": prune_stale,
+            "verifiedSlots": verified_slots,
+        });
+        return Ok(Some(envelope.to_string()));
     }
     if out.is_empty() {
         return Ok(None);
     }
-    Ok(Some(
-        serde_json::to_string(&out).map_err(|err| err.to_string())?,
-    ))
+    Ok(Some(serde_json::to_string(&out).map_err(|err| {
+        PresignInputsError::Other(err.to_string())
+    })?))
 }
 
 /// An inline `files_upload` body is at most 10 MiB (§17); larger ones take

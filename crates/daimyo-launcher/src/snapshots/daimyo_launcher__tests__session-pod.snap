@@ -70,6 +70,9 @@ spec:
           readOnly: true
         - mountPath: /workspace
           name: workspace
+        - mountPath: /workspace/inputs
+          name: inputs
+          readOnly: true
   initContainers:
     - command:
         - /daimyo-sidecar
@@ -113,6 +116,8 @@ spec:
     - env:
         - name: TRACEPARENT
           value: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
+        - name: DAIMYO_LIVE_INPUTS_DIR
+          value: /live-inputs
       image: "registry.example/daimyo/sidecar@sha256:fedcba9876543210"
       imagePullPolicy: IfNotPresent
       name: daimyo-sidecar
@@ -168,6 +173,9 @@ spec:
         - mountPath: /live-workspace
           name: workspace
           readOnly: false
+        - mountPath: /live-inputs
+          name: inputs
+          readOnly: false
         - mountPath: /sidecar-spool
           name: sidecar-spool
           readOnly: false
@@ -201,5 +209,8 @@ spec:
     - emptyDir:
         sizeLimit: 4Gi
       name: workspace
+    - emptyDir:
+        sizeLimit: 2Gi
+      name: inputs
     - emptyDir: {}
       name: sidecar-spool

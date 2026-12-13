@@ -291,15 +291,16 @@ pub(crate) fn dot(path: &Path) -> &Path {
     }
 }
 
-/// Fetches file inputs into `work/inputs` (§11c.2), refusing any target
-/// whose path inside the workspace crosses a symlink: the sidecar's fetch
-/// writes by path, so it must not be pointed at a link the guest made.
-pub async fn fetch_inputs(
+/// Fetches file inputs (legacy list or verified file-set envelope) into
+/// `work/inputs` (§11c.2, §8.6), refusing any target whose path inside the
+/// workspace crosses a symlink.
+pub async fn fetch_inputs_payload(
     work: &Path,
-    files: &[daimyo_sidecar::inputs::InputFile],
+    payload: &daimyo_sidecar::inputs::InputsPayload,
 ) -> Result<(), FileError> {
     let checked_work = work.to_path_buf();
-    let targets: Vec<PathBuf> = files
+    let targets: Vec<PathBuf> = payload
+        .files
         .iter()
         .map(|file| relative_path(&file.path).map(|path| Path::new("inputs").join(path)))
         .collect::<Result<_, _>>()?;
@@ -310,9 +311,24 @@ pub async fn fetch_inputs(
             .try_for_each(|target| no_symlinks(&root, target))
     })
     .await?;
-    daimyo_sidecar::inputs::fetch_all(files, &work.join("inputs"))
+    daimyo_sidecar::inputs::fetch_payload(payload, &work.join("inputs"))
         .await
         .map_err(|error| FileError::Invalid(error.to_string()))
+}
+
+/// Fetches file inputs into `work/inputs` (§11c.2), refusing any target
+/// whose path inside the workspace crosses a symlink: the sidecar's fetch
+/// writes by path, so it must not be pointed at a link the guest made.
+pub async fn fetch_inputs(
+    work: &Path,
+    files: &[daimyo_sidecar::inputs::InputFile],
+) -> Result<(), FileError> {
+    let payload = daimyo_sidecar::inputs::InputsPayload {
+        files: files.to_vec(),
+        prune_stale: false,
+        verified_slots: Vec::new(),
+    };
+    fetch_inputs_payload(work, &payload).await
 }
 
 /// Opens a directory beneath `root`.

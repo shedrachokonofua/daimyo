@@ -1966,6 +1966,11 @@ fn parse_live_inputs_response(
         404 | 405 | 501 => return Err(LaunchError::InputsUnsupported),
         200 => {}
         status => {
+            if let Some(detail) = body.get("error").and_then(serde_json::Value::as_str) {
+                return Err(LaunchError::Inputs(format!(
+                    "sidecar answered HTTP {status}: {detail}"
+                )));
+            }
             return Err(LaunchError::Inputs(format!(
                 "sidecar answered HTTP {status}"
             )));
@@ -1985,6 +1990,7 @@ fn parse_live_inputs_response(
         .map_err(|_| LaunchError::Inputs("invalid sidecar response".into()))?;
     let expected = files
         .as_array()
+        .or_else(|| files.get("files").and_then(serde_json::Value::as_array))
         .ok_or_else(|| LaunchError::Inputs("inputs are not a list".into()))?;
     if result.files.len() != expected.len() {
         return Err(LaunchError::Inputs("incomplete sidecar response".into()));

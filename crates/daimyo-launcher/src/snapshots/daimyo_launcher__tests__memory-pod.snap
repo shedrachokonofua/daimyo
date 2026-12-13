@@ -70,6 +70,9 @@ spec:
           readOnly: true
         - mountPath: /workspace
           name: workspace
+        - mountPath: /workspace/inputs
+          name: inputs
+          readOnly: true
         - mountPath: /memory/notes
           name: mem-notes-ab5a
           readOnly: false
@@ -129,6 +132,9 @@ spec:
           readOnly: false
         - mountPath: /memory/refs
           name: mem-refs-e812
+          readOnly: false
+        - mountPath: /workspace/inputs
+          name: inputs
           readOnly: false
     - env:
         - name: TRACEPARENT
@@ -215,6 +221,9 @@ spec:
     - emptyDir:
         sizeLimit: 4Gi
       name: workspace
+    - emptyDir:
+        sizeLimit: 2Gi
+      name: inputs
     - emptyDir:
         sizeLimit: 256Mi
       name: mem-notes-ab5a

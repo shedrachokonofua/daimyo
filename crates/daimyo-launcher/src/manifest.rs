@@ -98,10 +98,22 @@ const KUBECONFIG_PATH: &str = "/run/daimyo/kubeconfig";
 const WORKSPACE_VOLUME: &str = "workspace";
 /// Where the agent sees its scratch volume.
 const WORKSPACE_MOUNT: &str = "/workspace";
-/// Where a task's file inputs land (§11c.2).
+/// Dedicated emptyDir holding staged file inputs, mounted read-only in the
+/// workload container and writable only in trusted staging containers (§8.6).
+const INPUTS_VOLUME: &str = "inputs";
+/// Size limit of the inputs emptyDir: accommodates the 1 GiB combined input
+/// budget plus temporary files during atomic replacement.
+const INPUTS_VOLUME_SIZE: &str = "2Gi";
+/// Where a task's file inputs land (§11c.2, §8.6).
 const INPUTS_MOUNT: &str = "/workspace/inputs";
 /// Writable sidecar alias; Kata must share the whole workspace, not a subPath.
 const LIVE_WORKSPACE_MOUNT: &str = "/live-workspace";
+/// Disjoint writable mount of [`INPUTS_VOLUME`] in the sidecar so live turn
+/// input delivery populates and prunes slots without nesting under a RO mount.
+const LIVE_INPUTS_MOUNT: &str = "/live-inputs";
+/// Environment variable pointing the sidecar's live `/inputs` server at
+/// [`LIVE_INPUTS_MOUNT`].
+const LIVE_INPUTS_DIR_ENV: &str = "DAIMYO_LIVE_INPUTS_DIR";
 /// The sidecar's spool emptyDir: snapshot archives land here, never on the
 /// read-only workspace mount.
 const SPOOL_VOLUME: &str = "sidecar-spool";
@@ -514,12 +526,16 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
         init.push(install_nix(cfg, spec, nix));
     }
     init.push(sidecar(cfg, &sidecar_image, spec, &memory));
+    let has_inputs_volume = spec.files.is_some() || spec.workspace_readonly_in_sidecar;
     let mut volumes = vec![
         grants_volume(spec),
         grants_live_volume(),
         config_volume(spec),
         workspace_volume(spec),
     ];
+    if has_inputs_volume {
+        volumes.push(inputs_volume());
+    }
     volumes.extend(memory.iter().map(memory_volume));
     volumes.extend(spec.mounts.iter().map(claim_volume));
     let mounted: Vec<&str> = mounted_lists(spec)
@@ -611,6 +627,12 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVol
             ..VolumeMount::default()
         });
         mounts.push(VolumeMount {
+            name: INPUTS_VOLUME.to_owned(),
+            mount_path: LIVE_INPUTS_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        });
+        mounts.push(VolumeMount {
             name: SPOOL_VOLUME.to_owned(),
             mount_path: SPOOL_MOUNT.to_owned(),
             read_only: Some(false),
@@ -640,6 +662,11 @@ fn sidecar(cfg: &KataConfig, image: &str, spec: &LaunchSpec, memory: &[MemoryVol
         (env::TRACEPARENT, spec.env.get(env::TRACEPARENT).cloned()),
         (env::OTLP_TRACES_ENDPOINT, cfg.otlp_traces_endpoint.clone()),
         (env::MOUNTS, daimyo_types::mounts::mounts_json(&spec.mounts)),
+        (
+            LIVE_INPUTS_DIR_ENV,
+            spec.workspace_readonly_in_sidecar
+                .then(|| LIVE_INPUTS_MOUNT.to_owned()),
+        ),
     ]
     .into_iter()
     .filter_map(|(name, value)| {
@@ -682,8 +709,7 @@ fn bootstrap(
 ) -> Container {
     let mut args = vec!["bootstrap".to_owned()];
     let mut mounts = Vec::new();
-    let needs_workspace =
-        spec.restore.is_some() || spec.journal_restore.is_some() || spec.files.is_some();
+    let needs_workspace = spec.restore.is_some() || spec.journal_restore.is_some();
     let needs_spool = spec.restore.is_some() || spec.journal_restore.is_some();
     if let Some(url) = &spec.restore {
         args.push("--restore-url".to_owned());
@@ -743,6 +769,12 @@ fn bootstrap(
         args.push(value);
         args.push("--inputs-dir".to_owned());
         args.push(INPUTS_MOUNT.to_owned());
+        mounts.push(VolumeMount {
+            name: INPUTS_VOLUME.to_owned(),
+            mount_path: INPUTS_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        });
     }
     if uses_fetch_volume {
         mounts.push(fetch_mount());
@@ -937,8 +969,8 @@ fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
     let list = spec.files.clone().unwrap_or_default();
     let [flag, value] = list_argument(&list, INPUTS_LIST_KEY);
     let mut mounts = vec![VolumeMount {
-        name: WORKSPACE_VOLUME.to_owned(),
-        mount_path: WORKSPACE_MOUNT.to_owned(),
+        name: INPUTS_VOLUME.to_owned(),
+        mount_path: INPUTS_MOUNT.to_owned(),
         read_only: Some(false),
         ..VolumeMount::default()
     }];
@@ -1059,6 +1091,16 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
             ..VolumeMount::default()
         },
     ];
+    if spec.files.is_some() || spec.workspace_readonly_in_sidecar {
+        // Dedicated inputs volume mounted strictly read-only in the workload
+        // container so only trusted staging containers can populate it (§8.6).
+        mounts.push(VolumeMount {
+            name: INPUTS_VOLUME.to_owned(),
+            mount_path: INPUTS_MOUNT.to_owned(),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        });
+    }
     if kubernetes {
         mounts.push(VolumeMount {
             name: CONFIG_VOLUME.to_owned(),
@@ -1364,6 +1406,20 @@ fn workspace_volume(spec: &LaunchSpec) -> Volume {
             }),
             ..Volume::default()
         },
+    }
+}
+
+/// Dedicated emptyDir for `/workspace/inputs`: writable only in trusted
+/// staging containers (`fetch-inputs`, `bootstrap`, and `daimyo-sidecar` at
+/// `/live-inputs`), mounted read-only in the workload `agent` container (§8.6).
+fn inputs_volume() -> Volume {
+    Volume {
+        name: INPUTS_VOLUME.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity(INPUTS_VOLUME_SIZE.to_owned())),
+            ..EmptyDirVolumeSource::default()
+        }),
+        ..Volume::default()
     }
 }
 

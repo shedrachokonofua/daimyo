@@ -955,7 +955,7 @@ fn a_pod_with_file_inputs_fetches_them_before_the_agent_starts() {
         .to_string(),
     );
     let pod = manifest::task_objects(&spec, &config()).pod;
-    let init = pod.spec.unwrap().init_containers.unwrap();
+    let init = pod.spec.as_ref().unwrap().init_containers.as_ref().unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec![manifest::INPUTS_CONTAINER, SIDECAR_CONTAINER]);
 
@@ -983,12 +983,29 @@ fn a_pod_with_file_inputs_fetches_them_before_the_agent_starts() {
     let mounts = fetch
         .volume_mounts
         .as_ref()
-        .expect("it mounts the workspace");
+        .expect("it mounts the dedicated inputs volume");
     assert!(
         mounts
             .iter()
-            .any(|m| m.mount_path == "/workspace" && m.read_only == Some(false)),
-        "the inputs container writes the workspace"
+            .any(|m| m.mount_path == "/workspace/inputs" && m.read_only == Some(false)),
+        "the inputs container writes the dedicated /workspace/inputs volume"
+    );
+    let agent = pod
+        .spec
+        .as_ref()
+        .unwrap()
+        .containers
+        .iter()
+        .find(|c| c.name == AGENT_CONTAINER)
+        .unwrap();
+    assert!(
+        agent
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|m| m.mount_path == "/workspace/inputs" && m.read_only == Some(true)),
+        "the agent container mounts /workspace/inputs read-only"
     );
 }
 
@@ -1001,7 +1018,7 @@ fn the_workspace_restore_runs_before_the_file_inputs_are_fetched() {
     // By default 2+ sidecar init steps collapse into one `bootstrap` container
     // (which restores the workspace before writing `/workspace/inputs`).
     let pod = manifest::task_objects(&spec, &config()).pod;
-    let init = pod.spec.unwrap().init_containers.unwrap();
+    let init = pod.spec.as_ref().unwrap().init_containers.as_ref().unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
@@ -1278,6 +1295,7 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
             ("sidecar-spool", "/sidecar-spool", Some(false)),
             (NOTES_VOLUME, "/memory/notes", Some(false)),
             (REFS_VOLUME, "/memory/refs", Some(false)),
+            ("inputs", "/workspace/inputs", Some(false)),
         ]
     );
 
@@ -2122,4 +2140,160 @@ fn launch_spec_cache_affinity_serde_is_backward_compatible() {
     );
     let reencoded = serde_json::to_value(&with_affinity).unwrap();
     assert_eq!(reencoded["cache_affinity"], "01JROOTSESSION000000000000");
+}
+
+#[test]
+fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_commands() {
+    for (runtime_class, expected_rc) in
+        [("", Some(String::new())), ("kata", Some("kata".to_owned()))]
+    {
+        let mut cfg = config();
+        cfg.runtime_class = runtime_class.to_owned();
+        // 1. Standalone task with file inputs.
+        let mut task_spec = spec();
+        task_spec.files = Some(
+            json!({
+                "files": [{
+                    "url": "https://s3.example/blob",
+                    "path": "asgn-1/design/spec.md",
+                    "sha256": "0".repeat(64),
+                    "size": 12,
+                    "slot": "asgn-1/design",
+                    "entryPath": "spec.md",
+                    "media": "text/markdown"
+                }],
+                "pruneStale": false,
+                "verifiedSlots": [{
+                    "slot": "asgn-1/design",
+                    "indexDigest": "a".repeat(64),
+                    "expectedCount": 1
+                }]
+            })
+            .to_string(),
+        );
+        let task_pod = manifest::task_objects(&task_spec, &cfg).pod;
+        let pod_spec = task_pod.spec.as_ref().unwrap();
+        assert_eq!(pod_spec.runtime_class_name, expected_rc);
+        let agent = pod_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        assert!(
+            agent
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "inputs"
+                    && m.mount_path == "/workspace/inputs"
+                    && m.read_only == Some(true)),
+            "{runtime_class:?} task agent must mount /workspace/inputs read-only"
+        );
+        let fetch = pod_spec
+            .init_containers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name == manifest::INPUTS_CONTAINER)
+            .unwrap();
+        assert!(
+            fetch
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "inputs"
+                    && m.mount_path == "/workspace/inputs"
+                    && m.read_only == Some(false)),
+            "{runtime_class:?} fetch-inputs must mount /workspace/inputs read-write"
+        );
+
+        // 2. Session pod (even with empty initial files) mounts inputs RO on
+        // agent and RW at disjoint /live-inputs on daimyo-sidecar.
+        let mut session_spec = spec();
+        session_spec.workspace_readonly_in_sidecar = true;
+        session_spec.files = None;
+        let session_pod = manifest::task_objects(&session_spec, &cfg).pod;
+        let s_spec = session_pod.spec.as_ref().unwrap();
+        assert_eq!(s_spec.runtime_class_name, expected_rc);
+        let s_agent = s_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        assert!(
+            s_agent
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "inputs"
+                    && m.mount_path == "/workspace/inputs"
+                    && m.read_only == Some(true)),
+            "{runtime_class:?} session agent must mount /workspace/inputs read-only"
+        );
+        let sidecar = s_spec
+            .init_containers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name == SIDECAR_CONTAINER)
+            .unwrap();
+        assert!(
+            sidecar
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "inputs"
+                    && m.mount_path == "/live-inputs"
+                    && m.read_only == Some(false)),
+            "{runtime_class:?} session sidecar must mount inputs RW at /live-inputs"
+        );
+        assert!(
+            sidecar
+                .env
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "DAIMYO_LIVE_INPUTS_DIR"
+                    && e.value.as_deref() == Some("/live-inputs")),
+            "{runtime_class:?} session sidecar must set DAIMYO_LIVE_INPUTS_DIR=/live-inputs"
+        );
+
+        // 3. Command task with file inputs mounts /workspace/inputs RO on agent
+        // and populates via fetch-inputs.
+        let cmd = daimyo_types::command_task::CommandTaskSpec {
+            class: "default".to_owned(),
+            image: "registry.example/tool@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "ls /workspace/inputs".to_owned()],
+            input: json!({}),
+            result_path: "/workspace/output/result.json".to_owned(),
+            resources: daimyo_types::crd::Resources::default(),
+            effective_deadline_secs: 60,
+            env: std::collections::BTreeMap::new(),
+            grants: Vec::new(),
+            principal_groups: Vec::new(),
+        };
+        let cmd_pod = manifest::command_task_objects(&task_spec, &cmd, &cfg).pod;
+        let c_spec = cmd_pod.spec.as_ref().unwrap();
+        assert_eq!(c_spec.runtime_class_name, expected_rc);
+        let c_agent = c_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        assert!(
+            c_agent
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "inputs"
+                    && m.mount_path == "/workspace/inputs"
+                    && m.read_only == Some(true)),
+            "{runtime_class:?} command task agent must mount /workspace/inputs read-only"
+        );
+    }
 }

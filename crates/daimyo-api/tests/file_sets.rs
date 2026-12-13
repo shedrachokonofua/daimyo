@@ -225,8 +225,10 @@ impl Fixture {
             ),
             Arc::new(daimyo_broker::StaticSecrets::new()),
         ));
-        let mut cfg = EngineConfig::default();
-        cfg.file_set_owners = owners;
+        let cfg = EngineConfig {
+            file_set_owners: owners,
+            ..EngineConfig::default()
+        };
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: Some(nats.clone()),

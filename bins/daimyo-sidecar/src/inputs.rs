@@ -6,6 +6,7 @@
 //! Initial fetches use the CLI's `--dir`; live delivery writes only beneath
 //! `/live-workspace/inputs`, through a disjoint alias of the whole workspace.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
@@ -14,9 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use daimyo_types::file_sets::{VerifiedFileSetEntry, file_set_index_digest};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use rustix::fs::{AtFlags, Mode, OFlags};
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use url::Url;
@@ -42,13 +45,21 @@ pub async fn serve<B>(request: Request<B>) -> Response<Full<Bytes>>
 where
     B: hyper::body::Body<Data = Bytes>,
 {
-    serve_at(
-        request,
-        Path::new("/live-workspace/inputs"),
-        MAX_BYTES,
-        TIMEOUT,
-    )
-    .await
+    let dir = live_inputs_dir();
+    serve_at(request, &dir, MAX_BYTES, TIMEOUT).await
+}
+
+fn live_inputs_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("DAIMYO_LIVE_INPUTS_DIR")
+        && !explicit.is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    let dedicated = Path::new("/live-inputs");
+    if dedicated.exists() {
+        return dedicated.to_path_buf();
+    }
+    PathBuf::from("/live-workspace/inputs")
 }
 
 async fn serve_at<B>(
@@ -82,24 +93,33 @@ where
             );
         }
     };
-    let files: Vec<InputFile> = match serde_json::from_slice(&body) {
-        Ok(files) => files,
+    let payload = match InputsPayload::parse_bytes(&body) {
+        Ok(payload) => payload,
         Err(_) => {
             return json_response(
                 StatusCode::BAD_REQUEST,
-                serde_json::json!({"error": "expected input list of {url,path}"}),
+                serde_json::json!({"error": "expected input list of {url,path} or inputs envelope"}),
             );
         }
     };
+    if payload.prune_stale
+        && let Err(err) = clear_directory_contents(dir)
+    {
+        return json_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": format!("pruning stale inputs failed: {err}")}),
+        );
+    }
     let client = reqwest::Client::new();
     let remaining = Arc::new(AtomicU64::new(limit));
-    let root = if files.is_empty() {
+    let needs_root = !payload.files.is_empty() || !payload.verified_slots.is_empty();
+    let root = if !needs_root {
         Ok(None)
     } else {
         open_inputs_root(dir).map(|fd| Some(Arc::new(fd)))
     };
     use futures_util::StreamExt;
-    let indexed = futures_util::stream::iter(files.into_iter().enumerate())
+    let indexed = futures_util::stream::iter(payload.files.iter().cloned().enumerate())
         .map(|(index, file)| {
             let client = client.clone();
             let remaining = remaining.clone();
@@ -109,29 +129,72 @@ where
                     Ok(Some(root)) => {
                         fetch_atomic(&client, &file, &root, &remaining, deadline).await
                     }
-                    Ok(None) => Ok(0),
+                    Ok(None) => Ok(FetchedFile {
+                        bytes: 0,
+                        sha256: String::new(),
+                    }),
                     Err(message) => Err(Error::SnapshotRequest(message)),
                 };
-                let (bytes, error) = match result {
-                    Ok(bytes) => (bytes, None),
-                    Err(error) => (0, Some(error.to_string())),
-                };
-                (
-                    index,
-                    FileResult {
-                        path: file.path,
-                        bytes,
-                        error,
-                    },
-                )
+                match result {
+                    Ok(fetched) => (
+                        index,
+                        FileResult {
+                            path: file.path.clone(),
+                            bytes: fetched.bytes,
+                            error: None,
+                        },
+                        Some((file, fetched)),
+                    ),
+                    Err(error) => (
+                        index,
+                        FileResult {
+                            path: file.path,
+                            bytes: 0,
+                            error: Some(error.to_string()),
+                        },
+                        None,
+                    ),
+                }
             }
         })
         .buffer_unordered(FETCH_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
     let mut ordered = indexed;
-    ordered.sort_by_key(|(index, _)| *index);
-    let results: Vec<FileResult> = ordered.into_iter().map(|(_, result)| result).collect();
+    ordered.sort_by_key(|(index, _, _)| *index);
+    let mut results = Vec::with_capacity(ordered.len());
+    let mut verified_fetched = Vec::new();
+    let mut any_error = false;
+    for (_, result, fetched) in ordered {
+        if result.error.is_some() {
+            any_error = true;
+        }
+        if let Some(pair) = fetched {
+            verified_fetched.push(pair);
+        }
+        results.push(result);
+    }
+    if any_error {
+        // Never leave partial unverified slot contents visible on verification failure.
+        for slot in &payload.verified_slots {
+            let _ = remove_slot_dir(dir, &slot.slot);
+        }
+        return json_response(StatusCode::OK, serde_json::json!({"files": results}));
+    }
+    if let Err(err) =
+        verify_slots_and_materialize_empty(dir, &payload.verified_slots, &verified_fetched)
+    {
+        for slot in &payload.verified_slots {
+            let _ = remove_slot_dir(dir, &slot.slot);
+        }
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "error": format!("availability hold: {err}"),
+                "availabilityHold": true,
+            }),
+        );
+    }
     json_response(StatusCode::OK, serde_json::json!({"files": results}))
 }
 
@@ -144,7 +207,8 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response<Full<B
 }
 
 /// One file to fetch.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InputFile {
     /// A presigned GET for the object.
     pub url: Url,
@@ -152,8 +216,81 @@ pub struct InputFile {
     pub path: String,
     /// When the object's content was written, in Unix seconds: the file's
     /// modification time, so a memory mount shows how old each document is.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified: Option<i64>,
+    /// Expected lowercase hex SHA-256 of the downloaded bytes (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Expected exact byte size of the downloaded bytes (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Verified file-set destination slot root (e.g. `<assignment>/<slot>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    /// Relative path inside the file set (for §4.2 index digest verification).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_path: Option<String>,
+    /// Media type inside the file set (for §4.2 index digest verification).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<String>,
+}
+
+/// Expected §4.2 index digest and entry count for one staged file-set slot (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedSlotSpec {
+    /// Destination slot directory relative to `/workspace/inputs`.
+    pub slot: String,
+    /// Expected §4.2 canonical SHA-256 digest of the slot's sorted entries.
+    pub index_digest: String,
+    /// Expected number of entries staged into this slot.
+    pub expected_count: usize,
+}
+
+/// Inputs wire payload supporting both legacy `[InputFile]` lists and verified
+/// file-set envelopes with stale-slot pruning (§8.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputsPayload {
+    /// Files to fetch and verify.
+    #[serde(default)]
+    pub files: Vec<InputFile>,
+    /// When `true`, prune all pre-existing entries in the inputs root before
+    /// staging so stale assignment slots become unreachable (§8.6).
+    #[serde(default)]
+    pub prune_stale: bool,
+    /// File-set slots whose §4.2 index digest must verify after download (§8.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_slots: Vec<VerifiedSlotSpec>,
+}
+
+impl InputsPayload {
+    /// Parses either a legacy JSON array of [`InputFile`] or an [`InputsPayload`] object.
+    pub fn parse_str(raw: &str) -> std::result::Result<Self, Error> {
+        Self::parse_bytes(raw.as_bytes())
+    }
+
+    /// Parses either a legacy JSON array of [`InputFile`] or an [`InputsPayload`] object.
+    pub fn parse_bytes(raw: &[u8]) -> std::result::Result<Self, Error> {
+        let value: serde_json::Value = serde_json::from_slice(raw)
+            .map_err(|error| Error::SnapshotRequest(error.to_string()))?;
+        Self::parse_value(value)
+    }
+
+    /// Parses from a JSON value.
+    pub fn parse_value(value: serde_json::Value) -> std::result::Result<Self, Error> {
+        if value.is_array() {
+            let files: Vec<InputFile> = serde_json::from_value(value)
+                .map_err(|error| Error::SnapshotRequest(error.to_string()))?;
+            Ok(Self {
+                files,
+                prune_stale: false,
+                verified_slots: Vec::new(),
+            })
+        } else {
+            serde_json::from_value(value).map_err(|error| Error::SnapshotRequest(error.to_string()))
+        }
+    }
 }
 
 /// Runs initial `inputs (--list <json> | --list-file <path>) --dir <path>` or
@@ -164,46 +301,89 @@ pub async fn inputs_command(args: &[String]) -> std::result::Result<(), Error> {
         return live_inputs_command(&args[1..]).await;
     }
     let (list, dir) = parse(args)?;
-    let files: Vec<InputFile> =
-        serde_json::from_str(&list).map_err(|error| Error::SnapshotRequest(error.to_string()))?;
-    fetch_all(&files, &dir).await?;
-    tracing::info!(count = files.len(), dir = %dir.display(), "fetched file inputs");
+    let payload = InputsPayload::parse_str(&list)?;
+    fetch_payload(&payload, &dir).await?;
+    tracing::info!(
+        count = payload.files.len(),
+        slots = payload.verified_slots.len(),
+        dir = %dir.display(),
+        "fetched file inputs"
+    );
     Ok(())
 }
 
-/// Fetches every file into `dir` under the per-delivery byte and time
-/// budget, each path checked to stay inside `dir` (§11c.2).
-///
-/// Downloads run concurrently (up to [`FETCH_CONCURRENCY`]) against a shared
-/// atomic byte budget so large memory mounts do not pay one serial RTT per
-/// document.
+/// Fetches a legacy slice of files into `dir`.
 pub async fn fetch_all(files: &[InputFile], dir: &Path) -> std::result::Result<(), Error> {
-    if files.is_empty() {
+    let payload = InputsPayload {
+        files: files.to_vec(),
+        prune_stale: false,
+        verified_slots: Vec::new(),
+    };
+    fetch_payload(&payload, dir).await
+}
+
+/// Fetches and verifies every file and file-set slot in `payload` into `dir`
+/// under the per-delivery byte and time budget, pruning stale slots when
+/// requested and cleaning up on any verification failure (§11c.2, §8.6).
+pub async fn fetch_payload(payload: &InputsPayload, dir: &Path) -> std::result::Result<(), Error> {
+    if payload.prune_stale {
+        clear_directory_contents(dir)?;
+    }
+    if payload.files.is_empty() && payload.verified_slots.is_empty() {
         return Ok(());
     }
     let root = Arc::new(open_inputs_root(dir).map_err(Error::SnapshotRequest)?);
     let client = reqwest::Client::new();
     let remaining = Arc::new(AtomicU64::new(MAX_BYTES));
     let deadline = Instant::now() + TIMEOUT;
-    use futures_util::{StreamExt, TryStreamExt};
-    futures_util::stream::iter(files.to_vec())
+    use futures_util::StreamExt;
+    let results = futures_util::stream::iter(payload.files.iter().cloned())
         .map(|file| {
             let client = client.clone();
             let remaining = remaining.clone();
             let root = root.clone();
-            async move { fetch_atomic(&client, &file, &root, &remaining, deadline).await }
+            async move {
+                let fetched = fetch_atomic(&client, &file, &root, &remaining, deadline).await?;
+                Ok::<_, Error>((file, fetched))
+            }
         })
         .buffer_unordered(FETCH_CONCURRENCY)
-        .try_for_each(|_| async { Ok(()) })
-        .await
+        .collect::<Vec<_>>()
+        .await;
+    let mut verified_fetched = Vec::with_capacity(results.len());
+    for res in results {
+        match res {
+            Ok(pair) => verified_fetched.push(pair),
+            Err(err) => {
+                for slot in &payload.verified_slots {
+                    let _ = remove_slot_dir(dir, &slot.slot);
+                }
+                if !payload.verified_slots.is_empty()
+                    && !err.to_string().contains("availability hold:")
+                {
+                    return Err(Error::SnapshotRequest(format!("availability hold: {err}")));
+                }
+                return Err(err);
+            }
+        }
+    }
+    if let Err(err) =
+        verify_slots_and_materialize_empty(dir, &payload.verified_slots, &verified_fetched)
+    {
+        for slot in &payload.verified_slots {
+            let _ = remove_slot_dir(dir, &slot.slot);
+        }
+        return Err(Error::SnapshotRequest(format!("availability hold: {err}")));
+    }
+    Ok(())
 }
 
-/// Parses a JSON input list passed inline (`list`) or on disk (`list_file`,
-/// optionally `.zst` compressed).
-pub(crate) fn load_list_arg(
+/// Parses a JSON input list or envelope passed inline (`list`) or on disk
+/// (`list_file`, optionally `.zst` compressed).
+pub(crate) fn load_payload_arg(
     list: Option<&str>,
     list_file: Option<&str>,
-) -> std::result::Result<Vec<InputFile>, Error> {
+) -> std::result::Result<InputsPayload, Error> {
     let raw = match (list, list_file) {
         (Some(list), None) => list.to_owned(),
         (None, Some(path)) => read_list(Path::new(path))?,
@@ -216,7 +396,7 @@ pub(crate) fn load_list_arg(
             ));
         }
     };
-    serde_json::from_str(&raw).map_err(|error| Error::SnapshotRequest(error.to_string()))
+    InputsPayload::parse_str(&raw)
 }
 
 /// Forwards `inputs --live --list <json>` to the guest's loopback sidecar.
@@ -373,13 +553,136 @@ fn safe_join(dir: &Path, path: &str) -> std::result::Result<PathBuf, Error> {
     Ok(out)
 }
 
+#[derive(Clone, Debug)]
+struct FetchedFile {
+    bytes: u64,
+    sha256: String,
+}
+
+fn clear_directory_contents(dir: &Path) -> std::result::Result<(), Error> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|err| Error::SnapshotRequest(format!("inspecting inputs dir: {err}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::SnapshotRequest(
+            "inputs dir is not a real directory".to_owned(),
+        ));
+    }
+    for entry in std::fs::read_dir(dir)
+        .map_err(|err| Error::SnapshotRequest(format!("reading inputs dir: {err}")))?
+    {
+        let entry =
+            entry.map_err(|err| Error::SnapshotRequest(format!("iterating inputs dir: {err}")))?;
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| Error::SnapshotRequest(format!("stat stale input: {err}")))?;
+        if file_type.is_dir() {
+            make_tree_writable(&path);
+            std::fs::remove_dir_all(&path)
+                .map_err(|err| Error::SnapshotRequest(format!("removing stale slot dir: {err}")))?;
+        } else {
+            let _ = std::fs::set_permissions(
+                &path,
+                std::os::unix::fs::PermissionsExt::from_mode(0o600),
+            );
+            std::fs::remove_file(&path)
+                .map_err(|err| Error::SnapshotRequest(format!("removing stale input: {err}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn make_tree_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                make_tree_writable(&p);
+            } else {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
+fn remove_slot_dir(dir: &Path, slot: &str) -> std::result::Result<(), Error> {
+    let parts = safe_relative_components(slot)?;
+    let mut target = dir.to_path_buf();
+    for p in parts {
+        target.push(p);
+    }
+    if target.exists() {
+        make_tree_writable(&target);
+        std::fs::remove_dir_all(&target)
+            .map_err(|err| Error::SnapshotRequest(format!("cleaning unverified slot: {err}")))?;
+    }
+    Ok(())
+}
+
+fn verify_slots_and_materialize_empty(
+    dir: &Path,
+    slots: &[VerifiedSlotSpec],
+    fetched: &[(InputFile, FetchedFile)],
+) -> std::result::Result<(), String> {
+    if slots.is_empty() {
+        return Ok(());
+    }
+    let mut by_slot: BTreeMap<&str, Vec<VerifiedFileSetEntry>> = BTreeMap::new();
+    for (file, actual) in fetched {
+        let Some(slot) = file.slot.as_deref() else {
+            continue;
+        };
+        let entry_path = file.entry_path.clone().unwrap_or_else(|| file.path.clone());
+        let media = file
+            .media
+            .clone()
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        by_slot.entry(slot).or_default().push(VerifiedFileSetEntry {
+            path: entry_path,
+            media,
+            size: actual.bytes,
+            sha256: actual.sha256.clone(),
+        });
+    }
+    for spec in slots {
+        let entries = by_slot.remove(spec.slot.as_str()).unwrap_or_default();
+        if entries.len() != spec.expected_count {
+            return Err(format!(
+                "slot {:?} staged {} files, expected {}",
+                spec.slot,
+                entries.len(),
+                spec.expected_count
+            ));
+        }
+        let computed = file_set_index_digest(&entries);
+        if computed != spec.index_digest {
+            return Err(format!(
+                "slot {:?} index digest mismatch: expected {}, computed {}",
+                spec.slot, spec.index_digest, computed
+            ));
+        }
+        // Materialize the slot directory even when the verified file set is empty.
+        if entries.is_empty() {
+            let parts = safe_relative_components(&spec.slot).map_err(|e| e.to_string())?;
+            let root = open_inputs_root(dir)?;
+            let _ = ensure_parent_dir(&root, &parts).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_atomic(
     client: &reqwest::Client,
     file: &InputFile,
     root: &OwnedFd,
     remaining: &AtomicU64,
     deadline: Instant,
-) -> Result<u64, Error> {
+) -> Result<FetchedFile, Error> {
     let parts = safe_relative_components(&file.path)?;
     match tokio::time::timeout_at(
         deadline,
@@ -390,6 +693,8 @@ async fn fetch_atomic(
             &parts,
             &file.path,
             file.modified,
+            file.sha256.as_deref(),
+            file.size,
             remaining,
             deadline,
         ),
@@ -495,10 +800,21 @@ async fn download(
     let root = open_inputs_root(parent).map_err(Error::SnapshotRequest)?;
     let budget = AtomicU64::new(*remaining);
     let label = leaf.to_string_lossy().into_owned();
-    let result =
-        download_atomic(client, url, &root, &[leaf], &label, None, &budget, deadline).await;
+    let result = download_atomic(
+        client,
+        url,
+        &root,
+        &[leaf],
+        &label,
+        None,
+        None,
+        None,
+        &budget,
+        deadline,
+    )
+    .await;
     *remaining = budget.load(Ordering::Relaxed);
-    result
+    result.map(|f| f.bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -509,9 +825,11 @@ async fn download_atomic(
     parts: &[OsString],
     label: &str,
     modified: Option<i64>,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
     remaining: &AtomicU64,
     deadline: Instant,
-) -> Result<u64, Error> {
+) -> Result<FetchedFile, Error> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
@@ -576,6 +894,7 @@ async fn download_atomic(
     let mut file = tokio::fs::File::from_std(std_file);
     let mut stream = response.bytes_stream();
     let mut bytes = 0;
+    let mut hasher = Sha256::new();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
             Error::SnapshotRequest(format!("reading input: {}", error.without_url()))
@@ -583,6 +902,7 @@ async fn download_atomic(
         let length = chunk.len() as u64;
         // Failed transfers still consume their share of the request's byte budget.
         consume_budget(remaining, length)?;
+        hasher.update(&chunk);
         file.write_all(&chunk)
             .await
             .map_err(|error| Error::SnapshotRequest(format!("writing input: {error}")))?;
@@ -591,9 +911,28 @@ async fn download_atomic(
     file.flush()
         .await
         .map_err(|error| Error::SnapshotRequest(format!("flushing input: {error}")))?;
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if let Some(expected) = expected_size
+        && bytes != expected
+    {
+        return Err(Error::SnapshotRequest(format!(
+            "availability hold: input size mismatch for {label}: expected {expected}, got {bytes}"
+        )));
+    }
+    if let Some(expected) = expected_sha256
+        && actual_sha256 != expected
+    {
+        return Err(Error::SnapshotRequest(format!(
+            "availability hold: input sha256 mismatch for {label}: expected {expected}, got {actual_sha256}"
+        )));
+    }
     let std_file = file.into_std().await;
     if let Some(modified) = modified {
         set_modified_fd(&std_file, modified, label);
+    }
+    if expected_sha256.is_some() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std_file.set_permissions(std::fs::Permissions::from_mode(0o444));
     }
     drop(std_file);
     if Instant::now() >= deadline {
@@ -609,7 +948,10 @@ async fn download_atomic(
     )
     .map_err(|error| Error::SnapshotRequest(format!("replacing input: {error}")))?;
     temporary.committed = true;
-    Ok(bytes)
+    Ok(FetchedFile {
+        bytes,
+        sha256: actual_sha256,
+    })
 }
 
 #[cfg(test)]
@@ -1077,6 +1419,11 @@ mod tests {
                 url: Url::parse(&format!("{url}/file")).unwrap(),
                 path: "escape/pwned.txt".to_owned(),
                 modified: Some(1_700_000_000),
+                sha256: None,
+                size: None,
+                slot: None,
+                entry_path: None,
+                media: None,
             }],
             &inputs_dir,
         )
@@ -1094,6 +1441,11 @@ mod tests {
                 url: Url::parse(&format!("{url}/file")).unwrap(),
                 path: "root-pwn.txt".to_owned(),
                 modified: None,
+                sha256: None,
+                size: None,
+                slot: None,
+                entry_path: None,
+                media: None,
             }],
             &symlink_root,
         )
@@ -1111,6 +1463,11 @@ mod tests {
                 url: Url::parse(&format!("{url}/file")).unwrap(),
                 path: "leaf-link.txt".to_owned(),
                 modified: Some(1_600_000_000),
+                sha256: None,
+                size: None,
+                slot: None,
+                entry_path: None,
+                media: None,
             }],
             &inputs_dir,
         )
@@ -1133,6 +1490,269 @@ mod tests {
             std::fs::metadata(&host_file).unwrap().modified().unwrap(),
             original_mtime
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn verified_file_set_staging_enforces_byte_and_index_digests_and_prunes_stale_slots() {
+        use daimyo_types::file_sets::{VerifiedFileSetEntry, file_set_index_digest};
+        use sha2::{Digest, Sha256};
+        use std::os::unix::fs::PermissionsExt;
+
+        let doc_a = b"# Design Spec\nhello verified world\n";
+        let doc_b = b"{\"ok\":true}";
+        let doc_a_corrupt = b"# Design Spec\nhello verified worle\n"; // same length, 1 byte flipped
+        assert_eq!(doc_a.len(), doc_a_corrupt.len());
+
+        let sha = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+        let sha_a = sha(doc_a);
+        let sha_b = sha(doc_b);
+
+        let (url, server) = upstream(
+            axum::Router::new()
+                .route(
+                    "/a",
+                    axum::routing::get(move || async move { doc_a.to_vec() }),
+                )
+                .route(
+                    "/b",
+                    axum::routing::get(move || async move { doc_b.to_vec() }),
+                )
+                .route(
+                    "/a-corrupt",
+                    axum::routing::get(move || async move { doc_a_corrupt.to_vec() }),
+                )
+                .route(
+                    "/missing",
+                    axum::routing::get(|| async { axum::http::StatusCode::NOT_FOUND }),
+                ),
+        )
+        .await;
+
+        let expected_index_digest = file_set_index_digest(&[
+            VerifiedFileSetEntry {
+                path: "meta.json".to_owned(),
+                media: "application/json".to_owned(),
+                size: doc_b.len() as u64,
+                sha256: sha_b.clone(),
+            },
+            VerifiedFileSetEntry {
+                path: "spec.md".to_owned(),
+                media: "text/markdown".to_owned(),
+                size: doc_a.len() as u64,
+                sha256: sha_a.clone(),
+            },
+        ]);
+
+        let root = TestDir::new();
+        let inputs_dir = root.0.join("inputs");
+        std::fs::create_dir_all(&inputs_dir).unwrap();
+
+        // 1. Valid verified payload stages under <assignment>/<slot>/ with 0444 perms.
+        let payload1 = InputsPayload {
+            files: vec![
+                InputFile {
+                    url: Url::parse(&format!("{url}/a")).unwrap(),
+                    path: "asgn-1/design/spec.md".to_owned(),
+                    modified: None,
+                    sha256: Some(sha_a.clone()),
+                    size: Some(doc_a.len() as u64),
+                    slot: Some("asgn-1/design".to_owned()),
+                    entry_path: Some("spec.md".to_owned()),
+                    media: Some("text/markdown".to_owned()),
+                },
+                InputFile {
+                    url: Url::parse(&format!("{url}/b")).unwrap(),
+                    path: "asgn-1/design/meta.json".to_owned(),
+                    modified: None,
+                    sha256: Some(sha_b.clone()),
+                    size: Some(doc_b.len() as u64),
+                    slot: Some("asgn-1/design".to_owned()),
+                    entry_path: Some("meta.json".to_owned()),
+                    media: Some("application/json".to_owned()),
+                },
+            ],
+            prune_stale: false,
+            verified_slots: vec![VerifiedSlotSpec {
+                slot: "asgn-1/design".to_owned(),
+                index_digest: expected_index_digest.clone(),
+                expected_count: 2,
+            }],
+        };
+        fetch_payload(&payload1, &inputs_dir).await.unwrap();
+        assert_eq!(
+            std::fs::read(inputs_dir.join("asgn-1/design/spec.md")).unwrap(),
+            doc_a
+        );
+        assert_eq!(
+            std::fs::read(inputs_dir.join("asgn-1/design/meta.json")).unwrap(),
+            doc_b
+        );
+        let mode = std::fs::metadata(inputs_dir.join("asgn-1/design/spec.md"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o444, "verified staged files must be read-only 0444");
+
+        // 2. Corrupt byte (same length!) is refused with availability hold and stages nothing.
+        let bad_dir = root.0.join("corrupt");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let corrupt_payload = InputsPayload {
+            files: vec![InputFile {
+                url: Url::parse(&format!("{url}/a-corrupt")).unwrap(),
+                path: "asgn-bad/design/spec.md".to_owned(),
+                modified: None,
+                sha256: Some(sha_a.clone()),
+                size: Some(doc_a.len() as u64),
+                slot: Some("asgn-bad/design".to_owned()),
+                entry_path: Some("spec.md".to_owned()),
+                media: Some("text/markdown".to_owned()),
+            }],
+            prune_stale: false,
+            verified_slots: vec![VerifiedSlotSpec {
+                slot: "asgn-bad/design".to_owned(),
+                index_digest: file_set_index_digest(&[VerifiedFileSetEntry {
+                    path: "spec.md".to_owned(),
+                    media: "text/markdown".to_owned(),
+                    size: doc_a.len() as u64,
+                    sha256: sha_a.clone(),
+                }]),
+                expected_count: 1,
+            }],
+        };
+        let err = fetch_payload(&corrupt_payload, &bad_dir).await.unwrap_err();
+        assert!(
+            err.to_string().contains("availability hold:"),
+            "expected availability hold, got {err}"
+        );
+        assert!(
+            !bad_dir.join("asgn-bad/design/spec.md").exists(),
+            "corrupt file must never land in the slot"
+        );
+
+        // 3. Missing object (404) is refused and cleans up any sibling file already staged in that slot.
+        let missing_dir = root.0.join("missing");
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        let missing_payload = InputsPayload {
+            files: vec![
+                InputFile {
+                    url: Url::parse(&format!("{url}/a")).unwrap(),
+                    path: "asgn-miss/design/spec.md".to_owned(),
+                    modified: None,
+                    sha256: Some(sha_a.clone()),
+                    size: Some(doc_a.len() as u64),
+                    slot: Some("asgn-miss/design".to_owned()),
+                    entry_path: Some("spec.md".to_owned()),
+                    media: Some("text/markdown".to_owned()),
+                },
+                InputFile {
+                    url: Url::parse(&format!("{url}/missing")).unwrap(),
+                    path: "asgn-miss/design/meta.json".to_owned(),
+                    modified: None,
+                    sha256: Some(sha_b.clone()),
+                    size: Some(doc_b.len() as u64),
+                    slot: Some("asgn-miss/design".to_owned()),
+                    entry_path: Some("meta.json".to_owned()),
+                    media: Some("application/json".to_owned()),
+                },
+            ],
+            prune_stale: false,
+            verified_slots: vec![VerifiedSlotSpec {
+                slot: "asgn-miss/design".to_owned(),
+                index_digest: expected_index_digest.clone(),
+                expected_count: 2,
+            }],
+        };
+        let err = fetch_payload(&missing_payload, &missing_dir)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("availability hold:"), "{err}");
+        assert!(
+            !missing_dir.join("asgn-miss/design").exists(),
+            "partial slot must be cleaned up on missing object"
+        );
+
+        // 4. Index digest mismatch refuses staging and removes slot.
+        let mismatch_dir = root.0.join("mismatch");
+        std::fs::create_dir_all(&mismatch_dir).unwrap();
+        let mismatch_payload = InputsPayload {
+            files: payload1.files.clone(),
+            prune_stale: false,
+            verified_slots: vec![VerifiedSlotSpec {
+                slot: "asgn-1/design".to_owned(),
+                index_digest: "f".repeat(64),
+                expected_count: 2,
+            }],
+        };
+        let err = fetch_payload(&mismatch_payload, &mismatch_dir)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("availability hold:"), "{err}");
+        assert!(
+            !mismatch_dir.join("asgn-1/design").exists(),
+            "slot must be removed on index digest mismatch"
+        );
+
+        // 5. Assignment change with pruneStale: true makes old slot unreachable.
+        let payload2 = InputsPayload {
+            files: vec![InputFile {
+                url: Url::parse(&format!("{url}/b")).unwrap(),
+                path: "asgn-2/kit/meta.json".to_owned(),
+                modified: None,
+                sha256: Some(sha_b.clone()),
+                size: Some(doc_b.len() as u64),
+                slot: Some("asgn-2/kit".to_owned()),
+                entry_path: Some("meta.json".to_owned()),
+                media: Some("application/json".to_owned()),
+            }],
+            prune_stale: true,
+            verified_slots: vec![VerifiedSlotSpec {
+                slot: "asgn-2/kit".to_owned(),
+                index_digest: file_set_index_digest(&[VerifiedFileSetEntry {
+                    path: "meta.json".to_owned(),
+                    media: "application/json".to_owned(),
+                    size: doc_b.len() as u64,
+                    sha256: sha_b.clone(),
+                }]),
+                expected_count: 1,
+            }],
+        };
+        fetch_payload(&payload2, &inputs_dir).await.unwrap();
+        assert!(
+            !inputs_dir.join("asgn-1").exists(),
+            "stale slot from previous assignment must be unreachable"
+        );
+        assert_eq!(
+            std::fs::read(inputs_dir.join("asgn-2/kit/meta.json")).unwrap(),
+            doc_b
+        );
+
+        // 6. Switching to empty inputs with pruneStale: true clears all stale slots.
+        let empty_prune = InputsPayload {
+            files: Vec::new(),
+            prune_stale: true,
+            verified_slots: Vec::new(),
+        };
+        fetch_payload(&empty_prune, &inputs_dir).await.unwrap();
+        assert!(
+            !inputs_dir.join("asgn-2").exists(),
+            "empty pruneStale payload must clear previous slots"
+        );
+
+        // 7. Empty verified file set still materializes its slot directory.
+        let empty_set = InputsPayload {
+            files: Vec::new(),
+            prune_stale: true,
+            verified_slots: vec![VerifiedSlotSpec {
+                slot: "asgn-3/empty".to_owned(),
+                index_digest: file_set_index_digest(&[]),
+                expected_count: 0,
+            }],
+        };
+        fetch_payload(&empty_set, &inputs_dir).await.unwrap();
+        assert!(inputs_dir.join("asgn-3/empty").is_dir());
 
         server.abort();
     }
