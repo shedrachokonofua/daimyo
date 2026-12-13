@@ -25,6 +25,10 @@ use crate::events::TaskEvents;
 /// What a successful artifact write stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArtifactWritten {
+    /// Immutable verified upload handle bound to org, producer, task, assignment, and version.
+    pub handle: String,
+    /// Lowercase 64-char hex SHA-256 computed on the stored bytes.
+    pub sha256: String,
     /// Object key in the org bucket.
     pub key: String,
     /// Bytes stored.
@@ -71,11 +75,13 @@ where
     };
     drop(tx);
 
+    let handle = format!("fh_{}", ulid::Ulid::generate());
     let stored = archive
-        .put_artifact(
+        .put_artifact_versioned(
             &bucket,
             &key,
             name,
+            &handle,
             body,
             daimyo_archive::MAX_ARTIFACT_BYTES,
         )
@@ -107,8 +113,37 @@ where
         if let Err(err) = archive.delete_artifact(&bucket, &key, name).await {
             tracing::warn!(%task, name, error = %err, "deleting a late artifact failed");
         }
+        if let Err(err) = archive.delete_key(&bucket, &stored.version_key).await {
+            tracing::warn!(%task, name, error = %err, "deleting a late artifact version failed");
+        }
         return Err(ended(task, current.state));
     }
+    let assignment_id = daimyo_store::budgets::get_task_accounting(&mut tx, task)
+        .await
+        .map_err(unavailable)?
+        .and_then(|acct| acct.assignment_id);
+    let task_id_str = task.to_string();
+    let producer_sub = principal.sub();
+    daimyo_store::file_sets::insert_upload_handle(
+        &mut tx,
+        &daimyo_store::file_sets::NewUploadHandle {
+            handle: &handle,
+            org_id: view.org.as_str(),
+            source_kind: "task_artifact",
+            producer: &producer_sub,
+            task_id: Some(&task_id_str),
+            assignment_id: assignment_id.as_deref(),
+            source_key: &stored.key,
+            artifact_name: Some(name),
+            project: Some(view.project.as_str()),
+            content_type: None,
+            version_key: &stored.version_key,
+            size_bytes: stored.size as i64,
+            sha256: &stored.sha256,
+        },
+    )
+    .await
+    .map_err(unavailable)?;
     let events = TaskEvents::new(&view.org, &view.project, &view.agent, task);
     daimyo_store::task_events::append_progress(
         &mut tx,
@@ -122,7 +157,7 @@ where
         &mut tx,
         &crate::audit::AuditRecord {
             org: view.org.clone(),
-            principal: principal.sub(),
+            principal: producer_sub,
             act: daimyo_authz::act_chain(principal),
             action: "artifact::write".to_owned(),
             resource: format!(
@@ -132,13 +167,21 @@ where
             decision: crate::audit::Decision::Allow,
             policy_ids: Vec::new(),
             request_id: request_id.map(str::to_owned),
-            detail: json!({"task": task.to_string(), "name": name, "size": stored.size}),
+            detail: json!({
+                "task": task.to_string(),
+                "name": name,
+                "size": stored.size,
+                "sha256": stored.sha256,
+                "handle": handle,
+            }),
         },
     )
     .await
     .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
     Ok(ArtifactWritten {
+        handle,
+        sha256: stored.sha256,
         key: stored.key,
         size: stored.size,
     })

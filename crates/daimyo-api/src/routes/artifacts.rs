@@ -27,14 +27,18 @@ pub struct ArtifactPath {
     pub name: String,
 }
 
-/// What a `PUT` returns: where the artifact landed and its size.
+/// What a `PUT` returns: verified handle, SHA-256, size, and object key (§8.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactDoc {
-    /// Object key in the org bucket.
-    pub key: String,
+    /// Immutable verified upload handle bound to org, producer, task, assignment, and version.
+    pub handle: String,
+    /// Lowercase 64-char hex SHA-256 computed on the stored bytes.
+    pub sha256: String,
     /// Bytes stored.
     pub size: u64,
+    /// Object key in the org bucket.
+    pub key: String,
 }
 
 /// `PUT /v1/tasks/{id}/artifacts/{name}`.
@@ -81,8 +85,10 @@ pub async fn put_artifact(
         Ok(written) => (
             StatusCode::OK,
             Json(ArtifactDoc {
-                key: written.key,
+                handle: written.handle,
+                sha256: written.sha256,
                 size: written.size,
+                key: written.key,
             }),
         )
             .into_response(),

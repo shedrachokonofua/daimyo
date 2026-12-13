@@ -248,6 +248,7 @@ use crate::state::ApiState;
         crate::routes::files::PresignedDoc,
         crate::routes::files::FileDoc,
         crate::routes::files::CompleteDoc,
+        crate::routes::files::FileCompletedDoc,
         crate::routes::memory::CreateStoreDoc,
         crate::routes::memory::UpdateStoreDoc,
         crate::routes::memory::UpkeepDoc,

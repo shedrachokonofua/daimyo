@@ -101,6 +101,18 @@ pub struct CompleteDoc {
     pub size_bytes: i64,
 }
 
+/// Verified upload metadata returned by `POST /v1/orgs/{org}/files/{key}:complete` (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCompletedDoc {
+    /// Immutable verified upload handle bound to org, producer, and version.
+    pub handle: String,
+    /// Lowercase 64-char hex SHA-256 computed on the stored bytes.
+    pub sha256: String,
+    /// Bytes stored.
+    pub size: u64,
+}
+
 /// `POST /v1/orgs/{org}/files` — a presigned upload (§11c.2).
 #[utoipa::path(
     post,
@@ -236,7 +248,8 @@ pub async fn get_file(
     }
 }
 
-/// `POST /v1/orgs/{org}/files/{key}:complete` — record the uploaded size (§11c.2).
+/// `POST /v1/orgs/{org}/files/{key}:complete` — verify the uploaded bytes and
+/// record the completed version (§11c.2, §8.6).
 #[utoipa::path(
     post,
     path = "/v1/orgs/{org}/files/{key}:complete",
@@ -244,10 +257,12 @@ pub async fn get_file(
     params(FilePath),
     request_body = CompleteDoc,
     responses(
-        (status = 204, description = "The size is recorded."),
+        (status = 200, description = "Verified handle, SHA-256, and size of the stored object.", body = FileCompletedDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such file.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Upload bytes have not reached storage.", body = crate::dto::ProblemDoc),
+        (status = 410, description = "The file has already expired.", body = crate::dto::ProblemDoc),
         (status = 422, description = "The size is invalid.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
@@ -276,7 +291,15 @@ pub async fn complete_file(
     )
     .await
     {
-        Ok(()) => axum::http::StatusCode::NO_CONTENT.into_response(),
+        Ok(completed) => (
+            axum::http::StatusCode::OK,
+            axum::Json(FileCompletedDoc {
+                handle: completed.handle,
+                sha256: completed.sha256,
+                size: completed.size,
+            }),
+        )
+            .into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

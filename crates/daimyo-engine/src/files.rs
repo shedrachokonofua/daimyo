@@ -140,11 +140,23 @@ pub async fn presign_upload(
     })
 }
 
-/// Records the size of a completed upload (§11c.2).
+/// Verified upload metadata returned by `POST /v1/orgs/{org}/files/{key}:complete` (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedUpload {
+    /// Immutable verified upload handle bound to org, producer, and version.
+    pub handle: String,
+    /// Lowercase 64-char hex SHA-256 computed on the stored bytes.
+    pub sha256: String,
+    /// Exact stored byte size.
+    pub size: u64,
+}
+
+/// Records the size and verified SHA-256 of a completed upload (§11c.2, §8.6).
 ///
-/// The size recorded is the one the bucket reports, not the caller's: a
-/// completion for an object that never arrived is a conflict, and one whose
-/// length differs from the claim is refused.
+/// The size and SHA-256 recorded are computed directly on the stored bytes in
+/// the org bucket, not trusted from the caller: a completion for an object
+/// that never arrived is a conflict, and one whose length differs from the
+/// claim is refused. An immutable version copy is bound to the returned handle.
 pub async fn complete_upload(
     deps: &EngineDeps,
     principal: &Principal,
@@ -152,7 +164,7 @@ pub async fn complete_upload(
     key: &str,
     size_bytes: i64,
     request_id: Option<&str>,
-) -> Result<(), Problem> {
+) -> Result<CompletedUpload, Problem> {
     check_size(size_bytes).map_err(|err| *err)?;
     let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
     let row = load(deps, org, key.as_str()).await?;
@@ -168,8 +180,36 @@ pub async fn complete_upload(
         request_id,
     )
     .await?;
-    let stored = stored_size(deps, org, key.as_str()).await?;
+    if row.expires_at.is_some_and(|exp| exp <= Utc::now()) {
+        return Err(
+            Problem::new(ProblemKind::Gone).with_detail(format!("file {key} has already expired"))
+        );
+    }
+    let bucket = org_bucket(deps, org).await?;
+    let archive = deps.archive.as_ref().ok_or_else(no_storage)?;
+    let handle = format!("fh_{}", ulid::Ulid::generate());
+    let version_key = format!("file-sets/uploads/{handle}");
+    let verified = daimyo_archive::hash_and_copy_object(
+        archive.stores(),
+        &bucket,
+        key.as_str(),
+        &version_key,
+        MAX_OBJECT_BYTES as u64,
+    )
+    .await
+    .map_err(|err| match err {
+        daimyo_archive::ArchiveError::TooLarge => invalid(format!(
+            "the uploaded object exceeds {MAX_OBJECT_BYTES} bytes"
+        )),
+        other => *unavailable(other),
+    })?;
+    let Some((stored_u64, sha256)) = verified else {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!("the upload of {key} has not reached the bucket")));
+    };
+    let stored = stored_u64 as i64;
     if stored != size_bytes {
+        let _ = archive.delete_key(&bucket, &version_key).await;
         return Err(invalid(format!(
             "the uploaded object is {stored} bytes, not {size_bytes}"
         )));
@@ -182,6 +222,27 @@ pub async fn complete_upload(
     daimyo_store::files::set_size(&mut tx, org.as_str(), key.as_str(), stored)
         .await
         .map_err(|err| *unavailable(err))?;
+    let producer_sub = principal.sub();
+    daimyo_store::file_sets::insert_upload_handle(
+        &mut tx,
+        &daimyo_store::file_sets::NewUploadHandle {
+            handle: &handle,
+            org_id: org.as_str(),
+            source_kind: "org_file",
+            producer: &producer_sub,
+            task_id: None,
+            assignment_id: None,
+            source_key: key.as_str(),
+            artifact_name: None,
+            project: row.project.as_deref(),
+            content_type: row.content_type.as_deref(),
+            version_key: &version_key,
+            size_bytes: stored,
+            sha256: &sha256,
+        },
+    )
+    .await
+    .map_err(|err| *unavailable(err))?;
     audit(
         &mut tx,
         principal,
@@ -189,11 +250,15 @@ pub async fn complete_upload(
         "file::write",
         key.as_str(),
         request_id,
-        json!({"op": "complete", "size": stored}),
+        json!({"op": "complete", "size": stored, "sha256": sha256, "handle": handle}),
     )
     .await?;
     tx.commit().await.map_err(|err| *unavailable(err))?;
-    Ok(())
+    Ok(CompletedUpload {
+        handle,
+        sha256,
+        size: stored_u64,
+    })
 }
 
 /// A presigned GET for one file (§11c.2).
@@ -663,18 +728,6 @@ fn bucket_store(
         .as_ref()
         .ok_or_else(|| Box::new(no_storage()))?;
     archive.stores().for_bucket(bucket).map_err(unavailable)
-}
-
-/// The size the bucket holds for `key`. An object that has not arrived is a
-/// conflict: the upload is not complete yet.
-async fn stored_size(deps: &EngineDeps, org: &OrgName, key: &str) -> Result<i64, Problem> {
-    let store = object_store(deps, org).await?;
-    match store.head(&object_store::path::Path::from(key)).await {
-        Ok(meta) => Ok(meta.size as i64),
-        Err(object_store::Error::NotFound { .. }) => Err(Problem::new(ProblemKind::Conflict)
-            .with_detail(format!("the upload of {key} has not reached the bucket"))),
-        Err(err) => Err(*unavailable(err)),
-    }
 }
 
 /// Signs a GET for `key` in the org bucket.
