@@ -46,12 +46,6 @@ pub enum StoreError {
         /// The colliding schedule name.
         name: String,
     },
-    /// Timed out waiting to acquire a PostgreSQL advisory lock.
-    #[error("timed out acquiring advisory lock {key}")]
-    LockTimeout {
-        /// Human-readable lock scope.
-        key: String,
-    },
 }
 
 impl StoreError {

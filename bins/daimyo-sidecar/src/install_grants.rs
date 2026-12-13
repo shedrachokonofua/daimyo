@@ -239,6 +239,14 @@ pub fn install(
             "the pod's grants changed since they were read; nothing was installed".to_owned(),
         ));
     }
+    if let Ok(current_grants) = parse(&current, "the current grants file")
+        && current_grants.revoked
+        && !grants.revoked
+    {
+        return Err(Error::InstallGrants(
+            "refusing to overwrite revoked grants with non-revoked grants".to_owned(),
+        ));
+    }
     let temp = live_dir.join(format!(".{GRANTS_FILE_NAME}.{}.tmp", std::process::id()));
     let written = write_synced(&temp, bytes).and_then(|()| std::fs::rename(&temp, &target));
     if let Err(source) = written {

@@ -268,6 +268,90 @@ pub async fn mark_session_revoking(
     row.map(parse_row).transpose()
 }
 
+/// Reads the grant state of a task while holding a `FOR UPDATE` row lock inside
+/// the caller's transaction (R3 G2).
+pub async fn get_task_for_update(
+    conn: &mut PgConnection,
+    task_id: &TaskId,
+) -> Result<Option<WorkloadGrantState>> {
+    let row = sqlx::query(
+        r#"
+        SELECT effective_grants, effective_grant_digest, grant_epoch,
+               grant_revoked_epoch, grant_drain_state, grant_revoked_at, grant_drained_at
+        FROM tasks
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(task_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    row.map(parse_row).transpose()
+}
+
+/// Reads the grant state of a session while holding a `FOR UPDATE` row lock
+/// inside the caller's transaction (R3 G2).
+pub async fn get_session_for_update(
+    conn: &mut PgConnection,
+    session_id: &SessionId,
+) -> Result<Option<WorkloadGrantState>> {
+    let row = sqlx::query(
+        r#"
+        SELECT effective_grants, effective_grant_digest, grant_epoch,
+               grant_revoked_epoch, grant_drain_state, grant_revoked_at, grant_drained_at
+        FROM sessions
+        WHERE id = $1
+        FOR UPDATE
+        "#,
+    )
+    .bind(session_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    row.map(parse_row).transpose()
+}
+
+/// Lists tasks whose grants are durably `revoking` and still need fencing /
+/// drain confirmation by the background reconciler (R3 G2 New 2).
+pub async fn list_revoking_tasks(conn: &mut PgConnection, limit: i64) -> Result<Vec<TaskId>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM tasks
+        WHERE grant_drain_state = 'revoking'
+        ORDER BY grant_revoked_at ASC NULLS LAST
+        LIMIT $1
+        "#,
+    )
+    .bind(limit.max(1))
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| raw.parse::<TaskId>().ok())
+        .collect())
+}
+
+/// Lists sessions whose grants are durably `revoking` and still need fencing /
+/// drain confirmation by the background reconciler (R3 G2 New 2).
+pub async fn list_revoking_sessions(conn: &mut PgConnection, limit: i64) -> Result<Vec<SessionId>> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        r#"
+        SELECT id
+        FROM sessions
+        WHERE grant_drain_state = 'revoking'
+        ORDER BY grant_revoked_at ASC NULLS LAST
+        LIMIT $1
+        "#,
+    )
+    .bind(limit.max(1))
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| raw.parse::<SessionId>().ok())
+        .collect())
+}
+
 /// Persists confirmed grant drain on a session (`drained`).
 pub async fn mark_session_drained(
     conn: &mut PgConnection,

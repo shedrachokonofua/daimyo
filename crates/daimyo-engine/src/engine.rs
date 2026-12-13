@@ -210,6 +210,7 @@ async fn adopt_while_held(
     let mut first = true;
     let mut wake = LogWake::work(&deps.store, "tasks");
     let backstop = adoption_backstop(deps);
+    let mut next_backfill_at = tokio::time::Instant::now();
     loop {
         if first {
             first = false;
@@ -228,6 +229,20 @@ async fn adopt_while_held(
         // Reconcile any terminal budget-bound tasks that still hold unsettled
         // reservation legs or non-final virtual keys (§8.5, 1.3).
         crate::completion::reconcile_unsettled_budgets(deps).await;
+        // Reconcile any tasks or sessions left in `grant_drain_state = 'revoking'`
+        // so transient fence failures or legacy push windows converge to `drained` (R3 G2 New 2).
+        reconcile_revoking_workloads(deps, shutdown).await;
+        // Batched post-deploy backfill of `idempotency_keys.key_digest` on the
+        // dedicated cleanup pool (non-blocking `FOR UPDATE SKIP LOCKED`, R3 New 4).
+        if tokio::time::Instant::now() >= next_backfill_at {
+            let drained = backfill_idempotency_key_digests(deps, shutdown).await;
+            next_backfill_at = tokio::time::Instant::now()
+                + if drained {
+                    std::time::Duration::from_secs(30)
+                } else {
+                    std::time::Duration::from_millis(100)
+                };
+        }
         let mut tx = match deps.store.engine_tx().await {
             Ok(tx) => tx,
             Err(err) => {
@@ -284,6 +299,82 @@ async fn adopt_while_held(
             }
             Err(err) => warn!(error = %err, "adoption scan failed"),
         };
+    }
+    false
+}
+
+/// Retries broker revocation + live pod grant fencing for every task and
+/// session still durably in `grant_drain_state = 'revoking'` (R3 G2 New 2).
+async fn reconcile_revoking_workloads(deps: &EngineDeps, shutdown: &CancellationToken) {
+    const LIMIT: i64 = 50;
+    let (revoking_tasks, revoking_sessions) = match deps.store.cleanup_conn().await {
+        Ok(mut conn) => {
+            let tasks = daimyo_store::grant_state::list_revoking_tasks(&mut conn, LIMIT)
+                .await
+                .unwrap_or_default();
+            let sessions = daimyo_store::grant_state::list_revoking_sessions(&mut conn, LIMIT)
+                .await
+                .unwrap_or_default();
+            (tasks, sessions)
+        }
+        Err(_) => return,
+    };
+    for task in revoking_tasks {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let _ = crate::admission::fence_task_grants_for(deps, &task).await;
+    }
+    for session in revoking_sessions {
+        if shutdown.is_cancelled() {
+            return;
+        }
+        let _ = crate::session::fence_session_grants_for(deps, &session).await;
+    }
+}
+
+/// Backfills up to a few small batches of pre-deploy `idempotency_keys` rows
+/// whose `key_digest` is NULL on the dedicated cleanup pool (`FOR UPDATE SKIP
+/// LOCKED`), returning `true` once 0 rows remain (R3 New 4).
+async fn backfill_idempotency_key_digests(deps: &EngineDeps, shutdown: &CancellationToken) -> bool {
+    const BATCH_SIZE: i64 = 1_000;
+    const MAX_BATCHES_PER_TICK: usize = 5;
+
+    let mut conn = match deps.store.cleanup_conn().await {
+        Ok(conn) => conn,
+        Err(err) => {
+            warn!(error = %err, "idempotency key_digest backfill could not acquire cleanup conn");
+            return false;
+        }
+    };
+    let mut total = 0u64;
+    for _ in 0..MAX_BATCHES_PER_TICK {
+        if shutdown.is_cancelled() {
+            return false;
+        }
+        match daimyo_store::idempotency::backfill_key_digest_batch(&mut conn, BATCH_SIZE).await {
+            Ok(0) => {
+                if total > 0 {
+                    info!(rows = total, "backfilled idempotency_keys.key_digest");
+                }
+                return true;
+            }
+            Ok(n) => {
+                total += n;
+                if n < BATCH_SIZE as u64 {
+                    info!(rows = total, "backfilled idempotency_keys.key_digest");
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(err) => {
+                warn!(error = %err, "idempotency key_digest backfill batch failed");
+                return false;
+            }
+        }
+    }
+    if total > 0 {
+        info!(rows = total, "backfilled idempotency_keys.key_digest batch");
     }
     false
 }

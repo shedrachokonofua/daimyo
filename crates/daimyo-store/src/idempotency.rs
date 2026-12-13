@@ -184,8 +184,9 @@ pub async fn held_with_hash(
 
 /// Read-only admission lookup by `(org_id, scope, principal, key_digest)` (§8.1, §8.3).
 ///
-/// Matches both indexed `key_digest` values and pre-migration / rolling-deploy
-/// rows where `key_digest IS NULL` by hashing `key` on the fly. For legacy
+/// Queries the indexed `key_digest = $4` predicate first so populated rows take
+/// a single index probe, falling back to `key_digest IS NULL` on miss until the
+/// background backfill job populates pre-deploy rows (R3 New 4). For legacy
 /// org-scoped swarm scopes (`swarms`, `swarm-messages`), also checks
 /// `principal = ''` when no principal-scoped row exists; the engine still
 /// enforces read authorization on the returned resource.
@@ -196,17 +197,33 @@ pub async fn lookup_by_digest(
     principal: &str,
     key_digest_hex: &str,
 ) -> Result<Option<AdmissionLookupRow>> {
-    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+    if let Some(found) =
+        lookup_by_digest_for_principal(conn, org_id, scope, principal, key_digest_hex).await?
+    {
+        return Ok(Some(found));
+    }
+    if matches!(scope, "swarms" | "swarm-messages") && !principal.is_empty() {
+        return lookup_by_digest_for_principal(conn, org_id, scope, "", key_digest_hex).await;
+    }
+    Ok(None)
+}
+
+async fn lookup_by_digest_for_principal(
+    conn: &mut PgConnection,
+    org_id: &str,
+    scope: &str,
+    principal: &str,
+    key_digest_hex: &str,
+) -> Result<Option<AdmissionLookupRow>> {
+    let indexed: Option<(String, String, Option<String>)> = sqlx::query_as(
         r#"
         SELECT scope, resource_id, request_hash
         FROM idempotency_keys
         WHERE org_id = $1
           AND scope = $2
           AND principal = $3
-          AND (
-              key_digest = $4
-              OR (key_digest IS NULL AND encode(sha256(convert_to(key, 'UTF8')), 'hex') = $4)
-          )
+          AND key_digest = $4
+        LIMIT 1
         "#,
     )
     .bind(org_id)
@@ -215,41 +232,65 @@ pub async fn lookup_by_digest(
     .bind(key_digest_hex)
     .fetch_optional(&mut *conn)
     .await?;
-    if let Some((scope, resource_id, request_hash)) = row {
+    if let Some((scope, resource_id, request_hash)) = indexed {
         return Ok(Some(AdmissionLookupRow {
             scope,
             resource_id,
             request_hash,
         }));
     }
-    if matches!(scope, "swarms" | "swarm-messages") && !principal.is_empty() {
-        let legacy: Option<(String, String, Option<String>)> = sqlx::query_as(
-            r#"
-            SELECT scope, resource_id, request_hash
+    let legacy: Option<(String, String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT scope, resource_id, request_hash
+        FROM idempotency_keys
+        WHERE org_id = $1
+          AND scope = $2
+          AND principal = $3
+          AND key_digest IS NULL
+          AND encode(sha256(convert_to(key, 'UTF8')), 'hex') = $4
+        LIMIT 1
+        "#,
+    )
+    .bind(org_id)
+    .bind(scope)
+    .bind(principal)
+    .bind(key_digest_hex)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(
+        legacy.map(|(scope, resource_id, request_hash)| AdmissionLookupRow {
+            scope,
+            resource_id,
+            request_hash,
+        }),
+    )
+}
+
+/// Backfills `key_digest` on up to `batch_size` pre-deploy `idempotency_keys`
+/// rows (`WHERE key_digest IS NULL`) using `FOR UPDATE SKIP LOCKED` so callers
+/// never block on an `AccessExclusiveLock` during deploy (R3 New 4).
+///
+/// Returns the number of rows updated in this batch (`0` means backfill is caught up).
+pub async fn backfill_key_digest_batch(conn: &mut PgConnection, batch_size: i64) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        WITH batch AS (
+            SELECT ctid
             FROM idempotency_keys
-            WHERE org_id = $1
-              AND scope = $2
-              AND principal = ''
-              AND (
-                  key_digest = $3
-                  OR (key_digest IS NULL AND encode(sha256(convert_to(key, 'UTF8')), 'hex') = $3)
-              )
-            "#,
+            WHERE key_digest IS NULL
+            LIMIT $1
+            FOR UPDATE SKIP LOCKED
         )
-        .bind(org_id)
-        .bind(scope)
-        .bind(key_digest_hex)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if let Some((scope, resource_id, request_hash)) = legacy {
-            return Ok(Some(AdmissionLookupRow {
-                scope,
-                resource_id,
-                request_hash,
-            }));
-        }
-    }
-    Ok(None)
+        UPDATE idempotency_keys k
+        SET key_digest = encode(sha256(convert_to(k.key, 'UTF8')), 'hex')
+        FROM batch
+        WHERE k.ctid = batch.ctid
+        "#,
+    )
+    .bind(batch_size.max(1))
+    .execute(conn)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Releases a key this transaction [`claim`]ed for `resource_id`.

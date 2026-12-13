@@ -755,7 +755,7 @@ async fn command_task_recovered_by_id_after_restart() {
 struct FinishObservingBackend {
     inner: Arc<FakeBackend>,
     store: Store,
-    observed_state_at_finish: std::sync::Mutex<Option<(TaskState, bool)>>,
+    observed_states_at_finish: std::sync::Mutex<Vec<(TaskState, bool)>>,
 }
 
 #[async_trait::async_trait]
@@ -830,7 +830,10 @@ impl daimyo_launcher::Backend for FinishObservingBackend {
             .await
             .expect("get task")
             .expect("task exists");
-        *self.observed_state_at_finish.lock().unwrap() = Some((row.state, row.result.is_some()));
+        self.observed_states_at_finish
+            .lock()
+            .unwrap()
+            .push((row.state, row.result.is_some()));
         self.inner.finish(handle).await
     }
 }
@@ -846,7 +849,7 @@ async fn command_task_persists_result_before_pod_teardown() {
     let observer = Arc::new(FinishObservingBackend {
         inner: Arc::clone(&fake),
         store: h.store.clone(),
-        observed_state_at_finish: std::sync::Mutex::new(None),
+        observed_states_at_finish: std::sync::Mutex::new(Vec::new()),
     });
     let deps = Arc::new(EngineDeps {
         store: h.deps.store.clone(),
@@ -886,11 +889,82 @@ async fn command_task_persists_result_before_pod_teardown() {
     let _ = handle.await;
 
     assert_eq!(done.state, TaskState::Succeeded);
-    let observed = *observer.observed_state_at_finish.lock().unwrap();
-    assert_eq!(
-        observed,
-        Some((TaskState::Succeeded, true)),
-        "tasks.state=succeeded and tasks.result MUST already be persisted before backend.finish tears down the pod"
+    let observed = observer.observed_states_at_finish.lock().unwrap().clone();
+    assert!(!observed.is_empty(), "backend.finish must be called");
+    assert!(
+        observed.iter().all(|s| *s == (TaskState::Succeeded, true)),
+        "EVERY backend.finish call (including the first) must observe tasks.state=succeeded and result persisted, got {observed:?}"
+    );
+}
+
+/// R2 §2.4: if persisting the terminal state fails after `wait_command` returns,
+/// `backend.finish` MUST NOT delete the command pod so adoption can recover it!
+#[tokio::test]
+async fn command_task_keeps_pod_alive_when_terminal_persist_fails() {
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let fake = Arc::new(FakeBackend::new().with_command_gate(gate_rx));
+    let h = CommandHarness::new(Arc::clone(&fake)).await;
+    h.create_budget("b-persist-fail").await;
+
+    let observer = Arc::new(FinishObservingBackend {
+        inner: Arc::clone(&fake),
+        store: h.store.clone(),
+        observed_states_at_finish: std::sync::Mutex::new(Vec::new()),
+    });
+    let deps = Arc::new(EngineDeps {
+        store: h.deps.store.clone(),
+        live: None,
+        backend: observer.clone(),
+        broker: h.deps.broker.clone(),
+        archive: None,
+        metrics: h.deps.metrics.clone(),
+        a2a_http: h.deps.a2a_http.clone(),
+        authz: h.deps.authz.clone(),
+        cfg: h.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let admission = Admission::new(Arc::clone(&deps));
+    let principal = h.principal();
+
+    let created = admission
+        .create_command_task(
+            &principal,
+            &h.sample_request("b-persist-fail", "k-persist-fail"),
+        )
+        .await
+        .expect("admitted");
+
+    let shutdown = CancellationToken::new();
+    let engine = Engine::new(Arc::clone(&deps));
+    let handle = tokio::spawn({
+        let s = shutdown.clone();
+        async move { engine.run(s).await }
+    });
+
+    wait_for_state(&admission, &principal, &created.id, TaskState::Running).await;
+
+    // Move DB state out of `running` so `finish_terminal` fails to persist
+    // (`transition(Running -> Succeeded)` returns InvalidTransition/false).
+    {
+        let mut conn = h.store.engine_conn().await.unwrap();
+        sqlx::query("UPDATE tasks SET state = 'starting' WHERE id = $1")
+            .bind(created.id.as_str())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+
+    // Release wait_command so supervisor attempts to persist Succeeded and fails.
+    let _ = gate_tx.send(true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    shutdown.cancel();
+    let _ = handle.await;
+
+    let observed = observer.observed_states_at_finish.lock().unwrap().clone();
+    assert!(
+        observed.is_empty(),
+        "backend.finish MUST NOT be called when persisting terminal state failed; observed: {observed:?}"
     );
 }
 
@@ -1293,4 +1367,203 @@ async fn command_task_conformance_lost_admit_class_change_restart_replay_one_zer
     assert_eq!(feed.items[0].task_id, original.id.as_str());
     assert_eq!(feed.items[0].amount_microusd, "0");
     assert!(feed.items[0].is_final);
+}
+
+/// R2 §2.4 + §3:
+/// 1) Launch-time recheck MUST re-run Cedar authorization (`SandboxCreate` +
+///    `AgentInvoke`) so a policy change between admission and launch blocks
+///    `start_command`.
+/// 2) Canceling a command task AFTER the first pre-launch check (during grant
+///    minting) MUST be caught by the second pre-launch check RIGHT BEFORE
+///    `start_command`, ending `Canceled` with 0 `start_command` calls!
+#[tokio::test]
+async fn command_task_launch_recheck_enforces_cedar_and_pre_start_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ToggleAuthz {
+        forbid_project: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl AuthzSource for ToggleAuthz {
+        async fn authorizer(
+            &self,
+            _org: &OrgName,
+        ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+            let mut policies = vec![(
+                "allow-all".to_owned(),
+                "permit(principal, action, resource);".to_owned(),
+            )];
+            if self.forbid_project.load(Ordering::SeqCst) {
+                policies.push((
+                    "forbid-project".to_owned(),
+                    r#"forbid(principal is User, action == Action::"agent::invoke", resource is Operation) when { resource in Project::"cicada" };"#.to_owned(),
+                ));
+            }
+            Ok(Arc::new(
+                Authorizer::for_org(&policies).expect("policies compile"),
+            ))
+        }
+    }
+
+    // --- Part 1: Cedar policy flips to forbid AFTER admission, BEFORE launch ---
+    let fake1 = Arc::new(FakeBackend::new());
+    let h1 = CommandHarness::new(Arc::clone(&fake1)).await;
+    h1.create_budget("b-cedar-recheck").await;
+    let forbid_flag = Arc::new(AtomicBool::new(false));
+    let deps1 = Arc::new(EngineDeps {
+        store: h1.deps.store.clone(),
+        live: None,
+        backend: fake1.clone(),
+        broker: h1.deps.broker.clone(),
+        archive: None,
+        metrics: h1.deps.metrics.clone(),
+        a2a_http: h1.deps.a2a_http.clone(),
+        authz: Arc::new(ToggleAuthz {
+            forbid_project: Arc::clone(&forbid_flag),
+        }),
+        cfg: h1.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let admission1 = Admission::new(Arc::clone(&deps1));
+    let principal = h1.principal();
+
+    let admitted = admission1
+        .create_command_task(
+            &principal,
+            &h1.sample_request("b-cedar-recheck", "k-cedar-recheck"),
+        )
+        .await
+        .expect("admitted while allowed");
+
+    // Flip Cedar policy to forbid AFTER admission and BEFORE engine launches.
+    forbid_flag.store(true, Ordering::SeqCst);
+
+    let shutdown1 = CancellationToken::new();
+    let engine1 = tokio::spawn(Engine::new(Arc::clone(&deps1)).run(shutdown1.clone()));
+    let failed = wait_for_state(&admission1, &principal, &admitted.id, TaskState::Failed).await;
+    shutdown1.cancel();
+    let _ = engine1.await;
+
+    assert_eq!(
+        fake1.command_start_count(),
+        0,
+        "launch-time Cedar recheck must prevent start_command when policy flips to forbid"
+    );
+    assert!(
+        failed
+            .failure_message
+            .as_deref()
+            .unwrap_or("")
+            .contains("policy"),
+        "expected policy failure message, got {:?}",
+        failed.failure_message
+    );
+
+    // --- Part 2: Cancel arrives DURING minting (right before `start_command`) ---
+    struct CancelingSecrets {
+        entered_mint: Arc<tokio::sync::Notify>,
+        release_mint: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl daimyo_broker::SecretStore for CancelingSecrets {
+        async fn read(
+            &self,
+            _path: &str,
+            _key: &str,
+        ) -> Result<daimyo_types::grants::SecretString, daimyo_broker::BrokerError> {
+            self.entered_mint.notify_one();
+            self.release_mint.notified().await;
+            Ok(daimyo_types::grants::SecretString::new("glpat-cmd-test"))
+        }
+    }
+
+    let fake2 = Arc::new(FakeBackend::new());
+    let h2 = CommandHarness::new(Arc::clone(&fake2)).await;
+    h2.create_budget("b-prestart-cancel").await;
+    let entered_mint = Arc::new(tokio::sync::Notify::new());
+    let release_mint = Arc::new(tokio::sync::Notify::new());
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([h2.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").expect("url"),
+        signer,
+    ));
+    let broker2 = Arc::new(Broker::new(
+        Arc::new(StubModelKeys),
+        issuer,
+        BrokerConfig::new(
+            Url::parse("http://litellm.test").expect("url"),
+            Url::parse("http://daimyo.test").expect("url"),
+            Url::parse("http://git.test").expect("url"),
+        ),
+        Arc::new(CancelingSecrets {
+            entered_mint: Arc::clone(&entered_mint),
+            release_mint: Arc::clone(&release_mint),
+        }),
+    ));
+    let deps2 = Arc::new(EngineDeps {
+        store: h2.deps.store.clone(),
+        live: None,
+        backend: fake2.clone(),
+        broker: broker2,
+        archive: None,
+        metrics: h2.deps.metrics.clone(),
+        a2a_http: h2.deps.a2a_http.clone(),
+        authz: h2.deps.authz.clone(),
+        cfg: h2.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let admission2 = Admission::new(Arc::clone(&deps2));
+
+    let mut req2 = h2.sample_request("b-prestart-cancel", "k-prestart-cancel");
+    req2.grants = vec![GrantSpec {
+        name: "repo".to_owned(),
+        model: None,
+        git: Some(GitGrant {
+            repo: "github.com/seven30/app".to_owned(),
+            access: daimyo_types::crd::GitAccess::Read,
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+        }),
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    }];
+    let created2 = admission2
+        .create_command_task(&principal, &req2)
+        .await
+        .expect("admitted");
+
+    let shutdown2 = CancellationToken::new();
+    let engine2 = tokio::spawn(Engine::new(Arc::clone(&deps2)).run(shutdown2.clone()));
+
+    // Wait until supervisor passed the FIRST pre-launch check and is inside `mint_set`.
+    tokio::time::timeout(Duration::from_secs(10), entered_mint.notified())
+        .await
+        .expect("supervisor reached grant minting");
+
+    // Cancel NOW — right between the first pre-launch check and the second
+    // pre-launch check right before `start_command`!
+    admission2
+        .cancel(&principal, &created2.id, None)
+        .await
+        .expect("cancel requested");
+    release_mint.notify_one();
+
+    let canceled = wait_for_state(&admission2, &principal, &created2.id, TaskState::Canceled).await;
+    shutdown2.cancel();
+    let _ = engine2.await;
+
+    assert_eq!(canceled.state, TaskState::Canceled);
+    assert_eq!(
+        fake2.command_start_count(),
+        0,
+        "second pre-launch cancel check right before start_command must block pod launch"
+    );
 }

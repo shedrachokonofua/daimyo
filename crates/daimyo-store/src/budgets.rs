@@ -747,26 +747,42 @@ pub async fn sum_reserved(conn: &mut PgConnection, org_id: &str, budget_id: &str
     Ok(total.unwrap_or(0))
 }
 
+/// Acquires a transaction-scoped advisory lock for `(org_id, budget_id)` on the
+/// caller's current transaction connection. Automatically released on commit or
+/// rollback; cannot leak on cancellation and never requires a second connection
+/// (R3 G2).
+pub async fn lock_budget_xact(
+    conn: &mut PgConnection,
+    org_id: &str,
+    budget_id: &str,
+) -> Result<()> {
+    let lock_key = format!("daimyo:budget-xact:{org_id}:{budget_id}");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(lock_key)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Terminal tasks that still hold an unsettled reservation leg or a non-final
-/// budget key and therefore need provisional budget reconciliation (§8.5).
+/// budget key and therefore need provisional budget reconciliation (§8.5, R2 §2.5).
+///
+/// Drives from the tiny partial-indexed unsettled leg/key sets and probes
+/// `tasks` by primary key instead of scanning all tasks across all orgs.
 pub async fn list_unsettled_terminal_tasks(
     conn: &mut PgConnection,
     limit: i64,
 ) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>> {
     let rows: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT DISTINCT t.org_id, t.id, t.ended_at
-         FROM tasks t
+        "WITH unsettled AS (
+             SELECT task_id FROM budget_reservation_legs WHERE NOT settled
+             UNION
+             SELECT task_id FROM task_budget_keys WHERE NOT final
+         )
+         SELECT t.org_id, t.id, t.ended_at
+         FROM unsettled u
+         JOIN tasks t ON t.id = u.task_id
          WHERE t.state IN ('succeeded', 'failed', 'canceled', 'timed_out', 'lost', 'needs_review', 'rejected')
-           AND (
-               EXISTS (
-                   SELECT 1 FROM budget_reservation_legs l
-                   WHERE l.task_id = t.id AND NOT l.settled
-               )
-               OR EXISTS (
-                   SELECT 1 FROM task_budget_keys k
-                   WHERE k.task_id = t.id AND NOT k.final
-               )
-           )
          ORDER BY t.ended_at ASC NULLS LAST
          LIMIT $1",
     )

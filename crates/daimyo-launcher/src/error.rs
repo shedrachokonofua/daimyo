@@ -88,6 +88,11 @@ pub enum LaunchError {
     /// A live input request failed without proving the pod unusable.
     #[error("live input delivery: {0}")]
     Inputs(String),
+    /// A revoked grants file was installed on a pre-deploy (legacy) sidecar via
+    /// the two-argument `install-grants` path, which blocks new requests but
+    /// does not wait for in-flight Git pushes to drain (R3 New 1).
+    #[error("revoked grants installed on legacy sidecar without push drain confirmation")]
+    LegacyRevocationNotDrained,
 }
 
 impl LaunchError {

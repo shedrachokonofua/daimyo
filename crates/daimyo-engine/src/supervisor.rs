@@ -543,22 +543,9 @@ impl Supervisor {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
-        // Hold the per-workload grant lock across post-start revocation check,
-        // scoped-git grant installation, and handle persistence so a concurrent
-        // `:revoke-grants` cannot slip between check and `replace_grants` or
-        // miss the persisted handle (R2 §2.3).
+        // Fail closed on DB errors when re-checking revocation after `start` (R2 §2.3, R3 G2).
+        // Zero DB locks or connections are held across backend I/O.
         let workload = Workload::Task(self.context.id.clone());
-        let grant_lock = match self.deps.store.lock_workload_grants(&workload).await {
-            Ok(lock) => lock,
-            Err(err) => {
-                let _ = self.deps.backend.finish(&handle).await;
-                self.revoke_minted_set(&minted.id).await;
-                return self
-                    .fail_start(format!("acquiring task grant lock failed: {err}"))
-                    .await;
-            }
-        };
-        // Fail closed on DB errors when re-checking revocation (R2 §2.3).
         let revoked_during_start = match self.deps.store.engine_conn().await {
             Ok(mut conn) => {
                 match daimyo_store::grant_state::get_task(&mut conn, &self.context.id).await {
@@ -576,26 +563,8 @@ impl Supervisor {
             }
         };
         if revoked_during_start {
-            let empty = daimyo_types::grants::GrantsFile::revoked(workload);
-            let replace_res = self.deps.backend.replace_grants(&handle, &empty).await;
-            let finish_res = self.deps.backend.finish(&handle).await;
-            self.revoke_minted_set(&minted.id).await;
-            // Honor teardown errors: only mark drained if fencing OR pod
-            // deletion succeeded (or the pod already vanished, R2 §2.3).
-            let fence_confirmed = matches!(
-                replace_res,
-                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
-            ) || matches!(
-                finish_res,
-                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
-            );
-            if fence_confirmed && let Ok(mut conn) = self.deps.store.engine_conn().await {
-                let _ =
-                    daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
-            }
-            drop(grant_lock);
             return self
-                .fail_start("task grants were revoked during launch")
+                .abort_revoked_launch(&handle, &minted.id, workload)
                 .await;
         }
         if let Some(full_grants) = full_grants_if_scoped {
@@ -608,7 +577,6 @@ impl Supervisor {
             if !supported {
                 let _ = self.deps.backend.finish(&handle).await;
                 self.revoke_minted_set(&minted.id).await;
-                drop(grant_lock);
                 return self
                     .fail_start("sidecar does not advertise scoped-git-writes capability")
                     .await;
@@ -621,7 +589,6 @@ impl Supervisor {
             {
                 let _ = self.deps.backend.finish(&handle).await;
                 self.revoke_minted_set(&minted.id).await;
-                drop(grant_lock);
                 return self
                     .fail_start(format!("installing scoped git grants failed: {err}"))
                     .await;
@@ -640,8 +607,14 @@ impl Supervisor {
             "total",
             launch_started.elapsed().as_secs_f64(),
         );
-        self.persist_handle(&handle).await?;
-        drop(grant_lock);
+        // Persist `backend_handle` ONLY inside a `FOR UPDATE` transaction that
+        // confirms `grant_revoked_epoch IS NULL`. If `:revoke-grants` landed
+        // concurrently during `replace_grants`, fence & tear down immediately (R3 G2).
+        if !self.persist_handle_if_not_revoked(&handle).await? {
+            return self
+                .abort_revoked_launch(&handle, &minted.id, workload)
+                .await;
+        }
         if self.row.state == TaskState::Admitted {
             self.transition(TaskInput::Launched, TaskPatch::default())
                 .await?;
@@ -2296,6 +2269,68 @@ impl Supervisor {
     }
 
     /// Persists the backend handle before the launch is acknowledged (§8.3).
+    /// Atomically checks `grant_revoked_epoch IS NULL` under a `FOR UPDATE` row
+    /// lock and persists `backend_handle` inside the same transaction (R3 G2).
+    /// Returns `Ok(false)` without persisting if grants were revoked concurrently.
+    async fn persist_handle_if_not_revoked(&mut self, handle: &Handle) -> Result<bool, StepError> {
+        let value = handle.0.clone();
+        let task = self.task_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let gs = daimyo_store::grant_state::get_task_for_update(&mut tx, &task)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        if gs.is_none_or(|s| s.grant_revoked_epoch.is_some()) {
+            return Ok(false);
+        }
+        tasks::set_backend_handle(&mut tx, &task, &value)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        self.row.backend_handle = Some(handle.0.clone());
+        Ok(true)
+    }
+
+    async fn abort_revoked_launch(
+        &mut self,
+        handle: &Handle,
+        minted_id: &str,
+        workload: Workload,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let empty = daimyo_types::grants::GrantsFile::revoked(workload);
+        let replace_res = self.deps.backend.replace_grants(handle, &empty).await;
+        let finish_res = self.deps.backend.finish(handle).await;
+        self.revoke_minted_set(minted_id).await;
+        // Honor teardown errors: only mark drained if fencing OR pod
+        // deletion succeeded (or the pod already vanished, R2 §2.3).
+        let fence_confirmed = matches!(
+            replace_res,
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+        ) || matches!(
+            finish_res,
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+        );
+        if fence_confirmed {
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ =
+                    daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
+            }
+        } else {
+            // Pod is still alive and unfenced: persist its handle so the
+            // background grant-revocation reconciler keeps retrying fence/teardown
+            // instead of treating the terminal task as drained (R2 §2.3, R3 G2).
+            let _ = self.persist_handle(handle).await;
+        }
+        self.fail_start("task grants were revoked during launch")
+            .await
+    }
+
     async fn persist_handle(&mut self, handle: &Handle) -> Result<(), StepError> {
         let value = handle.0.clone();
         let task = self.task_id()?;

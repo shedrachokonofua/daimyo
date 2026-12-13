@@ -2606,7 +2606,12 @@ async fn insert_member_in_tx(
         .unwrap_or_else(|| sessions_spec.idle_ttl())
         .min(Duration::from_secs(24 * 60 * 60));
     let (member_max_lifetime_s, member_expires_at) = match swarm.effective_expires_at() {
-        Some(exp) => ((exp - Utc::now()).num_seconds().max(60), exp),
+        Some(exp) => {
+            let max_secs = 30 * 24 * 60 * 60;
+            let secs = (exp - Utc::now()).num_seconds().clamp(60, max_secs);
+            let capped_exp = Utc::now() + chrono::Duration::seconds(secs);
+            (secs, exp.min(capped_exp))
+        }
         None => {
             let lifetime = sessions_spec
                 .max_lifetime()

@@ -839,7 +839,7 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
-        let _ = self.fence_task_grants(task, &row).await;
+        let _ = fence_task_grants_for(&self.deps, task).await;
         let Some((ended, admitted)) = ended else {
             return Ok(view);
         };
@@ -968,76 +968,9 @@ impl Admission {
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
 
-        match self.fence_task_grants(task, &row).await {
+        match fence_task_grants_for(&self.deps, task).await {
             Ok(state) => Ok(task_grant_state_view(task, state)),
             Err(_) => Ok(task_grant_state_view(task, revoking)),
-        }
-    }
-
-    async fn fence_task_grants(
-        &self,
-        task: &TaskId,
-        row: &tasks::TaskRow,
-    ) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
-        let workload = daimyo_types::workload::Workload::Task(task.clone());
-        // Hold the per-workload grant lock so live pod grant installs cannot
-        // race with revocation fencing or overwrite a revoked file (R2 §2.3).
-        let _grant_lock = self
-            .deps
-            .store
-            .lock_workload_grants(&workload)
-            .await
-            .map_err(|_| ())?;
-        // Re-read the latest task row under the lock so any handle persisted
-        // just before we acquired the lock is fenced cleanly.
-        let fresh_row = {
-            let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
-            tasks::get(&mut conn, task)
-                .await
-                .map_err(|_| ())?
-                .unwrap_or_else(|| row.clone())
-        };
-        if let Ok(mut conn) = self.deps.store.engine_conn().await {
-            let _ = self
-                .deps
-                .broker
-                .revoke_except_models(&mut conn, &workload)
-                .await;
-        }
-        let drained = if fresh_row.state.is_terminal() {
-            true
-        } else if let Some(raw_handle) = fresh_row.backend_handle.clone() {
-            let handle = daimyo_launcher::Handle(raw_handle);
-            let empty = daimyo_types::grants::GrantsFile::revoked(workload);
-            match self.deps.backend.replace_grants(&handle, &empty).await {
-                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
-                Err(error) => {
-                    tracing::warn!(%task, %error, "live task grant fence did not confirm drain yet");
-                    false
-                }
-            }
-        } else {
-            // A task in `Starting`, or any non-terminal task with an active
-            // supervisor lease (e.g. `Admitted` while `backend.start()` is in
-            // flight before `backend_handle` is persisted), MUST stay `Revoking`
-            // until the supervisor aborts or fences it (R2 §2.3).
-            let has_live_lease = fresh_row.lease_owner.is_some()
-                && fresh_row
-                    .lease_expires_at
-                    .is_some_and(|exp| exp > Utc::now());
-            fresh_row.state == TaskState::Admitted && !has_live_lease
-        };
-        let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
-        if drained {
-            daimyo_store::grant_state::mark_task_drained(&mut conn, task)
-                .await
-                .map_err(|_| ())?
-                .ok_or(())
-        } else {
-            daimyo_store::grant_state::get_task(&mut conn, task)
-                .await
-                .map_err(|_| ())?
-                .ok_or(())
         }
     }
 
@@ -2531,6 +2464,102 @@ async fn resolve_task_effective_digest(
         )));
     }
     Ok(Some(daimyo_types::grant_scope::effective_grant_digest(&[])))
+}
+
+/// Executes broker credential revocation and live pod grant fencing for a
+/// revoking task without holding any DB connection or advisory lock across
+/// backend I/O (R3 G2). Called both inline from `Admission::revoke_grants` and
+/// from the background reconciler for any task still in `revoking` (R3 G2 New 2).
+pub(crate) async fn fence_task_grants_for(
+    deps: &EngineDeps,
+    task: &TaskId,
+) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
+    let workload = daimyo_types::workload::Workload::Task(task.clone());
+    // Short read under transaction-scoped row lock to observe any handle
+    // committed concurrently with `mark_task_revoking`.
+    let fresh_row = {
+        let mut tx = deps.store.engine_tx().await.map_err(|_| ())?;
+        let _ = daimyo_store::grant_state::get_task_for_update(&mut tx, task)
+            .await
+            .map_err(|_| ())?;
+        let row = tasks::get(&mut tx, task).await.map_err(|_| ())?.ok_or(())?;
+        tx.commit().await.map_err(|_| ())?;
+        row
+    };
+    if let Ok(mut conn) = deps.store.engine_conn().await {
+        let _ = deps.broker.revoke_except_models(&mut conn, &workload).await;
+    }
+    let drained = if let Some(raw_handle) = fresh_row.backend_handle.clone() {
+        let handle = daimyo_launcher::Handle(raw_handle);
+        let empty = daimyo_types::grants::GrantsFile::revoked(workload);
+        match deps.backend.replace_grants(&handle, &empty).await {
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
+            Err(daimyo_launcher::LaunchError::LegacyRevocationNotDrained) => {
+                if fresh_row.state.is_terminal()
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    let window_elapsed = match deps.store.engine_conn().await {
+                        Ok(mut conn) => daimyo_store::grant_state::get_task(&mut conn, task)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|gs| gs.revoked_at)
+                            .is_some_and(|at| Utc::now() - at >= chrono::Duration::seconds(60)),
+                        Err(_) => false,
+                    };
+                    if !window_elapsed {
+                        tracing::info!(
+                            %task,
+                            "legacy sidecar revoked without --wait-drain; staying revoking until pod teardown or push drain window"
+                        );
+                    }
+                    window_elapsed
+                }
+            }
+            Err(error) => {
+                if fresh_row.state.is_terminal()
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    tracing::warn!(%task, %error, "live task grant fence did not confirm drain yet");
+                    false
+                }
+            }
+        }
+    } else if fresh_row.state.is_terminal() {
+        true
+    } else {
+        // A task in `Starting`, or any non-terminal task with an active
+        // supervisor lease (e.g. `Admitted` while `backend.start()` is in
+        // flight before `backend_handle` is persisted), MUST stay `Revoking`
+        // until the supervisor aborts or fences it (R2 §2.3).
+        let has_live_lease = fresh_row.lease_owner.is_some()
+            && fresh_row
+                .lease_expires_at
+                .is_some_and(|exp| exp > Utc::now());
+        fresh_row.state == TaskState::Admitted && !has_live_lease
+    };
+    let mut conn = deps.store.engine_conn().await.map_err(|_| ())?;
+    if drained {
+        daimyo_store::grant_state::mark_task_drained(&mut conn, task)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())
+    } else {
+        daimyo_store::grant_state::get_task(&mut conn, task)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())
+    }
 }
 
 fn task_grant_state_view(

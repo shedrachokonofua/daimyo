@@ -2265,3 +2265,377 @@ async fn disabled_ancestor_blocks_child_gateway_push_and_disable_fails_when_fenc
         "failed disable fencing must NOT leave provider_state=synced"
     );
 }
+
+/// R2 §2.5 + R3 G2 New 1 & New 5: 40 concurrent `fund` calls on the same budget
+/// against a slow gateway (`upsert_delay_ms = 25`) use short transaction-scoped
+/// locks with optimistic CAS retry (never holding DB connections across gateway
+/// I/O), so ALL 40 succeed with zero pool deadlocks and zero 503s!
+#[tokio::test]
+async fn forty_way_concurrent_fund_uses_pooled_locks_without_pool_exhaustion() {
+    let h = BudgetHarness::new(0).await;
+    let b = Arc::new(Budgets::new(Arc::clone(&h.deps)));
+    let p = h.principal();
+
+    b.create(
+        &p,
+        &CreateBudget {
+            org: h.org.clone(),
+            id: Some("b-40way".to_owned()),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: 1_000_000,
+            enabled: true,
+            idempotency_key: Some("create-40way".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    h.gateway.state.lock().unwrap().upsert_delay_ms = 20;
+
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..40 {
+        let b = Arc::clone(&b);
+        let p = p.clone();
+        let org = h.org.clone();
+        set.spawn(async move {
+            b.fund(
+                &p,
+                &org,
+                "b-40way",
+                &FundBudget {
+                    limit_microusd: None,
+                    add_microusd: Some(100_000),
+                    if_match: None,
+                    idempotency_key: Some(format!("fund-40way-{i}")),
+                    enabled: None,
+                },
+            )
+            .await
+        });
+    }
+    let mut succeeded = 0usize;
+    while let Some(res) = set.join_next().await {
+        res.expect("task did not panic")
+            .expect("concurrent fund must succeed without deadlock or 503");
+        succeeded += 1;
+    }
+    assert_eq!(succeeded, 40);
+
+    let final_view = b.get(&p, &h.org, "b-40way").await.unwrap();
+    assert_eq!(final_view.limit_microusd, "5000000");
+    assert_eq!(final_view.version, 41);
+    assert_eq!(
+        h.gateway.state.lock().unwrap().users[&final_view.litellm_user_id].max_budget_microusd,
+        Some(5_000_000)
+    );
+}
+
+/// R3 G2 New 4: a parent `disable` racing an in-flight child `PUT` (slow
+/// gateway) MUST ALWAYS end with the child's LiteLLM shared user fenced at `0`!
+#[tokio::test]
+async fn parent_disable_racing_inflight_child_put_leaves_child_fenced_at_zero() {
+    let h = BudgetHarness::new(0).await;
+    let b = Arc::new(Budgets::new(Arc::clone(&h.deps)));
+    let p = h.principal();
+
+    let parent = b
+        .create(
+            &p,
+            &CreateBudget {
+                org: h.org.clone(),
+                id: Some("b-r3-race-p".to_owned()),
+                parent_id: None,
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 10_000_000,
+                enabled: true,
+                idempotency_key: Some("c-r3-race-p".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+    let child = b
+        .create(
+            &p,
+            &CreateBudget {
+                org: h.org.clone(),
+                id: Some("b-r3-race-c".to_owned()),
+                parent_id: Some(parent.id.clone()),
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 1_000_000,
+                enabled: true,
+                idempotency_key: Some("c-r3-race-c".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Slow down gateway so child's Phase 2 (`3.50`) is in flight when parent `disable` runs.
+    h.gateway.state.lock().unwrap().upsert_delay_ms = 120;
+
+    let b_child = Arc::clone(&b);
+    let p_child = p.clone();
+    let org_child = h.org.clone();
+    let child_id = child.id.clone();
+    let child_fut = tokio::spawn(async move {
+        b_child
+            .put(
+                &p_child,
+                &PutBudget {
+                    org: org_child,
+                    id: child_id,
+                    parent_id: Some("b-r3-race-p".to_owned()),
+                    period: BudgetPeriod::Lifetime,
+                    limit_microusd: 3_500_000,
+                    enabled: true,
+                    idempotency_key: "put-child-race".to_owned(),
+                    if_none_match: false,
+                    if_match: Some(1),
+                    if_period_start: None,
+                },
+            )
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    b.disable(&p, &h.org, &parent.id)
+        .await
+        .expect("parent disable succeeds");
+    child_fut
+        .await
+        .expect("child task did not panic")
+        .expect("child put completes");
+
+    let parent_after = b.get(&p, &h.org, &parent.id).await.unwrap();
+    assert!(!parent_after.enabled);
+    assert_eq!(
+        h.gateway.state.lock().unwrap().users[&child.litellm_user_id].max_budget_microusd,
+        Some(0),
+        "child shared user MUST end fenced at 0 after concurrent parent disable, never 3.50"
+    );
+}
+
+/// R3 G2: a concurrent `:revoke-grants` racing inside `install_turn_model_key`'s
+/// `replace_grants` on a live budget-bound session must NEVER leave the pod with
+/// a freshly installed non-revoked per-turn key.
+#[tokio::test]
+async fn per_turn_install_race_with_revocation_stays_fenced() {
+    use daimyo_launcher::{Backend, Handle, LaunchError, LaunchSpec};
+
+    struct PerTurnRaceBackend {
+        inner: Arc<FakeBackend>,
+        entered_install: Arc<tokio::sync::Notify>,
+        release_install: Arc<tokio::sync::Notify>,
+        paused_once: std::sync::atomic::AtomicBool,
+        handle: Arc<Mutex<Option<Handle>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for PerTurnRaceBackend {
+        async fn prepare_grants(
+            &self,
+            target: &daimyo_launcher::LaunchTarget,
+        ) -> Result<daimyo_types::grants::SecretBinding, LaunchError> {
+            self.inner.prepare_grants(target).await
+        }
+        async fn grant_binding(
+            &self,
+            handle: &Handle,
+        ) -> Result<daimyo_types::grants::SecretBinding, LaunchError> {
+            self.inner.grant_binding(handle).await
+        }
+        async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+            let (h, u) = self.inner.start(spec).await?;
+            *self.handle.lock().unwrap() = Some(h.clone());
+            Ok((h, u))
+        }
+        async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+            self.inner.locate(handle).await
+        }
+        async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+            self.inner.finish(handle).await
+        }
+        async fn exec_in_sidecar(
+            &self,
+            handle: &Handle,
+            args: &[String],
+            timeout: Duration,
+        ) -> Result<std::process::Output, LaunchError> {
+            self.inner.exec_in_sidecar(handle, args, timeout).await
+        }
+        async fn replace_grants(
+            &self,
+            handle: &Handle,
+            grants: &daimyo_types::grants::GrantsFile,
+        ) -> Result<(), LaunchError> {
+            if !grants.revoked
+                && !self
+                    .paused_once
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered_install.notify_one();
+                self.release_install.notified().await;
+            }
+            self.inner.replace_grants(handle, grants).await
+        }
+        async fn read_grants(
+            &self,
+            handle: &Handle,
+        ) -> Result<daimyo_types::grants::GrantsFile, LaunchError> {
+            self.inner.read_grants(handle).await
+        }
+        fn supports_workspace_pvc(&self) -> bool {
+            self.inner.supports_workspace_pvc()
+        }
+        async fn ensure_workspace_pvc(
+            &self,
+            namespace: &str,
+            target: &daimyo_launcher::LaunchTarget,
+            pvc: &str,
+            storage_class: &str,
+            size: &str,
+            from_snapshot: Option<&str>,
+        ) -> Result<(), LaunchError> {
+            self.inner
+                .ensure_workspace_pvc(namespace, target, pvc, storage_class, size, from_snapshot)
+                .await
+        }
+        async fn delete_workspace_pvc(
+            &self,
+            namespace: &str,
+            pvc: &str,
+        ) -> Result<(), LaunchError> {
+            self.inner.delete_workspace_pvc(namespace, pvc).await
+        }
+    }
+
+    let h = BudgetHarness::new(0).await;
+    let inner = Arc::new(FakeBackend::new());
+    let entered_install = Arc::new(tokio::sync::Notify::new());
+    let release_install = Arc::new(tokio::sync::Notify::new());
+    let handle_slot = Arc::new(Mutex::new(None));
+    let race_backend = Arc::new(PerTurnRaceBackend {
+        inner: inner.clone(),
+        entered_install: entered_install.clone(),
+        release_install: release_install.clone(),
+        paused_once: std::sync::atomic::AtomicBool::new(false),
+        handle: handle_slot.clone(),
+    });
+    let mut cfg = h.deps.cfg.clone();
+    cfg.workspace_pvc = Some(daimyo_engine::WorkspacePvcConfig {
+        storage_class: "test".into(),
+        snapshot_class: String::new(),
+        default_size: "1Gi".into(),
+        pvc_grace: Duration::from_secs(60),
+        compaction_interval: Duration::from_secs(60),
+    });
+    let deps = Arc::new(EngineDeps {
+        store: h.deps.store.clone(),
+        live: None,
+        authz: h.deps.authz.clone(),
+        broker: h.deps.broker.clone(),
+        backend: race_backend,
+        cfg,
+        metrics: h.deps.metrics.clone(),
+        archive: None,
+        workflow: None,
+        sandbox: None,
+        a2a_http: h.deps.a2a_http.clone(),
+    });
+    let budgets = Budgets::new(deps.clone());
+    let sessions = daimyo_engine::session::Sessions::new(deps.clone());
+    let p = h.principal();
+
+    budgets
+        .create(
+            &p,
+            &CreateBudget {
+                org: h.org.clone(),
+                id: Some("b-r3-per-turn".to_owned()),
+                parent_id: None,
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 5_000_000,
+                enabled: true,
+                idempotency_key: Some("c-r3-per-turn".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+
+    let created = sessions
+        .create(
+            &p,
+            &daimyo_engine::session::CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new(AGENT).unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: Some(json!({"prompt": "turn 1"})),
+                outcome: None,
+                idempotency_key: "r3-per-turn-sess".into(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: None,
+                on_closed: Default::default(),
+                expected_revision: None,
+                grant_scope: None,
+                accounting: Some(daimyo_types::budget::AccountingBinding {
+                    budget_id: "b-r3-per-turn".to_owned(),
+                    budget_org: None,
+                    label: None,
+                    operation: None,
+                }),
+            },
+        )
+        .await
+        .expect("create budget-bound session");
+
+    let shutdown = CancellationToken::new();
+    let engine_task = tokio::spawn(daimyo_engine::session::run(deps.clone(), shutdown.clone()));
+
+    // Wait until `install_turn_model_key` is paused inside `replace_grants`.
+    tokio::time::timeout(Duration::from_secs(10), entered_install.notified())
+        .await
+        .expect("supervisor reached per-turn replace_grants");
+
+    let gs_before = sessions.grant_state(&p, &created.id).await.unwrap();
+    let rev = sessions
+        .revoke_grants(
+            &p,
+            &created.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(gs_before.epoch),
+                effective_digest: gs_before.effective_digest.clone(),
+            },
+        )
+        .await
+        .expect("revoke during per-turn install");
+    assert_eq!(
+        rev.state,
+        daimyo_store::grant_state::GrantDrainState::Drained
+    );
+
+    // Resume the racing `install_turn_model_key` call; the one-way latch + post-check
+    // must keep the pod fenced with `revoked: true` and fail the turn!
+    release_install.notify_one();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    let pod_handle = handle_slot.lock().unwrap().clone().expect("pod started");
+    if let Ok(live_grants) = inner.read_grants(&pod_handle).await {
+        assert!(
+            live_grants.revoked && live_grants.grants.is_empty(),
+            "pod must NEVER retain per-turn key after concurrent revocation: {live_grants:?}"
+        );
+    }
+    let gs_after = sessions.grant_state(&p, &created.id).await.unwrap();
+    assert_eq!(
+        gs_after.state,
+        daimyo_store::grant_state::GrantDrainState::Drained
+    );
+
+    shutdown.cancel();
+    let _ = engine_task.await;
+}

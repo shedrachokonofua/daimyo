@@ -334,6 +334,10 @@ pub(crate) async fn create_command_task(
     let agent = AgentName::new(COMMAND_RUNNER_AGENT).expect("valid reserved agent");
     let operation = OperationName::new(COMMAND_RUNNER_OPERATION).expect("valid reserved operation");
     let revision = RevisionId::new(COMMAND_RUNNER_REVISION).expect("valid reserved revision");
+    let principal_groups = match principal {
+        Principal::User { groups, .. } => groups.clone(),
+        _ => Vec::new(),
+    };
     let command_spec = CommandTaskSpec {
         class: req.class.clone(),
         image: resolved_image,
@@ -344,6 +348,7 @@ pub(crate) async fn create_command_task(
         env: class_spec.env,
         effective_deadline_secs: effective_secs,
         grants: req.grants.clone(),
+        principal_groups,
     };
     let grant_digest = daimyo_types::grant_scope::effective_grant_digest(&req.grants);
     let trigger = TriggerInfo::new(TriggerKind::Api, principal.sub());
@@ -499,11 +504,20 @@ pub(crate) async fn supervise_command_task(
         {
             return SuperviseOutcome::LostLease;
         }
-        // Check cancel, grant revocation, project existence, and current org
-        // grant policy BEFORE minting (1.8). Cancel takes priority over
-        // revocation so canceling while Starting ends `Canceled`, not `Failed`.
-        if let Some(outcome) =
-            handle_pre_launch_abort(&deps, &task, &org, &project, &spec, None, &events).await
+        // Check cancel, grant revocation, project existence, current org grant
+        // policy, and Cedar authorization BEFORE minting (1.8, R2 §2.4). Cancel
+        // takes priority over revocation so canceling while Starting ends `Canceled`.
+        if let Some(outcome) = handle_pre_launch_abort(
+            &deps,
+            &task,
+            &org,
+            &project,
+            &row.principal,
+            &spec,
+            None,
+            &events,
+        )
+        .await
         {
             return outcome;
         }
@@ -628,14 +642,15 @@ pub(crate) async fn supervise_command_task(
             }
         };
 
-        // Re-check cancel, revocation, and policy RIGHT BEFORE calling
-        // `start_command` (1.8) so a cancel or revocation arriving during
-        // mint/presign never launches a pod.
+        // Re-check cancel, revocation, Cedar authorization, and org policy RIGHT
+        // BEFORE calling `start_command` (1.8, R2 §2.4) so a cancel, revocation,
+        // or policy change arriving during mint/presign never launches a pod.
         if let Some(outcome) = handle_pre_launch_abort(
             &deps,
             &task,
             &org,
             &project,
+            &row.principal,
             &spec,
             Some(&minted.id),
             &events,
@@ -700,38 +715,9 @@ pub(crate) async fn supervise_command_task(
                 return SuperviseOutcome::Terminal(TaskState::Failed);
             }
         };
-        // Hold the per-workload grant lock across post-start cancel/revocation
-        // recheck, scoped-git install, and handle persistence (R2 §2.3), and
-        // fail closed on DB errors.
+        // Re-check cancel/revocation after `start_command` (fail closed on DB
+        // errors) without holding any DB connection or advisory lock across I/O (R3 G2).
         let cmd_workload = Workload::Task(task.clone());
-        let grant_lock = match deps.store.lock_workload_grants(&cmd_workload).await {
-            Ok(lock) => lock,
-            Err(err) => {
-                let _ = deps.backend.finish(&started_handle).await;
-                if let Ok(mut conn) = deps.store.engine_conn().await {
-                    let _ = deps
-                        .broker
-                        .revoke_set(&mut conn, &cmd_workload, &minted.id)
-                        .await;
-                }
-                finish_terminal(
-                    &deps,
-                    &task,
-                    TaskState::Starting,
-                    TaskInput::StartFailed,
-                    tasks::TaskPatch {
-                        failure_message: Some(format!(
-                            "acquiring command task grant lock failed: {err}"
-                        )),
-                        ended: true,
-                        ..Default::default()
-                    },
-                    &events,
-                )
-                .await;
-                return SuperviseOutcome::Terminal(TaskState::Failed);
-            }
-        };
         let (canceled_after_start, revoked_after_start) = match deps.store.engine_conn().await {
             Ok(mut conn) => {
                 let c = tasks::cancel_requested(&mut conn, &task)
@@ -746,52 +732,16 @@ pub(crate) async fn supervise_command_task(
             Err(_) => (false, true), // Fail closed on DB error.
         };
         if canceled_after_start || revoked_after_start {
-            let empty = daimyo_types::grants::GrantsFile::revoked(cmd_workload.clone());
-            let replace_res = deps.backend.replace_grants(&started_handle, &empty).await;
-            let finish_res = deps.backend.finish(&started_handle).await;
-            let fence_confirmed = matches!(
-                replace_res,
-                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
-            ) || matches!(
-                finish_res,
-                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
-            );
-            if let Ok(mut conn) = deps.store.engine_conn().await {
-                let _ = deps
-                    .broker
-                    .revoke_set(&mut conn, &cmd_workload, &minted.id)
-                    .await;
-                if fence_confirmed {
-                    let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, &task).await;
-                }
-            }
-            drop(grant_lock);
-            if canceled_after_start {
-                finish_cancel_from(
-                    &deps,
-                    &task,
-                    TaskState::Starting,
-                    false,
-                    "command task canceled during startup",
-                    &events,
-                )
-                .await;
-                return SuperviseOutcome::Terminal(TaskState::Canceled);
-            }
-            finish_terminal(
+            return abort_started_command(
                 &deps,
                 &task,
-                TaskState::Starting,
-                TaskInput::AgentFailed,
-                tasks::TaskPatch {
-                    failure_message: Some("command task grants were revoked during startup".into()),
-                    ended: true,
-                    ..Default::default()
-                },
+                &started_handle,
+                &cmd_workload,
+                &minted.id,
+                canceled_after_start,
                 &events,
             )
             .await;
-            return SuperviseOutcome::Terminal(TaskState::Failed);
         }
         if let Some(full_grants) = full_grants_if_scoped {
             let supported = deps
@@ -801,7 +751,6 @@ pub(crate) async fn supervise_command_task(
                 .unwrap_or(false);
             if !supported {
                 let _ = deps.backend.finish(&started_handle).await;
-                drop(grant_lock);
                 finish_terminal(
                     &deps,
                     &task,
@@ -825,7 +774,6 @@ pub(crate) async fn supervise_command_task(
                 .await
             {
                 let _ = deps.backend.finish(&started_handle).await;
-                drop(grant_lock);
                 finish_terminal(
                     &deps,
                     &task,
@@ -845,28 +793,89 @@ pub(crate) async fn supervise_command_task(
             }
         }
 
-        // Persist backend_handle and move Starting -> Running while still holding `_grant_lock`.
-        let running_patch = tasks::TaskPatch {
-            backend_handle: Some(started_handle.0.clone()),
-            ..Default::default()
-        };
-        if !transition_task(
-            &deps,
-            &task,
-            TaskState::Starting,
-            TaskInput::Streamed,
-            running_patch,
-            &events,
-            None,
-        )
-        .await
-        {
-            let _ = deps.backend.finish(&started_handle).await;
-            drop(grant_lock);
-            return SuperviseOutcome::LostLease;
+        // Atomically re-check cancel/revocation under a `FOR UPDATE` row lock
+        // AND persist `backend_handle` + `Starting -> Running` in ONE transaction (R3 G2).
+        enum CommitRunning {
+            Committed,
+            Canceled,
+            Revoked,
+            LostLease,
         }
-        drop(grant_lock);
-        started_handle
+        let committed = {
+            match deps.store.engine_tx().await {
+                Ok(mut tx) => {
+                    let gs = daimyo_store::grant_state::get_task_for_update(&mut tx, &task)
+                        .await
+                        .ok()
+                        .flatten();
+                    let canceled_now = tasks::cancel_requested(&mut tx, &task)
+                        .await
+                        .unwrap_or(false);
+                    if canceled_now {
+                        CommitRunning::Canceled
+                    } else if gs.is_none_or(|s| s.grant_revoked_epoch.is_some()) {
+                        CommitRunning::Revoked
+                    } else if let Ok((to, reason)) =
+                        next_state(TaskState::Starting, TaskInput::Streamed)
+                    {
+                        let event = events.state(to, reason);
+                        let running_patch = tasks::TaskPatch {
+                            backend_handle: Some(started_handle.0.clone()),
+                            ..Default::default()
+                        };
+                        match tasks::transition(
+                            &mut tx,
+                            &task,
+                            TaskState::Starting,
+                            to,
+                            reason,
+                            running_patch,
+                            event,
+                            &events.state_subject(),
+                        )
+                        .await
+                        {
+                            Ok(_) if tx.commit().await.is_ok() => CommitRunning::Committed,
+                            _ => CommitRunning::LostLease,
+                        }
+                    } else {
+                        CommitRunning::LostLease
+                    }
+                }
+                Err(_) => CommitRunning::LostLease,
+            }
+        };
+        match committed {
+            CommitRunning::Committed => started_handle,
+            CommitRunning::Canceled => {
+                return abort_started_command(
+                    &deps,
+                    &task,
+                    &started_handle,
+                    &cmd_workload,
+                    &minted.id,
+                    true,
+                    &events,
+                )
+                .await;
+            }
+            CommitRunning::Revoked => {
+                return abort_started_command(
+                    &deps,
+                    &task,
+                    &started_handle,
+                    &cmd_workload,
+                    &minted.id,
+                    false,
+                    &events,
+                )
+                .await;
+            }
+            CommitRunning::LostLease => {
+                let _ = deps.backend.finish(&started_handle).await;
+                return SuperviseOutcome::LostLease;
+            }
+        }
     };
 
     // 1b. If adopted while already canceled, stop the pod and finish Canceled
@@ -958,9 +967,11 @@ pub(crate) async fn supervise_command_task(
                     Ok(outcome) => {
                         // Persist terminal Succeeded + captured result BEFORE
                         // tearing down the pod so a crash between persist and
-                        // delete never loses a completed measurement (1.8).
+                        // delete never loses a completed measurement (1.8, R2 §2.4).
+                        // If persisting fails, keep the pod alive and return
+                        // LostLease so adoption recovers the result!
                         let result_json = serde_json::to_value(&outcome).expect("outcome serializes");
-                        finish_terminal(
+                        let persisted = finish_terminal(
                             &deps,
                             &task,
                             TaskState::Running,
@@ -973,11 +984,14 @@ pub(crate) async fn supervise_command_task(
                             &events,
                         )
                         .await;
+                        if !persisted {
+                            return SuperviseOutcome::LostLease;
+                        }
                         let _ = deps.backend.finish(&handle).await;
                         return SuperviseOutcome::Terminal(TaskState::Succeeded);
                     }
                     Err(err) => {
-                        finish_terminal(
+                        let persisted = finish_terminal(
                             &deps,
                             &task,
                             TaskState::Running,
@@ -990,6 +1004,9 @@ pub(crate) async fn supervise_command_task(
                             &events,
                         )
                         .await;
+                        if !persisted {
+                            return SuperviseOutcome::LostLease;
+                        }
                         let _ = deps.backend.finish(&handle).await;
                         return SuperviseOutcome::Terminal(TaskState::Failed);
                     }
@@ -1129,26 +1146,58 @@ enum PreLaunchAbort {
     Policy(String),
 }
 
+fn reconstruct_command_principal(
+    org: &OrgName,
+    sub: &str,
+    groups: &[String],
+) -> Result<Principal, String> {
+    let sub = sub.trim();
+    if sub.is_empty() {
+        return Err("command task principal is empty".to_owned());
+    }
+    if sub.starts_with("task:") || sub.starts_with("session:") {
+        return Err(format!(
+            "workload principal {sub:?} may not launch command tasks"
+        ));
+    }
+    if let Some(id) = sub.strip_prefix("user:") {
+        if id.is_empty() {
+            return Err("user principal has an empty id".to_owned());
+        }
+        return Ok(Principal::User {
+            org: org.clone(),
+            id: id.to_owned(),
+            groups: groups.to_vec(),
+        });
+    }
+    Ok(Principal::Service {
+        org: org.clone(),
+        id: sub.to_owned(),
+    })
+}
+
 async fn pre_launch_abort_check(
     deps: &Arc<EngineDeps>,
     task: &TaskId,
     org: &OrgName,
     project: &ProjectName,
+    principal_sub: &str,
     spec: &CommandTaskSpec,
 ) -> Result<Option<PreLaunchAbort>, ()> {
     let mut conn = deps.store.engine_conn().await.map_err(|_| ())?;
     if tasks::cancel_requested(&mut conn, task)
         .await
-        .unwrap_or(false)
+        .map_err(|_| ())?
     {
         return Ok(Some(PreLaunchAbort::Canceled));
     }
-    if daimyo_store::grant_state::get_task(&mut conn, task)
+    let Some(gs) = daimyo_store::grant_state::get_task(&mut conn, task)
         .await
-        .ok()
-        .flatten()
-        .is_some_and(|gs| gs.grant_revoked_epoch.is_some())
-    {
+        .map_err(|_| ())?
+    else {
+        return Err(());
+    };
+    if gs.grant_revoked_epoch.is_some() {
         return Ok(Some(PreLaunchAbort::Revoked));
     }
     if projects::get(&mut conn, org.as_str(), project.as_str())
@@ -1171,19 +1220,72 @@ async fn pre_launch_abort_check(
             || "command grants denied by current org policy".to_owned(),
         ))));
     }
+
+    // Re-run Cedar authorization (`SandboxCreate` + `AgentInvoke`) at launch
+    // time so policy changes between admission and launch block pod start (§8.6, R2 §2.4).
+    let caller_principal =
+        match reconstruct_command_principal(org, principal_sub, &spec.principal_groups) {
+            Ok(p) => p,
+            Err(why) => return Ok(Some(PreLaunchAbort::Policy(why))),
+        };
+    let caller = admission::caller_context(&mut conn, &caller_principal).await;
+    let class_decision = admission::authorize_resource(
+        deps,
+        &caller_principal,
+        Action::SandboxCreate,
+        Resource::SandboxClass {
+            org: org.clone(),
+            class: spec.class.clone(),
+        },
+        &caller,
+        None,
+    )
+    .await
+    .map_err(|_| ())?;
+    if !class_decision.allowed {
+        return Ok(Some(PreLaunchAbort::Policy(format!(
+            "principal is no longer permitted to run command tasks on sandbox class {}",
+            spec.class
+        ))));
+    }
+    let reserved_agent = AgentName::new(COMMAND_RUNNER_AGENT).expect("valid reserved agent");
+    let reserved_operation =
+        OperationName::new(COMMAND_RUNNER_OPERATION).expect("valid reserved operation");
+    let proj_decision = admission::authorize_resource(
+        deps,
+        &caller_principal,
+        Action::AgentInvoke,
+        Resource::Operation {
+            org: org.clone(),
+            project: project.clone(),
+            agent: reserved_agent,
+            operation: reserved_operation,
+        },
+        &caller,
+        None,
+    )
+    .await
+    .map_err(|_| ())?;
+    if !proj_decision.allowed {
+        return Ok(Some(PreLaunchAbort::Policy(format!(
+            "principal is no longer permitted to launch command tasks in project {project}"
+        ))));
+    }
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_pre_launch_abort(
     deps: &Arc<EngineDeps>,
     task: &TaskId,
     org: &OrgName,
     project: &ProjectName,
+    principal_sub: &str,
     spec: &CommandTaskSpec,
     minted_set_id: Option<&str>,
     events: &TaskEvents,
 ) -> Option<SuperviseOutcome> {
-    let abort = match pre_launch_abort_check(deps, task, org, project, spec).await {
+    let abort = match pre_launch_abort_check(deps, task, org, project, principal_sub, spec).await {
         Ok(Some(a)) => a,
         Ok(None) => return None,
         Err(()) => return Some(SuperviseOutcome::LostLease),
@@ -1336,6 +1438,66 @@ async fn finish_cancel_from(
     .await;
 }
 
+async fn abort_started_command(
+    deps: &Arc<EngineDeps>,
+    task: &TaskId,
+    started_handle: &Handle,
+    cmd_workload: &Workload,
+    minted_id: &str,
+    canceled: bool,
+    events: &TaskEvents,
+) -> SuperviseOutcome {
+    let empty = daimyo_types::grants::GrantsFile::revoked(cmd_workload.clone());
+    let replace_res = deps.backend.replace_grants(started_handle, &empty).await;
+    let finish_res = deps.backend.finish(started_handle).await;
+    let fence_confirmed = matches!(
+        replace_res,
+        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+    ) || matches!(
+        finish_res,
+        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+    );
+    if let Ok(mut conn) = deps.store.engine_conn().await {
+        let _ = deps
+            .broker
+            .revoke_set(&mut conn, cmd_workload, minted_id)
+            .await;
+        if fence_confirmed {
+            let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, task).await;
+        } else {
+            // Pod is still alive and unfenced: record its handle so the
+            // background grant-revocation reconciler keeps retrying fence/teardown.
+            let _ = tasks::set_backend_handle(&mut conn, task, &started_handle.0).await;
+        }
+    }
+    if canceled {
+        finish_cancel_from(
+            deps,
+            task,
+            TaskState::Starting,
+            false,
+            "command task canceled during startup",
+            events,
+        )
+        .await;
+        return SuperviseOutcome::Terminal(TaskState::Canceled);
+    }
+    finish_terminal(
+        deps,
+        task,
+        TaskState::Starting,
+        TaskInput::AgentFailed,
+        tasks::TaskPatch {
+            failure_message: Some("command task grants were revoked during startup".into()),
+            ended: true,
+            ..Default::default()
+        },
+        events,
+    )
+    .await;
+    SuperviseOutcome::Terminal(TaskState::Failed)
+}
+
 async fn finish_terminal(
     deps: &Arc<EngineDeps>,
     task: &TaskId,
@@ -1343,10 +1505,13 @@ async fn finish_terminal(
     input: TaskInput,
     patch: tasks::TaskPatch,
     events: &TaskEvents,
-) {
+) -> bool {
     let msg = patch.failure_message.clone();
-    let _ = transition_task(deps, task, from, input, patch, events, msg.as_deref()).await;
-    crate::completion::settle_terminal(deps, task).await;
+    let persisted = transition_task(deps, task, from, input, patch, events, msg.as_deref()).await;
+    if persisted {
+        crate::completion::settle_terminal(deps, task).await;
+    }
+    persisted
 }
 
 fn invalid(detail: impl Into<String>) -> Problem {

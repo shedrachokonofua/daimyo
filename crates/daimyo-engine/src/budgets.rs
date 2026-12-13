@@ -341,31 +341,32 @@ impl Budgets {
 
         let key_digest = idempotency::key_digest(&req.idempotency_key);
         let request_digest = put_request_hash(req);
-        let _mut_lock = self
-            .deps
-            .store
-            .lock_budget_mutation(req.org.as_str(), &req.id)
+        match self
+            .put_once(principal, req, &key_digest, &request_digest, None, false)
             .await
-            .map_err(unavailable)?;
-        self.put_locked(principal, req, &key_digest, &request_digest)
-            .await
+        {
+            Ok(view) => Ok(view),
+            Err(PutAttempt::Problem(p)) => Err(p),
+            Err(PutAttempt::RetryCas) => Err(Problem::new(ProblemKind::PreconditionFailed)
+                .with_detail(format!("budget {} changed concurrently", req.id))),
+        }
     }
 
-    async fn put_locked(
+    async fn put_once(
         &self,
         principal: &Principal,
         req: &PutBudget,
         key_digest: &str,
         request_digest: &str,
-    ) -> Result<BudgetView, Problem> {
+        fund_override: Option<(Option<i64>, Option<bool>)>,
+        retry_on_cas: bool,
+    ) -> Result<BudgetView, PutAttempt> {
         let now = Utc::now();
 
-        // Phase 1: check idempotency, preconditions, period rotation, and persist
-        // a `pending` mutation record before provider I/O (§8.4 step 1).
-        //
-        // The per-budget advisory lock (`_mut_lock`) serializes concurrent PUT,
-        // fund, and disable operations across replicas so `If-Match` is a true
-        // compare-and-set and LiteLLM never receives out-of-order overwrites.
+        // Phase 1: short transaction holding ONLY a transaction-scoped lock
+        // (`pg_advisory_xact_lock` + sorted `FOR UPDATE` row locks on the
+        // budget & ancestor chain). Released BEFORE any external LiteLLM I/O
+        // so slow gateway calls never hold DB connections or locks (R3 G2).
         let (
             target_user_id,
             target_period_start,
@@ -374,41 +375,61 @@ impl Budgets {
             is_create,
             was_enabled,
             any_ancestor_disabled,
+            effective_limit,
+            effective_enabled,
         ) = {
-            let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+            store::lock_budget_xact(&mut tx, req.org.as_str(), &req.id)
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
 
             // Compare an existing mutation key BEFORE checking version (§8.4 step 1).
             let existing_pending = if let Some(existing_mut) =
                 store::get_mutation(&mut tx, req.org.as_str(), &req.id, key_digest)
                     .await
-                    .map_err(unavailable)?
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?
             {
                 if existing_mut.request_digest != request_digest {
-                    return Err(Problem::new(ProblemKind::Conflict)
-                        .with_detail(
-                            "Idempotency-Key was already used for a different budget mutation",
-                        )
-                        .with_extra("code", json!("idempotency_conflict")));
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::Conflict)
+                            .with_detail(
+                                "Idempotency-Key was already used for a different budget mutation",
+                            )
+                            .with_extra("code", json!("idempotency_conflict")),
+                    ));
                 }
                 if existing_mut.state == "applied" {
                     if let Some(ref saved) = existing_mut.result_json
                         && let Ok(view) = serde_json::from_value::<BudgetView>(saved.clone())
                     {
-                        tx.commit().await.map_err(unavailable)?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                         return Ok(view);
                     }
                     if let Some(row) = store::get(&mut tx, req.org.as_str(), &req.id)
                         .await
-                        .map_err(unavailable)?
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?
                     {
-                        let view = build_view(&mut tx, &row).await?;
-                        tx.commit().await.map_err(unavailable)?;
+                        let view = build_view(&mut tx, &row)
+                            .await
+                            .map_err(PutAttempt::Problem)?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                         return Ok(view);
                     }
                 }
                 if existing_mut.state == "refused" {
-                    return Err(Problem::new(ProblemKind::PreconditionFailed)
-                        .with_detail("previous mutation with this Idempotency-Key was refused"));
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::PreconditionFailed)
+                            .with_detail("previous mutation with this Idempotency-Key was refused"),
+                    ));
                 }
                 // `pending`: this exact key already won Phase 1 before a
                 // transient provider failure or lost response — recover it!
@@ -417,33 +438,31 @@ impl Budgets {
                 None
             };
 
-            // Lock existing budget row (if any).
+            // Lock existing budget row (if any) and check ancestors.
             let mut locked =
                 store::lock_sorted(&mut tx, req.org.as_str(), std::slice::from_ref(&req.id))
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
             let existing = locked.pop();
 
-            // Check whether any ancestor in the parent chain is currently
-            // disabled so Phase 2 never pushes a positive limit to LiteLLM
-            // under a disabled ancestor (R2 §2.2).
             let effective_parent = existing
                 .as_ref()
                 .and_then(|r| r.parent_id.as_deref())
                 .or(req.parent_id.as_deref());
             let anc_disabled = if let Some(parent_id) = effective_parent {
-                any_ancestor_disabled_in_tx(&mut tx, req.org.as_str(), parent_id).await?
+                any_ancestor_disabled_in_tx(&mut tx, req.org.as_str(), parent_id)
+                    .await
+                    .map_err(PutAttempt::Problem)?
             } else {
                 false
             };
 
             if let Some(pending) = existing_pending {
-                // Recovery of an identical retry whose earlier attempt failed
-                // after Phase 1 MUST still enforce the preconditions (`If-Match`,
-                // `If-None-Match`, `If-Period-Start`) against the live row so a
-                // retried stale PUT never overwrites an intervening winner (R2 §2.1).
                 if let Some(mut row) = existing {
-                    if let Some(rotated) = maybe_rotate_in_tx(&mut tx, &row, now).await? {
+                    if let Some(rotated) = maybe_rotate_in_tx(&mut tx, &row, now)
+                        .await
+                        .map_err(PutAttempt::Problem)?
+                    {
                         row = rotated;
                     }
                     let is_create_recovery = req.if_none_match
@@ -463,11 +482,15 @@ impl Budgets {
                             req.limit_microusd,
                         )
                         .await
-                        .map_err(unavailable)?;
-                        tx.commit().await.map_err(unavailable)?;
-                        return Err(Problem::new(ProblemKind::PreconditionFailed)
-                            .with_detail(format!("budget {} already exists", req.id))
-                            .with_extra("currentVersion", json!(row.version)));
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                        return Err(PutAttempt::Problem(
+                            Problem::new(ProblemKind::PreconditionFailed)
+                                .with_detail(format!("budget {} already exists", req.id))
+                                .with_extra("currentVersion", json!(row.version)),
+                        ));
                     }
                     if let Some(expected_ver) = req.if_match
                         && expected_ver != row.version
@@ -483,14 +506,18 @@ impl Budgets {
                             req.limit_microusd,
                         )
                         .await
-                        .map_err(unavailable)?;
-                        tx.commit().await.map_err(unavailable)?;
-                        return Err(Problem::new(ProblemKind::PreconditionFailed)
-                            .with_detail(format!(
-                                "budget {} version mismatch: expected {expected_ver}, current {}",
-                                req.id, row.version
-                            ))
-                            .with_extra("currentVersion", json!(row.version)));
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                        return Err(PutAttempt::Problem(
+                            Problem::new(ProblemKind::PreconditionFailed)
+                                .with_detail(format!(
+                                    "budget {} version mismatch: expected {expected_ver}, current {}",
+                                    req.id, row.version
+                                ))
+                                .with_extra("currentVersion", json!(row.version)),
+                        ));
                     }
                     if let Some(expected_start) = req.if_period_start
                         && row.period_start != Some(expected_start)
@@ -506,19 +533,52 @@ impl Budgets {
                             req.limit_microusd,
                         )
                         .await
-                        .map_err(unavailable)?;
-                        tx.commit().await.map_err(unavailable)?;
-                        return Err(Problem::new(ProblemKind::PreconditionFailed).with_detail(
-                            format!(
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                        tx.commit()
+                            .await
+                            .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                        return Err(PutAttempt::Problem(
+                            Problem::new(ProblemKind::PreconditionFailed).with_detail(format!(
                                 "budget {} period start mismatch: expected {}, active {:?}",
                                 req.id, expected_start, row.period_start
-                            ),
+                            )),
                         ));
                     }
+                    let eff_enabled = fund_override
+                        .map(|(_, en)| en.unwrap_or(row.enabled))
+                        .unwrap_or(req.enabled);
+                    let eff_limit = if let Some((Some(add), _)) = fund_override {
+                        if row.version + 1 != pending.version {
+                            let recomputed =
+                                row.limit_microusd.checked_add(add).ok_or_else(|| {
+                                    PutAttempt::Problem(invalid("funded limit overflows i64"))
+                                })?;
+                            store::update_pending_mutation(
+                                &mut tx,
+                                req.org.as_str(),
+                                &req.id,
+                                key_digest,
+                                row.version + 1,
+                                row.period_start,
+                                recomputed,
+                            )
+                            .await
+                            .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                            recomputed
+                        } else {
+                            pending.limit_microusd
+                        }
+                    } else if fund_override.is_some() {
+                        pending.limit_microusd
+                    } else {
+                        req.limit_microusd
+                    };
                     store::set_provider_state(&mut tx, req.org.as_str(), &req.id, "pending")
                         .await
-                        .map_err(unavailable)?;
-                    tx.commit().await.map_err(unavailable)?;
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                     (
                         row.litellm_user_id,
                         row.period_start,
@@ -531,9 +591,13 @@ impl Budgets {
                         is_create_recovery,
                         row.enabled,
                         anc_disabled,
+                        eff_limit,
+                        eff_enabled,
                     )
                 } else {
-                    // Row vanished unexpectedly; re-insert fresh.
+                    if fund_override.is_some() {
+                        return Err(PutAttempt::Problem(not_found(&req.id)));
+                    }
                     let (period_start, period_end) = req.period.bounds(now);
                     let user_id =
                         litellm_user_id(req.org.as_str(), &req.id, req.period, period_start);
@@ -555,13 +619,27 @@ impl Budgets {
                         },
                     )
                     .await
-                    .map_err(unavailable)?;
-                    tx.commit().await.map_err(unavailable)?;
-                    (user_id, period_start, 1, 1, true, false, anc_disabled)
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                    (
+                        user_id,
+                        period_start,
+                        1,
+                        1,
+                        true,
+                        false,
+                        anc_disabled,
+                        req.limit_microusd,
+                        req.enabled,
+                    )
                 }
             } else if let Some(mut row) = existing {
-                // Rotate periodic budget if past its UTC period boundary (§8.4 step 3).
-                if let Some(rotated) = maybe_rotate_in_tx(&mut tx, &row, now).await? {
+                if let Some(rotated) = maybe_rotate_in_tx(&mut tx, &row, now)
+                    .await
+                    .map_err(PutAttempt::Problem)?
+                {
                     row = rotated;
                 }
                 if req.if_none_match {
@@ -577,7 +655,7 @@ impl Budgets {
                         req.limit_microusd,
                     )
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                     store::finish_mutation(
                         &mut tx,
                         req.org.as_str(),
@@ -589,11 +667,15 @@ impl Budgets {
                         req.limit_microusd,
                     )
                     .await
-                    .map_err(unavailable)?;
-                    tx.commit().await.map_err(unavailable)?;
-                    return Err(Problem::new(ProblemKind::PreconditionFailed)
-                        .with_detail(format!("budget {} already exists", req.id))
-                        .with_extra("currentVersion", json!(row.version)));
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::PreconditionFailed)
+                            .with_detail(format!("budget {} already exists", req.id))
+                            .with_extra("currentVersion", json!(row.version)),
+                    ));
                 }
                 if let Some(expected_ver) = req.if_match
                     && expected_ver != row.version
@@ -610,7 +692,7 @@ impl Budgets {
                         req.limit_microusd,
                     )
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                     store::finish_mutation(
                         &mut tx,
                         req.org.as_str(),
@@ -622,34 +704,56 @@ impl Budgets {
                         req.limit_microusd,
                     )
                     .await
-                    .map_err(unavailable)?;
-                    tx.commit().await.map_err(unavailable)?;
-                    return Err(Problem::new(ProblemKind::PreconditionFailed)
-                        .with_detail(format!(
-                            "budget {} version mismatch: expected {expected_ver}, current {}",
-                            req.id, row.version
-                        ))
-                        .with_extra("currentVersion", json!(row.version)));
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                    tx.commit()
+                        .await
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::PreconditionFailed)
+                            .with_detail(format!(
+                                "budget {} version mismatch: expected {expected_ver}, current {}",
+                                req.id, row.version
+                            ))
+                            .with_extra("currentVersion", json!(row.version)),
+                    ));
                 }
                 if let Some(expected_start) = req.if_period_start
                     && row.period_start != Some(expected_start)
                 {
-                    return Err(Problem::new(ProblemKind::PreconditionFailed)
-                        .with_detail(format!(
-                            "budget {} period start mismatch: expected {}, current {:?}",
-                            req.id, expected_start, row.period_start
-                        ))
-                        .with_extra("currentVersion", json!(row.version)));
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::PreconditionFailed)
+                            .with_detail(format!(
+                                "budget {} period start mismatch: expected {}, current {:?}",
+                                req.id, expected_start, row.period_start
+                            ))
+                            .with_extra("currentVersion", json!(row.version)),
+                    ));
                 }
-                if row.period != req.period.as_str() {
-                    return Err(invalid(format!(
-                        "cannot change budget {} period from {} to {}; create a new budget",
-                        req.id, row.period, req.period
-                    )));
+                if fund_override.is_none() {
+                    if row.period != req.period.as_str() {
+                        return Err(PutAttempt::Problem(invalid(format!(
+                            "cannot change budget {} period from {} to {}; create a new budget",
+                            req.id, row.period, req.period
+                        ))));
+                    }
+                    if req.parent_id.is_some() && req.parent_id != row.parent_id {
+                        return Err(PutAttempt::Problem(invalid(
+                            "cannot change budget parentId after creation",
+                        )));
+                    }
                 }
-                if req.parent_id.is_some() && req.parent_id != row.parent_id {
-                    return Err(invalid("cannot change budget parentId after creation"));
-                }
+
+                let eff_enabled = fund_override
+                    .map(|(_, en)| en.unwrap_or(row.enabled))
+                    .unwrap_or(req.enabled);
+                let eff_limit = match fund_override {
+                    Some((Some(add), _)) => {
+                        row.limit_microusd.checked_add(add).ok_or_else(|| {
+                            PutAttempt::Problem(invalid("funded limit overflows i64"))
+                        })?
+                    }
+                    _ => req.limit_microusd,
+                };
 
                 store::insert_pending_mutation(
                     &mut tx,
@@ -660,14 +764,16 @@ impl Budgets {
                     request_digest,
                     row.version + 1,
                     row.period_start,
-                    req.limit_microusd,
+                    eff_limit,
                 )
                 .await
-                .map_err(unavailable)?;
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                 store::set_provider_state(&mut tx, req.org.as_str(), &req.id, "pending")
                     .await
-                    .map_err(unavailable)?;
-                tx.commit().await.map_err(unavailable)?;
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                 (
                     row.litellm_user_id,
                     row.period_start,
@@ -676,35 +782,42 @@ impl Budgets {
                     false,
                     row.enabled,
                     anc_disabled,
+                    eff_limit,
+                    eff_enabled,
                 )
             } else {
+                if fund_override.is_some() {
+                    return Err(PutAttempt::Problem(not_found(&req.id)));
+                }
                 // Creating a new budget.
                 if let Some(expected_ver) = req.if_match
                     && expected_ver != 0
                 {
-                    return Err(Problem::new(ProblemKind::PreconditionFailed).with_detail(
-                        format!(
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::PreconditionFailed).with_detail(format!(
                             "budget {} does not exist (expected version {expected_ver})",
                             req.id
-                        ),
+                        )),
                     ));
                 }
                 if let Some(parent_id) = &req.parent_id {
                     let chain = store::walk_chain_ids(&mut tx, req.org.as_str(), parent_id)
                         .await
-                        .map_err(unavailable)?;
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                     match chain {
                         Ok(ancestors) => {
                             if ancestors.len() >= store::MAX_BUDGET_DEPTH {
-                                return Err(invalid(format!(
+                                return Err(PutAttempt::Problem(invalid(format!(
                                     "parent budget chain exceeds maximum depth of {}",
                                     store::MAX_BUDGET_DEPTH
-                                )));
+                                ))));
                             }
                         }
                         Err(msg) => {
-                            return Err(Problem::new(ProblemKind::NotFound)
-                                .with_detail(format!("parent {msg}")));
+                            return Err(PutAttempt::Problem(
+                                Problem::new(ProblemKind::NotFound)
+                                    .with_detail(format!("parent {msg}")),
+                            ));
                         }
                     }
                 }
@@ -712,11 +825,11 @@ impl Budgets {
                 if let Some(expected_start) = req.if_period_start
                     && period_start != Some(expected_start)
                 {
-                    return Err(Problem::new(ProblemKind::PreconditionFailed).with_detail(
-                        format!(
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::PreconditionFailed).with_detail(format!(
                             "budget {} period start mismatch: expected {}, active {:?}",
                             req.id, expected_start, period_start
-                        ),
+                        )),
                     ));
                 }
                 let user_id = litellm_user_id(req.org.as_str(), &req.id, req.period, period_start);
@@ -738,7 +851,7 @@ impl Budgets {
                     },
                 )
                 .await
-                .map_err(unavailable)?;
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
                 store::insert_pending_mutation(
                     &mut tx,
                     req.org.as_str(),
@@ -751,16 +864,27 @@ impl Budgets {
                     req.limit_microusd,
                 )
                 .await
-                .map_err(unavailable)?;
-                tx.commit().await.map_err(unavailable)?;
-                (user_id, period_start, 1, 1, true, false, anc_disabled)
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                (
+                    user_id,
+                    period_start,
+                    1,
+                    1,
+                    true,
+                    false,
+                    anc_disabled,
+                    req.limit_microusd,
+                    req.enabled,
+                )
             }
         };
 
-        // Phase 2: apply limit (or 0 if self OR any ancestor is disabled) to
-        // LiteLLM shared user (§8.4 step 1, 1.9, R2 §2.2).
-        let gateway_limit = if req.enabled && !any_ancestor_disabled {
-            req.limit_microusd
+        // Phase 2: external LiteLLM sync with ZERO DB locks or connections held!
+        let gateway_limit = if effective_enabled && !any_ancestor_disabled {
+            effective_limit
         } else {
             0
         };
@@ -780,100 +904,277 @@ impl Budgets {
                     "LiteLLM shared-user sync failed; fencing budget"
                 );
                 if let Ok(mut tx) = self.deps.store.engine_tx().await {
-                    let _ = store::set_provider_state(
-                        &mut tx,
-                        req.org.as_str(),
-                        &req.id,
-                        "unavailable",
-                    )
-                    .await;
+                    let _ = store::lock_budget_xact(&mut tx, req.org.as_str(), &req.id).await;
+                    if let Ok(Some(cur)) = store::get(&mut tx, req.org.as_str(), &req.id).await
+                        && cur.version == base_version
+                    {
+                        let _ = store::set_provider_state(
+                            &mut tx,
+                            req.org.as_str(),
+                            &req.id,
+                            "unavailable",
+                        )
+                        .await;
+                    }
                     let _ = tx.commit().await;
                 }
-                return Err(Problem::new(ProblemKind::Unavailable)
-                    .with_detail(format!("budget provider sync failed for {}: {err}", req.id)));
+                return Err(PutAttempt::Problem(
+                    Problem::new(ProblemKind::Unavailable)
+                        .with_detail(format!("budget provider sync failed for {}: {err}", req.id)),
+                ));
             }
         };
 
-        // Phase 3: commit applied state with CAS version check and advance version.
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let updated = if is_create {
-            store::set_provider_state(&mut tx, req.org.as_str(), &req.id, "synced")
+        // Phase 3: short transaction taking sorted row locks across `[self, ...ancestors]`
+        // to re-verify version AND ancestor enabled state before committing (R3 G2, New 4).
+        let (updated, view, descendants, need_anc_refence, anc_disabled_now) = {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
                 .await
-                .map_err(unavailable)?;
-            store::update_provider_spend(
-                &mut tx,
-                req.org.as_str(),
-                &req.id,
-                provider_info.spend_microusd,
-            )
-            .await
-            .map_err(unavailable)?;
-            store::get(&mut tx, req.org.as_str(), &req.id)
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+            store::lock_budget_xact(&mut tx, req.org.as_str(), &req.id)
                 .await
-                .map_err(unavailable)?
-                .ok_or_else(|| not_found(&req.id))?
-        } else {
-            let Some(applied) = store::update_applied_cas(
-                &mut tx,
-                req.org.as_str(),
-                &req.id,
-                base_version,
-                req.limit_microusd,
-                req.enabled,
-                Some(&req.idempotency_key),
-                "synced",
-                Some(provider_info.spend_microusd),
-            )
-            .await
-            .map_err(unavailable)?
-            else {
-                return Err(
-                    Problem::new(ProblemKind::PreconditionFailed).with_detail(format!(
-                        "budget {} changed concurrently (expected version {base_version})",
-                        req.id
-                    )),
-                );
-            };
-            applied
-        };
-        let view = build_view(&mut tx, &updated).await?;
-        let view_json = serde_json::to_value(&view).ok();
-        store::finish_mutation_with_result(
-            &mut tx,
-            req.org.as_str(),
-            &req.id,
-            key_digest,
-            "applied",
-            if is_create {
-                target_version
-            } else {
-                updated.version
-            },
-            target_period_start,
-            updated.limit_microusd,
-            view_json.as_ref(),
-        )
-        .await
-        .map_err(unavailable)?;
-        let descendants = if (!req.enabled && was_enabled) || (req.enabled && !was_enabled) {
-            store::list_descendants(&mut tx, req.org.as_str(), &req.id)
-                .await
-                .map_err(unavailable)?
-        } else {
-            Vec::new()
-        };
-        tx.commit().await.map_err(unavailable)?;
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
 
-        // Sync descendants' LiteLLM shared users when enabled state toggled (1.9, R2 §2.2).
-        if !req.enabled && was_enabled && !descendants.is_empty() {
+            // If an identical concurrent retry already applied this mutation, return its snapshot.
+            if let Some(existing_mut) =
+                store::get_mutation(&mut tx, req.org.as_str(), &req.id, key_digest)
+                    .await
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?
+                && existing_mut.state == "applied"
+                && let Some(saved) = existing_mut.result_json
+                && let Ok(view) = serde_json::from_value::<BudgetView>(saved)
+            {
+                tx.commit()
+                    .await
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                if existing_mut.limit_microusd != effective_limit {
+                    self.resync_gateway_to_committed(&req.org, &req.id).await;
+                }
+                return Ok(view);
+            }
+
+            // Lock self + full ancestor chain in deterministic sorted order so
+            // any concurrent `disable` on an ancestor serializes cleanly (R3 G2 New 4).
+            let chain_ids = match store::walk_chain_ids(&mut tx, req.org.as_str(), &req.id)
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?
+            {
+                Ok(ids) => ids,
+                Err(_) => vec![req.id.clone()],
+            };
+            let locked_chain = store::lock_sorted(&mut tx, req.org.as_str(), &chain_ids)
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+            let anc_disabled_now = locked_chain.iter().any(|r| r.id != req.id && !r.enabled);
+            let current_row = locked_chain
+                .into_iter()
+                .find(|r| r.id == req.id)
+                .ok_or_else(|| PutAttempt::Problem(not_found(&req.id)))?;
+
+            if !is_create && current_row.version != base_version {
+                if retry_on_cas {
+                    // Unguarded concurrent `fund`: roll back and retry on the new version!
+                    drop(tx);
+                    return Err(PutAttempt::RetryCas);
+                }
+                // Guarded PUT / If-Match conflict: mark this mutation refused,
+                // commit, and re-sync the gateway to the committed winner's state
+                // so our speculative Phase 2 push never leaves the gateway stale!
+                store::finish_mutation(
+                    &mut tx,
+                    req.org.as_str(),
+                    &req.id,
+                    key_digest,
+                    "refused",
+                    current_row.version,
+                    current_row.period_start,
+                    effective_limit,
+                )
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                tx.commit()
+                    .await
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                self.resync_gateway_to_committed(&req.org, &req.id).await;
+                return Err(PutAttempt::Problem(
+                    Problem::new(ProblemKind::PreconditionFailed)
+                        .with_detail(format!(
+                            "budget {} changed concurrently (expected version {base_version}, current {})",
+                            req.id, current_row.version
+                        ))
+                        .with_extra("currentVersion", json!(current_row.version)),
+                ));
+            }
+
+            // If an ancestor became disabled while our Phase 2 pushed a positive
+            // limit, mark `pending` in DB and re-fence to 0 right after commit!
+            let need_anc_refence = gateway_limit > 0 && anc_disabled_now;
+            let commit_provider_state = if need_anc_refence {
+                "pending"
+            } else {
+                "synced"
+            };
+
+            let updated = if is_create {
+                store::set_provider_state(
+                    &mut tx,
+                    req.org.as_str(),
+                    &req.id,
+                    commit_provider_state,
+                )
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                store::update_provider_spend(
+                    &mut tx,
+                    req.org.as_str(),
+                    &req.id,
+                    provider_info.spend_microusd,
+                )
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+                store::get(&mut tx, req.org.as_str(), &req.id)
+                    .await
+                    .map_err(|e| PutAttempt::Problem(unavailable(e)))?
+                    .ok_or_else(|| PutAttempt::Problem(not_found(&req.id)))?
+            } else {
+                let Some(applied) = store::update_applied_cas(
+                    &mut tx,
+                    req.org.as_str(),
+                    &req.id,
+                    base_version,
+                    effective_limit,
+                    effective_enabled,
+                    Some(&req.idempotency_key),
+                    commit_provider_state,
+                    Some(provider_info.spend_microusd),
+                )
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?
+                else {
+                    if retry_on_cas {
+                        drop(tx);
+                        return Err(PutAttempt::RetryCas);
+                    }
+                    return Err(PutAttempt::Problem(
+                        Problem::new(ProblemKind::PreconditionFailed).with_detail(format!(
+                            "budget {} changed concurrently (expected version {base_version})",
+                            req.id
+                        )),
+                    ));
+                };
+                applied
+            };
+            let view = build_view(&mut tx, &updated)
+                .await
+                .map_err(PutAttempt::Problem)?;
+            let view_json = serde_json::to_value(&view).ok();
+            store::finish_mutation_with_result(
+                &mut tx,
+                req.org.as_str(),
+                &req.id,
+                key_digest,
+                "applied",
+                if is_create {
+                    target_version
+                } else {
+                    updated.version
+                },
+                target_period_start,
+                updated.limit_microusd,
+                view_json.as_ref(),
+            )
+            .await
+            .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+            let descendants =
+                if (!effective_enabled && was_enabled) || (effective_enabled && !was_enabled) {
+                    store::list_descendants(&mut tx, req.org.as_str(), &req.id)
+                        .await
+                        .map_err(|e| PutAttempt::Problem(unavailable(e)))?
+                } else {
+                    Vec::new()
+                };
+            tx.commit()
+                .await
+                .map_err(|e| PutAttempt::Problem(unavailable(e)))?;
+            (
+                updated,
+                view,
+                descendants,
+                need_anc_refence,
+                anc_disabled_now,
+            )
+        };
+
+        // Post-commit gateway convergence (ZERO DB locks held):
+        if need_anc_refence {
+            // An ancestor disabled concurrently with our positive gateway push;
+            // immediately re-fence this child back to 0 at LiteLLM (R3 G2 New 4).
+            self.fence_users_or_fail(&req.org, &req.id, std::slice::from_ref(&updated), true)
+                .await
+                .map_err(PutAttempt::Problem)?;
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ =
+                    store::set_provider_state(&mut conn, req.org.as_str(), &req.id, "synced").await;
+            }
+        } else if !effective_enabled && was_enabled && !descendants.is_empty() {
             self.fence_users_or_fail(&req.org, &req.id, &descendants, false)
-                .await?;
-        } else if req.enabled && !was_enabled && !any_ancestor_disabled {
+                .await
+                .map_err(PutAttempt::Problem)?;
+        } else if effective_enabled && !was_enabled && !anc_disabled_now {
             self.restore_enabled_descendants(&req.org, &descendants)
                 .await;
         }
 
         Ok(view)
+    }
+
+    /// Re-syncs LiteLLM to the currently committed DB state of `(org, id)` after
+    /// a lost CAS race so a speculative gateway write from a losing request
+    /// never leaves the gateway diverged from Postgres (R3 G2).
+    async fn resync_gateway_to_committed(&self, org: &OrgName, id: &str) {
+        for _ in 0..3 {
+            let snapshot = {
+                let Ok(mut conn) = self.deps.store.engine_conn().await else {
+                    return;
+                };
+                let Ok(Some(row)) = store::get(&mut conn, org.as_str(), id).await else {
+                    return;
+                };
+                let anc_disabled = if let Some(parent_id) = row.parent_id.as_deref() {
+                    any_ancestor_disabled_in_tx(&mut conn, org.as_str(), parent_id)
+                        .await
+                        .unwrap_or(true)
+                } else {
+                    false
+                };
+                let desired = if row.enabled && !anc_disabled {
+                    row.limit_microusd
+                } else {
+                    0
+                };
+                (row.version, row.litellm_user_id, desired)
+            };
+            let _ = self
+                .deps
+                .broker
+                .model_keys()
+                .upsert_shared_user(&snapshot.1, snapshot.2)
+                .await;
+            let stable = match self.deps.store.engine_conn().await {
+                Ok(mut conn) => store::get(&mut conn, org.as_str(), id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.version == snapshot.0),
+                Err(_) => true,
+            };
+            if stable {
+                return;
+            }
+        }
     }
 
     async fn restore_enabled_descendants(&self, org: &OrgName, descendants: &[store::BudgetRow]) {
@@ -1019,153 +1320,48 @@ impl Budgets {
             "ifMatch": req.if_match,
         }));
 
-        // Serialize concurrent `fund` / `put` / `disable` calls on this budget
-        // BEFORE reading the current limit so `addMicrousd` increments never
-        // race or overwrite each other!
-        let _mut_lock = self
-            .deps
-            .store
-            .lock_budget_mutation(org.as_str(), id)
-            .await
-            .map_err(unavailable)?;
-
-        let existing = {
-            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-            // Check idempotent replay first so retrying an `addMicrousd` key
-            // does NOT recompute `current_limit + add` a second time.
-            if let Some(existing_mut) =
-                store::get_mutation(&mut conn, org.as_str(), id, &key_digest)
-                    .await
-                    .map_err(unavailable)?
-            {
-                if existing_mut.request_digest != request_digest {
-                    return Err(Problem::new(ProblemKind::Conflict)
-                        .with_detail(
-                            "Idempotency-Key was already used for a different budget mutation",
-                        )
-                        .with_extra("code", json!("idempotency_conflict")));
-                }
-                if existing_mut.state == "applied" {
-                    if let Some(saved) = existing_mut.result_json
-                        && let Ok(view) = serde_json::from_value::<BudgetView>(saved)
-                    {
-                        return Ok(view);
-                    }
-                    if let Some(row) = store::get(&mut conn, org.as_str(), id)
-                        .await
-                        .map_err(unavailable)?
-                    {
-                        return build_view(&mut conn, &row).await;
-                    }
-                }
-                if existing_mut.state == "refused" {
-                    return Err(Problem::new(ProblemKind::PreconditionFailed)
-                        .with_detail("previous mutation with this Idempotency-Key was refused"));
-                }
-                // `pending`: enforce `If-Match`, and for unguarded relative
-                // `addMicrousd` recompute `current_limit + add` if another
-                // mutation advanced `row.version` while this key was pending (R2 §2.1).
-                let row = store::get(&mut conn, org.as_str(), id)
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| not_found(id))?;
-                if let Some(expected_ver) = req.if_match
-                    && expected_ver != row.version
-                {
-                    store::finish_mutation(
-                        &mut conn,
-                        org.as_str(),
-                        id,
-                        &key_digest,
-                        "refused",
-                        row.version,
-                        row.period_start,
-                        existing_mut.limit_microusd,
-                    )
-                    .await
-                    .map_err(unavailable)?;
-                    return Err(Problem::new(ProblemKind::PreconditionFailed)
-                        .with_detail(format!(
-                            "budget {id} version mismatch: expected {expected_ver}, current {}",
-                            row.version
-                        ))
-                        .with_extra("currentVersion", json!(row.version)));
-                }
-                let recovered_limit = if let Some(add) = req.add_microusd
-                    && row.version + 1 != existing_mut.version
-                {
-                    let recomputed = row
-                        .limit_microusd
-                        .checked_add(add)
-                        .ok_or_else(|| invalid("funded limit overflows i64"))?;
-                    store::update_pending_mutation(
-                        &mut conn,
-                        org.as_str(),
-                        id,
-                        &key_digest,
-                        row.version + 1,
-                        row.period_start,
-                        recomputed,
-                    )
-                    .await
-                    .map_err(unavailable)?;
-                    recomputed
-                } else {
-                    existing_mut.limit_microusd
-                };
-                let period = BudgetPeriod::parse(&row.period).map_err(unavailable)?;
-                return self
-                    .put_locked(
-                        principal,
-                        &PutBudget {
-                            org: org.clone(),
-                            id: id.to_owned(),
-                            parent_id: row.parent_id,
-                            period,
-                            limit_microusd: recovered_limit,
-                            enabled: req.enabled.unwrap_or(row.enabled),
-                            idempotency_key: idem_key,
-                            if_none_match: false,
-                            if_match: req.if_match,
-                            if_period_start: None,
-                        },
-                        &key_digest,
-                        &request_digest,
-                    )
-                    .await;
-            }
-            store::get(&mut conn, org.as_str(), id)
+        // Optimistic CAS retry loop using ONLY short transaction-scoped locks
+        // (zero connections or locks held across LiteLLM I/O, so contended
+        // unguarded funds queue/converge cleanly instead of deadlocking or 503ing, R3 G2).
+        // `add_microusd` is evaluated INSIDE `put_once` Phase 1's locked transaction
+        // alongside `base_version`, so two concurrent top-ups can never lose an increment.
+        let put_req = PutBudget {
+            org: org.clone(),
+            id: id.to_owned(),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: req.limit_microusd.unwrap_or(0),
+            enabled: req.enabled.unwrap_or(true),
+            idempotency_key: idem_key,
+            if_none_match: false,
+            if_match: req.if_match,
+            if_period_start: None,
+        };
+        let retry_on_cas = req.if_match.is_none();
+        let jitter_seed = key_digest.as_bytes().first().copied().unwrap_or(0) as u64;
+        for attempt in 0..256usize {
+            match self
+                .put_once(
+                    principal,
+                    &put_req,
+                    &key_digest,
+                    &request_digest,
+                    Some((req.add_microusd, req.enabled)),
+                    retry_on_cas,
+                )
                 .await
-                .map_err(unavailable)?
-                .ok_or_else(|| not_found(id))?
-        };
-        let new_limit = match (req.limit_microusd, req.add_microusd) {
-            (Some(limit), None) => limit,
-            (None, Some(add)) => existing
-                .limit_microusd
-                .checked_add(add)
-                .ok_or_else(|| invalid("funded limit overflows i64"))?,
-            _ => unreachable!(),
-        };
-        let period = BudgetPeriod::parse(&existing.period).map_err(unavailable)?;
-        self.put_locked(
-            principal,
-            &PutBudget {
-                org: org.clone(),
-                id: id.to_owned(),
-                parent_id: existing.parent_id,
-                period,
-                limit_microusd: new_limit,
-                enabled: req.enabled.unwrap_or(existing.enabled),
-                idempotency_key: idem_key,
-                if_none_match: false,
-                if_match: req.if_match,
-                if_period_start: None,
-            },
-            &key_digest,
-            &request_digest,
-        )
-        .await
+            {
+                Ok(view) => return Ok(view),
+                Err(PutAttempt::Problem(p)) => return Err(p),
+                Err(PutAttempt::RetryCas) => {
+                    // Brief jittered backoff before retrying against the new version.
+                    let delay_ms = 2 + (((attempt as u64) * 5 + jitter_seed) % 17);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+        Err(Problem::new(ProblemKind::Unavailable)
+            .with_detail(format!("budget {id} fund exceeded contention retries")))
     }
 
     /// Disables a budget immediately (`POST /v1/orgs/{org}/budgets/{id}:disable`),
@@ -1178,29 +1374,43 @@ impl Budgets {
         id: &str,
     ) -> Result<BudgetView, Problem> {
         require_org_access(principal, org, true)?;
-        let _mut_lock = self
-            .deps
-            .store
-            .lock_budget_mutation(org.as_str(), id)
-            .await
-            .map_err(unavailable)?;
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let row = store::disable(&mut tx, org.as_str(), id)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| not_found(id))?;
-        store::set_provider_state(&mut tx, org.as_str(), id, "pending")
-            .await
-            .map_err(unavailable)?;
-        let descendants = store::list_descendants(&mut tx, org.as_str(), id)
-            .await
-            .map_err(unavailable)?;
-        tx.commit().await.map_err(unavailable)?;
+        let (row, descendants) = {
+            let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+            // Lock self AND all descendants in deterministic sorted order inside
+            // this single transaction so no concurrent child PUT/fund can commit
+            // without seeing `parent.enabled = false` (R3 G2 New 4).
+            let mut locked_ids: Vec<String> = Vec::new();
+            let descendants = loop {
+                let desc = store::list_descendants(&mut tx, org.as_str(), id)
+                    .await
+                    .map_err(unavailable)?;
+                let mut wanted: Vec<String> = Vec::with_capacity(1 + desc.len());
+                wanted.push(id.to_owned());
+                wanted.extend(desc.iter().map(|d| d.id.clone()));
+                wanted.sort();
+                wanted.dedup();
+                if wanted == locked_ids {
+                    break desc;
+                }
+                let _ = store::lock_sorted(&mut tx, org.as_str(), &wanted)
+                    .await
+                    .map_err(unavailable)?;
+                locked_ids = wanted;
+            };
+            let row = store::disable(&mut tx, org.as_str(), id)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| not_found(id))?;
+            store::set_provider_state(&mut tx, org.as_str(), id, "pending")
+                .await
+                .map_err(unavailable)?;
+            tx.commit().await.map_err(unavailable)?;
+            (row, descendants)
+        };
 
         // Fence LiteLLM shared users on self and every descendant concurrently
-        // (`max_budget = 0`). If ANY fence fails, mark affected rows
-        // `provider_state = "unavailable"` and return an error so callers never
-        // observe `Ok` + `synced` while paid keys remain live (R2 §2.2).
+        // (`max_budget = 0`) with ZERO DB connections held. If ANY fence fails,
+        // mark affected rows `provider_state = "unavailable"` and return 503 (R2 §2.2).
         let mut targets = Vec::with_capacity(1 + descendants.len());
         targets.push(row);
         targets.extend(descendants);
@@ -2082,6 +2292,11 @@ fn invalid(detail: impl Into<String>) -> Problem {
 
 fn not_found(id: &str) -> Problem {
     Problem::new(ProblemKind::NotFound).with_detail(format!("budget {id} not found"))
+}
+
+enum PutAttempt {
+    Problem(Problem),
+    RetryCas,
 }
 
 async fn any_ancestor_disabled_in_tx(

@@ -1576,7 +1576,7 @@ impl Sessions {
         .map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
-        let _ = self.fence_session_grants(id, &row).await;
+        let _ = fence_session_grants_for(&self.deps, id).await;
         supervise::release_closed(&self.deps, id.clone(), ended);
         Ok(view)
     }
@@ -1676,76 +1676,9 @@ impl Sessions {
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
 
-        match self.fence_session_grants(id, &row).await {
+        match fence_session_grants_for(&self.deps, id).await {
             Ok(state) => Ok(session_grant_state_view(id, state)),
             Err(_) => Ok(session_grant_state_view(id, revoking)),
-        }
-    }
-
-    async fn fence_session_grants(
-        &self,
-        id: &SessionId,
-        row: &sessions::SessionRow,
-    ) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
-        let workload = daimyo_types::workload::Workload::Session(id.clone());
-        // Hold the per-workload grant lock so live pod grant installs cannot
-        // race with revocation fencing or overwrite a revoked file (R2 §2.3).
-        let _grant_lock = self
-            .deps
-            .store
-            .lock_workload_grants(&workload)
-            .await
-            .map_err(|_| ())?;
-        // Re-read the latest session row under the lock so any handle persisted
-        // just before we acquired the lock is fenced cleanly.
-        let fresh_row = {
-            let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
-            sessions::get(&mut conn, id)
-                .await
-                .map_err(|_| ())?
-                .unwrap_or_else(|| row.clone())
-        };
-        if let Ok(mut conn) = self.deps.store.engine_conn().await {
-            let _ = self
-                .deps
-                .broker
-                .revoke_except_models(&mut conn, &workload)
-                .await;
-        }
-        let drained = if fresh_row.state.is_terminal() {
-            true
-        } else if let Some(raw_handle) = fresh_row.pod_handle.clone() {
-            let handle = daimyo_launcher::Handle(raw_handle);
-            let empty = daimyo_types::grants::GrantsFile::revoked(workload);
-            match self.deps.backend.replace_grants(&handle, &empty).await {
-                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
-                Err(error) => {
-                    tracing::warn!(%id, %error, "live session grant fence did not confirm drain yet");
-                    false
-                }
-            }
-        } else {
-            // If the session is `Hot` without a recorded handle yet, or `Cold`
-            // with a LIVE (unexpired) supervisor lease (waking), never claim
-            // `drained` prematurely (1.4). A `Cold` session whose lease has
-            // already expired (crashed replica) CAN drain cleanly (R2 §2.3).
-            let has_live_lease = fresh_row.lease_owner.is_some()
-                && fresh_row
-                    .lease_expires_at
-                    .is_some_and(|exp| exp > Utc::now());
-            fresh_row.state == SessionState::Cold && !has_live_lease
-        };
-        let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
-        if drained {
-            daimyo_store::grant_state::mark_session_drained(&mut conn, id)
-                .await
-                .map_err(|_| ())?
-                .ok_or(())
-        } else {
-            daimyo_store::grant_state::get_session(&mut conn, id)
-                .await
-                .map_err(|_| ())?
-                .ok_or(())
         }
     }
 
@@ -3616,6 +3549,104 @@ where
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("stored {what} {value:?} is invalid: {err}"))
     })
+}
+
+/// Executes broker credential revocation and live pod grant fencing for a
+/// revoking session without holding any DB connection or advisory lock across
+/// backend I/O (R3 G2). Called both inline from `Sessions::revoke_grants` and
+/// from the background reconciler for any session still in `revoking` (R3 G2 New 2).
+pub(crate) async fn fence_session_grants_for(
+    deps: &EngineDeps,
+    id: &SessionId,
+) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
+    let workload = daimyo_types::workload::Workload::Session(id.clone());
+    let (fresh_row, retiring_handle) = {
+        let mut tx = deps.store.engine_tx().await.map_err(|_| ())?;
+        let _ = daimyo_store::grant_state::get_session_for_update(&mut tx, id)
+            .await
+            .map_err(|_| ())?;
+        let row = sessions::get(&mut tx, id)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let retiring = sessions::retiring_pod(&mut tx, id).await.ok().flatten();
+        tx.commit().await.map_err(|_| ())?;
+        (row, retiring)
+    };
+    if let Ok(mut conn) = deps.store.engine_conn().await {
+        let _ = deps.broker.revoke_except_models(&mut conn, &workload).await;
+    }
+    let drained = if let Some(raw_handle) = fresh_row.pod_handle.clone().or(retiring_handle) {
+        let handle = daimyo_launcher::Handle(raw_handle);
+        let empty = daimyo_types::grants::GrantsFile::revoked(workload);
+        match deps.backend.replace_grants(&handle, &empty).await {
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
+            Err(daimyo_launcher::LaunchError::LegacyRevocationNotDrained) => {
+                if (fresh_row.state.is_terminal() || fresh_row.state == SessionState::Cold)
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    let window_elapsed = match deps.store.engine_conn().await {
+                        Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|gs| gs.revoked_at)
+                            .is_some_and(|at| Utc::now() - at >= chrono::Duration::seconds(60)),
+                        Err(_) => false,
+                    };
+                    if !window_elapsed {
+                        tracing::info!(
+                            %id,
+                            "legacy sidecar revoked without --wait-drain; staying revoking until pod teardown or push drain window"
+                        );
+                    }
+                    window_elapsed
+                }
+            }
+            Err(error) => {
+                if (fresh_row.state.is_terminal() || fresh_row.state == SessionState::Cold)
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    tracing::warn!(%id, %error, "live session grant fence did not confirm drain yet");
+                    false
+                }
+            }
+        }
+    } else if fresh_row.state.is_terminal() {
+        true
+    } else {
+        // If the session is `Hot` without a recorded handle yet, or `Cold`
+        // with a LIVE (unexpired) supervisor lease (waking), never claim
+        // `drained` prematurely (1.4). A `Cold` session whose lease has
+        // already expired (crashed replica) CAN drain cleanly (R2 §2.3).
+        let has_live_lease = fresh_row.lease_owner.is_some()
+            && fresh_row
+                .lease_expires_at
+                .is_some_and(|exp| exp > Utc::now());
+        fresh_row.state == SessionState::Cold && !has_live_lease
+    };
+    let mut conn = deps.store.engine_conn().await.map_err(|_| ())?;
+    if drained {
+        daimyo_store::grant_state::mark_session_drained(&mut conn, id)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())
+    } else {
+        daimyo_store::grant_state::get_session(&mut conn, id)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())
+    }
 }
 
 fn unavailable(err: impl std::fmt::Display) -> Problem {

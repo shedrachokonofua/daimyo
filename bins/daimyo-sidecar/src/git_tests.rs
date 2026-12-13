@@ -1229,3 +1229,151 @@ async fn stalled_push_across_live_revocation_is_refused_before_forwarding() {
     );
     upstream_task.abort();
 }
+
+/// R3 G2: a `git-receive-pack` push that stalls INSIDE THE PACKFILE (after the
+/// command block has been validated and forwarding began) across live revocation
+/// MUST abort mid-stream so upstream NEVER receives a complete push — for BOTH
+/// scoped AND unscoped Git write grants!
+#[tokio::test]
+async fn stalled_packfile_across_live_revocation_aborts_scoped_and_unscoped_pushes() {
+    let _server = SERVER.lock().await;
+
+    for (label, refs) in [
+        (
+            "scoped",
+            Some(vec!["refs/heads/cicada/pack-stall".to_owned()]),
+        ),
+        ("unscoped", None),
+    ] {
+        let scratch = TempDir::new(&format!("packfile-revoke-{label}"));
+        let completed_pushes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let received_first_chunk = Arc::new(tokio::sync::Notify::new());
+        let completed_srv = Arc::clone(&completed_pushes);
+        let first_chunk_srv = Arc::clone(&received_first_chunk);
+
+        let app = axum::Router::new().route(
+            "/seven30/routefit.git/git-receive-pack",
+            axum::routing::post(move |req: axum::extract::Request| {
+                let completed = Arc::clone(&completed_srv);
+                let first_chunk = Arc::clone(&first_chunk_srv);
+                async move {
+                    use http_body_util::BodyExt;
+                    let mut body = req.into_body();
+                    let mut saw_any = false;
+                    while let Some(frame_res) = body.frame().await {
+                        match frame_res {
+                            Ok(frame) => {
+                                if frame.data_ref().is_some_and(|d| !d.is_empty()) && !saw_any {
+                                    saw_any = true;
+                                    first_chunk.notify_one();
+                                }
+                            }
+                            Err(_) => {
+                                return (StatusCode::BAD_REQUEST, "aborted");
+                            }
+                        }
+                    }
+                    completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (StatusCode::OK, "0000")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mounted_path = scratch.0.join("mounted-grants.json");
+        let live_dir = scratch.0.join("live");
+        let live_path = live_dir.join("grants.json");
+        let workload =
+            daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FB1".parse().unwrap());
+        let initial = GrantsFile::new(
+            workload.clone(),
+            vec![IssuedGrant::Git {
+                name: "repo".into(),
+                upstream: format!("http://{addr}").parse().unwrap(),
+                repo: "seven30/routefit".into(),
+                access: GitAccess::Write,
+                token: SecretString::new(GIT_TOKEN),
+                refs,
+                expected_old_sha: None,
+                fast_forward_only: false,
+            }],
+        );
+        let initial_bytes = serde_json::to_vec(&initial).unwrap();
+        std::fs::write(&mounted_path, &initial_bytes).unwrap();
+        let mut config = SidecarConfig::from_grants_at(mounted_path.clone(), initial).unwrap();
+        config.live_path = Some(live_path);
+        let _sidecar = start_sidecar_config(config).await;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+        let line = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/cicada/pack-stall\0report-status\n";
+        let mut cmd_and_pack_head = format!("{:04x}", line.len() + 4).into_bytes();
+        cmd_and_pack_head.extend_from_slice(line.as_bytes());
+        cmd_and_pack_head.extend_from_slice(b"0000PACK\x00\x00\x00\x02");
+
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let client = reqwest::Client::new();
+        let req_fut = tokio::spawn(async move {
+            client
+                .post(format!(
+                    "http://127.0.0.1:{}/seven30/routefit.git/git-receive-pack",
+                    ports::GIT
+                ))
+                .body(reqwest::Body::wrap_stream(body_stream))
+                .send()
+                .await
+        });
+
+        tx.send(Ok(bytes::Bytes::from(cmd_and_pack_head)))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), received_first_chunk.notified())
+            .await
+            .expect("upstream received command block + packfile head");
+
+        // Revoke grants live WHILE the client is stalled inside the packfile!
+        let revoked = GrantsFile::revoked(workload);
+        let revoked_bytes = serde_json::to_vec(&revoked).unwrap();
+        let expected_sha = crate::install_grants::sha256_hex(&initial_bytes);
+        crate::install_grants::install(&revoked_bytes, &expected_sha, &mounted_path, &live_dir)
+            .expect("install revoked grants");
+
+        // Verify one-way revocation latch: attempting to install non-revoked
+        // grants over the revoked file MUST be refused!
+        let revoked_sha = crate::install_grants::sha256_hex(&revoked_bytes);
+        assert!(
+            crate::install_grants::install(&initial_bytes, &revoked_sha, &mounted_path, &live_dir)
+                .is_err(),
+            "sidecar install-grants must refuse overwriting a revoked grants file"
+        );
+
+        let _ = tx
+            .send(Ok(bytes::Bytes::from_static(b"pack-body-tail")))
+            .await;
+        drop(tx);
+
+        let res = tokio::time::timeout(Duration::from_secs(5), req_fut)
+            .await
+            .expect("request finished")
+            .unwrap();
+        if let Ok(resp) = res {
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::FORBIDDEN,
+                "{label} packfile stall across revocation must return 403, got {}",
+                resp.status()
+            );
+        }
+        assert_eq!(
+            completed_pushes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{label} packfile stalled across live revocation must NEVER complete at upstream"
+        );
+        upstream_task.abort();
+    }
+}

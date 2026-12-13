@@ -7993,6 +7993,7 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
         pause_on_start: bool,
         fail_teardown: bool,
         last_handle: Arc<std::sync::Mutex<Option<daimyo_launcher::Handle>>>,
+        last_installed_grants: Arc<std::sync::Mutex<Option<daimyo_types::grants::GrantsFile>>>,
     }
 
     #[async_trait::async_trait]
@@ -8057,6 +8058,7 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
                     "injected replace_grants failure".into(),
                 ));
             }
+            *self.last_installed_grants.lock().unwrap() = Some(grants.clone());
             self.inner.replace_grants(handle, grants).await
         }
         async fn sidecar_supports_scoped_git(
@@ -8197,6 +8199,7 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
     let entered_cap = Arc::new(tokio::sync::Notify::new());
     let release_cap = Arc::new(tokio::sync::Notify::new());
     let last_handle1 = Arc::new(std::sync::Mutex::new(None));
+    let last_grants1 = Arc::new(std::sync::Mutex::new(None));
     let backend1 = Arc::new(InterleavingBackend {
         inner: inner1.clone(),
         entered_capability_check: entered_cap.clone(),
@@ -8206,6 +8209,7 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
         pause_on_start: false,
         fail_teardown: false,
         last_handle: last_handle1.clone(),
+        last_installed_grants: last_grants1.clone(),
     });
     let deps1 = make_deps(backend1);
     let adm1 = Admission::new(deps1.clone());
@@ -8222,7 +8226,9 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
         .await
         .expect("supervisor reached scoped-git capability check");
 
-    // Fire `:revoke-grants` concurrently while supervisor holds the grant lock!
+    // Fire `:revoke-grants` concurrently while supervisor is between post-start
+    // check and `replace_grants(full_grants)`! With transaction-scoped row locks,
+    // `:revoke-grants` commits `revoking` immediately (never blocking on slow I/O).
     let adm1_rev = Admission::new(deps1.clone());
     let p_rev = principal.clone();
     let tid1 = created1.id.clone();
@@ -8241,23 +8247,41 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
             .await
     });
 
-    // Give `:revoke-grants` time to queue behind the per-workload grant lock,
-    // then let the supervisor finish `replace_grants(full_grants)` + persist handle.
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    release_cap.notify_one();
-
-    let revoked1 = tokio::time::timeout(Duration::from_secs(10), revoke_fut)
+    let _revoked1 = tokio::time::timeout(Duration::from_secs(10), revoke_fut)
         .await
-        .expect("revoke_grants completed")
+        .expect("revoke_grants completed without blocking on I/O")
         .unwrap()
         .expect("revoke_grants succeeded");
-    assert_eq!(
-        revoked1.state,
-        daimyo_store::grant_state::GrantDrainState::Drained,
-        "revoke_grants serialized behind grant lock must see persisted handle and drain"
-    );
-    let handle1 = last_handle1.lock().unwrap().clone().expect("pod started");
-    let final_grants = inner1.read_grants(&handle1).await.expect("read pod grants");
+
+    // Release supervisor -> installs `full_grants`, hits `persist_handle_if_not_revoked`
+    // (`FOR UPDATE`), sees `grant_revoked_epoch IS NOT NULL`, and IMMEDIATELY
+    // re-fences to `revoked`, tears down the pod, and marks `Drained`!
+    release_cap.notify_one();
+
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let gs = adm1
+            .grant_state(&principal, &created1.id, None)
+            .await
+            .unwrap();
+        let view = adm1.get(&principal, &created1.id).await.unwrap();
+        if gs.state == daimyo_store::grant_state::GrantDrainState::Drained
+            && view.state.is_terminal()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline1,
+            "interleaving race did not converge to Drained + terminal: gs={gs:?} state={:?}",
+            view.state
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let final_grants = last_grants1
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("replace_grants observed");
     assert!(
         final_grants.revoked && final_grants.grants.is_empty(),
         "pod must NEVER retain full_grants after concurrent revocation: {final_grants:?}"
@@ -8279,6 +8303,7 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
         pause_on_start: true,
         fail_teardown: true,
         last_handle: last_handle2.clone(),
+        last_installed_grants: Arc::new(std::sync::Mutex::new(None)),
     });
     let deps2 = make_deps(backend2);
     let adm2 = Admission::new(deps2.clone());
@@ -8337,4 +8362,568 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
     );
     shutdown2.cancel();
     let _ = engine2.await;
+}
+
+/// R3 New 1: revoking a running pod with a pre-deploy (legacy) sidecar installs
+/// the revoked grants file via the 2-arg fallback (blocking new requests) but
+/// MUST NOT report `Drained` immediately — it stays `Revoking` until pod
+/// teardown (`PodVanished`) or until the bounded push drain window elapses.
+#[tokio::test]
+async fn revocation_on_legacy_sidecar_stays_revoking_until_push_window_or_teardown() {
+    let harness = Harness::new(None).await;
+    let principal = harness.principal();
+    let legacy_backend = Arc::new(daimyo_launcher::FakeBackend::new().with_legacy_sidecar());
+    let base_deps = harness.deps(Duration::from_secs(30));
+    let legacy_deps = Arc::new(daimyo_engine::EngineDeps {
+        store: base_deps.store.clone(),
+        live: None,
+        backend: legacy_backend.clone(),
+        broker: base_deps.broker.clone(),
+        archive: None,
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: base_deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let adm = Admission::new(legacy_deps.clone());
+    let mut req = harness.request(AGENT, json!({"n": 1}));
+    req.idempotency_key = "r3-legacy-revoke-1".into();
+    let created = adm.create_task(&principal, &req).await.unwrap();
+
+    // Register a live running handle directly on the legacy FakeBackend.
+    let workload = daimyo_types::workload::Workload::Task(created.id.clone());
+    let spec = daimyo_launcher::LaunchSpec {
+        runtime: daimyo_launcher::Runtime::Pod,
+        target: daimyo_launcher::LaunchTarget {
+            workload: workload.clone(),
+            org: harness.org.clone(),
+            project: harness.project.clone(),
+            agent: AgentName::new(AGENT).unwrap(),
+        },
+        image: "registry.example/a@sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+        resources: daimyo_types::crd::Resources {
+            cpu: "500m".into(),
+            memory: "512Mi".into(),
+            workspace: "1Gi".into(),
+            requests: None,
+        },
+        env: Default::default(),
+        grants: daimyo_types::grants::GrantsFile::new(workload, Vec::new()),
+        config_bundle: json!({}),
+        deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
+        sidecar_image: "daimyo-sidecar:legacy".into(),
+        namespace: "daimyo-tasks-seven30".into(),
+        restore: None,
+        journal_restore: None,
+        files: None,
+        memory_fetch: None,
+        workspace_readonly_in_sidecar: false,
+        mounts: Vec::new(),
+        workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
+        cache_affinity: None,
+    };
+    let (handle, _) = legacy_backend.start(&spec).await.unwrap();
+    {
+        let mut conn = harness.store.engine_conn().await.unwrap();
+        sqlx::query("UPDATE tasks SET state = 'running', backend_handle = $2 WHERE id = $1")
+            .bind(created.id.as_str())
+            .bind(&handle.0)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+
+    // First revoke installs revoked grants on legacy sidecar, but MUST stay `Revoking`.
+    let rev = adm
+        .revoke_grants(
+            &principal,
+            &created.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: created.effective_grant_digest.clone(),
+            },
+            None,
+        )
+        .await
+        .expect("revoke on legacy sidecar");
+    assert_eq!(
+        rev.state,
+        daimyo_store::grant_state::GrantDrainState::Revoking,
+        "legacy 2-arg fallback must NOT report Drained before push window or teardown"
+    );
+    let installed = legacy_backend.read_grants(&handle).await.unwrap();
+    assert!(
+        installed.revoked && installed.grants.is_empty(),
+        "revoked grants file must still be installed on legacy sidecar"
+    );
+
+    // Once the bounded push drain window (60s) has elapsed since `revoked_at`,
+    // re-fencing confirms drained cleanly.
+    {
+        let mut conn = harness.store.engine_conn().await.unwrap();
+        sqlx::query(
+            "UPDATE tasks SET grant_revoked_at = now() - interval '90 seconds' WHERE id = $1",
+        )
+        .bind(created.id.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    let after_window = adm
+        .revoke_grants(
+            &principal,
+            &created.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: created.effective_grant_digest.clone(),
+            },
+            None,
+        )
+        .await
+        .expect("revoke after bounded push window");
+    assert_eq!(
+        after_window.state,
+        daimyo_store::grant_state::GrantDrainState::Drained,
+        "legacy sidecar must report Drained once the bounded push window elapses"
+    );
+}
+
+/// R3 G2 (New 1, New 2, per-turn/refresh vs revocation, real fork/import/swarm sessions):
+/// 1) 12 concurrent slow `replace_grants` / revocation fence checks on the
+///    10-connection engine pool NEVER deadlock.
+/// 2) One-way revocation latch prevents any per-turn install or policy refresh
+///    from overwriting a revoked pod's grants file.
+/// 3) When initial `revoke_grants` hits a transient `replace_grants` error,
+///    the background reconciler (`reconcile_revoking_workloads`) automatically
+///    retries and converges the workload to `Drained`.
+/// 4) Real forked, imported, and swarm member sessions (without manually nulling
+///    SQL) resolve their effective digest and revoke cleanly instead of 409!
+#[tokio::test]
+async fn revocation_reconciler_one_way_latch_no_pool_deadlock_and_real_fork_import_swarm() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FlakySlowBackend {
+        inner: Arc<daimyo_launcher::FakeBackend>,
+        fail_replace: Arc<AtomicBool>,
+        delay_ms: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl daimyo_launcher::Backend for FlakySlowBackend {
+        async fn start(
+            &self,
+            spec: &daimyo_launcher::LaunchSpec,
+        ) -> Result<(daimyo_launcher::Handle, Url), daimyo_launcher::LaunchError> {
+            self.inner.start(spec).await
+        }
+        async fn locate(
+            &self,
+            handle: &daimyo_launcher::Handle,
+        ) -> Result<Option<Url>, daimyo_launcher::LaunchError> {
+            self.inner.locate(handle).await
+        }
+        async fn exec_in_sidecar(
+            &self,
+            handle: &daimyo_launcher::Handle,
+            args: &[String],
+            timeout: Duration,
+        ) -> Result<std::process::Output, daimyo_launcher::LaunchError> {
+            self.inner.exec_in_sidecar(handle, args, timeout).await
+        }
+        async fn finish(
+            &self,
+            handle: &daimyo_launcher::Handle,
+        ) -> Result<(), daimyo_launcher::LaunchError> {
+            self.inner.finish(handle).await
+        }
+        async fn read_grants(
+            &self,
+            handle: &daimyo_launcher::Handle,
+        ) -> Result<daimyo_types::grants::GrantsFile, daimyo_launcher::LaunchError> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            self.inner.read_grants(handle).await
+        }
+        async fn replace_grants(
+            &self,
+            handle: &daimyo_launcher::Handle,
+            grants: &daimyo_types::grants::GrantsFile,
+        ) -> Result<(), daimyo_launcher::LaunchError> {
+            if self.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            if self.fail_replace.load(Ordering::SeqCst) {
+                return Err(daimyo_launcher::LaunchError::Handle(
+                    "transient replace_grants failure".into(),
+                ));
+            }
+            self.inner.replace_grants(handle, grants).await
+        }
+    }
+
+    let harness = Harness::new(Some(32)).await;
+    let principal = harness.principal();
+
+    // Enable sessions on AGENT so we can fork, import, and create swarm members.
+    {
+        let mut conn = harness.store.engine_conn().await.unwrap();
+        let agent_spec = serde_json::to_value(daimyo_types::crd::AgentSpec {
+            trust: Default::default(),
+            project: harness.project.clone(),
+            description: None,
+            contract: "v1".into(),
+            image: Some("registry.example/a@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned()),
+            harness: None,
+            resources: daimyo_types::crd::Resources {
+                cpu: "500m".to_owned(),
+                memory: "512Mi".to_owned(),
+                workspace: "1Gi".to_owned(),
+                requests: None,
+            },
+            operations: Vec::new(),
+            config: None,
+            grants: Vec::new(),
+            calls: Vec::new(),
+            sandboxes: Vec::new(),
+            triggers: Vec::new(),
+            sessions: Some(daimyo_types::crd::SessionsSpec {
+                enabled: true,
+                idle_ttl: None,
+                max_lifetime: None,
+                background_jobs: false,
+                budget_usd: None,
+            }),
+            memory: Vec::new(),
+            mounts: Vec::new(),
+            durability: None,
+            endpoints: Default::default(),
+            schedules: Vec::new(),
+            git: None,
+        })
+        .unwrap();
+        sqlx::query("UPDATE agents SET spec = $1 WHERE org_id = $2 AND name = $3")
+            .bind(&agent_spec)
+            .bind(harness.org.as_str())
+            .bind(AGENT)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+
+    let inner = Arc::new(daimyo_launcher::FakeBackend::new());
+    let fail_replace = Arc::new(AtomicBool::new(true));
+    let flaky = Arc::new(FlakySlowBackend {
+        inner: inner.clone(),
+        fail_replace: fail_replace.clone(),
+        delay_ms: 40,
+    });
+    let base_deps = harness.deps(Duration::from_secs(30));
+    let deps = Arc::new(daimyo_engine::EngineDeps {
+        store: base_deps.store.clone(),
+        live: None,
+        backend: flaky.clone(),
+        broker: base_deps.broker.clone(),
+        archive: None,
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: base_deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+    });
+    let adm = Admission::new(deps.clone());
+
+    // 1. Test transient fence failure + background reconciler recovery (New 2)
+    //    AND 12 concurrent fence calls on the 10-connection pool (New 1)!
+    let mut created_ids = Vec::new();
+    let mut handles = Vec::new();
+    for i in 0..12 {
+        let mut req = harness.request(AGENT, json!({"n": i}));
+        req.idempotency_key = format!("r3-pool-noconflict-{i}");
+        let t = adm.create_task(&principal, &req).await.unwrap();
+        let wl = daimyo_types::workload::Workload::Task(t.id.clone());
+        let spec = daimyo_launcher::LaunchSpec {
+            runtime: daimyo_launcher::Runtime::Pod,
+            target: daimyo_launcher::LaunchTarget {
+                workload: wl.clone(),
+                org: harness.org.clone(),
+                project: harness.project.clone(),
+                agent: AgentName::new(AGENT).unwrap(),
+            },
+            image: "registry.example/a@sha256:1111111111111111111111111111111111111111111111111111111111111111".into(),
+            resources: daimyo_types::crd::Resources {
+                cpu: "500m".into(),
+                memory: "512Mi".into(),
+                workspace: "1Gi".into(),
+                requests: None,
+            },
+            env: Default::default(),
+            grants: daimyo_types::grants::GrantsFile::new(wl, Vec::new()),
+            config_bundle: json!({}),
+            deadline: chrono::Utc::now() + chrono::Duration::minutes(5),
+            sidecar_image: "daimyo-sidecar:test".into(),
+            namespace: "daimyo-tasks-seven30".into(),
+            restore: None,
+            journal_restore: None,
+            files: None,
+            memory_fetch: None,
+            workspace_readonly_in_sidecar: false,
+            mounts: Vec::new(),
+            workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
+            cache_affinity: None,
+        };
+        let (handle, _) = inner.start(&spec).await.unwrap();
+        let mut conn = harness.store.engine_conn().await.unwrap();
+        sqlx::query("UPDATE tasks SET state = 'running', backend_handle = $2 WHERE id = $1")
+            .bind(t.id.as_str())
+            .bind(&handle.0)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        created_ids.push((t.id, t.effective_grant_digest));
+        handles.push(handle);
+    }
+
+    // Fire 12 concurrent `revoke_grants` while `fail_replace = true` and `delay_ms = 40`:
+    // ALL 12 must complete cleanly with zero 10-connection pool deadlock, returning `Revoking`.
+    let mut set = tokio::task::JoinSet::new();
+    for (tid, digest) in &created_ids {
+        let adm = Admission::new(deps.clone());
+        let p = principal.clone();
+        let tid = tid.clone();
+        let digest = digest.clone();
+        set.spawn(async move {
+            adm.revoke_grants(
+                &p,
+                &tid,
+                &daimyo_engine::RevokeGrants {
+                    epoch: Some(1),
+                    effective_digest: digest,
+                },
+                None,
+            )
+            .await
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        let gs = res
+            .unwrap()
+            .expect("concurrent revoke must not deadlock pool");
+        assert_eq!(
+            gs.state,
+            daimyo_store::grant_state::GrantDrainState::Revoking
+        );
+    }
+
+    // Clear transient failure and start Engine -> background reconciler MUST
+    // retry and converge all 12 `revoking` tasks to `Drained`!
+    fail_replace.store(false, Ordering::SeqCst);
+    let shutdown = CancellationToken::new();
+    let engine = tokio::spawn(Engine::new(deps.clone()).run(shutdown.clone()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut all_drained = true;
+        for (tid, _) in &created_ids {
+            let gs = adm.grant_state(&principal, tid, None).await.unwrap();
+            if gs.state != daimyo_store::grant_state::GrantDrainState::Drained {
+                all_drained = false;
+                break;
+            }
+        }
+        if all_drained {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background reconciler did not drain pending revoking tasks"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown.cancel();
+    let _ = engine.await;
+
+    // 2. One-way latch: a stale non-revoked per-turn/policy `replace_grants`
+    //    cannot overwrite a revoked pod's grants file!
+    let stale_non_revoked = daimyo_types::grants::GrantsFile::new(
+        daimyo_types::workload::Workload::Task(created_ids[0].0.clone()),
+        Vec::new(),
+    );
+    assert!(
+        inner
+            .replace_grants(&handles[0], &stale_non_revoked)
+            .await
+            .is_err(),
+        "one-way revocation latch must refuse overwriting revoked grants"
+    );
+    let pod0_grants = inner.read_grants(&handles[0]).await.unwrap();
+    assert!(pod0_grants.revoked);
+
+    // 3. Real fork, real import, and real swarm member sessions revoke cleanly
+    //    without 409 (and without manually nulling digest in SQL)!
+    let sessions = daimyo_engine::session::Sessions::new(deps.clone());
+
+    // 3a. Real imported session (`Sessions::import`, open `cold` with 1 turn so it can be forked)
+    let now = chrono::Utc::now();
+    let imported = sessions
+        .import(
+            &principal,
+            &daimyo_engine::session::ImportSessions {
+                org: harness.org.clone(),
+                project: harness.project.clone(),
+                agent: AgentName::new(AGENT).unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                sessions: vec![daimyo_engine::session::ImportSession {
+                    created_at: now - chrono::Duration::minutes(5),
+                    ended_at: None,
+                    turns: vec![daimyo_engine::session::ImportTurn {
+                        at: now - chrono::Duration::minutes(3),
+                        prompt: "hi".into(),
+                        reply: "hello".into(),
+                    }],
+                }],
+                memory: Vec::new(),
+            },
+        )
+        .await
+        .expect("import session");
+    let imported_id = &imported[0].id;
+
+    // 3b. Real forked session (`Sessions::fork`) from a real parent session with 1 turn
+    let parent = sessions
+        .create(
+            &principal,
+            &daimyo_engine::session::CreateSession {
+                org: harness.org.clone(),
+                project: harness.project.clone(),
+                agent: AgentName::new(AGENT).unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: Some(json!({"msg": "turn 1"})),
+                outcome: None,
+                idempotency_key: "r3-real-parent".into(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: None,
+                on_closed: Default::default(),
+                expected_revision: None,
+                grant_scope: None,
+                accounting: None,
+            },
+        )
+        .await
+        .expect("create parent session with turn 1");
+    let forked = sessions
+        .fork(
+            &principal,
+            &parent.id,
+            &daimyo_engine::session::ForkSession {
+                at_turn: Some(1),
+                message: None,
+                idempotency_key: "r3-real-fork".into(),
+            },
+        )
+        .await
+        .expect("fork session");
+    let fork_gs = sessions
+        .grant_state(&principal, &forked.id)
+        .await
+        .expect("fork grant_state");
+    let fork_revoked = sessions
+        .revoke_grants(
+            &principal,
+            &forked.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(fork_gs.epoch),
+                effective_digest: fork_gs.effective_digest.clone(),
+            },
+        )
+        .await
+        .expect("real forked session must revoke cleanly, not 409");
+    assert_eq!(
+        fork_revoked.state,
+        daimyo_store::grant_state::GrantDrainState::Drained
+    );
+
+    let imp_gs = sessions
+        .grant_state(&principal, imported_id)
+        .await
+        .expect("import grant_state");
+    let imp_revoked = sessions
+        .revoke_grants(
+            &principal,
+            imported_id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(imp_gs.epoch),
+                effective_digest: imp_gs.effective_digest.clone(),
+            },
+        )
+        .await
+        .expect("real imported session must revoke cleanly, not 409");
+    assert_eq!(
+        imp_revoked.state,
+        daimyo_store::grant_state::GrantDrainState::Drained
+    );
+
+    // 3c. Real swarm member session (`Swarms::create`)
+    let swarms = daimyo_engine::swarm::Swarms::new(deps.clone());
+    let created_swarm = swarms
+        .create(
+            &principal,
+            &daimyo_engine::swarm::CreateSwarm {
+                org: harness.org.clone(),
+                project: harness.project.clone(),
+                ttl: Some(Duration::from_secs(3600)),
+                budget_usd: None,
+                accounting: None,
+                member_turn_budget_usd: None,
+                max_hops: None,
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![daimyo_engine::swarm::CreateSwarmMember {
+                    alias: Some("worker".into()),
+                    agent: AgentName::new(AGENT).unwrap(),
+                    operation: OperationName::new("say").unwrap(),
+                    endpoint: None,
+                    idle_ttl: None,
+                    memory: Vec::new(),
+                    declared_memory: Vec::new(),
+                    warm: false,
+                    reply_to: None,
+                    turn_budget_usd: None,
+                    idempotency_key: None,
+                }],
+                idempotency_key: "r3-real-swarm".into(),
+                key: None,
+                on_closed: Default::default(),
+            },
+        )
+        .await
+        .expect("create swarm with member");
+    let member_sid = &created_swarm.members[0].session_id;
+    let sw_gs = sessions
+        .grant_state(&principal, member_sid)
+        .await
+        .expect("swarm member grant_state");
+    let sw_revoked = sessions
+        .revoke_grants(
+            &principal,
+            member_sid,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(sw_gs.epoch),
+                effective_digest: sw_gs.effective_digest.clone(),
+            },
+        )
+        .await
+        .expect("real swarm member session must revoke cleanly, not 409");
+    assert_eq!(
+        sw_revoked.state,
+        daimyo_store::grant_state::GrantDrainState::Drained
+    );
 }

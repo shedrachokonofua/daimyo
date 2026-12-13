@@ -387,10 +387,18 @@ impl Backend for FakeBackend {
                 "sidecar does not advertise scoped-git-writes".to_owned(),
             ));
         }
-        self.grants
-            .lock()
-            .expect("fake backend lock")
-            .insert(task, grants.clone());
+        {
+            let mut guard = self.grants.lock().expect("fake backend lock");
+            if guard.get(&task).is_some_and(|existing| existing.revoked) && !grants.revoked {
+                return Err(LaunchError::Handle(
+                    "refusing to overwrite revoked grants with non-revoked grants".to_owned(),
+                ));
+            }
+            guard.insert(task, grants.clone());
+        }
+        if self.legacy_sidecar && (grants.revoked || grants.grants.is_empty()) {
+            return Err(LaunchError::LegacyRevocationNotDrained);
+        }
         Ok(())
     }
 

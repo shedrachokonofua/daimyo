@@ -1545,6 +1545,14 @@ async fn finish_backend(deps: &Arc<EngineDeps>, row: &TaskRow) {
         warn!(task_id = %task, error = %err, "backend handle could not be cleared");
         return;
     }
+    if daimyo_store::grant_state::get_task(&mut tx, &task)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|gs| gs.grant_revoked_epoch.is_some())
+    {
+        let _ = daimyo_store::grant_state::mark_task_drained(&mut tx, &task).await;
+    }
     if let Err(err) = tx.commit().await {
         warn!(task_id = %task, error = %err, "backend handle clear did not commit");
     }

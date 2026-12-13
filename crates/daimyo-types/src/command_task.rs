@@ -84,6 +84,9 @@ pub struct CommandTaskSpec {
     /// Admitted model-free grants frozen at admission.
     #[serde(default)]
     pub grants: Vec<GrantSpec>,
+    /// Caller group claims captured at admission for launch-time Cedar re-authorization (R2 §2.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principal_groups: Vec<String>,
 }
 
 /// Captured execution outcome persisted onto `tasks.result` when a command task

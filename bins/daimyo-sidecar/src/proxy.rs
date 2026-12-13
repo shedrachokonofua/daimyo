@@ -47,31 +47,82 @@ pub type BufferedClient = Client<Connector, Full<Bytes>>;
 /// (used for scoped `git-receive-pack` pushes without buffering the packfile).
 pub type PrefixedClient = Client<Connector, PrefixedBody>;
 
-/// Streaming request body yielding a validated prefix chunk followed by the rest of `Incoming`.
+/// Streaming request body yielding a validated prefix chunk followed by the rest
+/// of `Incoming`, re-checking live Git write grants on every frame so a push
+/// that stalls mid-packfile across live revocation aborts immediately (R3 G2).
 pub struct PrefixedBody {
     prefix: Option<Bytes>,
     rest: Incoming,
+    grants_watch: Option<Arc<crate::grants::GrantsWatch>>,
+    target: String,
+    revoked_abort: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl PrefixedBody {
-    fn new(prefix: Bytes, rest: Incoming) -> Self {
+    fn new(
+        prefix: Bytes,
+        rest: Incoming,
+        grants_watch: Option<Arc<crate::grants::GrantsWatch>>,
+        target: String,
+        revoked_abort: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
         let prefix = (!prefix.is_empty()).then_some(prefix);
-        Self { prefix, rest }
+        Self {
+            prefix,
+            rest,
+            grants_watch,
+            target,
+            revoked_abort,
+        }
+    }
+
+    fn check_active(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !git_write_grant_still_active(self.grants_watch.as_ref(), &self.target, None) {
+            self.revoked_abort.store(true, Ordering::SeqCst);
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "git grant revoked mid-push",
+            )));
+        }
+        Ok(())
     }
 }
 
 impl Body for PrefixedBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         if let Some(chunk) = self.prefix.take() {
+            if let Err(err) = self.check_active() {
+                return std::task::Poll::Ready(Some(Err(err)));
+            }
             return std::task::Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
-        std::pin::Pin::new(&mut self.rest).poll_frame(cx)
+        match std::pin::Pin::new(&mut self.rest).poll_frame(cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Err(err) = self.check_active() {
+                    return std::task::Poll::Ready(Some(Err(err)));
+                }
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                std::task::Poll::Ready(Some(Err(Box::new(err))))
+            }
+            std::task::Poll::Ready(None) => {
+                // One final check at EOF before hyper terminates the chunked
+                // stream so a push that stalled right before the final 0-chunk
+                // cannot complete after revocation (R3 G2).
+                if let Err(err) = self.check_active() {
+                    return std::task::Poll::Ready(Some(Err(err)));
+                }
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 
     fn is_end_stream(&self) -> bool {
@@ -522,14 +573,15 @@ pub async fn forward(
                 "git grant revoked before push could be forwarded",
             );
         }
-        return forward_plain_with_guard(
+        return forward_unscoped_git_receive_pack(
             route,
             target,
-            &clients.streaming,
+            &clients.git_streaming,
             upstream_uri,
             request,
             method,
-            Some(guard),
+            grants_watch,
+            guard,
             started,
         )
         .await;
@@ -727,7 +779,17 @@ async fn forward_scoped_git_receive_pack(
     parts.headers.remove(X_API_KEY);
     parts.headers.remove(header::HOST);
     route.credential.apply(&mut parts.headers);
-    let mut upstream = Request::from_parts(parts, PrefixedBody::new(Bytes::from(prefix), body));
+    let revoked_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut upstream = Request::from_parts(
+        parts,
+        PrefixedBody::new(
+            Bytes::from(prefix),
+            body,
+            grants_watch.cloned(),
+            target.to_owned(),
+            Arc::clone(&revoked_abort),
+        ),
+    );
     *upstream.uri_mut() = upstream_uri;
 
     match client.request(upstream).await {
@@ -738,8 +800,71 @@ async fn forward_scoped_git_receive_pack(
             response.map(move |body| ProxyBody::upstream_with_guard(body, guard))
         }
         Err(error) => {
+            if revoked_abort.load(Ordering::SeqCst) {
+                tracing::warn!(%target, "aborted in-flight git-receive-pack push: grant revoked mid-packfile");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "git grant revoked while streaming push",
+                );
+            }
             record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
             tracing::debug!(error = %error, "upstream git-receive-pack request failed");
+            problem(StatusCode::BAD_GATEWAY, "bad gateway")
+        }
+    }
+}
+
+/// Streams an unscoped `git-receive-pack` push through [`PrefixedBody`] so
+/// live revocation during a stalled packfile aborts the upstream stream (R3 G2).
+#[allow(clippy::too_many_arguments)]
+async fn forward_unscoped_git_receive_pack(
+    route: &ProxyRoute,
+    target: &str,
+    client: &PrefixedClient,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
+    guard: GitWriteGuard,
+    started: Instant,
+) -> Response<ProxyBody> {
+    let (mut parts, body) = request.into_parts();
+    parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(X_API_KEY);
+    parts.headers.remove(header::HOST);
+    route.credential.apply(&mut parts.headers);
+    let revoked_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut upstream = Request::from_parts(
+        parts,
+        PrefixedBody::new(
+            Bytes::new(),
+            body,
+            grants_watch.cloned(),
+            target.to_owned(),
+            Arc::clone(&revoked_abort),
+        ),
+    );
+    *upstream.uri_mut() = upstream_uri;
+
+    match client.request(upstream).await {
+        Ok(response) => {
+            let status = response.status();
+            let resp_bytes = response.body().size_hint().lower();
+            record(&method, target, status, resp_bytes, started);
+            response.map(move |body| ProxyBody::upstream_with_guard(body, guard))
+        }
+        Err(error) => {
+            if revoked_abort.load(Ordering::SeqCst) {
+                tracing::warn!(%target, "aborted unscoped git-receive-pack push: grant revoked mid-packfile");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "git grant revoked while streaming push",
+                );
+            }
+            record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+            tracing::debug!(error = %error, "upstream unscoped git-receive-pack request failed");
             problem(StatusCode::BAD_GATEWAY, "bad gateway")
         }
     }
