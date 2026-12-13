@@ -556,16 +556,25 @@ impl Sessions {
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
+        let sub = principal.sub();
+        let session_hash = session_request_hash(req, endpoint, first);
+        let session_key_ref = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: SESSION_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
 
-        if let Some(existing) = idempotency::get(
-            &mut tx,
-            req.org.as_str(),
-            SESSION_SCOPE,
-            &req.idempotency_key,
-        )
-        .await
-        .map_err(unavailable)?
+        if let Some((existing, held_hash)) = idempotency::held_with_hash(&mut tx, session_key_ref)
+            .await
+            .map_err(unavailable)?
         {
+            let hash_mismatch = held_hash.as_deref().is_some_and(|h| h != session_hash)
+                || (held_hash.is_none()
+                    && (req.expected_revision.is_some() || req.grant_scope.is_some()));
+            if hash_mismatch {
+                return Err(admission::idempotency_conflict_problem());
+            }
             let id = parse("session", &existing)?;
             let row = load_row(&mut tx, &id).await?;
             if first.is_none() {
@@ -634,15 +643,24 @@ impl Sessions {
                             req.outcome.clone(),
                         )
                         .await?;
-                    idempotency::insert(
+                    match idempotency::claim(
                         &mut tx,
-                        req.org.as_str(),
-                        SESSION_SCOPE,
-                        &req.idempotency_key,
+                        session_key_ref,
                         existing_id.as_str(),
+                        &session_hash,
                     )
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(unavailable)?
+                    {
+                        idempotency::Claim::Owned => {}
+                        idempotency::Claim::Held {
+                            request_hash: held, ..
+                        } => {
+                            if held.as_deref().is_some_and(|h| h != session_hash) {
+                                return Err(admission::idempotency_conflict_problem());
+                            }
+                        }
+                    }
                     let view = load_view(&mut tx, &existing_id).await?;
                     tx.commit().await.map_err(unavailable)?;
                     return Ok((view, turn));
@@ -756,6 +774,41 @@ impl Sessions {
             admission::workload_parent(&mut tx, principal).await?;
         }
         let runtime = runtime_class(&compiled);
+        match idempotency::claim(&mut tx, session_key_ref, id.as_str(), &session_hash)
+            .await
+            .map_err(unavailable)?
+        {
+            idempotency::Claim::Owned => {}
+            idempotency::Claim::Held {
+                resource_id,
+                request_hash: held,
+            } => {
+                if held.as_deref().is_some_and(|h| h != session_hash) {
+                    return Err(admission::idempotency_conflict_problem());
+                }
+                let existing_id = parse("session", &resource_id)?;
+                let row = load_row(&mut tx, &existing_id).await?;
+                if first.is_none() {
+                    authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller)
+                        .await?;
+                }
+                let turn = self
+                    .first_turn(
+                        &mut tx,
+                        principal,
+                        &row,
+                        &caller,
+                        first,
+                        &req.idempotency_key,
+                        req.trigger,
+                        req.outcome.clone(),
+                    )
+                    .await?;
+                let view = load_view(&mut tx, &existing_id).await?;
+                tx.commit().await.map_err(unavailable)?;
+                return Ok((view, turn));
+            }
+        }
         admit_hot(&mut tx, &self.deps, &req.org, runtime, None).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
@@ -802,15 +855,6 @@ impl Sessions {
             &req.org,
             &daimyo_types::workload::Workload::Session(id.clone()),
             &attached,
-        )
-        .await
-        .map_err(unavailable)?;
-        idempotency::insert(
-            &mut tx,
-            req.org.as_str(),
-            SESSION_SCOPE,
-            &req.idempotency_key,
-            id.as_str(),
         )
         .await
         .map_err(unavailable)?;
@@ -879,10 +923,16 @@ impl Sessions {
         let caller = admission::caller_context(&mut tx, principal).await;
         let (owner, parent_session) = resolve_session_owner(&mut tx, principal).await?;
 
-        if let Some(existing_task_id) =
-            idempotency::get(&mut tx, req.org.as_str(), TASK_SCOPE, &req.idempotency_key)
-                .await
-                .map_err(unavailable)?
+        let sub = principal.sub();
+        let keyed_ref = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: TASK_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
+        if let Some((existing_task_id, _)) = idempotency::held_with_hash(&mut tx, keyed_ref)
+            .await
+            .map_err(unavailable)?
         {
             let task_id = parse::<TaskId>("task", &existing_task_id)?;
             let task = admission::load_row(&mut tx, &task_id).await?;
@@ -2150,10 +2200,19 @@ async fn admit_steer(
             .and_then(|h| h.get("runtime"))
             .and_then(Value::as_str)
             != Some("molecule")
-        || idempotency::get(conn, org.as_str(), TASK_SCOPE, &msg.idempotency_key)
-            .await
-            .map_err(unavailable)?
-            .is_some()
+        || {
+            let sub = principal.sub();
+            let key_ref = idempotency::KeyRef {
+                org_id: org.as_str(),
+                scope: TASK_SCOPE,
+                principal: &sub,
+                key: &msg.idempotency_key,
+            };
+            idempotency::held_with_hash(conn, key_ref)
+                .await
+                .map_err(unavailable)?
+                .is_some()
+        }
     {
         return Ok(None);
     }
@@ -2364,20 +2423,48 @@ async fn queue_turn_inner(
     let operation = parse::<OperationName>("operation", &row.turn_operation)?;
     let session = row.session_id().map_err(row_unreadable)?;
 
-    if let Some(existing) = idempotency::get(conn, org.as_str(), TASK_SCOPE, key)
+    let sub = principal.sub();
+    let turn_hash = turn_request_hash(
+        &session,
+        input,
+        interrupt,
+        trigger,
+        files,
+        outcome.as_ref(),
+        model,
+        reasoning_effort,
+        grant_scope,
+    );
+    let turn_key_ref = idempotency::KeyRef {
+        org_id: org.as_str(),
+        scope: TASK_SCOPE,
+        principal: &sub,
+        key,
+    };
+
+    if let Some((existing, held_hash)) = idempotency::held_with_hash(conn, turn_key_ref)
         .await
         .map_err(unavailable)?
     {
+        let hash_mismatch = held_hash.as_deref().is_some_and(|h| h != turn_hash)
+            || (held_hash.is_none() && grant_scope.is_some());
+        if hash_mismatch {
+            return Err(admission::idempotency_conflict_problem());
+        }
         let task = parse::<TaskId>("task", &existing)?;
-        let view =
-            TaskView::from_row(&admission::load_row(conn, &task).await?).map_err(row_unreadable)?;
+        let task_row = admission::load_row(conn, &task).await?;
+        let turn_num = task_row
+            .turn
+            .and_then(|t| u32::try_from(t).ok())
+            .unwrap_or(1);
+        let view = TaskView::from_row(&task_row).map_err(row_unreadable)?;
         let current = sessions::get(conn, &session)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found(&session))?;
         return Ok(TurnView {
             session: SessionView::from_row(&current)?,
-            turn: current.next_turn.saturating_sub(1).max(1) as u32,
+            turn: turn_num,
             task: view,
             steer: None,
         });
@@ -2467,6 +2554,37 @@ async fn queue_turn_inner(
 
     let deadline = row.expires_at;
     let task = TaskId::generate();
+    match idempotency::claim(conn, turn_key_ref, task.as_str(), &turn_hash)
+        .await
+        .map_err(unavailable)?
+    {
+        idempotency::Claim::Owned => {}
+        idempotency::Claim::Held {
+            resource_id,
+            request_hash: held,
+        } => {
+            if held.as_deref().is_some_and(|h| h != turn_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            let existing = parse::<TaskId>("task", &resource_id)?;
+            let task_row = admission::load_row(conn, &existing).await?;
+            let turn_num = task_row
+                .turn
+                .and_then(|t| u32::try_from(t).ok())
+                .unwrap_or(1);
+            let view = TaskView::from_row(&task_row).map_err(row_unreadable)?;
+            let current = sessions::get(conn, &session)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| not_found(&session))?;
+            return Ok(TurnView {
+                session: SessionView::from_row(&current)?,
+                turn: turn_num,
+                task: view,
+                steer: None,
+            });
+        }
+    }
     tasks::insert(
         conn,
         &tasks::NewTask {
@@ -2520,9 +2638,6 @@ async fn queue_turn_inner(
             .await
             .map_err(unavailable)?;
     }
-    idempotency::insert(conn, org.as_str(), TASK_SCOPE, key, task.as_str())
-        .await
-        .map_err(unavailable)?;
     let turn = sessions::bump_next_turn(conn, &session)
         .await
         .map_err(unavailable)?
@@ -3334,6 +3449,68 @@ pub(crate) async fn resolve_session_owner(
     Err(Problem::new(ProblemKind::InvalidInput).with_detail(
         "workload principal has no owning user or service at the top of its call chain",
     ))
+}
+
+/// Canonical semantic hash for session creation idempotency (§8.3).
+fn session_request_hash(req: &CreateSession, endpoint: &str, first: Option<&Value>) -> String {
+    let mut shape = json!({
+        "project": req.project.as_str(),
+        "agent": req.agent.as_str(),
+        "operation": req.operation.as_str(),
+        "endpoint": endpoint,
+        "idleTtl": req.idle_ttl.map(|d| d.as_secs()),
+        "maxLifetime": req.max_lifetime.map(|d| d.as_secs()),
+        "message": first,
+        "key": req.key,
+        "onClosed": req.on_closed,
+        "trigger": req.trigger,
+        "outcome": &req.outcome,
+    });
+    if !req.memory.is_empty() {
+        shape["memory"] = json!(&req.memory);
+    }
+    if let Some(expected) = &req.expected_revision {
+        shape["expectedRevision"] = json!(expected.as_str());
+    }
+    if let Some(scope) = &req.grant_scope {
+        shape["grantScope"] = json!(scope);
+    }
+    idempotency::request_hash(&shape)
+}
+
+/// Canonical semantic hash for session turn idempotency (§8.3).
+#[allow(clippy::too_many_arguments)]
+fn turn_request_hash(
+    session: &SessionId,
+    input: &Value,
+    interrupt: bool,
+    trigger: TriggerKind,
+    files: &[daimyo_types::files::FileInput],
+    outcome: Option<&daimyo_types::outcome::ResolvedOutcome>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
+) -> String {
+    let mut shape = json!({
+        "session": session.as_str(),
+        "input": input,
+        "interrupt": interrupt,
+        "trigger": trigger,
+        "outcome": outcome,
+    });
+    if !files.is_empty() {
+        shape["files"] = json!(files);
+    }
+    if let Some(model) = model {
+        shape["model"] = json!(model);
+    }
+    if let Some(effort) = reasoning_effort {
+        shape["reasoningEffort"] = json!(effort);
+    }
+    if let Some(scope) = grant_scope {
+        shape["grantScope"] = json!(scope);
+    }
+    idempotency::request_hash(&shape)
 }
 
 /// Starts the session supervisor until `shutdown` (§11a, X3).

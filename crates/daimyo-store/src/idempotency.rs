@@ -84,6 +84,22 @@ pub enum Claim {
     },
 }
 
+/// One row returned by [`lookup_by_digest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionLookupRow {
+    /// The scope (`tasks`, `sessions`, `swarms`, `swarm-messages`).
+    pub scope: String,
+    /// The created resource id (or encoded payload for `swarm-messages`).
+    pub resource_id: String,
+    /// Canonical SHA-256 hex digest of the admitted request body.
+    pub request_hash: Option<String>,
+}
+
+/// Lowercase 64-char hex SHA-256 digest of a raw idempotency key.
+pub fn key_digest(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
 /// Claims `key` for a resource this transaction is about to create.
 ///
 /// Insert-or-fetch on the key's primary key, before the resource exists: a
@@ -97,48 +113,103 @@ pub async fn claim(
     resource_id: &str,
     request_hash: &str,
 ) -> Result<Claim> {
+    let digest = key_digest(key.key);
     loop {
-        let inserted = sqlx::query_scalar!(
+        let inserted: Option<String> = sqlx::query_scalar(
             r#"
-            INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, request_hash)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, request_hash, key_digest)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (org_id, scope, principal, key) DO NOTHING
             RETURNING resource_id
             "#,
-            key.org_id,
-            key.scope,
-            key.principal,
-            key.key,
-            resource_id,
-            request_hash
         )
+        .bind(key.org_id)
+        .bind(key.scope)
+        .bind(key.principal)
+        .bind(key.key)
+        .bind(resource_id)
+        .bind(request_hash)
+        .bind(&digest)
         .fetch_optional(&mut *conn)
         .await?;
         if inserted.is_some() {
             return Ok(Claim::Owned);
         }
-        let held = sqlx::query!(
+        let held: Option<(String, Option<String>)> = sqlx::query_as(
             r#"
             SELECT resource_id, request_hash
             FROM idempotency_keys
             WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key = $4
             "#,
-            key.org_id,
-            key.scope,
-            key.principal,
-            key.key
         )
+        .bind(key.org_id)
+        .bind(key.scope)
+        .bind(key.principal)
+        .bind(key.key)
         .fetch_optional(&mut *conn)
         .await?;
         // `None`: the holder released the key between the two statements, so
         // it is free to claim again.
-        if let Some(held) = held {
+        if let Some((resource_id, request_hash)) = held {
             return Ok(Claim::Held {
-                resource_id: held.resource_id,
-                request_hash: held.request_hash,
+                resource_id,
+                request_hash,
             });
         }
     }
+}
+
+/// Reads an existing principal-scoped key together with its request hash
+/// without inserting or locking (used for early replay before resolving a
+/// moving endpoint).
+pub async fn held_with_hash(
+    conn: &mut PgConnection,
+    key: KeyRef<'_>,
+) -> Result<Option<(String, Option<String>)>> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT resource_id, request_hash
+        FROM idempotency_keys
+        WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key = $4
+        "#,
+    )
+    .bind(key.org_id)
+    .bind(key.scope)
+    .bind(key.principal)
+    .bind(key.key)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row)
+}
+
+/// Read-only admission lookup by `(org_id, scope, principal, key_digest)` (§8.1, §8.3).
+pub async fn lookup_by_digest(
+    conn: &mut PgConnection,
+    org_id: &str,
+    scope: &str,
+    principal: &str,
+    key_digest_hex: &str,
+) -> Result<Option<AdmissionLookupRow>> {
+    let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT scope, resource_id, request_hash
+        FROM idempotency_keys
+        WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key_digest = $4
+        "#,
+    )
+    .bind(org_id)
+    .bind(scope)
+    .bind(principal)
+    .bind(key_digest_hex)
+    .fetch_optional(conn)
+    .await?;
+    Ok(
+        row.map(|(scope, resource_id, request_hash)| AdmissionLookupRow {
+            scope,
+            resource_id,
+            request_hash,
+        }),
+    )
 }
 
 /// Releases a key this transaction [`claim`]ed for `resource_id`.

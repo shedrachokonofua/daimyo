@@ -976,3 +976,50 @@ pub struct DatasetSummaryDoc {
     #[schema(value_type = String, format = DateTime)]
     pub updated: DateTime<Utc>,
 }
+
+/// Query parameters for `GET /v1/orgs/{org}/admissions/{key_digest}` (§8.1, §8.3).
+#[derive(Clone, Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AdmissionLookupQuery {
+    /// Admission scope (`tasks`, `sessions`, `swarms`, or `swarm-messages`).
+    pub scope: String,
+}
+
+/// Read-only admission lookup response (§8.1, §8.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmissionLookupDoc {
+    /// Admitted resource kind (`task`, `session`, `swarm`, or `swarm_message`).
+    pub resource_kind: String,
+    /// Admitted resource identifier.
+    pub resource_id: String,
+    /// Canonical SHA-256 hex digest of the admitted request body, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
+    /// Current state of the admitted resource.
+    pub state: String,
+    /// Optional accounting binding associated with the admitted resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<Value>,
+    /// Pinned revision identifier (for tasks and sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Canonical SHA-256 hex digest of effective grants (for tasks and sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_digest: Option<String>,
+}
+
+impl From<daimyo_engine::AdmissionLookupView> for AdmissionLookupDoc {
+    fn from(v: daimyo_engine::AdmissionLookupView) -> Self {
+        Self {
+            resource_kind: v.resource_kind,
+            resource_id: v.resource_id,
+            request_digest: v.request_digest,
+            state: v.state,
+            accounting: v.accounting,
+            revision: v.revision,
+            effective_digest: v.effective_digest,
+        }
+    }
+}

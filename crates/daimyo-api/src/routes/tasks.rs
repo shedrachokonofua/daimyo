@@ -401,6 +401,49 @@ pub async fn get_task_grant_state(
     }
 }
 
+/// `GET /v1/orgs/{org}/admissions/{key_digest}` — read-only admission recovery lookup (§8.1, §8.3).
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/admissions/{key_digest}",
+    tag = "tasks",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("key_digest" = String, Path, description = "Lowercase 64-char hex SHA-256 digest of the Idempotency-Key"),
+        crate::dto::AdmissionLookupQuery,
+    ),
+    responses(
+        (status = 200, description = "Admitted resource metadata.", body = crate::dto::AdmissionLookupDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No admission found for this principal and digest.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid digest or scope.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn lookup_admission(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((org, key_digest)): Path<(OrgName, String)>,
+    Query(query): Query<crate::dto::AdmissionLookupQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .lookup_admission(
+            &principal,
+            &org,
+            &query.scope,
+            &key_digest,
+            Some(request_id.as_str()),
+        )
+        .await
+    {
+        Ok(view) => Json(crate::dto::AdmissionLookupDoc::from(view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 /// `GET /v1/tasks/{id}/events` — the task's CloudEvents as SSE (§12.5).
 ///
 /// `Last-Event-ID` (or the `after` query parameter) resumes the replay; the

@@ -6981,3 +6981,213 @@ async fn task_expected_revision_grant_scope_and_revoke_grants() {
         daimyo_store::grant_state::GrantDrainState::Drained
     );
 }
+
+#[tokio::test]
+async fn idempotency_hardening_and_admission_lookup() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let swarms = daimyo_engine::Swarms::new(deps.clone());
+    let principal = harness.principal();
+
+    // 1. Admit a task pinning expectedRevision = r-1.
+    let mut req = harness.request(AGENT, json!({"n": 1}));
+    req.idempotency_key = "idem-task-1".to_owned();
+    req.expected_revision = Some(RevisionId::new("r-1").unwrap());
+    let first = admission
+        .create_task(&principal, &req)
+        .await
+        .expect("first task admitted");
+
+    // 2. Move the endpoint to r-2 so a fresh request pinning r-1 would 409.
+    {
+        let mut conn = harness.store.engine_conn().await.unwrap();
+        let mut compiled = serde_json::from_value::<daimyo_config::CompiledRevision>(
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT compiled FROM revisions WHERE org_id = $1 AND agent = $2 AND id = 'r-1'",
+            )
+            .bind(harness.org.as_str())
+            .bind(AGENT)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        compiled.content_hash = "hash-r2".to_owned();
+        daimyo_store::revisions::insert(
+            &mut conn,
+            harness.org.as_str(),
+            AGENT,
+            "r-2",
+            "hash-r2",
+            &serde_json::to_value(&compiled).unwrap(),
+        )
+        .await
+        .unwrap();
+        daimyo_store::revisions::set_ready(
+            &mut conn,
+            harness.org.as_str(),
+            AGENT,
+            "r-2",
+            true,
+            &json!([]),
+        )
+        .await
+        .unwrap();
+        daimyo_store::endpoints::upsert(
+            &mut conn,
+            harness.org.as_str(),
+            AGENT,
+            "stable",
+            "r-2",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Replaying the original request with expectedRevision=r-1 still returns the first task.
+    let replayed = admission
+        .create_task(&principal, &req)
+        .await
+        .expect("replay succeeds even after endpoint moved");
+    assert_eq!(replayed.id, first.id);
+    assert_eq!(replayed.revision.as_str(), "r-1");
+
+    // 3. Changing `files` on the same key is rejected as idempotency_conflict.
+    let mut changed_files = req.clone();
+    changed_files.files = vec![daimyo_types::files::FileInput {
+        key: Some("obj-1".to_owned()),
+        prefix: None,
+        path: "input.txt".to_owned(),
+    }];
+    let conflict = admission
+        .create_task(&principal, &changed_files)
+        .await
+        .expect_err("changed files must conflict");
+    assert_eq!(conflict.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(
+        conflict.extra.get("code").and_then(Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    // 4. Read-only admission lookup finds the task by SHA-256 digest of the key.
+    let digest = daimyo_store::idempotency::key_digest("idem-task-1");
+    let looked_up = admission
+        .lookup_admission(&principal, &harness.org, "tasks", &digest, None)
+        .await
+        .expect("admission lookup finds task");
+    assert_eq!(looked_up.resource_kind, "task");
+    assert_eq!(looked_up.resource_id, first.id.as_str());
+    assert_eq!(looked_up.revision.as_deref(), Some("r-1"));
+    assert!(looked_up.request_digest.is_some());
+    assert!(looked_up.effective_digest.is_some());
+
+    // Another principal cannot see this principal's admission key.
+    let stranger = Principal::User {
+        org: harness.org.clone(),
+        id: "other-user".to_owned(),
+        groups: Vec::new(),
+    };
+    let miss = admission
+        .lookup_admission(&stranger, &harness.org, "tasks", &digest, None)
+        .await
+        .expect_err("stranger gets 404");
+    assert_eq!(miss.kind, ProblemKind::NotFound);
+
+    // 5. Swarm create + swarm message idempotency hardening + admission lookup.
+    let swarm_req = daimyo_engine::swarm::CreateSwarm {
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        ttl: Some(Duration::from_secs(3600)),
+        budget_usd: Some(5.0),
+        member_turn_budget_usd: None,
+        max_hops: None,
+        max_members: None,
+        max_concurrent_sessions: None,
+        approvers: Vec::new(),
+        metadata: None,
+        members: Vec::new(),
+        idempotency_key: "idem-swarm-1".to_owned(),
+        key: None,
+        on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+    };
+    let swarm_first = swarms
+        .create(&principal, &swarm_req)
+        .await
+        .expect("swarm created");
+    let swarm_replay = swarms
+        .create(&principal, &swarm_req)
+        .await
+        .expect("swarm replayed");
+    assert_eq!(swarm_replay.id, swarm_first.id);
+
+    let mut swarm_changed = swarm_req.clone();
+    swarm_changed.budget_usd = Some(10.0);
+    let swarm_conflict = swarms
+        .create(&principal, &swarm_changed)
+        .await
+        .expect_err("changed swarm body conflicts");
+    assert_eq!(swarm_conflict.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(
+        swarm_conflict.extra.get("code").and_then(Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    let swarm_digest = daimyo_store::idempotency::key_digest("idem-swarm-1");
+    let swarm_lookup = admission
+        .lookup_admission(&principal, &harness.org, "swarms", &swarm_digest, None)
+        .await
+        .expect("swarm lookup");
+    assert_eq!(swarm_lookup.resource_kind, "swarm");
+    assert_eq!(swarm_lookup.resource_id, swarm_first.id.as_str());
+
+    let msg_req = daimyo_engine::swarm::PostSwarmMessage {
+        to: Vec::new(),
+        body: "hello swarm".to_owned(),
+        files: Vec::new(),
+        correlation_id: None,
+        metadata: None,
+        steer: None,
+        idempotency_key: "idem-swarm-msg-1".to_owned(),
+    };
+    let msg_first = swarms
+        .post_message(&principal, &swarm_first.id, &msg_req)
+        .await
+        .expect("message posted");
+    let msg_replay = swarms
+        .post_message(&principal, &swarm_first.id, &msg_req)
+        .await
+        .expect("message replayed");
+    assert_eq!(msg_replay.seq, msg_first.seq);
+
+    let mut msg_changed = msg_req.clone();
+    msg_changed.body = "different body".to_owned();
+    let msg_conflict = swarms
+        .post_message(&principal, &swarm_first.id, &msg_changed)
+        .await
+        .expect_err("changed swarm message conflicts");
+    assert_eq!(msg_conflict.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(
+        msg_conflict.extra.get("code").and_then(Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    let msg_digest = daimyo_store::idempotency::key_digest("idem-swarm-msg-1");
+    let msg_lookup = admission
+        .lookup_admission(
+            &principal,
+            &harness.org,
+            "swarm-messages",
+            &msg_digest,
+            None,
+        )
+        .await
+        .expect("swarm message lookup");
+    assert_eq!(msg_lookup.resource_kind, "swarm_message");
+    assert_eq!(
+        msg_lookup.resource_id,
+        format!("{}:{}", swarm_first.id, msg_first.seq)
+    );
+}

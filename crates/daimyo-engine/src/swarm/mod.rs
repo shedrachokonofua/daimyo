@@ -452,12 +452,22 @@ impl Swarms {
     ) -> Result<SwarmView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
+        let sub = principal.sub();
+        let swarm_hash = swarm_create_hash(req);
+        let swarm_key_ref = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: SWARM_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
 
-        if let Some(existing) =
-            idempotency::get(&mut tx, req.org.as_str(), SWARM_SCOPE, &req.idempotency_key)
-                .await
-                .map_err(unavailable)?
+        if let Some((existing, held_hash)) = idempotency::held_with_hash(&mut tx, swarm_key_ref)
+            .await
+            .map_err(unavailable)?
         {
+            if held_hash.as_deref().is_some_and(|h| h != swarm_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
             let id = parse::<SwarmId>("swarm", &existing)?;
             let row = load_swarm(&mut tx, &id).await?;
             authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
@@ -524,15 +534,19 @@ impl Swarms {
                     .map_err(unavailable)?
             {
                 let existing_id = existing.swarm_id().map_err(row_unreadable)?;
-                idempotency::insert(
-                    &mut tx,
-                    req.org.as_str(),
-                    SWARM_SCOPE,
-                    &req.idempotency_key,
-                    existing_id.as_str(),
-                )
-                .await
-                .map_err(unavailable)?;
+                match idempotency::claim(&mut tx, swarm_key_ref, existing_id.as_str(), &swarm_hash)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    idempotency::Claim::Owned => {}
+                    idempotency::Claim::Held {
+                        request_hash: held, ..
+                    } => {
+                        if held.as_deref().is_some_and(|h| h != swarm_hash) {
+                            return Err(admission::idempotency_conflict_problem());
+                        }
+                    }
+                }
                 let view = load_swarm_view(&mut tx, &existing).await?;
                 tx.commit().await.map_err(unavailable)?;
                 return Ok(view);
@@ -554,6 +568,26 @@ impl Swarms {
             }
         }
         let id = SwarmId::generate();
+        match idempotency::claim(&mut tx, swarm_key_ref, id.as_str(), &swarm_hash)
+            .await
+            .map_err(unavailable)?
+        {
+            idempotency::Claim::Owned => {}
+            idempotency::Claim::Held {
+                resource_id,
+                request_hash: held,
+            } => {
+                if held.as_deref().is_some_and(|h| h != swarm_hash) {
+                    return Err(admission::idempotency_conflict_problem());
+                }
+                let existing_id = parse::<SwarmId>("swarm", &resource_id)?;
+                let row = load_swarm(&mut tx, &existing_id).await?;
+                authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
+                let view = load_swarm_view(&mut tx, &row).await?;
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(view);
+            }
+        }
         let expires_at = Utc::now()
             + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::days(30));
 
@@ -575,16 +609,6 @@ impl Swarms {
                 metadata: metadata.clone(),
                 swarm_key: req.key.clone(),
             },
-        )
-        .await
-        .map_err(unavailable)?;
-
-        idempotency::insert(
-            &mut tx,
-            req.org.as_str(),
-            SWARM_SCOPE,
-            &req.idempotency_key,
-            id.as_str(),
         )
         .await
         .map_err(unavailable)?;
@@ -1060,18 +1084,25 @@ impl Swarms {
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
         ensure_open(&swarm)?;
 
-        if let Some(existing) = idempotency::get(
-            &mut tx,
-            &swarm.org_id,
-            SWARM_MESSAGE_SCOPE,
-            &req.idempotency_key,
-        )
-        .await
-        .map_err(unavailable)?
-            && let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&existing)
+        let sub = principal.sub();
+        let msg_hash = swarm_message_hash(id, req);
+        let msg_key_ref = idempotency::KeyRef {
+            org_id: &swarm.org_id,
+            scope: SWARM_MESSAGE_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
+        if let Some((existing, held_hash)) = idempotency::held_with_hash(&mut tx, msg_key_ref)
+            .await
+            .map_err(unavailable)?
         {
-            tx.commit().await.map_err(unavailable)?;
-            return Ok(WorkflowKickoffOutcome::Posted(parsed));
+            if held_hash.as_deref().is_some_and(|h| h != msg_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            if let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&existing) {
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(WorkflowKickoffOutcome::Posted(parsed));
+            }
         }
 
         if let Some(policy) = on_busy
@@ -1283,15 +1314,24 @@ impl Swarms {
             deliveries,
         };
         if let Ok(encoded) = serde_json::to_string(&result) {
-            idempotency::insert(
-                &mut tx,
-                &swarm.org_id,
-                SWARM_MESSAGE_SCOPE,
-                &req.idempotency_key,
-                &encoded,
-            )
-            .await
-            .map_err(unavailable)?;
+            match idempotency::claim(&mut tx, msg_key_ref, &encoded, &msg_hash)
+                .await
+                .map_err(unavailable)?
+            {
+                idempotency::Claim::Owned => {}
+                idempotency::Claim::Held {
+                    resource_id,
+                    request_hash: held,
+                } => {
+                    if held.as_deref().is_some_and(|h| h != msg_hash) {
+                        return Err(admission::idempotency_conflict_problem());
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&resource_id) {
+                        tx.commit().await.map_err(unavailable)?;
+                        return Ok(WorkflowKickoffOutcome::Posted(parsed));
+                    }
+                }
+            }
         }
         tx.commit().await.map_err(unavailable)?;
         Ok(WorkflowKickoffOutcome::Posted(result))
@@ -2805,6 +2845,65 @@ fn swarm_resource_of(row: &swarms::SwarmRow) -> Result<Resource, Problem> {
         owner: row.owner.clone(),
         state: row.state.as_str().to_owned(),
     })
+}
+
+pub(crate) async fn authorize_swarm_row(
+    deps: &EngineDeps,
+    principal: &Principal,
+    action: Action,
+    row: &swarms::SwarmRow,
+    caller: &daimyo_authz::AuthzContext,
+) -> Result<(), Problem> {
+    authorize_swarm(deps, principal, action, row, caller).await
+}
+
+fn swarm_create_hash(req: &CreateSwarm) -> String {
+    let members: Vec<Value> = req
+        .members
+        .iter()
+        .map(|m| {
+            json!({
+                "agent": m.agent.as_str(),
+                "operation": m.operation.as_str(),
+                "endpoint": m.endpoint,
+                "alias": m.alias,
+                "idleTtl": m.idle_ttl.map(|d| d.as_secs()),
+                "turnBudgetUsd": m.turn_budget_usd,
+                "warm": m.warm,
+                "replyTo": m.reply_to,
+                "memory": &m.memory,
+                "declaredMemory": &m.declared_memory,
+            })
+        })
+        .collect();
+    let shape = json!({
+        "project": req.project.as_str(),
+        "ttl": req.ttl.map(|d| d.as_secs()),
+        "budgetUsd": req.budget_usd,
+        "memberTurnBudgetUsd": req.member_turn_budget_usd,
+        "maxHops": req.max_hops,
+        "maxMembers": req.max_members,
+        "maxConcurrentSessions": req.max_concurrent_sessions,
+        "approvers": &req.approvers,
+        "metadata": &req.metadata,
+        "members": members,
+        "key": &req.key,
+        "onClosed": req.on_closed,
+    });
+    idempotency::request_hash(&shape)
+}
+
+fn swarm_message_hash(swarm_id: &SwarmId, req: &PostSwarmMessage) -> String {
+    let shape = json!({
+        "swarmId": swarm_id.as_str(),
+        "to": &req.to,
+        "body": &req.body,
+        "files": &req.files,
+        "correlationId": &req.correlation_id,
+        "metadata": &req.metadata,
+        "steer": req.steer,
+    });
+    idempotency::request_hash(&shape)
 }
 
 async fn authorize_swarm(

@@ -317,3 +317,27 @@ pub struct GrantStateView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drained_at: Option<DateTime<Utc>>,
 }
+
+/// Read-only admission lookup response (§8.1, §8.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmissionLookupView {
+    /// Admitted resource kind (`task`, `session`, `swarm`, or `swarm_message`).
+    pub resource_kind: String,
+    /// Admitted resource identifier.
+    pub resource_id: String,
+    /// Canonical SHA-256 hex digest of the admitted request body, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
+    /// Current state of the admitted resource.
+    pub state: String,
+    /// Optional accounting binding associated with the admitted resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<Value>,
+    /// Pinned revision identifier (for tasks and sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Canonical SHA-256 hex digest of effective grants (for tasks and sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_digest: Option<String>,
+}

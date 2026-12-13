@@ -53,7 +53,9 @@ pub use metrics::{Metrics, TerminalObservation};
 pub use outcome::grades_of;
 pub use swarm::Swarms;
 pub use trace::TraceContext;
-pub use view::{CreateTask, GrantStateView, ListTasks, Page, RevokeGrants, TaskView};
+pub use view::{
+    AdmissionLookupView, CreateTask, GrantStateView, ListTasks, Page, RevokeGrants, TaskView,
+};
 
 /// The failure reason a quota rejection carries (§8.6).
 pub const QUOTA_REJECTION_REASON: daimyo_types::task::FailureReason =

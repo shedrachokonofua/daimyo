@@ -13433,3 +13433,88 @@ async fn molecule_sessions_use_separate_quota_pool_and_never_evict_pods() {
         assert!(harness.row(id).await.evict_requested_at.is_none());
     }
 }
+
+#[tokio::test]
+async fn session_and_turn_idempotency_conflict_and_lookup() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let deps = harness.deps.clone();
+    let sessions = Sessions::new(deps.clone());
+    let admission = daimyo_engine::Admission::new(deps.clone());
+    let principal = harness.principal();
+
+    // 1. Session create idempotency: identical replay succeeds; changed body conflicts.
+    let mut create_req = harness.create(None);
+    create_req.idempotency_key = "idem-sess-1".to_owned();
+    let created = sessions
+        .create(&principal, &create_req)
+        .await
+        .expect("session created");
+    let replayed = sessions
+        .create(&principal, &create_req)
+        .await
+        .expect("session replayed");
+    assert_eq!(replayed.id, created.id);
+
+    let mut changed_create = create_req.clone();
+    changed_create.idle_ttl = Some(Duration::from_secs(120));
+    let conflict = sessions
+        .create(&principal, &changed_create)
+        .await
+        .expect_err("changed session body conflicts");
+    assert_eq!(conflict.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(
+        conflict.extra.get("code").and_then(Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    // Read-only admission lookup finds the session.
+    let sess_digest = daimyo_store::idempotency::key_digest("idem-sess-1");
+    let sess_lookup = admission
+        .lookup_admission(&principal, &harness.org, "sessions", &sess_digest, None)
+        .await
+        .expect("session lookup");
+    assert_eq!(sess_lookup.resource_kind, "session");
+    assert_eq!(sess_lookup.resource_id, created.id.as_str());
+
+    // 2. Session turn idempotency: identical replay returns same turn; changed body conflicts.
+    let turn_req = SendMessage {
+        input: json!({"n": 1}),
+        interrupt: false,
+        steer: Some(false),
+        idempotency_key: "idem-turn-1".to_owned(),
+        trigger: daimyo_types::task::TriggerKind::Api,
+        files: Vec::new(),
+        outcome: None,
+        ..Default::default()
+    };
+    let turn_first = sessions
+        .send(&principal, &created.id, &turn_req)
+        .await
+        .expect("first turn queued");
+    let turn_replay = sessions
+        .send(&principal, &created.id, &turn_req)
+        .await
+        .expect("turn replayed");
+    assert_eq!(turn_replay.task.id, turn_first.task.id);
+
+    let mut turn_changed = turn_req.clone();
+    turn_changed.input = json!({"n": 2});
+    let turn_conflict = sessions
+        .send(&principal, &created.id, &turn_changed)
+        .await
+        .expect_err("changed turn input conflicts");
+    assert_eq!(turn_conflict.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(
+        turn_conflict.extra.get("code").and_then(Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    // Read-only admission lookup finds the turn task under scope=tasks.
+    let turn_digest = daimyo_store::idempotency::key_digest("idem-turn-1");
+    let turn_lookup = admission
+        .lookup_admission(&principal, &harness.org, "tasks", &turn_digest, None)
+        .await
+        .expect("turn lookup");
+    assert_eq!(turn_lookup.resource_kind, "task");
+    assert_eq!(turn_lookup.resource_id, turn_first.task.id.as_str());
+}

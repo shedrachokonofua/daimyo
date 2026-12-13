@@ -32,7 +32,7 @@ use tracing::warn;
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
 use crate::machine::{TaskInput, next_state};
-use crate::view::{CreateTask, ListTasks, Page, TaskView};
+use crate::view::{AdmissionLookupView, CreateTask, ListTasks, Page, TaskView};
 
 /// Scope of the idempotency keys admission records (§8.2).
 pub(crate) const IDEMPOTENCY_SCOPE: &str = "tasks";
@@ -171,6 +171,43 @@ impl Admission {
             }
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        // Early idempotency replay: check the principal's key before resolving
+        // a moving endpoint or checking `expectedRevision`, so a retry of an
+        // already-admitted request returns the original task even after the
+        // endpoint has moved, and a changed body fails immediately (§8.3).
+        let sub = principal.sub();
+        let early_key = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: IDEMPOTENCY_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
+        let hash = request_hash(req, endpoint);
+        if let Some((resource_id, held_hash)) = idempotency::held_with_hash(&mut tx, early_key)
+            .await
+            .map_err(unavailable)?
+        {
+            let hash_mismatch = held_hash.as_deref().is_some_and(|h| h != hash)
+                || (held_hash.is_none()
+                    && (req.expected_revision.is_some() || req.grant_scope.is_some()));
+            if hash_mismatch {
+                return Err(idempotency_conflict_problem());
+            }
+            let existing = parse_task_id(&resource_id)?;
+            let row = load_row(&mut tx, &existing).await?;
+            let caller = caller_context(&mut tx, principal).await;
+            let view = authorize_task(
+                &self.deps,
+                &mut tx,
+                principal,
+                Action::TaskRead,
+                &row,
+                &caller,
+                req.request_id.as_deref(),
+            )
+            .await?;
+            return Ok(view);
+        }
         // The task's `created_at` is this transaction's start (`now()`), so the
         // deadline counts from here too: a slow admission must not stretch the
         // recorded deadline (its timeout message names `deadline - created_at`).
@@ -360,14 +397,12 @@ impl Admission {
         // claim and is answered with this task; a key already bound to another
         // request is refused rather than answered with an unrelated task.
         let task = TaskId::generate();
-        let sub = principal.sub();
         let key = idempotency::KeyRef {
             org_id: req.org.as_str(),
             scope: IDEMPOTENCY_SCOPE,
             principal: &sub,
             key: &req.idempotency_key,
         };
-        let hash = request_hash(req, endpoint);
         match idempotency::claim(&mut tx, key, task.as_str(), &hash)
             .await
             .map_err(unavailable)?
@@ -377,11 +412,11 @@ impl Admission {
                 resource_id,
                 request_hash: held,
             } => {
-                if held.is_some_and(|held| held != hash) {
-                    return Err(Problem::new(ProblemKind::IdempotencyKeyReused).with_detail(
-                        "this Idempotency-Key was already used for a different request; \
-                         send a new key",
-                    ));
+                let hash_mismatch = held.as_deref().is_some_and(|h| h != hash)
+                    || (held.is_none()
+                        && (req.expected_revision.is_some() || req.grant_scope.is_some()));
+                if hash_mismatch {
+                    return Err(idempotency_conflict_problem());
                 }
                 let existing = parse_task_id(&resource_id)?;
                 return load_view(&mut tx, &existing).await;
@@ -832,6 +867,180 @@ impl Admission {
                 .await
                 .map_err(|_| ())?
                 .ok_or(())
+        }
+    }
+
+    /// Read-only admission lookup by SHA-256 hex digest of an idempotency key (§8.1, §8.3).
+    ///
+    /// Scoped to the authenticated principal and org. Returns `404 NotFound` on
+    /// miss and never creates or mutates any workload.
+    pub async fn lookup_admission(
+        &self,
+        principal: &Principal,
+        org: &OrgName,
+        scope: &str,
+        key_digest: &str,
+        request_id: Option<&str>,
+    ) -> Result<AdmissionLookupView, Problem> {
+        if principal.org() != org {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail(format!("cannot look up admissions in organization {org}")));
+        }
+        if key_digest.len() != 64
+            || !key_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
+                "key_digest must be a 64-character lowercase hexadecimal SHA-256 digest",
+            ));
+        }
+        if !matches!(scope, "tasks" | "sessions" | "swarms" | "swarm-messages") {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("scope must be one of: tasks, sessions, swarms, swarm-messages"));
+        }
+        let sub = principal.sub();
+        let (entry, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let entry =
+                idempotency::lookup_by_digest(&mut conn, org.as_str(), scope, &sub, key_digest)
+                    .await
+                    .map_err(unavailable)?;
+            let caller = caller_context(&mut conn, principal).await;
+            (entry, caller)
+        };
+        let Some(entry) = entry else {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("no admission found for scope {scope:?}")));
+        };
+
+        match scope {
+            "tasks" => {
+                let task_id = parse_task_id(&entry.resource_id)?;
+                let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                let row = load_row(&mut conn, &task_id).await?;
+                let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id)
+                    .await
+                    .map_err(unavailable)?;
+                authorize_task(
+                    &self.deps,
+                    &mut conn,
+                    principal,
+                    Action::TaskRead,
+                    &row,
+                    &caller,
+                    request_id,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "task".to_owned(),
+                    resource_id: row.id,
+                    request_digest: entry.request_hash,
+                    state: row.state.to_string(),
+                    accounting: None,
+                    revision: Some(row.revision),
+                    effective_digest: gs.and_then(|g| g.effective_grant_digest),
+                })
+            }
+            "sessions" => {
+                let session_id = daimyo_types::ids::SessionId::new(&entry.resource_id)
+                    .map_err(|_| unavailable("stored session id is unreadable"))?;
+                let (row, grant_state) = {
+                    let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                    let row = daimyo_store::sessions::get(&mut conn, &session_id)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| {
+                            Problem::new(ProblemKind::NotFound)
+                                .with_detail(format!("session {session_id} not found"))
+                        })?;
+                    let gs = daimyo_store::grant_state::get_session(&mut conn, &session_id)
+                        .await
+                        .map_err(unavailable)?;
+                    (row, gs)
+                };
+                crate::session::authorize_session_row(
+                    &self.deps,
+                    principal,
+                    Action::SessionRead,
+                    &row,
+                    &caller,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "session".to_owned(),
+                    resource_id: row.id,
+                    request_digest: entry.request_hash,
+                    state: row.state.as_str().to_owned(),
+                    accounting: None,
+                    revision: Some(row.revision),
+                    effective_digest: grant_state.and_then(|g| g.effective_grant_digest),
+                })
+            }
+            "swarms" => {
+                let swarm_id = daimyo_types::ids::SwarmId::new(&entry.resource_id)
+                    .map_err(|_| unavailable("stored swarm id is unreadable"))?;
+                let row = {
+                    let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                    daimyo_store::swarms::get(&mut conn, &swarm_id)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| {
+                            Problem::new(ProblemKind::NotFound)
+                                .with_detail(format!("swarm {swarm_id} not found"))
+                        })?
+                };
+                crate::swarm::authorize_swarm_row(
+                    &self.deps,
+                    principal,
+                    Action::SwarmRead,
+                    &row,
+                    &caller,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "swarm".to_owned(),
+                    resource_id: row.id,
+                    request_digest: entry.request_hash,
+                    state: row.state.as_str().to_owned(),
+                    accounting: None,
+                    revision: None,
+                    effective_digest: None,
+                })
+            }
+            "swarm-messages" => {
+                let parsed: crate::swarm::SwarmMessageResult =
+                    serde_json::from_str(&entry.resource_id)
+                        .map_err(|_| unavailable("stored swarm message result is unreadable"))?;
+                let row = {
+                    let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                    daimyo_store::swarms::get(&mut conn, &parsed.event.swarm_id)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| {
+                            Problem::new(ProblemKind::NotFound)
+                                .with_detail(format!("swarm {} not found", parsed.event.swarm_id))
+                        })?
+                };
+                crate::swarm::authorize_swarm_row(
+                    &self.deps,
+                    principal,
+                    Action::SwarmRead,
+                    &row,
+                    &caller,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "swarm_message".to_owned(),
+                    resource_id: format!("{}:{}", parsed.event.swarm_id, parsed.seq),
+                    request_digest: entry.request_hash,
+                    state: "posted".to_owned(),
+                    accounting: None,
+                    revision: None,
+                    effective_digest: None,
+                })
+            }
+            _ => unreachable!(),
         }
     }
 
@@ -1574,6 +1783,9 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     if !req.memory.is_empty() {
         shape["memory"] = json!(&req.memory);
     }
+    if !req.files.is_empty() {
+        shape["files"] = json!(&req.files);
+    }
     if let Some(model) = &req.model {
         shape["model"] = json!(model);
     }
@@ -1587,6 +1799,15 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
         shape["grantScope"] = json!(scope);
     }
     idempotency::request_hash(&shape)
+}
+
+/// Standard `idempotency-key-reused` problem carrying `code: "idempotency_conflict"` (§8.3).
+pub(crate) fn idempotency_conflict_problem() -> Problem {
+    Problem::new(ProblemKind::IdempotencyKeyReused)
+        .with_detail(
+            "this Idempotency-Key was already used for a different request; send a new key",
+        )
+        .with_extra("code", json!("idempotency_conflict"))
 }
 
 /// Validates bounded per-task `model` and `reasoningEffort` overrides against

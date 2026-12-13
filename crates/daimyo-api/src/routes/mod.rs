@@ -83,6 +83,10 @@ fn authenticated_routes(
             "/v1/tasks/{id}/grant-state",
             get(tasks::get_task_grant_state),
         )
+        .route(
+            "/v1/orgs/{org}/admissions/{key_digest}",
+            get(tasks::lookup_admission),
+        )
         .route("/v1/tasks/{id}/events", get(tasks::task_events))
         .route(
             "/v1/tasks/{id}/events/recent",
