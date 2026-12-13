@@ -94,6 +94,10 @@ case "$server" in
   *'resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status", "schedules/status"] verbs: ["get", "patch", "update"]'*) ;;
   *) printf 'server ClusterRole lacks schedule status: %s\n' "$server" >&2; failures=$((failures + 1)) ;;
 esac
+case "$server" in
+  *'resources: ["namespaces"] verbs: ["get"]'*) ;;
+  *) printf 'server ClusterRole lacks namespaces get: %s\n' "$server" >&2; failures=$((failures + 1)) ;;
+esac
 
 if [ "$failures" -ne 0 ]; then
   printf '%s assertion(s) failed; rendered:\n%s\n' "$failures" "$rendered" >&2

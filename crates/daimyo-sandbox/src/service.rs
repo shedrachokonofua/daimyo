@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Namespace, Pod};
 use kube::Api;
 use kube::api::{ListParams, ResourceExt};
 use serde::{Deserialize, Serialize};
@@ -470,7 +470,8 @@ impl SandboxService {
         Ok(())
     }
 
-    /// Deletes every sandbox whose TTL has passed and returns how many.
+    /// Deletes every sandbox whose TTL has passed and returns how many
+    /// finished as `deleted`.
     ///
     /// [`SandboxService::task_reaper`] is this in a loop under its own lock;
     /// it is public so a caller (or a test) can run one pass directly.
@@ -478,10 +479,13 @@ impl SandboxService {
         let mut tx = self.store.engine_tx().await?;
         let expired = sandboxes::list_expired(&mut tx, Utc::now()).await?;
         drop(tx);
-        let reaped = expired.len();
+        let mut reaped = 0;
         for row in &expired {
-            if let Err(err) = self.destroy(row).await {
-                tracing::warn!(sandbox = %row.id, error = %err, "reaping sandbox failed");
+            match self.destroy(row).await {
+                Ok(()) => reaped += 1,
+                Err(err) => {
+                    tracing::warn!(sandbox = %row.id, error = %err, "reaping sandbox failed");
+                }
             }
         }
         Ok(reaped)
@@ -555,10 +559,29 @@ impl SandboxService {
     /// pods: a pod that is running means the launch had started it, so the row
     /// catches up to `ready`; every other row goes through `fail`.
     async fn resolve_org_creating(&self, org: &OrgName, rows: &[SandboxRow]) -> Result<usize> {
-        let listed = self
+        if !self.org_configured(org).await? {
+            let reason = format!("org {org} is not configured on this server");
+            return self
+                .finish_rows_without_pod_delete(org, rows, &reason)
+                .await;
+        }
+        let listed = match self
             .pods(org)
             .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
-            .await?;
+            .await
+        {
+            Ok(listed) => listed,
+            Err(err) => {
+                if self.tasks_namespace_missing(org).await {
+                    let ns = daimyo_types::crd::tasks_namespace(org);
+                    let reason = format!("tasks namespace {ns} does not exist");
+                    return self
+                        .finish_rows_without_pod_delete(org, rows, &reason)
+                        .await;
+                }
+                return Err(err.into());
+            }
+        };
         let mut by_name: BTreeMap<String, Pod> = BTreeMap::new();
         let mut by_sandbox_id: BTreeMap<String, Pod> = BTreeMap::new();
         for pod in listed.items {
@@ -1058,12 +1081,89 @@ impl SandboxService {
         changed
     }
 
+    /// Whether `org` is configured on this server (present in the mirrored
+    /// `orgs` table).
+    async fn org_configured(&self, org: &OrgName) -> Result<bool> {
+        let mut conn = self.store.engine_conn().await?;
+        Ok(daimyo_store::orgs::get(&mut conn, org.as_str())
+            .await?
+            .is_some())
+    }
+
+    /// Whether `org`'s tasks namespace (`<org>-tasks`) is confirmed absent
+    /// (HTTP 404 on `GET /api/v1/namespaces/<org>-tasks`).
+    ///
+    /// Any other outcome — namespace exists (200), RBAC denial (403), or a
+    /// transient API error — returns `false`, so a 403 inside a namespace that
+    /// does exist (or cannot be confirmed absent) remains an error.
+    async fn tasks_namespace_missing(&self, org: &OrgName) -> bool {
+        let ns = daimyo_types::crd::tasks_namespace(org);
+        let namespaces: Api<Namespace> = Api::all(self.kube.clone());
+        matches!(namespaces.get_opt(&ns).await, Ok(None))
+    }
+
+    /// Finishes `row` as `deleted` with `reason` without calling Kubernetes,
+    /// logging once when the transition is applied.
+    async fn finish_without_pod_delete(
+        &self,
+        row: &SandboxRow,
+        org: &OrgName,
+        from: SandboxState,
+        reason: &str,
+    ) -> Result<bool> {
+        let mut tx = self.store.org_tx(org).await?;
+        let changed = sandboxes::finish_deleted_with_reason(&mut tx, &row.id, from, reason).await?;
+        if changed {
+            self.emit(&mut tx, org, &row.id, SandboxState::Deleted, Some(reason))
+                .await?;
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        if changed {
+            tracing::info!(
+                %org,
+                sandbox = %row.id,
+                %reason,
+                "finished sandbox as deleted"
+            );
+        }
+        Ok(changed)
+    }
+
+    async fn finish_rows_without_pod_delete(
+        &self,
+        org: &OrgName,
+        rows: &[SandboxRow],
+        reason: &str,
+    ) -> Result<usize> {
+        let mut finished = 0;
+        for row in rows {
+            if self
+                .finish_without_pod_delete(row, org, row.state, reason)
+                .await?
+            {
+                finished += 1;
+            }
+        }
+        Ok(finished)
+    }
+
     /// Deletes the pod (and any SandboxClaim) and records `deleted`, emitting
     /// both state changes.
+    ///
+    /// A sandbox whose org is not configured on this server, or whose tasks
+    /// namespace does not exist (confirmed by checking the Namespace object,
+    /// not by trusting a 403), is finished as `deleted` with a reason, once,
+    /// with one log line.
     async fn destroy(&self, row: &SandboxRow) -> Result<()> {
         let org = OrgName::new(&row.org_id).map_err(|source| {
             daimyo_store::StoreError::invalid_id("org", row.org_id.clone(), source)
         })?;
+        if !self.org_configured(&org).await? {
+            let reason = format!("org {org} is not configured on this server");
+            self.finish_without_pod_delete(row, &org, row.state, &reason)
+                .await?;
+            return Ok(());
+        }
         let mut tx = self.store.org_tx(&org).await?;
         // A retry after a failed pod delete is already in `deleting`.
         let changed = if row.state == SandboxState::Deleting {
@@ -1077,9 +1177,16 @@ impl SandboxService {
         }
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-        self.backend
-            .delete(&org, &row.id, row.pod.as_deref())
-            .await?;
+        if let Err(err) = self.backend.delete(&org, &row.id, row.pod.as_deref()).await {
+            if self.tasks_namespace_missing(&org).await {
+                let ns = daimyo_types::crd::tasks_namespace(&org);
+                let reason = format!("tasks namespace {ns} does not exist");
+                self.finish_without_pod_delete(row, &org, SandboxState::Deleting, &reason)
+                    .await?;
+                return Ok(());
+            }
+            return Err(err);
+        }
         let mut tx = self.store.org_tx(&org).await?;
         let changed = sandboxes::transition(
             &mut tx,
@@ -1122,15 +1229,7 @@ impl SandboxService {
 
     /// Deletes every sandbox whose TTL has passed.
     async fn reap_once(&self) -> Result<()> {
-        let mut tx = self.store.engine_tx().await?;
-        let expired = sandboxes::list_expired(&mut tx, Utc::now()).await?;
-        drop(tx);
-        for row in expired {
-            if let Err(err) = self.destroy(&row).await {
-                tracing::warn!(sandbox = %row.id, error = %err, "reaping sandbox failed");
-            }
-        }
-        Ok(())
+        self.reap_expired().await.map(|_| ())
     }
 
     /// Deletes one org's sandbox pods (and claims) that no live row accounts for.
@@ -1261,10 +1360,29 @@ impl SandboxService {
 
     /// The lost sandboxes of one org, judged against one listing of its pods.
     async fn reconcile_org(&self, org: &OrgName, rows: &[SandboxRow]) -> Result<usize> {
-        let listed = self
+        if !self.org_configured(org).await? {
+            let reason = format!("org {org} is not configured on this server");
+            return self
+                .finish_rows_without_pod_delete(org, rows, &reason)
+                .await;
+        }
+        let listed = match self
             .pods(org)
             .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
-            .await?;
+            .await
+        {
+            Ok(listed) => listed,
+            Err(err) => {
+                if self.tasks_namespace_missing(org).await {
+                    let ns = daimyo_types::crd::tasks_namespace(org);
+                    let reason = format!("tasks namespace {ns} does not exist");
+                    return self
+                        .finish_rows_without_pod_delete(org, rows, &reason)
+                        .await;
+                }
+                return Err(err.into());
+            }
+        };
         let pods: BTreeMap<String, Pod> = listed
             .items
             .into_iter()

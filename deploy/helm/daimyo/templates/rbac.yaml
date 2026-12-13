@@ -26,6 +26,12 @@ rules:
   - apiGroups: ["daimyo.shdr.ch"]
     resources: ["orgs/status", "projects/status", "agents/status", "configbundles/status", "sandboxclasses/status", "workflows/status", "policies/status", "schedules/status"]
     verbs: ["get", "patch", "update"]
+  # The sandbox reaper checks whether `<org>-tasks` exists when a pod delete
+  # fails (Kubernetes evaluates RBAC before existence, so a deleted namespace
+  # returns 403 rather than 404).
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

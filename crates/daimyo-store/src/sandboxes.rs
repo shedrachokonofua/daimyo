@@ -387,6 +387,34 @@ pub async fn fail_lost(
     Ok(result.rows_affected() > 0)
 }
 
+/// Moves a sandbox from `from` to `deleted`, recording `reason` in
+/// `failure_message` (for example, when its org is no longer configured on
+/// this server or its tasks namespace no longer exists).
+///
+/// Returns `false` when the sandbox is no longer in `from`.
+pub async fn finish_deleted_with_reason(
+    conn: &mut PgConnection,
+    id: &str,
+    from: SandboxState,
+    reason: &str,
+) -> Result<bool> {
+    let result = sqlx::query(
+        r#"
+        UPDATE sandboxes
+        SET state = 'deleted',
+            failure_message = $3::text,
+            updated_at = now()
+        WHERE id = $1 AND state = $2::text
+        "#,
+    )
+    .bind(id)
+    .bind(from.as_str())
+    .bind(reason)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// A mirrored `SandboxClass` row (S1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SandboxClassRow {
