@@ -76,8 +76,10 @@ const DREAMER_MAX_TURNS: u32 = 2000;
 /// a store with a week of conversations to read.
 const DREAMER_DEADLINE: &str = "4h";
 
-/// Name of the built-in command-task runner reserved for `mode=command` (§8.6).
-pub const COMMAND_RUNNER_AGENT: &str = "command-runner";
+/// Namespaced internal agent name reserved for durable `mode=command` tasks (§8.6).
+/// Uses a `daimyo-internal-` prefix so existing orgs with a user agent named
+/// `command-runner` are unaffected (review round 2 §1.7).
+pub const COMMAND_RUNNER_AGENT: &str = "daimyo-internal-command-runner";
 /// Operation name reserved for command tasks (§8.6).
 pub const COMMAND_RUNNER_OPERATION: &str = "exec";
 /// Internal command protocol version stored as `tasks.revision` for command tasks (§8.6).
@@ -634,5 +636,13 @@ mod prompt_invariant_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn command_runner_uses_namespaced_internal_name_not_user_agent_name() {
+        assert!(!is_platform_agent("command-runner"));
+        assert!(is_platform_agent(COMMAND_RUNNER_AGENT));
+        assert!(COMMAND_RUNNER_AGENT.starts_with("daimyo-internal-"));
+        assert!(daimyo_types::ids::AgentName::new(COMMAND_RUNNER_AGENT).is_ok());
     }
 }

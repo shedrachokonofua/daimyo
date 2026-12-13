@@ -58,6 +58,20 @@ pub struct SwarmRow {
     pub swarm_key: Option<String>,
 }
 
+/// Sentinel stored in `swarms.ttl_s` for budget-only swarms with no time expiry.
+/// Kept non-null (`0`) so pre-deploy pods decoding `ttl_s: i64` never crash
+/// during rolling deploys or rollbacks (review round 2 §1.5).
+pub const UNBOUNDED_SWARM_TTL_SENTINEL: i64 = 0;
+
+/// Far-future sentinel stored in `swarms.expires_at` (`9999-12-31T23:59:59Z`)
+/// for budget-only swarms with no time expiry. Kept non-null so pre-deploy pods
+/// decoding `expires_at: DateTime<Utc>` never crash during rollout/rollback.
+pub fn unbounded_swarm_expires_at() -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("9999-12-31T23:59:59Z")
+        .expect("valid sentinel timestamp")
+        .with_timezone(&Utc)
+}
+
 impl SwarmRow {
     /// The swarm id as a typed [`SwarmId`].
     pub fn swarm_id(&self) -> Result<SwarmId> {
@@ -72,6 +86,29 @@ impl SwarmRow {
     /// The owning project as a typed [`ProjectName`].
     pub fn project_name(&self) -> Result<ProjectName> {
         parse_id("project", self.project.clone())
+    }
+
+    /// Whether this swarm is budget-only with no time-based expiry (either NULL
+    /// from an intermediate row or carrying the non-null sentinel).
+    pub fn is_unbounded_expiry(&self) -> bool {
+        self.ttl_s.is_none_or(|t| t <= UNBOUNDED_SWARM_TTL_SENTINEL)
+            || self
+                .expires_at
+                .is_none_or(|exp| exp >= unbounded_swarm_expires_at())
+    }
+
+    /// Logical TTL in seconds (`None` for budget-only swarms without time expiry).
+    pub fn effective_ttl_s(&self) -> Option<i64> {
+        (!self.is_unbounded_expiry())
+            .then_some(self.ttl_s)
+            .flatten()
+    }
+
+    /// Logical expiry timestamp (`None` for budget-only swarms without time expiry).
+    pub fn effective_expires_at(&self) -> Option<DateTime<Utc>> {
+        (!self.is_unbounded_expiry())
+            .then_some(self.expires_at)
+            .flatten()
     }
 }
 
@@ -273,8 +310,8 @@ pub async fn insert(conn: &mut PgConnection, swarm: &NewSwarm) -> Result<()> {
     .bind(swarm.org.as_str())
     .bind(swarm.project.as_str())
     .bind(&swarm.owner)
-    .bind(swarm.ttl_s)
-    .bind(swarm.expires_at)
+    .bind(swarm.ttl_s.unwrap_or(UNBOUNDED_SWARM_TTL_SENTINEL))
+    .bind(swarm.expires_at.unwrap_or_else(unbounded_swarm_expires_at))
     .bind(swarm.budget_usd)
     .bind(swarm.member_turn_budget_usd)
     .bind(swarm.max_hops)
@@ -375,7 +412,7 @@ pub async fn expired_open(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
                 max_hops, max_members, max_concurrent_sessions, approvers,
                 metadata, seq, created_at, updated_at, ended_at, swarm_key
          FROM swarms
-         WHERE state = 'open' AND expires_at IS NOT NULL AND expires_at <= $1
+         WHERE state = 'open' AND ttl_s > 0 AND expires_at IS NOT NULL AND expires_at <= $1
          ORDER BY expires_at ASC LIMIT 64",
     )
     .bind(now)

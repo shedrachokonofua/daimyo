@@ -2152,7 +2152,7 @@ async fn provisional_session_spend_reconciliation_rolls_into_swarm_settled_spend
 }
 
 #[tokio::test]
-async fn swarm_optional_expiry_and_out_of_range_ttl_rejected() {
+async fn swarm_optional_expiry_and_out_of_range_ttl_clamped() {
     let h = SwarmHarness::new().await;
     let swarms = Swarms::new(h.deps.clone());
 
@@ -2175,8 +2175,9 @@ async fn swarm_optional_expiry_and_out_of_range_ttl_rejected() {
     assert_eq!(default_ttl.ttl, Some(4 * 60 * 60));
     assert!(default_ttl.expires_at.is_some());
 
-    // 2. Out-of-range ttl (< 60s or > 30d) is rejected, NOT clamped.
-    let too_short = swarms
+    // 2. Out-of-range ttl (< 60s or > 30d) is clamped to 60s..=30d, preserving
+    //    origin/main behavior for REST/MCP/workflow callers (round 2 §1.3).
+    let clamped_short = swarms
         .create(
             &h.owner(),
             &CreateSwarm {
@@ -2189,10 +2190,10 @@ async fn swarm_optional_expiry_and_out_of_range_ttl_rejected() {
             },
         )
         .await
-        .expect_err("ttl below 60s must be rejected");
-    assert_eq!(too_short.kind, ProblemKind::InvalidInput);
+        .expect("ttl below 60s must be clamped to 60s");
+    assert_eq!(clamped_short.ttl, Some(60));
 
-    let too_long = swarms
+    let clamped_long = swarms
         .create(
             &h.owner(),
             &CreateSwarm {
@@ -2205,10 +2206,12 @@ async fn swarm_optional_expiry_and_out_of_range_ttl_rejected() {
             },
         )
         .await
-        .expect_err("ttl above 30d must be rejected");
-    assert_eq!(too_long.kind, ProblemKind::InvalidInput);
+        .expect("ttl above 30d must be clamped to 30d");
+    assert_eq!(clamped_long.ttl, Some(30 * 24 * 60 * 60));
 
-    // 3. Budget without ttl succeeds with no expiry (ttl=None, expires_at=None).
+    // 3. Budget without ttl succeeds with no logical expiry (ttl=None,
+    //    expires_at=None in API view), while storing non-null sentinel values
+    //    in Postgres so pre-deploy readers never crash (round 2 §1.5).
     let budget_only = swarms
         .create(
             &h.owner(),
@@ -2227,6 +2230,19 @@ async fn swarm_optional_expiry_and_out_of_range_ttl_rejected() {
     assert_eq!(budget_only.ttl, None);
     assert_eq!(budget_only.expires_at, None);
     assert_eq!(budget_only.members.len(), 1);
+
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    let (raw_ttl_non_null, raw_expires_non_null): (bool, bool) = sqlx::query_as(
+        "SELECT ttl_s IS NOT NULL, expires_at IS NOT NULL FROM swarms WHERE id = $1",
+    )
+    .bind(budget_only.id.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        raw_ttl_non_null && raw_expires_non_null,
+        "budget-only swarm must store non-null ttl_s and expires_at sentinels for old readers"
+    );
 }
 
 #[tokio::test]

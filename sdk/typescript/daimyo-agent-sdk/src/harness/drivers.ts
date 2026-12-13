@@ -647,7 +647,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     const limits = new Map(aliases.map((alias) => {
       const reported = ctx.modelLimits?.get(alias);
       const maxTokens = Math.min(OMP_MAX_OUTPUT_TOKENS, reported?.maxOutputTokens ?? OMP_MAX_OUTPUT_TOKENS);
-      const reasoning = reported?.reasoning ?? reasoningEnabledAliases.has(alias);
+      const reasoning = reasoningEnabledAliases.has(alias) && (reported?.reasoning ?? true);
       return [alias, { maxTokens, contextWindow: reported?.contextWindow, reasoning }] as const;
     }));
     const models = [

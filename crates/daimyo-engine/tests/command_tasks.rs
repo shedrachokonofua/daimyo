@@ -402,7 +402,7 @@ async fn command_task_validation_image_deadline_grants_and_idempotency() {
         .await
         .expect("strict digest under allowed repo succeeds");
     assert_eq!(repo_view.mode.as_deref(), Some("command"));
-    assert_eq!(repo_view.agent.as_str(), "command-runner");
+    assert_eq!(repo_view.agent.as_str(), "daimyo-internal-command-runner");
     assert_eq!(repo_view.operation.as_str(), "exec");
     assert_eq!(repo_view.revision.as_str(), "r-1");
     assert_eq!(repo_view.command_class.as_deref(), Some("repo-runner"));

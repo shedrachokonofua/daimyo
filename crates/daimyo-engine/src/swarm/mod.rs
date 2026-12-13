@@ -548,23 +548,14 @@ impl Swarms {
         .await?
         .or_deny()?;
 
-        // An explicit `ttl` outside `60s..=30d` is rejected rather than clamped
-        // (`00-read-first.md` §0.2 item 10). When `ttl` is omitted:
+        // Preserve origin/main clamping (`60s..=30d`) for explicit `ttl` so
+        // REST, MCP, and workflow callers passing out-of-range values never
+        // break on deploy (review round 2 §1.3). When `ttl` is omitted:
         // - if the swarm has a budget (`budget_usd` or `accounting`), expiry is
-        //   optional (`None`);
-        // - otherwise, preserve backwards compatibility for existing REST, MCP,
-        //   and workflow callers by defaulting to `DEFAULT_SWARM_TTL` (4 hours).
+        //   optional (`None`, stored with non-null sentinels for old readers);
+        // - otherwise, default to `DEFAULT_SWARM_TTL` (4 hours).
         let validated_ttl = match req.ttl {
-            Some(ttl) => {
-                if ttl < MIN_SWARM_TTL || ttl > MAX_SWARM_TTL {
-                    return Err(invalid(format!(
-                        "ttl must be between {}s and {}s (30d)",
-                        MIN_SWARM_TTL.as_secs(),
-                        MAX_SWARM_TTL.as_secs()
-                    )));
-                }
-                Some(ttl)
-            }
+            Some(ttl) => Some(ttl.clamp(MIN_SWARM_TTL, MAX_SWARM_TTL)),
             None => {
                 if req.budget_usd.is_some() || req.accounting.is_some() {
                     None
@@ -2043,7 +2034,11 @@ impl Swarms {
         let Ok(Some(swarm)) = swarms::lock(&mut tx, id).await else {
             return;
         };
-        if swarm.state != SwarmState::Open || swarm.expires_at.is_none_or(|exp| Utc::now() < exp) {
+        if swarm.state != SwarmState::Open
+            || swarm
+                .effective_expires_at()
+                .is_none_or(|exp| Utc::now() < exp)
+        {
             return;
         }
         let Ok(to_release) = close_swarm_in(
@@ -2610,7 +2605,7 @@ async fn insert_member_in_tx(
         .idle_ttl
         .unwrap_or_else(|| sessions_spec.idle_ttl())
         .min(Duration::from_secs(24 * 60 * 60));
-    let (member_max_lifetime_s, member_expires_at) = match swarm.expires_at {
+    let (member_max_lifetime_s, member_expires_at) = match swarm.effective_expires_at() {
         Some(exp) => ((exp - Utc::now()).num_seconds().max(60), exp),
         None => {
             let lifetime = sessions_spec
@@ -3055,8 +3050,8 @@ async fn load_swarm_view(
         project: row.project_name().map_err(row_unreadable)?,
         owner: row.owner.clone(),
         state: row.state,
-        ttl: row.ttl_s,
-        expires_at: row.expires_at,
+        ttl: row.effective_ttl_s(),
+        expires_at: row.effective_expires_at(),
         budget_usd: row.budget_usd,
         member_turn_budget_usd: row.member_turn_budget_usd,
         settled_spend_usd,
@@ -3142,7 +3137,11 @@ fn item_view_of(row: &swarms::SwarmItemRow) -> Result<SwarmItemView, Problem> {
 }
 
 fn ensure_open(swarm: &swarms::SwarmRow) -> Result<(), Problem> {
-    if swarm.state != SwarmState::Open || swarm.expires_at.is_some_and(|exp| Utc::now() >= exp) {
+    if swarm.state != SwarmState::Open
+        || swarm
+            .effective_expires_at()
+            .is_some_and(|exp| Utc::now() >= exp)
+    {
         return Err(Problem::new(ProblemKind::Conflict)
             .with_detail(format!("swarm {} is not open", swarm.id)));
     }

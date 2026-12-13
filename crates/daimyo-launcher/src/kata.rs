@@ -624,21 +624,48 @@ impl Backend for KataPodBackend {
             .expect("grants_data holds the grants file");
         let mut line = candidate.0.clone();
         line.push(b'\n');
-        let mut args = vec![
-            "install-grants".to_owned(),
-            "--expected-sha256".to_owned(),
-            expected,
-        ];
-        if grants.revoked || grants.grants.is_empty() {
-            args.push("--wait-drain".to_owned());
-        }
-        match tokio::time::timeout(
+        let wants_wait_drain = grants.revoked || grants.grants.is_empty();
+        // Pre-deploy (origin/main) sidecars do not recognize `--wait-drain` and
+        // reject any 3rd argument on `install-grants`. Only pass `--wait-drain`
+        // when the sidecar advertises our capabilities subcommand, and also fall
+        // back to the legacy 2-arg call if `install-grants` rejects the flag
+        // (review round 2 §1.4).
+        let use_wait_drain = if wants_wait_drain {
+            match self.sidecar_supports_scoped_git(handle).await {
+                Ok(supported) => supported,
+                Err(LaunchError::PodVanished(msg)) => return Err(LaunchError::PodVanished(msg)),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let args = install_grants_args(&expected, use_wait_drain);
+        let install_res = tokio::time::timeout(
             INSTALL_GRANTS_TIMEOUT,
             self.exec(handle, &args, Some(&line)),
         )
-        .await
-        {
+        .await;
+        match install_res {
             Ok(Ok(_)) => {}
+            Ok(Err(error)) if use_wait_drain && is_legacy_install_grants_arg_error(&error) => {
+                let fallback_args = install_grants_args(&expected, false);
+                match tokio::time::timeout(
+                    INSTALL_GRANTS_TIMEOUT,
+                    self.exec(handle, &fallback_args, Some(&line)),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        return Err(LaunchError::GrantsDeliveryUncertain(Box::new(err)));
+                    }
+                    Err(_) => {
+                        return Err(LaunchError::GrantsDeliveryUncertain(Box::new(
+                            LaunchError::ExecTimeout(INSTALL_GRANTS_TIMEOUT),
+                        )));
+                    }
+                }
+            }
             Ok(Err(error)) => return Err(LaunchError::GrantsDeliveryUncertain(Box::new(error))),
             Err(_) => {
                 return Err(LaunchError::GrantsDeliveryUncertain(Box::new(
@@ -1659,6 +1686,30 @@ fn classify_live_inputs_exec_error(error: LaunchError) -> LaunchError {
     error
 }
 
+fn install_grants_args(expected: &str, use_wait_drain: bool) -> Vec<String> {
+    let mut args = vec![
+        "install-grants".to_owned(),
+        "--expected-sha256".to_owned(),
+        expected.to_owned(),
+    ];
+    if use_wait_drain {
+        args.push("--wait-drain".to_owned());
+    }
+    args
+}
+
+/// Detects the error emitted by a pre-deploy (`origin/main`) `install-grants`
+/// parser that only accepts the 2-argument form `--expected-sha256 <hex>`.
+fn is_legacy_install_grants_arg_error(error: &LaunchError) -> bool {
+    match error {
+        LaunchError::Handle(detail) => {
+            detail.contains("usage: install-grants --expected-sha256")
+                || detail.contains("unexpected argument --wait-drain")
+        }
+        _ => false,
+    }
+}
+
 enum WaitPollError {
     Vanished(String),
     Transient(LaunchError),
@@ -2182,7 +2233,7 @@ mod restore_tests {
                 workload: workload.clone(),
                 org: OrgName::new("seven30").unwrap(),
                 project: ProjectName::new("cicada").unwrap(),
-                agent: AgentName::new("command-runner").unwrap(),
+                agent: AgentName::new("daimyo-internal-command-runner").unwrap(),
             },
             image: "registry.example/runner@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_owned(),
             resources: Resources {
@@ -2396,5 +2447,27 @@ mod restore_tests {
         .expect_err("exhausted retries must fail");
         assert!(matches!(err, LaunchError::Handle(_)));
         assert_eq!(exhaust_attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn install_grants_args_and_legacy_fallback_detection() {
+        let hex = "a".repeat(64);
+        assert_eq!(
+            install_grants_args(&hex, true),
+            vec!["install-grants", "--expected-sha256", &hex, "--wait-drain"]
+        );
+        assert_eq!(
+            install_grants_args(&hex, false),
+            vec!["install-grants", "--expected-sha256", &hex]
+        );
+        assert!(is_legacy_install_grants_arg_error(&LaunchError::Handle(
+            "sidecar exited 1: install-grants: usage: install-grants --expected-sha256 <sha256 hex>; the grants file is read from stdin".to_owned()
+        )));
+        assert!(is_legacy_install_grants_arg_error(&LaunchError::Handle(
+            "sidecar exited 1: unexpected argument --wait-drain".to_owned()
+        )));
+        assert!(!is_legacy_install_grants_arg_error(&LaunchError::Handle(
+            "sidecar exited 1: expected sha256 mismatch".to_owned()
+        )));
     }
 }

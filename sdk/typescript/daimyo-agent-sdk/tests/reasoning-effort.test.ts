@@ -112,11 +112,17 @@ test("omp driver passes --thinking once and derives models.yml reasoning flag fr
   expect(withEffort[withEffort.indexOf("--thinking") + 1]).toBe("medium");
   expect(readFileSync(join(root, "omp", "models.yml"), "utf-8")).toContain("reasoning: true");
 
-  // Capable model from gateway metadata gets reasoning: true even without explicit effort.
+  // Capable model from gateway metadata MUST stay reasoning: false when no effort is configured (round 2 §1.6).
   driver.invocation({ prompt: "hi", persist: false, model: "capable" });
-  const yml = readFileSync(join(root, "omp", "models.yml"), "utf-8");
-  expect(yml).toContain('id: "capable"');
-  expect(yml).toContain("reasoning: true");
+  const ymlWithoutEffort = readFileSync(join(root, "omp", "models.yml"), "utf-8");
+  const capableSection = ymlWithoutEffort.slice(ymlWithoutEffort.indexOf('id: "capable"'));
+  expect(capableSection).toContain("reasoning: false");
+
+  // Once effort IS explicitly configured on that capable model, reasoning becomes true.
+  driver.invocation({ prompt: "hi", persist: false, model: "capable", reasoningEffort: "high" });
+  const ymlWithEffort = readFileSync(join(root, "omp", "models.yml"), "utf-8");
+  const capableEnabled = ymlWithEffort.slice(ymlWithEffort.indexOf('id: "capable"'));
+  expect(capableEnabled).toContain("reasoning: true");
 });
 
 test("session runner respawns CLI with --resume when reasoningEffort changes across turns", async () => {
