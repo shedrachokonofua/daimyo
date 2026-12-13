@@ -435,9 +435,15 @@ fn refreshed(listener: &Listener, grants: &GrantsWatch, current: &GrantsFile) ->
             .listeners()
             .into_iter()
             .find(|planned| planned.bind == listener.bind)
-            .unwrap_or_else(|| Listener {
-                bind: listener.bind,
-                routes: Vec::new(),
+            .unwrap_or_else(|| {
+                if current.revoked {
+                    Listener {
+                        bind: listener.bind,
+                        routes: Vec::new(),
+                    }
+                } else {
+                    listener.clone()
+                }
             }),
         Err(error) => {
             tracing::warn!(%error, "reloaded grants did not build routes; keeping the previous listener");

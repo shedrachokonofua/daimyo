@@ -1675,7 +1675,7 @@ impl Sessions {
             true
         } else if let Some(raw_handle) = row.pod_handle.clone() {
             let handle = daimyo_launcher::Handle(raw_handle);
-            let empty = daimyo_types::grants::GrantsFile::new(workload, Vec::new());
+            let empty = daimyo_types::grants::GrantsFile::revoked(workload);
             match self.deps.backend.replace_grants(&handle, &empty).await {
                 Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
                 Err(error) => {
@@ -2659,6 +2659,41 @@ async fn queue_turn_inner(
     let deadline = row.expires_at;
     let task = TaskId::generate();
 
+    // Claim the principal's idempotency key BEFORE reserving spend on any swarm
+    // or Budget hierarchy so a concurrent identical retry that loses the race
+    // never inserts orphaned `budget_reservation_legs` rows (§8.3, 1.3).
+    match idempotency::claim(conn, turn_key_ref, task.as_str(), &turn_hash)
+        .await
+        .map_err(unavailable)?
+    {
+        idempotency::Claim::Owned => {}
+        idempotency::Claim::Held {
+            resource_id,
+            request_hash: held,
+        } => {
+            if held.as_deref().is_some_and(|h| h != turn_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            let existing = parse::<TaskId>("task", &resource_id)?;
+            let task_row = admission::load_row(conn, &existing).await?;
+            let turn_num = task_row
+                .turn
+                .and_then(|t| u32::try_from(t).ok())
+                .unwrap_or(1);
+            let view = TaskView::from_row(&task_row).map_err(row_unreadable)?;
+            let current = sessions::get(conn, &session)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| not_found(&session))?;
+            return Ok(TurnView {
+                session: SessionView::from_row(&current)?,
+                turn: turn_num,
+                task: view,
+                steer: None,
+            });
+        }
+    }
+
     // Swarm turns lock the swarm & its backing Budget hierarchy and reserve tail-safe spend.
     let swarm_reservation = crate::swarm::reserve_turn_budget(conn, &row, &task).await?;
 
@@ -2705,38 +2740,6 @@ async fn queue_turn_inner(
                 .or(mg.budget_usd)
                 .and_then(|u| daimyo_types::budget::usd_f64_to_microusd(u).ok());
             crate::budgets::reserve_for_task(conn, &org, budget_id, &task, desired_cap).await?;
-        }
-    }
-
-    match idempotency::claim(conn, turn_key_ref, task.as_str(), &turn_hash)
-        .await
-        .map_err(unavailable)?
-    {
-        idempotency::Claim::Owned => {}
-        idempotency::Claim::Held {
-            resource_id,
-            request_hash: held,
-        } => {
-            if held.as_deref().is_some_and(|h| h != turn_hash) {
-                return Err(admission::idempotency_conflict_problem());
-            }
-            let existing = parse::<TaskId>("task", &resource_id)?;
-            let task_row = admission::load_row(conn, &existing).await?;
-            let turn_num = task_row
-                .turn
-                .and_then(|t| u32::try_from(t).ok())
-                .unwrap_or(1);
-            let view = TaskView::from_row(&task_row).map_err(row_unreadable)?;
-            let current = sessions::get(conn, &session)
-                .await
-                .map_err(unavailable)?
-                .ok_or_else(|| not_found(&session))?;
-            return Ok(TurnView {
-                session: SessionView::from_row(&current)?,
-                turn: turn_num,
-                task: view,
-                steer: None,
-            });
         }
     }
     tasks::insert(

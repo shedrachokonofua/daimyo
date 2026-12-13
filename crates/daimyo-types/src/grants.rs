@@ -74,6 +74,12 @@ pub struct GrantsFile {
     /// SandboxClass names the workload may create sandboxes from (WS-9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandboxes: Vec<String>,
+    /// True when the engine explicitly fenced this workload's grants (revocation).
+    ///
+    /// Absent/`false` on ordinary startup and credential renewals so the sidecar
+    /// preserves startup listeners unless grants were explicitly revoked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
 }
 
 impl GrantsFile {
@@ -93,7 +99,16 @@ impl GrantsFile {
             session_alarms: false,
             org: None,
             sandboxes: Vec::new(),
+            revoked: false,
         }
+    }
+
+    /// Builds an explicitly revoked (empty) grants file that instructs the
+    /// sidecar to drop routes on every listener and refuse new writes.
+    pub fn revoked(workload: Workload) -> Self {
+        let mut file = Self::new(workload, Vec::new());
+        file.revoked = true;
+        file
     }
 
     /// Sets the organization name for this workload.

@@ -192,17 +192,29 @@ impl Admission {
             key: &req.idempotency_key,
         };
         let hash = request_hash(req, endpoint);
+        let legacy_no_files_hash = (!req.files.is_empty() && req.accounting.is_none())
+            .then(|| request_hash_without_files(req, endpoint));
         if let Some((resource_id, held_hash)) = idempotency::held_with_hash(&mut tx, early_key)
             .await
             .map_err(unavailable)?
         {
-            let hash_mismatch = held_hash.as_deref().is_some_and(|h| h != hash)
+            let existing = parse_task_id(&resource_id)?;
+            let mut hash_mismatch = held_hash.as_deref().is_some_and(|h| h != hash)
                 || (held_hash.is_none()
-                    && (req.expected_revision.is_some() || req.grant_scope.is_some()));
+                    && (req.expected_revision.is_some()
+                        || req.grant_scope.is_some()
+                        || req.accounting.is_some()));
+            if hash_mismatch
+                && let Some(ref legacy) = legacy_no_files_hash
+                && held_hash.as_deref() == Some(legacy.as_str())
+                && let Ok(row) = load_row(&mut tx, &existing).await
+                && row.files == serde_json::to_value(&req.files).unwrap_or_default()
+            {
+                hash_mismatch = false;
+            }
             if hash_mismatch {
                 return Err(idempotency_conflict_problem());
             }
-            let existing = parse_task_id(&resource_id)?;
             let caller = caller_context(&mut tx, principal).await;
             let decision = authorize(
                 &self.deps,
@@ -448,13 +460,23 @@ impl Admission {
                 resource_id,
                 request_hash: held,
             } => {
-                let hash_mismatch = held.as_deref().is_some_and(|h| h != hash)
+                let existing = parse_task_id(&resource_id)?;
+                let mut hash_mismatch = held.as_deref().is_some_and(|h| h != hash)
                     || (held.is_none()
-                        && (req.expected_revision.is_some() || req.grant_scope.is_some()));
+                        && (req.expected_revision.is_some()
+                            || req.grant_scope.is_some()
+                            || req.accounting.is_some()));
+                if hash_mismatch
+                    && let Some(ref legacy) = legacy_no_files_hash
+                    && held.as_deref() == Some(legacy.as_str())
+                    && let Ok(row) = load_row(&mut tx, &existing).await
+                    && row.files == serde_json::to_value(&req.files).unwrap_or_default()
+                {
+                    hash_mismatch = false;
+                }
                 if hash_mismatch {
                     return Err(idempotency_conflict_problem());
                 }
-                let existing = parse_task_id(&resource_id)?;
                 return load_view(&mut tx, &existing).await;
             }
         }
@@ -942,7 +964,7 @@ impl Admission {
             true
         } else if let Some(raw_handle) = row.backend_handle.clone() {
             let handle = daimyo_launcher::Handle(raw_handle);
-            let empty = daimyo_types::grants::GrantsFile::new(workload, Vec::new());
+            let empty = daimyo_types::grants::GrantsFile::revoked(workload);
             match self.deps.backend.replace_grants(&handle, &empty).await {
                 Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
                 Err(error) => {
@@ -1904,6 +1926,17 @@ fn invalid_deadline(message: String) -> Problem {
 /// The hash an idempotency key is bound to: everything that selects and shapes
 /// the task, so the same key on another target or body is told apart (§8.2).
 fn request_hash(req: &CreateTask, endpoint: &str) -> String {
+    request_hash_inner(req, endpoint, true)
+}
+
+/// Pre-deploy hash shape (omitting `files`) used only when comparing an
+/// already-held non-accounting key whose stored task row carries the exact same
+/// `files` payload, so identical retries across a rolling deploy do not conflict.
+fn request_hash_without_files(req: &CreateTask, endpoint: &str) -> String {
+    request_hash_inner(req, endpoint, false)
+}
+
+fn request_hash_inner(req: &CreateTask, endpoint: &str, include_files: bool) -> String {
     let mut shape = json!({
         "project": req.project.as_str(),
         "agent": req.agent.as_str(),
@@ -1922,7 +1955,7 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     if !req.memory.is_empty() {
         shape["memory"] = json!(&req.memory);
     }
-    if !req.files.is_empty() {
+    if include_files && !req.files.is_empty() {
         shape["files"] = json!(&req.files);
     }
     if let Some(model) = &req.model {

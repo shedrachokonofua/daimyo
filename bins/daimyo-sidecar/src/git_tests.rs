@@ -776,8 +776,8 @@ async fn push_after_live_grant_revoke_is_refused() {
     )
     .await;
 
-    // Revoke grants live via install-grants with an empty grant list.
-    let revoked = GrantsFile::new(workload, Vec::new());
+    // Revoke grants live via install-grants with an explicitly revoked grant list.
+    let revoked = GrantsFile::revoked(workload);
     let revoked_bytes = serde_json::to_vec(&revoked).unwrap();
     let expected_sha = crate::install_grants::sha256_hex(&initial_bytes);
     crate::install_grants::install(&revoked_bytes, &expected_sha, &mounted_path, &live_dir)
@@ -813,5 +813,88 @@ async fn push_after_live_grant_revoke_is_refused() {
     assert!(
         !after_revoke.status.success(),
         "push after grant revoke must be refused"
+    );
+}
+
+#[tokio::test]
+async fn non_revoked_reload_preserves_startup_listener_on_missing_port_grant() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("reload-renewal");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("seven30/routefit");
+    let upstream = spawn_backend(backend).await;
+
+    let mounted_dir = scratch.0.join("mounted");
+    let live_dir = scratch.0.join("live");
+    std::fs::create_dir_all(&mounted_dir).unwrap();
+    let mounted_path = mounted_dir.join("grants.json");
+    let live_path = live_dir.join("grants.json");
+
+    let workload = daimyo_types::workload::Workload::Task(daimyo_types::ids::TaskId::generate());
+    let initial = GrantsFile::new(
+        workload.clone(),
+        vec![IssuedGrant::Git {
+            name: "repo".to_owned(),
+            upstream: url::Url::parse(&upstream).unwrap(),
+            repo: "seven30/routefit".to_owned(),
+            access: GitAccess::Write,
+            token: SecretString::new("tok-initial".to_owned()),
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+        }],
+    );
+    let initial_bytes = serde_json::to_vec(&initial).unwrap();
+    std::fs::write(&mounted_path, &initial_bytes).unwrap();
+    let mut config = SidecarConfig::from_grants_at(mounted_path.clone(), initial).unwrap();
+    config.live_path = Some(live_path);
+    let _sidecar = start_sidecar_config(config).await;
+
+    // A non-revoked reload (revoked=false) where the git grant is absent preserves
+    // the startup listener (matching origin/main renewal behavior: the route still
+    // matches instead of returning 403/404 from an emptied listener).
+    let partial_renewal = GrantsFile::new(workload.clone(), Vec::new());
+    let renewal_bytes = serde_json::to_vec(&partial_renewal).unwrap();
+    let expected_sha = crate::install_grants::sha256_hex(&initial_bytes);
+    crate::install_grants::install(&renewal_bytes, &expected_sha, &mounted_path, &live_dir)
+        .expect("install non-revoked reload");
+
+    let info_url = format!(
+        "http://127.0.0.1:{}/seven30/routefit.git/info/refs?service=git-upload-pack",
+        ports::GIT
+    );
+    let resp_renewal = TokioCommand::new("curl")
+        .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}", &info_url])
+        .output()
+        .await
+        .expect("curl under non-revoked reload");
+    let code_renewal = String::from_utf8_lossy(&resp_renewal.stdout);
+    assert_ne!(
+        code_renewal, "403",
+        "non-revoked reload must keep startup listener routes (got HTTP {code_renewal})"
+    );
+    assert_ne!(
+        code_renewal, "404",
+        "non-revoked reload must keep startup listener routes (got HTTP {code_renewal})"
+    );
+
+    // An explicitly revoked reload (revoked=true) drops every route on that port.
+    let revoked = GrantsFile::revoked(workload);
+    let revoked_bytes = serde_json::to_vec(&revoked).unwrap();
+    let renewal_sha = crate::install_grants::sha256_hex(&renewal_bytes);
+    crate::install_grants::install(&revoked_bytes, &renewal_sha, &mounted_path, &live_dir)
+        .expect("install revoked reload");
+
+    let resp_revoked = TokioCommand::new("curl")
+        .args(["-sS", "-o", "/dev/null", "-w", "%{http_code}", &info_url])
+        .output()
+        .await
+        .expect("curl under revoked reload");
+    let code_revoked = String::from_utf8_lossy(&resp_revoked.stdout);
+    assert!(
+        code_revoked == "403" || code_revoked == "404",
+        "revoked reload must drop listener routes (got HTTP {code_revoked})"
     );
 }

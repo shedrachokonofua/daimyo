@@ -47,6 +47,14 @@ pub use command_task::CreateCommandTask;
 pub use completion::{
     cleanup_workload_sandboxes, reap_orphan_task_objects, reconcile_provisional, settle_terminal,
 };
+
+#[doc(hidden)]
+pub async fn refresh_background_session_spend_for_test(
+    deps: &EngineDeps,
+    session: &daimyo_types::ids::SessionId,
+) -> Result<f64, String> {
+    completion::refresh_background_session_spend(deps, session).await
+}
 pub use config::{Caps, EngineConfig, WorkspacePvcConfig};
 pub use datasets::{DatasetEntry, DatasetWritten, list_datasets, read_dataset, write_dataset};
 pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};

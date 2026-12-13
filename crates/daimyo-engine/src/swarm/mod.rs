@@ -59,6 +59,8 @@ const SWARM_MEMBER_SCOPE: &str = "swarm-members";
 /// Scope of idempotency keys for posted swarm messages.
 const SWARM_MESSAGE_SCOPE: &str = "swarm-messages";
 
+/// Default swarm TTL when neither `ttl` nor a budget is given (4 hours).
+const DEFAULT_SWARM_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 /// Minimum swarm TTL when specified (60 seconds).
 const MIN_SWARM_TTL: Duration = Duration::from_secs(60);
 /// Maximum swarm TTL when specified (30 days).
@@ -505,6 +507,33 @@ impl Swarms {
             tx.commit().await.map_err(unavailable)?;
             return Ok(view);
         }
+        // Rolling-deploy compatibility: existing non-accounting callers retrying
+        // a pre-deploy org-scoped (`principal = ''`) swarm key replay the first
+        // swarm rather than creating a duplicate (§8.3 forbids adopting legacy
+        // hashless mappings for Cicada accounting bindings).
+        if req.accounting.is_none()
+            && let Some((existing, held_hash)) = idempotency::held_with_hash(
+                &mut tx,
+                idempotency::KeyRef {
+                    org_id: req.org.as_str(),
+                    scope: SWARM_SCOPE,
+                    principal: "",
+                    key: &req.idempotency_key,
+                },
+            )
+            .await
+            .map_err(unavailable)?
+        {
+            if held_hash.as_deref().is_some_and(|h| h != swarm_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            let id = parse::<SwarmId>("swarm", &existing)?;
+            let row = load_swarm(&mut tx, &id).await?;
+            authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
+            let view = load_swarm_view(&mut tx, &row).await?;
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(view);
+        }
 
         authorize(
             &self.deps,
@@ -519,9 +548,12 @@ impl Swarms {
         .await?
         .or_deny()?;
 
-        // A swarm must carry a lifetime (`ttl`) or a budget (`budget_usd` or
-        // `accounting`). An out-of-range `ttl` is rejected rather than clamped
-        // (`00-read-first.md` §0.2 item 10).
+        // An explicit `ttl` outside `60s..=30d` is rejected rather than clamped
+        // (`00-read-first.md` §0.2 item 10). When `ttl` is omitted:
+        // - if the swarm has a budget (`budget_usd` or `accounting`), expiry is
+        //   optional (`None`);
+        // - otherwise, preserve backwards compatibility for existing REST, MCP,
+        //   and workflow callers by defaulting to `DEFAULT_SWARM_TTL` (4 hours).
         let validated_ttl = match req.ttl {
             Some(ttl) => {
                 if ttl < MIN_SWARM_TTL || ttl > MAX_SWARM_TTL {
@@ -534,12 +566,11 @@ impl Swarms {
                 Some(ttl)
             }
             None => {
-                if req.budget_usd.is_none() && req.accounting.is_none() {
-                    return Err(invalid(
-                        "a swarm requires either a lifetime (ttl) or a budget",
-                    ));
+                if req.budget_usd.is_some() || req.accounting.is_some() {
+                    None
+                } else {
+                    Some(DEFAULT_SWARM_TTL)
                 }
-                None
             }
         };
         validate_positive_usd("budgetUsd", req.budget_usd)?;
@@ -1200,6 +1231,34 @@ impl Swarms {
             key: &req.idempotency_key,
         };
         if let Some((existing, held_hash)) = idempotency::held_with_hash(&mut tx, msg_key_ref)
+            .await
+            .map_err(unavailable)?
+        {
+            if held_hash.as_deref().is_some_and(|h| h != msg_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            if let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&existing) {
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(WorkflowKickoffOutcome::Posted(parsed));
+            }
+        }
+        // Rolling-deploy compatibility for pre-deploy org-scoped (`principal = ''`)
+        // swarm-message keys (only when no accounting binding is attached to the swarm).
+        let swarm_has_accounting = daimyo_store::budgets::get_swarm_accounting(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .and_then(|(budget_id, _)| budget_id)
+            .is_some();
+        if !swarm_has_accounting
+            && let Some((existing, held_hash)) = idempotency::held_with_hash(
+                &mut tx,
+                idempotency::KeyRef {
+                    org_id: &swarm.org_id,
+                    scope: SWARM_MESSAGE_SCOPE,
+                    principal: "",
+                    key: &req.idempotency_key,
+                },
+            )
             .await
             .map_err(unavailable)?
         {

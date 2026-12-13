@@ -573,17 +573,58 @@ pub async fn finish_mutation(
 }
 
 /// Sum of active (unsettled) reservations drawing on `(org_id, budget_id)`.
+/// Effective open reservation total for a budget, subtracting any provisional
+/// cost already added to `settled_microusd` for the same unsettled task so
+/// admission never double-counts provisional spend and the full leg (§8.4).
 pub async fn sum_reserved(conn: &mut PgConnection, org_id: &str, budget_id: &str) -> Result<i64> {
     let total: Option<i64> = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(reserved_microusd), 0)::BIGINT
-         FROM budget_reservation_legs
-         WHERE org_id = $1 AND budget_id = $2 AND NOT settled",
+        "SELECT COALESCE(SUM(
+             GREATEST(0::BIGINT, l.reserved_microusd - COALESCE(c.amount_microusd, 0::BIGINT))
+         ), 0)::BIGINT
+         FROM budget_reservation_legs l
+         LEFT JOIN LATERAL (
+             SELECT amount_microusd
+             FROM budget_cost_entries
+             WHERE org_id = l.org_id AND task_id = l.task_id AND NOT final
+             ORDER BY version DESC
+             LIMIT 1
+         ) c ON TRUE
+         WHERE l.org_id = $1 AND l.budget_id = $2 AND NOT l.settled",
     )
     .bind(org_id)
     .bind(budget_id)
     .fetch_one(conn)
     .await?;
     Ok(total.unwrap_or(0))
+}
+
+/// Terminal tasks that still hold an unsettled reservation leg or a non-final
+/// budget key and therefore need provisional budget reconciliation (§8.5).
+pub async fn list_unsettled_terminal_tasks(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<(String, String, Option<DateTime<Utc>>)>> {
+    let rows: Vec<(String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT DISTINCT t.org_id, t.id, t.ended_at
+         FROM tasks t
+         WHERE t.state IN ('succeeded', 'failed', 'canceled', 'timed_out', 'lost', 'needs_review', 'rejected')
+           AND (
+               EXISTS (
+                   SELECT 1 FROM budget_reservation_legs l
+                   WHERE l.task_id = t.id AND NOT l.settled
+               )
+               OR EXISTS (
+                   SELECT 1 FROM task_budget_keys k
+                   WHERE k.task_id = t.id AND NOT k.final
+               )
+           )
+         ORDER BY t.ended_at ASC NULLS LAST
+         LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows)
 }
 
 /// Count of unsettled tasks with open reservation legs or non-final keys on this budget.

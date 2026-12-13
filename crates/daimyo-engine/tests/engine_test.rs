@@ -7192,3 +7192,83 @@ async fn idempotency_hardening_and_admission_lookup() {
         format!("{}:{}", swarm_first.id, msg_first.seq)
     );
 }
+
+#[tokio::test]
+async fn pre_deploy_task_replay_with_files_matches_legacy_hash_without_files() {
+    let harness = Harness::new(None).await;
+    let deps = harness.deps(Duration::from_secs(30));
+    let admission = Admission::new(deps.clone());
+    let principal = harness.principal();
+
+    // Seed a task with files, then overwrite its idempotency_keys.request_hash
+    // with the pre-deploy hash (which omitted `files`) and key_digest = NULL.
+    let mut req = harness.request(AGENT, json!({"n": 7}));
+    req.idempotency_key = "legacy-files-task".to_owned();
+    let first = admission
+        .create_task(&principal, &req)
+        .await
+        .expect("first task admitted");
+
+    let legacy_files = vec![daimyo_types::files::FileInput {
+        key: Some("users/alice/doc.txt".to_owned()),
+        prefix: None,
+        path: "doc.txt".to_owned(),
+    }];
+    let legacy_hash = daimyo_store::idempotency::request_hash(&json!({
+        "project": req.project.as_str(),
+        "agent": req.agent.as_str(),
+        "operation": req.operation.as_str(),
+        "endpoint": "stable",
+        "deadline": req.deadline.map(|d| d.as_secs()),
+        "input": &req.input,
+        "outcome": &req.outcome,
+    }));
+    {
+        let mut conn = harness.store.engine_conn().await.unwrap();
+        sqlx::query("UPDATE tasks SET files = $1 WHERE id = $2")
+            .bind(serde_json::to_value(&legacy_files).unwrap())
+            .bind(first.id.as_str())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE idempotency_keys SET request_hash = $1, key_digest = NULL \
+             WHERE org_id = $2 AND scope = 'tasks' AND key = 'legacy-files-task'",
+        )
+        .bind(&legacy_hash)
+        .bind(harness.org.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    // Identical retry with the same `files` must replay the existing task, NOT conflict!
+    let mut retry_same = req.clone();
+    retry_same.files = legacy_files;
+    let replayed = admission
+        .create_task(&principal, &retry_same)
+        .await
+        .expect("identical retry of pre-deploy task with files must replay");
+    assert_eq!(replayed.id, first.id);
+
+    // Admission lookup must also find the pre-deploy row with NULL key_digest.
+    let digest = daimyo_store::idempotency::key_digest("legacy-files-task");
+    let looked_up = admission
+        .lookup_admission(&principal, &harness.org, "tasks", &digest, None)
+        .await
+        .expect("lookup finds pre-deploy task with NULL key_digest");
+    assert_eq!(looked_up.resource_id, first.id.as_str());
+
+    // Changing `files` on the same legacy key MUST still conflict.
+    let mut retry_changed = req.clone();
+    retry_changed.files = vec![daimyo_types::files::FileInput {
+        key: Some("users/alice/other.txt".to_owned()),
+        prefix: None,
+        path: "other.txt".to_owned(),
+    }];
+    let conflict = admission
+        .create_task(&principal, &retry_changed)
+        .await
+        .expect_err("changed files on legacy key must still conflict");
+    assert_eq!(conflict.kind, ProblemKind::IdempotencyKeyReused);
+}

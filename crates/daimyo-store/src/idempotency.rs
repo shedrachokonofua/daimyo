@@ -183,6 +183,12 @@ pub async fn held_with_hash(
 }
 
 /// Read-only admission lookup by `(org_id, scope, principal, key_digest)` (§8.1, §8.3).
+///
+/// Matches both indexed `key_digest` values and pre-migration / rolling-deploy
+/// rows where `key_digest IS NULL` by hashing `key` on the fly. For legacy
+/// org-scoped swarm scopes (`swarms`, `swarm-messages`), also checks
+/// `principal = ''` when no principal-scoped row exists; the engine still
+/// enforces read authorization on the returned resource.
 pub async fn lookup_by_digest(
     conn: &mut PgConnection,
     org_id: &str,
@@ -194,22 +200,56 @@ pub async fn lookup_by_digest(
         r#"
         SELECT scope, resource_id, request_hash
         FROM idempotency_keys
-        WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key_digest = $4
+        WHERE org_id = $1
+          AND scope = $2
+          AND principal = $3
+          AND (
+              key_digest = $4
+              OR (key_digest IS NULL AND encode(sha256(convert_to(key, 'UTF8')), 'hex') = $4)
+          )
         "#,
     )
     .bind(org_id)
     .bind(scope)
     .bind(principal)
     .bind(key_digest_hex)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(
-        row.map(|(scope, resource_id, request_hash)| AdmissionLookupRow {
+    if let Some((scope, resource_id, request_hash)) = row {
+        return Ok(Some(AdmissionLookupRow {
             scope,
             resource_id,
             request_hash,
-        }),
-    )
+        }));
+    }
+    if matches!(scope, "swarms" | "swarm-messages") && !principal.is_empty() {
+        let legacy: Option<(String, String, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT scope, resource_id, request_hash
+            FROM idempotency_keys
+            WHERE org_id = $1
+              AND scope = $2
+              AND principal = ''
+              AND (
+                  key_digest = $3
+                  OR (key_digest IS NULL AND encode(sha256(convert_to(key, 'UTF8')), 'hex') = $3)
+              )
+            "#,
+        )
+        .bind(org_id)
+        .bind(scope)
+        .bind(key_digest_hex)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((scope, resource_id, request_hash)) = legacy {
+            return Ok(Some(AdmissionLookupRow {
+                scope,
+                resource_id,
+                request_hash,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Releases a key this transaction [`claim`]ed for `resource_id`.

@@ -55,6 +55,9 @@ struct GatewayState {
     key_spend_microusd: HashMap<String, i64>,
     default_key_spend_microusd: i64,
     minted_requests: Vec<ModelKeyRequest>,
+    fail_spend_reads: bool,
+    upsert_delay_ms: u64,
+    fail_upserts: usize,
 }
 
 struct MockLiteLlm {
@@ -133,6 +136,9 @@ impl ModelKeys for MockLiteLlm {
         key_id: &str,
     ) -> Result<Option<i64>, daimyo_broker::BrokerError> {
         let s = self.state.lock().unwrap();
+        if s.fail_spend_reads {
+            return Ok(None);
+        }
         Ok(s.key_spend_microusd.get(key_id).copied())
     }
 
@@ -141,6 +147,9 @@ impl ModelKeys for MockLiteLlm {
         user_id: &str,
     ) -> Result<Option<SharedUserInfo>, daimyo_broker::BrokerError> {
         let s = self.state.lock().unwrap();
+        if s.fail_spend_reads {
+            return Ok(None);
+        }
         Ok(s.users.get(user_id).cloned())
     }
 
@@ -149,6 +158,24 @@ impl ModelKeys for MockLiteLlm {
         user_id: &str,
         max_budget_microusd: i64,
     ) -> Result<SharedUserInfo, daimyo_broker::BrokerError> {
+        let (delay, should_fail) = {
+            let mut s = self.state.lock().unwrap();
+            let fail = if s.fail_upserts > 0 {
+                s.fail_upserts -= 1;
+                true
+            } else {
+                false
+            };
+            (s.upsert_delay_ms, fail)
+        };
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if should_fail {
+            return Err(daimyo_broker::BrokerError::Model(
+                "injected upsert failure".to_owned(),
+            ));
+        }
         let mut s = self.state.lock().unwrap();
         let entry = s
             .users
@@ -511,7 +538,13 @@ async fn competing_keys_draw_on_one_budget_and_settle_cost_feed() {
                 "v2 failed: {:?}",
                 v2.failure_message
             );
-            break;
+            let cur = budgets
+                .get(&principal, &harness.org, "b-shared-pool")
+                .await
+                .unwrap();
+            if cur.unsettled_task_count == 0 {
+                break;
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -1027,4 +1060,336 @@ async fn swarm_ceiling_draws_on_budget_and_parent_intent_budget() {
             .and_then(serde_json::Value::as_str),
         Some("budget_disabled")
     );
+}
+
+/// 1.3 (provisional sweeper + no double-counting): a task whose gateway spend
+/// reading fails at completion keeps its reservation until the gateway answers
+/// again, then the engine/sweeper reconciles it to `final: true` and releases
+/// the reservation leg.
+#[tokio::test]
+async fn provisional_cost_reconciles_releases_reservation_and_avoids_double_counting() {
+    let h = BudgetHarness::new(300_000).await;
+    let b = Budgets::new(h.deps.clone());
+    let p = h.principal();
+    b.create(
+        &p,
+        &CreateBudget {
+            org: h.org.clone(),
+            id: Some("b-prov".to_owned()),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: 1_500_000,
+            enabled: true,
+            idempotency_key: Some("c-prov".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // First spend read at completion fails -> cost stays provisional and reservation stays held.
+    h.gateway.state.lock().unwrap().fail_spend_reads = true;
+    let adm = Admission::new(h.deps.clone());
+    let t = adm
+        .create_task(&p, &h.task_req("k-prov-1", "b-prov", "op-prov"))
+        .await
+        .unwrap();
+
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(Engine::new(h.deps.clone()).run(shutdown.clone()));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !adm.get(&p, &t.id).await.unwrap().state.is_terminal() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "task did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Wait briefly for inline settlement to record the provisional row.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mid = b.get(&p, &h.org, "b-prov").await.unwrap();
+    assert_eq!(mid.unsettled_task_count, 1);
+
+    // Now the gateway answers again -> engine sweeps and finalizes the task,
+    // releasing the reservation leg and recording the final $0.30 cost entry.
+    h.gateway.state.lock().unwrap().fail_spend_reads = false;
+    let reconcile_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let cur = b.get(&p, &h.org, "b-prov").await.unwrap();
+        if cur.unsettled_task_count == 0 && cur.reserved_microusd == "0" {
+            assert_eq!(cur.settled_microusd, "300000");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reconcile_deadline,
+            "provisional budget task never reconciled: reserved={} unsettled={} settled={}",
+            cur.reserved_microusd,
+            cur.unsettled_task_count,
+            cur.settled_microusd
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let feed = b
+        .list_costs(
+            &p,
+            &h.org,
+            "b-prov",
+            &CostFeedQuery {
+                after: None,
+                limit: Some(20),
+                snapshot: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        feed.items
+            .iter()
+            .any(|i| i.task_id == t.id.as_str() && i.is_final && i.amount_microusd == "300000"),
+        "expected final 300000 entry in cost feed, got {:?}",
+        feed.items
+    );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+/// 1.3 (concurrent identical turn sends): racing identical `Sessions::send`
+/// calls with the same idempotency key must admit one turn and hold ONE
+/// reservation leg, never leaking orphaned legs from losing racers.
+#[tokio::test]
+async fn concurrent_identical_turn_sends_do_not_leak_reservation_legs() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let sessions = Arc::new(daimyo_engine::session::Sessions::new(h.deps.clone()));
+    let p = h.principal();
+
+    b.create(
+        &p,
+        &CreateBudget {
+            org: h.org.clone(),
+            id: Some("b-turn-race".to_owned()),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: 50_000_000,
+            enabled: true,
+            idempotency_key: Some("c-turn-race".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let sess = sessions
+        .create(
+            &p,
+            &daimyo_engine::session::CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new(AGENT).unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: None,
+                outcome: None,
+                idempotency_key: "sess-race-1".to_owned(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: None,
+                on_closed: Default::default(),
+                expected_revision: None,
+                grant_scope: None,
+                accounting: Some(AccountingBinding {
+                    budget_id: "b-turn-race".to_owned(),
+                    budget_org: None,
+                    label: Some("race".to_owned()),
+                    operation: None,
+                }),
+            },
+        )
+        .await
+        .expect("session created");
+
+    // Hold a FOR UPDATE lock on the session row briefly so both concurrent
+    // identical sends deterministically pass the early non-locking lookup and
+    // serialize on `sessions::lock_state`.
+    let mut hold_tx = h.deps.store.engine_tx().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(sess.id.as_str())
+        .fetch_one(&mut *hold_tx)
+        .await
+        .unwrap();
+
+    let send_a = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        let p = p.clone();
+        let sid = sess.id.clone();
+        async move {
+            sessions
+                .send(
+                    &p,
+                    &sid,
+                    &daimyo_engine::session::SendMessage {
+                        input: json!({"msg": "same"}),
+                        idempotency_key: "same-turn-key".to_owned(),
+                        trigger: TriggerKind::Api,
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+    });
+    let send_b = tokio::spawn({
+        let sessions = Arc::clone(&sessions);
+        let p = p.clone();
+        let sid = sess.id.clone();
+        async move {
+            sessions
+                .send(
+                    &p,
+                    &sid,
+                    &daimyo_engine::session::SendMessage {
+                        input: json!({"msg": "same"}),
+                        idempotency_key: "same-turn-key".to_owned(),
+                        trigger: TriggerKind::Api,
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+    });
+    // Wait until both tasks have passed early lookup and are blocked on the session lock.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    hold_tx.commit().await.unwrap();
+
+    let turn_a = send_a.await.unwrap().expect("send A succeeds");
+    let turn_b = send_b.await.unwrap().expect("send B succeeds");
+    assert_eq!(
+        turn_a.task.id, turn_b.task.id,
+        "concurrent retries return the same turn"
+    );
+
+    // Only ONE $1.00 reservation leg should exist, never 2!
+    let after = b.get(&p, &h.org, "b-turn-race").await.unwrap();
+    assert_eq!(
+        after.reserved_microusd, "1000000",
+        "concurrent identical turn sends leaked reservation legs: got {}",
+        after.reserved_microusd
+    );
+}
+
+/// Section 2.2: member background-job spend must still count against a
+/// budget-backed swarm's `swarm:<id>` ceiling.
+#[tokio::test]
+async fn swarm_member_background_job_spend_counts_against_swarm_budget() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let swarms = daimyo_engine::Swarms::new(h.deps.clone());
+    let sessions = daimyo_engine::session::Sessions::new(h.deps.clone());
+    let p = h.principal();
+
+    // Create a swarm with $1.00 budget (creates `swarm:<id>`).
+    let swarm = swarms
+        .create(
+            &p,
+            &daimyo_engine::swarm::CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(3600)),
+                budget_usd: Some(1.0),
+                member_turn_budget_usd: Some(1.0),
+                idempotency_key: "sw-bg-spend".to_owned(),
+                members: vec![daimyo_engine::swarm::CreateSwarmMember {
+                    agent: AgentName::new(AGENT).unwrap(),
+                    operation: OperationName::new("say").unwrap(),
+                    endpoint: None,
+                    alias: Some("bg".to_owned()),
+                    idle_ttl: None,
+                    turn_budget_usd: None,
+                    warm: false,
+                    reply_to: None,
+                    memory: Vec::new(),
+                    declared_memory: Vec::new(),
+                    idempotency_key: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("swarm created");
+
+    let member_sid = swarm.members[0].session_id.clone();
+    let swarm_budget_id = format!("swarm:{}", swarm.id);
+
+    // Simulate a background-session user spend reading of $1.00 for the member
+    // session and run the background spend rollup path.
+    let user_id = daimyo_broker::session_user_id(&h.org, &member_sid);
+    h.gateway.state.lock().unwrap().users.insert(
+        user_id.clone(),
+        SharedUserInfo {
+            user_id,
+            max_budget_microusd: Some(5_000_000),
+            spend_microusd: 1_000_000,
+        },
+    );
+    // Mark session's compiled revision as background-jobs-capable so
+    // `refresh_background_session_spend` rolls the spend into the parent swarm.
+    {
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        let mut compiled: daimyo_config::CompiledRevision = serde_json::from_value(
+            sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT compiled FROM revisions WHERE org_id = $1 AND agent = $2 AND id = 'r-1'",
+            )
+            .bind(h.org.as_str())
+            .bind(AGENT)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        compiled.config_contents = json!({
+            "harness": {
+                "backgroundJobs": {
+                    "enabled": true,
+                    "budgetUsd": 5.0
+                }
+            }
+        });
+        sqlx::query(
+            "UPDATE revisions SET compiled = $1 WHERE org_id = $2 AND agent = $3 AND id = 'r-1'",
+        )
+        .bind(serde_json::to_value(&compiled).unwrap())
+        .bind(h.org.as_str())
+        .bind(AGENT)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    daimyo_engine::refresh_background_session_spend_for_test(&h.deps, &member_sid)
+        .await
+        .expect("background spend refreshed");
+
+    let sb = b.get(&p, &h.org, &swarm_budget_id).await.unwrap();
+    assert_eq!(
+        sb.settled_microusd, "1000000",
+        "member background spend must roll into swarm:<id> budget"
+    );
+
+    // Next turn on the swarm must now be refused because the $1.00 swarm budget is exhausted.
+    let err = sessions
+        .send(
+            &p,
+            &member_sid,
+            &daimyo_engine::session::SendMessage {
+                input: json!({}),
+                idempotency_key: "sw-bg-turn-after".to_owned(),
+                trigger: TriggerKind::Api,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("exhausted swarm budget must refuse turn");
+    assert_eq!(err.kind, ProblemKind::BudgetExceeded);
 }

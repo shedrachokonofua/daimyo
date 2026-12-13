@@ -757,8 +757,75 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
     for stale in rows {
         settle_provisional(deps, stale, now).await;
     }
+    reconcile_unsettled_budgets(deps).await;
     if let Err(err) = background::reconcile_closed_session_spend(deps).await {
         warn!(error = %err, "background session reconciliation skipped");
+    }
+}
+
+/// Reconciles terminal budget-bound tasks that still hold an unsettled
+/// reservation leg or a non-final virtual key (§8.5, 1.3).
+///
+/// Called both by [`reconcile_provisional`] and by the engine's adoption loop
+/// so transient gateway read failures never pin reservation legs indefinitely.
+pub(crate) async fn reconcile_unsettled_budgets(deps: &Arc<EngineDeps>) {
+    let now = Utc::now();
+    let tasks = {
+        let Ok(mut conn) = deps.store.engine_conn().await else {
+            return;
+        };
+        match daimyo_store::budgets::list_unsettled_terminal_tasks(&mut conn, 64).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(error = %err, "unsettled budget task scan failed");
+                return;
+            }
+        }
+    };
+    for (org_str, task_str, ended_at) in tasks {
+        let Ok(org) = org_str.parse::<daimyo_types::ids::OrgName>() else {
+            continue;
+        };
+        let Ok(task_id) = task_str.parse::<TaskId>() else {
+            continue;
+        };
+        let overdue = ended_at.is_some_and(|ended| now - ended >= PROVISIONAL_HOLD);
+        match crate::budgets::reconcile_task_budget_with_force(deps, &org, &task_id, true, overdue)
+            .await
+        {
+            Ok((true, true)) => {
+                // Also mark the mirrored legacy ledger row non-provisional and
+                // release any model keys held while provisional.
+                if let Ok(mut tx) = deps.store.engine_tx().await {
+                    if let Ok(Some(row)) = tasks::get(&mut tx, &task_id).await
+                        && let Ok(Some(acct)) =
+                            daimyo_store::budgets::get_task_accounting(&mut tx, &task_id).await
+                        && let Some(bid) = acct.budget_id
+                        && let Ok(Some((_, microusd, true))) =
+                            daimyo_store::budgets::latest_task_cost(
+                                &mut tx,
+                                org.as_str(),
+                                &bid,
+                                &task_id,
+                            )
+                            .await
+                        && let Ok(lrow) = ledger_row(
+                            &row,
+                            daimyo_types::budget::microusd_to_usd_f64(microusd),
+                            false,
+                        )
+                    {
+                        let _ = daimyo_store::ledger::record(&mut tx, &lrow).await;
+                    }
+                    let _ = tx.commit().await;
+                }
+                revoke(deps, &Workload::Task(task_id)).await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(%task_id, error = ?err, "unsettled budget task reconciliation failed");
+            }
+        }
     }
 }
 
@@ -1070,7 +1137,8 @@ pub(super) async fn lock_swarm_id(
 }
 
 /// Rolls a newly claimed session spend delta into an already-locked parent
-/// swarm's `settled_spend_usd` inside the same transaction as `claim_reading`.
+/// swarm's `settled_spend_usd` AND its backing `swarm:<id>` `Budget` hierarchy
+/// (if budget-backed) inside the same transaction as `claim_reading`.
 pub(super) async fn add_swarm_spend(
     conn: &mut PgConnection,
     swarm_id: Option<&SwarmId>,
@@ -1087,7 +1155,23 @@ pub(super) async fn add_swarm_spend(
     }
     swarms::add_settled_spend(conn, swarm_id, usd)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    if let Some(swarm_row) = swarms::get(conn, swarm_id)
+        .await
+        .map_err(|err| err.to_string())?
+        && let Ok(delta_micro) = daimyo_types::budget::usd_decimal_to_microusd(delta)
+        && delta_micro > 0
+    {
+        let swarm_budget_id = format!("swarm:{swarm_id}");
+        crate::budgets::record_direct_spend_in_tx(
+            conn,
+            &swarm_row.org_id,
+            &swarm_budget_id,
+            delta_micro,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Rebases the session's spend reading after its keys were revoked (§8.4).

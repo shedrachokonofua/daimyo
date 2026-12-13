@@ -1188,6 +1188,30 @@ pub(crate) async fn reconcile_task_budget(
     task_id: &TaskId,
     is_final: bool,
 ) -> Result<bool, Problem> {
+    let (had_budget, _) = reconcile_task_budget_inner(deps, org, task_id, is_final, false).await?;
+    Ok(had_budget)
+}
+
+/// Like [`reconcile_task_budget`], returning `(had_budget, settled_final)` and
+/// allowing callers (the provisional sweeper once `PROVISIONAL_HOLD` has
+/// elapsed) to force finality if a LiteLLM key is permanently missing (§8.5).
+pub(crate) async fn reconcile_task_budget_with_force(
+    deps: &EngineDeps,
+    org: &OrgName,
+    task_id: &TaskId,
+    is_final: bool,
+    force_final: bool,
+) -> Result<(bool, bool), Problem> {
+    reconcile_task_budget_inner(deps, org, task_id, is_final, force_final).await
+}
+
+async fn reconcile_task_budget_inner(
+    deps: &EngineDeps,
+    org: &OrgName,
+    task_id: &TaskId,
+    is_final: bool,
+    force_final: bool,
+) -> Result<(bool, bool), Problem> {
     let (accounting, keys) = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
         let acct = store::get_task_accounting(&mut conn, task_id)
@@ -1199,10 +1223,10 @@ pub(crate) async fn reconcile_task_budget(
         (acct, keys)
     };
     let Some(acct) = accounting else {
-        return Ok(false);
+        return Ok((false, false));
     };
     let Some(budget_id) = acct.budget_id else {
-        return Ok(false);
+        return Ok((false, false));
     };
 
     let mut total_microusd: i64 = 0;
@@ -1218,7 +1242,7 @@ pub(crate) async fn reconcile_task_budget(
                 observed_updates.push((k.key_id.clone(), spend));
             }
             Ok(None) => {
-                // Missing reading keeps cost provisional (§8.5).
+                // Missing reading keeps cost provisional (§8.5) unless forced after hold.
                 total_microusd = total_microusd.saturating_add(k.spend_microusd);
                 all_read = false;
             }
@@ -1250,13 +1274,21 @@ pub(crate) async fn reconcile_task_budget(
         None => None,
     };
 
-    let effective_final = is_final && (keys.is_empty() || all_read);
+    let effective_final = is_final && (keys.is_empty() || all_read || force_final);
 
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     for (key_id, spend) in &observed_updates {
         store::update_task_key_spend(&mut tx, key_id, *spend, effective_final)
             .await
             .map_err(unavailable)?;
+    }
+    if effective_final && !all_read {
+        // Mark any unreadable keys final when force-finalized past PROVISIONAL_HOLD.
+        for k in &keys {
+            store::update_task_key_spend(&mut tx, &k.key_id, k.spend_microusd, true)
+                .await
+                .map_err(unavailable)?;
+        }
     }
     if let Some(ps) = provider_spend {
         store::update_provider_spend(&mut tx, org.as_str(), &budget_id, ps)
@@ -1276,7 +1308,7 @@ pub(crate) async fn reconcile_task_budget(
     )
     .await?;
     tx.commit().await.map_err(unavailable)?;
-    Ok(true)
+    Ok((true, effective_final))
 }
 
 /// Creates an internal `Budget` row inside an existing transaction (for swarm
@@ -1379,6 +1411,36 @@ pub(crate) async fn record_background_spend_in_tx(
     store::update_provider_spend(conn, org, budget_id, cumulative_microusd.max(0))
         .await
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Rolls an incremental spend delta (e.g. a swarm member's background-session
+/// spend) into a `Budget` and every ancestor in its parent chain inside an
+/// existing transaction without overwriting `provider_spend_microusd`.
+pub(crate) async fn record_direct_spend_in_tx(
+    conn: &mut PgConnection,
+    org: &str,
+    budget_id: &str,
+    delta_microusd: i64,
+) -> Result<(), String> {
+    if delta_microusd <= 0 {
+        return Ok(());
+    }
+    let chain = match store::walk_chain_ids(conn, org, budget_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Ok(chain) => chain,
+        Err(_) => return Ok(()),
+    };
+    let locked = store::lock_sorted(conn, org, &chain)
+        .await
+        .map_err(|e| e.to_string())?;
+    for row in &locked {
+        store::add_settled(conn, org, &row.id, delta_microusd)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

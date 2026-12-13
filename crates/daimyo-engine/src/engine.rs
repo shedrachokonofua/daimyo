@@ -200,7 +200,7 @@ async fn adoption_loop(
 /// checked between scans, never inside one: a scan whose claims committed
 /// always hands its tasks to a supervisor.
 async fn adopt_while_held(
-    deps: &EngineDeps,
+    deps: &Arc<EngineDeps>,
     shutdown: &CancellationToken,
     adopted: &mpsc::Sender<TaskId>,
     guard: &AdvisoryLockGuard,
@@ -225,6 +225,9 @@ async fn adopt_while_held(
             return true;
         }
         wake.drain();
+        // Reconcile any terminal budget-bound tasks that still hold unsettled
+        // reservation legs or non-final virtual keys (§8.5, 1.3).
+        crate::completion::reconcile_unsettled_budgets(deps).await;
         let mut tx = match deps.store.engine_tx().await {
             Ok(tx) => tx,
             Err(err) => {

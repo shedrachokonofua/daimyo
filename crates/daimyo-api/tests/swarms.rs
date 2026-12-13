@@ -772,7 +772,6 @@ async fn swarm_mcp_tools_end_to_end() {
         "swarm_create",
         json!({
             "project": PROJECT,
-            "ttl": "1h",
             "members": [{ "agent": AGENT, "operation": OPERATION, "alias": "lead" }]
         }),
     )
@@ -966,7 +965,7 @@ async fn stage2_keyed_sessions_swarms_and_alarms_http_roundtrip() {
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
             &user,
             Some("ksw-1"),
-            Some(json!({ "key": "board:inc-1", "ttl": "1h" })),
+            Some(json!({ "key": "board:inc-1" })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "create keyed swarm: {w1}");
@@ -979,7 +978,7 @@ async fn stage2_keyed_sessions_swarms_and_alarms_http_roundtrip() {
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
             &user,
             Some("ksw-2"),
-            Some(json!({ "key": "board:inc-1", "ttl": "1h" })),
+            Some(json!({ "key": "board:inc-1" })),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
