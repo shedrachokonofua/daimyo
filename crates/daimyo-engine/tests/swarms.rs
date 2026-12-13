@@ -452,7 +452,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
             &CreateSwarm {
                 org: h.org.clone(),
                 project: h.project.clone(),
-                ttl: None,
+                ttl: Some(Duration::from_secs(3600)),
                 budget_usd: None,
                 member_turn_budget_usd: None,
                 max_hops: None,
@@ -480,7 +480,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
             &CreateSwarm {
                 org: h.org.clone(),
                 project: h.project.clone(),
-                ttl: None,
+                ttl: Some(Duration::from_secs(3600)),
                 budget_usd: None,
                 member_turn_budget_usd: None,
                 max_hops: None,
@@ -1567,7 +1567,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
             &CreateSwarm {
                 org: h.org.clone(),
                 project: h.project.clone(),
-                ttl: None,
+                ttl: Some(Duration::from_secs(3600)),
                 budget_usd: None,
                 member_turn_budget_usd: None,
                 max_hops: None,
@@ -2149,4 +2149,80 @@ async fn provisional_session_spend_reconciliation_rolls_into_swarm_settled_spend
         "repeat reconcile must not double-count, got {}",
         after_repeat.settled_spend_usd
     );
+}
+
+#[tokio::test]
+async fn swarm_optional_expiry_and_out_of_range_ttl_rejected() {
+    let h = SwarmHarness::new().await;
+    let swarms = Swarms::new(h.deps.clone());
+
+    // 1. Neither ttl nor budget -> rejected with 422 InvalidInput.
+    let neither = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: None,
+                idempotency_key: "opt-neither".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("swarm with neither ttl nor budget must be rejected");
+    assert_eq!(neither.kind, ProblemKind::InvalidInput);
+
+    // 2. Out-of-range ttl (< 60s or > 30d) is rejected, NOT clamped.
+    let too_short = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(30)),
+                budget_usd: Some(2.0),
+                idempotency_key: "opt-short".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("ttl below 60s must be rejected");
+    assert_eq!(too_short.kind, ProblemKind::InvalidInput);
+
+    let too_long = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(31 * 24 * 60 * 60)),
+                budget_usd: Some(2.0),
+                idempotency_key: "opt-long".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("ttl above 30d must be rejected");
+    assert_eq!(too_long.kind, ProblemKind::InvalidInput);
+
+    // 3. Budget without ttl succeeds with no expiry (ttl=None, expires_at=None).
+    let budget_only = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(3.0),
+                members: vec![h.member("recon", Some("worker"), false)],
+                idempotency_key: "opt-budget-only".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("budget-only swarm without ttl succeeds");
+    assert_eq!(budget_only.ttl, None);
+    assert_eq!(budget_only.expires_at, None);
+    assert_eq!(budget_only.members.len(), 1);
 }

@@ -59,9 +59,9 @@ const SWARM_MEMBER_SCOPE: &str = "swarm-members";
 /// Scope of idempotency keys for posted swarm messages.
 const SWARM_MESSAGE_SCOPE: &str = "swarm-messages";
 
-/// Default swarm TTL (4 hours).
-const DEFAULT_SWARM_TTL: Duration = Duration::from_secs(4 * 60 * 60);
-/// Maximum swarm TTL (30 days).
+/// Minimum swarm TTL when specified (60 seconds).
+const MIN_SWARM_TTL: Duration = Duration::from_secs(60);
+/// Maximum swarm TTL when specified (30 days).
 const MAX_SWARM_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Maximum causal hop ceiling configurable on a swarm.
 const MAX_SWARM_HOPS_LIMIT: u32 = 32;
@@ -296,10 +296,12 @@ pub struct SwarmView {
     pub owner: String,
     /// Current lifecycle state.
     pub state: SwarmState,
-    /// Configured lifetime in seconds.
-    pub ttl: i64,
-    /// Deadline when the swarm closes automatically.
-    pub expires_at: DateTime<Utc>,
+    /// Configured lifetime in seconds; absent when bounded only by budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<i64>,
+    /// Deadline when the swarm closes automatically; absent when unbounded in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     /// Optional total spend cap in USD.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
@@ -517,10 +519,29 @@ impl Swarms {
         .await?
         .or_deny()?;
 
-        let ttl = req
-            .ttl
-            .unwrap_or(DEFAULT_SWARM_TTL)
-            .clamp(Duration::from_secs(60), MAX_SWARM_TTL);
+        // A swarm must carry a lifetime (`ttl`) or a budget (`budget_usd` or
+        // `accounting`). An out-of-range `ttl` is rejected rather than clamped
+        // (`00-read-first.md` §0.2 item 10).
+        let validated_ttl = match req.ttl {
+            Some(ttl) => {
+                if ttl < MIN_SWARM_TTL || ttl > MAX_SWARM_TTL {
+                    return Err(invalid(format!(
+                        "ttl must be between {}s and {}s (30d)",
+                        MIN_SWARM_TTL.as_secs(),
+                        MAX_SWARM_TTL.as_secs()
+                    )));
+                }
+                Some(ttl)
+            }
+            None => {
+                if req.budget_usd.is_none() && req.accounting.is_none() {
+                    return Err(invalid(
+                        "a swarm requires either a lifetime (ttl) or a budget",
+                    ));
+                }
+                None
+            }
+        };
         validate_positive_usd("budgetUsd", req.budget_usd)?;
         validate_positive_usd("memberTurnBudgetUsd", req.member_turn_budget_usd)?;
         if let Some(acct) = &req.accounting {
@@ -635,8 +656,17 @@ impl Swarms {
                 return Ok(view);
             }
         }
-        let expires_at = Utc::now()
-            + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::days(30));
+        let (ttl_s, expires_at) = match validated_ttl {
+            Some(ttl) => (
+                Some(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)),
+                Some(
+                    Utc::now()
+                        + chrono::Duration::from_std(ttl)
+                            .unwrap_or_else(|_| chrono::Duration::days(30)),
+                ),
+            ),
+            None => (None, None),
+        };
 
         swarms::insert(
             &mut tx,
@@ -645,7 +675,7 @@ impl Swarms {
                 org: req.org.clone(),
                 project: req.project.clone(),
                 owner: owner.clone(),
-                ttl_s: i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
+                ttl_s,
                 expires_at,
                 budget_usd: req.budget_usd,
                 member_turn_budget_usd: req.member_turn_budget_usd,
@@ -1951,7 +1981,7 @@ impl Swarms {
         let Ok(Some(swarm)) = swarms::lock(&mut tx, id).await else {
             return;
         };
-        if swarm.state != SwarmState::Open || Utc::now() < swarm.expires_at {
+        if swarm.state != SwarmState::Open || swarm.expires_at.is_none_or(|exp| Utc::now() < exp) {
             return;
         }
         let Ok(to_release) = close_swarm_in(
@@ -2515,7 +2545,19 @@ async fn insert_member_in_tx(
         .idle_ttl
         .unwrap_or_else(|| sessions_spec.idle_ttl())
         .min(Duration::from_secs(24 * 60 * 60));
-    let remaining_secs = (swarm.expires_at - Utc::now()).num_seconds().max(60);
+    let (member_max_lifetime_s, member_expires_at) = match swarm.expires_at {
+        Some(exp) => ((exp - Utc::now()).num_seconds().max(60), exp),
+        None => {
+            let lifetime = sessions_spec
+                .max_lifetime()
+                .min(Duration::from_secs(30 * 24 * 60 * 60));
+            let secs = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
+            let exp = Utc::now()
+                + chrono::Duration::from_std(lifetime)
+                    .unwrap_or_else(|_| chrono::Duration::days(30));
+            (secs, exp)
+        }
+    };
     let runtime = runtime_class(&compiled);
     let initial_state =
         if req.warm {
@@ -2548,8 +2590,8 @@ async fn insert_member_in_tx(
             owner: swarm.owner.clone(),
             state: initial_state,
             idle_ttl_s: i64::try_from(idle.as_secs()).unwrap_or(i64::MAX),
-            max_lifetime_s: remaining_secs,
-            expires_at: swarm.expires_at,
+            max_lifetime_s: member_max_lifetime_s,
+            expires_at: member_expires_at,
         },
     )
     .await
@@ -3010,7 +3052,7 @@ fn item_view_of(row: &swarms::SwarmItemRow) -> Result<SwarmItemView, Problem> {
 }
 
 fn ensure_open(swarm: &swarms::SwarmRow) -> Result<(), Problem> {
-    if swarm.state != SwarmState::Open || Utc::now() >= swarm.expires_at {
+    if swarm.state != SwarmState::Open || swarm.expires_at.is_some_and(|exp| Utc::now() >= exp) {
         return Err(Problem::new(ProblemKind::Conflict)
             .with_detail(format!("swarm {} is not open", swarm.id)));
     }

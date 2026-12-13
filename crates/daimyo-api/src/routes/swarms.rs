@@ -335,11 +335,13 @@ pub struct SwarmDoc {
     /// Current lifecycle state (`open`, `closing`, `closed`).
     #[schema(value_type = String)]
     pub state: SwarmState,
-    /// Configured lifetime in seconds.
-    pub ttl: i64,
-    /// Deadline when the swarm closes automatically.
-    #[schema(value_type = String, format = DateTime)]
-    pub expires_at: DateTime<Utc>,
+    /// Configured lifetime in seconds; absent when bounded only by budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<i64>,
+    /// Deadline when the swarm closes automatically; absent when unbounded in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<DateTime<Utc>>,
     /// Optional total spend cap in USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
