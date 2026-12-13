@@ -235,6 +235,26 @@ pub struct SendMessage {
     pub files: Vec<daimyo_types::files::FileInput>,
     /// Grade this turn's result and iterate on the feedback (§6.4).
     pub outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+    /// Optional model override for this turn (harness agents only).
+    pub model: Option<String>,
+    /// Optional reasoning effort override for this turn (supported harnesses only).
+    pub reasoning_effort: Option<String>,
+}
+
+impl Default for SendMessage {
+    fn default() -> Self {
+        Self {
+            input: Value::Null,
+            interrupt: false,
+            steer: None,
+            idempotency_key: String::new(),
+            trigger: TriggerKind::Api,
+            files: Vec::new(),
+            outcome: None,
+            model: None,
+            reasoning_effort: None,
+        }
+    }
 }
 
 /// One session as the API returns it (§14.1).
@@ -1158,15 +1178,16 @@ impl Sessions {
             supervise::release_closed(&self.deps, id.clone(), ended);
             return Err(closed(id));
         }
-        let steer_allowed =
-            operation.is_none_or(|operation| operation.as_str() == row.turn_operation);
+        let steer_allowed = msg.model.is_none()
+            && msg.reasoning_effort.is_none()
+            && operation.is_none_or(|operation| operation.as_str() == row.turn_operation);
         if let Some(turn) =
             admit_steer(&self.deps, &mut tx, principal, &row, msg, steer_allowed).await?
         {
             tx.commit().await.map_err(unavailable)?;
             return Ok(turn);
         }
-        let turn = queue_turn(
+        let turn = queue_turn_with_overrides(
             &self.deps,
             &mut tx,
             principal,
@@ -1177,6 +1198,8 @@ impl Sessions {
             msg.trigger,
             &msg.files,
             msg.outcome.clone(),
+            msg.model.as_deref(),
+            msg.reasoning_effort.as_deref(),
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -2020,6 +2043,7 @@ pub(crate) async fn admit_steer_for_swarm(
         trigger: TriggerKind::Api,
         files: Vec::new(),
         outcome: None,
+        ..Default::default()
     };
     admit_steer(deps, conn, principal, row, &msg, true).await
 }
@@ -2038,7 +2062,42 @@ async fn queue_turn(
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
-        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0,
+        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0, None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn queue_turn_with_overrides(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &sessions::SessionRow,
+    input: &Value,
+    interrupt: bool,
+    key: &str,
+    trigger: TriggerKind,
+    files: &[daimyo_types::files::FileInput],
+    outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<TurnView, Problem> {
+    queue_turn_inner(
+        deps,
+        conn,
+        principal,
+        row,
+        input,
+        interrupt,
+        key,
+        trigger,
+        files,
+        outcome,
+        None,
+        0,
+        model,
+        reasoning_effort,
     )
     .await
 }
@@ -2058,7 +2117,8 @@ pub(crate) async fn queue_turn_with_hop(
     swarm_hop: i32,
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
-        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, swarm_hop,
+        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
+        swarm_hop, None, None,
     )
     .await
 }
@@ -2077,6 +2137,8 @@ async fn queue_turn_inner(
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
     preadmitted: Option<Option<TaskId>>,
     swarm_hop: i32,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -2119,6 +2181,7 @@ async fn queue_turn_inner(
     let compiled = load_revision(conn, &org, &agent, &revision).await?;
     let operation_spec = require_operation(&compiled, &operation, &revision)?;
     validate_turn_input(input, trigger, &operation_spec.input_schema, &operation)?;
+    admission::validate_harness_overrides(&compiled, model, reasoning_effort)?;
 
     // Replaying an existing task costs nothing. Check new turns (including
     // job deliveries) before warming a cold session or reserving swarm spend.
@@ -2188,8 +2251,8 @@ async fn queue_turn_inner(
             turn: None,
             parent_turn: None,
             background_call: false,
-            model: None,
-            reasoning_effort: None,
+            model: model.map(str::to_owned),
+            reasoning_effort: compiled.effective_reasoning_effort(&operation, reasoning_effort),
         },
     )
     .await

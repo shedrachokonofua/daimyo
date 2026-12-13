@@ -1592,6 +1592,7 @@ impl Rig {
                     trigger: TriggerKind::Api,
                     files: Vec::new(),
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -2465,6 +2466,7 @@ async fn a_resumed_session_turn_outcome_retry_does_not_repeat_task_resume() {
                     caller: None,
                     progress_before: 0,
                 }),
+                ..Default::default()
             },
         )
         .await

@@ -494,6 +494,7 @@ async fn pvc_session_attach_cold_grace_resume_compaction_thin_clone_and_close() 
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -576,6 +577,7 @@ async fn pvc_session_attach_cold_grace_resume_compaction_thin_clone_and_close() 
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -643,6 +645,7 @@ async fn pvc_session_fork_protects_shared_snapshot_and_rewind_handles_both_modes
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await

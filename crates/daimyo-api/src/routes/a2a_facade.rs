@@ -891,6 +891,7 @@ async fn send_turn(
                 trigger: TriggerKind::A2a,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
             operation,
         )

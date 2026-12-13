@@ -686,6 +686,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -929,6 +930,7 @@ fn steer_message() -> SendMessage {
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
         outcome: None,
+        ..Default::default()
     }
 }
 

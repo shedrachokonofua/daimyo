@@ -376,6 +376,7 @@ impl Sessions {
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files: message.files.clone(),
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await?;

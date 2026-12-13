@@ -48,7 +48,7 @@ export const PERMISSION_TOOL_TIMEOUT_MS = 30 * 60 * 1000;
 export const CLAUDE_SUBAGENT_MODEL_ALIAS = "daimyo-subagent";
 
 /** What the gateway's model list says about one alias; a field the gateway does not report stays absent. */
-export type ModelLimits = { contextWindow?: number; maxOutputTokens?: number };
+export type ModelLimits = { contextWindow?: number; maxOutputTokens?: number; reasoning?: boolean };
 
 /** What the runner knows when it builds a driver. */
 export type DriverContext = {
@@ -82,6 +82,8 @@ export type Turn = {
   outputSchema?: Record<string, unknown>;
   /** Effective model alias for this turn (`agent <- op <- task`), defaulting to `config.model`. */
   model?: string;
+  /** Effective reasoning effort for this turn (`agent <- op <- task`), defaulting to `config.reasoningEffort`. */
+  reasoningEffort?: string;
   /** Effective max turns for this turn (`agent <- op`), defaulting to `config.maxTurns`. */
   maxTurns?: number;
   /** The sidecar's tool-decision base URL when the turn's policies need it (§9.4); absent means no permission hook. */
@@ -347,6 +349,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
       }
       const allowed = [...(hooked ? always : builtins), ...ctx.mcpServers.map((server) => `mcp__${server.name}`)];
       const model = turn.model ?? ctx.config.model;
+      const reasoningEffort = turn.reasoningEffort ?? ctx.config.reasoningEffort;
       const maxTurns = turn.maxTurns ?? ctx.config.maxTurns;
       const argv = [
         ctx.binary ?? "claude",
@@ -381,6 +384,7 @@ function claudeDriver(ctx: DriverContext): HarnessDriver {
         argv.push("--append-system-prompt-file", systemPromptPath);
       }
       if (maxTurns !== undefined) argv.push("--max-turns", String(maxTurns));
+      if (reasoningEffort !== undefined) argv.push("--effort", reasoningEffort);
       if (turn.outputSchema !== undefined) argv.push("--json-schema", JSON.stringify(turn.outputSchema));
       if (turn.resume !== undefined) argv.push("--resume", turn.resume);
       else if (!turn.persist) argv.push("--no-session-persistence");
@@ -622,7 +626,8 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
   // image; it reads the endpoint from `DAIMYO_PERMISSION_URL`.
   const permissionExtension = fileURLToPath(new URL("./permission-extension.ts", import.meta.url));
   const registeredAliases = new Set<string>();
-  const writeOmpModelConfig = (extraAliases: readonly string[] = []) => {
+  const reasoningEnabledAliases = new Set<string>();
+  const writeOmpModelConfig = (extraAliases: readonly string[] = [], reasoningAliases: readonly string[] = []) => {
     const model = ctx.config.model;
     const small = ctx.config.models?.small ?? model;
     const subagent = ctx.config.models?.subagent ?? model;
@@ -632,10 +637,18 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       .filter((m): m is string => m !== undefined);
     const aliases = [...new Set([...registeredAliases, model, small, subagent, compaction, ...opModels, ...extraAliases])];
     for (const alias of aliases) registeredAliases.add(alias);
+    if (ctx.config.reasoningEffort !== undefined) reasoningEnabledAliases.add(model);
+    for (const op of ctx.config.operations) {
+      if (op.harness?.reasoningEffort !== undefined) {
+        reasoningEnabledAliases.add(op.harness.model ?? model);
+      }
+    }
+    for (const alias of reasoningAliases) reasoningEnabledAliases.add(alias);
     const limits = new Map(aliases.map((alias) => {
       const reported = ctx.modelLimits?.get(alias);
       const maxTokens = Math.min(OMP_MAX_OUTPUT_TOKENS, reported?.maxOutputTokens ?? OMP_MAX_OUTPUT_TOKENS);
-      return [alias, { maxTokens, contextWindow: reported?.contextWindow }] as const;
+      const reasoning = reported?.reasoning ?? reasoningEnabledAliases.has(alias);
+      return [alias, { maxTokens, contextWindow: reported?.contextWindow, reasoning }] as const;
     }));
     const models = [
       "providers:",
@@ -649,7 +662,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         `        name: ${JSON.stringify(alias)}`,
         "        input: [text, image]",
         `        imageCountBudget: ${OMP_IMAGE_COUNT_BUDGET}`,
-        "        reasoning: false",
+        `        reasoning: ${limits.get(alias)!.reasoning ? "true" : "false"}`,
         ...(limits.get(alias)!.contextWindow === undefined ? [] : [`        contextWindow: ${limits.get(alias)!.contextWindow}`]),
         `        maxTokens: ${limits.get(alias)!.maxTokens}`,
         ...(alias === model ? [`        compactionModel: ${JSON.stringify(`daimyo/${compaction}`)}`] : []),
@@ -714,9 +727,11 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
     },
     invocation(turn) {
       const activeModel = turn.model ?? ctx.config.model;
-      if (!registeredAliases.has(activeModel)) {
+      const reasoningEffort = turn.reasoningEffort ?? ctx.config.reasoningEffort;
+      const needsReasoningRewrite = reasoningEffort !== undefined && !reasoningEnabledAliases.has(activeModel);
+      if (!registeredAliases.has(activeModel) || needsReasoningRewrite) {
         mkdirSync(sessionDir, { recursive: true });
-        writeOmpModelConfig([activeModel]);
+        writeOmpModelConfig([activeModel], reasoningEffort !== undefined ? [activeModel] : []);
       }
       const resolved = resolveTools(ctx.config.tools);
       const tools: string[] = ["task", "wait"];
@@ -734,6 +749,7 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
         "--cwd",
         ctx.workspace,
       ];
+      if (reasoningEffort !== undefined) argv.push("--thinking", reasoningEffort);
       argv.push("--tools", tools.join(","));
       if (ctx.config.systemPrompt !== undefined) {
         writeFileSync(systemPromptPath, ctx.config.systemPrompt);

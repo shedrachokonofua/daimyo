@@ -903,6 +903,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -920,6 +921,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -950,6 +952,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await

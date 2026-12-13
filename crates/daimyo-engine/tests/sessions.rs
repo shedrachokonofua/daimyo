@@ -826,6 +826,7 @@ fn delegation_message() -> SendMessage {
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
         outcome: None,
+        ..Default::default()
     }
 }
 
@@ -1234,6 +1235,7 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files: Vec::new(),
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1387,6 +1389,7 @@ async fn monthly_budget_checks_new_session_turns_but_allows_replays() {
                     trigger,
                     files: Vec::new(),
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -2123,6 +2126,7 @@ async fn session_turns_record_the_trigger_kind_of_their_message() {
                 trigger: daimyo_types::task::TriggerKind::A2a,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -2164,6 +2168,7 @@ async fn closing_a_session_ends_it() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -2649,6 +2654,7 @@ async fn undelivered_steer_becomes_one_next_turn() {
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
         outcome: None,
+        ..Default::default()
     };
     let admitted = sessions
         .send(&principal, &created.id, &message)
@@ -2725,6 +2731,7 @@ async fn an_interrupt_cancels_the_running_turn() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -2860,6 +2867,7 @@ async fn an_unacknowledged_turn_resends_the_original_message_id() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4091,6 +4099,7 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4176,6 +4185,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4278,6 +4288,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4778,6 +4789,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -5641,6 +5653,7 @@ async fn an_active_turn_renews_grants_and_revokes_the_superseded_set() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -5816,6 +5829,7 @@ async fn a_transient_renewal_failure_during_an_active_turn_does_not_kill_the_tur
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -6442,6 +6456,7 @@ impl SendDuring {
                         trigger: daimyo_types::task::TriggerKind::Api,
                         files: Vec::new(),
                         outcome: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -7569,6 +7584,7 @@ async fn a_session_turn_file_inputs_reach_the_pod() {
                     path: "notes/n.txt".to_owned(),
                 }],
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -7663,6 +7679,7 @@ async fn interrupted_hot_live_inputs(lose_lease: bool) {
                     path: "notes/n.txt".into(),
                 }],
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -7755,6 +7772,7 @@ async fn hot_live_inputs_scenario(mode: usize) {
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files,
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -7864,6 +7882,7 @@ async fn an_unreadable_session_turn_input_queues_no_turn() {
                     path: "n.txt".to_owned(),
                 }],
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -8378,6 +8397,7 @@ async fn org_tool_policies_refresh_idle_sessions_and_active_turns() {
                         trigger: daimyo_types::task::TriggerKind::Api,
                         files: Vec::new(),
                         outcome: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -8642,6 +8662,7 @@ async fn two_metered_turns(
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -9323,6 +9344,7 @@ async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -12747,6 +12769,7 @@ async fn background_concurrent_settlement_preserves_admission_and_exact_total() 
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -12879,6 +12902,7 @@ async fn background_agent_cancel_releases_claimed_completions() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await

@@ -1409,35 +1409,49 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
 
 /// Validates bounded per-task `model` and `reasoningEffort` overrides against
 /// the pinned revision. Fails admission with `invalid-input` on any unsupported
-/// or ungranted override.
-fn validate_task_overrides(compiled: &CompiledRevision, req: &CreateTask) -> Result<(), Problem> {
-    if req.model.is_none() && req.reasoning_effort.is_none() {
+/// or ungranted override (with `code: "unsupported_effort"` when effort is
+/// unsupported by the harness or level).
+pub(crate) fn validate_harness_overrides(
+    compiled: &CompiledRevision,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<(), Problem> {
+    if model.is_none() && reasoning_effort.is_none() {
         return Ok(());
     }
     let Some(kind) = compiled.harness else {
-        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
+        let problem = Problem::new(ProblemKind::InvalidInput).with_detail(
             "task model and reasoningEffort overrides are only supported on harness agents",
-        ));
+        );
+        return Err(if reasoning_effort.is_some() {
+            problem.with_extra("code", json!("unsupported_effort"))
+        } else {
+            problem
+        });
     };
-    if let Some(model) = &req.model
+    if let Some(model) = model
         && (model.trim().is_empty() || !compiled.allows_model(model))
     {
         return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
             "task model {model:?} is not allowed by the pinned revision's model grants"
         )));
     }
-    if let Some(effort) = &req.reasoning_effort {
-        if !kind.supports_reasoning_effort() {
-            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
-                "task reasoningEffort is not supported by the {kind} harness"
-            )));
-        }
-        if effort.trim().is_empty() {
-            return Err(Problem::new(ProblemKind::InvalidInput)
-                .with_detail("task reasoningEffort must not be empty"));
-        }
+    if let Some(effort) = reasoning_effort
+        && let Err(detail) = kind.validate_reasoning_effort(effort, "task reasoningEffort")
+    {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail(detail)
+            .with_extra("code", json!("unsupported_effort")));
     }
     Ok(())
+}
+
+fn validate_task_overrides(compiled: &CompiledRevision, req: &CreateTask) -> Result<(), Problem> {
+    validate_harness_overrides(
+        compiled,
+        req.model.as_deref(),
+        req.reasoning_effort.as_deref(),
+    )
 }
 
 /// The audit resource of the request's operation: the canonical
@@ -1497,7 +1511,8 @@ async fn insert_task(
             parent_turn: None,
             background_call,
             model: req.model.clone(),
-            reasoning_effort: req.reasoning_effort.clone(),
+            reasoning_effort: compiled
+                .effective_reasoning_effort(&req.operation, req.reasoning_effort.as_deref()),
         },
     )
     .await
@@ -2013,9 +2028,33 @@ mod tests {
         let err = validate_task_overrides(&claude_rev, &sample_req(Some("moira/ungranted"), None))
             .unwrap_err();
         assert_eq!(err.kind, ProblemKind::InvalidInput);
+        for level in ["low", "medium", "high"] {
+            assert!(
+                validate_task_overrides(&claude_rev, &sample_req(None, Some(level))).is_ok(),
+                "claude-code should accept {level}"
+            );
+        }
         let err =
-            validate_task_overrides(&claude_rev, &sample_req(None, Some("high"))).unwrap_err();
+            validate_task_overrides(&claude_rev, &sample_req(None, Some("extreme"))).unwrap_err();
         assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
+
+        let omp_rev = compiled_revision(Some(HarnessKind::Omp));
+        for level in ["low", "medium", "high"] {
+            assert!(
+                validate_task_overrides(&omp_rev, &sample_req(None, Some(level))).is_ok(),
+                "omp should accept {level}"
+            );
+        }
+        let err = validate_task_overrides(&omp_rev, &sample_req(None, Some("max"))).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
+
+        let strands_rev = compiled_revision(Some(HarnessKind::Strands));
+        let err =
+            validate_task_overrides(&strands_rev, &sample_req(None, Some("high"))).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
 
         let mol_rev = compiled_revision(Some(HarnessKind::Molecule));
         assert!(
@@ -2024,6 +2063,7 @@ mod tests {
         );
         let err = validate_task_overrides(&mol_rev, &sample_req(None, Some("   "))).unwrap_err();
         assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
     }
 
     #[test]

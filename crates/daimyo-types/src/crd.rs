@@ -1578,9 +1578,37 @@ impl HarnessKind {
         self.is_molecule()
     }
 
+    /// Supported named reasoning effort levels for CLI harnesses (`omp`, `claude-code`).
+    pub const CLI_REASONING_EFFORT_LEVELS: [&'static str; 3] = ["low", "medium", "high"];
+
     /// Whether this harness kind supports `reasoningEffort`.
     pub fn supports_reasoning_effort(self) -> bool {
-        self.is_molecule()
+        matches!(self, Self::Molecule | Self::Omp | Self::ClaudeCode)
+    }
+
+    /// Validates a `reasoningEffort` value for this harness kind.
+    ///
+    /// Molecule keeps accepting any non-empty value; `omp` and `claude-code`
+    /// require one of `low`, `medium`, or `high` (§8.6). Other harness kinds
+    /// do not support `reasoningEffort`.
+    pub fn validate_reasoning_effort(self, effort: &str, field: &str) -> Result<(), String> {
+        if !self.supports_reasoning_effort() {
+            return Err(format!(
+                "{field} is not supported by the {self} harness; only molecule, omp, and claude-code support reasoningEffort"
+            ));
+        }
+        if effort.trim().is_empty() {
+            return Err(format!("{field} must not be empty"));
+        }
+        if matches!(self, Self::Omp | Self::ClaudeCode)
+            && !Self::CLI_REASONING_EFFORT_LEVELS.contains(&effort)
+        {
+            return Err(format!(
+                "{field} {effort:?} is not supported by the {self} harness; expected one of {}",
+                Self::CLI_REASONING_EFFORT_LEVELS.join(", ")
+            ));
+        }
+        Ok(())
     }
 }
 

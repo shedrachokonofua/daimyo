@@ -81,6 +81,8 @@ export type HarnessConfig = {
   kind: HarnessKind;
   /** Model alias the model grant resolves (LiteLLM). */
   model: string;
+  /** Default reasoning effort for this agent (`omp`, `claude-code`). */
+  reasoningEffort?: string;
   /** Model slots the revision pins (§6.3); unset slots stay on `model`. */
   models?: HarnessModelSlots;
   systemPrompt?: string;
@@ -106,19 +108,21 @@ export type HarnessConfig = {
 /** Effective harness settings for one turn after applying `agent <- operation <- task`. */
 export type EffectiveOperationHarness = {
   model: string;
+  reasoningEffort?: string;
   maxTurns?: number;
   skills?: string[];
 };
 
-/** Resolves effective per-turn settings: `agent.harness <- operation.harness <- task.model`. */
+/** Resolves effective per-turn settings: `agent.harness <- operation.harness <- task.{model, reasoningEffort}`. */
 export function effectiveOperationHarness(
   config: HarnessConfig,
   operation: HarnessOperation,
-  task?: { model?: string },
+  task?: { model?: string; reasoningEffort?: string },
 ): EffectiveOperationHarness {
   const opHarness = operation.harness;
   return {
     model: task?.model ?? opHarness?.model ?? config.model,
+    reasoningEffort: task?.reasoningEffort ?? opHarness?.reasoningEffort ?? config.reasoningEffort,
     maxTurns: opHarness?.maxTurns ?? config.maxTurns,
     skills: opHarness?.skills ?? config.defaultSkills,
   };
@@ -250,6 +254,13 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
     if (tz.trim() === "") throw new Error("harness config: timezone must be a non-empty string");
     timezone = tz;
   }
+  const rawReasoningEffort = harness["reasoningEffort"];
+  let reasoningEffort: string | undefined;
+  if (rawReasoningEffort !== undefined) {
+    const effort = string(rawReasoningEffort, "reasoningEffort");
+    if (effort.trim() === "") throw new Error("harness config: reasoningEffort must be a non-empty string");
+    reasoningEffort = effort;
+  }
   let models: HarnessModelSlots | undefined;
   if (harness["models"] !== undefined) {
     const slots = object(harness["models"], "models");
@@ -284,6 +295,7 @@ export function parseHarnessConfig(bundle: unknown): HarnessConfig {
   return {
     kind: kind as HarnessKind,
     model: string(harness["model"], "model"),
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     models,
     systemPrompt: systemPrompt === undefined ? undefined : string(systemPrompt, "systemPrompt"),
     systemPromptMode,

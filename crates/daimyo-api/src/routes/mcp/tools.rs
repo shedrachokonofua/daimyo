@@ -1755,6 +1755,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOu
                 trigger: daimyo_types::task::TriggerKind::Mcp,
                 files: args.files,
                 outcome,
+                ..Default::default()
             },
         )
         .await?;

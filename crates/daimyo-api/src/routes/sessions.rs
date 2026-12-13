@@ -119,6 +119,12 @@ pub struct SendMessageRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
+    /// Optional model override for this turn (harness agents only).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort override for this turn (supported harnesses only).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Metadata returned when a message was admitted as an in-turn steer rather
@@ -662,6 +668,8 @@ pub async fn send_message(
         trigger: daimyo_types::task::TriggerKind::Api,
         files: body.files,
         outcome,
+        model: body.model,
+        reasoning_effort: body.reasoning_effort,
     };
     match state.sessions().send(&principal, &session, &message).await {
         Ok(turn) => Json(turn_doc(&turn)).into_response(),
