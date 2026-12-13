@@ -102,6 +102,8 @@ pub struct BudgetMutationRow {
     pub period_start: Option<DateTime<Utc>>,
     /// Desired/applied limit in micro-USD.
     pub limit_microusd: i64,
+    /// Original applied `BudgetView` snapshot for idempotent replay (§8.4, R2 §2.1).
+    pub result_json: Option<serde_json::Value>,
 }
 
 /// One row of `budget_cost_entries` (§8.5).
@@ -567,7 +569,7 @@ pub async fn get_mutation(
 ) -> Result<Option<BudgetMutationRow>> {
     let row = sqlx::query(
         "SELECT org_id, budget_id, key_digest, idempotency_key, request_digest,
-                state, version, period_start, limit_microusd
+                state, version, period_start, limit_microusd, result_json
          FROM budget_mutations
          WHERE org_id = $1 AND budget_id = $2 AND key_digest = $3",
     )
@@ -586,6 +588,7 @@ pub async fn get_mutation(
         version: r.get("version"),
         period_start: r.get("period_start"),
         limit_microusd: r.get("limit_microusd"),
+        result_json: r.get("result_json"),
     }))
 }
 
@@ -623,6 +626,40 @@ pub async fn insert_pending_mutation(
 }
 
 /// Marks a mutation `applied` or `refused` with its final version and limit.
+/// Updates a pending mutation's target version, period_start, and limit
+/// when an unguarded relative `fund` (`addMicrousd`) retries after another
+/// mutation advanced the budget version (R2 §2.1).
+#[allow(clippy::too_many_arguments)]
+pub async fn update_pending_mutation(
+    conn: &mut PgConnection,
+    org_id: &str,
+    budget_id: &str,
+    key_digest: &str,
+    version: i64,
+    period_start: Option<DateTime<Utc>>,
+    limit_microusd: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE budget_mutations
+         SET version = $4,
+             period_start = $5,
+             limit_microusd = $6,
+             updated_at = now()
+         WHERE org_id = $1 AND budget_id = $2 AND key_digest = $3 AND state = 'pending'",
+    )
+    .bind(org_id)
+    .bind(budget_id)
+    .bind(key_digest)
+    .bind(version)
+    .bind(period_start)
+    .bind(limit_microusd)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Marks a mutation `applied` or `refused` with its final version, limit, and
+/// optional original result snapshot (§8.4, R2 §2.1).
 #[allow(clippy::too_many_arguments)]
 pub async fn finish_mutation(
     conn: &mut PgConnection,
@@ -634,12 +671,40 @@ pub async fn finish_mutation(
     period_start: Option<DateTime<Utc>>,
     limit_microusd: i64,
 ) -> Result<()> {
+    finish_mutation_with_result(
+        conn,
+        org_id,
+        budget_id,
+        key_digest,
+        state,
+        version,
+        period_start,
+        limit_microusd,
+        None,
+    )
+    .await
+}
+
+/// Marks a mutation `applied` or `refused`, storing `result_json` when applied.
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_mutation_with_result(
+    conn: &mut PgConnection,
+    org_id: &str,
+    budget_id: &str,
+    key_digest: &str,
+    state: &str,
+    version: i64,
+    period_start: Option<DateTime<Utc>>,
+    limit_microusd: i64,
+    result_json: Option<&serde_json::Value>,
+) -> Result<()> {
     sqlx::query(
         "UPDATE budget_mutations
          SET state = $4,
              version = $5,
              period_start = $6,
              limit_microusd = $7,
+             result_json = COALESCE($8, result_json),
              updated_at = now()
          WHERE org_id = $1 AND budget_id = $2 AND key_digest = $3",
     )
@@ -650,6 +715,7 @@ pub async fn finish_mutation(
     .bind(version)
     .bind(period_start)
     .bind(limit_microusd)
+    .bind(result_json)
     .execute(conn)
     .await?;
     Ok(())

@@ -101,19 +101,27 @@ impl EngineDeps {
         handle: &daimyo_launcher::Handle,
         context: &daimyo_broker::MintContext,
     ) -> Result<(), String> {
+        // Hold the per-workload grant lock across the check + read + replace
+        // so tool-policy refresh cannot overwrite a freshly installed revoked
+        // grants file (R2 §2.3), and fail closed on DB errors.
+        let _grant_lock = self
+            .store
+            .lock_workload_grants(&context.workload)
+            .await
+            .map_err(|e| e.to_string())?;
         let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
         let revoked = match &context.workload {
             daimyo_types::workload::Workload::Task(task_id) => {
                 daimyo_store::grant_state::get_task(&mut conn, task_id)
                     .await
                     .map_err(|e| e.to_string())?
-                    .is_some_and(|s| s.grant_revoked_epoch.is_some())
+                    .is_none_or(|s| s.grant_revoked_epoch.is_some())
             }
             daimyo_types::workload::Workload::Session(session_id) => {
                 daimyo_store::grant_state::get_session(&mut conn, session_id)
                     .await
                     .map_err(|e| e.to_string())?
-                    .is_some_and(|s| s.grant_revoked_epoch.is_some())
+                    .is_none_or(|s| s.grant_revoked_epoch.is_some())
             }
         };
         if revoked {

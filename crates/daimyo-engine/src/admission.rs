@@ -871,12 +871,16 @@ impl Admission {
             request_id,
         )
         .await?;
-        let state = daimyo_store::grant_state::get_task(&mut conn, task)
+        let mut state = daimyo_store::grant_state::get_task(&mut conn, task)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| {
                 Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
             })?;
+        if state.effective_grant_digest.is_none() {
+            state.effective_grant_digest =
+                resolve_task_effective_digest(&mut conn, &row, &state).await?;
+        }
         Ok(task_grant_state_view(task, state))
     }
 
@@ -901,12 +905,16 @@ impl Admission {
             request_id,
         )
         .await?;
-        let current = daimyo_store::grant_state::get_task(&mut tx, task)
+        let mut current = daimyo_store::grant_state::get_task(&mut tx, task)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| {
                 Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
             })?;
+        if current.effective_grant_digest.is_none() {
+            current.effective_grant_digest =
+                resolve_task_effective_digest(&mut tx, &row, &current).await?;
+        }
         let Some(expected_epoch) = req.epoch else {
             return Err(Problem::new(ProblemKind::InvalidInput)
                 .with_detail("epoch is required on revoke-grants"));
@@ -972,6 +980,23 @@ impl Admission {
         row: &tasks::TaskRow,
     ) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
         let workload = daimyo_types::workload::Workload::Task(task.clone());
+        // Hold the per-workload grant lock so live pod grant installs cannot
+        // race with revocation fencing or overwrite a revoked file (R2 §2.3).
+        let _grant_lock = self
+            .deps
+            .store
+            .lock_workload_grants(&workload)
+            .await
+            .map_err(|_| ())?;
+        // Re-read the latest task row under the lock so any handle persisted
+        // just before we acquired the lock is fenced cleanly.
+        let fresh_row = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
+            tasks::get(&mut conn, task)
+                .await
+                .map_err(|_| ())?
+                .unwrap_or_else(|| row.clone())
+        };
         if let Ok(mut conn) = self.deps.store.engine_conn().await {
             let _ = self
                 .deps
@@ -979,9 +1004,9 @@ impl Admission {
                 .revoke_except_models(&mut conn, &workload)
                 .await;
         }
-        let drained = if row.state.is_terminal() {
+        let drained = if fresh_row.state.is_terminal() {
             true
-        } else if let Some(raw_handle) = row.backend_handle.clone() {
+        } else if let Some(raw_handle) = fresh_row.backend_handle.clone() {
             let handle = daimyo_launcher::Handle(raw_handle);
             let empty = daimyo_types::grants::GrantsFile::revoked(workload);
             match self.deps.backend.replace_grants(&handle, &empty).await {
@@ -992,10 +1017,15 @@ impl Admission {
                 }
             }
         } else {
-            // A task in `Starting` without a recorded handle may have a launch
-            // in flight; never report `drained` until the supervisor aborts or
-            // fences the handle (1.4).
-            row.state != TaskState::Starting
+            // A task in `Starting`, or any non-terminal task with an active
+            // supervisor lease (e.g. `Admitted` while `backend.start()` is in
+            // flight before `backend_handle` is persisted), MUST stay `Revoking`
+            // until the supervisor aborts or fences it (R2 §2.3).
+            let has_live_lease = fresh_row.lease_owner.is_some()
+                && fresh_row
+                    .lease_expires_at
+                    .is_some_and(|exp| exp > Utc::now());
+            fresh_row.state == TaskState::Admitted && !has_live_lease
         };
         let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
         if drained {
@@ -2476,6 +2506,31 @@ pub(crate) async fn load_row(
 
 async fn load_view(conn: &mut PgConnection, task: &TaskId) -> Result<TaskView, Problem> {
     view_of(&load_row(conn, task).await?, conn).await
+}
+
+async fn resolve_task_effective_digest(
+    conn: &mut PgConnection,
+    row: &tasks::TaskRow,
+    state: &daimyo_store::grant_state::WorkloadGrantState,
+) -> Result<Option<String>, Problem> {
+    if let Some(digest) = &state.effective_grant_digest {
+        return Ok(Some(digest.clone()));
+    }
+    if let Some(grants) = &state.effective_grants {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            grants,
+        )));
+    }
+    if let Ok(org) = row.org()
+        && let Ok(agent) = AgentName::new(&row.agent)
+        && let Ok(rev) = RevisionId::new(&row.revision)
+        && let Ok(compiled) = load_revision(conn, &org, &agent, &rev).await
+    {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            &compiled.grants,
+        )));
+    }
+    Ok(Some(daimyo_types::grant_scope::effective_grant_digest(&[])))
 }
 
 fn task_grant_state_view(

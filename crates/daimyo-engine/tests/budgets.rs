@@ -1568,8 +1568,8 @@ async fn fund_add_is_atomic_under_concurrency_and_requires_idempotency_key() {
         b.fund(&p, &h.org, "b-fund", &fa),
         b.fund(&p, &h.org, "b-fund", &fb)
     );
-    ra.expect("fund 1 succeeds");
-    rb.expect("fund 2 succeeds");
+    let r1 = ra.expect("fund 1 succeeds");
+    let _r2 = rb.expect("fund 2 succeeds");
 
     let v = b.get(&p, &h.org, "b-fund").await.unwrap();
     assert_eq!(v.limit_microusd, "3000000", "both +1.00 top-ups must apply");
@@ -1584,13 +1584,17 @@ async fn fund_add_is_atomic_under_concurrency_and_requires_idempotency_key() {
         .unwrap();
     assert_eq!(gw.max_budget_microusd, Some(3_000_000));
 
-    // Retrying f-1 is idempotent and must not add another $1.00.
+    // Retrying f-1 is idempotent: it returns the original result of f-1 (§8.4, R2 §2.1)
+    // and must not add another $1.00 to the current budget.
     h.gateway.state.lock().unwrap().upsert_delay_ms = 0;
     let replay = b
         .fund(&p, &h.org, "b-fund", &fa)
         .await
         .expect("fund replay");
-    assert_eq!(replay.limit_microusd, "3000000");
+    assert_eq!(replay.limit_microusd, r1.limit_microusd);
+    assert_eq!(replay.version, r1.version);
+    let after = b.get(&p, &h.org, "b-fund").await.unwrap();
+    assert_eq!(after.limit_microusd, "3000000");
 
     // Unkeyed fund is refused rather than generating a random key that doubles on retry.
     let unkeyed = FundBudget {
@@ -2007,5 +2011,257 @@ async fn background_session_ceiling_is_enforced_by_session_bg_budget() {
         raised_cap,
         Some(8.0),
         "funding session-bg:<id> must dynamically raise the enforced background ceiling"
+    );
+}
+
+/// R2 §2.1:
+/// 1) A retried pending PUT MUST still compare against the If-Match it carried:
+///    PUT A (If-Match: 1) fails -> PUT B (If-Match: 1) succeeds (v2) -> PUT A retry MUST get 412!
+/// 2) Fund A (+1.00) fails -> Fund B (+1.00) succeeds (2.00) -> Fund A retry MUST reach 3.00!
+/// 3) Replaying applied Fund B after Fund A MUST return Fund B's original result (2.00), not 3.00!
+#[tokio::test]
+async fn retried_pending_put_honors_if_match_and_applied_fund_returns_original_result() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let p = h.principal();
+
+    // Part 1: PUT A (If-Match: 1) fails at gateway -> PUT B (If-Match: 1) wins v2 -> PUT A retry MUST fail with 412.
+    b.create(
+        &p,
+        &CreateBudget {
+            org: h.org.clone(),
+            id: Some("b-r2-put".to_owned()),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: 5_000_000,
+            enabled: true,
+            idempotency_key: Some("create-r2-put".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    h.gateway.state.lock().unwrap().fail_upserts = 1;
+    let put_a = PutBudget {
+        org: h.org.clone(),
+        id: "b-r2-put".to_owned(),
+        parent_id: None,
+        period: BudgetPeriod::Lifetime,
+        limit_microusd: 10_000_000,
+        enabled: true,
+        idempotency_key: "put-a-key".to_owned(),
+        if_none_match: false,
+        if_match: Some(1),
+        if_period_start: None,
+    };
+    let err_a = b.put(&p, &put_a).await.expect_err("PUT A fails at gateway");
+    assert_eq!(err_a.kind, ProblemKind::Unavailable);
+
+    // Gateway recovers; PUT B (If-Match: 1) wins version 2 with limit = 20_000_000.
+    h.gateway.state.lock().unwrap().fail_upserts = 0;
+    let put_b = PutBudget {
+        org: h.org.clone(),
+        id: "b-r2-put".to_owned(),
+        parent_id: None,
+        period: BudgetPeriod::Lifetime,
+        limit_microusd: 20_000_000,
+        enabled: true,
+        idempotency_key: "put-b-key".to_owned(),
+        if_none_match: false,
+        if_match: Some(1),
+        if_period_start: None,
+    };
+    let b_res = b.put(&p, &put_b).await.expect("PUT B wins v2");
+    assert_eq!(b_res.version, 2);
+    assert_eq!(b_res.limit_microusd, "20000000");
+
+    // Retrying PUT A (If-Match: 1) MUST be refused with 412 PreconditionFailed — NEVER overwrite B!
+    let retry_a = b
+        .put(&p, &put_a)
+        .await
+        .expect_err("retried PUT A with stale If-Match: 1 must fail with 412");
+    assert_eq!(retry_a.kind, ProblemKind::PreconditionFailed);
+    let current = b.get(&p, &h.org, "b-r2-put").await.unwrap();
+    assert_eq!(current.version, 2);
+    assert_eq!(current.limit_microusd, "20000000");
+
+    // Part 2: Fund A (+1.00) fails -> Fund B (+1.00) succeeds (2.00) -> Fund A retry reaches 3.00,
+    //         and replaying applied Fund B returns Fund B's original result (2.00)!
+    b.create(
+        &p,
+        &CreateBudget {
+            org: h.org.clone(),
+            id: Some("b-r2-fund".to_owned()),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: 1_000_000,
+            enabled: true,
+            idempotency_key: Some("create-r2-fund".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    h.gateway.state.lock().unwrap().fail_upserts = 1;
+    let fund_a = FundBudget {
+        limit_microusd: None,
+        add_microusd: Some(1_000_000),
+        if_match: None,
+        idempotency_key: Some("fund-a-key".to_owned()),
+        enabled: None,
+    };
+    assert_eq!(
+        b.fund(&p, &h.org, "b-r2-fund", &fund_a)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::Unavailable
+    );
+
+    h.gateway.state.lock().unwrap().fail_upserts = 0;
+    let fund_b = FundBudget {
+        limit_microusd: None,
+        add_microusd: Some(1_000_000),
+        if_match: None,
+        idempotency_key: Some("fund-b-key".to_owned()),
+        enabled: None,
+    };
+    let fb_res = b
+        .fund(&p, &h.org, "b-r2-fund", &fund_b)
+        .await
+        .expect("Fund B succeeds");
+    assert_eq!(fb_res.limit_microusd, "2000000");
+    assert_eq!(fb_res.version, 2);
+
+    // Retrying Fund A (+1.00) must now apply on top of 2.00 -> 3.00!
+    let fa_res = b
+        .fund(&p, &h.org, "b-r2-fund", &fund_a)
+        .await
+        .expect("Fund A retry applies +1.00 on top of Fund B");
+    assert_eq!(
+        fa_res.limit_microusd, "3000000",
+        "retried pending +1.00 fund after intervening +1.00 must reach 3.00, not overwrite with 2.00"
+    );
+
+    // Replaying applied Fund B MUST return Fund B's original result (2.00, v2), NOT current (3.00, v3)!
+    let fb_replay = b
+        .fund(&p, &h.org, "b-r2-fund", &fund_b)
+        .await
+        .expect("Fund B replay succeeds");
+    assert_eq!(
+        fb_replay.limit_microusd, "2000000",
+        "applied fund replay must return the original mutation result (§8.4, R2 §2.1)"
+    );
+    assert_eq!(fb_replay.version, 2);
+}
+
+/// R2 §2.2:
+/// 1) PUT or fund on a child of a disabled ancestor MUST NOT push the child's
+///    own limit to LiteLLM (child's gateway user stays fenced at 0).
+/// 2) When gateway fencing fails during `disable`, `disable` MUST return an
+///    error (`Unavailable`) and leave `provider_state != "synced"`.
+#[tokio::test]
+async fn disabled_ancestor_blocks_child_gateway_push_and_disable_fails_when_fencing_fails() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let p = h.principal();
+
+    let parent = b
+        .create(
+            &p,
+            &CreateBudget {
+                org: h.org.clone(),
+                id: Some("b-r2-anc-p".to_owned()),
+                parent_id: None,
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 10_000_000,
+                enabled: true,
+                idempotency_key: Some("c-r2-anc-p".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+    let child = b
+        .create(
+            &p,
+            &CreateBudget {
+                org: h.org.clone(),
+                id: Some("b-r2-anc-c".to_owned()),
+                parent_id: Some("b-r2-anc-p".to_owned()),
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 4_000_000,
+                enabled: true,
+                idempotency_key: Some("c-r2-anc-c".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Disable parent -> both parent and child fenced at 0.
+    b.disable(&p, &h.org, "b-r2-anc-p").await.unwrap();
+    assert_eq!(
+        h.gateway.state.lock().unwrap().users[&child.litellm_user_id].max_budget_microusd,
+        Some(0)
+    );
+
+    // Fund child while parent is disabled -> DB limit updates to 6_000_000,
+    // but LiteLLM shared user MUST stay fenced at 0!
+    let funded_child = b
+        .fund(
+            &p,
+            &h.org,
+            "b-r2-anc-c",
+            &FundBudget {
+                limit_microusd: Some(6_000_000),
+                add_microusd: None,
+                if_match: None,
+                idempotency_key: Some("fund-child-under-disabled-parent".to_owned()),
+                enabled: None,
+            },
+        )
+        .await
+        .expect("child fund succeeds in DB");
+    assert_eq!(funded_child.limit_microusd, "6000000");
+    assert_eq!(
+        h.gateway.state.lock().unwrap().users[&child.litellm_user_id].max_budget_microusd,
+        Some(0),
+        "funding a child under a disabled ancestor must NOT push its own limit to LiteLLM"
+    );
+
+    // Re-enable parent -> child's new 6_000_000 limit is restored!
+    b.fund(
+        &p,
+        &h.org,
+        "b-r2-anc-p",
+        &FundBudget {
+            limit_microusd: Some(10_000_000),
+            add_microusd: None,
+            if_match: None,
+            idempotency_key: Some("reenable-r2-anc-p".to_owned()),
+            enabled: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        h.gateway.state.lock().unwrap().users[&child.litellm_user_id].max_budget_microusd,
+        Some(6_000_000)
+    );
+
+    // Now fail gateway upsert during `disable`: MUST return Unavailable and leave
+    // `provider_state != "synced"`.
+    h.gateway.state.lock().unwrap().fail_upserts = 1;
+    let dis_err = b
+        .disable(&p, &h.org, &parent.id)
+        .await
+        .expect_err("disable must return error when gateway fencing fails");
+    assert_eq!(dis_err.kind, ProblemKind::Unavailable);
+    h.gateway.state.lock().unwrap().fail_upserts = 0;
+
+    let after_failed_disable = b.get(&p, &h.org, &parent.id).await.unwrap();
+    assert!(!after_failed_disable.enabled);
+    assert_ne!(
+        after_failed_disable.provider_state, "synced",
+        "failed disable fencing must NOT leave provider_state=synced"
     );
 }

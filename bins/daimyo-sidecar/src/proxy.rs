@@ -340,6 +340,7 @@ pub fn tls_config(extra_ca: Option<&Path>) -> Result<rustls::ClientConfig, Error
 pub async fn dispatch(
     listener: &Listener,
     grants: &daimyo_types::grants::GrantsFile,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
@@ -374,6 +375,7 @@ pub async fn dispatch(
                 route,
                 &target,
                 grants,
+                grants_watch,
                 clients,
                 policy.clone(),
                 journal.clone(),
@@ -394,10 +396,12 @@ pub async fn dispatch(
 /// and a same-origin redirect can replay it, and reads JSON responses whole to
 /// filter `tools/list` (§9.1). A call the grant's file rules cover is not
 /// forwarded at all: the sidecar moves the file itself (§9.6).
+#[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &ProxyRoute,
     target: &str,
     grants: &daimyo_types::grants::GrantsFile,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
@@ -505,10 +509,18 @@ pub async fn forward(
                 method,
                 refs.as_deref(),
                 expected_old_sha.as_deref(),
+                grants_watch,
                 guard,
                 started,
             )
             .await;
+        }
+        if !git_write_grant_still_active(grants_watch, target, None) {
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git grant revoked before push could be forwarded",
+            );
         }
         return forward_plain_with_guard(
             route,
@@ -569,8 +581,59 @@ fn is_git_receive_pack_target(target: &str) -> bool {
     path.ends_with("/git-receive-pack")
 }
 
-/// Validates a scoped `git-receive-pack` push's pkt-line ref updates before
-/// streaming the packfile upstream without buffering (decision 137, §8.6, 1.7).
+/// Re-checks the live grants file before injecting Git credentials and
+/// forwarding a `git-receive-pack` request upstream so a push that stalled
+/// across revocation or narrowing cannot proceed with the captured credential (R2 §2.3).
+fn git_write_grant_still_active(
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
+    target: &str,
+    updates: Option<&[crate::git_receive::RefUpdate]>,
+) -> bool {
+    let Some(watch) = grants_watch else {
+        return true;
+    };
+    let live = watch.current();
+    if live.revoked {
+        return false;
+    }
+    let Ok(cfg) = crate::config::SidecarConfig::fixed(live) else {
+        return false;
+    };
+    cfg.routes.iter().any(|route| {
+        if route.bind.port() != ports::GIT {
+            return false;
+        }
+        let crate::config::PathRule::Git {
+            access: daimyo_types::crd::GitAccess::Write,
+            refs,
+            expected_old_sha,
+            fast_forward_only,
+            ..
+        } = &route.rule
+        else {
+            return false;
+        };
+        if *fast_forward_only {
+            return false;
+        }
+        if route.rule.target(target).is_none() {
+            return false;
+        }
+        if let Some(updates) = updates
+            && !updates.is_empty()
+            && crate::git_receive::validate_receive_pack_updates(
+                updates,
+                refs.as_deref(),
+                expected_old_sha.as_deref(),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        true
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn forward_scoped_git_receive_pack(
     route: &ProxyRoute,
@@ -581,6 +644,7 @@ async fn forward_scoped_git_receive_pack(
     method: http::Method,
     refs: Option<&[daimyo_types::git_pattern::RefPattern]>,
     expected_old_sha: Option<&str>,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     guard: GitWriteGuard,
     started: Instant,
 ) -> Response<ProxyBody> {
@@ -645,6 +709,18 @@ async fn forward_scoped_git_receive_pack(
         tracing::warn!(%target, %reason, "refused scoped git push");
         record(&method, target, StatusCode::FORBIDDEN, 0, started);
         return problem(StatusCode::FORBIDDEN, "git push refused by ref scope");
+    }
+
+    // Re-check live grants right after reading the command block (before
+    // injecting credentials or connecting upstream) so a push that stalled
+    // across revocation is refused cleanly (R2 §2.3).
+    if !git_write_grant_still_active(grants_watch, target, Some(&updates)) {
+        tracing::warn!(%target, "refused stalled git push: grant was revoked during command read");
+        record(&method, target, StatusCode::FORBIDDEN, 0, started);
+        return problem(
+            StatusCode::FORBIDDEN,
+            "git grant revoked before push could be forwarded",
+        );
     }
 
     parts.headers.remove(header::AUTHORIZATION);

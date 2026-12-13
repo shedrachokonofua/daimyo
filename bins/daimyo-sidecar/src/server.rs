@@ -414,11 +414,17 @@ async fn proxy_request(
     let current = grants.current();
     let listener = refreshed(&listener, &grants, &current);
     let state = policy.current(&grants);
-    Ok(
-        proxy::dispatch(&listener, &current, &client, state, journal, request)
-            .instrument(span)
-            .await,
+    Ok(proxy::dispatch(
+        &listener,
+        &current,
+        Some(&grants),
+        &client,
+        state,
+        journal,
+        request,
     )
+    .instrument(span)
+    .await)
 }
 
 /// A listener whose routes match the `current` grants from disk.

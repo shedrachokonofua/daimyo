@@ -1123,3 +1123,109 @@ async fn drain_status_stays_nonzero_while_receive_pack_response_body_streams() {
     assert_eq!(done["inFlightGitWrites"], 0);
     upstream_task.abort();
 }
+
+/// R2 §2.3: a `git-receive-pack` push that stalls mid-command-block across live
+/// grant revocation MUST be refused with 403 before applying credentials or
+/// forwarding upstream!
+#[tokio::test]
+async fn stalled_push_across_live_revocation_is_refused_before_forwarding() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("stalled-revoke");
+    let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits_handler = Arc::clone(&upstream_hits);
+
+    let app = axum::Router::new().route(
+        "/seven30/routefit.git/git-receive-pack",
+        axum::routing::post(move || {
+            let hits = Arc::clone(&hits_handler);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (StatusCode::OK, "0000")
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mounted_path = scratch.0.join("mounted-grants.json");
+    let live_dir = scratch.0.join("live");
+    let live_path = live_dir.join("grants.json");
+    let workload =
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FB0".parse().unwrap());
+    let initial = GrantsFile::new(
+        workload.clone(),
+        vec![IssuedGrant::Git {
+            name: "repo".into(),
+            upstream: format!("http://{addr}").parse().unwrap(),
+            repo: "seven30/routefit".into(),
+            access: GitAccess::Write,
+            token: SecretString::new(GIT_TOKEN),
+            refs: Some(vec!["refs/heads/cicada/action-stalled".into()]),
+            expected_old_sha: None,
+            fast_forward_only: false,
+        }],
+    );
+    let initial_bytes = serde_json::to_vec(&initial).unwrap();
+    std::fs::write(&mounted_path, &initial_bytes).unwrap();
+    let mut config = SidecarConfig::from_grants_at(mounted_path.clone(), initial).unwrap();
+    config.live_path = Some(live_path);
+    let _sidecar = start_sidecar_config(config).await;
+
+    // Open a streaming chunked POST and send ONLY half the command pkt-line so
+    // the proxy stalls inside its command-block read loop.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+    let line = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/cicada/action-stalled\0report-status\n";
+    let mut full = format!("{:04x}", line.len() + 4).into_bytes();
+    full.extend_from_slice(line.as_bytes());
+    full.extend_from_slice(b"0000PACKdummy");
+    let mid = 16;
+    let first_half = bytes::Bytes::copy_from_slice(&full[..mid]);
+    let second_half = bytes::Bytes::copy_from_slice(&full[mid..]);
+
+    let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let client = reqwest::Client::new();
+    let req_fut = tokio::spawn(async move {
+        client
+            .post(format!(
+                "http://127.0.0.1:{}/seven30/routefit.git/git-receive-pack",
+                ports::GIT
+            ))
+            .body(reqwest::Body::wrap_stream(body_stream))
+            .send()
+            .await
+            .expect("response received")
+    });
+
+    tx.send(Ok(first_half)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Revoke grants live WHILE the request is stalled mid-command-block!
+    let revoked = GrantsFile::revoked(workload);
+    let revoked_bytes = serde_json::to_vec(&revoked).unwrap();
+    let expected_sha = crate::install_grants::sha256_hex(&initial_bytes);
+    crate::install_grants::install(&revoked_bytes, &expected_sha, &mounted_path, &live_dir)
+        .expect("install revoked grants");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Unstall the push body -> proxy MUST re-check live grants and refuse with 403!
+    tx.send(Ok(second_half)).await.unwrap();
+    drop(tx);
+
+    let resp = req_fut.await.unwrap();
+    assert_eq!(
+        resp.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "stalled push across live revocation must be refused with 403"
+    );
+    assert_eq!(
+        upstream_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "revoked stalled push must NEVER be forwarded upstream"
+    );
+    upstream_task.abort();
+}

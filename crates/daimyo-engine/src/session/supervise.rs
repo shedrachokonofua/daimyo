@@ -1231,29 +1231,51 @@ impl Guard {
             workspace,
         )?;
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec).await?;
-        // Re-check session grant revocation right before starting the pod (1.4).
-        let revoked_before_start = match self.deps.store.engine_conn().await {
-            Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
-            Err(_) => false,
-        };
-        if revoked_before_start {
-            if let Ok(mut conn) = self.deps.store.engine_conn().await {
-                let _ = self
-                    .deps
-                    .broker
-                    .revoke_set(&mut conn, &Workload::Session(self.session()?), &set.id)
-                    .await;
-                let _ =
-                    daimyo_store::grant_state::mark_session_drained(&mut conn, &self.session()?)
-                        .await;
+        // Re-check session grant revocation right before starting the pod (1.4, R2 §2.3);
+        // fail closed on DB errors without marking drained.
+        let session_id_pre = self.session()?;
+        let pre_start_revoked = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => {
+                match daimyo_store::grant_state::get_session(&mut conn, &session_id_pre).await {
+                    Ok(Some(s)) => Ok(s.grant_revoked_epoch.is_some()),
+                    Ok(None) => Err("session row missing before launch".to_owned()),
+                    Err(err) => Err(format!("reading session grant_state before launch: {err}")),
+                }
             }
-            self.fail_start("session grants were revoked before launch")
-                .await?;
-            return Ok(None);
+            Err(err) => Err(format!("DB unavailable before session launch: {err}")),
+        };
+        match pre_start_revoked {
+            Ok(true) => {
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ = self
+                        .deps
+                        .broker
+                        .revoke_set(
+                            &mut conn,
+                            &Workload::Session(session_id_pre.clone()),
+                            &set.id,
+                        )
+                        .await;
+                    let _ =
+                        daimyo_store::grant_state::mark_session_drained(&mut conn, &session_id_pre)
+                            .await;
+                }
+                self.fail_start("session grants were revoked before launch")
+                    .await?;
+                return Ok(None);
+            }
+            Err(reason) => {
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ = self
+                        .deps
+                        .broker
+                        .revoke_set(&mut conn, &Workload::Session(session_id_pre), &set.id)
+                        .await;
+                }
+                self.fail_start(&reason).await?;
+                return Ok(None);
+            }
+            Ok(false) => {}
         }
         let full_grants_if_scoped = spec
             .grants
@@ -1346,30 +1368,64 @@ impl Guard {
                 return Ok(None);
             }
         };
-        // Re-check session grant revocation immediately after start (1.4).
+        // Hold the per-workload grant lock across post-start revocation check,
+        // scoped-git install, and `pod_handle` persistence (R2 §2.3).
+        let session_id = self.session()?;
+        let session_workload = Workload::Session(session_id.clone());
+        let grant_lock = match self
+            .deps
+            .store
+            .lock_workload_grants(&session_workload)
+            .await
+        {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.fail_start(&format!("acquiring session grant lock failed: {err}"))
+                    .await?;
+                return Ok(None);
+            }
+        };
+        // Fail closed on DB errors when re-checking session revocation (R2 §2.3).
         let revoked_during_start = match self.deps.store.engine_conn().await {
-            Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
-            Err(_) => false,
+            Ok(mut conn) => {
+                match daimyo_store::grant_state::get_session(&mut conn, &session_id).await {
+                    Ok(Some(s)) => s.grant_revoked_epoch.is_some(),
+                    Ok(None) => true,
+                    Err(err) => {
+                        warn!(session = %session_id, %err, "failing closed: session grant_state read failed after launch");
+                        true
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(session = %session_id, %err, "failing closed: DB unavailable for session grant_state recheck");
+                true
+            }
         };
         if revoked_during_start {
-            let session_id = self.session()?;
-            let empty =
-                daimyo_types::grants::GrantsFile::revoked(Workload::Session(session_id.clone()));
-            let _ = self.deps.backend.replace_grants(&handle, &empty).await;
-            let _ = self.deps.backend.finish(&handle).await;
+            let empty = daimyo_types::grants::GrantsFile::revoked(session_workload.clone());
+            let replace_res = self.deps.backend.replace_grants(&handle, &empty).await;
+            let finish_res = self.deps.backend.finish(&handle).await;
+            let fence_confirmed = matches!(
+                replace_res,
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+            ) || matches!(
+                finish_res,
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+            );
             if let Ok(mut conn) = self.deps.store.engine_conn().await {
                 let _ = self
                     .deps
                     .broker
-                    .revoke_set(&mut conn, &Workload::Session(session_id.clone()), &set.id)
+                    .revoke_set(&mut conn, &session_workload, &set.id)
                     .await;
-                let _ =
-                    daimyo_store::grant_state::mark_session_drained(&mut conn, &session_id).await;
+                if fence_confirmed {
+                    let _ = daimyo_store::grant_state::mark_session_drained(&mut conn, &session_id)
+                        .await;
+                }
             }
+            drop(grant_lock);
             self.fail_start("session grants were revoked during launch")
                 .await?;
             return Ok(None);
@@ -1383,6 +1439,7 @@ impl Guard {
                 .unwrap_or(false);
             if !supported {
                 let _ = self.deps.backend.finish(&handle).await;
+                drop(grant_lock);
                 self.fail_start("sidecar does not advertise scoped-git-writes capability")
                     .await?;
                 return Ok(None);
@@ -1394,6 +1451,7 @@ impl Guard {
                 .await
             {
                 let _ = self.deps.backend.finish(&handle).await;
+                drop(grant_lock);
                 self.fail_start(&format!("installing scoped git grants failed: {err}"))
                     .await?;
                 return Ok(None);
@@ -1413,7 +1471,7 @@ impl Guard {
             "total",
             launch_started.elapsed().as_secs_f64(),
         );
-        let session = self.session()?;
+        let session = session_id;
         let mut tx = self
             .deps
             .store
@@ -1428,6 +1486,7 @@ impl Guard {
                 .map_err(|e| e.to_string())?;
         if state != "hot" || owner.as_deref() != Some(self.deps.cfg.replica_id.as_str()) {
             drop(tx);
+            drop(grant_lock);
             if state == "closed" {
                 self.row.pod_handle = Some(handle.0);
                 self.tear_down().await;
@@ -1459,6 +1518,7 @@ impl Guard {
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        let _ = grant_lock;
         let queued = if self.resume_turn.is_none() {
             sessions::next_pending_turn(&mut tx, &session)
                 .await
@@ -1945,15 +2005,27 @@ impl Guard {
                 }
             }
         }
-        // Re-check session revocation right before installing per-turn keys (1.4).
+        // Hold the per-workload grant lock across the fail-closed revocation
+        // check and `replace_grants` so per-turn installs cannot overwrite a
+        // freshly installed revoked grants file (1.4, R2 §2.3).
         let session = self.session()?;
-        let revoked_now = match self.deps.store.engine_conn().await {
-            Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, &session)
+        let _grant_lock = self
+            .deps
+            .store
+            .lock_workload_grants(&Workload::Session(session.clone()))
+            .await
+            .map_err(|e| format!("acquiring session grant lock failed: {e}"))?;
+        let revoked_now = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
                 .await
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
-            Err(_) => false,
+                .map_err(|e| format!("DB unavailable for session grant check: {e}"))?;
+            daimyo_store::grant_state::get_session(&mut conn, &session)
+                .await
+                .map_err(|e| format!("session grant_state read failed: {e}"))?
+                .is_none_or(|s| s.grant_revoked_epoch.is_some())
         };
         if revoked_now {
             if let Ok(mut conn) = self.deps.store.engine_conn().await {
@@ -4203,12 +4275,39 @@ impl Guard {
             return Ok(());
         };
         let workload = self.grants_workload()?;
+        // Hold per-workload grant lock across fail-closed revocation check and
+        // renewal install so renewal cannot overwrite a revoked grants file (R2 §2.3).
+        let _grant_lock = self
+            .deps
+            .store
+            .lock_workload_grants(&workload)
+            .await
+            .map_err(|e| format!("acquiring session grant lock before renewal failed: {e}"))?;
+        let sess_id = self.session()?;
+        let revoked_now = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| format!("DB unavailable before grant renewal: {e}"))?;
+            daimyo_store::grant_state::get_session(&mut conn, &sess_id)
+                .await
+                .map_err(|e| format!("reading session grant_state before renewal failed: {e}"))?
+                .is_none_or(|s| s.grant_revoked_epoch.is_some())
+        };
+        if revoked_now {
+            return Ok(());
+        }
         let live = self
             .deps
             .backend
             .read_grants(&handle)
             .await
             .map_err(|err| format!("reading the pod's grants before renewal failed: {err}"))?;
+        if live.revoked {
+            return Ok(());
+        }
         let (mut set, expires) = self.mint_set().await?;
         set.file.journal = live.journal;
         set.file.memory = live.memory;

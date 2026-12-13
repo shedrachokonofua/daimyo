@@ -700,32 +700,72 @@ pub(crate) async fn supervise_command_task(
                 return SuperviseOutcome::Terminal(TaskState::Failed);
             }
         };
-        // Re-check cancel/revocation immediately after pod creation so a race
-        // during `start_command` tears down the pod before exposing any scoped
-        // Git write grant or moving to Running (1.4, 1.8).
+        // Hold the per-workload grant lock across post-start cancel/revocation
+        // recheck, scoped-git install, and handle persistence (R2 §2.3), and
+        // fail closed on DB errors.
+        let cmd_workload = Workload::Task(task.clone());
+        let grant_lock = match deps.store.lock_workload_grants(&cmd_workload).await {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = deps.backend.finish(&started_handle).await;
+                if let Ok(mut conn) = deps.store.engine_conn().await {
+                    let _ = deps
+                        .broker
+                        .revoke_set(&mut conn, &cmd_workload, &minted.id)
+                        .await;
+                }
+                finish_terminal(
+                    &deps,
+                    &task,
+                    TaskState::Starting,
+                    TaskInput::StartFailed,
+                    tasks::TaskPatch {
+                        failure_message: Some(format!(
+                            "acquiring command task grant lock failed: {err}"
+                        )),
+                        ended: true,
+                        ..Default::default()
+                    },
+                    &events,
+                )
+                .await;
+                return SuperviseOutcome::Terminal(TaskState::Failed);
+            }
+        };
         let (canceled_after_start, revoked_after_start) = match deps.store.engine_conn().await {
             Ok(mut conn) => {
                 let c = tasks::cancel_requested(&mut conn, &task)
                     .await
                     .unwrap_or(false);
-                let r = daimyo_store::grant_state::get_task(&mut conn, &task)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|gs| gs.grant_revoked_epoch.is_some());
+                let r = match daimyo_store::grant_state::get_task(&mut conn, &task).await {
+                    Ok(Some(gs)) => gs.grant_revoked_epoch.is_some(),
+                    Ok(None) | Err(_) => true, // Fail closed on DB error.
+                };
                 (c, r)
             }
-            Err(_) => (false, false),
+            Err(_) => (false, true), // Fail closed on DB error.
         };
         if canceled_after_start || revoked_after_start {
-            let _ = deps.backend.finish(&started_handle).await;
+            let empty = daimyo_types::grants::GrantsFile::revoked(cmd_workload.clone());
+            let replace_res = deps.backend.replace_grants(&started_handle, &empty).await;
+            let finish_res = deps.backend.finish(&started_handle).await;
+            let fence_confirmed = matches!(
+                replace_res,
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+            ) || matches!(
+                finish_res,
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+            );
             if let Ok(mut conn) = deps.store.engine_conn().await {
                 let _ = deps
                     .broker
-                    .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
+                    .revoke_set(&mut conn, &cmd_workload, &minted.id)
                     .await;
-                let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, &task).await;
+                if fence_confirmed {
+                    let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, &task).await;
+                }
             }
+            drop(grant_lock);
             if canceled_after_start {
                 finish_cancel_from(
                     &deps,
@@ -761,6 +801,7 @@ pub(crate) async fn supervise_command_task(
                 .unwrap_or(false);
             if !supported {
                 let _ = deps.backend.finish(&started_handle).await;
+                drop(grant_lock);
                 finish_terminal(
                     &deps,
                     &task,
@@ -784,6 +825,7 @@ pub(crate) async fn supervise_command_task(
                 .await
             {
                 let _ = deps.backend.finish(&started_handle).await;
+                drop(grant_lock);
                 finish_terminal(
                     &deps,
                     &task,
@@ -803,7 +845,7 @@ pub(crate) async fn supervise_command_task(
             }
         }
 
-        // Persist backend_handle and move Starting -> Running.
+        // Persist backend_handle and move Starting -> Running while still holding `_grant_lock`.
         let running_patch = tasks::TaskPatch {
             backend_handle: Some(started_handle.0.clone()),
             ..Default::default()
@@ -820,8 +862,10 @@ pub(crate) async fn supervise_command_task(
         .await
         {
             let _ = deps.backend.finish(&started_handle).await;
+            drop(grant_lock);
             return SuperviseOutcome::LostLease;
         }
+        drop(grant_lock);
         started_handle
     };
 

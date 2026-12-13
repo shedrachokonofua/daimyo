@@ -1595,10 +1595,14 @@ impl Sessions {
         };
         authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller).await?;
         let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        let state = daimyo_store::grant_state::get_session(&mut conn, id)
+        let mut state = daimyo_store::grant_state::get_session(&mut conn, id)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found(id))?;
+        if state.effective_grant_digest.is_none() {
+            state.effective_grant_digest =
+                resolve_session_effective_digest(&mut conn, &row, &state).await?;
+        }
         Ok(session_grant_state_view(id, state))
     }
 
@@ -1613,10 +1617,14 @@ impl Sessions {
         let row = load_row(&mut tx, id).await?;
         let caller = admission::caller_context(&mut tx, principal).await;
         authorize_session(&self.deps, principal, Action::SessionClose, &row, &caller).await?;
-        let current = daimyo_store::grant_state::get_session(&mut tx, id)
+        let mut current = daimyo_store::grant_state::get_session(&mut tx, id)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found(id))?;
+        if current.effective_grant_digest.is_none() {
+            current.effective_grant_digest =
+                resolve_session_effective_digest(&mut tx, &row, &current).await?;
+        }
         let Some(expected_epoch) = req.epoch else {
             return Err(Problem::new(ProblemKind::InvalidInput)
                 .with_detail("epoch is required on revoke-grants"));
@@ -1680,6 +1688,23 @@ impl Sessions {
         row: &sessions::SessionRow,
     ) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
         let workload = daimyo_types::workload::Workload::Session(id.clone());
+        // Hold the per-workload grant lock so live pod grant installs cannot
+        // race with revocation fencing or overwrite a revoked file (R2 §2.3).
+        let _grant_lock = self
+            .deps
+            .store
+            .lock_workload_grants(&workload)
+            .await
+            .map_err(|_| ())?;
+        // Re-read the latest session row under the lock so any handle persisted
+        // just before we acquired the lock is fenced cleanly.
+        let fresh_row = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
+            sessions::get(&mut conn, id)
+                .await
+                .map_err(|_| ())?
+                .unwrap_or_else(|| row.clone())
+        };
         if let Ok(mut conn) = self.deps.store.engine_conn().await {
             let _ = self
                 .deps
@@ -1687,9 +1712,9 @@ impl Sessions {
                 .revoke_except_models(&mut conn, &workload)
                 .await;
         }
-        let drained = if row.state.is_terminal() {
+        let drained = if fresh_row.state.is_terminal() {
             true
-        } else if let Some(raw_handle) = row.pod_handle.clone() {
+        } else if let Some(raw_handle) = fresh_row.pod_handle.clone() {
             let handle = daimyo_launcher::Handle(raw_handle);
             let empty = daimyo_types::grants::GrantsFile::revoked(workload);
             match self.deps.backend.replace_grants(&handle, &empty).await {
@@ -1701,9 +1726,14 @@ impl Sessions {
             }
         } else {
             // If the session is `Hot` without a recorded handle yet, or `Cold`
-            // with an active supervisor lease (waking), never claim `drained`
-            // prematurely (1.4).
-            row.state == SessionState::Cold && row.lease_owner.is_none()
+            // with a LIVE (unexpired) supervisor lease (waking), never claim
+            // `drained` prematurely (1.4). A `Cold` session whose lease has
+            // already expired (crashed replica) CAN drain cleanly (R2 §2.3).
+            let has_live_lease = fresh_row.lease_owner.is_some()
+                && fresh_row
+                    .lease_expires_at
+                    .is_some_and(|exp| exp > Utc::now());
+            fresh_row.state == SessionState::Cold && !has_live_lease
         };
         let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
         if drained {
@@ -3473,6 +3503,31 @@ async fn authorize_session(
     .await?
     .or_deny()?;
     Ok(view)
+}
+
+async fn resolve_session_effective_digest(
+    conn: &mut PgConnection,
+    row: &sessions::SessionRow,
+    state: &daimyo_store::grant_state::WorkloadGrantState,
+) -> Result<Option<String>, Problem> {
+    if let Some(digest) = &state.effective_grant_digest {
+        return Ok(Some(digest.clone()));
+    }
+    if let Some(grants) = &state.effective_grants {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            grants,
+        )));
+    }
+    if let Ok(org) = row.org()
+        && let Ok(agent) = AgentName::new(&row.agent)
+        && let Ok(rev) = RevisionId::new(&row.revision)
+        && let Ok(compiled) = load_revision(conn, &org, &agent, &rev).await
+    {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            &compiled.grants,
+        )));
+    }
+    Ok(Some(daimyo_types::grant_scope::effective_grant_digest(&[])))
 }
 
 fn session_grant_state_view(

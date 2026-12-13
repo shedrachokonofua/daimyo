@@ -493,24 +493,35 @@ impl Supervisor {
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
-        // Re-check revocation right before starting the backend (1.4).
-        let revoked_before_start = match self.deps.store.engine_conn().await {
-            Ok(mut conn) => daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
-            Err(_) => false,
-        };
-        if revoked_before_start {
-            self.revoke_minted_set(&minted.id).await;
-            if let Ok(mut conn) = self.deps.store.engine_conn().await {
-                let _ =
-                    daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
+        // Re-check revocation right before starting the backend (1.4, R2 §2.3);
+        // fail closed on DB errors without marking drained.
+        let pre_start_revoked = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => {
+                match daimyo_store::grant_state::get_task(&mut conn, &self.context.id).await {
+                    Ok(Some(s)) => Ok(s.grant_revoked_epoch.is_some()),
+                    Ok(None) => Err("task row missing before launch".to_owned()),
+                    Err(err) => Err(format!("reading task grant_state before launch: {err}")),
+                }
             }
-            return self
-                .fail_start("task grants were revoked before launch")
-                .await;
+            Err(err) => Err(format!("DB unavailable before launch: {err}")),
+        };
+        match pre_start_revoked {
+            Ok(true) => {
+                self.revoke_minted_set(&minted.id).await;
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ =
+                        daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id)
+                            .await;
+                }
+                return self
+                    .fail_start("task grants were revoked before launch")
+                    .await;
+            }
+            Err(reason) => {
+                self.revoke_minted_set(&minted.id).await;
+                return self.fail_start(reason).await;
+            }
+            Ok(false) => {}
         }
         // Withhold scoped Git write grants from initial pod startup until the
         // sidecar advertises `scoped-git-writes`, so a legacy sidecar never
@@ -532,26 +543,57 @@ impl Supervisor {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
-        // Re-check revocation immediately after start in case `:revoke-grants`
-        // ran while the pod was starting (1.4).
+        // Hold the per-workload grant lock across post-start revocation check,
+        // scoped-git grant installation, and handle persistence so a concurrent
+        // `:revoke-grants` cannot slip between check and `replace_grants` or
+        // miss the persisted handle (R2 §2.3).
+        let workload = Workload::Task(self.context.id.clone());
+        let grant_lock = match self.deps.store.lock_workload_grants(&workload).await {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.revoke_minted_set(&minted.id).await;
+                return self
+                    .fail_start(format!("acquiring task grant lock failed: {err}"))
+                    .await;
+            }
+        };
+        // Fail closed on DB errors when re-checking revocation (R2 §2.3).
         let revoked_during_start = match self.deps.store.engine_conn().await {
-            Ok(mut conn) => daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
-            Err(_) => false,
+            Ok(mut conn) => {
+                match daimyo_store::grant_state::get_task(&mut conn, &self.context.id).await {
+                    Ok(Some(s)) => s.grant_revoked_epoch.is_some(),
+                    Ok(None) => true,
+                    Err(err) => {
+                        tracing::warn!(task = %self.context.id, %err, "failing closed: grant_state read failed after launch");
+                        true
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(task = %self.context.id, %err, "failing closed: DB unavailable for grant_state recheck");
+                true
+            }
         };
         if revoked_during_start {
-            let empty =
-                daimyo_types::grants::GrantsFile::revoked(Workload::Task(self.context.id.clone()));
-            let _ = self.deps.backend.replace_grants(&handle, &empty).await;
-            let _ = self.deps.backend.finish(&handle).await;
+            let empty = daimyo_types::grants::GrantsFile::revoked(workload);
+            let replace_res = self.deps.backend.replace_grants(&handle, &empty).await;
+            let finish_res = self.deps.backend.finish(&handle).await;
             self.revoke_minted_set(&minted.id).await;
-            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+            // Honor teardown errors: only mark drained if fencing OR pod
+            // deletion succeeded (or the pod already vanished, R2 §2.3).
+            let fence_confirmed = matches!(
+                replace_res,
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+            ) || matches!(
+                finish_res,
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+            );
+            if fence_confirmed && let Ok(mut conn) = self.deps.store.engine_conn().await {
                 let _ =
                     daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
             }
+            drop(grant_lock);
             return self
                 .fail_start("task grants were revoked during launch")
                 .await;
@@ -566,6 +608,7 @@ impl Supervisor {
             if !supported {
                 let _ = self.deps.backend.finish(&handle).await;
                 self.revoke_minted_set(&minted.id).await;
+                drop(grant_lock);
                 return self
                     .fail_start("sidecar does not advertise scoped-git-writes capability")
                     .await;
@@ -578,6 +621,7 @@ impl Supervisor {
             {
                 let _ = self.deps.backend.finish(&handle).await;
                 self.revoke_minted_set(&minted.id).await;
+                drop(grant_lock);
                 return self
                     .fail_start(format!("installing scoped git grants failed: {err}"))
                     .await;
@@ -597,6 +641,7 @@ impl Supervisor {
             launch_started.elapsed().as_secs_f64(),
         );
         self.persist_handle(&handle).await?;
+        drop(grant_lock);
         if self.row.state == TaskState::Admitted {
             self.transition(TaskInput::Launched, TaskPatch::default())
                 .await?;
