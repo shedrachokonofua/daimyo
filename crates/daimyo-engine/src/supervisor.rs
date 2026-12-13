@@ -173,6 +173,16 @@ pub async fn supervise(
     shutdown: CancellationToken,
     reattach_timer: Option<ReattachTimer>,
 ) -> SuperviseOutcome {
+    // Model-free command tasks (`task_mode = 'command'`, §8.6) run directly
+    // through the batch launcher without loading an agent revision or A2A.
+    if let Ok(mut conn) = deps.store.engine_conn().await
+        && let Ok(Some((mode, Some(spec)))) =
+            daimyo_store::command_tasks::get_command_spec(&mut conn, &task).await
+        && mode == "command"
+    {
+        drop(conn);
+        return crate::command_task::supervise_command_task(deps, task, spec, shutdown).await;
+    }
     let mut supervisor = match Supervisor::load(&deps, &task, reattach_timer).await {
         Ok(supervisor) => supervisor,
         Err(err) => {
@@ -483,15 +493,107 @@ impl Supervisor {
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
+        // Re-check revocation right before starting the backend (1.4, R2 §2.3);
+        // fail closed on DB errors without marking drained.
+        let pre_start_revoked = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => {
+                match daimyo_store::grant_state::get_task(&mut conn, &self.context.id).await {
+                    Ok(Some(s)) => Ok(s.grant_revoked_epoch.is_some()),
+                    Ok(None) => Err("task row missing before launch".to_owned()),
+                    Err(err) => Err(format!("reading task grant_state before launch: {err}")),
+                }
+            }
+            Err(err) => Err(format!("DB unavailable before launch: {err}")),
+        };
+        match pre_start_revoked {
+            Ok(true) => {
+                self.revoke_minted_set(&minted.id).await;
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ =
+                        daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id)
+                            .await;
+                }
+                return self
+                    .fail_start("task grants were revoked before launch")
+                    .await;
+            }
+            Err(reason) => {
+                self.revoke_minted_set(&minted.id).await;
+                return self.fail_start(reason).await;
+            }
+            Ok(false) => {}
+        }
+        // Withhold scoped Git write grants from initial pod startup until the
+        // sidecar advertises `scoped-git-writes`, so a legacy sidecar never
+        // receives a scoped Git token (§8.6, 1.5).
+        let full_grants_if_scoped = spec
+            .grants
+            .has_scoped_git_write()
+            .then(|| spec.grants.clone());
+        let mut launch_spec = spec.clone();
+        if full_grants_if_scoped.is_some() {
+            launch_spec.grants = spec.grants.without_scoped_git_writes();
+        }
         let prepared = std::time::Instant::now();
         let (handle, url) = match self
-            .start_instance(&spec, shutdown)
+            .start_instance(&launch_spec, shutdown)
             .instrument(tracing::info_span!("prepare.start"))
             .await?
         {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
+        // Fail closed on DB errors when re-checking revocation after `start` (R2 §2.3, R3 G2).
+        // Zero DB locks or connections are held across backend I/O.
+        let workload = Workload::Task(self.context.id.clone());
+        let revoked_during_start = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => {
+                match daimyo_store::grant_state::get_task(&mut conn, &self.context.id).await {
+                    Ok(Some(s)) => s.grant_revoked_epoch.is_some(),
+                    Ok(None) => true,
+                    Err(err) => {
+                        tracing::warn!(task = %self.context.id, %err, "failing closed: grant_state read failed after launch");
+                        true
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(task = %self.context.id, %err, "failing closed: DB unavailable for grant_state recheck");
+                true
+            }
+        };
+        if revoked_during_start {
+            return self
+                .abort_revoked_launch(&handle, &minted.id, workload)
+                .await;
+        }
+        if let Some(full_grants) = full_grants_if_scoped {
+            let supported = self
+                .deps
+                .backend
+                .sidecar_supports_scoped_git(&handle)
+                .await
+                .unwrap_or(false);
+            if !supported {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.revoke_minted_set(&minted.id).await;
+                return self
+                    .fail_start("sidecar does not advertise scoped-git-writes capability")
+                    .await;
+            }
+            if let Err(err) = self
+                .deps
+                .backend
+                .replace_grants(&handle, &full_grants)
+                .await
+            {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.revoke_minted_set(&minted.id).await;
+                return self
+                    .fail_start(format!("installing scoped git grants failed: {err}"))
+                    .await;
+            }
+        }
         // Where a launch that reached readiness spent its time (§15.4): the
         // backend reports its own stages, and these two bracket them.
         let labels = daimyo_launcher::LaunchLabels::of(&spec);
@@ -505,7 +607,14 @@ impl Supervisor {
             "total",
             launch_started.elapsed().as_secs_f64(),
         );
-        self.persist_handle(&handle).await?;
+        // Persist `backend_handle` ONLY inside a `FOR UPDATE` transaction that
+        // confirms `grant_revoked_epoch IS NULL`. If `:revoke-grants` landed
+        // concurrently during `replace_grants`, fence & tear down immediately (R3 G2).
+        if !self.persist_handle_if_not_revoked(&handle).await? {
+            return self
+                .abort_revoked_launch(&handle, &minted.id, workload)
+                .await;
+        }
         if self.row.state == TaskState::Admitted {
             self.transition(TaskInput::Launched, TaskPatch::default())
                 .await?;
@@ -1964,8 +2073,60 @@ impl Supervisor {
     }
 
     async fn mint_grants_set(&self) -> Result<daimyo_broker::MintedSet, StepError> {
-        let context = self.mint_context();
-        let grants = self.compiled.grants.as_slice();
+        let mut context = self.mint_context();
+        let (grant_state, accounting) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
+                StepError::Failed(format!("opening connection to read grant state: {err}"))
+            })?;
+            let gs = daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
+                .await
+                .map_err(|err| StepError::Failed(format!("reading task grant state: {err}")))?;
+            let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &self.context.id)
+                .await
+                .map_err(|err| StepError::Failed(format!("reading task accounting: {err}")))?;
+            (gs, acct)
+        };
+        if grant_state
+            .as_ref()
+            .is_some_and(|state| state.grant_revoked_epoch.is_some())
+        {
+            return Err(StepError::Failed(
+                "task grants have been revoked; refusing to mint credentials".to_owned(),
+            ));
+        }
+        let effective_grants = grant_state.and_then(|state| state.effective_grants);
+        let grants = effective_grants
+            .as_deref()
+            .unwrap_or(self.compiled.grants.as_slice());
+        let has_model_grant = grants.iter().any(|g| g.model.is_some());
+        let budget_mint = if has_model_grant
+            && let Some(budget_id) = accounting.as_ref().and_then(|a| a.budget_id.as_deref())
+        {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
+                StepError::Failed(format!("opening connection to read budget: {err}"))
+            })?;
+            let info = crate::budgets::active_mint_info(
+                &mut conn,
+                &self.context.org,
+                budget_id,
+                &self.context.id,
+            )
+            .await
+            .map_err(|problem| {
+                StepError::Failed(
+                    problem
+                        .detail
+                        .unwrap_or_else(|| "bound budget is unavailable or exhausted".to_owned()),
+                )
+            })?;
+            context.shared_user = Some(crate::budgets::shared_user_for_mint(&info));
+            context.model_budget_cap_usd = Some(daimyo_types::budget::microusd_to_usd_f64(
+                info.turn_cap_microusd,
+            ));
+            Some(info)
+        } else {
+            None
+        };
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
@@ -2000,6 +2161,35 @@ impl Supervisor {
                 .await
         }
         .map_err(|err| StepError::Failed(format!("minting grants: {err}")))?;
+        if let Some(info) = &budget_mint {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
+                StepError::Failed(format!(
+                    "opening connection to record task budget keys: {err}"
+                ))
+            })?;
+            let issued = daimyo_store::grants::list_unrevoked_for(&mut conn, &context.workload)
+                .await
+                .map_err(|err| StepError::Failed(format!("listing task model keys: {err}")))?;
+            for row in issued {
+                if row.kind == "model"
+                    && let Some(key_id) = row.external_ref.as_deref()
+                {
+                    daimyo_store::budgets::record_task_key(
+                        &mut conn,
+                        key_id,
+                        self.context.org.as_str(),
+                        &info.budget_id,
+                        &self.context.id,
+                        info.period_start,
+                        &info.litellm_user_id,
+                    )
+                    .await
+                    .map_err(|err| {
+                        StepError::Failed(format!("recording task budget key: {err}"))
+                    })?;
+                }
+            }
+        }
         // A resumed task retains old model keys until terminal settlement can
         // read their provisional spend; deleting them here loses that spend.
         if self.row.backend_handle.is_none() {
@@ -2074,10 +2264,73 @@ impl Supervisor {
             model_fallbacks,
             swarm: None,
             model_budget_cap_usd: None,
+            shared_user: None,
         }
     }
 
     /// Persists the backend handle before the launch is acknowledged (§8.3).
+    /// Atomically checks `grant_revoked_epoch IS NULL` under a `FOR UPDATE` row
+    /// lock and persists `backend_handle` inside the same transaction (R3 G2).
+    /// Returns `Ok(false)` without persisting if grants were revoked concurrently.
+    async fn persist_handle_if_not_revoked(&mut self, handle: &Handle) -> Result<bool, StepError> {
+        let value = handle.0.clone();
+        let task = self.task_id()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let gs = daimyo_store::grant_state::get_task_for_update(&mut tx, &task)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        if gs.is_none_or(|s| s.grant_revoked_epoch.is_some()) {
+            return Ok(false);
+        }
+        tasks::set_backend_handle(&mut tx, &task, &value)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        self.row.backend_handle = Some(handle.0.clone());
+        Ok(true)
+    }
+
+    async fn abort_revoked_launch(
+        &mut self,
+        handle: &Handle,
+        minted_id: &str,
+        workload: Workload,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let empty = daimyo_types::grants::GrantsFile::revoked(workload);
+        let replace_res = self.deps.backend.replace_grants(handle, &empty).await;
+        let finish_res = self.deps.backend.finish(handle).await;
+        self.revoke_minted_set(minted_id).await;
+        // Honor teardown errors: only mark drained if fencing OR pod
+        // deletion succeeded (or the pod already vanished, R2 §2.3).
+        let fence_confirmed = matches!(
+            replace_res,
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+        ) || matches!(
+            finish_res,
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+        );
+        if fence_confirmed {
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ =
+                    daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
+            }
+        } else {
+            // Pod is still alive and unfenced: persist its handle so the
+            // background grant-revocation reconciler keeps retrying fence/teardown
+            // instead of treating the terminal task as drained (R2 §2.3, R3 G2).
+            let _ = self.persist_handle(handle).await;
+        }
+        self.fail_start("task grants were revoked during launch")
+            .await
+    }
+
     async fn persist_handle(&mut self, handle: &Handle) -> Result<(), StepError> {
         let value = handle.0.clone();
         let task = self.task_id()?;

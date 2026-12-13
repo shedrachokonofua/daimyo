@@ -1069,6 +1069,11 @@ impl Backend for MoleculeBackend {
         handle: &Handle,
         grants: &GrantsFile,
     ) -> Result<(), LaunchError> {
+        if grants.has_scoped_git_write() {
+            return Err(LaunchError::Molecule(
+                "scoped git write grants are unsupported on molecule runtime".to_owned(),
+            ));
+        }
         let handle = MoleculeHandle::from_json(&handle.0)?;
         let base = handle.runner_url()?;
         self.runners
@@ -1079,6 +1084,10 @@ impl Backend for MoleculeBackend {
                 RunnerError::RunGone(_) => gone(&handle.task),
                 error => LaunchError::Molecule(error.to_string()),
             })
+    }
+
+    async fn sidecar_supports_scoped_git(&self, _handle: &Handle) -> Result<bool, LaunchError> {
+        Ok(false)
     }
 
     async fn fetch_inputs(&self, handle: &Handle, files: &Value) -> Result<(), LaunchError> {

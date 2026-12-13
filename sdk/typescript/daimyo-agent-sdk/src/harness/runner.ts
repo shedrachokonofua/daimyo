@@ -387,9 +387,16 @@ export async function fetchModelLimits(base: string, timeoutMs: number = MODEL_L
       if (typeof record["id"] !== "string") continue;
       const contextWindow = positive(record["max_input_tokens"]);
       const maxOutputTokens = positive(record["max_output_tokens"]);
+      const reasoning =
+        typeof record["supports_reasoning"] === "boolean"
+          ? record["supports_reasoning"]
+          : typeof record["reasoning"] === "boolean"
+            ? record["reasoning"]
+            : undefined;
       limits.set(record["id"], {
         ...(contextWindow === undefined ? {} : { contextWindow }),
         ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
+        ...(reasoning === undefined ? {} : { reasoning }),
       });
     }
   } catch (error) {
@@ -483,7 +490,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
         maxTurns: effective.maxTurns,
         maxModelErrors: limits.maxModelErrors,
       };
-      const answer = await runTurn(driver, proxy, sessions, hot, turnLimits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor, effective.model);
+      const answer = await runTurn(driver, proxy, sessions, hot, turnLimits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor, effective.model, effective.reasoningEffort);
       // A structured answer may name files for its long values (§6.3).
       return operation.structured && !ctx.cancelled ? fileValues(answer, cwd) : answer;
     });
@@ -556,6 +563,7 @@ async function prewarmSessionProcess(
     resume: sessions.resume(session, driver),
     persist: true,
     model: config.model,
+    reasoningEffort: config.reasoningEffort,
     maxTurns: config.maxTurns,
     permissionUrl,
   };
@@ -576,8 +584,8 @@ async function prewarmSessionProcess(
   };
   const entry: HotSession = {
     process: new SessionProcess(prewarmed),
-    // An unstructured turn's key: a structured Claude turn or a model/maxTurns override still respawns.
-    compatibility: JSON.stringify([null, permissionUrl, config.model, driver.nativeMaxTurns ? (config.maxTurns ?? null) : null]),
+    // An unstructured turn's key: a structured Claude turn or a model/effort/maxTurns override still respawns.
+    compatibility: JSON.stringify([null, permissionUrl, config.model, config.reasoningEffort ?? null, driver.nativeMaxTurns ? (config.maxTurns ?? null) : null]),
     permissionUrl,
   };
   hot.set(session, entry);
@@ -656,16 +664,17 @@ async function runTurn(
   jobGeneration: string | undefined,
   nativeHookFor: NativeHookFactory,
   model: string,
+  reasoningEffort: string | undefined,
 ): Promise<unknown> {
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
   try {
-    const answer = await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model);
+    const answer = await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, reasoningEffort);
     if (!operation.structured || !driver.schemaInPrompt || ctx.cancelled) return answer;
     const problem = answerProblem(operation.outputSchema, answer);
     if (problem === undefined) return answer;
     await ctx.emit({ type: "reasoning", text: `${driver.kind}: ${problem}; asking for the answer once more` });
     const repair = schemaRepairPrompt(operation.outputSchema, problem, answer);
-    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, repair);
+    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, reasoningEffort, repair);
   } finally {
     release?.();
   }
@@ -690,6 +699,7 @@ async function runCli(
   jobGeneration: string | undefined,
   nativeHookFor: NativeHookFactory,
   model: string,
+  reasoningEffort: string | undefined,
   repair?: string,
 ): Promise<unknown> {
   // A turn that needs the decision endpoint never starts without it: its groups' policies are enforced there, so a
@@ -704,6 +714,7 @@ async function runCli(
     driver.kind === "claude-code" && operation.structured ? operation.outputSchema : null,
     permissionUrl,
     model,
+    reasoningEffort ?? null,
     driver.nativeMaxTurns ? (limits.maxTurns ?? null) : null,
   ]);
   let entry = session === undefined ? undefined : hot.get(session.id);
@@ -768,6 +779,7 @@ async function runCli(
     persist: session !== undefined || journalling,
     outputSchema: operation.structured ? operation.outputSchema : undefined,
     model,
+    reasoningEffort,
     maxTurns: limits.maxTurns,
     permissionUrl,
   };

@@ -24,6 +24,17 @@ pub(crate) async fn background_session_budget(
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("revision {} not found", row.revision))?;
+    // When this session owns a backing `session-bg:<id>` Budget resource (0.2 #9,
+    // review 4.1 & 5.2), its live limit and `enabled` flag are the source of truth.
+    let bg_budget = if let Ok(Some((_, _, Some(bg_id)))) =
+        daimyo_store::budgets::get_session_accounting(&mut tx, session).await
+    {
+        daimyo_store::budgets::get(&mut tx, &row.org_id, &bg_id)
+            .await
+            .map_err(|err| err.to_string())?
+    } else {
+        None
+    };
     tx.commit().await.map_err(|err| err.to_string())?;
     let config = revision
         .compiled
@@ -34,6 +45,14 @@ pub(crate) async fn background_session_budget(
         != Some(true)
     {
         return Ok(None);
+    }
+    if let Some(bg) = bg_budget {
+        if !bg.enabled {
+            return Ok(Some(0.0));
+        }
+        return Ok(Some(daimyo_types::budget::microusd_to_usd_f64(
+            bg.limit_microusd.max(0),
+        )));
     }
     config
         .and_then(|value| value.get("budgetUsd"))
@@ -131,6 +150,20 @@ pub(super) async fn settle_background_session_spend(
         .await
         .map_err(|err| err.to_string())?;
     super::add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await?;
+    if let Ok(Some((_, _, Some(bg_budget_id)))) =
+        daimyo_store::budgets::get_session_accounting(&mut tx, session).await
+    {
+        let delta_micro = daimyo_types::budget::usd_decimal_to_microusd(delta).unwrap_or(0);
+        let reading_micro = daimyo_types::budget::usd_decimal_to_microusd(reading).unwrap_or(0);
+        crate::budgets::record_background_spend_in_tx(
+            &mut tx,
+            &row.org_id,
+            &bg_budget_id,
+            delta_micro,
+            reading_micro,
+        )
+        .await?;
+    }
     let total = daimyo_store::ledger::session_total(&mut tx, session)
         .await
         .map_err(|err| err.to_string())?;

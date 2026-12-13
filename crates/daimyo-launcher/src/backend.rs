@@ -48,6 +48,32 @@ pub trait Backend: Send + Sync {
     /// stream against.
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError>;
 
+    /// Launches a model-free batch command task without an A2A server (§8.6).
+    ///
+    /// Returns a durable [`Handle`] that [`Self::wait_command`] and [`Self::finish`]
+    /// can reattach to after a controller restart.
+    async fn start_command(
+        &self,
+        _spec: &LaunchSpec,
+        _cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<Handle, LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend does not support command tasks".to_owned(),
+        ))
+    }
+
+    /// Waits for a running command task to exit and captures its bounded
+    /// `resultPath` output (<= 64 KiB) with SHA-256 digest (§8.6).
+    async fn wait_command(
+        &self,
+        _handle: &Handle,
+        _cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<daimyo_types::command_task::CommandTaskOutcome, LaunchError> {
+        Err(LaunchError::Handle(
+            "this backend does not support command tasks".to_owned(),
+        ))
+    }
+
     /// Removes an unrecorded launch before minting replacement credentials.
     /// Deterministic-name backends must remove all task objects, including
     /// those created before a crash could persist a handle.
@@ -154,8 +180,15 @@ pub trait Backend: Send + Sync {
     /// the sidecar could have acted, or the Secret patch failed after it did),
     /// so the file's credentials MUST stay valid; any other error says nothing
     /// was installed and the caller keeps the set it replaces.
+    /// Replaces the workload's live grants file without restarting it (§8.4).
     async fn replace_grants(&self, handle: &Handle, grants: &GrantsFile)
     -> Result<(), LaunchError>;
+
+    /// Probes whether the running pod's sidecar advertises `scoped-git-writes`
+    /// enforcement before installing a ref-scoped Git write grant (§8.6, 1.5).
+    async fn sidecar_supports_scoped_git(&self, _handle: &Handle) -> Result<bool, LaunchError> {
+        Ok(true)
+    }
 
     /// Every pod, grants Secret and config ConfigMap in `namespace` carrying
     /// the task label ([`crate::manifest::LABEL_TASK`]), whatever created it.

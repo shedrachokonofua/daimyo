@@ -6,11 +6,14 @@
 #![warn(missing_docs)]
 
 pub mod agent_result;
+pub mod budget;
+pub mod command_task;
 pub mod contract;
 pub mod crd;
 pub mod events;
 pub mod files;
 pub mod git_pattern;
+pub mod grant_scope;
 pub mod grants;
 pub mod ids;
 pub mod jobs;

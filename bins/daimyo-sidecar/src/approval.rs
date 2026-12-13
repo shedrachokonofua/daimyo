@@ -403,6 +403,7 @@ mod tests {
             session_alarms: false,
             org: None,
             sandboxes: Vec::new(),
+            revoked: false,
         }
     }
 

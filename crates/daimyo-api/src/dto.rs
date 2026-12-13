@@ -291,6 +291,28 @@ pub struct TaskView {
     /// Recorded spend of this task in USD from the spend ledger, when present.
     #[serde(default, rename = "costUsd", skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Canonical SHA-256 hex digest of the effective grants admitted for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
+    /// Grant epoch bound to this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_epoch: Option<i64>,
+    /// Accounting binding associated with this task, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Dispatch assignment UUID associated with this task, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
+    /// Execution mode (`"command"` for model-free command tasks; omitted for agent tasks, §8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Resolved `SandboxClass` name for command tasks (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_class: Option<String>,
+    /// Resolved container image digest for command tasks (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_image: Option<String>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.
@@ -586,6 +608,9 @@ pub struct AgentView {
     /// Operations the stable revision serves, in declaration order; empty
     /// when the agent has no stable endpoint or its revision is not ready.
     pub operations: Vec<OperationView>,
+    /// Compiled content hash of the spec accepted by `PUT`/`PATCH .../agents/{name}` (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_revision_hash: Option<String>,
 }
 
 /// The body of `POST …/tasks`.
@@ -633,6 +658,72 @@ pub struct CreateTaskRequest {
     /// kinds only).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional expected revision id; returns `409 revision_changed` on drift (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub expected_revision: Option<RevisionId>,
+    /// Optional narrow-only grant subset retained from the pinned revision (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<Object>>)]
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional accounting binding naming an org-owned `Budget` resource (§8.3).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Optional caller dispatch assignment UUID (§8.3).
+    #[serde(default)]
+    pub assignment: Option<String>,
+}
+
+/// Request body of `POST /v1/{tasks|sessions}/{id}:revoke-grants` (§8.6).
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeGrantsRequest {
+    /// Expected grant epoch; required and returns 409 on mismatch.
+    pub epoch: i64,
+    /// Expected effective grant digest; required and returns 409 on mismatch.
+    pub effective_digest: String,
+}
+
+/// Durable grant revocation and drain state of a workload (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantStateDoc {
+    /// Workload kind (`task` or `session`).
+    pub workload_kind: String,
+    /// Workload id.
+    pub workload_id: String,
+    /// Current grant epoch.
+    pub epoch: i64,
+    /// Revoked grant epoch, when revocation has been persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_epoch: Option<i64>,
+    /// Canonical SHA-256 hex digest of the effective grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_digest: Option<String>,
+    /// Drain state (`active`, `revoking`, or `drained`).
+    pub state: String,
+    /// When revocation was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// When drain was confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drained_at: Option<DateTime<Utc>>,
+}
+
+impl From<daimyo_engine::GrantStateView> for GrantStateDoc {
+    fn from(view: daimyo_engine::GrantStateView) -> Self {
+        Self {
+            workload_kind: view.workload_kind,
+            workload_id: view.workload_id,
+            epoch: view.epoch,
+            revoked_epoch: view.revoked_epoch,
+            effective_digest: view.effective_digest,
+            state: view.state.as_str().to_owned(),
+            revoked_at: view.revoked_at,
+            drained_at: view.drained_at,
+        }
+    }
 }
 
 /// Query parameters of `GET /v1/tasks`.
@@ -905,4 +996,68 @@ pub struct DatasetSummaryDoc {
     /// When the dataset was last written.
     #[schema(value_type = String, format = DateTime)]
     pub updated: DateTime<Utc>,
+}
+
+/// Query parameters for `GET /v1/orgs/{org}/admissions/{key_digest}` (§8.1, §8.3).
+#[derive(Clone, Debug, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct AdmissionLookupQuery {
+    /// Admission scope (`tasks`, `sessions`, `swarms`, or `swarm-messages`).
+    pub scope: String,
+}
+
+/// Read-only admission lookup response (§8.1, §8.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AdmissionLookupDoc {
+    /// Admitted resource kind (`task`, `session`, `swarm`, or `swarm_message`).
+    pub resource_kind: String,
+    /// Admitted resource identifier.
+    pub resource_id: String,
+    /// Canonical SHA-256 hex digest of the admitted request body, when recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_digest: Option<String>,
+    /// Current state of the admitted resource.
+    pub state: String,
+    /// Optional accounting binding associated with the admitted resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<Value>,
+    /// Pinned revision identifier (for tasks and sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// Canonical SHA-256 hex digest of effective grants (for tasks and sessions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_digest: Option<String>,
+    /// Execution mode (`"command"` for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Resolved `SandboxClass` name (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_class: Option<String>,
+    /// Resolved container image digest (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_image: Option<String>,
+    /// Effective deadline timestamp (for command tasks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub effective_deadline: Option<DateTime<Utc>>,
+}
+
+impl From<daimyo_engine::AdmissionLookupView> for AdmissionLookupDoc {
+    fn from(v: daimyo_engine::AdmissionLookupView) -> Self {
+        Self {
+            resource_kind: v.resource_kind,
+            resource_id: v.resource_id,
+            request_digest: v.request_digest,
+            state: v.state,
+            accounting: v.accounting,
+            revision: v.revision,
+            effective_digest: v.effective_digest,
+            mode: v.mode,
+            command_class: v.command_class,
+            command_image: v.command_image,
+            effective_deadline: v.effective_deadline,
+        }
+    }
 }

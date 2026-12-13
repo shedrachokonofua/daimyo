@@ -33,6 +33,10 @@ pub enum ProblemKind {
     RevisionNotReady,
     /// 409: the resource is in a conflicting state.
     Conflict,
+    /// 412: an optimistic-concurrency or period precondition failed.
+    PreconditionFailed,
+    /// 410: the referenced cursor or resource is no longer retained.
+    Gone,
     /// 429: a quota was exceeded.
     ///
     /// The `limit` extension member says which quota fired: the numeric
@@ -61,6 +65,8 @@ impl ProblemKind {
             ProblemKind::IdempotencyKeyReused => "idempotency-key-reused",
             ProblemKind::RevisionNotReady => "revision-not-ready",
             ProblemKind::Conflict => "conflict",
+            ProblemKind::PreconditionFailed => "precondition-failed",
+            ProblemKind::Gone => "gone",
             ProblemKind::QuotaExceeded => "quota-exceeded",
             ProblemKind::BudgetExceeded => "budget-exceeded",
             ProblemKind::Unavailable => "unavailable",
@@ -78,6 +84,8 @@ impl ProblemKind {
             ProblemKind::ImageNotAllowed => 400,
             ProblemKind::PayloadTooLarge => 413,
             ProblemKind::RevisionNotReady | ProblemKind::Conflict => 409,
+            ProblemKind::Gone => 410,
+            ProblemKind::PreconditionFailed => 412,
             ProblemKind::QuotaExceeded => 429,
             ProblemKind::BudgetExceeded => 402,
             ProblemKind::Unavailable => 503,
@@ -97,6 +105,8 @@ impl ProblemKind {
             ProblemKind::IdempotencyKeyReused => "Idempotency key reused",
             ProblemKind::RevisionNotReady => "Revision not ready",
             ProblemKind::Conflict => "Conflict",
+            ProblemKind::PreconditionFailed => "Precondition failed",
+            ProblemKind::Gone => "Gone",
             ProblemKind::QuotaExceeded => "Quota exceeded",
             ProblemKind::BudgetExceeded => "Budget exceeded",
             ProblemKind::Unavailable => "Unavailable",

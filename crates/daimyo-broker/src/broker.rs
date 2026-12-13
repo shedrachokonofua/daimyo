@@ -178,6 +178,8 @@ pub struct MintContext {
     pub swarm: Option<daimyo_types::swarm::SwarmIdentity>,
     /// Optional per-turn spend cap override (in USD) for swarm turns (SPEC-0005 D3).
     pub model_budget_cap_usd: Option<f64>,
+    /// Optional explicit LiteLLM shared user bound to a Daimyo `Budget` resource (§8.4).
+    pub shared_user: Option<crate::model::SharedUserBudget>,
 }
 
 /// Mints per-task grants and revokes them when the task ends (§9).
@@ -232,6 +234,12 @@ impl Broker {
     pub fn with_kubernetes(mut self, kubernetes: KubernetesTokens) -> Self {
         self.kubernetes = Some(kubernetes);
         self
+    }
+
+    /// Exposes the underlying model-gateway client for budget shared-user sync
+    /// and direct key spend reconciliation (§8.4–8.5).
+    pub fn model_keys(&self) -> &Arc<dyn ModelKeys> {
+        &self.models
     }
 
     /// Embeds `input` with `model` at the gateway (§11c.3).
@@ -545,8 +553,10 @@ impl Broker {
                     &spec.kubernetes,
                 ) {
                     (Some(model), None, None, None, None, None, None) => {
-                        let shared_user =
-                            session_model_budget_from_row(meta.rev_row.as_ref(), context)?;
+                        let shared_user = match &context.shared_user {
+                            Some(bound) => Some(bound.clone()),
+                            None => session_model_budget_from_row(meta.rev_row.as_ref(), context)?,
+                        };
                         let team_id =
                             org_litellm_team_from_row(meta.org_row.as_ref(), &context.org)?;
                         let models = match &context.narrowed_models {
@@ -609,6 +619,9 @@ impl Broker {
                         })
                     }
                     (None, Some(git_grant), None, None, None, None, None) => {
+                        git_grant.validate().map_err(|error| {
+                            BrokerError::Grant(format!("grant {}: {error}", spec.name))
+                        })?;
                         let (token, external_ref) = self
                             .git_identity(
                                 store,
@@ -628,6 +641,9 @@ impl Broker {
                             repo: git_grant.repo.clone(),
                             access: git_grant.access,
                             token,
+                            refs: git_grant.refs.clone(),
+                            expected_old_sha: git_grant.expected_old_sha.clone(),
+                            fast_forward_only: git_grant.fast_forward_only,
                         })
                     }
                     (None, None, Some(http), None, None, None, None) => {
@@ -1862,6 +1878,7 @@ mod tests {
             model_fallbacks: Default::default(),
             swarm: None,
             model_budget_cap_usd: None,
+            shared_user: None,
         };
         let prefixes = [S3Prefix {
             prefix: "agents/<self>/home/".to_owned(),

@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -41,6 +42,104 @@ pub type ProxyClient = Client<Connector, Incoming>;
 
 /// An upstream client for bodies the MCP allowlist read whole (§9.1).
 pub type BufferedClient = Client<Connector, Full<Bytes>>;
+
+/// An upstream client that streams a validated prefix followed by remaining `Incoming` frames
+/// (used for scoped `git-receive-pack` pushes without buffering the packfile).
+pub type PrefixedClient = Client<Connector, PrefixedBody>;
+
+/// Streaming request body yielding a validated prefix chunk followed by the rest
+/// of `Incoming`, re-checking live Git write grants on every frame so a push
+/// that stalls mid-packfile across live revocation aborts immediately (R3 G2).
+pub struct PrefixedBody {
+    prefix: Option<Bytes>,
+    rest: Incoming,
+    grants_watch: Option<Arc<crate::grants::GrantsWatch>>,
+    target: String,
+    revoked_abort: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PrefixedBody {
+    fn new(
+        prefix: Bytes,
+        rest: Incoming,
+        grants_watch: Option<Arc<crate::grants::GrantsWatch>>,
+        target: String,
+        revoked_abort: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let prefix = (!prefix.is_empty()).then_some(prefix);
+        Self {
+            prefix,
+            rest,
+            grants_watch,
+            target,
+            revoked_abort,
+        }
+    }
+
+    fn check_active(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if !git_write_grant_still_active(self.grants_watch.as_ref(), &self.target, None) {
+            self.revoked_abort.store(true, Ordering::SeqCst);
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "git grant revoked mid-push",
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Body for PrefixedBody {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(chunk) = self.prefix.take() {
+            if let Err(err) = self.check_active() {
+                return std::task::Poll::Ready(Some(Err(err)));
+            }
+            return std::task::Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        match std::pin::Pin::new(&mut self.rest).poll_frame(cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Err(err) = self.check_active() {
+                    return std::task::Poll::Ready(Some(Err(err)));
+                }
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                std::task::Poll::Ready(Some(Err(Box::new(err))))
+            }
+            std::task::Poll::Ready(None) => {
+                // One final check at EOF before hyper terminates the chunked
+                // stream so a push that stalled right before the final 0-chunk
+                // cannot complete after revocation (R3 G2).
+                if let Err(err) = self.check_active() {
+                    return std::task::Poll::Ready(Some(Err(err)));
+                }
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_none() && self.rest.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let prefix_len = self.prefix.as_ref().map_or(0, |b| b.len() as u64);
+        let rest = self.rest.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(rest.lower().saturating_add(prefix_len));
+        if let Some(upper) = rest.upper() {
+            hint.set_upper(upper.saturating_add(prefix_len));
+        }
+        hint
+    }
+}
 
 /// The W3C trace-context header the proxy continues (§15.4).
 const TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
@@ -128,6 +227,8 @@ pub struct Clients {
     pub streaming: ProxyClient,
     /// Sends bodies the MCP allowlist read whole (§9.1).
     pub buffered: BufferedClient,
+    /// Streams scoped `git-receive-pack` pushes (validated command prefix + unbuffered packfile).
+    pub git_streaming: PrefixedClient,
     /// Streams a file as the body of a brokered tool call (§9.6).
     pub files: crate::files::FilesClient,
     /// Where the `$file` and `$out` paths of those calls resolve (§9.6).
@@ -140,6 +241,24 @@ pub struct Clients {
     pub(crate) ask: Arc<crate::ask::AskState>,
     /// Per-model cooldown expiry instants for `fallbackModels` failover.
     pub(crate) model_cooldowns: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Number of in-flight `git-receive-pack` pushes currently being proxied.
+    pub(crate) in_flight_git_writes: Arc<AtomicUsize>,
+}
+
+/// RAII counter for an in-flight `git-receive-pack` request.
+struct GitWriteGuard(Arc<AtomicUsize>);
+
+impl GitWriteGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for GitWriteGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Clients {
@@ -153,13 +272,20 @@ impl Clients {
         Self {
             streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
             buffered: Client::builder(TokioExecutor::new()).build(connector.clone()),
+            git_streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
             files: Client::builder(TokioExecutor::new()).build(connector),
             roots: Arc::new(crate::files::FileRoots::from_env()),
             kubernetes: Arc::new(std::sync::Mutex::new(None)),
             agents: Arc::default(),
             ask: Arc::default(),
             model_cooldowns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            in_flight_git_writes: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Number of `git-receive-pack` pushes currently in flight.
+    pub fn in_flight_git_writes(&self) -> usize {
+        self.in_flight_git_writes.load(Ordering::Acquire)
     }
 
     /// Resolves `$file` and `$out` paths inside `roots` instead of the
@@ -265,6 +391,7 @@ pub fn tls_config(extra_ca: Option<&Path>) -> Result<rustls::ClientConfig, Error
 pub async fn dispatch(
     listener: &Listener,
     grants: &daimyo_types::grants::GrantsFile,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
@@ -299,6 +426,7 @@ pub async fn dispatch(
                 route,
                 &target,
                 grants,
+                grants_watch,
                 clients,
                 policy.clone(),
                 journal.clone(),
@@ -319,10 +447,12 @@ pub async fn dispatch(
 /// and a same-origin redirect can replay it, and reads JSON responses whole to
 /// filter `tools/list` (§9.1). A call the grant's file rules cover is not
 /// forwarded at all: the sidecar moves the file itself (§9.6).
+#[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &ProxyRoute,
     target: &str,
     grants: &daimyo_types::grants::GrantsFile,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
@@ -402,6 +532,60 @@ pub async fn forward(
         )
         .await;
     }
+    if let crate::config::PathRule::Git {
+        refs,
+        expected_old_sha,
+        fast_forward_only,
+        ..
+    } = &route.rule
+        && method == http::Method::POST
+        && is_git_receive_pack_target(target)
+    {
+        if *fast_forward_only {
+            tracing::warn!(%target, "refused git push: fastForwardOnly cannot be enforced by proxy");
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git fastForwardOnly cannot be enforced without ancestry verification",
+            );
+        }
+        let guard = GitWriteGuard::enter(&clients.in_flight_git_writes);
+        if refs.is_some() || expected_old_sha.is_some() {
+            return forward_scoped_git_receive_pack(
+                route,
+                target,
+                &clients.git_streaming,
+                upstream_uri,
+                request,
+                method,
+                refs.as_deref(),
+                expected_old_sha.as_deref(),
+                grants_watch,
+                guard,
+                started,
+            )
+            .await;
+        }
+        if !git_write_grant_still_active(grants_watch, target, None) {
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git grant revoked before push could be forwarded",
+            );
+        }
+        return forward_unscoped_git_receive_pack(
+            route,
+            target,
+            &clients.git_streaming,
+            upstream_uri,
+            request,
+            method,
+            grants_watch,
+            guard,
+            started,
+        )
+        .await;
+    }
     if route.bind.port() == ports::MODEL
         && !route.fallbacks.is_empty()
         && method == http::Method::POST
@@ -443,6 +627,311 @@ pub async fn forward(
     .await
 }
 
+/// Whether `target` (path + optional query) addresses `git-receive-pack`.
+fn is_git_receive_pack_target(target: &str) -> bool {
+    let path = target.split('?').next().unwrap_or(target);
+    path.ends_with("/git-receive-pack")
+}
+
+/// Re-checks the live grants file before injecting Git credentials and
+/// forwarding a `git-receive-pack` request upstream so a push that stalled
+/// across revocation or narrowing cannot proceed with the captured credential (R2 §2.3).
+fn git_write_grant_still_active(
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
+    target: &str,
+    updates: Option<&[crate::git_receive::RefUpdate]>,
+) -> bool {
+    let Some(watch) = grants_watch else {
+        return true;
+    };
+    let live = watch.current();
+    if live.revoked {
+        return false;
+    }
+    let Ok(cfg) = crate::config::SidecarConfig::fixed(live) else {
+        return false;
+    };
+    cfg.routes.iter().any(|route| {
+        if route.bind.port() != ports::GIT {
+            return false;
+        }
+        let crate::config::PathRule::Git {
+            access: daimyo_types::crd::GitAccess::Write,
+            refs,
+            expected_old_sha,
+            fast_forward_only,
+            ..
+        } = &route.rule
+        else {
+            return false;
+        };
+        if *fast_forward_only {
+            return false;
+        }
+        if route.rule.target(target).is_none() {
+            return false;
+        }
+        if let Some(updates) = updates
+            && !updates.is_empty()
+            && crate::git_receive::validate_receive_pack_updates(
+                updates,
+                refs.as_deref(),
+                expected_old_sha.as_deref(),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        true
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_scoped_git_receive_pack(
+    route: &ProxyRoute,
+    target: &str,
+    client: &PrefixedClient,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    refs: Option<&[daimyo_types::git_pattern::RefPattern]>,
+    expected_old_sha: Option<&str>,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
+    guard: GitWriteGuard,
+    started: Instant,
+) -> Response<ProxyBody> {
+    let (mut parts, mut body) = request.into_parts();
+    if let Some(encoding) = parts.headers.get(header::CONTENT_ENCODING)
+        && !encoding
+            .to_str()
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("identity"))
+    {
+        record(&method, target, StatusCode::FORBIDDEN, 0, started);
+        return problem(
+            StatusCode::FORBIDDEN,
+            "compressed git-receive-pack cannot be validated against scoped git refs",
+        );
+    }
+
+    // Read only enough frames to parse the flush-terminated (`0000`) pkt-line
+    // command block, leaving the rest of the packfile unbuffered in `body`.
+    // Race against the grants watch so a push that stalls in the command block
+    // and never sends another byte aborts immediately on live revocation and
+    // releases `guard` for `--wait-drain` (R3 Follow-up 2).
+    let mut prefix = Vec::new();
+    let updates = loop {
+        let next = tokio::select! {
+            biased;
+            () = wait_for_git_write_revoked(grants_watch, target, None) => {
+                drop(guard);
+                tracing::warn!(%target, "aborted stalled scoped git-receive-pack command block on live revocation");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "git grant revoked while reading push command block",
+                );
+            }
+            frame = body.frame() => frame,
+        };
+        let eof = match next {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    prefix.extend_from_slice(&data);
+                }
+                false
+            }
+            Some(Err(_)) => {
+                record(&method, target, StatusCode::BAD_REQUEST, 0, started);
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "failed to read git-receive-pack body",
+                );
+            }
+            None => true,
+        };
+        match crate::git_receive::scan_command_block(&prefix, eof) {
+            crate::git_receive::ScanOutcome::NeedMore => {
+                if prefix.len() > crate::git_receive::MAX_GIT_COMMAND_BLOCK_BYTES {
+                    record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+                    return problem(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "git-receive-pack command block exceeds validation limit",
+                    );
+                }
+            }
+            crate::git_receive::ScanOutcome::EmptyProbe => break Vec::new(),
+            crate::git_receive::ScanOutcome::Complete(updates) => break updates,
+            crate::git_receive::ScanOutcome::Invalid(reason) => {
+                tracing::warn!(%target, %reason, "refused scoped git push");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(StatusCode::FORBIDDEN, "git push refused by ref scope");
+            }
+        }
+    };
+
+    if !updates.is_empty()
+        && let Err(reason) =
+            crate::git_receive::validate_receive_pack_updates(&updates, refs, expected_old_sha)
+    {
+        tracing::warn!(%target, %reason, "refused scoped git push");
+        record(&method, target, StatusCode::FORBIDDEN, 0, started);
+        return problem(StatusCode::FORBIDDEN, "git push refused by ref scope");
+    }
+
+    // Re-check live grants right after reading the command block (before
+    // injecting credentials or connecting upstream) so a push that stalled
+    // across revocation is refused cleanly (R2 §2.3).
+    if !git_write_grant_still_active(grants_watch, target, Some(&updates)) {
+        tracing::warn!(%target, "refused stalled git push: grant was revoked during command read");
+        record(&method, target, StatusCode::FORBIDDEN, 0, started);
+        return problem(
+            StatusCode::FORBIDDEN,
+            "git grant revoked before push could be forwarded",
+        );
+    }
+
+    parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(X_API_KEY);
+    parts.headers.remove(header::HOST);
+    route.credential.apply(&mut parts.headers);
+    let revoked_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut upstream = Request::from_parts(
+        parts,
+        PrefixedBody::new(
+            Bytes::from(prefix),
+            body,
+            grants_watch.cloned(),
+            target.to_owned(),
+            Arc::clone(&revoked_abort),
+        ),
+    );
+    *upstream.uri_mut() = upstream_uri;
+
+    let outcome = tokio::select! {
+        biased;
+        () = wait_for_git_write_revoked(grants_watch, target, Some(&updates)) => {
+            drop(guard);
+            tracing::warn!(%target, "aborted stalled scoped git-receive-pack push on live revocation");
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git grant revoked while streaming push",
+            );
+        }
+        res = client.request(upstream) => res,
+    };
+    match outcome {
+        Ok(response) => {
+            let status = response.status();
+            let resp_bytes = response.body().size_hint().lower();
+            record(&method, target, status, resp_bytes, started);
+            response.map(move |body| ProxyBody::upstream_with_guard(body, guard))
+        }
+        Err(error) => {
+            if revoked_abort.load(Ordering::SeqCst) {
+                tracing::warn!(%target, "aborted in-flight git-receive-pack push: grant revoked mid-packfile");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "git grant revoked while streaming push",
+                );
+            }
+            record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+            tracing::debug!(error = %error, "upstream git-receive-pack request failed");
+            problem(StatusCode::BAD_GATEWAY, "bad gateway")
+        }
+    }
+}
+
+/// Streams an unscoped `git-receive-pack` push through [`PrefixedBody`] so
+/// live revocation during a stalled packfile aborts the upstream stream (R3 G2).
+#[allow(clippy::too_many_arguments)]
+async fn forward_unscoped_git_receive_pack(
+    route: &ProxyRoute,
+    target: &str,
+    client: &PrefixedClient,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
+    guard: GitWriteGuard,
+    started: Instant,
+) -> Response<ProxyBody> {
+    let (mut parts, body) = request.into_parts();
+    parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(X_API_KEY);
+    parts.headers.remove(header::HOST);
+    route.credential.apply(&mut parts.headers);
+    let revoked_abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut upstream = Request::from_parts(
+        parts,
+        PrefixedBody::new(
+            Bytes::new(),
+            body,
+            grants_watch.cloned(),
+            target.to_owned(),
+            Arc::clone(&revoked_abort),
+        ),
+    );
+    *upstream.uri_mut() = upstream_uri;
+
+    let outcome = tokio::select! {
+        biased;
+        () = wait_for_git_write_revoked(grants_watch, target, None) => {
+            drop(guard);
+            tracing::warn!(%target, "aborted stalled unscoped git-receive-pack push on live revocation");
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git grant revoked while streaming push",
+            );
+        }
+        res = client.request(upstream) => res,
+    };
+    match outcome {
+        Ok(response) => {
+            let status = response.status();
+            let resp_bytes = response.body().size_hint().lower();
+            record(&method, target, status, resp_bytes, started);
+            response.map(move |body| ProxyBody::upstream_with_guard(body, guard))
+        }
+        Err(error) => {
+            if revoked_abort.load(Ordering::SeqCst) {
+                tracing::warn!(%target, "aborted unscoped git-receive-pack push: grant revoked mid-packfile");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "git grant revoked while streaming push",
+                );
+            }
+            record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+            tracing::debug!(error = %error, "upstream unscoped git-receive-pack request failed");
+            problem(StatusCode::BAD_GATEWAY, "bad gateway")
+        }
+    }
+}
+
+/// Completes as soon as the live grants watch observes that the Git write grant
+/// for `target` (and optional parsed `updates`) is no longer active.
+async fn wait_for_git_write_revoked(
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
+    target: &str,
+    updates: Option<&[crate::git_receive::RefUpdate]>,
+) {
+    let Some(watch) = grants_watch else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut ticker = tokio::time::interval(Duration::from_millis(25));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        if !git_write_grant_still_active(Some(watch), target, updates) {
+            return;
+        }
+    }
+}
+
 /// The unfiltered path every other grant takes.
 async fn forward_plain(
     route: &ProxyRoute,
@@ -451,6 +940,30 @@ async fn forward_plain(
     upstream_uri: http::Uri,
     request: Request<Incoming>,
     method: http::Method,
+    started: Instant,
+) -> Response<ProxyBody> {
+    forward_plain_with_guard(
+        route,
+        target,
+        client,
+        upstream_uri,
+        request,
+        method,
+        None,
+        started,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_plain_with_guard(
+    route: &ProxyRoute,
+    target: &str,
+    client: &ProxyClient,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    guard: Option<GitWriteGuard>,
     started: Instant,
 ) -> Response<ProxyBody> {
     let (mut parts, body) = request.into_parts();
@@ -466,7 +979,10 @@ async fn forward_plain(
             let status = response.status();
             let bytes = response.body().size_hint().lower();
             record(&method, target, status, bytes, started);
-            response.map(ProxyBody::upstream)
+            response.map(move |body| match guard {
+                Some(guard) => ProxyBody::upstream_with_guard(body, guard),
+                None => ProxyBody::upstream(body),
+            })
         }
         Err(error) => {
             record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
@@ -750,6 +1266,9 @@ async fn forward_model_with_fallbacks(
 /// A response body that streams upstream frames, or a small synthesized error body.
 pub struct ProxyBody {
     inner: ProxyBodyInner,
+    /// Held until the entire upstream `git-receive-pack` response body completes
+    /// or drops so `/drain-status` never reports `0` while a push is still streaming.
+    _git_write_guard: Option<GitWriteGuard>,
 }
 
 enum ProxyBodyInner {
@@ -765,6 +1284,16 @@ impl ProxyBody {
     pub(crate) fn upstream(body: Incoming) -> Self {
         Self {
             inner: ProxyBodyInner::Upstream(body),
+            _git_write_guard: None,
+        }
+    }
+
+    /// Streams an upstream `git-receive-pack` response body while keeping the
+    /// in-flight write guard alive until the response stream finishes.
+    fn upstream_with_guard(body: Incoming, guard: GitWriteGuard) -> Self {
+        Self {
+            inner: ProxyBodyInner::Upstream(body),
+            _git_write_guard: Some(guard),
         }
     }
 
@@ -772,6 +1301,7 @@ impl ProxyBody {
     pub(crate) fn once(bytes: Bytes) -> Self {
         Self {
             inner: ProxyBodyInner::Once(Some(Frame::data(bytes))),
+            _git_write_guard: None,
         }
     }
 
@@ -779,6 +1309,7 @@ impl ProxyBody {
     pub(crate) fn filtered(body: crate::mcp::FilteredSseBody) -> Self {
         Self {
             inner: ProxyBodyInner::Filtered(body),
+            _git_write_guard: None,
         }
     }
 
@@ -786,6 +1317,7 @@ impl ProxyBody {
     pub(crate) fn agents(body: crate::agents::CallBody) -> Self {
         Self {
             inner: ProxyBodyInner::Agents(body),
+            _git_write_guard: None,
         }
     }
 
@@ -793,6 +1325,7 @@ impl ProxyBody {
     pub(crate) fn empty() -> Self {
         Self {
             inner: ProxyBodyInner::Once(None),
+            _git_write_guard: None,
         }
     }
 }

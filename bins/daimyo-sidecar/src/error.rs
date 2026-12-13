@@ -100,6 +100,9 @@ pub enum Error {
     /// An `install-grants` invocation was refused.
     #[error("install-grants: {0}")]
     InstallGrants(String),
+    /// A `read-result` or `hold` command-task helper invocation failed.
+    #[error("read-result: {0}")]
+    ResultCapture(String),
     /// The conformance kit's canned call results were not a JSON object.
     #[error("the conformance call results are not a JSON object: {source}")]
     CallResults {

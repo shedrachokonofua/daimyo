@@ -6,6 +6,8 @@ pub mod approvals;
 pub mod artifacts;
 pub mod attestations;
 pub mod audit;
+pub mod budgets;
+pub mod command_tasks;
 pub mod datasets;
 pub mod files;
 pub mod managed;
@@ -77,7 +79,38 @@ fn authenticated_routes(
         // and the handler strips it.
         .route(
             "/v1/tasks/{id}",
-            get(tasks::get_task).post(tasks::cancel_task),
+            get(tasks::get_task).post(tasks::task_action),
+        )
+        .route(
+            "/v1/tasks/{id}/grant-state",
+            get(tasks::get_task_grant_state),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/command-tasks",
+            post(command_tasks::create_command_task),
+        )
+        .route(
+            "/v1/orgs/{org}/admissions/{key_digest}",
+            get(tasks::lookup_admission),
+        )
+        .route(
+            "/v1/orgs/{org}/budgets",
+            post(budgets::create_budget).get(budgets::list_budgets),
+        )
+        // `:fund` and `:disable` arrive inside the `{id}` segment; the handler strips them.
+        .route(
+            "/v1/orgs/{org}/budgets/{id}",
+            get(budgets::get_budget)
+                .put(budgets::put_budget)
+                .post(budgets::budget_action),
+        )
+        .route(
+            "/v1/orgs/{org}/budgets/{id}/mutations/{key_digest}",
+            get(budgets::get_budget_mutation),
+        )
+        .route(
+            "/v1/orgs/{org}/budgets/{id}/costs",
+            get(budgets::list_budget_costs),
         )
         .route("/v1/tasks/{id}/events", get(tasks::task_events))
         .route(
@@ -98,6 +131,10 @@ fn authenticated_routes(
         .route(
             "/v1/sessions/{id}",
             get(sessions::get_session).post(sessions::session_action),
+        )
+        .route(
+            "/v1/sessions/{id}/grant-state",
+            get(sessions::get_session_grant_state),
         )
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
         .route(

@@ -271,6 +271,7 @@ fn stream_configs(org: &OrgName, policy: &StreamPolicy) -> [Config; 4] {
                 format!("daimyo.{org}.sessions.>"),
                 format!("daimyo.{org}.sandboxes.>"),
                 format!("daimyo.{org}.swarms.>"),
+                format!("daimyo.{org}.costs.>"),
             ],
             num_replicas: replicas,
             max_age: policy.tasks_max_age,

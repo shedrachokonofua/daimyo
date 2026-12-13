@@ -503,6 +503,43 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
             return None;
         }
     };
+    if let Ok(org) = row.org()
+        && let Ok(true) = crate::budgets::reconcile_task_budget(deps, &org, &task, true).await
+    {
+        let latest = match deps.store.engine_conn().await {
+            Ok(mut conn) => {
+                if let Ok(Some(acct)) =
+                    daimyo_store::budgets::get_task_accounting(&mut conn, &task).await
+                    && let Some(bid) = acct.budget_id
+                {
+                    daimyo_store::budgets::latest_task_cost(&mut conn, org.as_str(), &bid, &task)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        let (usd, settled) = match latest {
+            Some((_, microusd, is_final)) => (
+                Some(daimyo_types::budget::microusd_to_usd_f64(microusd)),
+                is_final,
+            ),
+            None => (Some(0.0), true),
+        };
+        if let Ok(mut tx) = deps.store.engine_tx().await
+            && let Ok(lrow) = ledger_row(row, usd.unwrap_or(0.0), !settled)
+        {
+            let _ = daimyo_store::ledger::record(&mut tx, &lrow).await;
+            let _ = tx.commit().await;
+        }
+        if row.session_id.is_some() {
+            crate::swarm::on_turn_settled(deps, row, usd.unwrap_or(0.0)).await;
+        }
+        return Some(Recorded { usd, settled });
+    }
     if let Some(session) = row.session_id.as_deref() {
         return match session.parse::<SessionId>() {
             Ok(session) => {
@@ -720,8 +757,75 @@ pub async fn reconcile_provisional(deps: &Arc<EngineDeps>, older_than_minutes: i
     for stale in rows {
         settle_provisional(deps, stale, now).await;
     }
+    reconcile_unsettled_budgets(deps).await;
     if let Err(err) = background::reconcile_closed_session_spend(deps).await {
         warn!(error = %err, "background session reconciliation skipped");
+    }
+}
+
+/// Reconciles terminal budget-bound tasks that still hold an unsettled
+/// reservation leg or a non-final virtual key (§8.5, 1.3).
+///
+/// Called both by [`reconcile_provisional`] and by the engine's adoption loop
+/// so transient gateway read failures never pin reservation legs indefinitely.
+pub(crate) async fn reconcile_unsettled_budgets(deps: &Arc<EngineDeps>) {
+    let now = Utc::now();
+    let tasks = {
+        let Ok(mut conn) = deps.store.engine_conn().await else {
+            return;
+        };
+        match daimyo_store::budgets::list_unsettled_terminal_tasks(&mut conn, 64).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                warn!(error = %err, "unsettled budget task scan failed");
+                return;
+            }
+        }
+    };
+    for (org_str, task_str, ended_at) in tasks {
+        let Ok(org) = org_str.parse::<daimyo_types::ids::OrgName>() else {
+            continue;
+        };
+        let Ok(task_id) = task_str.parse::<TaskId>() else {
+            continue;
+        };
+        let overdue = ended_at.is_some_and(|ended| now - ended >= PROVISIONAL_HOLD);
+        match crate::budgets::reconcile_task_budget_with_force(deps, &org, &task_id, true, overdue)
+            .await
+        {
+            Ok((true, true)) => {
+                // Also mark the mirrored legacy ledger row non-provisional and
+                // release any model keys held while provisional.
+                if let Ok(mut tx) = deps.store.engine_tx().await {
+                    if let Ok(Some(row)) = tasks::get(&mut tx, &task_id).await
+                        && let Ok(Some(acct)) =
+                            daimyo_store::budgets::get_task_accounting(&mut tx, &task_id).await
+                        && let Some(bid) = acct.budget_id
+                        && let Ok(Some((_, microusd, true))) =
+                            daimyo_store::budgets::latest_task_cost(
+                                &mut tx,
+                                org.as_str(),
+                                &bid,
+                                &task_id,
+                            )
+                            .await
+                        && let Ok(lrow) = ledger_row(
+                            &row,
+                            daimyo_types::budget::microusd_to_usd_f64(microusd),
+                            false,
+                        )
+                    {
+                        let _ = daimyo_store::ledger::record(&mut tx, &lrow).await;
+                    }
+                    let _ = tx.commit().await;
+                }
+                revoke(deps, &Workload::Task(task_id)).await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(%task_id, error = ?err, "unsettled budget task reconciliation failed");
+            }
+        }
     }
 }
 
@@ -1033,7 +1137,8 @@ pub(super) async fn lock_swarm_id(
 }
 
 /// Rolls a newly claimed session spend delta into an already-locked parent
-/// swarm's `settled_spend_usd` inside the same transaction as `claim_reading`.
+/// swarm's `settled_spend_usd` AND its backing `swarm:<id>` `Budget` hierarchy
+/// (if budget-backed) inside the same transaction as `claim_reading`.
 pub(super) async fn add_swarm_spend(
     conn: &mut PgConnection,
     swarm_id: Option<&SwarmId>,
@@ -1048,9 +1153,34 @@ pub(super) async fn add_swarm_spend(
     if !usd.is_finite() || usd <= 0.0 {
         return Ok(());
     }
-    swarms::add_settled_spend(conn, swarm_id, usd)
+    if let Some(swarm_row) = swarms::get(conn, swarm_id)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?
+    {
+        // Single ledger (review 5.1): budget-backed swarms record settled spend
+        // exclusively onto their backing `Budget` resource; pre-migration swarms
+        // with no backing `Budget` keep using `swarms.settled_spend_usd`.
+        if let Ok(Some((Some(budget_id), _))) =
+            daimyo_store::budgets::get_swarm_accounting(conn, swarm_id).await
+        {
+            if let Ok(delta_micro) = daimyo_types::budget::usd_decimal_to_microusd(delta)
+                && delta_micro > 0
+            {
+                crate::budgets::record_direct_spend_in_tx(
+                    conn,
+                    &swarm_row.org_id,
+                    &budget_id,
+                    delta_micro,
+                )
+                .await?;
+            }
+        } else {
+            swarms::add_settled_spend(conn, swarm_id, usd)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Rebases the session's spend reading after its keys were revoked (§8.4).
@@ -1414,6 +1544,14 @@ async fn finish_backend(deps: &Arc<EngineDeps>, row: &TaskRow) {
     if let Err(err) = tasks::clear_backend_handle(&mut tx, &task).await {
         warn!(task_id = %task, error = %err, "backend handle could not be cleared");
         return;
+    }
+    if daimyo_store::grant_state::get_task(&mut tx, &task)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|gs| gs.grant_revoked_epoch.is_some())
+    {
+        let _ = daimyo_store::grant_state::mark_task_drained(&mut tx, &task).await;
     }
     if let Err(err) = tx.commit().await {
         warn!(task_id = %task, error = %err, "backend handle clear did not commit");

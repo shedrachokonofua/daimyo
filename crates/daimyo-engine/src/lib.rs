@@ -9,6 +9,8 @@
 pub(crate) mod admission;
 mod artifacts;
 mod audit;
+pub mod budgets;
+pub mod command_task;
 mod completion;
 mod config;
 mod datasets;
@@ -40,9 +42,19 @@ mod view;
 pub use admission::Admission;
 pub use artifacts::{ArtifactWritten, read_artifact, write_artifact};
 pub use audit::{AuditRecord, Decision, append_in};
+pub use budgets::Budgets;
+pub use command_task::CreateCommandTask;
 pub use completion::{
     cleanup_workload_sandboxes, reap_orphan_task_objects, reconcile_provisional, settle_terminal,
 };
+
+#[doc(hidden)]
+pub async fn refresh_background_session_spend_for_test(
+    deps: &EngineDeps,
+    session: &daimyo_types::ids::SessionId,
+) -> Result<f64, String> {
+    completion::refresh_background_session_spend(deps, session).await
+}
 pub use config::{Caps, EngineConfig, WorkspacePvcConfig};
 pub use datasets::{DatasetEntry, DatasetWritten, list_datasets, read_dataset, write_dataset};
 pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};
@@ -53,7 +65,9 @@ pub use metrics::{Metrics, TerminalObservation};
 pub use outcome::grades_of;
 pub use swarm::Swarms;
 pub use trace::TraceContext;
-pub use view::{CreateTask, ListTasks, Page, TaskView};
+pub use view::{
+    AdmissionLookupView, CreateTask, GrantStateView, ListTasks, Page, RevokeGrants, TaskView,
+};
 
 /// The failure reason a quota rejection carries (§8.6).
 pub const QUOTA_REJECTION_REASON: daimyo_types::task::FailureReason =

@@ -438,6 +438,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-foreign".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -463,6 +464,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-owner-alias".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -490,6 +492,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-ext-mem".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -519,6 +522,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-valid".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -584,6 +588,7 @@ async fn swarm_messaging_hop_cap_and_owner_reset() {
                 idempotency_key: "k-hops".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -761,6 +766,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 idempotency_key: "k-items".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -903,6 +909,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -920,6 +927,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -950,6 +958,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -1019,6 +1028,7 @@ async fn swarm_max_concurrent_sessions_and_quiescence_idle() {
                 idempotency_key: "k-conc".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1076,6 +1086,7 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                 idempotency_key: "k-leases".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1267,6 +1278,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 memory: Vec::new(),
                 key: Some("incident:talos-oom".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                ..Default::default()
             },
         )
         .await
@@ -1291,6 +1303,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 memory: Vec::new(),
                 key: Some("incident:talos-oom".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                ..Default::default()
             },
         )
         .await
@@ -1349,6 +1362,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 memory: Vec::new(),
                 key: Some("incident:talos-oom".into()),
                 on_closed: SessionClosedPolicy::Reject,
+                ..Default::default()
             },
         )
         .await
@@ -1476,6 +1490,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 idempotency_key: "kw-1".into(),
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1500,6 +1515,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 idempotency_key: "kw-2".into(),
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1563,6 +1579,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 idempotency_key: "kw-3".into(),
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Reject,
+                accounting: None,
             },
         )
         .await
@@ -1599,6 +1616,7 @@ async fn stage2_session_alarms_cold_wake_and_close_cancel() {
                 memory: Vec::new(),
                 key: None,
                 on_closed: SessionClosedPolicy::Recreate,
+                ..Default::default()
             },
         )
         .await
@@ -1772,6 +1790,7 @@ async fn swarm_workflow_kickoff_on_busy_and_live_output_schema_validation() {
                 idempotency_key: "wf-kickoff-busy".into(),
                 key: Some("inc-busy-schema".into()),
                 on_closed: Default::default(),
+                accounting: None,
             },
         )
         .await
@@ -2016,6 +2035,7 @@ async fn provisional_session_spend_reconciliation_rolls_into_swarm_settled_spend
                 idempotency_key: "spend-rollup-swarm".into(),
                 key: None,
                 on_closed: Default::default(),
+                accounting: None,
             },
         )
         .await
@@ -2129,4 +2149,206 @@ async fn provisional_session_spend_reconciliation_rolls_into_swarm_settled_spend
         "repeat reconcile must not double-count, got {}",
         after_repeat.settled_spend_usd
     );
+}
+
+#[tokio::test]
+async fn swarm_optional_expiry_and_out_of_range_ttl_clamped() {
+    let h = SwarmHarness::new().await;
+    let swarms = Swarms::new(h.deps.clone());
+
+    // 1. Existing callers passing neither ttl nor budget keep working with the
+    //    default 4h lifetime (backwards compatibility across REST/MCP/workflows).
+    let default_ttl = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: None,
+                idempotency_key: "opt-neither".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("existing caller with neither ttl nor budget must keep working");
+    assert_eq!(default_ttl.ttl, Some(4 * 60 * 60));
+    assert!(default_ttl.expires_at.is_some());
+
+    // 2. Out-of-range ttl (< 60s or > 30d) is clamped to 60s..=30d, preserving
+    //    origin/main behavior for REST/MCP/workflow callers (round 2 §1.3).
+    let clamped_short = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(30)),
+                budget_usd: Some(2.0),
+                idempotency_key: "opt-short".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ttl below 60s must be clamped to 60s");
+    assert_eq!(clamped_short.ttl, Some(60));
+
+    let clamped_long = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(31 * 24 * 60 * 60)),
+                budget_usd: Some(2.0),
+                idempotency_key: "opt-long".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("ttl above 30d must be clamped to 30d");
+    assert_eq!(clamped_long.ttl, Some(30 * 24 * 60 * 60));
+
+    // 3. Budget without ttl succeeds with no logical expiry (ttl=None,
+    //    expires_at=None in API view), while storing non-null sentinel values
+    //    in Postgres so pre-deploy readers never crash (round 2 §1.5).
+    let budget_only = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(3.0),
+                members: vec![h.member("recon", Some("worker"), false)],
+                idempotency_key: "opt-budget-only".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("budget-only swarm without ttl succeeds");
+    assert_eq!(budget_only.ttl, None);
+    assert_eq!(budget_only.expires_at, None);
+    assert_eq!(budget_only.members.len(), 1);
+
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    let (raw_ttl_non_null, raw_expires_non_null): (bool, bool) = sqlx::query_as(
+        "SELECT ttl_s IS NOT NULL, expires_at IS NOT NULL FROM swarms WHERE id = $1",
+    )
+    .bind(budget_only.id.as_str())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        raw_ttl_non_null && raw_expires_non_null,
+        "budget-only swarm must store non-null ttl_s and expires_at sentinels for old readers"
+    );
+}
+
+#[tokio::test]
+async fn legacy_org_scoped_swarm_and_message_idempotency_and_null_digest_lookup() {
+    let h = SwarmHarness::new().await;
+    let swarms = Swarms::new(h.deps.clone());
+    let admission = daimyo_engine::Admission::new(h.deps.clone());
+    let owner = h.owner();
+
+    // Create a swarm normally, then simulate a pre-deploy idempotency_keys row:
+    // principal = '', request_hash = NULL, key_digest = NULL.
+    let created = swarms
+        .create(
+            &owner,
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(3600)),
+                idempotency_key: "seed-legacy-swarm".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed swarm");
+    {
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        sqlx::query(
+            "INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, request_hash, key_digest) \
+             VALUES ($1, 'swarms', '', 'pre-deploy-sw-key', $2, NULL, NULL)",
+        )
+        .bind(h.org.as_str())
+        .bind(created.id.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    // Retrying with the pre-deploy key returns the existing swarm instead of creating a duplicate.
+    let replayed = swarms
+        .create(
+            &owner,
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(3600)),
+                idempotency_key: "pre-deploy-sw-key".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("legacy swarm key replay succeeds");
+    assert_eq!(replayed.id, created.id);
+
+    // Admission lookup finds the pre-deploy row even when key_digest IS NULL.
+    let digest = daimyo_store::idempotency::key_digest("pre-deploy-sw-key");
+    let found = admission
+        .lookup_admission(&owner, &h.org, "swarms", &digest, None)
+        .await
+        .expect("admission lookup finds legacy null-digest row");
+    assert_eq!(found.resource_id, created.id.as_str());
+
+    // Simulate a pre-deploy swarm-messages idempotency row with principal='' and key_digest=NULL.
+    let posted = swarms
+        .post_message(
+            &owner,
+            &created.id,
+            &daimyo_engine::swarm::PostSwarmMessage {
+                to: Vec::new(),
+                body: "hello legacy".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                steer: None,
+                metadata: None,
+                idempotency_key: "seed-legacy-msg".into(),
+            },
+        )
+        .await
+        .expect("seed msg");
+    let encoded_result = serde_json::to_string(&posted).unwrap();
+    {
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        sqlx::query(
+            "INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, request_hash, key_digest) \
+             VALUES ($1, 'swarm-messages', '', 'pre-deploy-msg-key', $2, NULL, NULL)",
+        )
+        .bind(h.org.as_str())
+        .bind(&encoded_result)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    let replayed_msg = swarms
+        .post_message(
+            &owner,
+            &created.id,
+            &daimyo_engine::swarm::PostSwarmMessage {
+                to: Vec::new(),
+                body: "hello legacy".into(),
+                files: Vec::new(),
+                correlation_id: None,
+                steer: None,
+                metadata: None,
+                idempotency_key: "pre-deploy-msg-key".into(),
+            },
+        )
+        .await
+        .expect("legacy swarm-message replay succeeds");
+    assert_eq!(replayed_msg.seq, posted.seq);
 }

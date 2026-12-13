@@ -502,6 +502,7 @@ async fn send_message(
         parent_tool_call_id: None,
         model: None,
         reasoning_effort: None,
+        ..Default::default()
     };
     let task = match state.admission().create_task(principal, &request).await {
         Ok(view) => view,
@@ -851,6 +852,7 @@ async fn session_turn(
                         outcome: None,
                         key: None,
                         on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                        ..Default::default()
                     },
                 )
                 .await;
@@ -891,6 +893,7 @@ async fn send_turn(
                 trigger: TriggerKind::A2a,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
             operation,
         )
@@ -1300,6 +1303,8 @@ fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {
         ),
         ProblemKind::RevisionNotReady
         | ProblemKind::Conflict
+        | ProblemKind::PreconditionFailed
+        | ProblemKind::Gone
         | ProblemKind::InvalidInput
         | ProblemKind::ImageNotAllowed
         | ProblemKind::PayloadTooLarge

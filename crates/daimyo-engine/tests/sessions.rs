@@ -303,6 +303,7 @@ impl Harness {
             outcome: None,
             key: None,
             on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+            ..Default::default()
         }
     }
 
@@ -826,6 +827,7 @@ fn delegation_message() -> SendMessage {
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
         outcome: None,
+        ..Default::default()
     }
 }
 
@@ -1234,6 +1236,7 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files: Vec::new(),
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -1387,6 +1390,7 @@ async fn monthly_budget_checks_new_session_turns_but_allows_replays() {
                     trigger,
                     files: Vec::new(),
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -2123,6 +2127,7 @@ async fn session_turns_record_the_trigger_kind_of_their_message() {
                 trigger: daimyo_types::task::TriggerKind::A2a,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -2164,6 +2169,7 @@ async fn closing_a_session_ends_it() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -2649,6 +2655,7 @@ async fn undelivered_steer_becomes_one_next_turn() {
         trigger: daimyo_types::task::TriggerKind::Api,
         files: Vec::new(),
         outcome: None,
+        ..Default::default()
     };
     let admitted = sessions
         .send(&principal, &created.id, &message)
@@ -2725,6 +2732,7 @@ async fn an_interrupt_cancels_the_running_turn() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -2860,6 +2868,7 @@ async fn an_unacknowledged_turn_resends_the_original_message_id() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4091,6 +4100,7 @@ async fn a_message_sent_during_a_turn_runs_after_it() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4176,6 +4186,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4278,6 +4289,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -4778,6 +4790,7 @@ async fn send(sessions: &Sessions, harness: &Harness, id: &SessionId, n: i64) {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -5641,6 +5654,7 @@ async fn an_active_turn_renews_grants_and_revokes_the_superseded_set() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -5816,6 +5830,7 @@ async fn a_transient_renewal_failure_during_an_active_turn_does_not_kill_the_tur
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -6442,6 +6457,7 @@ impl SendDuring {
                         trigger: daimyo_types::task::TriggerKind::Api,
                         files: Vec::new(),
                         outcome: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -7569,6 +7585,7 @@ async fn a_session_turn_file_inputs_reach_the_pod() {
                     path: "notes/n.txt".to_owned(),
                 }],
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -7663,6 +7680,7 @@ async fn interrupted_hot_live_inputs(lose_lease: bool) {
                     path: "notes/n.txt".into(),
                 }],
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -7755,6 +7773,7 @@ async fn hot_live_inputs_scenario(mode: usize) {
                     trigger: daimyo_types::task::TriggerKind::Api,
                     files,
                     outcome: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -7864,6 +7883,7 @@ async fn an_unreadable_session_turn_input_queues_no_turn() {
                     path: "n.txt".to_owned(),
                 }],
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -8378,6 +8398,7 @@ async fn org_tool_policies_refresh_idle_sessions_and_active_turns() {
                         trigger: daimyo_types::task::TriggerKind::Api,
                         files: Vec::new(),
                         outcome: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -8642,6 +8663,7 @@ async fn two_metered_turns(
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -9323,6 +9345,7 @@ async fn a_warmed_session_goes_cold_after_its_idle_ttl_and_a_message_reuses_the_
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -12747,6 +12770,7 @@ async fn background_concurrent_settlement_preserves_admission_and_exact_total() 
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -12879,6 +12903,7 @@ async fn background_agent_cancel_releases_claimed_completions() {
                 trigger: daimyo_types::task::TriggerKind::Api,
                 files: Vec::new(),
                 outcome: None,
+                ..Default::default()
             },
         )
         .await
@@ -13067,6 +13092,7 @@ fn background_call(org: &OrgName) -> daimyo_engine::CreateTask {
         parent_tool_call_id: Some("mcp:s:1".into()),
         model: None,
         reasoning_effort: None,
+        ..Default::default()
     }
 }
 
@@ -13307,6 +13333,7 @@ async fn external_agent_refuses_request_time_memory_attachments() {
         parent_tool_call_id: None,
         model: None,
         reasoning_effort: None,
+        ..Default::default()
     };
     let task_err = daimyo_engine::Admission::new(harness.deps.clone())
         .create_task(&harness.principal(), &task_req)
@@ -13405,4 +13432,89 @@ async fn molecule_sessions_use_separate_quota_pool_and_never_evict_pods() {
     for id in &mol_ids {
         assert!(harness.row(id).await.evict_requested_at.is_none());
     }
+}
+
+#[tokio::test]
+async fn session_and_turn_idempotency_conflict_and_lookup() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let deps = harness.deps.clone();
+    let sessions = Sessions::new(deps.clone());
+    let admission = daimyo_engine::Admission::new(deps.clone());
+    let principal = harness.principal();
+
+    // 1. Session create idempotency: identical replay succeeds; changed body conflicts.
+    let mut create_req = harness.create(None);
+    create_req.idempotency_key = "idem-sess-1".to_owned();
+    let created = sessions
+        .create(&principal, &create_req)
+        .await
+        .expect("session created");
+    let replayed = sessions
+        .create(&principal, &create_req)
+        .await
+        .expect("session replayed");
+    assert_eq!(replayed.id, created.id);
+
+    let mut changed_create = create_req.clone();
+    changed_create.idle_ttl = Some(Duration::from_secs(120));
+    let conflict = sessions
+        .create(&principal, &changed_create)
+        .await
+        .expect_err("changed session body conflicts");
+    assert_eq!(conflict.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(
+        conflict.extra.get("code").and_then(Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    // Read-only admission lookup finds the session.
+    let sess_digest = daimyo_store::idempotency::key_digest("idem-sess-1");
+    let sess_lookup = admission
+        .lookup_admission(&principal, &harness.org, "sessions", &sess_digest, None)
+        .await
+        .expect("session lookup");
+    assert_eq!(sess_lookup.resource_kind, "session");
+    assert_eq!(sess_lookup.resource_id, created.id.as_str());
+
+    // 2. Session turn idempotency: identical replay returns same turn; changed body conflicts.
+    let turn_req = SendMessage {
+        input: json!({"n": 1}),
+        interrupt: false,
+        steer: Some(false),
+        idempotency_key: "idem-turn-1".to_owned(),
+        trigger: daimyo_types::task::TriggerKind::Api,
+        files: Vec::new(),
+        outcome: None,
+        ..Default::default()
+    };
+    let turn_first = sessions
+        .send(&principal, &created.id, &turn_req)
+        .await
+        .expect("first turn queued");
+    let turn_replay = sessions
+        .send(&principal, &created.id, &turn_req)
+        .await
+        .expect("turn replayed");
+    assert_eq!(turn_replay.task.id, turn_first.task.id);
+
+    let mut turn_changed = turn_req.clone();
+    turn_changed.input = json!({"n": 2});
+    let turn_conflict = sessions
+        .send(&principal, &created.id, &turn_changed)
+        .await
+        .expect_err("changed turn input conflicts");
+    assert_eq!(turn_conflict.kind, ProblemKind::IdempotencyKeyReused);
+    assert_eq!(
+        turn_conflict.extra.get("code").and_then(Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    // Read-only admission lookup finds the turn task under scope=tasks.
+    let turn_digest = daimyo_store::idempotency::key_digest("idem-turn-1");
+    let turn_lookup = admission
+        .lookup_admission(&principal, &harness.org, "tasks", &turn_digest, None)
+        .await
+        .expect("turn lookup");
+    assert_eq!(turn_lookup.resource_kind, "task");
+    assert_eq!(turn_lookup.resource_id, turn_first.task.id.as_str());
 }

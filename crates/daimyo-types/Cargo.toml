@@ -15,6 +15,9 @@ ulid.workspace = true
 schemars = { workspace = true, features = ["url2", "chrono04"] }
 url.workspace = true
 thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rust_decimal.workspace = true
 kube.workspace = true
 # k8s-openapi needs exactly one Kubernetes version feature; declaring it here (with
 # `latest`) fixes the version for the whole workspace, since every crate depends on

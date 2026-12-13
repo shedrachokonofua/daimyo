@@ -35,6 +35,24 @@ spec:
                           - read
                           - write
                           type: string
+                        expectedOldSha:
+                          description: |-
+                            Optional exact old commit SHA required on compare-and-update pushes for
+                            a single literal ref (adopted MR author branches).
+                          nullable: true
+                          type: string
+                        fastForwardOnly:
+                          description: Require fast-forward updates on the scoped ref.
+                          type: boolean
+                        refs:
+                          description: |-
+                            Optional write ref allowlist: fully qualified literal refs or a single
+                            terminal `/*` after a non-empty namespace. Write-only; requires an
+                            exact repository path (no repo wildcard).
+                          items:
+                            type: string
+                          nullable: true
+                          type: array
                         repo:
                           description: Exact repository path or namespace pattern (`so/sub/*` includes subgroups).
                           type: string

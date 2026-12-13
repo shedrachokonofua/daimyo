@@ -84,6 +84,22 @@ pub enum Claim {
     },
 }
 
+/// One row returned by [`lookup_by_digest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionLookupRow {
+    /// The scope (`tasks`, `sessions`, `swarms`, `swarm-messages`).
+    pub scope: String,
+    /// The created resource id (or encoded payload for `swarm-messages`).
+    pub resource_id: String,
+    /// Canonical SHA-256 hex digest of the admitted request body.
+    pub request_hash: Option<String>,
+}
+
+/// Lowercase 64-char hex SHA-256 digest of a raw idempotency key.
+pub fn key_digest(key: &str) -> String {
+    hex::encode(Sha256::digest(key.as_bytes()))
+}
+
 /// Claims `key` for a resource this transaction is about to create.
 ///
 /// Insert-or-fetch on the key's primary key, before the resource exists: a
@@ -97,48 +113,184 @@ pub async fn claim(
     resource_id: &str,
     request_hash: &str,
 ) -> Result<Claim> {
+    let digest = key_digest(key.key);
     loop {
-        let inserted = sqlx::query_scalar!(
+        let inserted: Option<String> = sqlx::query_scalar(
             r#"
-            INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, request_hash)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, request_hash, key_digest)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (org_id, scope, principal, key) DO NOTHING
             RETURNING resource_id
             "#,
-            key.org_id,
-            key.scope,
-            key.principal,
-            key.key,
-            resource_id,
-            request_hash
         )
+        .bind(key.org_id)
+        .bind(key.scope)
+        .bind(key.principal)
+        .bind(key.key)
+        .bind(resource_id)
+        .bind(request_hash)
+        .bind(&digest)
         .fetch_optional(&mut *conn)
         .await?;
         if inserted.is_some() {
             return Ok(Claim::Owned);
         }
-        let held = sqlx::query!(
+        let held: Option<(String, Option<String>)> = sqlx::query_as(
             r#"
             SELECT resource_id, request_hash
             FROM idempotency_keys
             WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key = $4
             "#,
-            key.org_id,
-            key.scope,
-            key.principal,
-            key.key
         )
+        .bind(key.org_id)
+        .bind(key.scope)
+        .bind(key.principal)
+        .bind(key.key)
         .fetch_optional(&mut *conn)
         .await?;
         // `None`: the holder released the key between the two statements, so
         // it is free to claim again.
-        if let Some(held) = held {
+        if let Some((resource_id, request_hash)) = held {
             return Ok(Claim::Held {
-                resource_id: held.resource_id,
-                request_hash: held.request_hash,
+                resource_id,
+                request_hash,
             });
         }
     }
+}
+
+/// Reads an existing principal-scoped key together with its request hash
+/// without inserting or locking (used for early replay before resolving a
+/// moving endpoint).
+pub async fn held_with_hash(
+    conn: &mut PgConnection,
+    key: KeyRef<'_>,
+) -> Result<Option<(String, Option<String>)>> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT resource_id, request_hash
+        FROM idempotency_keys
+        WHERE org_id = $1 AND scope = $2 AND principal = $3 AND key = $4
+        "#,
+    )
+    .bind(key.org_id)
+    .bind(key.scope)
+    .bind(key.principal)
+    .bind(key.key)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row)
+}
+
+/// Read-only admission lookup by `(org_id, scope, principal, key_digest)` (§8.1, §8.3).
+///
+/// Queries the indexed `key_digest = $4` predicate first so populated rows take
+/// a single index probe, falling back to `key_digest IS NULL` on miss until the
+/// background backfill job populates pre-deploy rows (R3 New 4). For legacy
+/// org-scoped swarm scopes (`swarms`, `swarm-messages`), also checks
+/// `principal = ''` when no principal-scoped row exists; the engine still
+/// enforces read authorization on the returned resource.
+pub async fn lookup_by_digest(
+    conn: &mut PgConnection,
+    org_id: &str,
+    scope: &str,
+    principal: &str,
+    key_digest_hex: &str,
+) -> Result<Option<AdmissionLookupRow>> {
+    if let Some(found) =
+        lookup_by_digest_for_principal(conn, org_id, scope, principal, key_digest_hex).await?
+    {
+        return Ok(Some(found));
+    }
+    if matches!(scope, "swarms" | "swarm-messages") && !principal.is_empty() {
+        return lookup_by_digest_for_principal(conn, org_id, scope, "", key_digest_hex).await;
+    }
+    Ok(None)
+}
+
+async fn lookup_by_digest_for_principal(
+    conn: &mut PgConnection,
+    org_id: &str,
+    scope: &str,
+    principal: &str,
+    key_digest_hex: &str,
+) -> Result<Option<AdmissionLookupRow>> {
+    let indexed: Option<(String, String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT scope, resource_id, request_hash
+        FROM idempotency_keys
+        WHERE org_id = $1
+          AND scope = $2
+          AND principal = $3
+          AND key_digest = $4
+        LIMIT 1
+        "#,
+    )
+    .bind(org_id)
+    .bind(scope)
+    .bind(principal)
+    .bind(key_digest_hex)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some((scope, resource_id, request_hash)) = indexed {
+        return Ok(Some(AdmissionLookupRow {
+            scope,
+            resource_id,
+            request_hash,
+        }));
+    }
+    let legacy: Option<(String, String, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT scope, resource_id, request_hash
+        FROM idempotency_keys
+        WHERE org_id = $1
+          AND scope = $2
+          AND principal = $3
+          AND key_digest IS NULL
+          AND encode(sha256(convert_to(key, 'UTF8')), 'hex') = $4
+        LIMIT 1
+        "#,
+    )
+    .bind(org_id)
+    .bind(scope)
+    .bind(principal)
+    .bind(key_digest_hex)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(
+        legacy.map(|(scope, resource_id, request_hash)| AdmissionLookupRow {
+            scope,
+            resource_id,
+            request_hash,
+        }),
+    )
+}
+
+/// Backfills `key_digest` on up to `batch_size` pre-deploy `idempotency_keys`
+/// rows (`WHERE key_digest IS NULL`) using `FOR UPDATE SKIP LOCKED` so callers
+/// never block on an `AccessExclusiveLock` during deploy (R3 New 4).
+///
+/// Returns the number of rows updated in this batch (`0` means backfill is caught up).
+pub async fn backfill_key_digest_batch(conn: &mut PgConnection, batch_size: i64) -> Result<u64> {
+    let res = sqlx::query(
+        r#"
+        WITH batch AS (
+            SELECT ctid
+            FROM idempotency_keys
+            WHERE key_digest IS NULL
+            LIMIT $1
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE idempotency_keys k
+        SET key_digest = encode(sha256(convert_to(k.key, 'UTF8')), 'hex')
+        FROM batch
+        WHERE k.ctid = batch.ctid
+        "#,
+    )
+    .bind(batch_size.max(1))
+    .execute(conn)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 /// Releases a key this transaction [`claim`]ed for `resource_id`.

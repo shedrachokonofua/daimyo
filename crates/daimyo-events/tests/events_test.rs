@@ -203,6 +203,7 @@ async fn ensure_streams_creates_the_spec_retention() {
             format!("daimyo.{org}.sessions.>"),
             format!("daimyo.{org}.sandboxes.>"),
             format!("daimyo.{org}.swarms.>"),
+            format!("daimyo.{org}.costs.>"),
         ]
     );
     assert_eq!(tasks.config.max_age, LIMITS_MAX_AGE);
@@ -290,6 +291,7 @@ async fn ensure_streams_updates_an_existing_streams_subjects() {
             format!("daimyo.{org}.sessions.>"),
             format!("daimyo.{org}.sandboxes.>"),
             format!("daimyo.{org}.swarms.>"),
+            format!("daimyo.{org}.costs.>"),
         ]
     );
     assert_eq!(

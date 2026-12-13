@@ -80,6 +80,18 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub on_closed: Option<SessionClosedPolicy>,
+    /// Optional expected revision id; returns `409 revision_changed` on drift (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub expected_revision: Option<daimyo_types::ids::RevisionId>,
+    /// Optional narrow-only grant subset retained from the pinned revision (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<Object>>)]
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional accounting binding fixed for the session's lifetime (§8.3).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 /// Query of `GET /v1/sessions/{id}/jobs/{job_id}/output`.
 #[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -119,6 +131,23 @@ pub struct SendMessageRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub outcome: Option<daimyo_types::outcome::OutcomeRequest>,
+    /// Optional model override for this turn (harness agents only).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional reasoning effort override for this turn (supported harnesses only).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    /// Optional narrow-only grant subset retained from the session's ceiling (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<Object>>)]
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional per-turn accounting binding (must match session budget/label if set, §8.3).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Optional caller dispatch assignment UUID for this turn (§8.3).
+    #[serde(default)]
+    pub assignment: Option<String>,
 }
 
 /// Metadata returned when a message was admitted as an in-turn steer rather
@@ -219,6 +248,16 @@ pub struct SessionDoc {
     /// Optional stable lookup key scoped to `(org, project, agent, owner)` (SPEC-0005 Stage 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Canonical SHA-256 hex digest of the effective grants admitted for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
+    /// Grant epoch bound to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_epoch: Option<i64>,
+    /// Accounting binding fixed for this session's lifetime, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 
 /// State filter accepted by `GET /v1/sessions` (`open` matches `hot` or `cold`).
@@ -381,6 +420,9 @@ pub async fn create_session(
         outcome,
         key: body.key,
         on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
+        expected_revision: body.expected_revision,
+        grant_scope: body.grant_scope,
+        accounting: body.accounting,
     };
     match state.sessions().create(&principal, &request).await {
         Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
@@ -662,6 +704,11 @@ pub async fn send_message(
         trigger: daimyo_types::task::TriggerKind::Api,
         files: body.files,
         outcome,
+        model: body.model,
+        reasoning_effort: body.reasoning_effort,
+        grant_scope: body.grant_scope,
+        accounting: body.accounting,
+        assignment: body.assignment,
     };
     match state.sessions().send(&principal, &session, &message).await {
         Ok(turn) => Json(turn_doc(&turn)).into_response(),
@@ -889,6 +936,9 @@ pub async fn session_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if session.ends_with(":revoke-grants") {
+        return revoke_session_grants(state, principal, Path(session), body).await;
+    }
     if session.ends_with(":rewind") {
         return rewind_session(state, principal, Path(session), headers, body).await;
     }
@@ -902,6 +952,97 @@ pub async fn session_action(
         upgrade_session(state, principal, Path(session)).await
     } else {
         close_session(state, principal, Path(session)).await
+    }
+}
+
+/// `POST /v1/sessions/{id}:revoke-grants` — durably revokes session grants and
+/// fences the live sidecar (§8.6). Returns 200 when `drained`, 202 while `revoking`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}:revoke-grants",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = crate::dto::RevokeGrantsRequest,
+    responses(
+        (status = 200, description = "Session grants revoked and drained.", body = crate::dto::GrantStateDoc),
+        (status = 202, description = "Revocation persisted; drain still in progress.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Epoch or digest mismatch.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn revoke_session_grants(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(session) = action_target(&session, ":revoke-grants") else {
+        return crate::problem_response(not_found("session", session));
+    };
+    if body.0.is_empty() {
+        return crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail("revoke-grants requires a JSON body with epoch and effectiveDigest"),
+        );
+    }
+    let req: crate::dto::RevokeGrantsRequest = match serde_json::from_slice(&body.0) {
+        Ok(req) => req,
+        Err(error) => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("invalid revoke-grants request: {error}")),
+            );
+        }
+    };
+    match state
+        .sessions()
+        .revoke_grants(
+            &principal,
+            &session,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(req.epoch),
+                effective_digest: Some(req.effective_digest),
+            },
+        )
+        .await
+    {
+        Ok(view) => {
+            let status = if view.state == daimyo_store::grant_state::GrantDrainState::Drained {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            (status, Json(crate::dto::GrantStateDoc::from(view))).into_response()
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions/{id}/grant-state` — reads durable grant revocation and drain state (§8.6).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/grant-state",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "Durable grant revocation and drain state.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_session_grant_state(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+) -> Response {
+    match state.sessions().grant_state(&principal, &session).await {
+        Ok(view) => Json(crate::dto::GrantStateDoc::from(view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
     }
 }
 
@@ -1419,6 +1560,9 @@ fn session_doc(view: &SessionView) -> SessionDoc {
         swarm_id: view.swarm_id.clone(),
         swarm_alias: view.swarm_alias.clone(),
         key: view.key.clone(),
+        effective_grant_digest: view.effective_grant_digest.clone(),
+        grant_epoch: view.grant_epoch,
+        accounting: view.accounting.clone(),
     }
 }
 

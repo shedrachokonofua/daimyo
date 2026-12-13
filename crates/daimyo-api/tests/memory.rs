@@ -1450,6 +1450,7 @@ async fn a_task_a_spec_starts_holds_the_stores_the_spec_names() {
         parent_tool_call_id: None,
         model: None,
         reasoning_effort: None,
+        ..Default::default()
     };
     let mount = |store: &str, access: MemoryAccess| MemoryMount {
         store: store.to_owned(),

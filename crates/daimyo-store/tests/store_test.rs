@@ -737,3 +737,150 @@ async fn git_identity_pool_does_not_starve_engine_or_cleanup_queries() {
         "closing a shared handle closes the shared git identity pool"
     );
 }
+
+/// R2 §2.5 + R3 New 3 & New 4:
+/// 1) `sum_reserved` has an index supporting `(org_id, task_id)` open cost lookups,
+///    and `list_unsettled_terminal_tasks` has partial indexes on unsettled legs/keys.
+/// 2) Inserting a `sessions` row with an old-pod sentinel lifetime (`251605151638`,
+///    `9999-12-31T23:59:59Z`) is automatically capped to the 30-day platform maximum
+///    by the `BEFORE INSERT` trigger (R3 New 3).
+/// 3) `backfill_key_digest_batch` backfills `NULL` `key_digest` rows in small
+///    non-blocking batches without locking the table (R3 New 4).
+#[tokio::test]
+async fn budget_hot_path_indexes_sentinel_session_cap_and_digest_backfill() {
+    let db = EmptyDb::create().await;
+    let owner_url = db.url.clone();
+    Store::migrate(&owner_url).await.expect("migrate");
+    let store = Store::connect(&owner_url, &owner_url)
+        .await
+        .expect("connect");
+    let mut conn = store.engine_conn().await.expect("engine conn");
+
+    // 1. Verify hot-path and grant-revocation CONCURRENTLY indexes exist (0092-0096).
+    for (table, idx) in [
+        (
+            "budget_cost_entries",
+            "idx_budget_cost_entries_org_task_open",
+        ),
+        (
+            "budget_reservation_legs",
+            "idx_budget_reservation_legs_unsettled_task",
+        ),
+        ("task_budget_keys", "idx_task_budget_keys_unfinal_task"),
+        ("tasks", "idx_tasks_grant_revoking"),
+        ("sessions", "idx_sessions_grant_revoking"),
+    ] {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = $1 AND indexname = $2)",
+        )
+        .bind(table)
+        .bind(idx)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("pg_indexes query");
+        assert!(exists, "missing hot-path index {idx} on {table}");
+    }
+
+    let rows = daimyo_store::budgets::list_unsettled_terminal_tasks(&mut conn, 100)
+        .await
+        .expect("list_unsettled_terminal_tasks");
+    assert!(rows.is_empty());
+
+    // 2. R3 New 3: simulate a pre-deploy pod inserting a member session derived
+    //    from a budget-only swarm's sentinel `expires_at` (`9999-12-31T23:59:59Z`).
+    let sid = daimyo_types::ids::SessionId::generate();
+    let far_future = daimyo_store::swarms::unbounded_swarm_expires_at();
+    daimyo_store::sessions::insert(
+        &mut conn,
+        &daimyo_store::sessions::NewSession {
+            id: sid.clone(),
+            org: OrgName::new("seven30").unwrap(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("worker").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            turn_operation: OperationName::new("say").unwrap(),
+            owner: "user:alice".to_owned(),
+            state: daimyo_types::session::SessionState::Cold,
+            idle_ttl_s: 3600,
+            max_lifetime_s: 251_605_151_638,
+            expires_at: far_future,
+        },
+    )
+    .await
+    .expect("insert sentinel-derived session");
+    let inserted = daimyo_store::sessions::get(&mut conn, &sid)
+        .await
+        .expect("get session")
+        .expect("session exists");
+    assert_eq!(
+        inserted.max_lifetime_s,
+        30 * 24 * 60 * 60,
+        "sentinel-derived max_lifetime_s must be capped to 30 days"
+    );
+    assert!(
+        inserted.expires_at <= Utc::now() + ChronoDuration::days(30) + ChronoDuration::seconds(10),
+        "sentinel-derived expires_at must be capped to ~now + 30d, got {}",
+        inserted.expires_at
+    );
+
+    // 3. R3 New 4: batched `key_digest` backfill updates pre-deploy NULL rows.
+    for i in 0..5 {
+        sqlx::query(
+            "INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id, key_digest)
+             VALUES ('seven30', 'tasks', 'user:alice', $1, $2, NULL)",
+        )
+        .bind(format!("legacy-key-{i}"))
+        .bind(format!("res-{i}"))
+        .execute(&mut *conn)
+        .await
+        .expect("insert legacy null-digest row");
+    }
+    let d3 = daimyo_store::idempotency::key_digest("legacy-key-3");
+    let before = daimyo_store::idempotency::lookup_by_digest(
+        &mut conn,
+        "seven30",
+        "tasks",
+        "user:alice",
+        &d3,
+    )
+    .await
+    .expect("lookup before backfill")
+    .expect("found before backfill");
+    assert_eq!(before.resource_id, "res-3");
+
+    let n1 = daimyo_store::idempotency::backfill_key_digest_batch(&mut conn, 2)
+        .await
+        .expect("batch 1");
+    let n2 = daimyo_store::idempotency::backfill_key_digest_batch(&mut conn, 2)
+        .await
+        .expect("batch 2");
+    let n3 = daimyo_store::idempotency::backfill_key_digest_batch(&mut conn, 2)
+        .await
+        .expect("batch 3");
+    let n4 = daimyo_store::idempotency::backfill_key_digest_batch(&mut conn, 2)
+        .await
+        .expect("batch 4");
+    assert_eq!((n1, n2, n3, n4), (2, 2, 1, 0));
+
+    let remaining_nulls: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM idempotency_keys WHERE key_digest IS NULL")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(remaining_nulls, 0);
+
+    let after = daimyo_store::idempotency::lookup_by_digest(
+        &mut conn,
+        "seven30",
+        "tasks",
+        "user:alice",
+        &d3,
+    )
+    .await
+    .expect("lookup after backfill")
+    .expect("found after backfill");
+    assert_eq!(after.resource_id, "res-3");
+
+    drop(conn);
+    store.close().await;
+}

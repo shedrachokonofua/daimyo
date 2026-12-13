@@ -128,6 +128,36 @@ pub struct CreateSession {
     pub key: Option<String>,
     /// Behavior when `key` matches a previously closed session (defaults to `Recreate`).
     pub on_closed: SessionClosedPolicy,
+    /// Optional expected revision id; fails with `409 revision_changed` on drift (§8.6).
+    pub expected_revision: Option<RevisionId>,
+    /// Optional narrow-only subset of the pinned revision's grants (§8.6).
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional accounting binding fixed for the session's lifetime (§8.3).
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+}
+
+impl Default for CreateSession {
+    fn default() -> Self {
+        Self {
+            org: OrgName::new("default").expect("valid org"),
+            project: ProjectName::new("default").expect("valid project"),
+            agent: AgentName::new("default").expect("valid agent"),
+            operation: OperationName::new("default").expect("valid operation"),
+            endpoint: None,
+            idle_ttl: None,
+            max_lifetime: None,
+            message: None,
+            outcome: None,
+            idempotency_key: String::new(),
+            trigger: TriggerKind::Api,
+            memory: Vec::new(),
+            key: None,
+            on_closed: SessionClosedPolicy::Recreate,
+            expected_revision: None,
+            grant_scope: None,
+            accounting: None,
+        }
+    }
 }
 
 /// Request to deliver a turn to a keyed session, creating, reusing, recreating, or
@@ -235,6 +265,35 @@ pub struct SendMessage {
     pub files: Vec<daimyo_types::files::FileInput>,
     /// Grade this turn's result and iterate on the feedback (§6.4).
     pub outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+    /// Optional model override for this turn (harness agents only).
+    pub model: Option<String>,
+    /// Optional reasoning effort override for this turn (supported harnesses only).
+    pub reasoning_effort: Option<String>,
+    /// Optional narrow-only subset of the session's effective grants for this turn (§8.6).
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional per-turn accounting binding (must match session budget/label if set, §8.3).
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Optional caller dispatch assignment UUID for this turn (§8.3).
+    pub assignment: Option<String>,
+}
+
+impl Default for SendMessage {
+    fn default() -> Self {
+        Self {
+            input: Value::Null,
+            interrupt: false,
+            steer: None,
+            idempotency_key: String::new(),
+            trigger: TriggerKind::Api,
+            files: Vec::new(),
+            outcome: None,
+            model: None,
+            reasoning_effort: None,
+            grant_scope: None,
+            accounting: None,
+            assignment: None,
+        }
+    }
 }
 
 /// One session as the API returns it (§14.1).
@@ -296,6 +355,15 @@ pub struct SessionView {
     pub steer: daimyo_types::session::SteerCapability,
     /// Live agent and command jobs, independent of the foreground turn.
     pub job_counts: daimyo_types::jobs::JobCounts,
+    /// Canonical SHA-256 hex digest of the effective grants admitted for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
+    /// Grant epoch bound to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_epoch: Option<i64>,
+    /// Accounting binding fixed for this session's lifetime, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 
 impl SessionView {
@@ -351,6 +419,9 @@ impl SessionView {
                     == Some("molecule"),
             },
             job_counts: daimyo_types::jobs::JobCounts::default(),
+            effective_grant_digest: None,
+            grant_epoch: None,
+            accounting: None,
         })
     }
 }
@@ -496,18 +567,39 @@ impl Sessions {
             validate_session_key(raw_key)
                 .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
         }
+        if let Some(acct) = &req.accounting {
+            acct.validate()
+                .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+            if let Some(payer) = &acct.budget_org
+                && payer != &req.org
+            {
+                return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                    "cross-org budget binding ({payer} != {}) is not configured",
+                    req.org
+                )));
+            }
+        }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
+        let sub = principal.sub();
+        let session_hash = session_request_hash(req, endpoint, first);
+        let session_key_ref = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: SESSION_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
 
-        if let Some(existing) = idempotency::get(
-            &mut tx,
-            req.org.as_str(),
-            SESSION_SCOPE,
-            &req.idempotency_key,
-        )
-        .await
-        .map_err(unavailable)?
+        if let Some((existing, held_hash)) = idempotency::held_with_hash(&mut tx, session_key_ref)
+            .await
+            .map_err(unavailable)?
         {
+            let hash_mismatch = held_hash.as_deref().is_some_and(|h| h != session_hash)
+                || (held_hash.is_none()
+                    && (req.expected_revision.is_some() || req.grant_scope.is_some()));
+            if hash_mismatch {
+                return Err(admission::idempotency_conflict_problem());
+            }
             let id = parse("session", &existing)?;
             let row = load_row(&mut tx, &id).await?;
             if first.is_none() {
@@ -576,15 +668,24 @@ impl Sessions {
                             req.outcome.clone(),
                         )
                         .await?;
-                    idempotency::insert(
+                    match idempotency::claim(
                         &mut tx,
-                        req.org.as_str(),
-                        SESSION_SCOPE,
-                        &req.idempotency_key,
+                        session_key_ref,
                         existing_id.as_str(),
+                        &session_hash,
                     )
                     .await
-                    .map_err(unavailable)?;
+                    .map_err(unavailable)?
+                    {
+                        idempotency::Claim::Owned => {}
+                        idempotency::Claim::Held {
+                            request_hash: held, ..
+                        } => {
+                            if held.as_deref().is_some_and(|h| h != session_hash) {
+                                return Err(admission::idempotency_conflict_problem());
+                            }
+                        }
+                    }
                     let view = load_view(&mut tx, &existing_id).await?;
                     tx.commit().await.map_err(unavailable)?;
                     return Ok((view, turn));
@@ -615,7 +716,46 @@ impl Sessions {
         }
 
         let revision = resolve(&mut tx, req, endpoint).await?;
+        if let Some(expected) = &req.expected_revision
+            && *expected != revision
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "endpoint {endpoint:?} resolved to revision {revision}, expected {expected}"
+                ))
+                .with_extra("code", json!("revision_changed"))
+                .with_extra("expectedRevision", json!(expected.as_str()))
+                .with_extra("actualRevision", json!(revision.as_str())));
+        }
         let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        let narrowed_grants = match &req.grant_scope {
+            Some(scope) => {
+                let narrowed = daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+                    .map_err(|detail| {
+                        Problem::new(ProblemKind::PolicyDenied)
+                            .with_detail(detail)
+                            .with_extra("code", json!("grant_scope_denied"))
+                    })?;
+                Some(narrowed)
+            }
+            None => None,
+        };
+        if runtime_class(&compiled) == "molecule"
+            && daimyo_types::grant_scope::has_scoped_git_write_spec(
+                narrowed_grants
+                    .as_deref()
+                    .unwrap_or(compiled.grants.as_slice()),
+            )
+        {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("scoped git write grants are unsupported on molecule runtime")
+                .with_extra("code", json!("scoped_git_unsupported_runtime")));
+        }
+        let effective_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
+            narrowed_grants
+                .as_deref()
+                .unwrap_or(compiled.grants.as_slice()),
+        );
         require_operation(&compiled, &req.operation, &revision)?;
         let spec = agent_spec(&mut tx, req).await?;
         let sessions_spec = spec.sessions.clone().filter(|sessions| sessions.enabled);
@@ -670,6 +810,41 @@ impl Sessions {
             admission::workload_parent(&mut tx, principal).await?;
         }
         let runtime = runtime_class(&compiled);
+        match idempotency::claim(&mut tx, session_key_ref, id.as_str(), &session_hash)
+            .await
+            .map_err(unavailable)?
+        {
+            idempotency::Claim::Owned => {}
+            idempotency::Claim::Held {
+                resource_id,
+                request_hash: held,
+            } => {
+                if held.as_deref().is_some_and(|h| h != session_hash) {
+                    return Err(admission::idempotency_conflict_problem());
+                }
+                let existing_id = parse("session", &resource_id)?;
+                let row = load_row(&mut tx, &existing_id).await?;
+                if first.is_none() {
+                    authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller)
+                        .await?;
+                }
+                let turn = self
+                    .first_turn(
+                        &mut tx,
+                        principal,
+                        &row,
+                        &caller,
+                        first,
+                        &req.idempotency_key,
+                        req.trigger,
+                        req.outcome.clone(),
+                    )
+                    .await?;
+                let view = load_view(&mut tx, &existing_id).await?;
+                tx.commit().await.map_err(unavailable)?;
+                return Ok((view, turn));
+            }
+        }
         admit_hot(&mut tx, &self.deps, &req.org, runtime, None).await?;
         let expires_at = Utc::now() + chrono_duration(lifetime);
         sessions::insert(
@@ -693,6 +868,59 @@ impl Sessions {
         sessions::set_runtime(&mut tx, &id, runtime)
             .await
             .map_err(unavailable)?;
+        daimyo_store::grant_state::set_session_grants(
+            &mut tx,
+            &id,
+            narrowed_grants.as_deref(),
+            &effective_grant_digest,
+        )
+        .await
+        .map_err(unavailable)?;
+        if let Some(acct) = &req.accounting {
+            if daimyo_store::budgets::get(&mut tx, req.org.as_str(), &acct.budget_id)
+                .await
+                .map_err(unavailable)?
+                .is_none()
+            {
+                return Err(Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("budget {} not found", acct.budget_id)));
+            }
+            daimyo_store::budgets::set_session_accounting(
+                &mut tx,
+                &id,
+                Some(acct.budget_id.as_str()),
+                acct.label.as_deref(),
+                None,
+            )
+            .await
+            .map_err(unavailable)?;
+        }
+        // Back a background-jobs session ceiling on an org-owned `Budget` resource
+        // (`00-read-first.md` §0.2 item 9), parenting it under the session's bound
+        // budget when present.
+        if let Some(bg_usd) = background_jobs_budget_usd(&compiled.config_contents)
+            && let Ok(limit_microusd) = daimyo_types::budget::usd_f64_to_microusd(bg_usd)
+        {
+            let bg_budget_id = format!("session-bg:{id}");
+            crate::budgets::ensure_internal_budget_in_tx(
+                &mut tx,
+                &req.org,
+                &bg_budget_id,
+                req.accounting.as_ref().map(|a| a.budget_id.as_str()),
+                limit_microusd,
+                &principal.sub(),
+            )
+            .await?;
+            daimyo_store::budgets::set_session_accounting(
+                &mut tx,
+                &id,
+                None,
+                None,
+                Some(bg_budget_id.as_str()),
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &id, parent_session)
                 .await
@@ -708,15 +936,6 @@ impl Sessions {
             &req.org,
             &daimyo_types::workload::Workload::Session(id.clone()),
             &attached,
-        )
-        .await
-        .map_err(unavailable)?;
-        idempotency::insert(
-            &mut tx,
-            req.org.as_str(),
-            SESSION_SCOPE,
-            &req.idempotency_key,
-            id.as_str(),
         )
         .await
         .map_err(unavailable)?;
@@ -785,10 +1004,16 @@ impl Sessions {
         let caller = admission::caller_context(&mut tx, principal).await;
         let (owner, parent_session) = resolve_session_owner(&mut tx, principal).await?;
 
-        if let Some(existing_task_id) =
-            idempotency::get(&mut tx, req.org.as_str(), TASK_SCOPE, &req.idempotency_key)
-                .await
-                .map_err(unavailable)?
+        let sub = principal.sub();
+        let keyed_ref = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: TASK_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
+        if let Some((existing_task_id, _)) = idempotency::held_with_hash(&mut tx, keyed_ref)
+            .await
+            .map_err(unavailable)?
         {
             let task_id = parse::<TaskId>("task", &existing_task_id)?;
             let task = admission::load_row(&mut tx, &task_id).await?;
@@ -919,6 +1144,7 @@ impl Sessions {
             memory: req.memory.clone(),
             key: Some(req.key.clone()),
             on_closed: req.on_closed,
+            ..Default::default()
         };
         let revision = resolve(&mut tx, &create_probe, endpoint).await?;
         let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
@@ -1008,6 +1234,10 @@ impl Sessions {
         .await
         .map_err(unavailable)?;
         sessions::set_runtime(&mut tx, &id, runtime)
+            .await
+            .map_err(unavailable)?;
+        let digest = daimyo_types::grant_scope::effective_grant_digest(&compiled.grants);
+        daimyo_store::grant_state::set_session_grants(&mut tx, &id, None, &digest)
             .await
             .map_err(unavailable)?;
         if let Some(parent_session) = &parent_session {
@@ -1158,15 +1388,19 @@ impl Sessions {
             supervise::release_closed(&self.deps, id.clone(), ended);
             return Err(closed(id));
         }
-        let steer_allowed =
-            operation.is_none_or(|operation| operation.as_str() == row.turn_operation);
+        let steer_allowed = msg.model.is_none()
+            && msg.reasoning_effort.is_none()
+            && msg.grant_scope.is_none()
+            && msg.accounting.is_none()
+            && msg.assignment.is_none()
+            && operation.is_none_or(|operation| operation.as_str() == row.turn_operation);
         if let Some(turn) =
             admit_steer(&self.deps, &mut tx, principal, &row, msg, steer_allowed).await?
         {
             tx.commit().await.map_err(unavailable)?;
             return Ok(turn);
         }
-        let turn = queue_turn(
+        let turn = queue_turn_with_overrides(
             &self.deps,
             &mut tx,
             principal,
@@ -1177,6 +1411,11 @@ impl Sessions {
             msg.trigger,
             &msg.files,
             msg.outcome.clone(),
+            msg.model.as_deref(),
+            msg.reasoning_effort.as_deref(),
+            msg.grant_scope.as_deref(),
+            msg.accounting.as_ref(),
+            msg.assignment.as_deref(),
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -1316,6 +1555,9 @@ impl Sessions {
             return Err(closed(id));
         }
         let ended = close_in(&mut tx, id, &row).await?;
+        daimyo_store::grant_state::mark_session_revoking(&mut tx, id)
+            .await
+            .map_err(unavailable)?;
         audit::append_in(
             &mut tx,
             &AuditRecord {
@@ -1334,8 +1576,110 @@ impl Sessions {
         .map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
+        let _ = fence_session_grants_for(&self.deps, id).await;
         supervise::release_closed(&self.deps, id.clone(), ended);
         Ok(view)
+    }
+
+    /// Reads the durable grant revocation and drain state of session `id` (§8.6).
+    pub async fn grant_state(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let (row, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let row = load_row(&mut conn, id).await?;
+            let caller = admission::caller_context(&mut conn, principal).await;
+            (row, caller)
+        };
+        authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller).await?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let mut state = daimyo_store::grant_state::get_session(&mut conn, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        if state.effective_grant_digest.is_none() {
+            state.effective_grant_digest =
+                resolve_session_effective_digest(&mut conn, &row, &state).await?;
+        }
+        Ok(session_grant_state_view(id, state))
+    }
+
+    /// Revokes session `id`'s grants durably and fences any running sidecar (§8.6).
+    pub async fn revoke_grants(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &crate::view::RevokeGrants,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, id).await?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        authorize_session(&self.deps, principal, Action::SessionClose, &row, &caller).await?;
+        let mut current = daimyo_store::grant_state::get_session(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        if current.effective_grant_digest.is_none() {
+            current.effective_grant_digest =
+                resolve_session_effective_digest(&mut tx, &row, &current).await?;
+        }
+        let Some(expected_epoch) = req.epoch else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("epoch is required on revoke-grants"));
+        };
+        let Some(expected_digest) = req.effective_digest.as_deref().filter(|d| !d.is_empty())
+        else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("effectiveDigest is required on revoke-grants"));
+        };
+        if expected_epoch != current.grant_epoch {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "grant epoch mismatch: expected {expected_epoch}, current {}",
+                    current.grant_epoch
+                ))
+                .with_extra("code", json!("grant_epoch_mismatch")));
+        }
+        if current.effective_grant_digest.as_deref() != Some(expected_digest) {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("effective grant digest mismatch")
+                .with_extra("code", json!("grant_digest_mismatch")));
+        }
+        if current.drain_state == daimyo_store::grant_state::GrantDrainState::Drained {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(session_grant_state_view(id, current));
+        }
+        let revoking = daimyo_store::grant_state::mark_session_revoking(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        audit::append_in(
+            &mut tx,
+            &AuditRecord {
+                org: row.org().map_err(row_unreadable)?,
+                principal: principal.sub(),
+                act: daimyo_authz::act_chain(principal),
+                action: "session::revoke_grants".to_owned(),
+                resource: format!("agents/{}/sessions/{id}", row.agent),
+                decision: audit::Decision::Allow,
+                policy_ids: Vec::new(),
+                request_id: None,
+                detail: json!({
+                    "session": id.to_string(),
+                    "epoch": revoking.grant_epoch,
+                }),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+
+        match fence_session_grants_for(&self.deps, id).await {
+            Ok(outcome) => Ok(session_grant_state_view(id, outcome.into_state())),
+            Err(_) => Ok(session_grant_state_view(id, revoking)),
+        }
     }
 
     /// Pins the session to the endpoint's current revision (§11a.1).
@@ -1411,6 +1755,19 @@ impl Sessions {
         sessions::set_runtime(&mut tx, id, runtime_class(&next))
             .await
             .map_err(unavailable)?;
+        if let Some(Some(next_bg_usd)) = shared_budget(&next.config_contents)
+            && let Ok(new_limit) = daimyo_types::budget::usd_f64_to_microusd(next_bg_usd)
+            && let Ok(Some((_, _, Some(bg_budget_id)))) =
+                daimyo_store::budgets::get_session_accounting(&mut tx, id).await
+        {
+            crate::budgets::raise_internal_budget_limit_in_tx(
+                &mut tx,
+                &org,
+                &bg_budget_id,
+                new_limit,
+            )
+            .await?;
+        }
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
@@ -1912,10 +2269,19 @@ async fn admit_steer(
             .and_then(|h| h.get("runtime"))
             .and_then(Value::as_str)
             != Some("molecule")
-        || idempotency::get(conn, org.as_str(), TASK_SCOPE, &msg.idempotency_key)
-            .await
-            .map_err(unavailable)?
-            .is_some()
+        || {
+            let sub = principal.sub();
+            let key_ref = idempotency::KeyRef {
+                org_id: org.as_str(),
+                scope: TASK_SCOPE,
+                principal: &sub,
+                key: &msg.idempotency_key,
+            };
+            idempotency::held_with_hash(conn, key_ref)
+                .await
+                .map_err(unavailable)?
+                .is_some()
+        }
     {
         return Ok(None);
     }
@@ -2020,6 +2386,7 @@ pub(crate) async fn admit_steer_for_swarm(
         trigger: TriggerKind::Api,
         files: Vec::new(),
         outcome: None,
+        ..Default::default()
     };
     admit_steer(deps, conn, principal, row, &msg, true).await
 }
@@ -2038,7 +2405,48 @@ async fn queue_turn(
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
-        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0,
+        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0, None,
+        None, None, None, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn queue_turn_with_overrides(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &sessions::SessionRow,
+    input: &Value,
+    interrupt: bool,
+    key: &str,
+    trigger: TriggerKind,
+    files: &[daimyo_types::files::FileInput],
+    outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
+    accounting: Option<&daimyo_types::budget::AccountingBinding>,
+    assignment: Option<&str>,
+) -> Result<TurnView, Problem> {
+    queue_turn_inner(
+        deps,
+        conn,
+        principal,
+        row,
+        input,
+        interrupt,
+        key,
+        trigger,
+        files,
+        outcome,
+        None,
+        0,
+        model,
+        reasoning_effort,
+        grant_scope,
+        accounting,
+        assignment,
     )
     .await
 }
@@ -2058,7 +2466,8 @@ pub(crate) async fn queue_turn_with_hop(
     swarm_hop: i32,
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
-        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, swarm_hop,
+        deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
+        swarm_hop, None, None, None, None, None,
     )
     .await
 }
@@ -2077,6 +2486,11 @@ async fn queue_turn_inner(
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
     preadmitted: Option<Option<TaskId>>,
     swarm_hop: i32,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
+    accounting: Option<&daimyo_types::budget::AccountingBinding>,
+    assignment: Option<&str>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -2084,20 +2498,62 @@ async fn queue_turn_inner(
     let operation = parse::<OperationName>("operation", &row.turn_operation)?;
     let session = row.session_id().map_err(row_unreadable)?;
 
-    if let Some(existing) = idempotency::get(conn, org.as_str(), TASK_SCOPE, key)
+    if let Some(acct) = accounting {
+        acct.validate()
+            .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+        if let Some(payer) = &acct.budget_org
+            && payer != &org
+        {
+            return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                "cross-org budget binding ({payer} != {org}) is not configured"
+            )));
+        }
+    }
+
+    let sub = principal.sub();
+    let turn_hash = turn_request_hash(
+        &session,
+        input,
+        interrupt,
+        trigger,
+        files,
+        outcome.as_ref(),
+        model,
+        reasoning_effort,
+        grant_scope,
+        accounting,
+        assignment,
+    );
+    let turn_key_ref = idempotency::KeyRef {
+        org_id: org.as_str(),
+        scope: TASK_SCOPE,
+        principal: &sub,
+        key,
+    };
+
+    if let Some((existing, held_hash)) = idempotency::held_with_hash(conn, turn_key_ref)
         .await
         .map_err(unavailable)?
     {
+        let hash_mismatch = held_hash.as_deref().is_some_and(|h| h != turn_hash)
+            || (held_hash.is_none() && grant_scope.is_some());
+        if hash_mismatch {
+            return Err(admission::idempotency_conflict_problem());
+        }
         let task = parse::<TaskId>("task", &existing)?;
-        let view =
-            TaskView::from_row(&admission::load_row(conn, &task).await?).map_err(row_unreadable)?;
+        let task_row = admission::load_row(conn, &task).await?;
+        let turn_num = task_row
+            .turn
+            .and_then(|t| u32::try_from(t).ok())
+            .unwrap_or(1);
+        let view = TaskView::from_row(&task_row).map_err(row_unreadable)?;
         let current = sessions::get(conn, &session)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found(&session))?;
         return Ok(TurnView {
             session: SessionView::from_row(&current)?,
-            turn: current.next_turn.saturating_sub(1).max(1) as u32,
+            turn: turn_num,
             task: view,
             steer: None,
         });
@@ -2119,6 +2575,31 @@ async fn queue_turn_inner(
     let compiled = load_revision(conn, &org, &agent, &revision).await?;
     let operation_spec = require_operation(&compiled, &operation, &revision)?;
     validate_turn_input(input, trigger, &operation_spec.input_schema, &operation)?;
+    admission::validate_harness_overrides(&compiled, model, reasoning_effort)?;
+    let session_grant_state = daimyo_store::grant_state::get_session(conn, &session)
+        .await
+        .map_err(unavailable)?;
+    let session_ceiling = session_grant_state
+        .as_ref()
+        .and_then(|s| s.effective_grants.as_deref())
+        .unwrap_or(compiled.grants.as_slice());
+    let turn_effective_grants = match grant_scope {
+        Some(scope) => {
+            let narrowed = daimyo_types::grant_scope::narrow_grants(session_ceiling, scope)
+                .map_err(|detail| {
+                    Problem::new(ProblemKind::PolicyDenied)
+                        .with_detail(detail)
+                        .with_extra("code", json!("grant_scope_denied"))
+                })?;
+            Some(narrowed)
+        }
+        None => session_grant_state.and_then(|s| s.effective_grants),
+    };
+    let turn_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
+        turn_effective_grants
+            .as_deref()
+            .unwrap_or(compiled.grants.as_slice()),
+    );
 
     // Replaying an existing task costs nothing. Check new turns (including
     // job deliveries) before warming a cold session or reserving swarm spend.
@@ -2157,11 +2638,92 @@ async fn queue_turn_inner(
     // admission: an unreadable or missing object queues no turn (§11c.2).
     crate::files::check_inputs(conn, deps, principal, &org, files).await?;
 
-    // Swarm turns lock the single swarms row and reserve tail-safe spend (SPEC-0005 §5.5).
-    let swarm_reservation = crate::swarm::reserve_turn_budget(conn, &row).await?;
-
     let deadline = row.expires_at;
     let task = TaskId::generate();
+
+    // Claim the principal's idempotency key BEFORE reserving spend on any swarm
+    // or Budget hierarchy so a concurrent identical retry that loses the race
+    // never inserts orphaned `budget_reservation_legs` rows (§8.3, 1.3).
+    match idempotency::claim(conn, turn_key_ref, task.as_str(), &turn_hash)
+        .await
+        .map_err(unavailable)?
+    {
+        idempotency::Claim::Owned => {}
+        idempotency::Claim::Held {
+            resource_id,
+            request_hash: held,
+        } => {
+            if held.as_deref().is_some_and(|h| h != turn_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            let existing = parse::<TaskId>("task", &resource_id)?;
+            let task_row = admission::load_row(conn, &existing).await?;
+            let turn_num = task_row
+                .turn
+                .and_then(|t| u32::try_from(t).ok())
+                .unwrap_or(1);
+            let view = TaskView::from_row(&task_row).map_err(row_unreadable)?;
+            let current = sessions::get(conn, &session)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| not_found(&session))?;
+            return Ok(TurnView {
+                session: SessionView::from_row(&current)?,
+                turn: turn_num,
+                task: view,
+                steer: None,
+            });
+        }
+    }
+
+    // Swarm turns lock the swarm & its backing Budget hierarchy and reserve tail-safe spend.
+    let swarm_reservation = crate::swarm::reserve_turn_budget(conn, &row, &task).await?;
+
+    // Resolve effective turn accounting: a session's budget_id and label are
+    // fixed for its lifetime (§8.3); a turn may supply its own operation and
+    // must match the session's budget_id / label when already bound.
+    let session_acct = daimyo_store::budgets::get_session_accounting(conn, &session)
+        .await
+        .map_err(unavailable)?;
+    let (sess_budget_id, sess_label) = session_acct.map(|(b, l, _)| (b, l)).unwrap_or((None, None));
+    let effective_budget_id = match (&sess_budget_id, accounting.map(|a| &a.budget_id)) {
+        (Some(sb), Some(tb)) if sb != tb => {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "turn accounting.budgetId ({tb}) does not match session budgetId ({sb})"
+            )));
+        }
+        (Some(sb), _) => Some(sb.clone()),
+        (None, Some(tb)) => Some(tb.clone()),
+        (None, None) => None,
+    };
+    let effective_label = match (&sess_label, accounting.and_then(|a| a.label.as_ref())) {
+        (Some(sl), Some(tl)) if sl != tl => {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "turn accounting.label ({tl}) does not match session label ({sl})"
+            )));
+        }
+        (Some(sl), _) => Some(sl.clone()),
+        (None, Some(tl)) => Some(tl.clone()),
+        (None, None) => None,
+    };
+    let effective_operation = accounting.and_then(|a| a.operation.clone());
+
+    // Reserve spend on the named Budget hierarchy when this turn is paid and
+    // not already reserved via the swarm's backing budget (§8.3–8.4).
+    if swarm_reservation.is_none()
+        && let Some(budget_id) = &effective_budget_id
+    {
+        let grants_slice = turn_effective_grants
+            .as_deref()
+            .unwrap_or(compiled.grants.as_slice());
+        if let Some(mg) = grants_slice.iter().find_map(|g| g.model.as_ref()) {
+            let desired_cap = row
+                .swarm_turn_budget_usd
+                .or(mg.budget_usd)
+                .and_then(|u| daimyo_types::budget::usd_f64_to_microusd(u).ok());
+            crate::budgets::reserve_for_task(conn, &org, budget_id, &task, desired_cap).await?;
+        }
+    }
     tasks::insert(
         conn,
         &tasks::NewTask {
@@ -2188,8 +2750,8 @@ async fn queue_turn_inner(
             turn: None,
             parent_turn: None,
             background_call: false,
-            model: None,
-            reasoning_effort: None,
+            model: model.map(str::to_owned),
+            reasoning_effort: compiled.effective_reasoning_effort(&operation, reasoning_effort),
         },
     )
     .await
@@ -2197,6 +2759,26 @@ async fn queue_turn_inner(
     tasks::set_runtime(conn, &task, runtime_class(&compiled))
         .await
         .map_err(unavailable)?;
+    daimyo_store::grant_state::set_task_grants(
+        conn,
+        &task,
+        turn_effective_grants.as_deref(),
+        &turn_grant_digest,
+    )
+    .await
+    .map_err(unavailable)?;
+    if effective_budget_id.is_some() || assignment.is_some() {
+        daimyo_store::budgets::set_task_accounting(
+            conn,
+            &task,
+            effective_budget_id.as_deref(),
+            effective_label.as_deref(),
+            effective_operation.as_deref(),
+            assignment,
+        )
+        .await
+        .map_err(unavailable)?;
+    }
     if let Some((swarm_id, reserved_usd)) = swarm_reservation {
         tasks::set_swarm_turn(conn, &task, &swarm_id, reserved_usd, swarm_hop)
             .await
@@ -2207,9 +2789,6 @@ async fn queue_turn_inner(
             .await
             .map_err(unavailable)?;
     }
-    idempotency::insert(conn, org.as_str(), TASK_SCOPE, key, task.as_str())
-        .await
-        .map_err(unavailable)?;
     let turn = sessions::bump_next_turn(conn, &session)
         .await
         .map_err(unavailable)?
@@ -2759,6 +3338,25 @@ async fn load_view(conn: &mut PgConnection, id: &SessionId) -> Result<SessionVie
     view.background_jobs = jobs::capability(&compiled);
     view.steer = steer_capability(&compiled, &row);
     view.job_counts = jobs::counts(conn, id).await;
+    if let Some(grant_state) = daimyo_store::grant_state::get_session(conn, id)
+        .await
+        .map_err(unavailable)?
+    {
+        view.effective_grant_digest = grant_state.effective_grant_digest;
+        view.grant_epoch = Some(grant_state.grant_epoch);
+    }
+    if let Some((Some(budget_id), label, _)) =
+        daimyo_store::budgets::get_session_accounting(conn, id)
+            .await
+            .map_err(unavailable)?
+    {
+        view.accounting = Some(daimyo_types::budget::AccountingBinding {
+            budget_id,
+            budget_org: None,
+            label,
+            operation: None,
+        });
+    }
     Ok(view)
 }
 
@@ -2840,6 +3438,47 @@ async fn authorize_session(
     Ok(view)
 }
 
+async fn resolve_session_effective_digest(
+    conn: &mut PgConnection,
+    row: &sessions::SessionRow,
+    state: &daimyo_store::grant_state::WorkloadGrantState,
+) -> Result<Option<String>, Problem> {
+    if let Some(digest) = &state.effective_grant_digest {
+        return Ok(Some(digest.clone()));
+    }
+    if let Some(grants) = &state.effective_grants {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            grants,
+        )));
+    }
+    if let Ok(org) = row.org()
+        && let Ok(agent) = AgentName::new(&row.agent)
+        && let Ok(rev) = RevisionId::new(&row.revision)
+        && let Ok(compiled) = load_revision(conn, &org, &agent, &rev).await
+    {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            &compiled.grants,
+        )));
+    }
+    Ok(Some(daimyo_types::grant_scope::effective_grant_digest(&[])))
+}
+
+fn session_grant_state_view(
+    id: &SessionId,
+    state: daimyo_store::grant_state::WorkloadGrantState,
+) -> crate::view::GrantStateView {
+    crate::view::GrantStateView {
+        workload_kind: "session".to_owned(),
+        workload_id: id.to_string(),
+        epoch: state.grant_epoch,
+        revoked_epoch: state.grant_revoked_epoch,
+        effective_digest: state.effective_grant_digest,
+        state: state.drain_state,
+        revoked_at: state.revoked_at,
+        drained_at: state.drained_at,
+    }
+}
+
 /// Evaluates and audits one Cedar request against the principal's org.
 async fn authorize(
     deps: &EngineDeps,
@@ -2910,6 +3549,112 @@ where
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("stored {what} {value:?} is invalid: {err}"))
     })
+}
+
+/// Executes broker credential revocation and live pod grant fencing for a
+/// revoking session without holding any DB connection or advisory lock across
+/// backend I/O (R3 G2). Called both inline from `Sessions::revoke_grants` and
+/// from the background reconciler for any session still in `revoking` (R3 G2 New 2).
+pub(crate) async fn fence_session_grants_for(
+    deps: &EngineDeps,
+    id: &SessionId,
+) -> Result<crate::admission::FenceOutcome, ()> {
+    let workload = daimyo_types::workload::Workload::Session(id.clone());
+    let (fresh_row, retiring_handle) = {
+        let mut tx = deps.store.engine_tx().await.map_err(|_| ())?;
+        let _ = daimyo_store::grant_state::get_session_for_update(&mut tx, id)
+            .await
+            .map_err(|_| ())?;
+        let row = sessions::get(&mut tx, id)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let retiring = sessions::retiring_pod(&mut tx, id).await.ok().flatten();
+        tx.commit().await.map_err(|_| ())?;
+        (row, retiring)
+    };
+    if let Ok(mut conn) = deps.store.engine_conn().await {
+        let _ = deps.broker.revoke_except_models(&mut conn, &workload).await;
+    }
+    let mut legacy_installed = false;
+    let drained = if let Some(raw_handle) = fresh_row.pod_handle.clone().or(retiring_handle) {
+        let handle = daimyo_launcher::Handle(raw_handle);
+        let empty = daimyo_types::grants::GrantsFile::revoked(workload);
+        match deps.backend.replace_grants(&handle, &empty).await {
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
+            Err(daimyo_launcher::LaunchError::LegacyRevocationNotDrained) => {
+                if (fresh_row.state.is_terminal() || fresh_row.state == SessionState::Cold)
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    let window_elapsed = match deps.store.engine_conn().await {
+                        Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|gs| gs.revoked_at)
+                            .is_some_and(|at| Utc::now() - at >= chrono::Duration::seconds(60)),
+                        Err(_) => false,
+                    };
+                    if !window_elapsed {
+                        legacy_installed = true;
+                        tracing::info!(
+                            %id,
+                            "legacy sidecar revoked without --wait-drain; staying revoking until pod teardown or push drain window"
+                        );
+                    }
+                    window_elapsed
+                }
+            }
+            Err(error) => {
+                if (fresh_row.state.is_terminal() || fresh_row.state == SessionState::Cold)
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    tracing::warn!(%id, %error, "live session grant fence did not confirm drain yet");
+                    false
+                }
+            }
+        }
+    } else if fresh_row.state.is_terminal() {
+        true
+    } else {
+        // If the session is `Hot` without a recorded handle yet, or `Cold`
+        // with a LIVE (unexpired) supervisor lease (waking), never claim
+        // `drained` prematurely (1.4). A `Cold` session whose lease has
+        // already expired (crashed replica) CAN drain cleanly (R2 §2.3).
+        let has_live_lease = fresh_row.lease_owner.is_some()
+            && fresh_row
+                .lease_expires_at
+                .is_some_and(|exp| exp > Utc::now());
+        fresh_row.state == SessionState::Cold && !has_live_lease
+    };
+    let mut conn = deps.store.engine_conn().await.map_err(|_| ())?;
+    if drained {
+        let state = daimyo_store::grant_state::mark_session_drained(&mut conn, id)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        Ok(crate::admission::FenceOutcome::Drained(state))
+    } else {
+        let state = daimyo_store::grant_state::get_session(&mut conn, id)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        if legacy_installed {
+            Ok(crate::admission::FenceOutcome::LegacyInstalled(state))
+        } else {
+            Ok(crate::admission::FenceOutcome::Pending(state))
+        }
+    }
 }
 
 fn unavailable(err: impl std::fmt::Display) -> Problem {
@@ -2998,6 +3743,88 @@ pub(crate) async fn resolve_session_owner(
     Err(Problem::new(ProblemKind::InvalidInput).with_detail(
         "workload principal has no owning user or service at the top of its call chain",
     ))
+}
+
+/// Canonical semantic hash for session creation idempotency (§8.3).
+fn session_request_hash(req: &CreateSession, endpoint: &str, first: Option<&Value>) -> String {
+    let mut shape = json!({
+        "project": req.project.as_str(),
+        "agent": req.agent.as_str(),
+        "operation": req.operation.as_str(),
+        "endpoint": endpoint,
+        "idleTtl": req.idle_ttl.map(|d| d.as_secs()),
+        "maxLifetime": req.max_lifetime.map(|d| d.as_secs()),
+        "message": first,
+        "key": req.key,
+        "onClosed": req.on_closed,
+        "trigger": req.trigger,
+        "outcome": &req.outcome,
+    });
+    if !req.memory.is_empty() {
+        shape["memory"] = json!(&req.memory);
+    }
+    if let Some(expected) = &req.expected_revision {
+        shape["expectedRevision"] = json!(expected.as_str());
+    }
+    if let Some(scope) = &req.grant_scope {
+        shape["grantScope"] = json!(scope);
+    }
+    if let Some(acct) = &req.accounting {
+        shape["accounting"] = json!(acct);
+    }
+    idempotency::request_hash(&shape)
+}
+
+/// Canonical semantic hash for session turn idempotency (§8.3).
+#[allow(clippy::too_many_arguments)]
+fn turn_request_hash(
+    session: &SessionId,
+    input: &Value,
+    interrupt: bool,
+    trigger: TriggerKind,
+    files: &[daimyo_types::files::FileInput],
+    outcome: Option<&daimyo_types::outcome::ResolvedOutcome>,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+    grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
+    accounting: Option<&daimyo_types::budget::AccountingBinding>,
+    assignment: Option<&str>,
+) -> String {
+    let mut shape = json!({
+        "session": session.as_str(),
+        "input": input,
+        "interrupt": interrupt,
+        "trigger": trigger,
+        "outcome": outcome,
+    });
+    if !files.is_empty() {
+        shape["files"] = json!(files);
+    }
+    if let Some(model) = model {
+        shape["model"] = json!(model);
+    }
+    if let Some(effort) = reasoning_effort {
+        shape["reasoningEffort"] = json!(effort);
+    }
+    if let Some(scope) = grant_scope {
+        shape["grantScope"] = json!(scope);
+    }
+    if let Some(acct) = accounting {
+        shape["accounting"] = json!(acct);
+    }
+    if let Some(assign) = assignment {
+        shape["assignment"] = json!(assign);
+    }
+    idempotency::request_hash(&shape)
+}
+
+/// Extracts `harness.backgroundJobs.budgetUsd` when background jobs are enabled.
+fn background_jobs_budget_usd(config_contents: &Value) -> Option<f64> {
+    let config = config_contents.pointer("/harness/backgroundJobs")?;
+    (config.get("enabled").and_then(Value::as_bool) == Some(true))
+        .then(|| config.get("budgetUsd").and_then(Value::as_f64))
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// Starts the session supervisor until `shutdown` (§11a, X3).

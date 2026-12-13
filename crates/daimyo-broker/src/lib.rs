@@ -20,6 +20,6 @@ pub use broker::{Broker, BrokerConfig, MintContext, MintedSet, S3Upstream, sessi
 pub use daimyo_types::grants::SecretString;
 pub use error::{BrokerError, Result};
 pub use kubernetes::KubernetesTokens;
-pub use model::{Embedder, LiteLlm, ModelKeyRequest, ModelKeys, SharedUserBudget};
+pub use model::{Embedder, LiteLlm, ModelKeyRequest, ModelKeys, SharedUserBudget, SharedUserInfo};
 pub use secrets::{OpenBaoKv, SecretStore, StaticSecrets};
 pub use sweep::{DEFAULT_SWEEP_INTERVAL, FinishTasks, SweepReport, SweepTick};

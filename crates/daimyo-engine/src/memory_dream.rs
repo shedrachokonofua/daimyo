@@ -274,6 +274,7 @@ async fn start_kind(
                 parent_tool_call_id: None,
                 model: None,
                 reasoning_effort: None,
+                ..Default::default()
             },
         )
         .await;
@@ -1135,6 +1136,7 @@ async fn start_check(
                 parent_tool_call_id: None,
                 model: None,
                 reasoning_effort: None,
+                ..Default::default()
             },
         )
         .await?;

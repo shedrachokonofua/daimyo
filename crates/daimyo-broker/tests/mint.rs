@@ -128,6 +128,7 @@ fn context() -> MintContext {
         model_fallbacks: Default::default(),
         swarm: None,
         model_budget_cap_usd: None,
+        shared_user: None,
     }
 }
 
@@ -158,6 +159,9 @@ fn git_grant() -> GrantSpec {
         git: Some(GitGrant {
             repo: "seven30/plan-artifacts".into(),
             access: GitAccess::Write,
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
         }),
         http: None,
         mcp: None,
@@ -450,6 +454,7 @@ async fn mint_sends_budget_duration_models_and_metadata_and_always_adds_the_api_
             repo,
             access,
             token,
+            ..
         } => {
             assert_eq!(name, "plan-artifacts");
             assert_eq!(upstream.as_str(), "https://gitlab.default.shdr.ch/");
@@ -558,6 +563,9 @@ async fn mint_rejects_a_grant_that_sets_two_kinds() {
     grant.git = Some(GitGrant {
         repo: "seven30/plan-artifacts".into(),
         access: GitAccess::Read,
+        refs: None,
+        expected_old_sha: None,
+        fast_forward_only: false,
     });
 
     let err = fix

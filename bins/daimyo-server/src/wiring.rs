@@ -989,6 +989,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                     parent_tool_call_id: None,
                     model: req.model,
                     reasoning_effort: req.reasoning_effort,
+                    ..Default::default()
                 },
                 &declared,
             )
@@ -1141,6 +1142,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             project: req.project,
             ttl: req.ttl,
             budget_usd: req.budget_usd,
+            accounting: None,
             member_turn_budget_usd: req.member_turn_budget_usd,
             max_hops: req.max_hops,
             max_members: req.max_members,

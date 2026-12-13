@@ -1491,6 +1491,7 @@ async fn agent_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Pr
         revisions,
         endpoints,
         operations,
+        compiled_revision_hash: None,
     })
     .map_err(|err| crate::state::unavailable(format!("invalid agent view: {err}")))
 }
@@ -1549,6 +1550,7 @@ async fn task_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOut
         parent_tool_call_id: None,
         model: args.model,
         reasoning_effort: args.reasoning_effort,
+        ..Default::default()
     };
     let view = state.admission().create_task(principal, &request).await?;
     if supports_tasks {
@@ -1694,6 +1696,7 @@ async fn session_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Valu
                 on_closed: args
                     .on_closed
                     .unwrap_or(daimyo_types::session::SessionClosedPolicy::Recreate),
+                ..Default::default()
             },
         )
         .await?;
@@ -1755,6 +1758,7 @@ async fn session_send(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<ToolOu
                 trigger: daimyo_types::task::TriggerKind::Mcp,
                 files: args.files,
                 outcome,
+                ..Default::default()
             },
         )
         .await?;
@@ -2040,6 +2044,7 @@ async fn swarm_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         on_closed: args
             .on_closed
             .unwrap_or(daimyo_types::session::SessionClosedPolicy::Recreate),
+        accounting: None,
     };
     let view = state.swarms().create(principal, &req).await?;
     Ok(serde_json::to_value(crate::routes::swarms::swarm_doc(&view)).unwrap_or(Value::Null))

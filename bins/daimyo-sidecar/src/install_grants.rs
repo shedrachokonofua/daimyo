@@ -43,8 +43,11 @@ const MAX_GRANTS_BYTES: u64 = 1024 * 1024;
 /// File name of the install lock inside the live directory.
 pub const LOCK_FILE_NAME: &str = "install.lock";
 
-/// The only flag `install-grants` accepts.
+/// The expected-hash flag `install-grants` requires.
 const EXPECTED_FLAG: &str = "--expected-sha256";
+/// Optional flag telling `install-grants` to wait for the live sidecar proxy
+/// to observe the installed grants and drain in-flight Git writes.
+const WAIT_DRAIN_FLAG: &str = "--wait-drain";
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -99,7 +102,7 @@ fn effective_bytes(mounted: &Path, live: &Path) -> Result<Vec<u8>, Error> {
 /// the mounted Secret file, the current bytes no longer match the expected
 /// hash, or the file cannot be written. Nothing is written on refusal.
 pub async fn install_grants_command(args: &[String]) -> Result<(), Error> {
-    let expected = parse_args(args)?;
+    let (expected, wait_drain) = parse_args(args)?;
     let mut bytes = Vec::new();
     std::io::stdin()
         .lock()
@@ -114,16 +117,60 @@ pub async fn install_grants_command(args: &[String]) -> Result<(), Error> {
     }
     let mounted = crate::config::grants_path(None);
     install(&bytes, &expected, &mounted, &live_dir())?;
-    tracing::info!(live = %live_dir().display(), "installed renewed grants");
+    if wait_drain {
+        let installed_sha = sha256_hex(&bytes);
+        wait_for_drain(&installed_sha).await?;
+    }
+    tracing::info!(live = %live_dir().display(), wait_drain, "installed renewed grants");
     Ok(())
 }
 
-/// The expected hash from `--expected-sha256 <hex>`, lowercased.
-fn parse_args(args: &[String]) -> Result<String, Error> {
-    let [flag, value] = args else {
-        return Err(Error::InstallGrants(format!(
-            "usage: install-grants {EXPECTED_FLAG} <sha256 hex>; the grants file is read from stdin"
-        )));
+/// Polls the local sidecar's `/drain-status` endpoint until it reports the
+/// newly installed grants SHA-256 and zero in-flight Git writes.
+async fn wait_for_drain(installed_sha: &str) -> Result<(), Error> {
+    let url = format!(
+        "http://127.0.0.1:{}/drain-status",
+        daimyo_types::contract::ports::READINESS
+    );
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .map_err(|e| Error::InstallGrants(format!("building drain-status client: {e}")))?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Ok(resp) = client.get(&url).send().await
+            && resp.status().is_success()
+            && let Ok(body) = resp.json::<serde_json::Value>().await
+        {
+            let sha_ok = body.get("grantsSha256").and_then(|v| v.as_str()) == Some(installed_sha);
+            let drained = body
+                .get("inFlightGitWrites")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|n| n == 0);
+            if sha_ok && drained {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::InstallGrants(
+                "sidecar did not confirm grant drain before timeout".to_owned(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// The expected hash from `--expected-sha256 <hex>` (lowercased) and optional `--wait-drain`.
+fn parse_args(args: &[String]) -> Result<(String, bool), Error> {
+    let (flag, value, wait_drain) = match args {
+        [flag, value] => (flag, value, false),
+        [flag, value, third] if third == WAIT_DRAIN_FLAG => (flag, value, true),
+        [first, flag, value] if first == WAIT_DRAIN_FLAG => (flag, value, true),
+        _ => {
+            return Err(Error::InstallGrants(format!(
+                "usage: install-grants {EXPECTED_FLAG} <sha256 hex> [{WAIT_DRAIN_FLAG}]; the grants file is read from stdin"
+            )));
+        }
     };
     if flag != EXPECTED_FLAG {
         return Err(Error::InstallGrants(format!("unexpected argument {flag}")));
@@ -133,7 +180,7 @@ fn parse_args(args: &[String]) -> Result<String, Error> {
             "{EXPECTED_FLAG} takes 64 hex digits"
         )));
     }
-    Ok(value.to_ascii_lowercase())
+    Ok((value.to_ascii_lowercase(), wait_drain))
 }
 
 /// Validates `bytes` as a grants file and installs it as
@@ -190,6 +237,14 @@ pub fn install(
     if sha256_hex(&current) != expected_sha256 {
         return Err(Error::InstallGrants(
             "the pod's grants changed since they were read; nothing was installed".to_owned(),
+        ));
+    }
+    if let Ok(current_grants) = parse(&current, "the current grants file")
+        && current_grants.revoked
+        && !grants.revoked
+    {
+        return Err(Error::InstallGrants(
+            "refusing to overwrite revoked grants with non-revoked grants".to_owned(),
         ));
     }
     let temp = live_dir.join(format!(".{GRANTS_FILE_NAME}.{}.tmp", std::process::id()));
@@ -641,11 +696,15 @@ mod tests {
         let args = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
         assert_eq!(
             parse_args(&args(&["--expected-sha256", &hash])).unwrap(),
-            hash
+            (hash.clone(), false)
         );
         assert_eq!(
             parse_args(&args(&["--expected-sha256", &hash.to_uppercase()])).unwrap(),
-            hash
+            (hash.clone(), false)
+        );
+        assert_eq!(
+            parse_args(&args(&["--expected-sha256", &hash, "--wait-drain"])).unwrap(),
+            (hash.clone(), true)
         );
         for bad in [
             args(&[]),

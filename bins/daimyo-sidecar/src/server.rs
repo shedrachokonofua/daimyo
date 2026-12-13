@@ -118,6 +118,8 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
         }
     }
     let readiness_flag = Arc::clone(&ready);
+    let readiness_grants = Arc::clone(&grants);
+    let readiness_client = client.clone();
     let drain = drain_rx.clone();
 
     let readiness_shutdown = shutdown.clone();
@@ -131,6 +133,8 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
             Some(serving_tx),
             move |stream| {
                 let ready = Arc::clone(&readiness_flag);
+                let grants = Arc::clone(&readiness_grants);
+                let client = readiness_client.clone();
                 let journal = journal.clone();
                 let memory = memory.clone();
                 builder
@@ -139,6 +143,8 @@ pub async fn serve(config: SidecarConfig, shutdown: CancellationToken) -> Result
                         service_fn(move |request| {
                             readiness_response(
                                 Arc::clone(&ready),
+                                Arc::clone(&grants),
+                                client.clone(),
                                 journal.clone(),
                                 memory.clone(),
                                 request,
@@ -408,11 +414,17 @@ async fn proxy_request(
     let current = grants.current();
     let listener = refreshed(&listener, &grants, &current);
     let state = policy.current(&grants);
-    Ok(
-        proxy::dispatch(&listener, &current, &client, state, journal, request)
-            .instrument(span)
-            .await,
+    Ok(proxy::dispatch(
+        &listener,
+        &current,
+        Some(&grants),
+        &client,
+        state,
+        journal,
+        request,
     )
+    .instrument(span)
+    .await)
 }
 
 /// A listener whose routes match the `current` grants from disk.
@@ -429,7 +441,16 @@ fn refreshed(listener: &Listener, grants: &GrantsWatch, current: &GrantsFile) ->
             .listeners()
             .into_iter()
             .find(|planned| planned.bind == listener.bind)
-            .unwrap_or_else(|| listener.clone()),
+            .unwrap_or_else(|| {
+                if current.revoked {
+                    Listener {
+                        bind: listener.bind,
+                        routes: Vec::new(),
+                    }
+                } else {
+                    listener.clone()
+                }
+            }),
         Err(error) => {
             tracing::warn!(%error, "reloaded grants did not build routes; keeping the previous listener");
             listener.clone()
@@ -440,6 +461,8 @@ fn refreshed(listener: &Listener, grants: &GrantsWatch, current: &GrantsFile) ->
 /// Answers one readiness probe: 200 on `/readyz` once bound, 503 before, 404 otherwise.
 async fn readiness_response(
     ready: Arc<AtomicBool>,
+    grants: Arc<GrantsWatch>,
+    client: Clients,
     journal: Option<JournalHandle>,
     memory: Option<memory::MemoryHandle>,
     request: Request<Incoming>,
@@ -457,9 +480,28 @@ async fn readiness_response(
     if request.uri().path() == "/memory/sync" && request.method() == Method::POST {
         return Ok(memory::serve_sync(memory.as_ref()).await);
     }
+    if request.uri().path() == "/drain-status" && request.method() == Method::GET {
+        let sha256 = grants.current_sha256();
+        let in_flight = client.in_flight_git_writes();
+        let payload = serde_json::json!({
+            "grantsSha256": sha256,
+            "inFlightGitWrites": in_flight,
+            "scopedGitWrites": true,
+        });
+        let body = serde_json::to_vec(&payload).unwrap_or_default();
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .expect("drain-status response is valid"));
+    }
     let response = if request.uri().path() == "/readyz" {
         if ready.load(Ordering::Acquire) {
-            Response::new(Full::new(Bytes::from_static(b"ok")))
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("x-daimyo-sidecar-capabilities", "scoped-git-writes")
+                .body(Full::new(Bytes::from_static(b"ok")))
+                .expect("readyz response is valid")
         } else {
             text(StatusCode::SERVICE_UNAVAILABLE, "not ready")
         }

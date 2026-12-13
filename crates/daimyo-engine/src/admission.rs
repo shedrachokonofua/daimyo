@@ -32,7 +32,7 @@ use tracing::warn;
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
 use crate::machine::{TaskInput, next_state};
-use crate::view::{CreateTask, ListTasks, Page, TaskView};
+use crate::view::{AdmissionLookupView, CreateTask, ListTasks, Page, TaskView};
 
 /// Scope of the idempotency keys admission records (§8.2).
 pub(crate) const IDEMPOTENCY_SCOPE: &str = "tasks";
@@ -144,6 +144,15 @@ impl Admission {
         self.create_task_inner(principal, req, false, &[]).await
     }
 
+    /// Admits a durable model-free command task (`POST .../command-tasks`, §8.6).
+    pub async fn create_command_task(
+        &self,
+        principal: &Principal,
+        req: &crate::command_task::CreateCommandTask,
+    ) -> Result<TaskView, Problem> {
+        crate::command_task::create_command_task(&self.deps, principal, req).await
+    }
+
     async fn create_task_inner(
         &self,
         principal: &Principal,
@@ -171,6 +180,67 @@ impl Admission {
             }
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        // Early idempotency replay: check the principal's key before resolving
+        // a moving endpoint or checking `expectedRevision`, so a retry of an
+        // already-admitted request returns the original task even after the
+        // endpoint has moved, and a changed body fails immediately (§8.3).
+        let sub = principal.sub();
+        let early_key = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: IDEMPOTENCY_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
+        let hash = request_hash(req, endpoint);
+        let legacy_no_files_hash = (!req.files.is_empty() && req.accounting.is_none())
+            .then(|| request_hash_without_files(req, endpoint));
+        if let Some((resource_id, held_hash)) = idempotency::held_with_hash(&mut tx, early_key)
+            .await
+            .map_err(unavailable)?
+        {
+            let existing = parse_task_id(&resource_id)?;
+            let mut hash_mismatch = held_hash.as_deref().is_some_and(|h| h != hash)
+                || (held_hash.is_none()
+                    && (req.expected_revision.is_some()
+                        || req.grant_scope.is_some()
+                        || req.accounting.is_some()));
+            if hash_mismatch
+                && let Some(ref legacy) = legacy_no_files_hash
+                && held_hash.as_deref() == Some(legacy.as_str())
+                && let Ok(row) = load_row(&mut tx, &existing).await
+                && row.files == serde_json::to_value(&req.files).unwrap_or_default()
+            {
+                hash_mismatch = false;
+            }
+            if hash_mismatch {
+                return Err(idempotency_conflict_problem());
+            }
+            let caller = caller_context(&mut tx, principal).await;
+            let decision = authorize(
+                &self.deps,
+                principal,
+                Action::AgentInvoke,
+                Resource::Operation {
+                    org: req.org.clone(),
+                    project: req.project.clone(),
+                    agent: req.agent.clone(),
+                    operation: req.operation.clone(),
+                },
+                &caller,
+                req.request_id.as_deref(),
+            )
+            .await?;
+            if !decision.allowed {
+                return Err(denied_invocation(
+                    principal,
+                    &caller,
+                    &req.agent,
+                    &req.operation,
+                    decision,
+                ));
+            }
+            return load_view(&mut tx, &existing).await;
+        }
         // The task's `created_at` is this transaction's start (`now()`), so the
         // deadline counts from here too: a slow admission must not stretch the
         // recorded deadline (its timeout message names `deadline - created_at`).
@@ -214,6 +284,29 @@ impl Admission {
             Err(ResolveError::Store(err)) => return Err(unavailable(err)),
         };
         let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        if let Some(expected) = &req.expected_revision
+            && *expected != revision
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "endpoint {endpoint:?} resolved to revision {revision}, expected {expected}"
+                ))
+                .with_extra("code", json!("revision_changed"))
+                .with_extra("expectedRevision", json!(expected.as_str()))
+                .with_extra("actualRevision", json!(revision.as_str())));
+        }
+        let narrowed_grants = match &req.grant_scope {
+            Some(scope) => {
+                let narrowed = daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+                    .map_err(|detail| {
+                        Problem::new(ProblemKind::PolicyDenied)
+                            .with_detail(detail)
+                            .with_extra("code", json!("grant_scope_denied"))
+                    })?;
+                Some(narrowed)
+            }
+            None => None,
+        };
         let operation = compiled
             .operations
             .iter()
@@ -311,6 +404,21 @@ impl Admission {
         // and model grants — never silently ignored.
         validate_task_overrides(&compiled, req)?;
 
+        // 3b2. Accounting binding validation (§8.3): validate opaque tags and
+        // reject cross-org overrides unless matching execution org.
+        if let Some(acct) = &req.accounting {
+            acct.validate()
+                .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+            if let Some(payer) = &acct.budget_org
+                && payer != &req.org
+            {
+                return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                    "cross-org budget binding ({payer} != {}) is not configured",
+                    req.org
+                )));
+            }
+        }
+
         // 3c. File inputs (§11c.2): at most 32 entries, each naming one
         // readable object or prefix and a path that cannot escape
         // /workspace/inputs. A key the caller may not read, or that does not
@@ -340,14 +448,12 @@ impl Admission {
         // claim and is answered with this task; a key already bound to another
         // request is refused rather than answered with an unrelated task.
         let task = TaskId::generate();
-        let sub = principal.sub();
         let key = idempotency::KeyRef {
             org_id: req.org.as_str(),
             scope: IDEMPOTENCY_SCOPE,
             principal: &sub,
             key: &req.idempotency_key,
         };
-        let hash = request_hash(req, endpoint);
         match idempotency::claim(&mut tx, key, task.as_str(), &hash)
             .await
             .map_err(unavailable)?
@@ -357,13 +463,23 @@ impl Admission {
                 resource_id,
                 request_hash: held,
             } => {
-                if held.is_some_and(|held| held != hash) {
-                    return Err(Problem::new(ProblemKind::IdempotencyKeyReused).with_detail(
-                        "this Idempotency-Key was already used for a different request; \
-                         send a new key",
-                    ));
-                }
                 let existing = parse_task_id(&resource_id)?;
+                let mut hash_mismatch = held.as_deref().is_some_and(|h| h != hash)
+                    || (held.is_none()
+                        && (req.expected_revision.is_some()
+                            || req.grant_scope.is_some()
+                            || req.accounting.is_some()));
+                if hash_mismatch
+                    && let Some(ref legacy) = legacy_no_files_hash
+                    && held.as_deref() == Some(legacy.as_str())
+                    && let Ok(row) = load_row(&mut tx, &existing).await
+                    && row.files == serde_json::to_value(&req.files).unwrap_or_default()
+                {
+                    hash_mismatch = false;
+                }
+                if hash_mismatch {
+                    return Err(idempotency_conflict_problem());
+                }
                 return load_view(&mut tx, &existing).await;
             }
         }
@@ -377,6 +493,17 @@ impl Admission {
             .await
             .map_err(unavailable)?;
         let runtime = crate::session::runtime_class(&compiled);
+        if runtime == "molecule"
+            && daimyo_types::grant_scope::has_scoped_git_write_spec(
+                narrowed_grants
+                    .as_deref()
+                    .unwrap_or(compiled.grants.as_slice()),
+            )
+        {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("scoped git write grants are unsupported on molecule runtime")
+                .with_extra("code", json!("scoped_git_unsupported_runtime")));
+        }
         if let Some((scope, limit, active)) =
             quota_exceeded(&mut tx, req, &agent_row, runtime, &self.deps.cfg).await?
         {
@@ -481,6 +608,55 @@ impl Admission {
             return Err(budget_problem(&scope, remaining_usd));
         }
 
+        // 6b. Named Budget resource reservation (§8.3–8.4, 00-read-first §0.2 item 9).
+        if let Some(acct) = &req.accounting {
+            let effective_grants = match &req.grant_scope {
+                Some(scope) => daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+                    .map_err(|detail| {
+                        Problem::new(ProblemKind::PolicyDenied)
+                            .with_detail(detail)
+                            .with_extra("code", json!("grant_scope_denied"))
+                    })?,
+                None => compiled.grants.clone(),
+            };
+            let model_grant = effective_grants.iter().find_map(|g| g.model.as_ref());
+            if let Some(mg) = model_grant {
+                let desired_cap = mg
+                    .budget_usd
+                    .and_then(|u| daimyo_types::budget::usd_f64_to_microusd(u).ok());
+                if let Err(problem) = crate::budgets::reserve_for_task(
+                    &mut tx,
+                    &req.org,
+                    &acct.budget_id,
+                    &task,
+                    desired_cap,
+                )
+                .await
+                {
+                    idempotency::release(&mut tx, key, task.as_str())
+                        .await
+                        .map_err(unavailable)?;
+                    tx.commit().await.map_err(unavailable)?;
+                    self.deps.metrics.observe_rejection("budget");
+                    return Err(problem);
+                }
+            } else {
+                // Model-free task: verify the budget exists for zero-cost attribution.
+                if daimyo_store::budgets::get(&mut tx, req.org.as_str(), &acct.budget_id)
+                    .await
+                    .map_err(unavailable)?
+                    .is_none()
+                {
+                    idempotency::release(&mut tx, key, task.as_str())
+                        .await
+                        .map_err(unavailable)?;
+                    tx.commit().await.map_err(unavailable)?;
+                    return Err(Problem::new(ProblemKind::NotFound)
+                        .with_detail(format!("budget {} not found", acct.budget_id)));
+                }
+            }
+        }
+
         // Admitted: the row is inserted `pending` and moved to `admitted` in
         // the same transaction, so the engine only ever observes `admitted`.
         insert_task(
@@ -498,6 +674,18 @@ impl Admission {
             background.is_some(),
         )
         .await?;
+        if req.accounting.is_some() || req.assignment.is_some() {
+            daimyo_store::budgets::set_task_accounting(
+                &mut tx,
+                &task,
+                req.accounting.as_ref().map(|a| a.budget_id.as_str()),
+                req.accounting.as_ref().and_then(|a| a.label.as_deref()),
+                req.accounting.as_ref().and_then(|a| a.operation.as_deref()),
+                req.assignment.as_deref(),
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         crate::memory::record_attachments(
             &mut tx,
             &req.org,
@@ -631,6 +819,9 @@ impl Admission {
         } else {
             None
         };
+        daimyo_store::grant_state::mark_task_revoking(&mut tx, task)
+            .await
+            .map_err(unavailable)?;
         crate::audit::append_in(
             &mut tx,
             &crate::audit::AuditRecord {
@@ -648,6 +839,7 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
+        let _ = fence_task_grants_for(&self.deps, task).await;
         let Some((ended, admitted)) = ended else {
             return Ok(view);
         };
@@ -657,6 +849,345 @@ impl Admission {
         let view = load_view(&mut tx, task).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// Reads the durable grant revocation and drain state of `task` (§8.6).
+    pub async fn grant_state(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        request_id: Option<&str>,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let row = load_row(&mut conn, task).await?;
+        let caller = caller_context(&mut conn, principal).await;
+        authorize_task(
+            &self.deps,
+            &mut conn,
+            principal,
+            Action::TaskRead,
+            &row,
+            &caller,
+            request_id,
+        )
+        .await?;
+        let mut state = daimyo_store::grant_state::get_task(&mut conn, task)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
+            })?;
+        if state.effective_grant_digest.is_none() {
+            state.effective_grant_digest =
+                resolve_task_effective_digest(&mut conn, &row, &state).await?;
+        }
+        Ok(task_grant_state_view(task, state))
+    }
+
+    /// Revokes `task`'s grants durably and fences any running sidecar (§8.6).
+    pub async fn revoke_grants(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        req: &crate::view::RevokeGrants,
+        request_id: Option<&str>,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, task).await?;
+        let caller = caller_context(&mut tx, principal).await;
+        let view = authorize_task(
+            &self.deps,
+            &mut tx,
+            principal,
+            Action::TaskCancel,
+            &row,
+            &caller,
+            request_id,
+        )
+        .await?;
+        let mut current = daimyo_store::grant_state::get_task(&mut tx, task)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
+            })?;
+        if current.effective_grant_digest.is_none() {
+            current.effective_grant_digest =
+                resolve_task_effective_digest(&mut tx, &row, &current).await?;
+        }
+        let Some(expected_epoch) = req.epoch else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("epoch is required on revoke-grants"));
+        };
+        let Some(expected_digest) = req.effective_digest.as_deref().filter(|d| !d.is_empty())
+        else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("effectiveDigest is required on revoke-grants"));
+        };
+        if expected_epoch != current.grant_epoch {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "grant epoch mismatch: expected {expected_epoch}, current {}",
+                    current.grant_epoch
+                ))
+                .with_extra("code", json!("grant_epoch_mismatch")));
+        }
+        if current.effective_grant_digest.as_deref() != Some(expected_digest) {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("effective grant digest mismatch")
+                .with_extra("code", json!("grant_digest_mismatch")));
+        }
+        if current.drain_state == daimyo_store::grant_state::GrantDrainState::Drained {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(task_grant_state_view(task, current));
+        }
+        let revoking = daimyo_store::grant_state::mark_task_revoking(&mut tx, task)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
+            })?;
+        crate::audit::append_in(
+            &mut tx,
+            &crate::audit::AuditRecord {
+                org: view.org.clone(),
+                principal: principal.sub(),
+                act: daimyo_authz::act_chain(principal),
+                action: "task::revoke_grants".to_owned(),
+                resource: format!("agents/{}/tasks/{task}", view.agent.as_str()),
+                decision: crate::audit::Decision::Allow,
+                policy_ids: Vec::new(),
+                request_id: request_id.map(str::to_owned),
+                detail: json!({
+                    "task": task.to_string(),
+                    "epoch": revoking.grant_epoch,
+                }),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+
+        match fence_task_grants_for(&self.deps, task).await {
+            Ok(outcome) => Ok(task_grant_state_view(task, outcome.into_state())),
+            Err(_) => Ok(task_grant_state_view(task, revoking)),
+        }
+    }
+
+    /// Read-only admission lookup by SHA-256 hex digest of an idempotency key (§8.1, §8.3).
+    ///
+    /// Scoped to the authenticated principal and org. Returns `404 NotFound` on
+    /// miss and never creates or mutates any workload.
+    pub async fn lookup_admission(
+        &self,
+        principal: &Principal,
+        org: &OrgName,
+        scope: &str,
+        key_digest: &str,
+        request_id: Option<&str>,
+    ) -> Result<AdmissionLookupView, Problem> {
+        if principal.org() != org {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail(format!("cannot look up admissions in organization {org}")));
+        }
+        if key_digest.len() != 64
+            || !key_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
+                "key_digest must be a 64-character lowercase hexadecimal SHA-256 digest",
+            ));
+        }
+        if !matches!(scope, "tasks" | "sessions" | "swarms" | "swarm-messages") {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("scope must be one of: tasks, sessions, swarms, swarm-messages"));
+        }
+        let sub = principal.sub();
+        let (entry, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let entry =
+                idempotency::lookup_by_digest(&mut conn, org.as_str(), scope, &sub, key_digest)
+                    .await
+                    .map_err(unavailable)?;
+            let caller = caller_context(&mut conn, principal).await;
+            (entry, caller)
+        };
+        let Some(entry) = entry else {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("no admission found for scope {scope:?}")));
+        };
+
+        match scope {
+            "tasks" => {
+                let task_id = parse_task_id(&entry.resource_id)?;
+                let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                let row = load_row(&mut conn, &task_id).await?;
+                let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id)
+                    .await
+                    .map_err(unavailable)?;
+                let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &task_id)
+                    .await
+                    .map_err(unavailable)?
+                    .and_then(|a| {
+                        a.budget_id.map(|budget_id| {
+                            serde_json::to_value(daimyo_types::budget::AccountingBinding {
+                                budget_id,
+                                budget_org: None,
+                                label: a.label,
+                                operation: a.operation,
+                            })
+                            .expect("accounting serializes")
+                        })
+                    });
+                let cmd_meta = daimyo_store::command_tasks::get_command_spec(&mut conn, &task_id)
+                    .await
+                    .map_err(unavailable)?;
+                let (mode, command_class, command_image, effective_deadline) = match cmd_meta {
+                    Some((m, Some(spec))) if m == "command" => (
+                        Some(m),
+                        Some(spec.class),
+                        Some(spec.image),
+                        Some(row.deadline),
+                    ),
+                    _ => (None, None, None, None),
+                };
+                authorize_task(
+                    &self.deps,
+                    &mut conn,
+                    principal,
+                    Action::TaskRead,
+                    &row,
+                    &caller,
+                    request_id,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "task".to_owned(),
+                    resource_id: row.id,
+                    request_digest: entry.request_hash,
+                    state: row.state.to_string(),
+                    accounting: acct,
+                    revision: Some(row.revision),
+                    effective_digest: gs.and_then(|g| g.effective_grant_digest),
+                    mode,
+                    command_class,
+                    command_image,
+                    effective_deadline,
+                })
+            }
+            "sessions" => {
+                let session_id = daimyo_types::ids::SessionId::new(&entry.resource_id)
+                    .map_err(|_| unavailable("stored session id is unreadable"))?;
+                let (row, grant_state) = {
+                    let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                    let row = daimyo_store::sessions::get(&mut conn, &session_id)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| {
+                            Problem::new(ProblemKind::NotFound)
+                                .with_detail(format!("session {session_id} not found"))
+                        })?;
+                    let gs = daimyo_store::grant_state::get_session(&mut conn, &session_id)
+                        .await
+                        .map_err(unavailable)?;
+                    (row, gs)
+                };
+                crate::session::authorize_session_row(
+                    &self.deps,
+                    principal,
+                    Action::SessionRead,
+                    &row,
+                    &caller,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "session".to_owned(),
+                    resource_id: row.id,
+                    request_digest: entry.request_hash,
+                    state: row.state.as_str().to_owned(),
+                    accounting: None,
+                    revision: Some(row.revision),
+                    effective_digest: grant_state.and_then(|g| g.effective_grant_digest),
+                    mode: None,
+                    command_class: None,
+                    command_image: None,
+                    effective_deadline: None,
+                })
+            }
+            "swarms" => {
+                let swarm_id = daimyo_types::ids::SwarmId::new(&entry.resource_id)
+                    .map_err(|_| unavailable("stored swarm id is unreadable"))?;
+                let row = {
+                    let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                    daimyo_store::swarms::get(&mut conn, &swarm_id)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| {
+                            Problem::new(ProblemKind::NotFound)
+                                .with_detail(format!("swarm {swarm_id} not found"))
+                        })?
+                };
+                crate::swarm::authorize_swarm_row(
+                    &self.deps,
+                    principal,
+                    Action::SwarmRead,
+                    &row,
+                    &caller,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "swarm".to_owned(),
+                    resource_id: row.id,
+                    request_digest: entry.request_hash,
+                    state: row.state.as_str().to_owned(),
+                    accounting: None,
+                    revision: None,
+                    effective_digest: None,
+                    mode: None,
+                    command_class: None,
+                    command_image: None,
+                    effective_deadline: None,
+                })
+            }
+            "swarm-messages" => {
+                let parsed: crate::swarm::SwarmMessageResult =
+                    serde_json::from_str(&entry.resource_id)
+                        .map_err(|_| unavailable("stored swarm message result is unreadable"))?;
+                let row = {
+                    let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+                    daimyo_store::swarms::get(&mut conn, &parsed.event.swarm_id)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| {
+                            Problem::new(ProblemKind::NotFound)
+                                .with_detail(format!("swarm {} not found", parsed.event.swarm_id))
+                        })?
+                };
+                crate::swarm::authorize_swarm_row(
+                    &self.deps,
+                    principal,
+                    Action::SwarmRead,
+                    &row,
+                    &caller,
+                )
+                .await?;
+                Ok(AdmissionLookupView {
+                    resource_kind: "swarm_message".to_owned(),
+                    resource_id: format!("{}:{}", parsed.event.swarm_id, parsed.seq),
+                    request_digest: entry.request_hash,
+                    state: "posted".to_owned(),
+                    accounting: None,
+                    revision: None,
+                    effective_digest: None,
+                    mode: None,
+                    command_class: None,
+                    command_image: None,
+                    effective_deadline: None,
+                })
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// Reads one task, authorized against the task's own org.
@@ -1380,6 +1911,17 @@ fn invalid_deadline(message: String) -> Problem {
 /// The hash an idempotency key is bound to: everything that selects and shapes
 /// the task, so the same key on another target or body is told apart (§8.2).
 fn request_hash(req: &CreateTask, endpoint: &str) -> String {
+    request_hash_inner(req, endpoint, true)
+}
+
+/// Pre-deploy hash shape (omitting `files`) used only when comparing an
+/// already-held non-accounting key whose stored task row carries the exact same
+/// `files` payload, so identical retries across a rolling deploy do not conflict.
+fn request_hash_without_files(req: &CreateTask, endpoint: &str) -> String {
+    request_hash_inner(req, endpoint, false)
+}
+
+fn request_hash_inner(req: &CreateTask, endpoint: &str, include_files: bool) -> String {
     let mut shape = json!({
         "project": req.project.as_str(),
         "agent": req.agent.as_str(),
@@ -1398,46 +1940,125 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     if !req.memory.is_empty() {
         shape["memory"] = json!(&req.memory);
     }
+    if include_files && !req.files.is_empty() {
+        shape["files"] = json!(&req.files);
+    }
     if let Some(model) = &req.model {
         shape["model"] = json!(model);
     }
     if let Some(effort) = &req.reasoning_effort {
         shape["reasoningEffort"] = json!(effort);
     }
+    if let Some(expected) = &req.expected_revision {
+        shape["expectedRevision"] = json!(expected.as_str());
+    }
+    if let Some(scope) = &req.grant_scope {
+        shape["grantScope"] = json!(scope);
+    }
+    if let Some(acct) = &req.accounting {
+        shape["accounting"] = json!(acct);
+    }
+    if let Some(assignment) = &req.assignment {
+        shape["assignment"] = json!(assignment);
+    }
     idempotency::request_hash(&shape)
+}
+
+/// Shared helper for command-task admission to authorize `Action::TaskRead`.
+pub(crate) async fn authorize_task_read(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &tasks::TaskRow,
+    caller: &AuthzContext,
+    request_id: Option<&str>,
+) -> Result<TaskView, Problem> {
+    authorize_task(
+        deps,
+        conn,
+        principal,
+        Action::TaskRead,
+        row,
+        caller,
+        request_id,
+    )
+    .await
+}
+
+/// Shared helper for command-task admission to authorize an arbitrary Cedar resource.
+pub(crate) async fn authorize_resource(
+    deps: &EngineDeps,
+    principal: &Principal,
+    action: Action,
+    resource: Resource,
+    caller: &AuthzContext,
+    request_id: Option<&str>,
+) -> Result<Decision, Problem> {
+    authorize(deps, principal, action, resource, caller, request_id).await
+}
+
+/// Shared helper for command-task admission to load a hydrated [`TaskView`].
+pub(crate) async fn load_task_view(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<TaskView, Problem> {
+    load_view(conn, task).await
+}
+
+/// Standard `idempotency-key-reused` problem carrying `code: "idempotency_conflict"` (§8.3).
+pub(crate) fn idempotency_conflict_problem() -> Problem {
+    Problem::new(ProblemKind::IdempotencyKeyReused)
+        .with_detail(
+            "this Idempotency-Key was already used for a different request; send a new key",
+        )
+        .with_extra("code", json!("idempotency_conflict"))
 }
 
 /// Validates bounded per-task `model` and `reasoningEffort` overrides against
 /// the pinned revision. Fails admission with `invalid-input` on any unsupported
-/// or ungranted override.
-fn validate_task_overrides(compiled: &CompiledRevision, req: &CreateTask) -> Result<(), Problem> {
-    if req.model.is_none() && req.reasoning_effort.is_none() {
+/// or ungranted override (with `code: "unsupported_effort"` when effort is
+/// unsupported by the harness or level).
+pub(crate) fn validate_harness_overrides(
+    compiled: &CompiledRevision,
+    model: Option<&str>,
+    reasoning_effort: Option<&str>,
+) -> Result<(), Problem> {
+    if model.is_none() && reasoning_effort.is_none() {
         return Ok(());
     }
     let Some(kind) = compiled.harness else {
-        return Err(Problem::new(ProblemKind::InvalidInput).with_detail(
+        let problem = Problem::new(ProblemKind::InvalidInput).with_detail(
             "task model and reasoningEffort overrides are only supported on harness agents",
-        ));
+        );
+        return Err(if reasoning_effort.is_some() {
+            problem.with_extra("code", json!("unsupported_effort"))
+        } else {
+            problem
+        });
     };
-    if let Some(model) = &req.model
+    if let Some(model) = model
         && (model.trim().is_empty() || !compiled.allows_model(model))
     {
         return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
             "task model {model:?} is not allowed by the pinned revision's model grants"
         )));
     }
-    if let Some(effort) = &req.reasoning_effort {
-        if !kind.supports_reasoning_effort() {
-            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
-                "task reasoningEffort is not supported by the {kind} harness"
-            )));
-        }
-        if effort.trim().is_empty() {
-            return Err(Problem::new(ProblemKind::InvalidInput)
-                .with_detail("task reasoningEffort must not be empty"));
-        }
+    if let Some(effort) = reasoning_effort
+        && let Err(detail) = kind.validate_reasoning_effort(effort, "task reasoningEffort")
+    {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail(detail)
+            .with_extra("code", json!("unsupported_effort")));
     }
     Ok(())
+}
+
+fn validate_task_overrides(compiled: &CompiledRevision, req: &CreateTask) -> Result<(), Problem> {
+    validate_harness_overrides(
+        compiled,
+        req.model.as_deref(),
+        req.reasoning_effort.as_deref(),
+    )
 }
 
 /// The audit resource of the request's operation: the canonical
@@ -1497,12 +2118,25 @@ async fn insert_task(
             parent_turn: None,
             background_call,
             model: req.model.clone(),
-            reasoning_effort: req.reasoning_effort.clone(),
+            reasoning_effort: compiled
+                .effective_reasoning_effort(&req.operation, req.reasoning_effort.as_deref()),
         },
     )
     .await
     .map_err(unavailable)?;
     tasks::set_runtime(conn, id, crate::session::runtime_class(compiled))
+        .await
+        .map_err(unavailable)?;
+    let effective_grants = req.grant_scope.as_deref().map(|scope| {
+        daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+            .expect("grant_scope validated before insert_task")
+    });
+    let digest = daimyo_types::grant_scope::effective_grant_digest(
+        effective_grants
+            .as_deref()
+            .unwrap_or(compiled.grants.as_slice()),
+    );
+    daimyo_store::grant_state::set_task_grants(conn, id, effective_grants.as_deref(), &digest)
         .await
         .map_err(unavailable)?;
     if let Some(parent) = parent {
@@ -1807,6 +2441,171 @@ async fn load_view(conn: &mut PgConnection, task: &TaskId) -> Result<TaskView, P
     view_of(&load_row(conn, task).await?, conn).await
 }
 
+async fn resolve_task_effective_digest(
+    conn: &mut PgConnection,
+    row: &tasks::TaskRow,
+    state: &daimyo_store::grant_state::WorkloadGrantState,
+) -> Result<Option<String>, Problem> {
+    if let Some(digest) = &state.effective_grant_digest {
+        return Ok(Some(digest.clone()));
+    }
+    if let Some(grants) = &state.effective_grants {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            grants,
+        )));
+    }
+    if let Ok(org) = row.org()
+        && let Ok(agent) = AgentName::new(&row.agent)
+        && let Ok(rev) = RevisionId::new(&row.revision)
+        && let Ok(compiled) = load_revision(conn, &org, &agent, &rev).await
+    {
+        return Ok(Some(daimyo_types::grant_scope::effective_grant_digest(
+            &compiled.grants,
+        )));
+    }
+    Ok(Some(daimyo_types::grant_scope::effective_grant_digest(&[])))
+}
+
+/// Outcome of one grant-fencing attempt for a revoking workload.
+#[derive(Clone, Debug)]
+pub(crate) enum FenceOutcome {
+    /// Workload is durably `drained`.
+    Drained(daimyo_store::grant_state::WorkloadGrantState),
+    /// Legacy sidecar accepted the 2-arg revoked grants file; do not re-fence
+    /// every tick—wait until pod teardown or the 60s push drain window elapses.
+    LegacyInstalled(daimyo_store::grant_state::WorkloadGrantState),
+    /// Fence did not confirm drain yet (transient error or in-flight launch).
+    Pending(daimyo_store::grant_state::WorkloadGrantState),
+}
+
+impl FenceOutcome {
+    pub(crate) fn into_state(self) -> daimyo_store::grant_state::WorkloadGrantState {
+        match self {
+            Self::Drained(s) | Self::LegacyInstalled(s) | Self::Pending(s) => s,
+        }
+    }
+}
+
+/// Executes broker credential revocation and live pod grant fencing for a
+/// revoking task without holding any DB connection or advisory lock across
+/// backend I/O (R3 G2). Called both inline from `Admission::revoke_grants` and
+/// from the dedicated background reconciler for any task still in `revoking`.
+pub(crate) async fn fence_task_grants_for(
+    deps: &EngineDeps,
+    task: &TaskId,
+) -> Result<FenceOutcome, ()> {
+    let workload = daimyo_types::workload::Workload::Task(task.clone());
+    // Short read under transaction-scoped row lock to observe any handle
+    // committed concurrently with `mark_task_revoking`.
+    let fresh_row = {
+        let mut tx = deps.store.engine_tx().await.map_err(|_| ())?;
+        let _ = daimyo_store::grant_state::get_task_for_update(&mut tx, task)
+            .await
+            .map_err(|_| ())?;
+        let row = tasks::get(&mut tx, task).await.map_err(|_| ())?.ok_or(())?;
+        tx.commit().await.map_err(|_| ())?;
+        row
+    };
+    if let Ok(mut conn) = deps.store.engine_conn().await {
+        let _ = deps.broker.revoke_except_models(&mut conn, &workload).await;
+    }
+    let mut legacy_installed = false;
+    let drained = if let Some(raw_handle) = fresh_row.backend_handle.clone() {
+        let handle = daimyo_launcher::Handle(raw_handle);
+        let empty = daimyo_types::grants::GrantsFile::revoked(workload);
+        match deps.backend.replace_grants(&handle, &empty).await {
+            Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
+            Err(daimyo_launcher::LaunchError::LegacyRevocationNotDrained) => {
+                if fresh_row.state.is_terminal()
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    let window_elapsed = match deps.store.engine_conn().await {
+                        Ok(mut conn) => daimyo_store::grant_state::get_task(&mut conn, task)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|gs| gs.revoked_at)
+                            .is_some_and(|at| Utc::now() - at >= chrono::Duration::seconds(60)),
+                        Err(_) => false,
+                    };
+                    if !window_elapsed {
+                        legacy_installed = true;
+                        tracing::info!(
+                            %task,
+                            "legacy sidecar revoked without --wait-drain; staying revoking until pod teardown or push drain window"
+                        );
+                    }
+                    window_elapsed
+                }
+            }
+            Err(error) => {
+                if fresh_row.state.is_terminal()
+                    && matches!(
+                        deps.backend.finish(&handle).await,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    )
+                {
+                    true
+                } else {
+                    tracing::warn!(%task, %error, "live task grant fence did not confirm drain yet");
+                    false
+                }
+            }
+        }
+    } else if fresh_row.state.is_terminal() {
+        true
+    } else {
+        // A task in `Starting`, or any non-terminal task with an active
+        // supervisor lease (e.g. `Admitted` while `backend.start()` is in
+        // flight before `backend_handle` is persisted), MUST stay `Revoking`
+        // until the supervisor aborts or fences it (R2 §2.3).
+        let has_live_lease = fresh_row.lease_owner.is_some()
+            && fresh_row
+                .lease_expires_at
+                .is_some_and(|exp| exp > Utc::now());
+        fresh_row.state == TaskState::Admitted && !has_live_lease
+    };
+    let mut conn = deps.store.engine_conn().await.map_err(|_| ())?;
+    if drained {
+        let state = daimyo_store::grant_state::mark_task_drained(&mut conn, task)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        Ok(FenceOutcome::Drained(state))
+    } else {
+        let state = daimyo_store::grant_state::get_task(&mut conn, task)
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        if legacy_installed {
+            Ok(FenceOutcome::LegacyInstalled(state))
+        } else {
+            Ok(FenceOutcome::Pending(state))
+        }
+    }
+}
+
+fn task_grant_state_view(
+    task: &TaskId,
+    state: daimyo_store::grant_state::WorkloadGrantState,
+) -> crate::view::GrantStateView {
+    crate::view::GrantStateView {
+        workload_kind: "task".to_owned(),
+        workload_id: task.to_string(),
+        epoch: state.grant_epoch,
+        revoked_epoch: state.grant_revoked_epoch,
+        effective_digest: state.effective_grant_digest,
+        state: state.drain_state,
+        revoked_at: state.revoked_at,
+        drained_at: state.drained_at,
+    }
+}
+
 /// The task view with its grades once ended (§6.4), without querying the ledger.
 ///
 /// [`Admission::list`] uses this and then populates `cost_usd` in one batched
@@ -1817,6 +2616,38 @@ async fn view_of_without_cost(
 ) -> Result<TaskView, Problem> {
     let mut view = TaskView::from_row(row).map_err(row_unreadable)?;
     view.parent_task_id = tasks::parent(conn, &view.id).await.map_err(unavailable)?;
+    if let Some(grant_state) = daimyo_store::grant_state::get_task(conn, &view.id)
+        .await
+        .map_err(unavailable)?
+    {
+        view.effective_grant_digest = grant_state.effective_grant_digest;
+        view.grant_epoch = Some(grant_state.grant_epoch);
+    }
+    if let Some(acct) = daimyo_store::budgets::get_task_accounting(conn, &view.id)
+        .await
+        .map_err(unavailable)?
+    {
+        view.assignment = acct.assignment_id;
+        if let Some(budget_id) = acct.budget_id {
+            view.accounting = Some(daimyo_types::budget::AccountingBinding {
+                budget_id,
+                budget_org: None,
+                label: acct.label,
+                operation: acct.operation,
+            });
+        }
+    }
+    if let Some((mode, spec)) = daimyo_store::command_tasks::get_command_spec(conn, &view.id)
+        .await
+        .map_err(unavailable)?
+        && mode == "command"
+    {
+        view.mode = Some(mode);
+        if let Some(spec) = spec {
+            view.command_class = Some(spec.class);
+            view.command_image = Some(spec.image);
+        }
+    }
     if row.state.is_terminal()
         && row.outcome.is_some()
         && let Ok(task) = row.task_id()
@@ -1958,6 +2789,9 @@ mod tests {
             parent_tool_call_id: None,
             model: model.map(str::to_owned),
             reasoning_effort: reasoning_effort.map(str::to_owned),
+            expected_revision: None,
+            grant_scope: None,
+            ..Default::default()
         }
     }
 
@@ -2013,9 +2847,33 @@ mod tests {
         let err = validate_task_overrides(&claude_rev, &sample_req(Some("moira/ungranted"), None))
             .unwrap_err();
         assert_eq!(err.kind, ProblemKind::InvalidInput);
+        for level in ["low", "medium", "high"] {
+            assert!(
+                validate_task_overrides(&claude_rev, &sample_req(None, Some(level))).is_ok(),
+                "claude-code should accept {level}"
+            );
+        }
         let err =
-            validate_task_overrides(&claude_rev, &sample_req(None, Some("high"))).unwrap_err();
+            validate_task_overrides(&claude_rev, &sample_req(None, Some("extreme"))).unwrap_err();
         assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
+
+        let omp_rev = compiled_revision(Some(HarnessKind::Omp));
+        for level in ["low", "medium", "high"] {
+            assert!(
+                validate_task_overrides(&omp_rev, &sample_req(None, Some(level))).is_ok(),
+                "omp should accept {level}"
+            );
+        }
+        let err = validate_task_overrides(&omp_rev, &sample_req(None, Some("max"))).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
+
+        let strands_rev = compiled_revision(Some(HarnessKind::Strands));
+        let err =
+            validate_task_overrides(&strands_rev, &sample_req(None, Some("high"))).unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
 
         let mol_rev = compiled_revision(Some(HarnessKind::Molecule));
         assert!(
@@ -2024,6 +2882,7 @@ mod tests {
         );
         let err = validate_task_overrides(&mol_rev, &sample_req(None, Some("   "))).unwrap_err();
         assert_eq!(err.kind, ProblemKind::InvalidInput);
+        assert_eq!(err.extra.get("code"), Some(&json!("unsupported_effort")));
     }
 
     #[test]

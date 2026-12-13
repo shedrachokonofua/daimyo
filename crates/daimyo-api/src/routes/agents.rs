@@ -190,6 +190,7 @@ pub(crate) async fn agents_page(
             revisions: redact_conditions(revisions),
             endpoints,
             operations,
+            compiled_revision_hash: None,
         });
         if items.len() == limit {
             if rows.peek().is_some() {

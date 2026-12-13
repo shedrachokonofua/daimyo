@@ -108,6 +108,10 @@ pub async fn create_task(
         parent_tool_call_id: body.parent_tool_call_id,
         model: body.model,
         reasoning_effort: body.reasoning_effort,
+        expected_revision: body.expected_revision,
+        grant_scope: body.grant_scope,
+        accounting: body.accounting,
+        assignment: body.assignment,
     };
     match state.admission().create_task(&principal, &request).await {
         Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),
@@ -246,6 +250,20 @@ pub async fn get_task(
     }
 }
 
+/// Dispatches `POST /v1/tasks/{id}:cancel` and `POST /v1/tasks/{id}:revoke-grants`.
+pub async fn task_action(
+    state: State<Arc<ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+    body: crate::extract::Bytes,
+) -> Response {
+    if task.ends_with(":revoke-grants") {
+        return revoke_task_grants(state, principal, Path(task), headers, body).await;
+    }
+    cancel_task(state, principal, Path(task), headers).await
+}
+
 /// `POST /v1/tasks/{id}:cancel`.
 ///
 /// The `:cancel` suffix is part of the `{id}` path segment, so it is stripped
@@ -280,6 +298,152 @@ pub async fn cancel_task(
         .await
     {
         Ok(view) => Json(task_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/tasks/{id}:revoke-grants` — durably revokes grants and fences the
+/// live sidecar (§8.6). Returns 200 when `drained`, 202 while `revoking`.
+#[utoipa::path(
+    post,
+    path = "/v1/tasks/{id}:revoke-grants",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    request_body = crate::dto::RevokeGrantsRequest,
+    responses(
+        (status = 200, description = "Grants revoked and drained.", body = crate::dto::GrantStateDoc),
+        (status = 202, description = "Revocation persisted; drain still in progress.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Epoch or digest mismatch.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn revoke_task_grants(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+    body: crate::extract::Bytes,
+) -> Response {
+    let Some(task) = task
+        .strip_suffix(":revoke-grants")
+        .and_then(|raw| raw.parse::<TaskId>().ok())
+    else {
+        return crate::problem_response(not_found("task", task));
+    };
+    if body.0.is_empty() {
+        return crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail("revoke-grants requires a JSON body with epoch and effectiveDigest"),
+        );
+    }
+    let req: crate::dto::RevokeGrantsRequest = match serde_json::from_slice(&body.0) {
+        Ok(req) => req,
+        Err(error) => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("invalid revoke-grants request: {error}")),
+            );
+        }
+    };
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .revoke_grants(
+            &principal,
+            &task,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(req.epoch),
+                effective_digest: Some(req.effective_digest),
+            },
+            Some(request_id.as_str()),
+        )
+        .await
+    {
+        Ok(view) => {
+            let status = if view.state == daimyo_store::grant_state::GrantDrainState::Drained {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            (status, Json(crate::dto::GrantStateDoc::from(view))).into_response()
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/tasks/{id}/grant-state` — reads durable grant revocation and drain state (§8.6).
+#[utoipa::path(
+    get,
+    path = "/v1/tasks/{id}/grant-state",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses(
+        (status = 200, description = "Durable grant revocation and drain state.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_task_grant_state(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<TaskId>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .grant_state(&principal, &task, Some(request_id.as_str()))
+        .await
+    {
+        Ok(view) => Json(crate::dto::GrantStateDoc::from(view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/orgs/{org}/admissions/{key_digest}` — read-only admission recovery lookup (§8.1, §8.3).
+#[utoipa::path(
+    get,
+    path = "/v1/orgs/{org}/admissions/{key_digest}",
+    tag = "tasks",
+    params(
+        ("org" = String, Path, description = "Organization name"),
+        ("key_digest" = String, Path, description = "Lowercase 64-char hex SHA-256 digest of the Idempotency-Key"),
+        crate::dto::AdmissionLookupQuery,
+    ),
+    responses(
+        (status = 200, description = "Admitted resource metadata.", body = crate::dto::AdmissionLookupDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No admission found for this principal and digest.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid digest or scope.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn lookup_admission(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((org, key_digest)): Path<(OrgName, String)>,
+    Query(query): Query<crate::dto::AdmissionLookupQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .lookup_admission(
+            &principal,
+            &org,
+            &query.scope,
+            &key_digest,
+            Some(request_id.as_str()),
+        )
+        .await
+    {
+        Ok(view) => Json(crate::dto::AdmissionLookupDoc::from(view)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }
@@ -576,6 +740,13 @@ pub(super) fn task_doc(view: &TaskView) -> TaskDoc {
         model: view.model.clone(),
         reasoning_effort: view.reasoning_effort.clone(),
         cost_usd: view.cost_usd,
+        effective_grant_digest: view.effective_grant_digest.clone(),
+        grant_epoch: view.grant_epoch,
+        accounting: view.accounting.clone(),
+        assignment: view.assignment.clone(),
+        mode: view.mode.clone(),
+        command_class: view.command_class.clone(),
+        command_image: view.command_image.clone(),
     }
 }
 
@@ -641,6 +812,13 @@ mod tests {
             model: None,
             reasoning_effort: None,
             cost_usd: None,
+            effective_grant_digest: None,
+            grant_epoch: None,
+            accounting: None,
+            assignment: None,
+            mode: None,
+            command_class: None,
+            command_image: None,
         };
 
         let without_cost = serde_json::to_value(task_doc(&view)).unwrap();

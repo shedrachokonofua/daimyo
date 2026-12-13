@@ -300,6 +300,7 @@ fn grants(mcp: &str, api: &str, policies: ToolPolicies, tools: Option<Vec<McpToo
         session_alarms: false,
         org: None,
         sandboxes: Vec::new(),
+        revoked: false,
     }
 }
 

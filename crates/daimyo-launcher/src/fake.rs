@@ -1,17 +1,23 @@
 //! An in-process backend for tests: one echo agent per task, no cluster.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use daimyo_a2a::testing::EchoAgent;
+use daimyo_types::command_task::{COMMAND_RESULT_MAX_BYTES, CommandTaskOutcome, CommandTaskSpec};
 use daimyo_types::grants::{GrantsFile, SecretBinding};
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::backend::{Backend, Handle};
 use crate::error::LaunchError;
 use crate::spec::LaunchSpec;
+
+/// Custom command-task execution callback for [`FakeBackend`] tests.
+pub type CommandRunnerFn =
+    Arc<dyn Fn(&str, &CommandTaskSpec) -> Result<CommandTaskOutcome, LaunchError> + Send + Sync>;
 
 /// Tasks [`EchoAgent`] on `127.0.0.1:0` for each task.
 ///
@@ -21,6 +27,14 @@ pub struct FakeBackend {
     /// Whether spawned echo agents answer the `daimyo/jobs` handshake.
     jobs: bool,
     agents: Mutex<HashMap<String, Url>>,
+    /// Live command-task handles (`task_id -> spec`).
+    commands: Mutex<HashMap<String, CommandTaskSpec>>,
+    /// Number of times [`Backend::start_command`] has been invoked.
+    command_starts: std::sync::atomic::AtomicUsize,
+    /// Optional watch gate that [`Backend::wait_command`] awaits until `true`.
+    command_gate: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Optional custom runner invoked by [`Backend::wait_command`].
+    command_runner: Option<CommandRunnerFn>,
     /// Full argvs [`Backend::exec_in_sidecar`] would have run, newest last.
     execs: Mutex<Vec<(String, Vec<String>)>>,
     /// The grants file each live task's sidecar would read now.
@@ -37,6 +51,9 @@ pub struct FakeBackend {
     snapshots: Mutex<BTreeMap<(String, String), String>>,
     /// `(namespace, snapshot_name) -> workload id` for orphan-reaping tests.
     snapshot_owners: Mutex<BTreeMap<(String, String), String>>,
+    /// When `true`, simulates a legacy sidecar that does NOT advertise
+    /// `scoped-git-writes` enforcement (§8.6, 1.5).
+    legacy_sidecar: bool,
 }
 
 impl FakeBackend {
@@ -45,6 +62,10 @@ impl FakeBackend {
         Self {
             jobs: false,
             agents: Mutex::new(HashMap::new()),
+            commands: Mutex::new(HashMap::new()),
+            command_starts: std::sync::atomic::AtomicUsize::new(0),
+            command_gate: None,
+            command_runner: None,
             execs: Mutex::new(Vec::new()),
             grants: Mutex::new(HashMap::new()),
             bindings: Mutex::new(HashMap::new()),
@@ -54,7 +75,15 @@ impl FakeBackend {
             pvc_owners: Mutex::new(BTreeMap::new()),
             snapshots: Mutex::new(BTreeMap::new()),
             snapshot_owners: Mutex::new(BTreeMap::new()),
+            legacy_sidecar: false,
         }
+    }
+
+    /// Simulates an older sidecar image that does NOT advertise
+    /// `scoped-git-writes` enforcement (§8.6, 1.5).
+    pub fn with_legacy_sidecar(mut self) -> Self {
+        self.legacy_sidecar = true;
+        self
     }
 
     /// Enables simulated PVC / `VolumeSnapshot` workspace storage for tests.
@@ -71,6 +100,24 @@ impl FakeBackend {
     /// Live workspace `VolumeSnapshot`s currently tracked by this fake backend.
     pub fn workspace_snapshots(&self) -> BTreeMap<(String, String), String> {
         self.snapshots.lock().expect("fake backend lock").clone()
+    }
+
+    /// Configures a custom callback for [`Backend::wait_command`] in tests.
+    pub fn with_command_runner(mut self, runner: CommandRunnerFn) -> Self {
+        self.command_runner = Some(runner);
+        self
+    }
+
+    /// Configures a watch gate that [`Backend::wait_command`] awaits until `true`.
+    pub fn with_command_gate(mut self, gate: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.command_gate = Some(gate);
+        self
+    }
+
+    /// Number of times [`Backend::start_command`] has been called on this backend.
+    pub fn command_start_count(&self) -> usize {
+        self.command_starts
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Spawns agents that prove the background-job contract on `daimyo/jobs`.
@@ -192,6 +239,84 @@ impl Backend for FakeBackend {
         Ok((Handle(serde_json::json!({ "task": task, "url": url })), url))
     }
 
+    async fn start_command(
+        &self,
+        spec: &LaunchSpec,
+        cmd: &CommandTaskSpec,
+    ) -> Result<Handle, LaunchError> {
+        let task = spec.target.workload.to_string();
+        self.command_starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.commands
+            .lock()
+            .expect("fake backend lock")
+            .insert(task.clone(), cmd.clone());
+        self.grants
+            .lock()
+            .expect("fake backend lock")
+            .insert(task.clone(), spec.grants.clone());
+        Ok(Handle(serde_json::json!({
+            "task": task,
+            "mode": "command",
+        })))
+    }
+
+    async fn wait_command(
+        &self,
+        handle: &Handle,
+        cmd: &CommandTaskSpec,
+    ) -> Result<CommandTaskOutcome, LaunchError> {
+        let task = task_of(handle)?;
+        let active = self
+            .commands
+            .lock()
+            .expect("fake backend lock")
+            .contains_key(&task);
+        if !active {
+            return Err(LaunchError::PodVanished(format!(
+                "command task {task} is no longer running"
+            )));
+        }
+        if let Some(gate) = &self.command_gate {
+            let mut rx = gate.clone();
+            let _ = rx.wait_for(|open| *open).await;
+        }
+        if let Some(runner) = &self.command_runner {
+            let outcome = runner(&task, cmd)?;
+            if outcome
+                .result_bytes
+                .is_some_and(|n| n as usize > COMMAND_RESULT_MAX_BYTES)
+            {
+                return Err(LaunchError::Handle(format!(
+                    "command result exceeded {COMMAND_RESULT_MAX_BYTES} byte limit"
+                )));
+            }
+            return Ok(outcome);
+        }
+        let result_val = serde_json::json!({
+            "command": cmd.command,
+            "input": cmd.input,
+            "resultPath": cmd.result_path,
+        });
+        let bytes = serde_json::to_vec(&result_val).expect("result serializes");
+        if bytes.len() > COMMAND_RESULT_MAX_BYTES {
+            return Err(LaunchError::Handle(format!(
+                "command result exceeded {COMMAND_RESULT_MAX_BYTES} byte limit"
+            )));
+        }
+        let digest = hex::encode(Sha256::digest(&bytes));
+        Ok(CommandTaskOutcome {
+            exit_code: 0,
+            class: cmd.class.clone(),
+            image: cmd.image.clone(),
+            result_path: cmd.result_path.clone(),
+            result_digest: Some(digest),
+            result_bytes: Some(bytes.len() as u64),
+            result: Some(result_val),
+            stderr: None,
+        })
+    }
+
     async fn read_grants(&self, handle: &Handle) -> Result<GrantsFile, LaunchError> {
         let task = task_of(handle)?;
         self.grants
@@ -215,6 +340,10 @@ impl Backend for FakeBackend {
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         let task = task_of(handle)?;
         self.agents.lock().expect("fake backend lock").remove(&task);
+        self.commands
+            .lock()
+            .expect("fake backend lock")
+            .remove(&task);
         self.grants.lock().expect("fake backend lock").remove(&task);
         self.bindings
             .lock()
@@ -253,11 +382,30 @@ impl Backend for FakeBackend {
     ) -> Result<(), LaunchError> {
         let task = task_of(handle)?;
         self.live(&task)?;
-        self.grants
-            .lock()
-            .expect("fake backend lock")
-            .insert(task, grants.clone());
+        if grants.has_scoped_git_write() && self.legacy_sidecar {
+            return Err(LaunchError::Handle(
+                "sidecar does not advertise scoped-git-writes".to_owned(),
+            ));
+        }
+        {
+            let mut guard = self.grants.lock().expect("fake backend lock");
+            if guard.get(&task).is_some_and(|existing| existing.revoked) && !grants.revoked {
+                return Err(LaunchError::Handle(
+                    "refusing to overwrite revoked grants with non-revoked grants".to_owned(),
+                ));
+            }
+            guard.insert(task, grants.clone());
+        }
+        if self.legacy_sidecar && (grants.revoked || grants.grants.is_empty()) {
+            return Err(LaunchError::LegacyRevocationNotDrained);
+        }
         Ok(())
+    }
+
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        let task = task_of(handle)?;
+        self.live(&task)?;
+        Ok(!self.legacy_sidecar)
     }
 
     async fn task_objects(&self, namespace: &str) -> Result<Vec<crate::TaskObject>, LaunchError> {

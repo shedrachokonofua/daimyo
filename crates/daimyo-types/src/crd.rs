@@ -792,13 +792,86 @@ pub enum GitAccess {
     Write,
 }
 
-/// A git grant declaration (§9.1).
+/// A git grant declaration (§9.1, decision 137).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct GitGrant {
     /// Exact repository path or namespace pattern (`so/sub/*` includes subgroups).
     pub repo: String,
     /// Access level.
     pub access: GitAccess,
+    /// Optional write ref allowlist: fully qualified literal refs or a single
+    /// terminal `/*` after a non-empty namespace. Write-only; requires an
+    /// exact repository path (no repo wildcard).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    /// Optional exact old commit SHA required on compare-and-update pushes for
+    /// a single literal ref (adopted MR author branches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_old_sha: Option<String>,
+    /// Require fast-forward updates on the scoped ref.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fast_forward_only: bool,
+}
+
+impl GitGrant {
+    /// Validates repository pattern, write ref scoping, and adopted-branch constraints.
+    pub fn validate(&self) -> Result<crate::git_pattern::RepoPattern, String> {
+        let repo_pattern = crate::git_pattern::RepoPattern::parse(&self.repo)?;
+        if let Some(refs) = &self.refs {
+            if self.access != GitAccess::Write {
+                return Err("git grant refs is only permitted with write access".to_owned());
+            }
+            if refs.is_empty() {
+                return Err("git grant refs must not be empty".to_owned());
+            }
+            if repo_pattern.is_wildcard() {
+                return Err(
+                    "git grant refs cannot be combined with a wildcard repository pattern"
+                        .to_owned(),
+                );
+            }
+            let mut parsed: Vec<(&str, crate::git_pattern::RefPattern)> =
+                Vec::with_capacity(refs.len());
+            for raw in refs {
+                let pat = crate::git_pattern::RefPattern::parse(raw)?;
+                for (prev_raw, prev_pat) in &parsed {
+                    if pat.overlaps(prev_pat) {
+                        return Err(format!(
+                            "ambiguous overlapping git ref entries {prev_raw:?} and {raw:?}"
+                        ));
+                    }
+                }
+                parsed.push((raw.as_str(), pat));
+            }
+        }
+        if let Some(sha) = &self.expected_old_sha {
+            if self.access != GitAccess::Write {
+                return Err("git grant expectedOldSha requires write access".to_owned());
+            }
+            crate::git_pattern::validate_expected_old_sha(sha)?;
+            let Some(refs) = &self.refs else {
+                return Err(
+                    "git grant expectedOldSha requires refs with a single literal ref".to_owned(),
+                );
+            };
+            if refs.len() != 1
+                || !crate::git_pattern::RefPattern::parse(&refs[0])
+                    .is_ok_and(|pattern| pattern.is_literal())
+            {
+                return Err(
+                    "git grant expectedOldSha requires exactly one literal ref in refs".to_owned(),
+                );
+            }
+        }
+        if self.fast_forward_only {
+            return Err(
+                "git grant fastForwardOnly=true is declined: commit ancestry cannot be enforced by the Git HTTP proxy without provider-side enforcement"
+                    .to_owned(),
+            );
+        }
+        Ok(repo_pattern)
+    }
 }
 
 /// A reference to a secret in OpenBao.
@@ -1578,9 +1651,37 @@ impl HarnessKind {
         self.is_molecule()
     }
 
+    /// Supported named reasoning effort levels for CLI harnesses (`omp`, `claude-code`).
+    pub const CLI_REASONING_EFFORT_LEVELS: [&'static str; 3] = ["low", "medium", "high"];
+
     /// Whether this harness kind supports `reasoningEffort`.
     pub fn supports_reasoning_effort(self) -> bool {
-        self.is_molecule()
+        matches!(self, Self::Molecule | Self::Omp | Self::ClaudeCode)
+    }
+
+    /// Validates a `reasoningEffort` value for this harness kind.
+    ///
+    /// Molecule keeps accepting any non-empty value; `omp` and `claude-code`
+    /// require one of `low`, `medium`, or `high` (§8.6). Other harness kinds
+    /// do not support `reasoningEffort`.
+    pub fn validate_reasoning_effort(self, effort: &str, field: &str) -> Result<(), String> {
+        if !self.supports_reasoning_effort() {
+            return Err(format!(
+                "{field} is not supported by the {self} harness; only molecule, omp, and claude-code support reasoningEffort"
+            ));
+        }
+        if effort.trim().is_empty() {
+            return Err(format!("{field} must not be empty"));
+        }
+        if matches!(self, Self::Omp | Self::ClaudeCode)
+            && !Self::CLI_REASONING_EFFORT_LEVELS.contains(&effort)
+        {
+            return Err(format!(
+                "{field} {effort:?} is not supported by the {self} harness; expected one of {}",
+                Self::CLI_REASONING_EFFORT_LEVELS.join(", ")
+            ));
+        }
+        Ok(())
     }
 }
 

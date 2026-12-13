@@ -265,6 +265,7 @@ fn grader_request(
         parent_tool_call_id: None,
         model: None,
         reasoning_effort: None,
+        ..Default::default()
     })
 }
 
@@ -498,6 +499,7 @@ async fn start_follow_up(
             parent_tool_call_id: None,
             model: row.model.clone(),
             reasoning_effort: row.reasoning_effort.clone(),
+            ..Default::default()
         })
     })
     .await

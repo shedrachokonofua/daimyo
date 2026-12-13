@@ -58,6 +58,14 @@ pub(crate) fn sidecar_argv<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 /// Name of the agent container.
 pub const AGENT_CONTAINER: &str = "agent";
 
+/// Name of the minimal read-only result-capture container in command pods (§8.6, 1.8).
+///
+/// Stays alive until SIGTERM (when `Backend::finish` deletes the pod) with
+/// `/workspace/output` mounted read-only and zero secrets, so `wait_command`
+/// can exec `daimyo-sidecar read-result` after the `agent` container exits
+/// without racing kubelet native-sidecar shutdown.
+pub const RESULT_READER_CONTAINER: &str = "result-reader";
+
 /// Volume and mount of the grants Secret (sidecar only).
 const GRANTS_VOLUME: &str = "grants";
 /// Where the sidecar reads `/grants/grants.json`.
@@ -199,6 +207,107 @@ pub(crate) fn task_objects(spec: &LaunchSpec, cfg: &KataConfig) -> TaskObjects {
         config_map: config_map(&meta("-config"), spec, cfg),
         pod: pod(&meta(""), spec, cfg),
     }
+}
+
+/// Builds the Secret, ConfigMap and Pod objects for a durable model-free
+/// command task (§8.6, 1.8).
+pub(crate) fn command_task_objects(
+    spec: &LaunchSpec,
+    cmd: &daimyo_types::command_task::CommandTaskSpec,
+    cfg: &KataConfig,
+) -> TaskObjects {
+    let mut objects = task_objects(spec, cfg);
+    let input_json = serde_json::to_string(&cmd.input).unwrap_or_else(|_| "{}".to_owned());
+    objects
+        .config_map
+        .data
+        .get_or_insert_with(BTreeMap::new)
+        .insert("input.json".to_owned(), input_json);
+
+    let sidecar_image = if spec.sidecar_image.is_empty() {
+        cfg.sidecar_image.clone()
+    } else {
+        spec.sidecar_image.clone()
+    };
+
+    if let Some(pod_spec) = objects.pod.spec.as_mut() {
+        pod_spec.restart_policy = Some("Never".to_owned());
+        pod_spec.volumes.get_or_insert_with(Vec::new).push(Volume {
+            name: "command-output".to_owned(),
+            empty_dir: Some(EmptyDirVolumeSource::default()),
+            ..Volume::default()
+        });
+        // Mount command-output read-only onto the native sidecar (`init_containers`).
+        if let Some(inits) = pod_spec.init_containers.as_mut() {
+            for container in inits {
+                if container.name == SIDECAR_CONTAINER {
+                    container
+                        .volume_mounts
+                        .get_or_insert_with(Vec::new)
+                        .push(VolumeMount {
+                            name: "command-output".to_owned(),
+                            mount_path: "/workspace/output".to_owned(),
+                            read_only: Some(true),
+                            ..VolumeMount::default()
+                        });
+                }
+            }
+        }
+        for container in &mut pod_spec.containers {
+            if container.name == AGENT_CONTAINER {
+                container.command = Some(cmd.command.clone());
+                container.args = None;
+                container.readiness_probe = None;
+                let env = container.env.get_or_insert_with(Vec::new);
+                env.push(EnvVar {
+                    name: "DAIMYO_INPUT_PATH".to_owned(),
+                    value: Some("/workspace/input.json".to_owned()),
+                    ..EnvVar::default()
+                });
+                env.push(EnvVar {
+                    name: "DAIMYO_OUTPUT_DIR".to_owned(),
+                    value: Some("/workspace/output".to_owned()),
+                    ..EnvVar::default()
+                });
+                let mounts = container.volume_mounts.get_or_insert_with(Vec::new);
+                mounts.push(VolumeMount {
+                    name: "config".to_owned(),
+                    mount_path: "/workspace/input.json".to_owned(),
+                    sub_path: Some("input.json".to_owned()),
+                    read_only: Some(true),
+                    ..VolumeMount::default()
+                });
+                mounts.push(VolumeMount {
+                    name: "command-output".to_owned(),
+                    mount_path: "/workspace/output".to_owned(),
+                    read_only: Some(false),
+                    ..VolumeMount::default()
+                });
+            }
+        }
+        // Regular container holding `/workspace/output` read-only with no
+        // secrets so `wait_command` can exec `read-result` after `agent` exits.
+        pod_spec.containers.push(Container {
+            name: RESULT_READER_CONTAINER.to_owned(),
+            image: Some(sidecar_image),
+            image_pull_policy: Some(cfg.image_pull_policy.clone()),
+            command: Some(sidecar_argv(&["hold"])),
+            security_context: Some(restricted_security_context()),
+            volume_mounts: Some(vec![VolumeMount {
+                name: "command-output".to_owned(),
+                mount_path: "/workspace/output".to_owned(),
+                read_only: Some(true),
+                ..VolumeMount::default()
+            }]),
+            resources: Some(ResourceRequirements {
+                requests: Some(quantities("10m", "16Mi")),
+                limits: Some(quantities("100m", "64Mi")),
+                ..ResourceRequirements::default()
+            }),
+            ..Container::default()
+        });
+    }
+    objects
 }
 
 /// `task-<id>[-grants|-config]`, lowercase: ULIDs render uppercase, but

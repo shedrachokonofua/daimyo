@@ -59,9 +59,11 @@ const SWARM_MEMBER_SCOPE: &str = "swarm-members";
 /// Scope of idempotency keys for posted swarm messages.
 const SWARM_MESSAGE_SCOPE: &str = "swarm-messages";
 
-/// Default swarm TTL (4 hours).
+/// Default swarm TTL when neither `ttl` nor a budget is given (4 hours).
 const DEFAULT_SWARM_TTL: Duration = Duration::from_secs(4 * 60 * 60);
-/// Maximum swarm TTL (30 days).
+/// Minimum swarm TTL when specified (60 seconds).
+const MIN_SWARM_TTL: Duration = Duration::from_secs(60);
+/// Maximum swarm TTL when specified (30 days).
 const MAX_SWARM_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Maximum causal hop ceiling configurable on a swarm.
 const MAX_SWARM_HOPS_LIMIT: u32 = 32;
@@ -109,6 +111,31 @@ pub struct CreateSwarm {
     pub key: Option<String>,
     /// Behavior when `key` matches a previously closed swarm (defaults to `Recreate`).
     pub on_closed: SessionClosedPolicy,
+    /// Optional accounting binding naming an org-owned `Budget` resource (used
+    /// directly or as the parent of this swarm's `budget_usd` ceiling, §8.3 / §0.2 item 9).
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+}
+
+impl Default for CreateSwarm {
+    fn default() -> Self {
+        Self {
+            org: OrgName::new("default").expect("valid org"),
+            project: ProjectName::new("default").expect("valid project"),
+            ttl: None,
+            budget_usd: None,
+            member_turn_budget_usd: None,
+            max_hops: None,
+            max_members: None,
+            max_concurrent_sessions: None,
+            approvers: Vec::new(),
+            metadata: None,
+            members: Vec::new(),
+            idempotency_key: String::new(),
+            key: None,
+            on_closed: SessionClosedPolicy::Recreate,
+            accounting: None,
+        }
+    }
 }
 
 /// Request to add one member session to a `Swarm`.
@@ -271,10 +298,12 @@ pub struct SwarmView {
     pub owner: String,
     /// Current lifecycle state.
     pub state: SwarmState,
-    /// Configured lifetime in seconds.
-    pub ttl: i64,
-    /// Deadline when the swarm closes automatically.
-    pub expires_at: DateTime<Utc>,
+    /// Configured lifetime in seconds; absent when bounded only by budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<i64>,
+    /// Deadline when the swarm closes automatically; absent when unbounded in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     /// Optional total spend cap in USD.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
@@ -308,6 +337,9 @@ pub struct SwarmView {
     /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Accounting binding / backing `Budget` resource for this swarm (§8.3 / §0.2 item 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
     /// Member roster.
     pub members: Vec<SwarmMemberView>,
 }
@@ -452,12 +484,49 @@ impl Swarms {
     ) -> Result<SwarmView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
+        let sub = principal.sub();
+        let swarm_hash = swarm_create_hash(req);
+        let swarm_key_ref = idempotency::KeyRef {
+            org_id: req.org.as_str(),
+            scope: SWARM_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
 
-        if let Some(existing) =
-            idempotency::get(&mut tx, req.org.as_str(), SWARM_SCOPE, &req.idempotency_key)
-                .await
-                .map_err(unavailable)?
+        if let Some((existing, held_hash)) = idempotency::held_with_hash(&mut tx, swarm_key_ref)
+            .await
+            .map_err(unavailable)?
         {
+            if held_hash.as_deref().is_some_and(|h| h != swarm_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            let id = parse::<SwarmId>("swarm", &existing)?;
+            let row = load_swarm(&mut tx, &id).await?;
+            authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
+            let view = load_swarm_view(&mut tx, &row).await?;
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(view);
+        }
+        // Rolling-deploy compatibility: existing non-accounting callers retrying
+        // a pre-deploy org-scoped (`principal = ''`) swarm key replay the first
+        // swarm rather than creating a duplicate (§8.3 forbids adopting legacy
+        // hashless mappings for Cicada accounting bindings).
+        if req.accounting.is_none()
+            && let Some((existing, held_hash)) = idempotency::held_with_hash(
+                &mut tx,
+                idempotency::KeyRef {
+                    org_id: req.org.as_str(),
+                    scope: SWARM_SCOPE,
+                    principal: "",
+                    key: &req.idempotency_key,
+                },
+            )
+            .await
+            .map_err(unavailable)?
+        {
+            if held_hash.as_deref().is_some_and(|h| h != swarm_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
             let id = parse::<SwarmId>("swarm", &existing)?;
             let row = load_swarm(&mut tx, &id).await?;
             authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
@@ -479,12 +548,43 @@ impl Swarms {
         .await?
         .or_deny()?;
 
-        let ttl = req
-            .ttl
-            .unwrap_or(DEFAULT_SWARM_TTL)
-            .clamp(Duration::from_secs(60), MAX_SWARM_TTL);
+        // Preserve origin/main clamping (`60s..=30d`) for explicit `ttl` so
+        // REST, MCP, and workflow callers passing out-of-range values never
+        // break on deploy (review round 2 §1.3). When `ttl` is omitted:
+        // - if the swarm has a budget (`budget_usd` or `accounting`), expiry is
+        //   optional (`None`, stored with non-null sentinels for old readers);
+        // - otherwise, default to `DEFAULT_SWARM_TTL` (4 hours).
+        let validated_ttl = match req.ttl {
+            Some(ttl) => Some(ttl.clamp(MIN_SWARM_TTL, MAX_SWARM_TTL)),
+            None => {
+                if req.budget_usd.is_some() || req.accounting.is_some() {
+                    None
+                } else {
+                    Some(DEFAULT_SWARM_TTL)
+                }
+            }
+        };
         validate_positive_usd("budgetUsd", req.budget_usd)?;
         validate_positive_usd("memberTurnBudgetUsd", req.member_turn_budget_usd)?;
+        if let Some(acct) = &req.accounting {
+            acct.validate().map_err(invalid)?;
+            if let Some(payer) = &acct.budget_org
+                && payer != &req.org
+            {
+                return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                    "cross-org budget binding ({payer} != {}) is not configured",
+                    req.org
+                )));
+            }
+            if daimyo_store::budgets::get(&mut tx, req.org.as_str(), &acct.budget_id)
+                .await
+                .map_err(unavailable)?
+                .is_none()
+            {
+                return Err(Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("budget {} not found", acct.budget_id)));
+            }
+        }
         let max_hops = req.max_hops.unwrap_or(DEFAULT_SWARM_MAX_HOPS);
         if max_hops == 0 || max_hops > MAX_SWARM_HOPS_LIMIT {
             return Err(invalid(format!(
@@ -524,15 +624,19 @@ impl Swarms {
                     .map_err(unavailable)?
             {
                 let existing_id = existing.swarm_id().map_err(row_unreadable)?;
-                idempotency::insert(
-                    &mut tx,
-                    req.org.as_str(),
-                    SWARM_SCOPE,
-                    &req.idempotency_key,
-                    existing_id.as_str(),
-                )
-                .await
-                .map_err(unavailable)?;
+                match idempotency::claim(&mut tx, swarm_key_ref, existing_id.as_str(), &swarm_hash)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    idempotency::Claim::Owned => {}
+                    idempotency::Claim::Held {
+                        request_hash: held, ..
+                    } => {
+                        if held.as_deref().is_some_and(|h| h != swarm_hash) {
+                            return Err(admission::idempotency_conflict_problem());
+                        }
+                    }
+                }
                 let view = load_swarm_view(&mut tx, &existing).await?;
                 tx.commit().await.map_err(unavailable)?;
                 return Ok(view);
@@ -554,8 +658,37 @@ impl Swarms {
             }
         }
         let id = SwarmId::generate();
-        let expires_at = Utc::now()
-            + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::days(30));
+        match idempotency::claim(&mut tx, swarm_key_ref, id.as_str(), &swarm_hash)
+            .await
+            .map_err(unavailable)?
+        {
+            idempotency::Claim::Owned => {}
+            idempotency::Claim::Held {
+                resource_id,
+                request_hash: held,
+            } => {
+                if held.as_deref().is_some_and(|h| h != swarm_hash) {
+                    return Err(admission::idempotency_conflict_problem());
+                }
+                let existing_id = parse::<SwarmId>("swarm", &resource_id)?;
+                let row = load_swarm(&mut tx, &existing_id).await?;
+                authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
+                let view = load_swarm_view(&mut tx, &row).await?;
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(view);
+            }
+        }
+        let (ttl_s, expires_at) = match validated_ttl {
+            Some(ttl) => (
+                Some(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)),
+                Some(
+                    Utc::now()
+                        + chrono::Duration::from_std(ttl)
+                            .unwrap_or_else(|_| chrono::Duration::days(30)),
+                ),
+            ),
+            None => (None, None),
+        };
 
         swarms::insert(
             &mut tx,
@@ -564,7 +697,7 @@ impl Swarms {
                 org: req.org.clone(),
                 project: req.project.clone(),
                 owner: owner.clone(),
-                ttl_s: i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
+                ttl_s,
                 expires_at,
                 budget_usd: req.budget_usd,
                 member_turn_budget_usd: req.member_turn_budget_usd,
@@ -579,15 +712,35 @@ impl Swarms {
         .await
         .map_err(unavailable)?;
 
-        idempotency::insert(
-            &mut tx,
-            req.org.as_str(),
-            SWARM_SCOPE,
-            &req.idempotency_key,
-            id.as_str(),
-        )
-        .await
-        .map_err(unavailable)?;
+        // Back the swarm ceiling on an org-owned `Budget` resource (`00-read-first.md` §0.2 item 9):
+        // - If `budget_usd` is set, create `swarm:<id>` with optional parent = `accounting.budget_id`.
+        // - Else if `accounting` is set, bind directly to `accounting.budget_id`.
+        let effective_budget_id: Option<String> = if let Some(usd) = req.budget_usd {
+            let limit_microusd = daimyo_types::budget::usd_f64_to_microusd(usd).map_err(invalid)?;
+            let swarm_budget_id = format!("swarm:{id}");
+            crate::budgets::ensure_internal_budget_in_tx(
+                &mut tx,
+                &req.org,
+                &swarm_budget_id,
+                req.accounting.as_ref().map(|a| a.budget_id.as_str()),
+                limit_microusd,
+                &principal.sub(),
+            )
+            .await?;
+            Some(swarm_budget_id)
+        } else {
+            req.accounting.as_ref().map(|a| a.budget_id.clone())
+        };
+        if effective_budget_id.is_some() || req.accounting.is_some() {
+            daimyo_store::budgets::set_swarm_accounting(
+                &mut tx,
+                &id,
+                effective_budget_id.as_deref(),
+                req.accounting.as_ref().and_then(|a| a.label.as_deref()),
+            )
+            .await
+            .map_err(unavailable)?;
+        }
 
         let (author_kind, author_principal) = author_of(principal);
         swarms::append_event(
@@ -693,12 +846,15 @@ impl Swarms {
             .iter()
             .map(item_view_of)
             .collect::<Result<Vec<_>, _>>()?;
+        let settled_spend_usd = swarm_settled_spend_usd(&mut conn, &row)
+            .await
+            .unwrap_or(row.settled_spend_usd);
         Ok(SwarmStepSnapshotInfo {
             state: row.state,
             quiescent,
             owner_messages,
             items,
-            settled_spend_usd: row.settled_spend_usd,
+            settled_spend_usd,
         })
     }
 
@@ -1060,18 +1216,53 @@ impl Swarms {
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
         ensure_open(&swarm)?;
 
-        if let Some(existing) = idempotency::get(
-            &mut tx,
-            &swarm.org_id,
-            SWARM_MESSAGE_SCOPE,
-            &req.idempotency_key,
-        )
-        .await
-        .map_err(unavailable)?
-            && let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&existing)
+        let sub = principal.sub();
+        let msg_hash = swarm_message_hash(id, req);
+        let msg_key_ref = idempotency::KeyRef {
+            org_id: &swarm.org_id,
+            scope: SWARM_MESSAGE_SCOPE,
+            principal: &sub,
+            key: &req.idempotency_key,
+        };
+        if let Some((existing, held_hash)) = idempotency::held_with_hash(&mut tx, msg_key_ref)
+            .await
+            .map_err(unavailable)?
         {
-            tx.commit().await.map_err(unavailable)?;
-            return Ok(WorkflowKickoffOutcome::Posted(parsed));
+            if held_hash.as_deref().is_some_and(|h| h != msg_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            if let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&existing) {
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(WorkflowKickoffOutcome::Posted(parsed));
+            }
+        }
+        // Rolling-deploy compatibility for pre-deploy org-scoped (`principal = ''`)
+        // swarm-message keys (only when no accounting binding is attached to the swarm).
+        let swarm_has_accounting = daimyo_store::budgets::get_swarm_accounting(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .and_then(|(budget_id, _)| budget_id)
+            .is_some();
+        if !swarm_has_accounting
+            && let Some((existing, held_hash)) = idempotency::held_with_hash(
+                &mut tx,
+                idempotency::KeyRef {
+                    org_id: &swarm.org_id,
+                    scope: SWARM_MESSAGE_SCOPE,
+                    principal: "",
+                    key: &req.idempotency_key,
+                },
+            )
+            .await
+            .map_err(unavailable)?
+        {
+            if held_hash.as_deref().is_some_and(|h| h != msg_hash) {
+                return Err(admission::idempotency_conflict_problem());
+            }
+            if let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&existing) {
+                tx.commit().await.map_err(unavailable)?;
+                return Ok(WorkflowKickoffOutcome::Posted(parsed));
+            }
         }
 
         if let Some(policy) = on_busy
@@ -1283,15 +1474,24 @@ impl Swarms {
             deliveries,
         };
         if let Ok(encoded) = serde_json::to_string(&result) {
-            idempotency::insert(
-                &mut tx,
-                &swarm.org_id,
-                SWARM_MESSAGE_SCOPE,
-                &req.idempotency_key,
-                &encoded,
-            )
-            .await
-            .map_err(unavailable)?;
+            match idempotency::claim(&mut tx, msg_key_ref, &encoded, &msg_hash)
+                .await
+                .map_err(unavailable)?
+            {
+                idempotency::Claim::Owned => {}
+                idempotency::Claim::Held {
+                    resource_id,
+                    request_hash: held,
+                } => {
+                    if held.as_deref().is_some_and(|h| h != msg_hash) {
+                        return Err(admission::idempotency_conflict_problem());
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<SwarmMessageResult>(&resource_id) {
+                        tx.commit().await.map_err(unavailable)?;
+                        return Ok(WorkflowKickoffOutcome::Posted(parsed));
+                    }
+                }
+            }
         }
         tx.commit().await.map_err(unavailable)?;
         Ok(WorkflowKickoffOutcome::Posted(result))
@@ -1834,7 +2034,11 @@ impl Swarms {
         let Ok(Some(swarm)) = swarms::lock(&mut tx, id).await else {
             return;
         };
-        if swarm.state != SwarmState::Open || Utc::now() < swarm.expires_at {
+        if swarm.state != SwarmState::Open
+            || swarm
+                .effective_expires_at()
+                .is_none_or(|exp| Utc::now() < exp)
+        {
             return;
         }
         let Ok(to_release) = close_swarm_in(
@@ -1946,14 +2150,13 @@ async fn close_swarm_in(
     Ok(to_release)
 }
 
-/// Reserves tail-safe per-turn spend for a swarm member session (SPEC-0005 §5.5).
-///
-/// Locks the single `swarms` row, checks `state == open` and TTL, computes
-/// `effective = min(turn_cap, remaining)` with the `$0.01` floor, and returns
-/// `(swarm_id, effective_reservation_usd)`.
+/// Reserves tail-safe per-turn spend for a swarm member session, drawing on
+/// the swarm's backing `Budget` resource and any parent budget chain under
+/// sorted row locks (SPEC-0005 §5.5, `00-read-first.md` §0.2 item 9).
 pub(crate) async fn reserve_turn_budget(
     conn: &mut PgConnection,
     row: &sessions::SessionRow,
+    task_id: &TaskId,
 ) -> Result<Option<(SwarmId, Option<f64>)>, Problem> {
     let Some(swarm_id_str) = row.swarm_id.as_deref() else {
         return Ok(None);
@@ -1966,6 +2169,56 @@ pub(crate) async fn reserve_turn_budget(
         .swarm_turn_budget_usd
         .or(swarm.member_turn_budget_usd)
         .or(swarm.budget_usd);
+
+    // Prefer the swarm's backing `Budget` resource (which enforces both the
+    // swarm's ceiling and its parent hierarchy under sorted row locks).
+    if let Some((Some(budget_id), _)) = daimyo_store::budgets::get_swarm_accounting(conn, &swarm_id)
+        .await
+        .map_err(unavailable)?
+    {
+        let org = swarm.org().map_err(row_unreadable)?;
+        let desired_cap =
+            turn_cap.and_then(|usd| daimyo_types::budget::usd_f64_to_microusd(usd).ok());
+        let res =
+            match crate::budgets::reserve_for_task(conn, &org, &budget_id, task_id, desired_cap)
+                .await
+            {
+                Ok(res) => res,
+                Err(mut problem) => {
+                    if problem.kind == ProblemKind::BudgetExceeded
+                        && problem.extra.get("code").and_then(Value::as_str)
+                            == Some("budget_exhausted")
+                    {
+                        problem
+                            .extra
+                            .insert("code".to_owned(), json!("swarm_budget_exhausted"));
+                    }
+                    return Err(problem);
+                }
+            };
+        let min_turn_microusd =
+            daimyo_types::budget::usd_f64_to_microusd(MIN_SWARM_TURN_USD).unwrap_or(10_000);
+        if res.effective_cap_microusd < min_turn_microusd {
+            return Err(Problem::new(ProblemKind::BudgetExceeded)
+                .with_detail(format!(
+                    "swarm {swarm_id} budget exhausted (remaining {:.4} USD)",
+                    daimyo_types::budget::microusd_to_usd_f64(res.effective_cap_microusd)
+                ))
+                .with_extra("code", json!("swarm_budget_exhausted"))
+                .with_extra(
+                    "remainingUsd",
+                    json!(daimyo_types::budget::microusd_to_usd_f64(
+                        res.effective_cap_microusd
+                    )),
+                ));
+        }
+        return Ok(Some((
+            swarm_id,
+            Some(daimyo_types::budget::microusd_to_usd_f64(
+                res.effective_cap_microusd,
+            )),
+        )));
+    }
 
     let Some(total_budget) = swarm.budget_usd else {
         return Ok(Some((swarm_id, turn_cap)));
@@ -2066,7 +2319,31 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &tasks::TaskRow, se
     let Ok(Some(swarm)) = swarms::lock(&mut tx, &swarm_id).await else {
         return;
     };
-    if settled_usd > 0.0
+    // Single ledger (review 5.1): budget-backed swarms settle exclusively onto
+    // their backing `Budget` resource (and any parent intent budget); pre-migration
+    // swarms with no backing `Budget` keep updating `swarms.settled_spend_usd`.
+    if let Ok(org) = swarm.org()
+        && let Ok(Some((Some(budget_id), label))) =
+            daimyo_store::budgets::get_swarm_accounting(&mut tx, &swarm_id).await
+    {
+        let settled_microusd =
+            daimyo_types::budget::usd_f64_to_microusd(settled_usd.max(0.0)).unwrap_or(0);
+        if let Err(err) = crate::budgets::record_task_cost_in_tx(
+            &mut tx,
+            &org,
+            &budget_id,
+            &task_id,
+            label.as_deref(),
+            None,
+            settled_microusd,
+            true,
+            None,
+        )
+        .await
+        {
+            warn!(swarm = %swarm_id, error = ?err, "failed to settle swarm turn onto backing budget");
+        }
+    } else if settled_usd > 0.0
         && let Err(err) = swarms::add_settled_spend(&mut tx, &swarm_id, settled_usd).await
     {
         warn!(swarm = %swarm_id, error = %err, "failed to add swarm settled spend");
@@ -2212,6 +2489,9 @@ async fn maybe_emit_idle(conn: &mut PgConnection, swarm: &swarms::SwarmRow) -> R
     }
     let org = swarm.org().map_err(row_unreadable)?;
     let project = swarm.project_name().map_err(row_unreadable)?;
+    let settled_spend_usd = swarm_settled_spend_usd(conn, swarm)
+        .await
+        .unwrap_or(swarm.settled_spend_usd);
     swarms::append_event(
         conn,
         &id,
@@ -2222,7 +2502,7 @@ async fn maybe_emit_idle(conn: &mut PgConnection, swarm: &swarms::SwarmRow) -> R
         SwarmAuthorKind::Engine,
         "engine",
         json!({
-            "settledSpendUsd": swarm.settled_spend_usd,
+            "settledSpendUsd": settled_spend_usd,
         }),
         true,
     )
@@ -2325,7 +2605,24 @@ async fn insert_member_in_tx(
         .idle_ttl
         .unwrap_or_else(|| sessions_spec.idle_ttl())
         .min(Duration::from_secs(24 * 60 * 60));
-    let remaining_secs = (swarm.expires_at - Utc::now()).num_seconds().max(60);
+    let (member_max_lifetime_s, member_expires_at) = match swarm.effective_expires_at() {
+        Some(exp) => {
+            let max_secs = 30 * 24 * 60 * 60;
+            let secs = (exp - Utc::now()).num_seconds().clamp(60, max_secs);
+            let capped_exp = Utc::now() + chrono::Duration::seconds(secs);
+            (secs, exp.min(capped_exp))
+        }
+        None => {
+            let lifetime = sessions_spec
+                .max_lifetime()
+                .min(Duration::from_secs(30 * 24 * 60 * 60));
+            let secs = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
+            let exp = Utc::now()
+                + chrono::Duration::from_std(lifetime)
+                    .unwrap_or_else(|_| chrono::Duration::days(30));
+            (secs, exp)
+        }
+    };
     let runtime = runtime_class(&compiled);
     let initial_state =
         if req.warm {
@@ -2358,8 +2655,8 @@ async fn insert_member_in_tx(
             owner: swarm.owner.clone(),
             state: initial_state,
             idle_ttl_s: i64::try_from(idle.as_secs()).unwrap_or(i64::MAX),
-            max_lifetime_s: remaining_secs,
-            expires_at: swarm.expires_at,
+            max_lifetime_s: member_max_lifetime_s,
+            expires_at: member_expires_at,
         },
     )
     .await
@@ -2684,14 +2981,68 @@ async fn lock_swarm(conn: &mut PgConnection, id: &SwarmId) -> Result<swarms::Swa
         .ok_or_else(|| not_found_swarm(id))
 }
 
+/// Reads the swarm's settled spend from its single authoritative ledger (5.1):
+/// the backing `Budget` resource when budget-backed, or legacy
+/// `swarms.settled_spend_usd` for pre-migration swarms with no backing Budget.
+pub(crate) async fn swarm_settled_spend_usd(
+    conn: &mut PgConnection,
+    row: &swarms::SwarmRow,
+) -> Result<f64, String> {
+    let id = row.swarm_id().map_err(|e| e.to_string())?;
+    if let Some((Some(budget_id), _)) = daimyo_store::budgets::get_swarm_accounting(conn, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        && let Some(b) = daimyo_store::budgets::get(conn, &row.org_id, &budget_id)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(daimyo_types::budget::microusd_to_usd_f64(
+            b.settled_microusd.max(b.provider_spend_microusd).max(0),
+        ));
+    }
+    Ok(row.settled_spend_usd)
+}
+
 async fn load_swarm_view(
     conn: &mut PgConnection,
     row: &swarms::SwarmRow,
 ) -> Result<SwarmView, Problem> {
     let id = row.swarm_id().map_err(row_unreadable)?;
-    let reserved = swarms::reserved_spend_usd(conn, &id)
+    let swarm_acct = daimyo_store::budgets::get_swarm_accounting(conn, &id)
         .await
         .map_err(unavailable)?;
+    let (accounting, reserved) = match swarm_acct {
+        Some((Some(budget_id), label)) => {
+            let reserved = if budget_id == format!("swarm:{id}") {
+                let micro = daimyo_store::budgets::sum_reserved(conn, &row.org_id, &budget_id)
+                    .await
+                    .map_err(unavailable)?;
+                daimyo_types::budget::microusd_to_usd_f64(micro)
+            } else {
+                swarms::reserved_spend_usd(conn, &id)
+                    .await
+                    .map_err(unavailable)?
+            };
+            (
+                Some(daimyo_types::budget::AccountingBinding {
+                    budget_id,
+                    budget_org: None,
+                    label,
+                    operation: None,
+                }),
+                reserved,
+            )
+        }
+        _ => (
+            None,
+            swarms::reserved_spend_usd(conn, &id)
+                .await
+                .map_err(unavailable)?,
+        ),
+    };
+    let settled_spend_usd = swarm_settled_spend_usd(conn, row)
+        .await
+        .unwrap_or(row.settled_spend_usd);
     let members = swarms::list_members(conn, &id)
         .await
         .map_err(unavailable)?
@@ -2704,11 +3055,11 @@ async fn load_swarm_view(
         project: row.project_name().map_err(row_unreadable)?,
         owner: row.owner.clone(),
         state: row.state,
-        ttl: row.ttl_s,
-        expires_at: row.expires_at,
+        ttl: row.effective_ttl_s(),
+        expires_at: row.effective_expires_at(),
         budget_usd: row.budget_usd,
         member_turn_budget_usd: row.member_turn_budget_usd,
-        settled_spend_usd: row.settled_spend_usd,
+        settled_spend_usd,
         reserved_spend_usd: reserved,
         max_hops: u32::try_from(row.max_hops).unwrap_or(DEFAULT_SWARM_MAX_HOPS),
         max_members: u32::try_from(row.max_members).unwrap_or(DEFAULT_SWARM_MAX_MEMBERS),
@@ -2722,6 +3073,7 @@ async fn load_swarm_view(
         updated_at: row.updated_at,
         ended_at: row.ended_at,
         key: row.swarm_key.clone(),
+        accounting,
         members,
     })
 }
@@ -2790,7 +3142,11 @@ fn item_view_of(row: &swarms::SwarmItemRow) -> Result<SwarmItemView, Problem> {
 }
 
 fn ensure_open(swarm: &swarms::SwarmRow) -> Result<(), Problem> {
-    if swarm.state != SwarmState::Open || Utc::now() >= swarm.expires_at {
+    if swarm.state != SwarmState::Open
+        || swarm
+            .effective_expires_at()
+            .is_some_and(|exp| Utc::now() >= exp)
+    {
         return Err(Problem::new(ProblemKind::Conflict)
             .with_detail(format!("swarm {} is not open", swarm.id)));
     }
@@ -2805,6 +3161,66 @@ fn swarm_resource_of(row: &swarms::SwarmRow) -> Result<Resource, Problem> {
         owner: row.owner.clone(),
         state: row.state.as_str().to_owned(),
     })
+}
+
+pub(crate) async fn authorize_swarm_row(
+    deps: &EngineDeps,
+    principal: &Principal,
+    action: Action,
+    row: &swarms::SwarmRow,
+    caller: &daimyo_authz::AuthzContext,
+) -> Result<(), Problem> {
+    authorize_swarm(deps, principal, action, row, caller).await
+}
+
+fn swarm_create_hash(req: &CreateSwarm) -> String {
+    let members: Vec<Value> = req
+        .members
+        .iter()
+        .map(|m| {
+            json!({
+                "agent": m.agent.as_str(),
+                "operation": m.operation.as_str(),
+                "endpoint": m.endpoint,
+                "alias": m.alias,
+                "idleTtl": m.idle_ttl.map(|d| d.as_secs()),
+                "turnBudgetUsd": m.turn_budget_usd,
+                "warm": m.warm,
+                "replyTo": m.reply_to,
+                "memory": &m.memory,
+                "declaredMemory": &m.declared_memory,
+            })
+        })
+        .collect();
+    let shape = json!({
+        "project": req.project.as_str(),
+        "ttl": req.ttl.map(|d| d.as_secs()),
+        "budgetUsd": req.budget_usd,
+        "memberTurnBudgetUsd": req.member_turn_budget_usd,
+        "maxHops": req.max_hops,
+        "maxMembers": req.max_members,
+        "maxConcurrentSessions": req.max_concurrent_sessions,
+        "approvers": &req.approvers,
+        "metadata": &req.metadata,
+        "members": members,
+        "key": &req.key,
+        "onClosed": req.on_closed,
+        "accounting": &req.accounting,
+    });
+    idempotency::request_hash(&shape)
+}
+
+fn swarm_message_hash(swarm_id: &SwarmId, req: &PostSwarmMessage) -> String {
+    let shape = json!({
+        "swarmId": swarm_id.as_str(),
+        "to": &req.to,
+        "body": &req.body,
+        "files": &req.files,
+        "correlationId": &req.correlation_id,
+        "metadata": &req.metadata,
+        "steer": req.steer,
+    });
+    idempotency::request_hash(&shape)
 }
 
 async fn authorize_swarm(

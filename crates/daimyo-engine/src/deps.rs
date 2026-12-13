@@ -93,28 +93,110 @@ pub struct EngineDeps {
 
 impl EngineDeps {
     /// Refreshes policies without rotating credentials or the journal/memory sinks.
+    ///
+    /// Never holds a DB connection or lock across backend I/O (R3 G2). Enforces
+    /// a fail-closed revocation check before I/O, relies on the sidecar/backend
+    /// one-way revocation latch during `replace_grants`, and re-checks under a
+    /// `FOR UPDATE` row lock after I/O (immediately fencing to `revoked` if a
+    /// concurrent `:revoke-grants` landed while `replace_grants` was in flight).
     pub(crate) async fn refresh_tool_policies(
         &self,
         handle: &daimyo_launcher::Handle,
         context: &daimyo_broker::MintContext,
     ) -> Result<(), String> {
+        let revoked_before = {
+            let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
+            match &context.workload {
+                daimyo_types::workload::Workload::Task(task_id) => {
+                    daimyo_store::grant_state::get_task(&mut conn, task_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_none_or(|s| s.grant_revoked_epoch.is_some())
+                }
+                daimyo_types::workload::Workload::Session(session_id) => {
+                    daimyo_store::grant_state::get_session(&mut conn, session_id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .is_none_or(|s| s.grant_revoked_epoch.is_some())
+                }
+            }
+        };
+        if revoked_before {
+            return Ok(());
+        }
         let mut file = self
             .backend
             .read_grants(handle)
             .await
             .map_err(|e| e.to_string())?;
-        let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
-        let policies = self
-            .broker
-            .tool_policies(&mut conn, context, &file.grants)
-            .await
-            .map_err(|e| e.to_string())?;
+        if file.revoked {
+            return Ok(());
+        }
+        let policies = {
+            let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
+            self.broker
+                .tool_policies(&mut conn, context, &file.grants)
+                .await
+                .map_err(|e| e.to_string())?
+        };
         if file.tool_policies != policies {
             file.tool_policies = policies;
             self.backend
                 .replace_grants(handle, &file)
                 .await
                 .map_err(|e| e.to_string())?;
+            // Post-install check under transaction-scoped `FOR UPDATE` row lock:
+            // if `:revoke-grants` committed concurrently, re-fence immediately.
+            let revoked_after = {
+                let mut tx = self.store.engine_tx().await.map_err(|e| e.to_string())?;
+                let revoked = match &context.workload {
+                    daimyo_types::workload::Workload::Task(id) => {
+                        let r = daimyo_store::grant_state::get_task_for_update(&mut tx, id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .is_none_or(|s| s.grant_revoked_epoch.is_some());
+                        if !r {
+                            let _ =
+                                daimyo_store::grant_state::bump_task_grant_epoch(&mut tx, id).await;
+                        }
+                        r
+                    }
+                    daimyo_types::workload::Workload::Session(id) => {
+                        let r = daimyo_store::grant_state::get_session_for_update(&mut tx, id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .is_none_or(|s| s.grant_revoked_epoch.is_some());
+                        if !r {
+                            let _ =
+                                daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, id)
+                                    .await;
+                        }
+                        r
+                    }
+                };
+                let _ = tx.commit().await;
+                revoked
+            };
+            if revoked_after {
+                let empty = daimyo_types::grants::GrantsFile::revoked(context.workload.clone());
+                let res = self.backend.replace_grants(handle, &empty).await;
+                if matches!(
+                    res,
+                    Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                ) && let Ok(mut conn) = self.store.engine_conn().await
+                {
+                    match &context.workload {
+                        daimyo_types::workload::Workload::Task(id) => {
+                            let _ =
+                                daimyo_store::grant_state::mark_task_drained(&mut conn, id).await;
+                        }
+                        daimyo_types::workload::Workload::Session(id) => {
+                            let _ = daimyo_store::grant_state::mark_session_drained(&mut conn, id)
+                                .await;
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

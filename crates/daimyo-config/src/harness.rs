@@ -441,16 +441,8 @@ fn validate_reasoning_effort(
     field: &str,
     conditions: &mut Vec<Condition>,
 ) {
-    if !kind.supports_reasoning_effort() {
-        conditions.push(not_ready(
-            ConditionReason::HarnessUnsupported,
-            format!("{field} is not supported by the {kind} harness; only molecule supports reasoningEffort"),
-        ));
-    } else if effort.trim().is_empty() {
-        conditions.push(not_ready(
-            ConditionReason::HarnessUnsupported,
-            format!("{field} must not be empty"),
-        ));
+    if let Err(message) = kind.validate_reasoning_effort(effort, field) {
+        conditions.push(not_ready(ConditionReason::HarnessUnsupported, message));
     }
 }
 

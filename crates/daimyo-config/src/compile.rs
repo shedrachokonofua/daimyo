@@ -525,6 +525,34 @@ impl CompiledRevision {
             .map(str::to_owned)
     }
 
+    /// Effective reasoning effort for a harness task under the precedence cascade:
+    /// `agent.harness.reasoningEffort` <- `operation.harness.reasoningEffort` <- `task_effort`.
+    /// Returns `None` when omitted throughout or for non-harness revisions.
+    pub fn effective_reasoning_effort(
+        &self,
+        operation: &OperationName,
+        task_effort: Option<&str>,
+    ) -> Option<String> {
+        self.harness?;
+        let harness = self.config_contents.get("harness")?;
+        if let Some(effort) = task_effort {
+            return Some(effort.to_owned());
+        }
+        let op_effort = harness
+            .get("operations")
+            .and_then(Value::as_array)
+            .and_then(|ops| {
+                ops.iter()
+                    .find(|op| op.get("name").and_then(Value::as_str) == Some(operation.as_str()))
+            })
+            .and_then(|op| op.get("harness"))
+            .and_then(|ov| ov.get("reasoningEffort"))
+            .and_then(Value::as_str);
+        op_effort
+            .or_else(|| harness.get("reasoningEffort").and_then(Value::as_str))
+            .map(str::to_owned)
+    }
+
     /// Narrowed LiteLLM model list for a harness task:
     /// `[effective_model, ...harness.models.{small,subagent,compaction}, ...harness.fallbackModels]`
     /// deduplicated in order. Returns `None` for image agents (which keep
@@ -1169,8 +1197,9 @@ pub fn validate_git_grants(grants: &[GrantSpec], allowed: &[String]) -> Result<(
         .collect::<Result<Vec<_>, _>>()?;
     for grant in grants {
         let Some(git) = &grant.git else { continue };
-        let pattern = RepoPattern::parse(&git.repo)
-            .map_err(|error| format!("git grant {:?} repo {:?}: {error}", grant.name, git.repo))?;
+        let pattern = git
+            .validate()
+            .map_err(|error| format!("git grant {:?}: {error}", grant.name))?;
         if !allowed.is_empty() && !allowed.iter().any(|scope| pattern.within(scope)) {
             return Err(format!(
                 "git grant {:?} repo {:?} is outside org git.allowedRepos",
@@ -3125,8 +3154,39 @@ mod tests {
             "{failure:?}"
         );
 
-        // Non-molecule harness refuses temperature and reasoningEffort.
+        // omp and claude-code accept low, medium, high reasoningEffort and reject unsupported levels.
+        let cli_image = format!("registry.example/harness@{DIGEST}");
+        for kind in [HarnessKind::Omp, HarnessKind::ClaudeCode] {
+            for level in ["low", "medium", "high"] {
+                let mut cli = harness_agent();
+                cli.harness.as_mut().unwrap().kind = kind;
+                cli.harness.as_mut().unwrap().image = Some(cli_image.clone());
+                cli.harness.as_mut().unwrap().reasoning_effort = Some(level.to_owned());
+                let compiled = compile(&cli)
+                    .await
+                    .expect("omp and claude-code accept low/medium/high reasoningEffort");
+                assert_eq!(
+                    compiled.config_contents["harness"]["reasoningEffort"],
+                    level
+                );
+            }
+            let mut bad_level = harness_agent();
+            bad_level.harness.as_mut().unwrap().kind = kind;
+            bad_level.harness.as_mut().unwrap().image = Some(cli_image.clone());
+            bad_level.harness.as_mut().unwrap().reasoning_effort = Some("extreme".to_owned());
+            let failure = compile(&bad_level).await.unwrap_err();
+            assert!(
+                failure
+                    .iter()
+                    .any(|c| c.reason == reason::HARNESS_UNSUPPORTED
+                        && c.message.contains("harness.reasoningEffort")),
+                "{failure:?}"
+            );
+        }
+
+        // Non-molecule harness refuses temperature; strands refuses reasoningEffort.
         let mut non_mol = harness_agent();
+        non_mol.harness.as_mut().unwrap().kind = HarnessKind::Strands;
         non_mol.harness.as_mut().unwrap().temperature = Some(0.2);
         non_mol.harness.as_mut().unwrap().reasoning_effort = Some("low".to_owned());
         let failure = compile(&non_mol).await.unwrap_err();
@@ -3408,9 +3468,36 @@ mod tests {
         .unwrap_err();
         assert!(has_reason(&err, reason::SKILL_INVALID), "{err:?}");
 
-        // Non-molecule harness refuses op.harness.temperature & op.harness.reasoningEffort.
+        // Claude Code accepts op.harness.reasoningEffort (low/medium/high) but still refuses temperature.
         let mut claude = harness_agent();
         claude.operations = vec![OperationSpec {
+            name: OperationName::new("ask").unwrap(),
+            input_schema: None,
+            output_schema: None,
+            deadline: None,
+            prompt_template: None,
+            harness: Some(daimyo_types::crd::OperationHarnessOverride {
+                reasoning_effort: Some("high".to_owned()),
+                ..Default::default()
+            }),
+        }];
+        let compiled_claude = compile(&claude)
+            .await
+            .expect("claude-code accepts valid operation reasoningEffort");
+        assert_eq!(
+            compiled_claude.effective_reasoning_effort(&OperationName::new("ask").unwrap(), None),
+            Some("high".to_owned())
+        );
+        assert_eq!(
+            compiled_claude
+                .effective_reasoning_effort(&OperationName::new("ask").unwrap(), Some("low")),
+            Some("low".to_owned())
+        );
+
+        // Strands refuses both op.harness.temperature & op.harness.reasoningEffort.
+        let mut strands = harness_agent();
+        strands.harness.as_mut().unwrap().kind = HarnessKind::Strands;
+        strands.operations = vec![OperationSpec {
             name: OperationName::new("ask").unwrap(),
             input_schema: None,
             output_schema: None,
@@ -3422,7 +3509,7 @@ mod tests {
                 ..Default::default()
             }),
         }];
-        let err = compile(&claude).await.unwrap_err();
+        let err = compile(&strands).await.unwrap_err();
         assert!(
             err.iter()
                 .any(|c| c.reason == reason::HARNESS_UNSUPPORTED
