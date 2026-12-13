@@ -17,6 +17,17 @@ use crate::crd::{
 };
 use crate::git_pattern::RefPattern;
 
+/// Whether any grant in `grants` is a ref-scoped Git write grant that requires
+/// a sidecar advertising `scoped-git-writes` enforcement (§8.6, 1.5).
+pub fn has_scoped_git_write_spec(grants: &[GrantSpec]) -> bool {
+    grants.iter().any(|grant| {
+        grant.git.as_ref().is_some_and(|git| {
+            git.access == GitAccess::Write
+                && (git.refs.is_some() || git.expected_old_sha.is_some() || git.fast_forward_only)
+        })
+    })
+}
+
 /// Validates `requested` as a narrow-only projection of `ceiling`.
 ///
 /// Omitted ceiling entries are dropped; an empty `requested` slice retains no

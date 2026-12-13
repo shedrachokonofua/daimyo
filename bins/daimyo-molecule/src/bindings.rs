@@ -1410,6 +1410,9 @@ pub fn select_git_grant(
             repo: pattern,
             access,
             token,
+            refs,
+            expected_old_sha,
+            fast_forward_only,
             ..
         } = grant
         else {
@@ -1425,8 +1428,17 @@ pub fn select_git_grant(
             continue;
         }
         found_repo = true;
-        if service == GitService::ReceivePack && *access != GitAccess::Write {
-            continue;
+        if service == GitService::ReceivePack {
+            if *access != GitAccess::Write {
+                continue;
+            }
+            // Molecule runs without a sidecar proxy to enforce ref scopes;
+            // never hand out raw push credentials for a scoped Git grant (§8.6, 1.5).
+            if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only {
+                anyhow::bail!(
+                    "git remote {url} carries a scoped write grant which is unsupported on molecule"
+                );
+            }
         }
         let base = upstream.as_str().trim_end_matches('/');
         return Ok((format!("{base}/{repo}.git"), token.expose().to_owned()));
@@ -2799,6 +2811,25 @@ mod tests {
                 "{refused} must be refused"
             );
         }
+
+        // 1.5: scoped Git write grants must be refused on Molecule ReceivePack.
+        let scoped = vec![IssuedGrant::Git {
+            name: "scoped".to_owned(),
+            upstream: url::Url::parse("https://git.example").unwrap(),
+            repo: "so/app".to_owned(),
+            access: GitAccess::Write,
+            token: SecretString::new("tok".to_owned()),
+            refs: Some(vec!["refs/heads/cicada/*".to_owned()]),
+            expected_old_sha: None,
+            fast_forward_only: false,
+        }];
+        let err = select_git_grant(
+            &scoped,
+            "https://git.example/so/app.git",
+            GitService::ReceivePack,
+        )
+        .expect_err("molecule must refuse scoped git push");
+        assert!(err.to_string().contains("scoped write grant"), "{err}");
     }
 
     #[test]

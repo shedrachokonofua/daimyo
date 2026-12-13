@@ -180,8 +180,15 @@ pub trait Backend: Send + Sync {
     /// the sidecar could have acted, or the Secret patch failed after it did),
     /// so the file's credentials MUST stay valid; any other error says nothing
     /// was installed and the caller keeps the set it replaces.
+    /// Replaces the workload's live grants file without restarting it (§8.4).
     async fn replace_grants(&self, handle: &Handle, grants: &GrantsFile)
     -> Result<(), LaunchError>;
+
+    /// Probes whether the running pod's sidecar advertises `scoped-git-writes`
+    /// enforcement before installing a ref-scoped Git write grant (§8.6, 1.5).
+    async fn sidecar_supports_scoped_git(&self, _handle: &Handle) -> Result<bool, LaunchError> {
+        Ok(true)
+    }
 
     /// Every pod, grants Secret and config ConfigMap in `namespace` carrying
     /// the task label ([`crate::manifest::LABEL_TASK`]), whatever created it.

@@ -598,7 +598,16 @@ pub(crate) async fn supervise_command_task(
             cache_affinity: None,
         };
 
-        let started_handle = match deps.backend.start_command(&launch_spec, &spec).await {
+        let full_grants_if_scoped = launch_spec
+            .grants
+            .has_scoped_git_write()
+            .then(|| launch_spec.grants.clone());
+        let mut initial_launch = launch_spec.clone();
+        if full_grants_if_scoped.is_some() {
+            initial_launch.grants = launch_spec.grants.without_scoped_git_writes();
+        }
+
+        let started_handle = match deps.backend.start_command(&initial_launch, &spec).await {
             Ok(h) => h,
             Err(err) => {
                 finish_terminal(
@@ -617,6 +626,55 @@ pub(crate) async fn supervise_command_task(
                 return SuperviseOutcome::Terminal(TaskState::Failed);
             }
         };
+        if let Some(full_grants) = full_grants_if_scoped {
+            let supported = deps
+                .backend
+                .sidecar_supports_scoped_git(&started_handle)
+                .await
+                .unwrap_or(false);
+            if !supported {
+                let _ = deps.backend.finish(&started_handle).await;
+                finish_terminal(
+                    &deps,
+                    &task,
+                    TaskState::Starting,
+                    TaskInput::StartFailed,
+                    tasks::TaskPatch {
+                        failure_message: Some(
+                            "sidecar does not advertise scoped-git-writes capability".into(),
+                        ),
+                        ended: true,
+                        ..Default::default()
+                    },
+                    &events,
+                )
+                .await;
+                return SuperviseOutcome::Terminal(TaskState::Failed);
+            }
+            if let Err(err) = deps
+                .backend
+                .replace_grants(&started_handle, &full_grants)
+                .await
+            {
+                let _ = deps.backend.finish(&started_handle).await;
+                finish_terminal(
+                    &deps,
+                    &task,
+                    TaskState::Starting,
+                    TaskInput::StartFailed,
+                    tasks::TaskPatch {
+                        failure_message: Some(format!(
+                            "installing scoped git grants on command task failed: {err}"
+                        )),
+                        ended: true,
+                        ..Default::default()
+                    },
+                    &events,
+                )
+                .await;
+                return SuperviseOutcome::Terminal(TaskState::Failed);
+            }
+        }
 
         // Persist backend_handle and move Starting -> Running.
         let running_patch = tasks::TaskPatch {

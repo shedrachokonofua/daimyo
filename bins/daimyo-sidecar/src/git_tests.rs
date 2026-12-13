@@ -159,6 +159,7 @@ async fn spawn_backend(backend: GitBackend) -> String {
                 },
             ),
         )
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .with_state(backend);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -897,4 +898,228 @@ async fn non_revoked_reload_preserves_startup_listener_on_missing_port_grant() {
         code_revoked == "403" || code_revoked == "404",
         "revoked reload must drop listener routes (got HTTP {code_revoked})"
     );
+}
+
+/// 1.7 (`RVG1` + `RVG2`): large (> http.postBuffer) and shallow (`--depth 1`)
+/// pushes to a granted ref must stream and succeed, while pushes to disallowed
+/// refs remain refused.
+#[tokio::test]
+async fn scoped_git_grant_streams_large_and_shallow_pushes() {
+    let _server = SERVER.lock().await;
+    let scratch = TempDir::new("scoped-large-shallow");
+    let backend = GitBackend {
+        root: scratch.0.clone(),
+    };
+    backend.repo("seven30/routefit");
+    let upstream = spawn_backend(backend).await;
+    let allowed_ref = "refs/heads/cicada/v2/action-42";
+    let _sidecar = start_sidecar_scoped(
+        &upstream,
+        "seven30/routefit",
+        GitAccess::Write,
+        Some(vec![allowed_ref.to_owned()]),
+        None,
+    )
+    .await;
+
+    let url = format!("http://127.0.0.1:{}/seven30/routefit.git", ports::GIT);
+    let work = scratch.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    git(&work, &["clone", &url, "."]).await;
+    git(&work, &["config", "user.email", "a@d.test"]).await;
+    git(&work, &["config", "user.name", "a"]).await;
+    for i in 0..3 {
+        std::fs::write(work.join("f.txt"), format!("{i}\n")).unwrap();
+        git(&work, &["add", "f.txt"]).await;
+        git(&work, &["commit", "-m", &format!("c{i}")]).await;
+    }
+    let small = git_output(&work, &["push", "origin", &format!("HEAD:{allowed_ref}")]).await;
+    assert!(
+        small.status.success(),
+        "small push failed: {}",
+        String::from_utf8_lossy(&small.stderr)
+    );
+
+    // 3 MiB incompressible blob -> pack > http.postBuffer (1 MiB), triggering git's `0000` probe + chunked pack.
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut blob = Vec::with_capacity(3 << 20);
+    while blob.len() < (3 << 20) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        blob.extend_from_slice(&x.to_le_bytes());
+    }
+    std::fs::write(work.join("big.bin"), &blob).unwrap();
+    git(&work, &["add", "big.bin"]).await;
+    git(&work, &["commit", "-m", "big"]).await;
+    let big = git_output(&work, &["push", "origin", &format!("HEAD:{allowed_ref}")]).await;
+    assert!(
+        big.status.success(),
+        "3 MiB push to granted ref must succeed: {}",
+        String::from_utf8_lossy(&big.stderr)
+    );
+
+    // Large push to a disallowed ref must still be refused.
+    let big_disallowed = git_output(&work, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(
+        !big_disallowed.status.success(),
+        "large push to disallowed ref must be refused"
+    );
+
+    // Shallow `--depth 1` clone sends `shallow <oid>` pkt-lines before ref updates.
+    let shallow = scratch.0.join("shallow");
+    std::fs::create_dir_all(&shallow).unwrap();
+    let cl = git_output(
+        &shallow,
+        &[
+            "clone",
+            "--depth",
+            "1",
+            "--branch",
+            "cicada/v2/action-42",
+            &url,
+            ".",
+        ],
+    )
+    .await;
+    assert!(
+        cl.status.success(),
+        "shallow clone failed: {}",
+        String::from_utf8_lossy(&cl.stderr)
+    );
+    git(&shallow, &["config", "user.email", "a@d.test"]).await;
+    git(&shallow, &["config", "user.name", "a"]).await;
+    std::fs::write(shallow.join("s.txt"), "s\n").unwrap();
+    git(&shallow, &["add", "s.txt"]).await;
+    git(&shallow, &["commit", "-m", "from shallow"]).await;
+    let sp = git_output(
+        &shallow,
+        &["push", "origin", &format!("HEAD:{allowed_ref}")],
+    )
+    .await;
+    assert!(
+        sp.status.success(),
+        "push from shallow clone to granted ref must succeed: {}",
+        String::from_utf8_lossy(&sp.stderr)
+    );
+
+    // Shallow push to disallowed ref must still be refused.
+    let sp_bad = git_output(&shallow, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(
+        !sp_bad.status.success(),
+        "shallow push to disallowed ref must be refused"
+    );
+}
+
+/// 1.6: `/drain-status` must report `inFlightGitWrites >= 1` until the upstream
+/// `git-receive-pack` response body has finished streaming, not merely until
+/// response headers arrive.
+#[tokio::test]
+async fn drain_status_stays_nonzero_while_receive_pack_response_body_streams() {
+    use http_body_util::StreamBody;
+    use hyper::body::Frame;
+
+    let _server = SERVER.lock().await;
+    let headers_sent = Arc::new(tokio::sync::Notify::new());
+    let finish_body = Arc::new(tokio::sync::Notify::new());
+    let headers_tx = Arc::clone(&headers_sent);
+    let finish_rx = Arc::clone(&finish_body);
+
+    let app = axum::Router::new().route(
+        "/seven30/routefit.git/git-receive-pack",
+        axum::routing::post(move || {
+            let headers_tx = Arc::clone(&headers_tx);
+            let finish_rx = Arc::clone(&finish_rx);
+            async move {
+                let (tx, rx) =
+                    tokio::sync::mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(2);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(Frame::data(Bytes::from_static(b"000eunpack ok\n"))))
+                        .await;
+                    headers_tx.notify_one();
+                    finish_rx.notified().await;
+                    let _ = tx.send(Ok(Frame::data(Bytes::from_static(b"0000")))).await;
+                });
+                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|item| (item, rx))
+                });
+                http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .header("content-type", "application/x-git-receive-pack-result")
+                    .body(axum::body::Body::new(StreamBody::new(stream)))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let upstream_url = format!("http://{addr}");
+
+    let _sidecar = start_sidecar_scoped(
+        &upstream_url,
+        "seven30/routefit",
+        GitAccess::Write,
+        Some(vec!["refs/heads/cicada/action-1".to_owned()]),
+        None,
+    )
+    .await;
+
+    // Send a valid scoped receive-pack push; response headers arrive immediately
+    // while the response body remains open until `finish_body` is notified.
+    let line = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/cicada/action-1\0report-status\n";
+    let mut push_body = format!("{:04x}", line.len() + 4).into_bytes();
+    push_body.extend_from_slice(line.as_bytes());
+    push_body.extend_from_slice(b"0000PACKdummy");
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!(
+            "http://127.0.0.1:{}/seven30/routefit.git/git-receive-pack",
+            ports::GIT
+        ))
+        .body(push_body)
+        .send()
+        .await
+        .expect("headers received");
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    headers_sent.notified().await;
+
+    // Headers have arrived, body is still streaming -> inFlightGitWrites MUST be 1!
+    let mid: serde_json::Value = client
+        .get(format!(
+            "http://127.0.0.1:{}/drain-status",
+            ports::READINESS
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        mid["inFlightGitWrites"], 1,
+        "inFlightGitWrites must remain 1 while receive-pack response body is streaming"
+    );
+
+    // Finish the response body and drain it on the client -> counter drops to 0.
+    finish_body.notify_one();
+    let _body_bytes = resp.bytes().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let done: serde_json::Value = client
+        .get(format!(
+            "http://127.0.0.1:{}/drain-status",
+            ports::READINESS
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(done["inFlightGitWrites"], 0);
+    upstream_task.abort();
 }

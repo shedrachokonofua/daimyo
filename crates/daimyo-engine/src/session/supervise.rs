@@ -1222,7 +1222,7 @@ impl Guard {
             daimyo_launcher::WorkspaceVolume::EmptyDir
         };
         let mut spec = self.launch_spec(
-            set.file,
+            set.file.clone(),
             restore,
             journal_restore,
             presigned,
@@ -1231,6 +1231,37 @@ impl Guard {
             workspace,
         )?;
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec).await?;
+        // Re-check session grant revocation right before starting the pod (1.4).
+        let revoked_before_start = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
+            Err(_) => false,
+        };
+        if revoked_before_start {
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ = self
+                    .deps
+                    .broker
+                    .revoke_set(&mut conn, &Workload::Session(self.session()?), &set.id)
+                    .await;
+                let _ =
+                    daimyo_store::grant_state::mark_session_drained(&mut conn, &self.session()?)
+                        .await;
+            }
+            self.fail_start("session grants were revoked before launch")
+                .await?;
+            return Ok(None);
+        }
+        let full_grants_if_scoped = spec
+            .grants
+            .has_scoped_git_write()
+            .then(|| spec.grants.clone());
+        if full_grants_if_scoped.is_some() {
+            spec.grants = spec.grants.without_scoped_git_writes();
+        }
         let prepared = Instant::now();
         let started = match self.deps.backend.start(&spec).await {
             Err(err @ daimyo_launcher::LaunchError::MissingComponent { .. }) => {
@@ -1315,6 +1346,59 @@ impl Guard {
                 return Ok(None);
             }
         };
+        // Re-check session grant revocation immediately after start (1.4).
+        let revoked_during_start = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
+            Err(_) => false,
+        };
+        if revoked_during_start {
+            let session_id = self.session()?;
+            let empty =
+                daimyo_types::grants::GrantsFile::revoked(Workload::Session(session_id.clone()));
+            let _ = self.deps.backend.replace_grants(&handle, &empty).await;
+            let _ = self.deps.backend.finish(&handle).await;
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ = self
+                    .deps
+                    .broker
+                    .revoke_set(&mut conn, &Workload::Session(session_id.clone()), &set.id)
+                    .await;
+                let _ =
+                    daimyo_store::grant_state::mark_session_drained(&mut conn, &session_id).await;
+            }
+            self.fail_start("session grants were revoked during launch")
+                .await?;
+            return Ok(None);
+        }
+        if let Some(full_grants) = full_grants_if_scoped {
+            let supported = self
+                .deps
+                .backend
+                .sidecar_supports_scoped_git(&handle)
+                .await
+                .unwrap_or(false);
+            if !supported {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.fail_start("sidecar does not advertise scoped-git-writes capability")
+                    .await?;
+                return Ok(None);
+            }
+            if let Err(err) = self
+                .deps
+                .backend
+                .replace_grants(&handle, &full_grants)
+                .await
+            {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.fail_start(&format!("installing scoped git grants failed: {err}"))
+                    .await?;
+                return Ok(None);
+            }
+        }
         // The backend reported its own stages; these two bracket them, as
         // the task supervisor's do. A failed attempt records nothing, so
         // `total` is the attempt that reached readiness, not its retries.
@@ -1860,6 +1944,26 @@ impl Guard {
                     .map_err(|e| e.to_string())?;
                 }
             }
+        }
+        // Re-check session revocation right before installing per-turn keys (1.4).
+        let session = self.session()?;
+        let revoked_now = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => daimyo_store::grant_state::get_session(&mut conn, &session)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
+            Err(_) => false,
+        };
+        if revoked_now {
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ = self
+                    .deps
+                    .broker
+                    .revoke_set(&mut conn, &Workload::Session(session), &set.id)
+                    .await;
+            }
+            return Err("session grants were revoked before installing per-turn keys".to_owned());
         }
         self.deps
             .backend

@@ -23,6 +23,12 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("probe") {
         return probe();
     }
+    // `daimyo-sidecar capabilities` lets the launcher confirm before issuing a
+    // scoped Git grant that this sidecar image enforces scoped Git writes (§8.6).
+    if std::env::args().nth(1).as_deref() == Some("capabilities") {
+        println!("scoped-git-writes");
+        return ExitCode::SUCCESS;
+    }
     // Under a 500m cgroup quota `available_parallelism()` reports 1. Keep at
     // least 2 Tokio worker threads so background journal/memory tasks cannot
     // compete with the proxy LocalSet thread even while driving async S3 I/O.

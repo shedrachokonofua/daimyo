@@ -111,6 +111,43 @@ impl GrantsFile {
         file
     }
 
+    /// Whether this grants file carries any ref-scoped Git write grant that
+    /// requires a sidecar advertising `scoped-git-writes` (§8.6, 1.5).
+    pub fn has_scoped_git_write(&self) -> bool {
+        self.grants.iter().any(|g| {
+            matches!(
+                g,
+                IssuedGrant::Git {
+                    access: GitAccess::Write,
+                    refs,
+                    expected_old_sha,
+                    fast_forward_only,
+                    ..
+                } if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only
+            )
+        })
+    }
+
+    /// Returns a copy of this grants file with every scoped Git write grant
+    /// omitted so an unverified/legacy sidecar never receives scoped Git
+    /// credentials at pod startup (§8.6, 1.5).
+    pub fn without_scoped_git_writes(&self) -> Self {
+        let mut copy = self.clone();
+        copy.grants.retain(|g| {
+            !matches!(
+                g,
+                IssuedGrant::Git {
+                    access: GitAccess::Write,
+                    refs,
+                    expected_old_sha,
+                    fast_forward_only,
+                    ..
+                } if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only
+            )
+        });
+        copy
+    }
+
     /// Sets the organization name for this workload.
     pub fn with_org(mut self, org: impl Into<String>) -> Self {
         self.org = Some(org.into());

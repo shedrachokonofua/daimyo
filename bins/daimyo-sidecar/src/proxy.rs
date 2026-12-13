@@ -43,6 +43,53 @@ pub type ProxyClient = Client<Connector, Incoming>;
 /// An upstream client for bodies the MCP allowlist read whole (§9.1).
 pub type BufferedClient = Client<Connector, Full<Bytes>>;
 
+/// An upstream client that streams a validated prefix followed by remaining `Incoming` frames
+/// (used for scoped `git-receive-pack` pushes without buffering the packfile).
+pub type PrefixedClient = Client<Connector, PrefixedBody>;
+
+/// Streaming request body yielding a validated prefix chunk followed by the rest of `Incoming`.
+pub struct PrefixedBody {
+    prefix: Option<Bytes>,
+    rest: Incoming,
+}
+
+impl PrefixedBody {
+    fn new(prefix: Bytes, rest: Incoming) -> Self {
+        let prefix = (!prefix.is_empty()).then_some(prefix);
+        Self { prefix, rest }
+    }
+}
+
+impl Body for PrefixedBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(chunk) = self.prefix.take() {
+            return std::task::Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
+        std::pin::Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_none() && self.rest.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let prefix_len = self.prefix.as_ref().map_or(0, |b| b.len() as u64);
+        let rest = self.rest.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(rest.lower().saturating_add(prefix_len));
+        if let Some(upper) = rest.upper() {
+            hint.set_upper(upper.saturating_add(prefix_len));
+        }
+        hint
+    }
+}
+
 /// The W3C trace-context header the proxy continues (§15.4).
 const TRACEPARENT: http::HeaderName = http::HeaderName::from_static("traceparent");
 
@@ -129,6 +176,8 @@ pub struct Clients {
     pub streaming: ProxyClient,
     /// Sends bodies the MCP allowlist read whole (§9.1).
     pub buffered: BufferedClient,
+    /// Streams scoped `git-receive-pack` pushes (validated command prefix + unbuffered packfile).
+    pub git_streaming: PrefixedClient,
     /// Streams a file as the body of a brokered tool call (§9.6).
     pub files: crate::files::FilesClient,
     /// Where the `$file` and `$out` paths of those calls resolve (§9.6).
@@ -172,6 +221,7 @@ impl Clients {
         Self {
             streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
             buffered: Client::builder(TokioExecutor::new()).build(connector.clone()),
+            git_streaming: Client::builder(TokioExecutor::new()).build(connector.clone()),
             files: Client::builder(TokioExecutor::new()).build(connector),
             roots: Arc::new(crate::files::FileRoots::from_env()),
             kubernetes: Arc::new(std::sync::Mutex::new(None)),
@@ -435,28 +485,30 @@ pub async fn forward(
         && method == http::Method::POST
         && is_git_receive_pack_target(target)
     {
-        let _guard = GitWriteGuard::enter(&clients.in_flight_git_writes);
+        let guard = GitWriteGuard::enter(&clients.in_flight_git_writes);
         if refs.is_some() || expected_old_sha.is_some() {
             return forward_scoped_git_receive_pack(
                 route,
                 target,
-                &clients.buffered,
+                &clients.git_streaming,
                 upstream_uri,
                 request,
                 method,
                 refs.as_deref(),
                 expected_old_sha.as_deref(),
+                guard,
                 started,
             )
             .await;
         }
-        return forward_plain(
+        return forward_plain_with_guard(
             route,
             target,
             &clients.streaming,
             upstream_uri,
             request,
             method,
+            Some(guard),
             started,
         )
         .await;
@@ -509,20 +561,21 @@ fn is_git_receive_pack_target(target: &str) -> bool {
 }
 
 /// Validates a scoped `git-receive-pack` push's pkt-line ref updates before
-/// forwarding any bytes upstream (decision 137, §8.6).
+/// streaming the packfile upstream without buffering (decision 137, §8.6, 1.7).
 #[allow(clippy::too_many_arguments)]
 async fn forward_scoped_git_receive_pack(
     route: &ProxyRoute,
     target: &str,
-    client: &BufferedClient,
+    client: &PrefixedClient,
     upstream_uri: http::Uri,
     request: Request<Incoming>,
     method: http::Method,
     refs: Option<&[daimyo_types::git_pattern::RefPattern]>,
     expected_old_sha: Option<&str>,
+    guard: GitWriteGuard,
     started: Instant,
 ) -> Response<ProxyBody> {
-    let (mut parts, body) = request.into_parts();
+    let (mut parts, mut body) = request.into_parts();
     if let Some(encoding) = parts.headers.get(header::CONTENT_ENCODING)
         && !encoding
             .to_str()
@@ -534,31 +587,51 @@ async fn forward_scoped_git_receive_pack(
             "compressed git-receive-pack cannot be validated against scoped git refs",
         );
     }
-    let bytes = match Limited::new(body, crate::git_receive::MAX_GIT_PUSH_BODY_BYTES)
-        .collect()
-        .await
-    {
-        Ok(collected) => collected.to_bytes(),
-        Err(error) => {
-            if error
-                .downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some()
-            {
-                record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+
+    // Read only enough frames to parse the flush-terminated (`0000`) pkt-line
+    // command block, leaving the rest of the packfile unbuffered in `body`.
+    let mut prefix = Vec::new();
+    let updates = loop {
+        let next = body.frame().await;
+        let eof = match next {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    prefix.extend_from_slice(&data);
+                }
+                false
+            }
+            Some(Err(_)) => {
+                record(&method, target, StatusCode::BAD_REQUEST, 0, started);
                 return problem(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "git-receive-pack body exceeds scoped validation limit",
+                    StatusCode::BAD_REQUEST,
+                    "failed to read git-receive-pack body",
                 );
             }
-            record(&method, target, StatusCode::BAD_REQUEST, 0, started);
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "failed to read git-receive-pack body",
-            );
+            None => true,
+        };
+        match crate::git_receive::scan_command_block(&prefix, eof) {
+            crate::git_receive::ScanOutcome::NeedMore => {
+                if prefix.len() > crate::git_receive::MAX_GIT_COMMAND_BLOCK_BYTES {
+                    record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+                    return problem(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "git-receive-pack command block exceeds validation limit",
+                    );
+                }
+            }
+            crate::git_receive::ScanOutcome::EmptyProbe => break Vec::new(),
+            crate::git_receive::ScanOutcome::Complete(updates) => break updates,
+            crate::git_receive::ScanOutcome::Invalid(reason) => {
+                tracing::warn!(%target, %reason, "refused scoped git push");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(StatusCode::FORBIDDEN, "git push refused by ref scope");
+            }
         }
     };
-    if let Err(reason) =
-        crate::git_receive::validate_receive_pack_body(&bytes, refs, expected_old_sha)
+
+    if !updates.is_empty()
+        && let Err(reason) =
+            crate::git_receive::validate_receive_pack_updates(&updates, refs, expected_old_sha)
     {
         tracing::warn!(%target, %reason, "refused scoped git push");
         record(&method, target, StatusCode::FORBIDDEN, 0, started);
@@ -568,12 +641,8 @@ async fn forward_scoped_git_receive_pack(
     parts.headers.remove(header::AUTHORIZATION);
     parts.headers.remove(X_API_KEY);
     parts.headers.remove(header::HOST);
-    parts.headers.remove(header::TRANSFER_ENCODING);
-    parts
-        .headers
-        .insert(header::CONTENT_LENGTH, http::HeaderValue::from(bytes.len()));
     route.credential.apply(&mut parts.headers);
-    let mut upstream = Request::from_parts(parts, Full::new(bytes));
+    let mut upstream = Request::from_parts(parts, PrefixedBody::new(Bytes::from(prefix), body));
     *upstream.uri_mut() = upstream_uri;
 
     match client.request(upstream).await {
@@ -581,7 +650,7 @@ async fn forward_scoped_git_receive_pack(
             let status = response.status();
             let resp_bytes = response.body().size_hint().lower();
             record(&method, target, status, resp_bytes, started);
-            response.map(ProxyBody::upstream)
+            response.map(move |body| ProxyBody::upstream_with_guard(body, guard))
         }
         Err(error) => {
             record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
@@ -601,6 +670,30 @@ async fn forward_plain(
     method: http::Method,
     started: Instant,
 ) -> Response<ProxyBody> {
+    forward_plain_with_guard(
+        route,
+        target,
+        client,
+        upstream_uri,
+        request,
+        method,
+        None,
+        started,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_plain_with_guard(
+    route: &ProxyRoute,
+    target: &str,
+    client: &ProxyClient,
+    upstream_uri: http::Uri,
+    request: Request<Incoming>,
+    method: http::Method,
+    guard: Option<GitWriteGuard>,
+    started: Instant,
+) -> Response<ProxyBody> {
     let (mut parts, body) = request.into_parts();
     parts.headers.remove(header::AUTHORIZATION);
     parts.headers.remove(X_API_KEY);
@@ -614,7 +707,10 @@ async fn forward_plain(
             let status = response.status();
             let bytes = response.body().size_hint().lower();
             record(&method, target, status, bytes, started);
-            response.map(ProxyBody::upstream)
+            response.map(move |body| match guard {
+                Some(guard) => ProxyBody::upstream_with_guard(body, guard),
+                None => ProxyBody::upstream(body),
+            })
         }
         Err(error) => {
             record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
@@ -898,6 +994,9 @@ async fn forward_model_with_fallbacks(
 /// A response body that streams upstream frames, or a small synthesized error body.
 pub struct ProxyBody {
     inner: ProxyBodyInner,
+    /// Held until the entire upstream `git-receive-pack` response body completes
+    /// or drops so `/drain-status` never reports `0` while a push is still streaming.
+    _git_write_guard: Option<GitWriteGuard>,
 }
 
 enum ProxyBodyInner {
@@ -913,6 +1012,16 @@ impl ProxyBody {
     pub(crate) fn upstream(body: Incoming) -> Self {
         Self {
             inner: ProxyBodyInner::Upstream(body),
+            _git_write_guard: None,
+        }
+    }
+
+    /// Streams an upstream `git-receive-pack` response body while keeping the
+    /// in-flight write guard alive until the response stream finishes.
+    fn upstream_with_guard(body: Incoming, guard: GitWriteGuard) -> Self {
+        Self {
+            inner: ProxyBodyInner::Upstream(body),
+            _git_write_guard: Some(guard),
         }
     }
 
@@ -920,6 +1029,7 @@ impl ProxyBody {
     pub(crate) fn once(bytes: Bytes) -> Self {
         Self {
             inner: ProxyBodyInner::Once(Some(Frame::data(bytes))),
+            _git_write_guard: None,
         }
     }
 
@@ -927,6 +1037,7 @@ impl ProxyBody {
     pub(crate) fn filtered(body: crate::mcp::FilteredSseBody) -> Self {
         Self {
             inner: ProxyBodyInner::Filtered(body),
+            _git_write_guard: None,
         }
     }
 
@@ -934,6 +1045,7 @@ impl ProxyBody {
     pub(crate) fn agents(body: crate::agents::CallBody) -> Self {
         Self {
             inner: ProxyBodyInner::Agents(body),
+            _git_write_guard: None,
         }
     }
 
@@ -941,6 +1053,7 @@ impl ProxyBody {
     pub(crate) fn empty() -> Self {
         Self {
             inner: ProxyBodyInner::Once(None),
+            _git_write_guard: None,
         }
     }
 }

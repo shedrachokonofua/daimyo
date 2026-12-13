@@ -295,15 +295,18 @@ impl Admission {
                 .with_extra("expectedRevision", json!(expected.as_str()))
                 .with_extra("actualRevision", json!(revision.as_str())));
         }
-        if let Some(scope) = &req.grant_scope {
-            daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope).map_err(
-                |detail| {
-                    Problem::new(ProblemKind::PolicyDenied)
-                        .with_detail(detail)
-                        .with_extra("code", json!("grant_scope_denied"))
-                },
-            )?;
-        }
+        let narrowed_grants = match &req.grant_scope {
+            Some(scope) => {
+                let narrowed = daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+                    .map_err(|detail| {
+                        Problem::new(ProblemKind::PolicyDenied)
+                            .with_detail(detail)
+                            .with_extra("code", json!("grant_scope_denied"))
+                    })?;
+                Some(narrowed)
+            }
+            None => None,
+        };
         let operation = compiled
             .operations
             .iter()
@@ -490,6 +493,17 @@ impl Admission {
             .await
             .map_err(unavailable)?;
         let runtime = crate::session::runtime_class(&compiled);
+        if runtime == "molecule"
+            && daimyo_types::grant_scope::has_scoped_git_write_spec(
+                narrowed_grants
+                    .as_deref()
+                    .unwrap_or(compiled.grants.as_slice()),
+            )
+        {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("scoped git write grants are unsupported on molecule runtime")
+                .with_extra("code", json!("scoped_git_unsupported_runtime")));
+        }
         if let Some((scope, limit, active)) =
             quota_exceeded(&mut tx, req, &agent_row, runtime, &self.deps.cfg).await?
         {
@@ -960,7 +974,7 @@ impl Admission {
                 .revoke_except_models(&mut conn, &workload)
                 .await;
         }
-        let drained = if row.state.is_terminal() || row.backend_handle.is_none() {
+        let drained = if row.state.is_terminal() {
             true
         } else if let Some(raw_handle) = row.backend_handle.clone() {
             let handle = daimyo_launcher::Handle(raw_handle);
@@ -973,7 +987,10 @@ impl Admission {
                 }
             }
         } else {
-            true
+            // A task in `Starting` without a recorded handle may have a launch
+            // in flight; never report `drained` until the supervisor aborts or
+            // fences the handle (1.4).
+            row.state != TaskState::Starting
         };
         let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
         if drained {

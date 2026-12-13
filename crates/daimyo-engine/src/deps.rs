@@ -93,17 +93,40 @@ pub struct EngineDeps {
 
 impl EngineDeps {
     /// Refreshes policies without rotating credentials or the journal/memory sinks.
+    ///
+    /// Never overwrites an explicitly revoked grants file or a workload whose
+    /// durable `grant_revoked_epoch` is set (1.4).
     pub(crate) async fn refresh_tool_policies(
         &self,
         handle: &daimyo_launcher::Handle,
         context: &daimyo_broker::MintContext,
     ) -> Result<(), String> {
+        let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
+        let revoked = match &context.workload {
+            daimyo_types::workload::Workload::Task(task_id) => {
+                daimyo_store::grant_state::get_task(&mut conn, task_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|s| s.grant_revoked_epoch.is_some())
+            }
+            daimyo_types::workload::Workload::Session(session_id) => {
+                daimyo_store::grant_state::get_session(&mut conn, session_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|s| s.grant_revoked_epoch.is_some())
+            }
+        };
+        if revoked {
+            return Ok(());
+        }
         let mut file = self
             .backend
             .read_grants(handle)
             .await
             .map_err(|e| e.to_string())?;
-        let mut conn = self.store.engine_conn().await.map_err(|e| e.to_string())?;
+        if file.revoked {
+            return Ok(());
+        }
         let policies = self
             .broker
             .tool_policies(&mut conn, context, &file.grants)

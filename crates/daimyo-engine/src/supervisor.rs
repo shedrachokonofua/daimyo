@@ -493,15 +493,96 @@ impl Supervisor {
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
+        // Re-check revocation right before starting the backend (1.4).
+        let revoked_before_start = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
+            Err(_) => false,
+        };
+        if revoked_before_start {
+            self.revoke_minted_set(&minted.id).await;
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ =
+                    daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
+            }
+            return self
+                .fail_start("task grants were revoked before launch")
+                .await;
+        }
+        // Withhold scoped Git write grants from initial pod startup until the
+        // sidecar advertises `scoped-git-writes`, so a legacy sidecar never
+        // receives a scoped Git token (§8.6, 1.5).
+        let full_grants_if_scoped = spec
+            .grants
+            .has_scoped_git_write()
+            .then(|| spec.grants.clone());
+        let mut launch_spec = spec.clone();
+        if full_grants_if_scoped.is_some() {
+            launch_spec.grants = spec.grants.without_scoped_git_writes();
+        }
         let prepared = std::time::Instant::now();
         let (handle, url) = match self
-            .start_instance(&spec, shutdown)
+            .start_instance(&launch_spec, shutdown)
             .instrument(tracing::info_span!("prepare.start"))
             .await?
         {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
+        // Re-check revocation immediately after start in case `:revoke-grants`
+        // ran while the pod was starting (1.4).
+        let revoked_during_start = match self.deps.store.engine_conn().await {
+            Ok(mut conn) => daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.grant_revoked_epoch.is_some()),
+            Err(_) => false,
+        };
+        if revoked_during_start {
+            let empty =
+                daimyo_types::grants::GrantsFile::revoked(Workload::Task(self.context.id.clone()));
+            let _ = self.deps.backend.replace_grants(&handle, &empty).await;
+            let _ = self.deps.backend.finish(&handle).await;
+            self.revoke_minted_set(&minted.id).await;
+            if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                let _ =
+                    daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
+            }
+            return self
+                .fail_start("task grants were revoked during launch")
+                .await;
+        }
+        if let Some(full_grants) = full_grants_if_scoped {
+            let supported = self
+                .deps
+                .backend
+                .sidecar_supports_scoped_git(&handle)
+                .await
+                .unwrap_or(false);
+            if !supported {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.revoke_minted_set(&minted.id).await;
+                return self
+                    .fail_start("sidecar does not advertise scoped-git-writes capability")
+                    .await;
+            }
+            if let Err(err) = self
+                .deps
+                .backend
+                .replace_grants(&handle, &full_grants)
+                .await
+            {
+                let _ = self.deps.backend.finish(&handle).await;
+                self.revoke_minted_set(&minted.id).await;
+                return self
+                    .fail_start(format!("installing scoped git grants failed: {err}"))
+                    .await;
+            }
+        }
         // Where a launch that reached readiness spent its time (§15.4): the
         // backend reports its own stages, and these two bracket them.
         let labels = daimyo_launcher::LaunchLabels::of(&spec);

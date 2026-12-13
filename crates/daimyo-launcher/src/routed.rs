@@ -184,6 +184,13 @@ impl Backend for RoutedBackend {
             .await
     }
 
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        self.routed(handle)
+            .ok_or_else(no_pool)?
+            .sidecar_supports_scoped_git(handle)
+            .await
+    }
+
     async fn task_objects(&self, namespace: &str) -> Result<Vec<TaskObject>, LaunchError> {
         self.pod.task_objects(namespace).await
     }

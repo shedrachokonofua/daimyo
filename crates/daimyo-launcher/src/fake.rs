@@ -51,6 +51,9 @@ pub struct FakeBackend {
     snapshots: Mutex<BTreeMap<(String, String), String>>,
     /// `(namespace, snapshot_name) -> workload id` for orphan-reaping tests.
     snapshot_owners: Mutex<BTreeMap<(String, String), String>>,
+    /// When `true`, simulates a legacy sidecar that does NOT advertise
+    /// `scoped-git-writes` enforcement (§8.6, 1.5).
+    legacy_sidecar: bool,
 }
 
 impl FakeBackend {
@@ -72,7 +75,15 @@ impl FakeBackend {
             pvc_owners: Mutex::new(BTreeMap::new()),
             snapshots: Mutex::new(BTreeMap::new()),
             snapshot_owners: Mutex::new(BTreeMap::new()),
+            legacy_sidecar: false,
         }
+    }
+
+    /// Simulates an older sidecar image that does NOT advertise
+    /// `scoped-git-writes` enforcement (§8.6, 1.5).
+    pub fn with_legacy_sidecar(mut self) -> Self {
+        self.legacy_sidecar = true;
+        self
     }
 
     /// Enables simulated PVC / `VolumeSnapshot` workspace storage for tests.
@@ -371,11 +382,22 @@ impl Backend for FakeBackend {
     ) -> Result<(), LaunchError> {
         let task = task_of(handle)?;
         self.live(&task)?;
+        if grants.has_scoped_git_write() && self.legacy_sidecar {
+            return Err(LaunchError::Handle(
+                "sidecar does not advertise scoped-git-writes".to_owned(),
+            ));
+        }
         self.grants
             .lock()
             .expect("fake backend lock")
             .insert(task, grants.clone());
         Ok(())
+    }
+
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        let task = task_of(handle)?;
+        self.live(&task)?;
+        Ok(!self.legacy_sidecar)
     }
 
     async fn task_objects(&self, namespace: &str) -> Result<Vec<crate::TaskObject>, LaunchError> {

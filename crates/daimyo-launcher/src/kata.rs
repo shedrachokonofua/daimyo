@@ -635,6 +635,11 @@ impl Backend for KataPodBackend {
         handle: &Handle,
         grants: &GrantsFile,
     ) -> Result<(), LaunchError> {
+        if grants.has_scoped_git_write() && !self.sidecar_supports_scoped_git(handle).await? {
+            return Err(LaunchError::Handle(
+                "sidecar does not advertise scoped-git-writes".to_owned(),
+            ));
+        }
         let pod = PodHandle::from_handle(handle)?;
         // Errors before the install exec started are confirmed undelivered.
         let current = self.read_effective_grants(handle).await?;
@@ -656,7 +661,7 @@ impl Backend for KataPodBackend {
             "--expected-sha256".to_owned(),
             expected,
         ];
-        if grants.grants.is_empty() {
+        if grants.revoked || grants.grants.is_empty() {
             args.push("--wait-drain".to_owned());
         }
         match tokio::time::timeout(
@@ -682,6 +687,20 @@ impl Backend for KataPodBackend {
                 LaunchError::GrantsDeliveryUncertain(Box::new(LaunchError::Kubernetes(error)))
             })?;
         Ok(())
+    }
+
+    async fn sidecar_supports_scoped_git(&self, handle: &Handle) -> Result<bool, LaunchError> {
+        match self.exec(handle, &["capabilities".to_owned()], None).await {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                Ok(out.status.success()
+                    && text
+                        .split_whitespace()
+                        .any(|cap| cap == "scoped-git-writes"))
+            }
+            Err(LaunchError::PodVanished(msg)) => Err(LaunchError::PodVanished(msg)),
+            Err(_) => Ok(false),
+        }
     }
 
     async fn task_objects(&self, namespace: &str) -> Result<Vec<TaskObject>, LaunchError> {

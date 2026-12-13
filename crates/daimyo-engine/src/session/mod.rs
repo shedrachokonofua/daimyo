@@ -740,6 +740,17 @@ impl Sessions {
             }
             None => None,
         };
+        if runtime_class(&compiled) == "molecule"
+            && daimyo_types::grant_scope::has_scoped_git_write_spec(
+                narrowed_grants
+                    .as_deref()
+                    .unwrap_or(compiled.grants.as_slice()),
+            )
+        {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("scoped git write grants are unsupported on molecule runtime")
+                .with_extra("code", json!("scoped_git_unsupported_runtime")));
+        }
         let effective_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
             narrowed_grants
                 .as_deref()
@@ -1671,7 +1682,7 @@ impl Sessions {
                 .revoke_except_models(&mut conn, &workload)
                 .await;
         }
-        let drained = if row.state != SessionState::Hot || row.pod_handle.is_none() {
+        let drained = if row.state.is_terminal() {
             true
         } else if let Some(raw_handle) = row.pod_handle.clone() {
             let handle = daimyo_launcher::Handle(raw_handle);
@@ -1684,7 +1695,10 @@ impl Sessions {
                 }
             }
         } else {
-            true
+            // If the session is `Hot` without a recorded handle yet, or `Cold`
+            // with an active supervisor lease (waking), never claim `drained`
+            // prematurely (1.4).
+            row.state == SessionState::Cold && row.lease_owner.is_none()
         };
         let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
         if drained {
