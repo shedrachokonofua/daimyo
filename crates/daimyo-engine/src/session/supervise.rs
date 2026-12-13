@@ -1620,7 +1620,10 @@ impl Guard {
             }
         }
         let events = turn_events(&turn)?;
-        let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone());
+        // Each turn is its own trace, linked to the session's (§15.4).
+        let trace = crate::TraceContext::for_task(&task);
+        let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone())
+            .with_traceparent(trace.traceparent());
         if delivery == Delivery::Adopt && turn.state == TaskState::Canceling {
             return self.finish_cancel(&client, &task, &mut turn, &events).await;
         }
@@ -1693,6 +1696,16 @@ impl Guard {
             .await?;
         }
 
+        // Recorded once, as a fresh turn is first sent; an adopted one has it.
+        if delivery == Delivery::Fresh {
+            trace.record_turn_root(
+                &self.session()?,
+                &task,
+                &self.row.org_id,
+                &self.row.project,
+                &self.row.agent,
+            );
+        }
         let mut resumed = std::mem::take(&mut self.resumed);
         let mut reattach = delivery == Delivery::Adopt;
         // An outcome retry (§6.4) keeps the turn running on the same pod:
@@ -5026,6 +5039,11 @@ fn agent_env(
     // session's CLI at pod start, so the first message after `:warm`
     // reuses a ready process instead of paying the CLI's cold start.
     vars.insert(env::SESSION_ID.to_owned(), session.to_string());
+    // The session's root span (§15.4), the same on every launch.
+    vars.insert(
+        env::TRACEPARENT.to_owned(),
+        crate::TraceContext::for_session(session).traceparent(),
+    );
     if let Some(generation) = generation {
         vars.insert(
             crate::session::jobs::GENERATION_ENV.to_owned(),
@@ -5800,6 +5818,11 @@ mod tests {
         assert_eq!(
             env.get("DAIMYO_MCP_SERVERS").map(String::as_str),
             Some(r#"[{"name":"daimyo","url":"http://127.0.0.1:15006/daimyo/mcp"}]"#)
+        );
+        assert_eq!(
+            env.get("TRACEPARENT"),
+            Some(&crate::TraceContext::for_session(&session).traceparent()),
+            "the session pod continues the session's trace"
         );
     }
 

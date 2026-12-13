@@ -32,12 +32,16 @@
 //! relays an upstream redirect: same-origin redirects are followed here, and
 //! any other answers 502, so a `Location` naming the upstream never reaches
 //! the agent ([`send_following`]).
+//!
+//! Each forwarded request carries the run's trace context to the gateway,
+//! and each `tools/call` is an `execute_tool` span ([`trace_request`]).
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use serde_json::Value;
+use tracing::Instrument;
 
 use crate::journal::{BatchVerdict, ToolAnnotationStore};
 use crate::proxy::ProxyBody;
@@ -763,6 +767,10 @@ fn needs_response_inspection(method: &http::Method, body: &[u8]) -> bool {
 /// argument or a batch carrying one is answered at once; a planned transfer
 /// runs only after the guard and the decision below have let the call
 /// through, in place of the forward.
+///
+/// Every forwarded request carries the trace context of the run
+/// `conversation` (the workload id) upstream, and a `tools/call` runs in its
+/// own `execute_tool` span ([`trace_request`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &crate::config::ProxyRoute,
@@ -774,6 +782,7 @@ pub async fn forward(
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
     files: Option<crate::files::Broker<'_>>,
+    conversation: &str,
     started: std::time::Instant,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
@@ -875,31 +884,52 @@ pub async fn forward(
     parts.headers.remove(crate::proxy::X_API_KEY);
     parts.headers.remove(header::HOST);
     route.credential.apply(&mut parts.headers);
+    let (bytes, tool_span) = trace_request(&mut parts.headers, bytes, &server, conversation);
+    let failed = |error: &str| {
+        if let Some(span) = &tool_span {
+            span.record("error.type", error);
+        }
+    };
     // `Mcp-Session-Id` and `Accept` pass through with every other header.
-    let response = match send_following(client, &parts, bytes, upstream_uri).await {
+    let sent = send_following(client, &parts, bytes, upstream_uri);
+    let sent = match &tool_span {
+        Some(span) => sent.instrument(span.clone()).await,
+        None => sent.await,
+    };
+    let response = match sent {
         Ok(response) => response,
         Err(refusal) => {
+            failed(refusal.error_type());
             crate::proxy::record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
             return crate::proxy::problem(StatusCode::BAD_GATEWAY, refusal.message());
         }
     };
     let status = response.status();
+    if status.is_client_error() || status.is_server_error() {
+        failed(status.as_str());
+    }
     let (mut parts, body) = response.into_parts();
     let event_stream = parts
         .headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
+    // A tool's answer, JSON or SSE, is read as it streams to the agent for
+    // how the call ended, and the call's span ends with it (§15.4).
+    let traced = |body: ProxyBody| match &tool_span {
+        Some(span) if status.is_success() => body.traced(event_stream, span.clone()),
+        _ => body,
+    };
     if !inspect_response || (!filter.filters() && learner.is_none()) {
         relay_headers(&mut parts.headers, false);
         let bytes = body.size_hint().lower();
         crate::proxy::record(&method, target, status, bytes, started);
-        return Response::from_parts(parts, ProxyBody::upstream(body));
+        return Response::from_parts(parts, traced(ProxyBody::upstream(body)));
     }
     relay_headers(&mut parts.headers, true);
     if event_stream {
         let body = FilteredSseBody::new(body, filter, learner);
-        return Response::from_parts(parts, ProxyBody::filtered(body));
+        return Response::from_parts(parts, traced(ProxyBody::filtered(body)));
     }
     // hyper sets `Content-Length` from the whole body sent.
     let body = match read_json_body(body).await {
@@ -926,7 +956,7 @@ pub async fn forward(
             return crate::proxy::problem(StatusCode::BAD_GATEWAY, "bad gateway");
         }
     };
-    Response::from_parts(parts, body)
+    Response::from_parts(parts, traced(body))
 }
 
 /// Hop-by-hop headers (RFC 9110 §7.6.1, RFC 2616 §13.5.1): they describe
@@ -986,6 +1016,98 @@ impl Refusal {
             Refusal::Redirect => "upstream redirect refused",
         }
     }
+
+    /// The `error.type` of the tool call's span.
+    fn error_type(self) -> &'static str {
+        match self {
+            Refusal::Unreachable => "unreachable",
+            Refusal::Redirect => "redirect_refused",
+        }
+    }
+}
+
+/// The trace context headers a forwarded MCP request carries (§15.4).
+const TRACE_HEADERS: [&str; 3] = ["traceparent", "tracestate", "baggage"];
+
+/// Opens the span of a `tools/call` request and makes the request carry the
+/// run's trace context to the MCP gateway (§15.4).
+///
+/// A single `tools/call` gets an `execute_tool <tool>` span (OpenTelemetry
+/// GenAI conventions) under the current `sidecar.proxy` span; every request
+/// gets the innermost span's `traceparent` and `tracestate`, and W3C baggage
+/// naming the run `conversation` beside the caller's other entries, on its
+/// headers. When spans are not
+/// exported the `traceparent` already on the headers (the caller's, or the
+/// task's root) stays. A `tools/call` also carries the same values in
+/// `params._meta`, which the gateway prefers, beside any other `_meta` keys.
+/// Batches and bodies that are not JSON-RPC objects get the headers only.
+fn trace_request(
+    headers: &mut http::HeaderMap,
+    body: Bytes,
+    server: &str,
+    conversation: &str,
+) -> (Bytes, Option<tracing::Span>) {
+    let mut message = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .filter(|message| tool_call(message).is_some());
+    let span = message.as_ref().and_then(tool_call).map(|(tool, _)| {
+        tracing::info_span!(
+            "execute_tool",
+            otel.name = format!("execute_tool {tool}"),
+            otel.kind = "client",
+            "gen_ai.operation.name" = "execute_tool",
+            "gen_ai.tool.name" = tool.as_str(),
+            "mcp.method.name" = METHOD_TOOLS_CALL,
+            "gen_ai.conversation.id" = conversation,
+            "daimyo.mcp.server" = server,
+            "error.type" = tracing::field::Empty,
+        )
+    });
+    // The agent's own baggage goes on; only the run is the sidecar's to say.
+    let caller = headers
+        .get("baggage")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let context = daimyo_telemetry::TraceHeaders::continuing(
+        span.as_ref().unwrap_or(&tracing::Span::current()),
+        conversation,
+        caller.as_deref(),
+    );
+    // A fresh `traceparent` makes the caller's `tracestate` stale.
+    if context.iter().any(|(name, _)| name == "traceparent") {
+        headers.remove("tracestate");
+    }
+    for (name, value) in context.iter() {
+        if let (Ok(name), Ok(value)) = (
+            http::HeaderName::from_bytes(name.as_bytes()),
+            http::HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    let Some(params) = message
+        .as_mut()
+        .and_then(|message| message.get_mut("params"))
+        .and_then(Value::as_object_mut)
+    else {
+        return (body, span);
+    };
+    let meta = params
+        .entry("_meta")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(meta) = meta.as_object_mut() else {
+        return (body, span);
+    };
+    // The headers as sent, so `_meta` and the headers never disagree.
+    for name in TRACE_HEADERS {
+        meta.remove(name);
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            meta.insert(name.to_owned(), Value::from(value));
+        }
+    }
+    let body = Bytes::from(serde_json::to_vec(&message).expect("a JSON value serializes"));
+    headers.insert(header::CONTENT_LENGTH, http::HeaderValue::from(body.len()));
+    (body, span)
 }
 
 /// Sends the prepared request to `uri`, following same-origin redirects.
@@ -1561,6 +1683,152 @@ mod tests {
             );
         }
         assert_eq!(redirect_target(&current, &http::HeaderMap::new()), None);
+    }
+
+    const CALLER: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
+    const RUN: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+
+    fn traced_headers() -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("traceparent", http::HeaderValue::from_static(CALLER));
+        headers.insert("tracestate", http::HeaderValue::from_static("caller=1"));
+        headers.insert(
+            "baggage",
+            http::HeaderValue::from_static("other=1,gen_ai.conversation.id=said-by-the-agent"),
+        );
+        headers.insert(header::CONTENT_LENGTH, http::HeaderValue::from(1));
+        headers
+    }
+
+    const CONVERSATION: &str = "gen_ai.conversation.id";
+
+    /// The `baggage` header's entries, sorted: the agent's go on beside the
+    /// run, which only the sidecar names.
+    fn baggage_of(headers: &http::HeaderMap) -> Vec<&str> {
+        let mut entries: Vec<&str> = headers["baggage"].to_str().unwrap().split(',').collect();
+        entries.sort_unstable();
+        entries
+    }
+
+    fn tool_call_body() -> Bytes {
+        Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_open",
+                    "arguments": {"url": "https://example.com"},
+                    "_meta": {"progressToken": 9, "traceparent": "00-stale"},
+                },
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn attribute(span: &opentelemetry_sdk::trace::SpanData, key: &str) -> Option<String> {
+        span.attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == key)
+            .map(|kv| kv.value.as_str().into_owned())
+    }
+
+    /// With spans exported, a `tools/call` is an `execute_tool` child of the
+    /// proxy span, and the gateway sees that span in the headers and `_meta`.
+    #[test]
+    fn a_tool_call_is_an_execute_tool_span_the_gateway_continues() {
+        let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+        let provider = daimyo_telemetry::tracer_provider("daimyo-sidecar", exporter.clone());
+        // With one dispatcher alive, tracing caches a callsite's interest
+        // from whichever thread hits it first, and the proxy tests' servers
+        // have no subscriber; a second one makes every thread ask this one.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let mut headers = traced_headers();
+        let (body, proxy_id) = tracing::subscriber::with_default(
+            daimyo_telemetry::subscriber("daimyo-sidecar", std::io::sink, Some(&provider)),
+            || {
+                tracing::callsite::rebuild_interest_cache();
+                let proxy = tracing::info_span!("sidecar.proxy");
+                daimyo_telemetry::set_remote_parent(&proxy, CALLER);
+                let proxy_id = daimyo_telemetry::parse_traceparent(
+                    &daimyo_telemetry::traceparent_of(&proxy).unwrap(),
+                )
+                .unwrap()
+                .span_id();
+                let (body, span) =
+                    proxy.in_scope(|| trace_request(&mut headers, tool_call_body(), "web", RUN));
+                let span = span.expect("a tools/call has a span");
+                span.record("error.type", "tool_error");
+                (body, proxy_id)
+            },
+        );
+        provider.force_flush().unwrap();
+        let spans = exporter.get_finished_spans().unwrap();
+        let tool = spans
+            .iter()
+            .find(|span| span.name == "execute_tool browser_open")
+            .expect("the tool span is exported");
+        assert_eq!(tool.parent_span_id, proxy_id);
+        for (key, value) in [
+            ("gen_ai.operation.name", "execute_tool"),
+            ("gen_ai.tool.name", "browser_open"),
+            ("mcp.method.name", "tools/call"),
+            ("gen_ai.conversation.id", RUN),
+            ("daimyo.mcp.server", "web"),
+            ("error.type", "tool_error"),
+        ] {
+            assert_eq!(attribute(tool, key).as_deref(), Some(value), "{key}");
+        }
+
+        let sent = headers.get("traceparent").unwrap().to_str().unwrap();
+        let sent = daimyo_telemetry::parse_traceparent(sent).unwrap();
+        assert_eq!(sent.span_id(), tool.span_context.span_id());
+        assert_eq!(sent.trace_id(), tool.span_context.trace_id());
+        assert_eq!(
+            baggage_of(&headers),
+            [&*format!("{CONVERSATION}={RUN}"), "other=1"]
+        );
+        assert!(headers.get("tracestate").is_none(), "the caller's is stale");
+        assert_eq!(
+            headers.get(header::CONTENT_LENGTH).unwrap(),
+            &body.len().to_string()
+        );
+
+        let message: Value = serde_json::from_slice(&body).unwrap();
+        let meta = &message["params"]["_meta"];
+        assert_eq!(meta["progressToken"], 9, "other _meta keys stay");
+        assert_eq!(
+            meta["traceparent"],
+            headers["traceparent"].to_str().unwrap()
+        );
+        assert_eq!(meta["baggage"], headers["baggage"].to_str().unwrap());
+        assert_eq!(message["params"]["arguments"]["url"], "https://example.com");
+    }
+
+    /// Without exported spans the traceparent already on the request goes
+    /// upstream, in `_meta` too, and every request names the run.
+    #[test]
+    fn without_exported_spans_the_parent_goes_upstream_and_names_the_run() {
+        let mut headers = traced_headers();
+        let (body, span) = trace_request(&mut headers, tool_call_body(), "web", RUN);
+        assert!(span.is_some());
+        assert_eq!(headers.get("traceparent").unwrap(), CALLER);
+        let message: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(message["params"]["_meta"]["traceparent"], CALLER);
+        assert_eq!(message["params"]["_meta"]["tracestate"], "caller=1");
+
+        let mut headers = traced_headers();
+        let initialize = Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#);
+        let (body, span) = trace_request(&mut headers, initialize.clone(), "web", RUN);
+        assert!(span.is_none(), "only tools/call is a tool span");
+        assert_eq!(
+            body, initialize,
+            "other requests are forwarded byte for byte"
+        );
+        assert_eq!(
+            baggage_of(&headers),
+            [&*format!("{CONVERSATION}={RUN}"), "other=1"]
+        );
     }
 }
 

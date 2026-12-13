@@ -790,6 +790,24 @@ async fn a_session_token_authenticates_as_a_session_and_a_task_token_as_a_task()
     );
 }
 
+/// A token names its run, the bare workload id spans record as
+/// `gen_ai.conversation.id`, so a gateway can group a run's calls by a
+/// signed claim rather than by what the caller says (§15.4).
+#[tokio::test]
+async fn a_token_names_its_run() {
+    let signer = Arc::new(LocalSigner::generate([org()]));
+    let issuer = TaskTokenIssuer::new(Url::parse("https://daimyo.example").unwrap(), signer);
+    let session = SessionId::generate();
+    let task = TaskId::generate();
+    for (workload, id) in [
+        (Workload::Session(session.clone()), session.to_string()),
+        (Workload::Task(task.clone()), task.to_string()),
+    ] {
+        let token = issuer.issue(claims_for(workload)).await.unwrap();
+        assert_eq!(jwt::unverified_claims(&token).unwrap()["run"], id);
+    }
+}
+
 #[tokio::test]
 async fn external_trust_survives_signed_task_and_session_tokens() {
     let signer = Arc::new(LocalSigner::generate([org()]));
@@ -1574,6 +1592,7 @@ async fn an_exchanged_token_keeps_the_workloads_identity_under_the_new_audience(
             "project",
             "agent",
             "revision",
+            "run",
             "operation",
             "trust",
             "trigger",

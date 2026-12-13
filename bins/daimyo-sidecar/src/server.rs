@@ -398,7 +398,8 @@ async fn drive<Svc, B>(
 ///
 /// The route is rebuilt from the grants file when its bytes changed, so a
 /// grants file installed by `install-grants` takes effect on the next request
-/// (X5). The call runs in its own span, continuing the task's trace (§15.4).
+/// (X5). The call runs in its own span, continuing the task's trace, or a
+/// session's running turn's (§15.4).
 async fn proxy_request(
     listener: Arc<Listener>,
     grants: Arc<GrantsWatch>,
@@ -407,7 +408,24 @@ async fn proxy_request(
     journal: Option<JournalHandle>,
     mut request: Request<Incoming>,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    let span = proxy::trace(&mut request, grants.workload(), proxy::task_root());
+    // A session pod's call joins its running turn's trace, unless it names
+    // its own; the API port is where the turn is looked up, so never there.
+    let turn = match grants.workload() {
+        daimyo_types::workload::Workload::Session(_)
+            if listener.bind.port() != daimyo_types::contract::ports::API
+                && !request
+                    .headers()
+                    .contains_key(http::header::HeaderName::from_static("traceparent")) =>
+        {
+            crate::turn::turns().root().await
+        }
+        _ => None,
+    };
+    let span = proxy::trace(
+        &mut request,
+        grants.workload(),
+        turn.as_deref().or(proxy::task_root()),
+    );
     if listener.bind.port() == daimyo_types::contract::ports::MODEL {
         proxy::session_header(&mut request, grants.workload());
     }

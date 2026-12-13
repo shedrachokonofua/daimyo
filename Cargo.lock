@@ -1949,6 +1949,7 @@ dependencies = [
  "opentelemetry_sdk",
  "parking_lot",
  "serde_json",
+ "sha2 0.11.0",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",

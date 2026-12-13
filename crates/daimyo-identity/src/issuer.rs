@@ -217,6 +217,10 @@ struct TokenClaims<'a> {
     org: &'a str,
     project: &'a str,
     agent: &'a str,
+    /// The run the token's calls belong to: the bare workload id, which spans
+    /// name as `gen_ai.conversation.id` (§15.4). Signed, so a gateway can take
+    /// it over whatever the caller's baggage says.
+    run: &'a str,
     revision: &'a str,
     operation: &'a str,
     trust: daimyo_types::crd::AgentTrust,
@@ -247,6 +251,7 @@ impl<'a> TokenClaims<'a> {
             org: claims.org.as_str(),
             project: claims.project.as_str(),
             agent: claims.agent.as_str(),
+            run: claims.workload.as_str(),
             revision: claims.revision.as_str(),
             operation: claims.operation.as_str(),
             trust: claims.trust,

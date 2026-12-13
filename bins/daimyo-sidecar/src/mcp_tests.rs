@@ -47,6 +47,8 @@ struct McpUpstream {
     background_job: tokio::sync::Mutex<Option<String>>,
     /// `Mcp-Session-Id` the upstream saw.
     session_id: tokio::sync::Mutex<Option<String>>,
+    /// `traceparent` and `baggage` headers the upstream saw.
+    trace: tokio::sync::Mutex<(Option<String>, Option<String>)>,
     /// Bodies received, one per request.
     requests: tokio::sync::Mutex<Vec<serde_json::Value>>,
     /// When set, the upstream answers with SSE frames instead of JSON.
@@ -166,6 +168,13 @@ async fn answer(
         .get("mcp-session-id")
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    *upstream.trace.lock().await = (header("traceparent"), header("baggage"));
     *upstream.background_job.lock().await = headers
         .get("x-daimyo-background-job")
         .and_then(|value| value.to_str().ok())
@@ -441,6 +450,53 @@ async fn allowed_tools_call_is_forwarded_with_the_credential() {
         None,
         "the allowlist path strips the client's x-api-key too"
     );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// A forwarded `tools/call` continues the caller's trace and names the run
+/// (the workload id) to the gateway, on its headers and in `params._meta`.
+#[tokio::test]
+async fn a_tools_call_carries_the_trace_and_the_run_upstream() {
+    const CALLER: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";
+    let upstream = McpUpstream::new();
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let (shutdown, handle, _server) = start(mcp_grants(&base, None)).await;
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "browser_open", "arguments": {}, "_meta": {"progressToken": 1}}
+    });
+    let request = Request::builder()
+        .method(hyper::http::Method::POST)
+        .uri(format!("http://127.0.0.1:{}/web/mcp", ports::MCP))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header("traceparent", CALLER)
+        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let answer = response.into_body().collect().await.unwrap().to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert!(
+        answer["result"]["tools"].is_array(),
+        "the answer is relayed whole"
+    );
+
+    let baggage = "gen_ai.conversation.id=01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let (traceparent, sent_baggage) = upstream.trace.lock().await.clone();
+    // Spans are not exported here, so the caller's own context goes on.
+    assert_eq!(traceparent.as_deref(), Some(CALLER));
+    assert_eq!(sent_baggage.as_deref(), Some(baggage));
+    let requests = upstream.requests.lock().await;
+    let meta = &requests[0]["params"]["_meta"];
+    assert_eq!(meta["progressToken"], 1);
+    assert_eq!(meta["traceparent"], CALLER);
+    assert_eq!(meta["baggage"], baggage);
+    drop(requests);
 
     shutdown.cancel();
     handle.join().unwrap();

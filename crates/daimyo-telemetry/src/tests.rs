@@ -201,3 +201,100 @@ fn spans_reach_an_otlp_collector() {
     assert!(contains(b"daimyo-test"), "the service name is exported");
     assert!(contains(&[0x11; 16]), "the preset trace id is exported");
 }
+
+#[test]
+fn trace_headers_carry_the_span_and_the_run() {
+    let exporter = InMemorySpanExporter::default();
+    let provider = tracer_provider("test", exporter);
+    let headers = tracing::subscriber::with_default(
+        subscriber("test", Buffer::default(), Some(&provider)),
+        || {
+            let root =
+                start_span_with_ids(TRACE, SPAN, || tracing::info_span!(parent: None, "task"));
+            TraceHeaders::new(&root, "01RUN x")
+        },
+    );
+    let pairs: Vec<_> = headers.iter().collect();
+    assert!(
+        pairs.contains(&(
+            "traceparent",
+            "00-11111111111111111111111111111111-2222222222222222-01"
+        )),
+        "{pairs:?}"
+    );
+    // The value is percent-encoded the W3C way; the key is plain.
+    assert!(
+        pairs.contains(&("baggage", "gen_ai.conversation.id=01RUN%20x")),
+        "{pairs:?}"
+    );
+    assert_eq!(pairs.len(), 2, "no empty tracestate: {pairs:?}");
+}
+
+#[test]
+fn trace_headers_without_an_exported_span_still_name_the_run() {
+    let headers =
+        tracing::subscriber::with_default(subscriber("test", Buffer::default(), None), || {
+            TraceHeaders::new(&tracing::info_span!("call"), "01RUN")
+        });
+    let pairs: Vec<_> = headers.iter().collect();
+    assert_eq!(pairs, vec![("baggage", "gen_ai.conversation.id=01RUN")]);
+}
+
+#[test]
+fn relayed_baggage_keeps_the_callers_entries_and_names_the_run() {
+    let headers =
+        tracing::subscriber::with_default(subscriber("test", Buffer::default(), None), || {
+            TraceHeaders::continuing(
+                &tracing::info_span!("call"),
+                "01RUN",
+                Some("user=ana,gen_ai.conversation.id=spoofed"),
+            )
+        });
+    let (_, baggage) = headers.iter().find(|(name, _)| *name == "baggage").unwrap();
+    let mut entries: Vec<_> = baggage.split(',').collect();
+    entries.sort_unstable();
+    assert_eq!(entries, ["gen_ai.conversation.id=01RUN", "user=ana"]);
+}
+
+#[test]
+fn a_derived_root_is_stable_valid_and_its_own() {
+    let root = task_root("01J9Z8GYB2M3N4P5Q6R7S8T9V0");
+    assert_eq!(root, task_root("01J9Z8GYB2M3N4P5Q6R7S8T9V0"));
+    assert!(root.is_valid() && root.is_sampled());
+    assert_ne!(
+        root.trace_id(),
+        task_root("01J9Z8GYB2M3N4P5Q6R7S8T9V1").trace_id()
+    );
+    assert_ne!(
+        root.trace_id(),
+        derived_root("daimyo.session.trace/01J9Z8GYB2M3N4P5Q6R7S8T9V0").trace_id()
+    );
+}
+
+#[test]
+fn trace_meta_replaces_trace_keys_and_keeps_the_rest() {
+    let headers = TraceHeaders(vec![
+        ("traceparent".to_owned(), "00-new".to_owned()),
+        (
+            "baggage".to_owned(),
+            "gen_ai.conversation.id=01RUN".to_owned(),
+        ),
+    ]);
+    let mut meta = serde_json::json!({
+        "progressToken": 7,
+        "traceparent": "00-old",
+        "tracestate": "old=1",
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    headers.write_meta(&mut meta);
+    assert_eq!(
+        Value::Object(meta),
+        serde_json::json!({
+            "progressToken": 7,
+            "traceparent": "00-new",
+            "baggage": "gen_ai.conversation.id=01RUN",
+        })
+    );
+}

@@ -16,15 +16,23 @@
 //! environment and the sidecar's proxies; [`start_span_with_ids`] starts a
 //! span with ids chosen by the caller, so a task's root span has the ids every
 //! replica derives from the task id.
+//!
+//! [`TraceHeaders`] is what an outbound MCP call carries: the span's
+//! `traceparent` and `tracestate` plus W3C baggage naming the run
+//! ([`CONVERSATION_ID`]), as HTTP headers and as MCP `params._meta` keys, so
+//! the gateway's tool spans join the agent's trace and group by run.
 
 #![warn(missing_docs)]
 
 use std::cell::Cell;
 
-use opentelemetry::propagation::{Extractor, TextMapPropagator};
+use opentelemetry::baggage::BaggageExt;
+use opentelemetry::propagation::{
+    Extractor, Injector, TextMapCompositePropagator, TextMapPropagator,
+};
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceId, TracerProvider as _};
 use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
 use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, SdkTracerProvider, SpanExporter};
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
@@ -84,7 +92,7 @@ pub fn init(service: &'static str, otlp_endpoint: Option<&str>) -> Telemetry {
     }
     if let Some(provider) = &provider {
         opentelemetry::global::set_tracer_provider(provider.clone());
-        opentelemetry::global::set_text_map_propagator(TraceContextPropagator::new());
+        opentelemetry::global::set_text_map_propagator(propagator());
         tracing::info!(endpoint = otlp_endpoint, "otlp exporter installed");
     }
     if let Some(err) = failure {
@@ -236,6 +244,111 @@ pub fn set_remote_parent(span: &tracing::Span, traceparent: &str) -> bool {
     };
     let _ = span.set_parent(opentelemetry::Context::new().with_remote_span_context(remote));
     true
+}
+
+/// The OpenTelemetry GenAI attribute, and W3C baggage key, naming an agent
+/// run: the session id for a session, the task id otherwise. The bare id, not
+/// the token's `sub`.
+pub const CONVERSATION_ID: &str = "gen_ai.conversation.id";
+
+/// W3C trace context and baggage together: the global propagator [`init`]
+/// installs and the one [`TraceHeaders`] injects with.
+fn propagator() -> TextMapCompositePropagator {
+    TextMapCompositePropagator::new(vec![
+        Box::new(TraceContextPropagator::new()),
+        Box::new(BaggagePropagator::new()),
+    ])
+}
+
+/// The root span of the trace named `seed`: its ids are the leading bytes
+/// of `SHA-256(seed)`, so anyone who knows the seed names the same span
+/// without being told. Sampled, so collectors keep every such trace.
+pub fn derived_root(seed: &str) -> SpanContext {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(seed.as_bytes());
+    let mut trace = [0u8; 16];
+    trace.copy_from_slice(&digest[..16]);
+    let mut span = [0u8; 8];
+    span.copy_from_slice(&digest[16..24]);
+    // All-zero ids are invalid in W3C trace context.
+    trace[15] |= u8::from(trace == [0; 16]);
+    span[7] |= u8::from(span == [0; 8]);
+    SpanContext::new(
+        TraceId::from_bytes(trace),
+        SpanId::from_bytes(span),
+        opentelemetry::trace::TraceFlags::SAMPLED,
+        true,
+        opentelemetry::trace::TraceState::default(),
+    )
+}
+
+/// The root span of the task `task`'s trace, a session turn's included
+/// (`daimyo.task.trace/<task>`).
+pub fn task_root(task: &str) -> SpanContext {
+    derived_root(&format!("daimyo.task.trace/{task}"))
+}
+
+/// The context headers an outbound call carries: `traceparent` and
+/// `tracestate` of a span (absent when the span is not exported) and a
+/// `baggage` entry naming the run. The same pairs go into an MCP request's
+/// `params._meta`, which the gateway prefers to the headers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceHeaders(Vec<(String, String)>);
+
+impl TraceHeaders {
+    /// The headers for a call made inside `span` on behalf of the run
+    /// `conversation_id` ([`CONVERSATION_ID`]).
+    pub fn new(span: &tracing::Span, conversation_id: &str) -> Self {
+        Self::continuing(span, conversation_id, None)
+    }
+
+    /// As [`TraceHeaders::new`], for a call relayed from a caller that sent
+    /// the W3C `baggage` header `caller`: its entries go on, and only the run
+    /// is set over whatever it said.
+    pub fn continuing(span: &tracing::Span, conversation_id: &str, caller: Option<&str>) -> Self {
+        struct Pairs(Vec<(String, String)>);
+        impl Injector for Pairs {
+            fn set(&mut self, key: &str, value: String) {
+                // An empty `tracestate` says nothing; leave it out.
+                if !value.is_empty() {
+                    self.0.push((key.to_owned(), value));
+                }
+            }
+        }
+        let context = span.context();
+        let mut baggage = opentelemetry::baggage::Baggage::new();
+        if let Some(caller) = caller {
+            let carrier =
+                std::collections::HashMap::from([("baggage".to_owned(), caller.to_owned())]);
+            let theirs = BaggagePropagator::new().extract(&carrier);
+            for (key, (value, metadata)) in theirs.baggage() {
+                baggage.insert_with_metadata(key.clone(), value.clone(), metadata.clone());
+            }
+        }
+        baggage.insert(CONVERSATION_ID, conversation_id.to_owned());
+        let context = context.with_baggage(baggage);
+        let mut pairs = Pairs(Vec::new());
+        propagator().inject_context(&context, &mut pairs);
+        Self(pairs.0)
+    }
+
+    /// The `(name, value)` pairs, header names in lower case.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// Writes the pairs into an MCP `_meta` object, replacing any earlier
+    /// trace keys and keeping every other key (such as `progressToken`).
+    pub fn write_meta(&self, meta: &mut Map<String, Value>) {
+        for key in ["traceparent", "tracestate", "baggage"] {
+            meta.remove(key);
+        }
+        for (name, value) in self.iter() {
+            meta.insert(name.to_owned(), Value::from(value));
+        }
+    }
 }
 
 /// Formats each event as one flat JSON object (§15.4).

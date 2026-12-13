@@ -33,11 +33,12 @@ pub const EXCHANGED_TOKEN_TTL_SECONDS: i64 = 300;
 
 /// The claims an exchanged token takes from its subject token, verbatim.
 /// Together they are the workload's identity: who it is, what it runs, who
-/// started it, and for whom it acts. Every other claim of the subject token is
-/// left behind, so a claim a later token kind adds is not carried into another
-/// audience by default.
-const IDENTITY_CLAIMS: [&str; 11] = [
+/// started it, for whom it acts, and the run its calls belong to. Every
+/// other claim of the subject token is left behind, so a claim a later token
+/// kind adds is not carried into another audience by default.
+const IDENTITY_CLAIMS: [&str; 12] = [
     "sub",
+    "run",
     "org",
     "project",
     "agent",

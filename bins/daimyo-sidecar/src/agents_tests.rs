@@ -1410,7 +1410,14 @@ async fn non_boolean_background_is_a_tool_error_and_creates_nothing() {
         assert_eq!(reply["result"]["isError"], true, "{reply}");
         assert_eq!(text(&reply), "background must be a boolean");
     }
-    assert!(rig.api.all().is_empty());
+    // The only API call is the trace's turn lookup (§15.4).
+    assert!(rig.creates().is_empty());
+    assert!(
+        rig.api
+            .all()
+            .iter()
+            .all(|seen| seen.path == "/v1/workload/parent")
+    );
 }
 
 #[tokio::test]

@@ -158,7 +158,7 @@ pub fn task_root() -> Option<&'static str> {
 /// span's `traceparent`, or the parent's when spans are not exported, so the
 /// upstream joins the task's trace either way. Log lines inside the span
 /// carry the workload's id (`daimyo.task_id` or `daimyo.session_id`) and
-/// `trace_id`.
+/// `trace_id`; the span also names the run as `gen_ai.conversation.id`.
 pub fn trace<B>(
     request: &mut Request<B>,
     workload: &daimyo_types::workload::Workload,
@@ -178,6 +178,7 @@ pub fn trace<B>(
         daimyo_types::workload::Workload::Task(task) => tracing::info_span!(
             "sidecar.proxy",
             daimyo.task_id = task.as_str(),
+            "gen_ai.conversation.id" = task.as_str(),
             trace_id = tracing::field::Empty,
             method = %request.method(),
             path = %request.uri().path(),
@@ -185,6 +186,7 @@ pub fn trace<B>(
         daimyo_types::workload::Workload::Session(session) => tracing::info_span!(
             "sidecar.proxy",
             daimyo.session_id = session.as_str(),
+            "gen_ai.conversation.id" = session.as_str(),
             trace_id = tracing::field::Empty,
             method = %request.method(),
             path = %request.uri().path(),
@@ -430,6 +432,7 @@ pub async fn dispatch(
                 clients,
                 policy.clone(),
                 journal.clone(),
+                grants.workload.as_str(),
                 request,
             )
             .await;
@@ -446,7 +449,8 @@ pub async fn dispatch(
 /// grant, which reads the request body whole so a set tool allowlist can decide
 /// and a same-origin redirect can replay it, and reads JSON responses whole to
 /// filter `tools/list` (§9.1). A call the grant's file rules cover is not
-/// forwarded at all: the sidecar moves the file itself (§9.6).
+/// forwarded at all: the sidecar moves the file itself (§9.6). `conversation`
+/// is the workload id, the run an MCP request names to the gateway.
 #[allow(clippy::too_many_arguments)]
 pub async fn forward(
     route: &ProxyRoute,
@@ -456,6 +460,7 @@ pub async fn forward(
     clients: &Clients,
     policy: Option<std::sync::Arc<crate::policy::PolicyState>>,
     journal: Option<crate::journal::JournalHandle>,
+    conversation: &str,
     request: Request<Incoming>,
 ) -> Response<ProxyBody> {
     let method = request.method().clone();
@@ -528,6 +533,7 @@ pub async fn forward(
             policy,
             journal.clone(),
             files,
+            conversation,
             started,
         )
         .await;
@@ -1277,6 +1283,11 @@ enum ProxyBodyInner {
     /// An SSE stream whose frames the MCP allowlist filters (§9.1).
     Filtered(crate::mcp::FilteredSseBody),
     Agents(crate::agents::CallBody),
+    /// A `tools/call` answer read for how the call ended (§15.4).
+    Traced(Box<crate::answer::TracedAnswer>),
+    /// Data frames given in advance, for tests.
+    #[cfg(test)]
+    Chunks(std::collections::VecDeque<Bytes>),
 }
 
 impl ProxyBody {
@@ -1321,11 +1332,48 @@ impl ProxyBody {
         }
     }
 
+    /// This body, read on its way for how the `tools/call` that `span`
+    /// covers ended; the span ends with the body (§15.4).
+    pub(crate) fn traced(self, event_stream: bool, span: tracing::Span) -> Self {
+        Self {
+            inner: ProxyBodyInner::Traced(Box::new(crate::answer::TracedAnswer::new(
+                self,
+                event_stream,
+                span,
+            ))),
+            _git_write_guard: None,
+        }
+    }
+
+    /// A body of the given data frames, in order.
+    #[cfg(test)]
+    pub(crate) fn chunks(chunks: Vec<Bytes>) -> Self {
+        Self {
+            inner: ProxyBodyInner::Chunks(chunks.into()),
+            _git_write_guard: None,
+        }
+    }
+
     /// An empty body.
     pub(crate) fn empty() -> Self {
         Self {
             inner: ProxyBodyInner::Once(None),
             _git_write_guard: None,
+        }
+    }
+
+    /// Whether the body has nothing more to send, as far as it knows. Not
+    /// `Body::is_end_stream`, which stays false so hyper polls every body to
+    /// its end as before: only a traced answer asks (§15.4).
+    pub(crate) fn ended(&self) -> bool {
+        match &self.inner {
+            ProxyBodyInner::Upstream(body) => body.is_end_stream(),
+            ProxyBodyInner::Once(frame) => frame.is_none(),
+            ProxyBodyInner::Filtered(body) => body.is_end_stream(),
+            ProxyBodyInner::Agents(body) => body.is_end_stream(),
+            ProxyBodyInner::Traced(_) => false,
+            #[cfg(test)]
+            ProxyBodyInner::Chunks(chunks) => chunks.is_empty(),
         }
     }
 }
@@ -1345,6 +1393,11 @@ impl Body for ProxyBody {
             ProxyBodyInner::Once(frame) => std::task::Poll::Ready(frame.take().map(Ok)),
             ProxyBodyInner::Filtered(body) => std::pin::Pin::new(body).poll_frame(cx),
             ProxyBodyInner::Agents(body) => std::pin::Pin::new(body).poll_frame(cx),
+            ProxyBodyInner::Traced(body) => std::pin::Pin::new(&mut **body).poll_frame(cx),
+            #[cfg(test)]
+            ProxyBodyInner::Chunks(chunks) => {
+                std::task::Poll::Ready(chunks.pop_front().map(|chunk| Ok(Frame::data(chunk))))
+            }
         }
     }
 
@@ -1357,6 +1410,11 @@ impl Body for ProxyBody {
             ProxyBodyInner::Once(None) => SizeHint::with_exact(0),
             ProxyBodyInner::Filtered(body) => body.size_hint(),
             ProxyBodyInner::Agents(body) => body.size_hint(),
+            ProxyBodyInner::Traced(body) => body.size_hint(),
+            #[cfg(test)]
+            ProxyBodyInner::Chunks(chunks) => {
+                SizeHint::with_exact(chunks.iter().map(|chunk| chunk.len() as u64).sum())
+            }
         }
     }
 }

@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 pub mod agents;
+pub mod answer;
 pub mod approval;
 pub mod archive;
 pub mod ask;
@@ -30,6 +31,7 @@ pub mod s3;
 pub mod server;
 pub mod snapshot;
 pub mod tunnel;
+pub mod turn;
 
 #[cfg(test)]
 mod agents_tests;

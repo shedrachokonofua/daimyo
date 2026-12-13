@@ -986,6 +986,13 @@ impl Sessions {
         if let Some((expired_id, ended)) = expired_to_release {
             supervise::release_closed(&self.deps, expired_id, ended);
         }
+        // The session's root span starts the trace its pod continues (§15.4).
+        crate::TraceContext::for_session(&id).record_session_root(
+            &id,
+            req.org.as_str(),
+            req.project.as_str(),
+            req.agent.as_str(),
+        );
         Ok((view, turn))
     }
 

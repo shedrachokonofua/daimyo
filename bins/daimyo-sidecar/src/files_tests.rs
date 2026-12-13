@@ -904,7 +904,20 @@ async fn a_call_that_names_no_file_is_forwarded_untouched() {
         let (answer, _) = post(body).await;
         assert_eq!(answer["result"]["content"][0]["text"], json!("forwarded"));
     }
-    assert_eq!(fixture.mcp.bodies.lock().await.as_slice(), bodies);
+    // Untouched but for the run's trace context, which every call carries.
+    let forwarded: Vec<Value> = fixture
+        .mcp
+        .bodies
+        .lock()
+        .await
+        .iter()
+        .cloned()
+        .map(|mut body| {
+            body["params"].as_object_mut().unwrap().remove("_meta");
+            body
+        })
+        .collect();
+    assert_eq!(forwarded, bodies);
     assert_eq!(fixture.http.count().await, 0);
 }
 
