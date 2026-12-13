@@ -756,7 +756,7 @@ async fn budget_hot_path_indexes_sentinel_session_cap_and_digest_backfill() {
         .expect("connect");
     let mut conn = store.engine_conn().await.expect("engine conn");
 
-    // 1. Verify hot-path indexes exist.
+    // 1. Verify hot-path and grant-revocation CONCURRENTLY indexes exist (0092-0096).
     for (table, idx) in [
         (
             "budget_cost_entries",
@@ -767,6 +767,8 @@ async fn budget_hot_path_indexes_sentinel_session_cap_and_digest_backfill() {
             "idx_budget_reservation_legs_unsettled_task",
         ),
         ("task_budget_keys", "idx_task_budget_keys_unfinal_task"),
+        ("tasks", "idx_tasks_grant_revoking"),
+        ("sessions", "idx_sessions_grant_revoking"),
     ] {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE tablename = $1 AND indexname = $2)",

@@ -1677,7 +1677,7 @@ impl Sessions {
         tx.commit().await.map_err(unavailable)?;
 
         match fence_session_grants_for(&self.deps, id).await {
-            Ok(state) => Ok(session_grant_state_view(id, state)),
+            Ok(outcome) => Ok(session_grant_state_view(id, outcome.into_state())),
             Err(_) => Ok(session_grant_state_view(id, revoking)),
         }
     }
@@ -3558,7 +3558,7 @@ where
 pub(crate) async fn fence_session_grants_for(
     deps: &EngineDeps,
     id: &SessionId,
-) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
+) -> Result<crate::admission::FenceOutcome, ()> {
     let workload = daimyo_types::workload::Workload::Session(id.clone());
     let (fresh_row, retiring_handle) = {
         let mut tx = deps.store.engine_tx().await.map_err(|_| ())?;
@@ -3576,6 +3576,7 @@ pub(crate) async fn fence_session_grants_for(
     if let Ok(mut conn) = deps.store.engine_conn().await {
         let _ = deps.broker.revoke_except_models(&mut conn, &workload).await;
     }
+    let mut legacy_installed = false;
     let drained = if let Some(raw_handle) = fresh_row.pod_handle.clone().or(retiring_handle) {
         let handle = daimyo_launcher::Handle(raw_handle);
         let empty = daimyo_types::grants::GrantsFile::revoked(workload);
@@ -3600,6 +3601,7 @@ pub(crate) async fn fence_session_grants_for(
                         Err(_) => false,
                     };
                     if !window_elapsed {
+                        legacy_installed = true;
                         tracing::info!(
                             %id,
                             "legacy sidecar revoked without --wait-drain; staying revoking until pod teardown or push drain window"
@@ -3637,15 +3639,21 @@ pub(crate) async fn fence_session_grants_for(
     };
     let mut conn = deps.store.engine_conn().await.map_err(|_| ())?;
     if drained {
-        daimyo_store::grant_state::mark_session_drained(&mut conn, id)
+        let state = daimyo_store::grant_state::mark_session_drained(&mut conn, id)
             .await
             .map_err(|_| ())?
-            .ok_or(())
+            .ok_or(())?;
+        Ok(crate::admission::FenceOutcome::Drained(state))
     } else {
-        daimyo_store::grant_state::get_session(&mut conn, id)
+        let state = daimyo_store::grant_state::get_session(&mut conn, id)
             .await
             .map_err(|_| ())?
-            .ok_or(())
+            .ok_or(())?;
+        if legacy_installed {
+            Ok(crate::admission::FenceOutcome::LegacyInstalled(state))
+        } else {
+            Ok(crate::admission::FenceOutcome::Pending(state))
+        }
     }
 }
 

@@ -33,6 +33,11 @@ const AUDIT_POOL_SIZE: u32 = 4;
 /// it, instead of waiting forever.
 const AUDIT_LOCK_TIMEOUT: &str = "15s";
 
+/// Maximum time DDL statements inside [`Store::migrate`] may wait for a table
+/// lock before failing fast rather than queueing production queries behind
+/// an open old-replica transaction (R3 Follow-up 4).
+const MIGRATE_LOCK_TIMEOUT: &str = "5s";
+
 /// The most connections the Deskplane cleanup pool opens.
 ///
 /// Claims, completions and retries are short single-statement queries around
@@ -151,9 +156,11 @@ impl Store {
     /// audit rows still on the pre-canonical chain version
     /// ([`crate::audit::rehash_legacy`]), which only the owner may rewrite.
     pub async fn migrate(owner_url: &str) -> Result<()> {
+        let options = PgConnectOptions::from_str(owner_url)?
+            .options([("lock_timeout", MIGRATE_LOCK_TIMEOUT)]);
         let pool = PgPoolOptions::new()
             .max_connections(1)
-            .connect(owner_url)
+            .connect_with(options)
             .await?;
         MIGRATOR.run(&pool).await?;
         let mut conn = pool.acquire().await?;

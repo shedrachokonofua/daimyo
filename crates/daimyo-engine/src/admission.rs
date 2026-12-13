@@ -969,7 +969,7 @@ impl Admission {
         tx.commit().await.map_err(unavailable)?;
 
         match fence_task_grants_for(&self.deps, task).await {
-            Ok(state) => Ok(task_grant_state_view(task, state)),
+            Ok(outcome) => Ok(task_grant_state_view(task, outcome.into_state())),
             Err(_) => Ok(task_grant_state_view(task, revoking)),
         }
     }
@@ -2466,14 +2466,34 @@ async fn resolve_task_effective_digest(
     Ok(Some(daimyo_types::grant_scope::effective_grant_digest(&[])))
 }
 
+/// Outcome of one grant-fencing attempt for a revoking workload.
+#[derive(Clone, Debug)]
+pub(crate) enum FenceOutcome {
+    /// Workload is durably `drained`.
+    Drained(daimyo_store::grant_state::WorkloadGrantState),
+    /// Legacy sidecar accepted the 2-arg revoked grants file; do not re-fence
+    /// every tick—wait until pod teardown or the 60s push drain window elapses.
+    LegacyInstalled(daimyo_store::grant_state::WorkloadGrantState),
+    /// Fence did not confirm drain yet (transient error or in-flight launch).
+    Pending(daimyo_store::grant_state::WorkloadGrantState),
+}
+
+impl FenceOutcome {
+    pub(crate) fn into_state(self) -> daimyo_store::grant_state::WorkloadGrantState {
+        match self {
+            Self::Drained(s) | Self::LegacyInstalled(s) | Self::Pending(s) => s,
+        }
+    }
+}
+
 /// Executes broker credential revocation and live pod grant fencing for a
 /// revoking task without holding any DB connection or advisory lock across
 /// backend I/O (R3 G2). Called both inline from `Admission::revoke_grants` and
-/// from the background reconciler for any task still in `revoking` (R3 G2 New 2).
+/// from the dedicated background reconciler for any task still in `revoking`.
 pub(crate) async fn fence_task_grants_for(
     deps: &EngineDeps,
     task: &TaskId,
-) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
+) -> Result<FenceOutcome, ()> {
     let workload = daimyo_types::workload::Workload::Task(task.clone());
     // Short read under transaction-scoped row lock to observe any handle
     // committed concurrently with `mark_task_revoking`.
@@ -2489,6 +2509,7 @@ pub(crate) async fn fence_task_grants_for(
     if let Ok(mut conn) = deps.store.engine_conn().await {
         let _ = deps.broker.revoke_except_models(&mut conn, &workload).await;
     }
+    let mut legacy_installed = false;
     let drained = if let Some(raw_handle) = fresh_row.backend_handle.clone() {
         let handle = daimyo_launcher::Handle(raw_handle);
         let empty = daimyo_types::grants::GrantsFile::revoked(workload);
@@ -2513,6 +2534,7 @@ pub(crate) async fn fence_task_grants_for(
                         Err(_) => false,
                     };
                     if !window_elapsed {
+                        legacy_installed = true;
                         tracing::info!(
                             %task,
                             "legacy sidecar revoked without --wait-drain; staying revoking until pod teardown or push drain window"
@@ -2550,15 +2572,21 @@ pub(crate) async fn fence_task_grants_for(
     };
     let mut conn = deps.store.engine_conn().await.map_err(|_| ())?;
     if drained {
-        daimyo_store::grant_state::mark_task_drained(&mut conn, task)
+        let state = daimyo_store::grant_state::mark_task_drained(&mut conn, task)
             .await
             .map_err(|_| ())?
-            .ok_or(())
+            .ok_or(())?;
+        Ok(FenceOutcome::Drained(state))
     } else {
-        daimyo_store::grant_state::get_task(&mut conn, task)
+        let state = daimyo_store::grant_state::get_task(&mut conn, task)
             .await
             .map_err(|_| ())?
-            .ok_or(())
+            .ok_or(())?;
+        if legacy_installed {
+            Ok(FenceOutcome::LegacyInstalled(state))
+        } else {
+            Ok(FenceOutcome::Pending(state))
+        }
     }
 }
 

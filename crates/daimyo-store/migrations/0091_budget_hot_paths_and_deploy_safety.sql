@@ -1,30 +1,6 @@
--- Hot-path budget indexes (R2 §2.5) and deploy-safety cap on member sessions
--- inserted by pre-deploy replicas for sentinel-expiry swarms (R3 New 3).
-
--- Accelerates `sum_reserved`'s lateral lookup of open provisional cost entries
--- per `(org_id, task_id)` inside the admission lock.
-CREATE INDEX IF NOT EXISTS idx_budget_cost_entries_org_task_open
-    ON budget_cost_entries (org_id, task_id, version DESC)
-    WHERE NOT final;
-
--- Accelerates `list_unsettled_terminal_tasks` driving from the tiny set of
--- unsettled reservation legs / non-final budget keys instead of scanning `tasks`.
-CREATE INDEX IF NOT EXISTS idx_budget_reservation_legs_unsettled_task
-    ON budget_reservation_legs (task_id)
-    WHERE NOT settled;
-
-CREATE INDEX IF NOT EXISTS idx_task_budget_keys_unfinal_task
-    ON task_budget_keys (task_id)
-    WHERE NOT final;
-
--- Accelerates background reconciliation of pending grant revocations (R3 G2 New 2).
-CREATE INDEX IF NOT EXISTS idx_tasks_grant_revoking
-    ON tasks (grant_revoked_at)
-    WHERE grant_drain_state = 'revoking';
-
-CREATE INDEX IF NOT EXISTS idx_sessions_grant_revoking
-    ON sessions (grant_revoked_at)
-    WHERE grant_drain_state = 'revoking';
+-- Deploy-safety cap on member sessions inserted by pre-deploy replicas for
+-- sentinel-expiry swarms (R3 New 3). Hot-path indexes live in 0092 so they are
+-- created CONCURRENTLY outside a transaction (R3 Follow-up 4).
 
 -- During a rolling deploy, pre-deploy replicas compute a swarm member's
 -- `max_lifetime_s` and `expires_at` directly from `swarms.expires_at`. When a

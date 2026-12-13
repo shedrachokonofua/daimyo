@@ -1212,8 +1212,9 @@ async fn stalled_push_across_live_revocation_is_refused_before_forwarding() {
         .expect("install revoked grants");
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    // Unstall the push body -> proxy MUST re-check live grants and refuse with 403!
-    tx.send(Ok(second_half)).await.unwrap();
+    // Unstall the push body (may already be closed if grants watch aborted it
+    // early) -> proxy MUST refuse with 403 and never forward upstream!
+    let _ = tx.send(Ok(second_half)).await;
     drop(tx);
 
     let resp = req_fut.await.unwrap();
@@ -1374,6 +1375,173 @@ async fn stalled_packfile_across_live_revocation_aborts_scoped_and_unscoped_push
             0,
             "{label} packfile stalled across live revocation must NEVER complete at upstream"
         );
+        upstream_task.abort();
+    }
+}
+
+/// R3 Follow-up 2: a `git-receive-pack` push that stalls (either mid-command-block
+/// or mid-packfile, scoped or unscoped) and NEVER sends another byte or closes its
+/// write half MUST abort immediately on the grants watch, return 403, and drop
+/// `/drain-status` (`inFlightGitWrites`) to 0 so `--wait-drain` never hangs.
+#[tokio::test]
+async fn stalled_push_that_never_resumes_aborts_and_drains_on_grants_watch() {
+    let _server = SERVER.lock().await;
+
+    for (label, refs, send_full_cmd_block) in [
+        (
+            "scoped-cmd-block",
+            Some(vec!["refs/heads/cicada/never-resumes".to_owned()]),
+            false,
+        ),
+        (
+            "scoped-packfile",
+            Some(vec!["refs/heads/cicada/never-resumes".to_owned()]),
+            true,
+        ),
+        ("unscoped-packfile", None, true),
+    ] {
+        let scratch = TempDir::new(&format!("never-resume-{label}"));
+        let app = axum::Router::new().route(
+            "/seven30/routefit.git/git-receive-pack",
+            axum::routing::post(move |req: axum::extract::Request| async move {
+                use http_body_util::BodyExt;
+                let mut body = req.into_body();
+                while let Some(frame_res) = body.frame().await {
+                    if frame_res.is_err() {
+                        return (StatusCode::BAD_REQUEST, "aborted");
+                    }
+                }
+                (StatusCode::OK, "0000")
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mounted_path = scratch.0.join("mounted-grants.json");
+        let live_dir = scratch.0.join("live");
+        let live_path = live_dir.join("grants.json");
+        let workload =
+            daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FB2".parse().unwrap());
+        let initial = GrantsFile::new(
+            workload.clone(),
+            vec![IssuedGrant::Git {
+                name: "repo".into(),
+                upstream: format!("http://{addr}").parse().unwrap(),
+                repo: "seven30/routefit".into(),
+                access: GitAccess::Write,
+                token: SecretString::new(GIT_TOKEN),
+                refs,
+                expected_old_sha: None,
+                fast_forward_only: false,
+            }],
+        );
+        let initial_bytes = serde_json::to_vec(&initial).unwrap();
+        std::fs::write(&mounted_path, &initial_bytes).unwrap();
+        let mut config = SidecarConfig::from_grants_at(mounted_path.clone(), initial).unwrap();
+        config.live_path = Some(live_path);
+        let _sidecar = start_sidecar_config(config).await;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
+        let line = "0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 refs/heads/cicada/never-resumes\0report-status\n";
+        let initial_chunk = if send_full_cmd_block {
+            let mut buf = format!("{:04x}", line.len() + 4).into_bytes();
+            buf.extend_from_slice(line.as_bytes());
+            buf.extend_from_slice(b"0000PACK\x00\x00\x00\x02");
+            buf
+        } else {
+            // Partial command block (no `0000` flush yet).
+            let mut buf = format!("{:04x}", line.len() + 4).into_bytes();
+            buf.extend_from_slice(&line.as_bytes()[..24]);
+            buf
+        };
+
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let client = reqwest::Client::new();
+        let req_fut = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .post(format!(
+                        "http://127.0.0.1:{}/seven30/routefit.git/git-receive-pack",
+                        ports::GIT
+                    ))
+                    .body(reqwest::Body::wrap_stream(body_stream))
+                    .send()
+                    .await
+            }
+        });
+
+        tx.send(Ok(bytes::Bytes::from(initial_chunk)))
+            .await
+            .unwrap();
+
+        // Confirm `/drain-status` observes the stalled in-flight Git write (`1`).
+        let drain_url = format!("http://127.0.0.1:{}/drain-status", ports::READINESS);
+        let seen_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status: serde_json::Value = client
+                .get(&drain_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status["inFlightGitWrites"].as_u64() == Some(1) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < seen_deadline,
+                "{label}: /drain-status never showed inFlightGitWrites=1: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Revoke grants live WITHOUT sending another byte or dropping `tx`!
+        let revoked = GrantsFile::revoked(workload);
+        let revoked_bytes = serde_json::to_vec(&revoked).unwrap();
+        let expected_sha = crate::install_grants::sha256_hex(&initial_bytes);
+        crate::install_grants::install(&revoked_bytes, &expected_sha, &mounted_path, &live_dir)
+            .expect("install revoked grants");
+
+        // `/drain-status` must drop to 0 promptly while `tx` is STILL held open!
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status: serde_json::Value = client
+                .get(&drain_url)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if status["inFlightGitWrites"].as_u64() == Some(0) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < drain_deadline,
+                "{label}: stalled push did not drain on grants watch: {status}"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let resp = tokio::time::timeout(Duration::from_secs(3), req_fut)
+            .await
+            .expect("stalled request aborted promptly on grants watch")
+            .unwrap()
+            .expect("HTTP response returned");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "{label}: stalled push must receive 403 on live revocation, got {}",
+            resp.status()
+        );
+        drop(tx);
         upstream_task.abort();
     }
 }

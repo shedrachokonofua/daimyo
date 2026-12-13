@@ -715,9 +715,24 @@ async fn forward_scoped_git_receive_pack(
 
     // Read only enough frames to parse the flush-terminated (`0000`) pkt-line
     // command block, leaving the rest of the packfile unbuffered in `body`.
+    // Race against the grants watch so a push that stalls in the command block
+    // and never sends another byte aborts immediately on live revocation and
+    // releases `guard` for `--wait-drain` (R3 Follow-up 2).
     let mut prefix = Vec::new();
     let updates = loop {
-        let next = body.frame().await;
+        let next = tokio::select! {
+            biased;
+            () = wait_for_git_write_revoked(grants_watch, target, None) => {
+                drop(guard);
+                tracing::warn!(%target, "aborted stalled scoped git-receive-pack command block on live revocation");
+                record(&method, target, StatusCode::FORBIDDEN, 0, started);
+                return problem(
+                    StatusCode::FORBIDDEN,
+                    "git grant revoked while reading push command block",
+                );
+            }
+            frame = body.frame() => frame,
+        };
         let eof = match next {
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
@@ -792,7 +807,20 @@ async fn forward_scoped_git_receive_pack(
     );
     *upstream.uri_mut() = upstream_uri;
 
-    match client.request(upstream).await {
+    let outcome = tokio::select! {
+        biased;
+        () = wait_for_git_write_revoked(grants_watch, target, Some(&updates)) => {
+            drop(guard);
+            tracing::warn!(%target, "aborted stalled scoped git-receive-pack push on live revocation");
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git grant revoked while streaming push",
+            );
+        }
+        res = client.request(upstream) => res,
+    };
+    match outcome {
         Ok(response) => {
             let status = response.status();
             let resp_bytes = response.body().size_hint().lower();
@@ -847,7 +875,20 @@ async fn forward_unscoped_git_receive_pack(
     );
     *upstream.uri_mut() = upstream_uri;
 
-    match client.request(upstream).await {
+    let outcome = tokio::select! {
+        biased;
+        () = wait_for_git_write_revoked(grants_watch, target, None) => {
+            drop(guard);
+            tracing::warn!(%target, "aborted stalled unscoped git-receive-pack push on live revocation");
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git grant revoked while streaming push",
+            );
+        }
+        res = client.request(upstream) => res,
+    };
+    match outcome {
         Ok(response) => {
             let status = response.status();
             let resp_bytes = response.body().size_hint().lower();
@@ -866,6 +907,27 @@ async fn forward_unscoped_git_receive_pack(
             record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
             tracing::debug!(error = %error, "upstream unscoped git-receive-pack request failed");
             problem(StatusCode::BAD_GATEWAY, "bad gateway")
+        }
+    }
+}
+
+/// Completes as soon as the live grants watch observes that the Git write grant
+/// for `target` (and optional parsed `updates`) is no longer active.
+async fn wait_for_git_write_revoked(
+    grants_watch: Option<&Arc<crate::grants::GrantsWatch>>,
+    target: &str,
+    updates: Option<&[crate::git_receive::RefUpdate]>,
+) {
+    let Some(watch) = grants_watch else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let mut ticker = tokio::time::interval(Duration::from_millis(25));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        if !git_write_grant_still_active(Some(watch), target, updates) {
+            return;
         }
     }
 }
