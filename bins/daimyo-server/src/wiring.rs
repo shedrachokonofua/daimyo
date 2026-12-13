@@ -1142,6 +1142,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             project: req.project,
             ttl: req.ttl,
             budget_usd: req.budget_usd,
+            accounting: None,
             member_turn_budget_usd: req.member_turn_budget_usd,
             max_hops: req.max_hops,
             max_members: req.max_members,
