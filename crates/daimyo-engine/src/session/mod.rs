@@ -132,6 +132,8 @@ pub struct CreateSession {
     pub expected_revision: Option<RevisionId>,
     /// Optional narrow-only subset of the pinned revision's grants (§8.6).
     pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional accounting binding fixed for the session's lifetime (§8.3).
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 
 impl Default for CreateSession {
@@ -153,6 +155,7 @@ impl Default for CreateSession {
             on_closed: SessionClosedPolicy::Recreate,
             expected_revision: None,
             grant_scope: None,
+            accounting: None,
         }
     }
 }
@@ -268,6 +271,10 @@ pub struct SendMessage {
     pub reasoning_effort: Option<String>,
     /// Optional narrow-only subset of the session's effective grants for this turn (§8.6).
     pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional per-turn accounting binding (must match session budget/label if set, §8.3).
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Optional caller dispatch assignment UUID for this turn (§8.3).
+    pub assignment: Option<String>,
 }
 
 impl Default for SendMessage {
@@ -283,6 +290,8 @@ impl Default for SendMessage {
             model: None,
             reasoning_effort: None,
             grant_scope: None,
+            accounting: None,
+            assignment: None,
         }
     }
 }
@@ -352,6 +361,9 @@ pub struct SessionView {
     /// Grant epoch bound to this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_epoch: Option<i64>,
+    /// Accounting binding fixed for this session's lifetime, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 
 impl SessionView {
@@ -409,6 +421,7 @@ impl SessionView {
             job_counts: daimyo_types::jobs::JobCounts::default(),
             effective_grant_digest: None,
             grant_epoch: None,
+            accounting: None,
         })
     }
 }
@@ -553,6 +566,18 @@ impl Sessions {
         if let Some(raw_key) = req.key.as_deref() {
             validate_session_key(raw_key)
                 .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+        }
+        if let Some(acct) = &req.accounting {
+            acct.validate()
+                .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+            if let Some(payer) = &acct.budget_org
+                && payer != &req.org
+            {
+                return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                    "cross-org budget binding ({payer} != {}) is not configured",
+                    req.org
+                )));
+            }
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -840,6 +865,25 @@ impl Sessions {
         )
         .await
         .map_err(unavailable)?;
+        if let Some(acct) = &req.accounting {
+            if daimyo_store::budgets::get(&mut tx, req.org.as_str(), &acct.budget_id)
+                .await
+                .map_err(unavailable)?
+                .is_none()
+            {
+                return Err(Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("budget {} not found", acct.budget_id)));
+            }
+            daimyo_store::budgets::set_session_accounting(
+                &mut tx,
+                &id,
+                Some(acct.budget_id.as_str()),
+                acct.label.as_deref(),
+                None,
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &id, parent_session)
                 .await
@@ -1310,6 +1354,8 @@ impl Sessions {
         let steer_allowed = msg.model.is_none()
             && msg.reasoning_effort.is_none()
             && msg.grant_scope.is_none()
+            && msg.accounting.is_none()
+            && msg.assignment.is_none()
             && operation.is_none_or(|operation| operation.as_str() == row.turn_operation);
         if let Some(turn) =
             admit_steer(&self.deps, &mut tx, principal, &row, msg, steer_allowed).await?
@@ -1331,6 +1377,8 @@ impl Sessions {
             msg.model.as_deref(),
             msg.reasoning_effort.as_deref(),
             msg.grant_scope.as_deref(),
+            msg.accounting.as_ref(),
+            msg.assignment.as_deref(),
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -2337,7 +2385,7 @@ async fn queue_turn(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0, None,
-        None, None,
+        None, None, None, None,
     )
     .await
 }
@@ -2357,6 +2405,8 @@ async fn queue_turn_with_overrides(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
     grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
+    accounting: Option<&daimyo_types::budget::AccountingBinding>,
+    assignment: Option<&str>,
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps,
@@ -2374,6 +2424,8 @@ async fn queue_turn_with_overrides(
         model,
         reasoning_effort,
         grant_scope,
+        accounting,
+        assignment,
     )
     .await
 }
@@ -2394,7 +2446,7 @@ pub(crate) async fn queue_turn_with_hop(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
-        swarm_hop, None, None, None,
+        swarm_hop, None, None, None, None, None,
     )
     .await
 }
@@ -2416,12 +2468,26 @@ async fn queue_turn_inner(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
     grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
+    accounting: Option<&daimyo_types::budget::AccountingBinding>,
+    assignment: Option<&str>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;
     let operation = parse::<OperationName>("operation", &row.turn_operation)?;
     let session = row.session_id().map_err(row_unreadable)?;
+
+    if let Some(acct) = accounting {
+        acct.validate()
+            .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+        if let Some(payer) = &acct.budget_org
+            && payer != &org
+        {
+            return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                "cross-org budget binding ({payer} != {org}) is not configured"
+            )));
+        }
+    }
 
     let sub = principal.sub();
     let turn_hash = turn_request_hash(
@@ -2434,6 +2500,8 @@ async fn queue_turn_inner(
         model,
         reasoning_effort,
         grant_scope,
+        accounting,
+        assignment,
     );
     let turn_key_ref = idempotency::KeyRef {
         org_id: org.as_str(),
@@ -2552,8 +2620,52 @@ async fn queue_turn_inner(
     // Swarm turns lock the single swarms row and reserve tail-safe spend (SPEC-0005 §5.5).
     let swarm_reservation = crate::swarm::reserve_turn_budget(conn, &row).await?;
 
+    // Resolve effective turn accounting: a session's budget_id and label are
+    // fixed for its lifetime (§8.3); a turn may supply its own operation and
+    // must match the session's budget_id / label when already bound.
+    let session_acct = daimyo_store::budgets::get_session_accounting(conn, &session)
+        .await
+        .map_err(unavailable)?;
+    let (sess_budget_id, sess_label) = session_acct.map(|(b, l, _)| (b, l)).unwrap_or((None, None));
+    let effective_budget_id = match (&sess_budget_id, accounting.map(|a| &a.budget_id)) {
+        (Some(sb), Some(tb)) if sb != tb => {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "turn accounting.budgetId ({tb}) does not match session budgetId ({sb})"
+            )));
+        }
+        (Some(sb), _) => Some(sb.clone()),
+        (None, Some(tb)) => Some(tb.clone()),
+        (None, None) => None,
+    };
+    let effective_label = match (&sess_label, accounting.and_then(|a| a.label.as_ref())) {
+        (Some(sl), Some(tl)) if sl != tl => {
+            return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                "turn accounting.label ({tl}) does not match session label ({sl})"
+            )));
+        }
+        (Some(sl), _) => Some(sl.clone()),
+        (None, Some(tl)) => Some(tl.clone()),
+        (None, None) => None,
+    };
+    let effective_operation = accounting.and_then(|a| a.operation.clone());
+
     let deadline = row.expires_at;
     let task = TaskId::generate();
+
+    // Reserve spend on the named Budget hierarchy when this turn is paid (§8.3–8.4).
+    if let Some(budget_id) = &effective_budget_id {
+        let grants_slice = turn_effective_grants
+            .as_deref()
+            .unwrap_or(compiled.grants.as_slice());
+        if let Some(mg) = grants_slice.iter().find_map(|g| g.model.as_ref()) {
+            let desired_cap = row
+                .swarm_turn_budget_usd
+                .or(mg.budget_usd)
+                .and_then(|u| daimyo_types::budget::usd_f64_to_microusd(u).ok());
+            crate::budgets::reserve_for_task(conn, &org, budget_id, &task, desired_cap).await?;
+        }
+    }
+
     match idempotency::claim(conn, turn_key_ref, task.as_str(), &turn_hash)
         .await
         .map_err(unavailable)?
@@ -2628,6 +2740,18 @@ async fn queue_turn_inner(
     )
     .await
     .map_err(unavailable)?;
+    if effective_budget_id.is_some() || assignment.is_some() {
+        daimyo_store::budgets::set_task_accounting(
+            conn,
+            &task,
+            effective_budget_id.as_deref(),
+            effective_label.as_deref(),
+            effective_operation.as_deref(),
+            assignment,
+        )
+        .await
+        .map_err(unavailable)?;
+    }
     if let Some((swarm_id, reserved_usd)) = swarm_reservation {
         tasks::set_swarm_turn(conn, &task, &swarm_id, reserved_usd, swarm_hop)
             .await
@@ -3194,6 +3318,18 @@ async fn load_view(conn: &mut PgConnection, id: &SessionId) -> Result<SessionVie
         view.effective_grant_digest = grant_state.effective_grant_digest;
         view.grant_epoch = Some(grant_state.grant_epoch);
     }
+    if let Some((Some(budget_id), label, _)) =
+        daimyo_store::budgets::get_session_accounting(conn, id)
+            .await
+            .map_err(unavailable)?
+    {
+        view.accounting = Some(daimyo_types::budget::AccountingBinding {
+            budget_id,
+            budget_org: None,
+            label,
+            operation: None,
+        });
+    }
     Ok(view)
 }
 
@@ -3475,6 +3611,9 @@ fn session_request_hash(req: &CreateSession, endpoint: &str, first: Option<&Valu
     if let Some(scope) = &req.grant_scope {
         shape["grantScope"] = json!(scope);
     }
+    if let Some(acct) = &req.accounting {
+        shape["accounting"] = json!(acct);
+    }
     idempotency::request_hash(&shape)
 }
 
@@ -3490,6 +3629,8 @@ fn turn_request_hash(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
     grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
+    accounting: Option<&daimyo_types::budget::AccountingBinding>,
+    assignment: Option<&str>,
 ) -> String {
     let mut shape = json!({
         "session": session.as_str(),
@@ -3509,6 +3650,12 @@ fn turn_request_hash(
     }
     if let Some(scope) = grant_scope {
         shape["grantScope"] = json!(scope);
+    }
+    if let Some(acct) = accounting {
+        shape["accounting"] = json!(acct);
+    }
+    if let Some(assign) = assignment {
+        shape["assignment"] = json!(assign);
     }
     idempotency::request_hash(&shape)
 }

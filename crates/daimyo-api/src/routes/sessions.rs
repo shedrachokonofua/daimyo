@@ -88,6 +88,10 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     #[schema(value_type = Option<Vec<Object>>)]
     pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional accounting binding fixed for the session's lifetime (§8.3).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 /// Query of `GET /v1/sessions/{id}/jobs/{job_id}/output`.
 #[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -137,6 +141,13 @@ pub struct SendMessageRequest {
     #[serde(default)]
     #[schema(value_type = Option<Vec<Object>>)]
     pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional per-turn accounting binding (must match session budget/label if set, §8.3).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Optional caller dispatch assignment UUID for this turn (§8.3).
+    #[serde(default)]
+    pub assignment: Option<String>,
 }
 
 /// Metadata returned when a message was admitted as an in-turn steer rather
@@ -243,6 +254,10 @@ pub struct SessionDoc {
     /// Grant epoch bound to this session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_epoch: Option<i64>,
+    /// Accounting binding fixed for this session's lifetime, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 
 /// State filter accepted by `GET /v1/sessions` (`open` matches `hot` or `cold`).
@@ -407,6 +422,7 @@ pub async fn create_session(
         on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
         expected_revision: body.expected_revision,
         grant_scope: body.grant_scope,
+        accounting: body.accounting,
     };
     match state.sessions().create(&principal, &request).await {
         Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
@@ -691,6 +707,8 @@ pub async fn send_message(
         model: body.model,
         reasoning_effort: body.reasoning_effort,
         grant_scope: body.grant_scope,
+        accounting: body.accounting,
+        assignment: body.assignment,
     };
     match state.sessions().send(&principal, &session, &message).await {
         Ok(turn) => Json(turn_doc(&turn)).into_response(),
@@ -1542,6 +1560,7 @@ fn session_doc(view: &SessionView) -> SessionDoc {
         key: view.key.clone(),
         effective_grant_digest: view.effective_grant_digest.clone(),
         grant_epoch: view.grant_epoch,
+        accounting: view.accounting.clone(),
     }
 }
 

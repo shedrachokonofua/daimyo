@@ -9,6 +9,7 @@ pub mod agents;
 pub mod approvals;
 pub mod attestations;
 pub mod audit;
+pub mod budgets;
 pub mod config_bundles;
 pub mod deskplane_cleanup;
 pub mod endpoints;

@@ -1747,10 +1747,126 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        self.install_turn_budget_grants(turn).await?;
         client
             .message_stream_as(&delivery_id(turn)?, &message)
             .await
             .map_err(|err| err.to_string())
+    }
+
+    /// For a turn bound to a `Budget` resource, mints a distinct per-turn
+    /// LiteLLM virtual key attached to the budget's shared user, records it in
+    /// `task_budget_keys`, and pushes the grants file to the live sidecar via
+    /// `replace_grants` before delivering the turn input (§8.5).
+    async fn install_turn_budget_grants(&self, turn: &tasks::TaskRow) -> Result<(), String> {
+        let task_id = turn.task_id().map_err(|e| e.to_string())?;
+        let (acct, turn_gs) = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &task_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            (acct, gs)
+        };
+        let Some(budget_id) = acct.and_then(|a| a.budget_id) else {
+            return Ok(());
+        };
+        if turn_gs
+            .as_ref()
+            .is_some_and(|s| s.grant_revoked_epoch.is_some())
+        {
+            return Err("turn grants have been revoked; refusing delivery".to_owned());
+        }
+        let effective_grants = turn_gs.and_then(|s| s.effective_grants);
+        let grants = effective_grants
+            .as_deref()
+            .unwrap_or(self.compiled.grants.as_slice());
+        if !grants.iter().any(|g| g.model.is_some()) {
+            return Ok(());
+        }
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(());
+        };
+        let org = self.org()?;
+        let info = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            crate::budgets::active_mint_info(&mut conn, &org, &budget_id, &task_id)
+                .await
+                .map_err(|p| {
+                    p.detail
+                        .unwrap_or_else(|| "bound budget unavailable".to_owned())
+                })?
+        };
+        let mut ctx = self.grant_context(turn.deadline)?;
+        ctx.workload = Workload::Task(task_id.clone());
+        ctx.shared_user = Some(crate::budgets::shared_user_for_mint(&info));
+        ctx.model_budget_cap_usd = Some(daimyo_types::budget::microusd_to_usd_f64(
+            info.turn_cap_microusd,
+        ));
+        let operation = self.operation()?;
+        let mut set = self
+            .deps
+            .broker
+            .mint_set(
+                &self.deps.store,
+                &ctx,
+                Some(self.row.owner.as_str()),
+                grants,
+                &operation,
+                None,
+            )
+            .await
+            .map_err(|e| format!("minting per-turn budget grants failed: {e}"))?;
+        if let Ok(live) = self.deps.backend.read_grants(&handle).await {
+            set.file.journal = live.journal;
+            set.file.memory = live.memory;
+        }
+        {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            let issued = daimyo_store::grants::list_unrevoked_for(&mut conn, &ctx.workload)
+                .await
+                .map_err(|e| e.to_string())?;
+            for row in issued {
+                if row.kind == "model"
+                    && let Some(key_id) = row.external_ref.as_deref()
+                {
+                    daimyo_store::budgets::record_task_key(
+                        &mut conn,
+                        key_id,
+                        org.as_str(),
+                        &info.budget_id,
+                        &task_id,
+                        info.period_start,
+                        &info.litellm_user_id,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        self.deps
+            .backend
+            .replace_grants(&handle, &set.file)
+            .await
+            .map_err(|e| format!("installing per-turn budget grants failed: {e}"))?;
+        Ok(())
     }
 
     /// Reattaches to the stream of a turn the dead supervisor sent and the
@@ -2545,6 +2661,8 @@ impl Guard {
                 None,
                 Some(parent),
                 0,
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -4419,6 +4537,7 @@ impl Guard {
             model_fallbacks: self.compiled.harness_model_fallbacks(None, None),
             swarm,
             model_budget_cap_usd: self.row.swarm_turn_budget_usd,
+            shared_user: None,
         })
     }
 

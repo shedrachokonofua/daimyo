@@ -19,6 +19,7 @@ url.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rust_decimal.workspace = true
 chrono.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true

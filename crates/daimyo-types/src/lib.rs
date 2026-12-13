@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod agent_result;
+pub mod budget;
 pub mod contract;
 pub mod crd;
 pub mod events;

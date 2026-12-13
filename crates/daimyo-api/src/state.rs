@@ -80,6 +80,8 @@ pub struct ApiState {
     sessions: daimyo_engine::session::Sessions,
     /// Creates and coordinates runtime swarms (SPEC-0005).
     swarms: daimyo_engine::Swarms,
+    /// Manages organization-owned runtime `Budget` resources (§8.4–8.5).
+    budgets: daimyo_engine::Budgets,
     /// The last NATS probe `/readyz` reports; the server's background
     /// checker writes it (see [`crate::NatsHealth::run`]).
     nats_health: Arc<crate::NatsHealth>,
@@ -255,7 +257,8 @@ impl ApiState {
                     molecule,
                 )),
             ),
-            swarms: daimyo_engine::Swarms::new(engine),
+            swarms: daimyo_engine::Swarms::new(engine.clone()),
+            budgets: daimyo_engine::Budgets::new(engine),
             nats_health: Arc::new(crate::NatsHealth::new()),
             managed_store: None,
             managed_harness_images: Default::default(),
@@ -302,6 +305,11 @@ impl ApiState {
     /// The admission service of the engine.
     pub fn admission(&self) -> &daimyo_engine::Admission {
         &self.admission
+    }
+
+    /// The organization-owned budget service (§8.4–8.5).
+    pub fn budgets(&self) -> &daimyo_engine::Budgets {
+        &self.budgets
     }
 
     /// The sandbox service the sandbox routes call (§10).

@@ -1,0 +1,875 @@
+//! Integration tests for organization-owned `Budget` resources, parent/child
+//! hierarchy, LiteLLM shared-user sync, competing keys, and the cost feed (§8.3–8.5).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use daimyo_authz::Authorizer;
+use daimyo_broker::{
+    Broker, BrokerConfig, ModelKeyRequest, ModelKeys, SharedUserInfo, StaticSecrets,
+};
+use daimyo_config::CompiledOperation;
+use daimyo_engine::budgets::{
+    Budgets, COST_EVENT_TYPE, CostFeedQuery, CreateBudget, FundBudget, PutBudget,
+};
+use daimyo_engine::{
+    Admission, AuthzSource, CreateTask, Engine, EngineConfig, EngineDeps, Metrics,
+};
+use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
+use daimyo_launcher::FakeBackend;
+use daimyo_store::Store;
+use daimyo_types::budget::{AccountingBinding, BudgetPeriod};
+use daimyo_types::crd::{ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::ProblemKind;
+use daimyo_types::task::{TaskState, TriggerInfo, TriggerKind};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+const ORG: &str = "seven30";
+const PROJECT: &str = "cicada";
+const AGENT: &str = "worker";
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").unwrap_or_else(|_| {
+        panic!("DAIMYO_TEST_DATABASE_URL is not set; start the dev stack with `task dev:up`")
+    })
+}
+
+fn url_for(base: &str, role: &str, database: &str) -> String {
+    let (scheme, rest) = base.split_once("://").expect("scheme");
+    let (creds, tail) = rest.split_once('@').expect("credentials");
+    let password = creds.split_once(':').map(|(_, p)| p).unwrap_or("daimyo");
+    let (hostport, _) = tail.split_once('/').unwrap_or((tail, ""));
+    format!("{scheme}://{role}:{password}@{hostport}/{database}")
+}
+
+#[derive(Default)]
+struct GatewayState {
+    next_key: u64,
+    users: HashMap<String, SharedUserInfo>,
+    key_to_user: HashMap<String, String>,
+    key_spend_microusd: HashMap<String, i64>,
+    default_key_spend_microusd: i64,
+    minted_requests: Vec<ModelKeyRequest>,
+}
+
+struct MockLiteLlm {
+    state: Arc<Mutex<GatewayState>>,
+}
+
+impl MockLiteLlm {
+    fn new(default_key_spend_microusd: i64) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(GatewayState {
+                default_key_spend_microusd,
+                ..Default::default()
+            })),
+        }
+    }
+
+    fn record_key_spend(&self, key_id: &str, microusd: i64) {
+        let mut s = self.state.lock().unwrap();
+        let prev = s
+            .key_spend_microusd
+            .insert(key_id.to_owned(), microusd)
+            .unwrap_or(0);
+        let delta = microusd - prev;
+        if let Some(uid) = s.key_to_user.get(key_id).cloned()
+            && let Some(user) = s.users.get_mut(&uid)
+        {
+            user.spend_microusd = (user.spend_microusd + delta).max(0);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelKeys for MockLiteLlm {
+    async fn create(
+        &self,
+        req: ModelKeyRequest,
+    ) -> Result<(String, daimyo_types::grants::SecretString), daimyo_broker::BrokerError> {
+        let mut s = self.state.lock().unwrap();
+        s.next_key += 1;
+        let key_id = format!("key-{}", s.next_key);
+        let initial_spend = s.default_key_spend_microusd;
+        if let Some(shared) = &req.shared_user {
+            s.key_to_user.insert(key_id.clone(), shared.id.clone());
+            if let Some(user) = s.users.get_mut(&shared.id) {
+                user.spend_microusd += initial_spend;
+            }
+        }
+        s.key_spend_microusd.insert(key_id.clone(), initial_spend);
+        s.minted_requests.push(req);
+        Ok((
+            key_id.clone(),
+            daimyo_types::grants::SecretString::new(format!("sk-{key_id}")),
+        ))
+    }
+
+    async fn delete(&self, _key_id: &str) -> Result<(), daimyo_broker::BrokerError> {
+        Ok(())
+    }
+
+    async fn spend(&self, key_id: &str) -> Result<Option<f64>, daimyo_broker::BrokerError> {
+        let s = self.state.lock().unwrap();
+        Ok(s.key_spend_microusd
+            .get(key_id)
+            .map(|&m| daimyo_types::budget::microusd_to_usd_f64(m)))
+    }
+
+    async fn user_spend(&self, user_id: &str) -> Result<Option<f64>, daimyo_broker::BrokerError> {
+        let s = self.state.lock().unwrap();
+        Ok(s.users
+            .get(user_id)
+            .map(|u| daimyo_types::budget::microusd_to_usd_f64(u.spend_microusd)))
+    }
+
+    async fn spend_microusd(
+        &self,
+        key_id: &str,
+    ) -> Result<Option<i64>, daimyo_broker::BrokerError> {
+        let s = self.state.lock().unwrap();
+        Ok(s.key_spend_microusd.get(key_id).copied())
+    }
+
+    async fn shared_user_info(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<SharedUserInfo>, daimyo_broker::BrokerError> {
+        let s = self.state.lock().unwrap();
+        Ok(s.users.get(user_id).cloned())
+    }
+
+    async fn upsert_shared_user(
+        &self,
+        user_id: &str,
+        max_budget_microusd: i64,
+    ) -> Result<SharedUserInfo, daimyo_broker::BrokerError> {
+        let mut s = self.state.lock().unwrap();
+        let entry = s
+            .users
+            .entry(user_id.to_owned())
+            .or_insert_with(|| SharedUserInfo {
+                user_id: user_id.to_owned(),
+                max_budget_microusd: Some(max_budget_microusd),
+                spend_microusd: 0,
+            });
+        entry.max_budget_microusd = Some(max_budget_microusd);
+        Ok(entry.clone())
+    }
+}
+
+struct BaselineAuthz;
+
+#[async_trait::async_trait]
+impl AuthzSource for BaselineAuthz {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+        Ok(Arc::new(Authorizer::for_org(&[]).expect("baseline")))
+    }
+}
+
+struct BudgetHarness {
+    _db: daimyo_store::TestDatabase,
+    deps: Arc<EngineDeps>,
+    gateway: Arc<MockLiteLlm>,
+    org: OrgName,
+    project: ProjectName,
+}
+
+impl BudgetHarness {
+    async fn new(default_key_spend_microusd: i64) -> Self {
+        let db = daimyo_store::TestDatabase::create(&base_url())
+            .await
+            .expect("db");
+        let owner_url = db.url.clone();
+        let store = Store::connect(
+            &url_for(
+                &owner_url,
+                "daimyo_api",
+                owner_url.rsplit('/').next().unwrap(),
+            ),
+            &owner_url,
+        )
+        .await
+        .expect("connect");
+        let db = db.with_pools(&store);
+        let org = OrgName::new(ORG).unwrap();
+        let project = ProjectName::new(PROJECT).unwrap();
+
+        let org_spec = serde_json::to_value(OrgSpec {
+            external_agents: Default::default(),
+            token_exchange: Vec::new(),
+            litellm: None,
+            issuers: Vec::new(),
+            namespaces: daimyo_types::crd::Namespaces {
+                config: "org-seven30".to_owned(),
+                tasks: "seven30-tasks".to_owned(),
+            },
+            storage: daimyo_types::crd::Storage {
+                bucket: "seven30".to_owned(),
+            },
+            secrets: daimyo_types::crd::Secrets {
+                openbao_path: "orgs/seven30".to_owned(),
+            },
+            git: None,
+            quotas: Quotas {
+                concurrent_tasks: Some(20),
+                concurrent_sessions: Some(10),
+                concurrent_sandboxes: Some(5),
+            },
+            budget: Default::default(),
+            webhooks: Vec::new(),
+            tool_policies: Vec::new(),
+            kubernetes: None,
+        })
+        .unwrap();
+
+        let compiled = daimyo_config::CompiledRevision {
+            trust: Default::default(),
+            image: "registry.example/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            harness: None,
+            harness_image_custom: false,
+            tool_policies: None,
+            contract: "v1".to_owned(),
+            resources: Resources {
+                cpu: "500m".to_owned(),
+                memory: "512Mi".to_owned(),
+                workspace: "1Gi".to_owned(),
+                requests: None,
+            },
+            config: Some(ConfigRef {
+                bundle: AGENT.to_owned(),
+                version: 1,
+            }),
+            config_contents: json!({}),
+            operations: vec![CompiledOperation {
+                name: OperationName::new("say").unwrap(),
+                input_schema: json!({"type": "object"}),
+                output_schema: json!({"type": "object"}),
+                deadline: None,
+            }],
+            grants: vec![GrantSpec {
+                name: "llm".to_owned(),
+                model: Some(ModelGrant {
+                    models: vec!["claude-sonnet".to_owned()],
+                    budget_usd: Some(1.0),
+                }),
+                git: None,
+                http: None,
+                mcp: None,
+                s3: None,
+                tunnel: None,
+                kubernetes: None,
+            }],
+            calls: Vec::new(),
+            sandboxes: Vec::new(),
+            memory: Vec::new(),
+            mounts: Vec::new(),
+            durability: None,
+            git_author: None,
+            content_hash: "hash-worker-1".to_owned(),
+        };
+
+        {
+            let mut conn = store.engine_conn().await.unwrap();
+            daimyo_store::orgs::upsert(&mut conn, ORG, &org_spec, 1)
+                .await
+                .unwrap();
+            daimyo_store::projects::upsert(&mut conn, ORG, PROJECT, &json!({}), 1)
+                .await
+                .unwrap();
+            daimyo_store::agents::upsert(
+                &mut conn,
+                ORG,
+                PROJECT,
+                AGENT,
+                &json!({}),
+                1,
+                daimyo_store::mirror::Origin::Crd,
+            )
+            .await
+            .unwrap();
+            daimyo_store::revisions::insert(
+                &mut conn,
+                ORG,
+                AGENT,
+                "r-1",
+                "hash-worker-1",
+                &serde_json::to_value(&compiled).unwrap(),
+            )
+            .await
+            .unwrap();
+            daimyo_store::revisions::set_ready(&mut conn, ORG, AGENT, "r-1", true, &json!([]))
+                .await
+                .unwrap();
+            daimyo_store::endpoints::upsert(&mut conn, ORG, AGENT, "stable", "r-1", None, None)
+                .await
+                .unwrap();
+        }
+
+        let gateway = Arc::new(MockLiteLlm::new(default_key_spend_microusd));
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org.clone()]));
+        let issuer = Arc::new(TaskTokenIssuer::new(
+            Url::parse("https://daimyo.example").unwrap(),
+            signer,
+        ));
+        let broker = Arc::new(Broker::new(
+            gateway.clone(),
+            issuer,
+            BrokerConfig::new(
+                Url::parse("http://litellm.local").unwrap(),
+                Url::parse("http://api.local").unwrap(),
+                Url::parse("https://git.local").unwrap(),
+            ),
+            Arc::new(StaticSecrets::new()),
+        ));
+        let backend = Arc::new(FakeBackend::new());
+        let deps = Arc::new(EngineDeps {
+            store,
+            live: None,
+            authz: Arc::new(BaselineAuthz),
+            broker,
+            backend,
+            cfg: EngineConfig {
+                replica_id: "budget-test-replica".to_owned(),
+                lease_ttl: Duration::from_secs(30),
+                poll_interval: Duration::from_millis(50),
+                ..EngineConfig::default()
+            },
+            metrics: Metrics::new(),
+            archive: None,
+            workflow: None,
+            sandbox: None,
+            a2a_http: reqwest::Client::new(),
+        });
+
+        Self {
+            _db: db,
+            deps,
+            gateway,
+            org,
+            project,
+        }
+    }
+
+    fn principal(&self) -> Principal {
+        Principal::User {
+            org: self.org.clone(),
+            id: "shdrch".to_owned(),
+            groups: Vec::new(),
+        }
+    }
+
+    fn task_req(&self, key: &str, budget_id: &str, op: &str) -> CreateTask {
+        CreateTask {
+            org: self.org.clone(),
+            project: self.project.clone(),
+            agent: AgentName::new(AGENT).unwrap(),
+            operation: OperationName::new("say").unwrap(),
+            input: json!({}),
+            idempotency_key: key.to_owned(),
+            trigger: TriggerInfo::new(TriggerKind::Api, "user:shdrch"),
+            accounting: Some(AccountingBinding {
+                budget_id: budget_id.to_owned(),
+                budget_org: None,
+                label: Some("c2/inst/intent/42".to_owned()),
+                operation: Some(op.to_owned()),
+            }),
+            assignment: Some("11111111-1111-4111-8111-111111111111".to_owned()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Acceptance check #3: competing virtual keys draw on one budget, exhaust it
+/// under row-locked reservation, settle into the cost feed + NATS outbox, and
+/// release remaining capacity for subsequent work.
+#[tokio::test]
+async fn competing_keys_draw_on_one_budget_and_settle_cost_feed() {
+    let harness = BudgetHarness::new(600_000).await; // $0.60 per key
+    let budgets = Budgets::new(harness.deps.clone());
+    let admission = Admission::new(harness.deps.clone());
+    let principal = harness.principal();
+
+    // 1. Create a $2.00 budget resource.
+    let created = budgets
+        .create(
+            &principal,
+            &CreateBudget {
+                org: harness.org.clone(),
+                id: Some("b-shared-pool".to_owned()),
+                parent_id: None,
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 2_000_000,
+                enabled: true,
+                idempotency_key: Some("create-pool".to_owned()),
+            },
+        )
+        .await
+        .expect("budget created");
+    assert_eq!(created.limit_microusd, "2000000");
+    assert_eq!(created.available_microusd, "2000000");
+    assert_eq!(
+        created.litellm_user_id,
+        "daimyo-budget:seven30:b-shared-pool:lifetime"
+    );
+
+    // 2. Admit two competing tasks; each reserves $1.00 (the model grant cap).
+    let t1 = admission
+        .create_task(
+            &principal,
+            &harness.task_req("k-1", "b-shared-pool", "op-1"),
+        )
+        .await
+        .expect("task 1 admitted");
+    let t2 = admission
+        .create_task(
+            &principal,
+            &harness.task_req("k-2", "b-shared-pool", "op-2"),
+        )
+        .await
+        .expect("task 2 admitted");
+
+    // Budget now shows $2.00 reserved across 2 unsettled tasks.
+    let mid = budgets
+        .get(&principal, &harness.org, "b-shared-pool")
+        .await
+        .expect("budget read");
+    assert_eq!(mid.reserved_microusd, "2000000");
+    assert_eq!(mid.unsettled_task_count, 2);
+
+    // 3. A third competing task is rejected at admission because reserved == limit.
+    let err = admission
+        .create_task(
+            &principal,
+            &harness.task_req("k-3", "b-shared-pool", "op-3"),
+        )
+        .await
+        .expect_err("third competing task refused when budget fully reserved");
+    assert_eq!(err.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        err.extra.get("code").and_then(serde_json::Value::as_str),
+        Some("budget_exhausted")
+    );
+
+    // 4. Run the engine so both competing tasks mint distinct virtual keys under
+    //    the shared LiteLLM user and settle upon completion.
+    let shutdown = CancellationToken::new();
+    let engine = Engine::new(harness.deps.clone());
+    let handle = tokio::spawn(engine.run(shutdown.clone()));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let v1 = admission.get(&principal, &t1.id).await.unwrap();
+        let v2 = admission.get(&principal, &t2.id).await.unwrap();
+        if v1.state.is_terminal() && v2.state.is_terminal() {
+            assert_eq!(
+                v1.state,
+                TaskState::Succeeded,
+                "v1 failed: {:?}",
+                v1.failure_message
+            );
+            assert_eq!(
+                v2.state,
+                TaskState::Succeeded,
+                "v2 failed: {:?}",
+                v2.failure_message
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for tasks to finish"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shutdown.cancel();
+    let _ = handle.await;
+
+    // Verify two distinct virtual keys were minted against the single shared LiteLLM user.
+    {
+        let gw = harness.gateway.state.lock().unwrap();
+        assert_eq!(gw.minted_requests.len(), 2);
+        for req in &gw.minted_requests {
+            assert_eq!(
+                req.shared_user.as_ref().map(|u| u.id.as_str()),
+                Some("daimyo-budget:seven30:b-shared-pool:lifetime")
+            );
+        }
+    }
+
+    // 5. After settlement ($0.60 + $0.60 = $1.20), reserved returns to 0 and
+    //    $0.80 remains available.
+    let after = budgets
+        .get(&principal, &harness.org, "b-shared-pool")
+        .await
+        .expect("budget after settlement");
+    assert_eq!(after.settled_microusd, "1200000");
+    assert_eq!(after.reserved_microusd, "0");
+    assert_eq!(after.available_microusd, "800000");
+    assert_eq!(after.unsettled_task_count, 0);
+
+    // 6. Cost feed returns both final task entries with cursor & snapshot pagination.
+    let page1 = budgets
+        .list_costs(
+            &principal,
+            &harness.org,
+            "b-shared-pool",
+            &CostFeedQuery {
+                after: None,
+                limit: Some(1),
+                snapshot: true,
+            },
+        )
+        .await
+        .expect("cost page 1");
+    assert_eq!(page1.items.len(), 1);
+    assert!(page1.items[0].is_final);
+    assert_eq!(page1.items[0].amount_microusd, "600000");
+    let next = page1.next.expect("second page cursor");
+
+    let page2 = budgets
+        .list_costs(
+            &principal,
+            &harness.org,
+            "b-shared-pool",
+            &CostFeedQuery {
+                after: Some(next),
+                limit: Some(10),
+                snapshot: false,
+            },
+        )
+        .await
+        .expect("cost page 2");
+    assert_eq!(page2.items.len(), 1);
+    assert!(page2.next.is_none());
+    assert_eq!(page2.items[0].amount_microusd, "600000");
+
+    // Verify NATS outbox received `daimyo.task.cost.v1` wakes on `daimyo.seven30.costs.tasks.<id>`.
+    {
+        let mut conn = harness.deps.store.engine_conn().await.unwrap();
+        let subjects: Vec<String> = sqlx::query_scalar(
+            "SELECT subject FROM outbox WHERE org_id = $1 AND subject LIKE 'daimyo.seven30.costs.tasks.%'",
+        )
+        .bind(ORG)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(subjects.len(), 2);
+        let types: Vec<String> = sqlx::query_scalar(
+            "SELECT event->>'type' FROM outbox WHERE org_id = $1 AND subject LIKE 'daimyo.seven30.costs.tasks.%'",
+        )
+        .bind(ORG)
+        .fetch_all(&mut *conn)
+        .await
+        .unwrap();
+        assert!(types.iter().all(|t| t == COST_EVENT_TYPE));
+    }
+
+    // 7. A third task now succeeds because $0.80 remains (and its reservation is capped to $0.80).
+    let t3 = admission
+        .create_task(
+            &principal,
+            &harness.task_req("k-3", "b-shared-pool", "op-3"),
+        )
+        .await
+        .expect("third task admitted once capacity freed");
+    assert_eq!(t3.state, TaskState::Admitted);
+    let b3 = budgets
+        .get(&principal, &harness.org, "b-shared-pool")
+        .await
+        .unwrap();
+    assert_eq!(b3.reserved_microusd, "800000");
+    // Suppress unused helper warning by exercising record_key_spend directly.
+    harness.gateway.record_key_spend("key-1", 600_000);
+}
+
+#[tokio::test]
+async fn parent_and_child_budgets_enforce_hierarchy_disable_and_fund() {
+    let harness = BudgetHarness::new(0).await;
+    let budgets = Budgets::new(harness.deps.clone());
+    let admission = Admission::new(harness.deps.clone());
+    let principal = harness.principal();
+
+    // Parent pool: $2.00; two child intent budgets: $1.50 each.
+    budgets
+        .create(
+            &principal,
+            &CreateBudget {
+                org: harness.org.clone(),
+                id: Some("b-parent".to_owned()),
+                parent_id: None,
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 2_000_000,
+                enabled: true,
+                idempotency_key: Some("c-parent".to_owned()),
+            },
+        )
+        .await
+        .expect("parent created");
+    budgets
+        .create(
+            &principal,
+            &CreateBudget {
+                org: harness.org.clone(),
+                id: Some("b-child-a".to_owned()),
+                parent_id: Some("b-parent".to_owned()),
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 1_500_000,
+                enabled: true,
+                idempotency_key: Some("c-child-a".to_owned()),
+            },
+        )
+        .await
+        .expect("child a created");
+    budgets
+        .create(
+            &principal,
+            &CreateBudget {
+                org: harness.org.clone(),
+                id: Some("b-child-b".to_owned()),
+                parent_id: Some("b-parent".to_owned()),
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 1_500_000,
+                enabled: true,
+                idempotency_key: Some("c-child-b".to_owned()),
+            },
+        )
+        .await
+        .expect("child b created");
+
+    // Task on child A reserves $1.00 on both child A and parent.
+    admission
+        .create_task(&principal, &harness.task_req("ha-1", "b-child-a", "op-a1"))
+        .await
+        .expect("child A task 1 admitted");
+    let parent_v = budgets
+        .get(&principal, &harness.org, "b-parent")
+        .await
+        .unwrap();
+    let child_a_v = budgets
+        .get(&principal, &harness.org, "b-child-a")
+        .await
+        .unwrap();
+    assert_eq!(parent_v.reserved_microusd, "1000000");
+    assert_eq!(child_a_v.reserved_microusd, "1000000");
+
+    // Task on child B reserves another $1.00 on child B and parent (parent now at $2.00).
+    admission
+        .create_task(&principal, &harness.task_req("hb-1", "b-child-b", "op-b1"))
+        .await
+        .expect("child B task 1 admitted");
+
+    // Another task on child A fails because parent pool is fully reserved even
+    // though child A still has $0.50 of its own limit left.
+    let exhausted = admission
+        .create_task(&principal, &harness.task_req("ha-2", "b-child-a", "op-a2"))
+        .await
+        .expect_err("parent exhaustion blocks child");
+    assert_eq!(exhausted.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        exhausted
+            .extra
+            .get("budgetId")
+            .and_then(serde_json::Value::as_str),
+        Some("b-parent")
+    );
+
+    // Fund parent by +$2.00 ($4.00 total) -> child A can now admit again!
+    let funded = budgets
+        .fund(
+            &principal,
+            &harness.org,
+            "b-parent",
+            &FundBudget {
+                limit_microusd: None,
+                add_microusd: Some(2_000_000),
+                if_match: Some(1),
+                idempotency_key: Some("fund-parent-1".to_owned()),
+                enabled: None,
+            },
+        )
+        .await
+        .expect("parent funded");
+    assert_eq!(funded.limit_microusd, "4000000");
+    assert_eq!(funded.version, 2);
+
+    // Disable parent in one call -> paid work on child A is immediately stopped!
+    let disabled = budgets
+        .disable(&principal, &harness.org, "b-parent")
+        .await
+        .expect("parent disabled");
+    assert!(!disabled.enabled);
+
+    let blocked = admission
+        .create_task(&principal, &harness.task_req("ha-3", "b-child-a", "op-a3"))
+        .await
+        .expect_err("disabled parent blocks child");
+    assert_eq!(blocked.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        blocked
+            .extra
+            .get("code")
+            .and_then(serde_json::Value::as_str),
+        Some("budget_disabled")
+    );
+}
+
+#[tokio::test]
+async fn guarded_budget_put_preconditions_idempotency_and_mutation_lookup() {
+    let harness = BudgetHarness::new(0).await;
+    let budgets = Budgets::new(harness.deps.clone());
+    let principal = harness.principal();
+
+    let v1 = budgets
+        .put(
+            &principal,
+            &PutBudget {
+                org: harness.org.clone(),
+                id: "b-monthly".to_owned(),
+                parent_id: None,
+                period: BudgetPeriod::UtcMonth,
+                limit_microusd: 3_000_000,
+                enabled: true,
+                idempotency_key: "mut-1".to_owned(),
+                if_none_match: true,
+                if_match: None,
+                if_period_start: None,
+            },
+        )
+        .await
+        .expect("v1 created");
+    assert_eq!(v1.version, 1);
+    assert!(v1.period_start.is_some());
+    assert!(v1.period_end.is_some());
+
+    // Identical replay returns v1 without advancing version.
+    let replay = budgets
+        .put(
+            &principal,
+            &PutBudget {
+                org: harness.org.clone(),
+                id: "b-monthly".to_owned(),
+                parent_id: None,
+                period: BudgetPeriod::UtcMonth,
+                limit_microusd: 3_000_000,
+                enabled: true,
+                idempotency_key: "mut-1".to_owned(),
+                if_none_match: true,
+                if_match: None,
+                if_period_start: None,
+            },
+        )
+        .await
+        .expect("replay succeeds");
+    assert_eq!(replay.version, 1);
+
+    // Same key with changed body yields 409 idempotency_conflict.
+    let conflict = budgets
+        .put(
+            &principal,
+            &PutBudget {
+                org: harness.org.clone(),
+                id: "b-monthly".to_owned(),
+                parent_id: None,
+                period: BudgetPeriod::UtcMonth,
+                limit_microusd: 5_000_000,
+                enabled: true,
+                idempotency_key: "mut-1".to_owned(),
+                if_none_match: false,
+                if_match: Some(1),
+                if_period_start: v1.period_start,
+            },
+        )
+        .await
+        .expect_err("changed body conflicts");
+    assert_eq!(conflict.kind, ProblemKind::Conflict);
+    assert_eq!(
+        conflict
+            .extra
+            .get("code")
+            .and_then(serde_json::Value::as_str),
+        Some("idempotency_conflict")
+    );
+
+    // Mutation lookup confirms `mut-1` is `applied`.
+    let digest = daimyo_store::idempotency::key_digest("mut-1");
+    let mut_view = budgets
+        .get_mutation(&principal, &harness.org, "b-monthly", &digest)
+        .await
+        .expect("mutation lookup");
+    assert_eq!(mut_view.state, "applied");
+    assert_eq!(mut_view.version, 1);
+    assert_eq!(mut_view.limit_microusd, "3000000");
+
+    // Lowering the limit in place succeeds with matching If-Match and If-Period-Start.
+    let v2 = budgets
+        .put(
+            &principal,
+            &PutBudget {
+                org: harness.org.clone(),
+                id: "b-monthly".to_owned(),
+                parent_id: None,
+                period: BudgetPeriod::UtcMonth,
+                limit_microusd: 1_500_000,
+                enabled: true,
+                idempotency_key: "mut-2".to_owned(),
+                if_none_match: false,
+                if_match: Some(1),
+                if_period_start: v1.period_start,
+            },
+        )
+        .await
+        .expect("lower limit succeeds");
+    assert_eq!(v2.version, 2);
+    assert_eq!(v2.limit_microusd, "1500000");
+
+    // Stale If-Match: 1 returns 412 PreconditionFailed.
+    let stale_ver = budgets
+        .put(
+            &principal,
+            &PutBudget {
+                org: harness.org.clone(),
+                id: "b-monthly".to_owned(),
+                parent_id: None,
+                period: BudgetPeriod::UtcMonth,
+                limit_microusd: 2_000_000,
+                enabled: true,
+                idempotency_key: "mut-3".to_owned(),
+                if_none_match: false,
+                if_match: Some(1),
+                if_period_start: v1.period_start,
+            },
+        )
+        .await
+        .expect_err("stale version refused");
+    assert_eq!(stale_ver.kind, ProblemKind::PreconditionFailed);
+
+    // Stale If-Period-Start returns 412 PreconditionFailed.
+    let stale_period = budgets
+        .put(
+            &principal,
+            &PutBudget {
+                org: harness.org.clone(),
+                id: "b-monthly".to_owned(),
+                parent_id: None,
+                period: BudgetPeriod::UtcMonth,
+                limit_microusd: 2_000_000,
+                enabled: true,
+                idempotency_key: "mut-4".to_owned(),
+                if_none_match: false,
+                if_match: Some(2),
+                if_period_start: Some(v1.period_start.unwrap() - chrono::Duration::days(31)),
+            },
+        )
+        .await
+        .expect_err("stale period refused");
+    assert_eq!(stale_period.kind, ProblemKind::PreconditionFailed);
+}

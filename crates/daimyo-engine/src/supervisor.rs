@@ -1964,14 +1964,18 @@ impl Supervisor {
     }
 
     async fn mint_grants_set(&self) -> Result<daimyo_broker::MintedSet, StepError> {
-        let context = self.mint_context();
-        let grant_state = {
+        let mut context = self.mint_context();
+        let (grant_state, accounting) = {
             let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
                 StepError::Failed(format!("opening connection to read grant state: {err}"))
             })?;
-            daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
+            let gs = daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
                 .await
-                .map_err(|err| StepError::Failed(format!("reading task grant state: {err}")))?
+                .map_err(|err| StepError::Failed(format!("reading task grant state: {err}")))?;
+            let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &self.context.id)
+                .await
+                .map_err(|err| StepError::Failed(format!("reading task accounting: {err}")))?;
+            (gs, acct)
         };
         if grant_state
             .as_ref()
@@ -1985,6 +1989,35 @@ impl Supervisor {
         let grants = effective_grants
             .as_deref()
             .unwrap_or(self.compiled.grants.as_slice());
+        let has_model_grant = grants.iter().any(|g| g.model.is_some());
+        let budget_mint = if has_model_grant
+            && let Some(budget_id) = accounting.as_ref().and_then(|a| a.budget_id.as_deref())
+        {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
+                StepError::Failed(format!("opening connection to read budget: {err}"))
+            })?;
+            let info = crate::budgets::active_mint_info(
+                &mut conn,
+                &self.context.org,
+                budget_id,
+                &self.context.id,
+            )
+            .await
+            .map_err(|problem| {
+                StepError::Failed(
+                    problem
+                        .detail
+                        .unwrap_or_else(|| "bound budget is unavailable or exhausted".to_owned()),
+                )
+            })?;
+            context.shared_user = Some(crate::budgets::shared_user_for_mint(&info));
+            context.model_budget_cap_usd = Some(daimyo_types::budget::microusd_to_usd_f64(
+                info.turn_cap_microusd,
+            ));
+            Some(info)
+        } else {
+            None
+        };
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();
@@ -2019,6 +2052,35 @@ impl Supervisor {
                 .await
         }
         .map_err(|err| StepError::Failed(format!("minting grants: {err}")))?;
+        if let Some(info) = &budget_mint {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
+                StepError::Failed(format!(
+                    "opening connection to record task budget keys: {err}"
+                ))
+            })?;
+            let issued = daimyo_store::grants::list_unrevoked_for(&mut conn, &context.workload)
+                .await
+                .map_err(|err| StepError::Failed(format!("listing task model keys: {err}")))?;
+            for row in issued {
+                if row.kind == "model"
+                    && let Some(key_id) = row.external_ref.as_deref()
+                {
+                    daimyo_store::budgets::record_task_key(
+                        &mut conn,
+                        key_id,
+                        self.context.org.as_str(),
+                        &info.budget_id,
+                        &self.context.id,
+                        info.period_start,
+                        &info.litellm_user_id,
+                    )
+                    .await
+                    .map_err(|err| {
+                        StepError::Failed(format!("recording task budget key: {err}"))
+                    })?;
+                }
+            }
+        }
         // A resumed task retains old model keys until terminal settlement can
         // read their provisional spend; deleting them here loses that spend.
         if self.row.backend_handle.is_none() {
@@ -2093,6 +2155,7 @@ impl Supervisor {
             model_fallbacks,
             swarm: None,
             model_budget_cap_usd: None,
+            shared_user: None,
         }
     }
 

@@ -1303,6 +1303,8 @@ fn rpc_error_from_problem(id: Value, problem: &Problem) -> Response {
         ),
         ProblemKind::RevisionNotReady
         | ProblemKind::Conflict
+        | ProblemKind::PreconditionFailed
+        | ProblemKind::Gone
         | ProblemKind::InvalidInput
         | ProblemKind::ImageNotAllowed
         | ProblemKind::PayloadTooLarge

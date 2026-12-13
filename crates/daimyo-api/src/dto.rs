@@ -297,6 +297,13 @@ pub struct TaskView {
     /// Grant epoch bound to this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_epoch: Option<i64>,
+    /// Accounting binding associated with this task, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Dispatch assignment UUID associated with this task, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.
@@ -650,6 +657,13 @@ pub struct CreateTaskRequest {
     #[serde(default)]
     #[schema(value_type = Option<Vec<Object>>)]
     pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional accounting binding naming an org-owned `Budget` resource (§8.3).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Optional caller dispatch assignment UUID (§8.3).
+    #[serde(default)]
+    pub assignment: Option<String>,
 }
 
 /// Request body of `POST /v1/{tasks|sessions}/{id}:revoke-grants` (§8.6).

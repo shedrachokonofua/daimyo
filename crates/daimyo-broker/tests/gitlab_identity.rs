@@ -264,6 +264,7 @@ fn mint_context(task: &TaskContext) -> MintContext {
         model_fallbacks: Default::default(),
         swarm: None,
         model_budget_cap_usd: None,
+        shared_user: None,
     }
 }
 

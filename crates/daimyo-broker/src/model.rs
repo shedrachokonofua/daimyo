@@ -68,6 +68,17 @@ pub struct SharedUserBudget {
     pub max_budget: f64,
 }
 
+/// Provider read-back of a shared LiteLLM user (§8.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedUserInfo {
+    /// LiteLLM `user_id`.
+    pub user_id: String,
+    /// Configured `max_budget` in micro-USD, when present.
+    pub max_budget_microusd: Option<i64>,
+    /// Cumulative provider spend in micro-USD.
+    pub spend_microusd: i64,
+}
+
 /// Creates and deletes virtual keys at a model gateway.
 #[async_trait]
 pub trait ModelKeys: Send + Sync {
@@ -90,6 +101,53 @@ pub trait ModelKeys: Send + Sync {
     /// nonnegative. This is the session's lifetime total; callers must not
     /// replace it with a sum of key spends.
     async fn user_spend(&self, user_id: &str) -> Result<Option<f64>>;
+
+    /// Reads a key's cumulative spend in micro-USD (single decimal rounding,
+    /// ties to even, §8.4).
+    async fn spend_microusd(&self, key_id: &str) -> Result<Option<i64>> {
+        match self.spend(key_id).await? {
+            Some(usd) => daimyo_types::budget::usd_f64_to_microusd(usd)
+                .map(Some)
+                .map_err(BrokerError::Model),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads a shared LiteLLM user's current cap and cumulative spend in micro-USD (§8.4).
+    async fn shared_user_info(&self, user_id: &str) -> Result<Option<SharedUserInfo>> {
+        match self.user_spend(user_id).await? {
+            Some(usd) => {
+                let spend_microusd =
+                    daimyo_types::budget::usd_f64_to_microusd(usd).map_err(BrokerError::Model)?;
+                Ok(Some(SharedUserInfo {
+                    user_id: user_id.to_owned(),
+                    max_budget_microusd: None,
+                    spend_microusd,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Creates or updates a shared LiteLLM user's cap in either direction
+    /// (raising or lowering) and confirms the applied state via read-back (§8.4).
+    async fn upsert_shared_user(
+        &self,
+        user_id: &str,
+        max_budget_microusd: i64,
+    ) -> Result<SharedUserInfo> {
+        let spend_microusd = match self.user_spend(user_id).await? {
+            Some(usd) => {
+                daimyo_types::budget::usd_f64_to_microusd(usd).map_err(BrokerError::Model)?
+            }
+            None => 0,
+        };
+        Ok(SharedUserInfo {
+            user_id: user_id.to_owned(),
+            max_budget_microusd: Some(max_budget_microusd),
+            spend_microusd,
+        })
+    }
 }
 
 /// Body of `POST /key/generate` (§9.1).
@@ -378,7 +436,15 @@ impl std::fmt::Debug for LiteLlm {
 impl ModelKeys for LiteLlm {
     async fn create(&self, req: ModelKeyRequest) -> Result<(String, SecretString)> {
         if let Some(shared) = &req.shared_user {
-            self.ensure_shared_user(shared).await?;
+            if shared.id.starts_with("daimyo-budget:") {
+                let limit_microusd = daimyo_types::budget::usd_f64_to_microusd(shared.max_budget)
+                    .map_err(BrokerError::Model)?;
+                if self.shared_user_info(&shared.id).await?.is_none() {
+                    self.upsert_shared_user(&shared.id, limit_microusd).await?;
+                }
+            } else {
+                self.ensure_shared_user(shared).await?;
+            }
         }
         let url = self.endpoint("key/generate")?;
         let body = GenerateBody {
@@ -472,6 +538,162 @@ impl ModelKeys for LiteLlm {
             return Ok(None);
         };
         finite_nonnegative(user.spend, user_id).map(Some)
+    }
+
+    async fn spend_microusd(&self, key_id: &str) -> Result<Option<i64>> {
+        let mut url = self.endpoint("key/info")?;
+        url.query_pairs_mut().append_pair("key", key_id);
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(self.admin_key.expose())
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("key/info returned {status}")));
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let Some(info) = body.get("info") else {
+            return Ok(None);
+        };
+        let raw = info
+            .get("spend")
+            .filter(|v| !v.is_null())
+            .or_else(|| info.get("total_spend").filter(|v| !v.is_null()));
+        match raw {
+            Some(v) => daimyo_types::budget::parse_usd_json_to_microusd(v)
+                .map(Some)
+                .map_err(BrokerError::Model),
+            None => Ok(None),
+        }
+    }
+
+    async fn shared_user_info(&self, user_id: &str) -> Result<Option<SharedUserInfo>> {
+        let mut url = self.endpoint("user/info")?;
+        url.query_pairs_mut().append_pair("user_id", user_id);
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(self.admin_key.expose())
+            .send()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let status = response.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(BrokerError::Model(format!("user/info returned {status}")));
+        }
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|err| BrokerError::Model(err.to_string()))?;
+        let Some(user) = body.get("user_info").filter(|v| v.is_object()) else {
+            return Ok(None);
+        };
+        let resolved_id = user
+            .get("user_id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| body.get("user_id").and_then(serde_json::Value::as_str))
+            .unwrap_or(user_id)
+            .to_owned();
+        if resolved_id != user_id {
+            return Err(BrokerError::Model(format!(
+                "user/info for {user_id} returned mismatched user_id {resolved_id}"
+            )));
+        }
+        let no_reset = user
+            .get("budget_duration")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .is_empty()
+            && user
+                .get("budget_reset_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .is_empty();
+        let no_team = user
+            .get("team_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .is_empty();
+        if !no_reset || !no_team {
+            return Err(BrokerError::Model(format!(
+                "shared user {user_id} has unexpected reset window or team binding"
+            )));
+        }
+        let max_budget_microusd = match user.get("max_budget").filter(|v| !v.is_null()) {
+            Some(v) => Some(
+                daimyo_types::budget::parse_usd_json_to_microusd(v).map_err(BrokerError::Model)?,
+            ),
+            None => None,
+        };
+        let spend_microusd = match user.get("spend").filter(|v| !v.is_null()) {
+            Some(v) => {
+                daimyo_types::budget::parse_usd_json_to_microusd(v).map_err(BrokerError::Model)?
+            }
+            None => 0,
+        };
+        Ok(Some(SharedUserInfo {
+            user_id: resolved_id,
+            max_budget_microusd,
+            spend_microusd,
+        }))
+    }
+
+    async fn upsert_shared_user(
+        &self,
+        user_id: &str,
+        max_budget_microusd: i64,
+    ) -> Result<SharedUserInfo> {
+        if max_budget_microusd < 0 {
+            return Err(BrokerError::Model(format!(
+                "shared user {user_id} limit must be non-negative"
+            )));
+        }
+        // Never send 0.0 as an unlimited default to LiteLLM (§8.4): LiteLLM
+        // treats null/omitted as unlimited, while 0.0 or positive decimal
+        // enforces the cap; Daimyo also fences all admission when limit == 0.
+        let max_budget_usd = daimyo_types::budget::microusd_to_usd_f64(max_budget_microusd);
+        let shared = SharedUserBudget {
+            id: user_id.to_owned(),
+            max_budget: max_budget_usd,
+        };
+        match self.shared_user_info(user_id).await? {
+            Some(existing) => {
+                if existing.max_budget_microusd != Some(max_budget_microusd) {
+                    self.raise_shared_user(&shared).await?;
+                }
+            }
+            None => match self.create_shared_user(&shared).await {
+                Ok(()) => {}
+                Err(BrokerError::Model(message)) if message.contains("already exists") => {
+                    self.raise_shared_user(&shared).await?;
+                }
+                Err(other) => return Err(other),
+            },
+        }
+        let confirmed = self.shared_user_info(user_id).await?.ok_or_else(|| {
+            BrokerError::Model(format!(
+                "shared user {user_id} was upserted but could not be read back"
+            ))
+        })?;
+        if confirmed.max_budget_microusd != Some(max_budget_microusd) {
+            return Err(BrokerError::Model(format!(
+                "shared user {user_id} read-back limit {:?} != expected {max_budget_microusd}",
+                confirmed.max_budget_microusd
+            )));
+        }
+        Ok(confirmed)
     }
 }
 
@@ -1040,5 +1262,78 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("did not report spend"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn upsert_shared_user_updates_limit_in_both_directions_and_reads_decimal_spend() {
+        let server = MockServer::start().await;
+        let uid = "daimyo-budget:seven30:b-1:lifetime";
+
+        // 1. Initial GET returns 404, POST /user/new creates at 3.0, second GET confirms 3.0.
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .and(query_param("user_id", uid))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/user/new"))
+            .and(body_json(json!({
+                "user_id": uid,
+                "max_budget": 3.0,
+                "auto_create_key": false,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"user_id": uid})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .and(query_param("user_id", uid))
+            .respond_with(ResponseTemplate::new(200).set_body_json(user(uid, 3.0, 0.1234565)))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+
+        let gateway = LiteLlm::new(server.uri().parse().unwrap(), SecretString::new("sk-admin"));
+        let created = gateway.upsert_shared_user(uid, 3_000_000).await.unwrap();
+        assert_eq!(created.max_budget_microusd, Some(3_000_000));
+        // 0.1234565 rounds ties-to-even -> 123456 micro-USD.
+        assert_eq!(created.spend_microusd, 123_456);
+
+        // 2. Lower limit in-place to 1.5 via POST /user/update.
+        Mock::given(method("POST"))
+            .and(path("/user/update"))
+            .and(body_json(json!({
+                "user_id": uid,
+                "max_budget": 1.5,
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"user_id": uid})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/info"))
+            .and(query_param("user_id", uid))
+            .respond_with(ResponseTemplate::new(200).set_body_json(user(uid, 1.5, 0.25)))
+            .mount(&server)
+            .await;
+
+        let lowered = gateway.upsert_shared_user(uid, 1_500_000).await.unwrap();
+        assert_eq!(lowered.max_budget_microusd, Some(1_500_000));
+        assert_eq!(lowered.spend_microusd, 250_000);
+
+        // 3. Key spend reads decimal micro-USD directly.
+        Mock::given(method("GET"))
+            .and(path("/key/info"))
+            .and(query_param("key", "tok-1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"info": {"spend": "0.0246135"}})),
+            )
+            .mount(&server)
+            .await;
+        let key_spend = gateway.spend_microusd("tok-1").await.unwrap();
+        assert_eq!(key_spend, Some(24_614));
     }
 }

@@ -69,6 +69,12 @@ pub struct CreateTask {
     /// Optional narrow-only subset of the pinned revision's grants (§8.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+    /// Optional accounting binding naming a `Budget` resource (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Optional caller dispatch assignment UUID (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
 }
 
 impl Default for CreateTask {
@@ -93,6 +99,8 @@ impl Default for CreateTask {
             reasoning_effort: None,
             expected_revision: None,
             grant_scope: None,
+            accounting: None,
+            assignment: None,
         }
     }
 }
@@ -177,6 +185,12 @@ pub struct TaskView {
     /// Grant epoch bound to this task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant_epoch: Option<i64>,
+    /// Accounting binding associated with this task, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// Dispatch assignment UUID associated with this task, when present (§8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
 }
 
 impl TaskView {
@@ -231,6 +245,8 @@ impl TaskView {
             cost_usd: None,
             effective_grant_digest: None,
             grant_epoch: None,
+            accounting: None,
+            assignment: None,
         })
     }
 }

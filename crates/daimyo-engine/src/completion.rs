@@ -503,6 +503,43 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
             return None;
         }
     };
+    if let Ok(org) = row.org()
+        && let Ok(true) = crate::budgets::reconcile_task_budget(deps, &org, &task, true).await
+    {
+        let latest = match deps.store.engine_conn().await {
+            Ok(mut conn) => {
+                if let Ok(Some(acct)) =
+                    daimyo_store::budgets::get_task_accounting(&mut conn, &task).await
+                    && let Some(bid) = acct.budget_id
+                {
+                    daimyo_store::budgets::latest_task_cost(&mut conn, org.as_str(), &bid, &task)
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            }
+            Err(_) => None,
+        };
+        let (usd, settled) = match latest {
+            Some((_, microusd, is_final)) => (
+                Some(daimyo_types::budget::microusd_to_usd_f64(microusd)),
+                is_final,
+            ),
+            None => (Some(0.0), true),
+        };
+        if let Ok(mut tx) = deps.store.engine_tx().await
+            && let Ok(lrow) = ledger_row(row, usd.unwrap_or(0.0), !settled)
+        {
+            let _ = daimyo_store::ledger::record(&mut tx, &lrow).await;
+            let _ = tx.commit().await;
+        }
+        if row.session_id.is_some() {
+            crate::swarm::on_turn_settled(deps, row, usd.unwrap_or(0.0)).await;
+        }
+        return Some(Recorded { usd, settled });
+    }
     if let Some(session) = row.session_id.as_deref() {
         return match session.parse::<SessionId>() {
             Ok(session) => {

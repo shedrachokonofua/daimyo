@@ -368,6 +368,21 @@ impl Admission {
         // and model grants — never silently ignored.
         validate_task_overrides(&compiled, req)?;
 
+        // 3b2. Accounting binding validation (§8.3): validate opaque tags and
+        // reject cross-org overrides unless matching execution org.
+        if let Some(acct) = &req.accounting {
+            acct.validate()
+                .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
+            if let Some(payer) = &acct.budget_org
+                && payer != &req.org
+            {
+                return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                    "cross-org budget binding ({payer} != {}) is not configured",
+                    req.org
+                )));
+            }
+        }
+
         // 3c. File inputs (§11c.2): at most 32 entries, each naming one
         // readable object or prefix and a path that cannot escape
         // /workspace/inputs. A key the caller may not read, or that does not
@@ -536,6 +551,55 @@ impl Admission {
             return Err(budget_problem(&scope, remaining_usd));
         }
 
+        // 6b. Named Budget resource reservation (§8.3–8.4, 00-read-first §0.2 item 9).
+        if let Some(acct) = &req.accounting {
+            let effective_grants = match &req.grant_scope {
+                Some(scope) => daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+                    .map_err(|detail| {
+                        Problem::new(ProblemKind::PolicyDenied)
+                            .with_detail(detail)
+                            .with_extra("code", json!("grant_scope_denied"))
+                    })?,
+                None => compiled.grants.clone(),
+            };
+            let model_grant = effective_grants.iter().find_map(|g| g.model.as_ref());
+            if let Some(mg) = model_grant {
+                let desired_cap = mg
+                    .budget_usd
+                    .and_then(|u| daimyo_types::budget::usd_f64_to_microusd(u).ok());
+                if let Err(problem) = crate::budgets::reserve_for_task(
+                    &mut tx,
+                    &req.org,
+                    &acct.budget_id,
+                    &task,
+                    desired_cap,
+                )
+                .await
+                {
+                    idempotency::release(&mut tx, key, task.as_str())
+                        .await
+                        .map_err(unavailable)?;
+                    tx.commit().await.map_err(unavailable)?;
+                    self.deps.metrics.observe_rejection("budget");
+                    return Err(problem);
+                }
+            } else {
+                // Model-free task: verify the budget exists for zero-cost attribution.
+                if daimyo_store::budgets::get(&mut tx, req.org.as_str(), &acct.budget_id)
+                    .await
+                    .map_err(unavailable)?
+                    .is_none()
+                {
+                    idempotency::release(&mut tx, key, task.as_str())
+                        .await
+                        .map_err(unavailable)?;
+                    tx.commit().await.map_err(unavailable)?;
+                    return Err(Problem::new(ProblemKind::NotFound)
+                        .with_detail(format!("budget {} not found", acct.budget_id)));
+                }
+            }
+        }
+
         // Admitted: the row is inserted `pending` and moved to `admitted` in
         // the same transaction, so the engine only ever observes `admitted`.
         insert_task(
@@ -553,6 +617,18 @@ impl Admission {
             background.is_some(),
         )
         .await?;
+        if req.accounting.is_some() || req.assignment.is_some() {
+            daimyo_store::budgets::set_task_accounting(
+                &mut tx,
+                &task,
+                req.accounting.as_ref().map(|a| a.budget_id.as_str()),
+                req.accounting.as_ref().and_then(|a| a.label.as_deref()),
+                req.accounting.as_ref().and_then(|a| a.operation.as_deref()),
+                req.assignment.as_deref(),
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         crate::memory::record_attachments(
             &mut tx,
             &req.org,
@@ -922,6 +998,20 @@ impl Admission {
                 let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id)
                     .await
                     .map_err(unavailable)?;
+                let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &task_id)
+                    .await
+                    .map_err(unavailable)?
+                    .and_then(|a| {
+                        a.budget_id.map(|budget_id| {
+                            serde_json::to_value(daimyo_types::budget::AccountingBinding {
+                                budget_id,
+                                budget_org: None,
+                                label: a.label,
+                                operation: a.operation,
+                            })
+                            .expect("accounting serializes")
+                        })
+                    });
                 authorize_task(
                     &self.deps,
                     &mut conn,
@@ -937,7 +1027,7 @@ impl Admission {
                     resource_id: row.id,
                     request_digest: entry.request_hash,
                     state: row.state.to_string(),
-                    accounting: None,
+                    accounting: acct,
                     revision: Some(row.revision),
                     effective_digest: gs.and_then(|g| g.effective_grant_digest),
                 })
@@ -1798,6 +1888,12 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     if let Some(scope) = &req.grant_scope {
         shape["grantScope"] = json!(scope);
     }
+    if let Some(acct) = &req.accounting {
+        shape["accounting"] = json!(acct);
+    }
+    if let Some(assignment) = &req.assignment {
+        shape["assignment"] = json!(assignment);
+    }
     idempotency::request_hash(&shape)
 }
 
@@ -2270,6 +2366,20 @@ async fn view_of_without_cost(
         view.effective_grant_digest = grant_state.effective_grant_digest;
         view.grant_epoch = Some(grant_state.grant_epoch);
     }
+    if let Some(acct) = daimyo_store::budgets::get_task_accounting(conn, &view.id)
+        .await
+        .map_err(unavailable)?
+    {
+        view.assignment = acct.assignment_id;
+        if let Some(budget_id) = acct.budget_id {
+            view.accounting = Some(daimyo_types::budget::AccountingBinding {
+                budget_id,
+                budget_org: None,
+                label: acct.label,
+                operation: acct.operation,
+            });
+        }
+    }
     if row.state.is_terminal()
         && row.outcome.is_some()
         && let Ok(task) = row.task_id()
@@ -2413,6 +2523,7 @@ mod tests {
             reasoning_effort: reasoning_effort.map(str::to_owned),
             expected_revision: None,
             grant_scope: None,
+            ..Default::default()
         }
     }
 
