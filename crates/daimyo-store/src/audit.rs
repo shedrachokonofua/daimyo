@@ -1,8 +1,16 @@
 //! Queries over the append-only, hash-chained `audit` table (§15.2, Q6).
 //!
-//! Each org has its own chain. [`append`] serializes writers for one org with a
-//! transaction-scoped advisory lock, so concurrent appends from separate
-//! connections still produce a single linear chain.
+//! Each org has its own hash chain. Request paths ([`append`], [`append_in`])
+//! insert unlinked rows atomically with the caller's transaction, taking no
+//! org-wide lock and never reading the chain head. A leader-elected background
+//! loop ([`AuditLinker`], holding [`LockKey::AuditLinker`]) wakes on commit
+//! through the transactional wake bus (`w:audit`) and links committed unlinked
+//! rows per org in the order it observes them committed, assigning a contiguous
+//! per-org `seq` (`1, 2, ...`), `prev_hash` and `hash`, and enqueueing the
+//! linked `daimyo.audit.v1` CloudEvent into `outbox`.
+//!
+//! Chain order is `seq`, not `id`: a row whose transaction commits late with a
+//! smaller `id` is linked in a later batch with a higher `seq`.
 //!
 //! A record hashes as canonical JSON (RFC 8785 style: no whitespace, object
 //! keys sorted recursively by UTF-16 code unit), so the hash does not depend
@@ -10,15 +18,23 @@
 //! Rows written before canonicalization (`chain_version` 1) are rehashed once
 //! by [`rehash_legacy`] when the schema owner migrates.
 
+use std::time::Duration;
+
 use chrono::{DateTime, NaiveDate, SubsecRound, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgConnection;
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
 
 use daimyo_types::events::{AUDIT_V1, CloudEvent, audit_subject};
 use daimyo_types::ids::OrgName;
 
 use crate::error::{Result, StoreError};
+use crate::lock::LockKey;
+use crate::log_wake::LogWake;
+use crate::store::Store;
 
 /// The `prev_hash` of the first record of an org's chain (Q6).
 pub const GENESIS_PREV_HASH: &str =
@@ -30,6 +46,18 @@ pub const CHAIN_VERSION: i16 = 2;
 
 /// Rows read per query when verifying a whole org chain.
 const VERIFY_PAGE: i64 = 1000;
+
+/// Maximum unlinked rows linked per org in one linker transaction.
+pub const LINK_BATCH: i64 = 500;
+
+/// Default periodic sweep interval for [`AuditLinker`] when wakes are lost.
+const DEFAULT_LINKER_BACKSTOP: Duration = Duration::from_secs(1);
+
+/// First retry backoff after a transient store or lock error in [`AuditLinker`].
+const LINKER_INITIAL_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Maximum backoff after repeated store or lock errors in [`AuditLinker`].
+const LINKER_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 /// A decision recorded in the audit log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,11 +103,20 @@ pub struct AuditRecord {
     /// Extra context; anything the chain should cover.
     pub detail: Value,
 }
-/// One row of the audit chain.
+
+/// One row of the audit table (either awaiting linking or linked into its
+/// org's hash chain).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, sqlx::FromRow)]
 pub struct AuditRow {
-    /// Row id, the chain order within the table.
+    /// Row id (primary key at insert time; chain order is [`Self::seq`]).
     pub id: i64,
+    /// Per-org chain sequence (`1, 2, ...`) assigned by the audit linker;
+    /// `None` while the row is still in the unlinked tail.
+    ///
+    /// Skipped during serialization so daily archive JSONL output stays
+    /// byte-identical for already-exported days and matches the v2 hash shape.
+    #[serde(skip_serializing)]
+    pub seq: Option<i64>,
     /// Org the record belongs to.
     #[sqlx(rename = "org_id")]
     pub org: String,
@@ -101,10 +138,18 @@ pub struct AuditRow {
     pub request_id: Option<String>,
     /// Extra context.
     pub detail: Value,
-    /// Hash of the previous record of this org, or [`GENESIS_PREV_HASH`].
-    pub prev_hash: String,
-    /// Hash of this record (Q6).
-    pub hash: String,
+    /// Hash of the previous record of this org, or [`GENESIS_PREV_HASH`];
+    /// `None` until the audit linker links this row.
+    pub prev_hash: Option<String>,
+    /// Hash of this record (Q6); `None` until the audit linker links this row.
+    pub hash: Option<String>,
+}
+
+impl AuditRow {
+    /// Whether the audit linker has linked this row into its org's hash chain.
+    pub fn is_linked(&self) -> bool {
+        self.seq.is_some() && self.prev_hash.is_some() && self.hash.is_some()
+    }
 }
 
 /// Where an org's audit chain stops verifying.
@@ -125,74 +170,57 @@ pub enum ChainBreak {
 /// The outcome of verifying an org's whole chain with [`verify_org`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainReport {
-    /// Records read, up to and including the first broken one.
+    /// Linked records checked, up to and including the first broken one.
     pub records: u64,
-    /// The first record that does not link, with its index in the org's
+    /// Unlinked records currently awaiting the audit linker (not a failure).
+    pub unlinked: u64,
+    /// The first linked record that does not link, with its index in the org's
     /// chain (0 is the org's first record); `None` when the chain verifies.
     pub broken: Option<ChainBreak>,
 }
 
-/// Appends a record to the org's chain and an `daimyo.audit.v1` outbox row.
+/// Outcome of attempting to claim an org's UTC day for audit export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportClaim {
+    /// This replica holds the export lock for `(org, day)` until its
+    /// transaction ends and no unlinked rows block the day.
+    Claimed,
+    /// Another replica already recorded the export in `audit_exports`.
+    AlreadyExported,
+    /// Unlinked rows still exist on or before `day`; do not advance the export
+    /// past them.
+    UnlinkedPending(u64),
+}
+
+/// Appends an unlinked audit record in a transaction of its own.
 ///
-/// Opens its own transaction on `conn` and holds `pg_advisory_xact_lock` on the
-/// org until it commits, so the chain link is computed against the latest
-/// committed record and no concurrent append can interleave (Q6). The lock and
-/// the insert must share one transaction: an autocommit statement would release
-/// the lock before the next statement ran.
+/// Takes no org-wide lock and does not read the chain head; the background
+/// [`AuditLinker`] wakes on commit (`w:audit`) and links the row into the org's
+/// hash chain and outbox.
 pub async fn append(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditRow> {
     let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-    let row = append_locked(&mut tx, rec).await?;
+    let row = insert_unlinked(&mut tx, rec).await?;
     tx.commit().await?;
     Ok(row)
 }
 
-/// Appends a record inside the caller's transaction, joining it.
+/// Appends an unlinked audit record inside the caller's transaction, joining it.
 ///
-/// The chain serialization still holds: [`append_locked`] takes the org's
-/// transaction-scoped advisory lock, which lives until the caller commits or
-/// rolls back, so a rolled-back caller leaves no row behind.
+/// A rolled-back caller leaves no row behind and creates no gap in `seq`. No
+/// org-wide advisory lock is taken, so concurrent callers in the same org never
+/// block each other.
 pub async fn append_in(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditRow> {
-    append_locked(conn, rec).await
+    insert_unlinked(conn, rec).await
 }
 
-/// The body of [`append`], running inside an open transaction.
-async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditRow> {
-    // Serialize appends of this org until this transaction commits.
-    sqlx::query!(
-        "SELECT pg_advisory_xact_lock(hashtext($1))",
-        format!("audit:{}", rec.org)
-    )
-    .execute(&mut *conn)
-    .await?;
-
-    // The org's newest row by one descent of `audit_org_id_idx` (org_id, id):
-    // the row comparison and the two-column ordering fit no other index. The
-    // plain `WHERE org_id = $1 ORDER BY id DESC LIMIT 1` gets a generic plan
-    // that walks `audit_pkey` backwards and filters, which for an org idle
-    // for days read a million rows while holding the lock above, so every
-    // other request of that org timed out. The inner row is the newest at or
-    // before the org's range; the outer filter drops it when it belongs to
-    // an earlier org, which is an org with no records yet.
-    let prev_hash: Option<String> = sqlx::query_scalar!(
-        r#"
-        SELECT hash AS "hash!" FROM (
-            SELECT org_id, hash FROM audit
-            WHERE (org_id, id) <= ($1, 9223372036854775807)
-            ORDER BY org_id DESC, id DESC
-            LIMIT 1
-        ) AS newest
-        WHERE org_id = $1
-        "#,
-        rec.org.as_str()
-    )
-    .fetch_optional(&mut *conn)
-    .await?;
-    let prev_hash = prev_hash.unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
-
+/// Inserts an unlinked row into `audit` inside an open transaction.
+///
+/// The `audit_work_insert` trigger marks `w:audit` on the connection when
+/// `NEW.seq IS NULL`; the wake bus publishes it once the transaction commits.
+async fn insert_unlinked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<AuditRow> {
     // PostgreSQL `timestamptz` stores microseconds, while the system clock can
-    // report nanoseconds (Linux). Hashing the untruncated instant would chain
-    // a `ts` the database cannot return, so every stored row would fail to
-    // verify. Truncate to microseconds before hashing and inserting.
+    // report nanoseconds (Linux). Truncate to microseconds before inserting so
+    // the value stored matches what the linker hashes and verifiers read back.
     let ts = Utc::now().round_subsecs(6);
     let decision = rec.decision.as_str();
     let detail = if rec.detail.is_null() {
@@ -200,36 +228,34 @@ async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<Aud
     } else {
         rec.detail.clone()
     };
-    let hash = chain_hash(&prev_hash, &canonical_record(&row_shape(rec, ts, &detail)));
 
-    let id = sqlx::query_scalar!(
+    let id: i64 = sqlx::query_scalar(
         r#"
         INSERT INTO audit (
             org_id, ts, principal, act, action, resource, decision, policy_ids,
-            request_id, detail, prev_hash, hash, chain_version
+            request_id, detail, chain_version
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
         RETURNING id
         "#,
-        rec.org.as_str(),
-        ts,
-        &rec.principal,
-        rec.act.clone(),
-        &rec.action,
-        &rec.resource,
-        decision,
-        &rec.policy_ids,
-        rec.request_id.clone(),
-        &detail,
-        &prev_hash,
-        &hash,
-        CHAIN_VERSION
     )
+    .bind(rec.org.as_str())
+    .bind(ts)
+    .bind(&rec.principal)
+    .bind(rec.act.clone())
+    .bind(&rec.action)
+    .bind(&rec.resource)
+    .bind(decision)
+    .bind(&rec.policy_ids)
+    .bind(rec.request_id.clone())
+    .bind(&detail)
+    .bind(CHAIN_VERSION)
     .fetch_one(&mut *conn)
     .await?;
 
-    let row = AuditRow {
+    Ok(AuditRow {
         id,
+        seq: None,
         org: rec.org.to_string(),
         ts,
         principal: rec.principal.clone(),
@@ -240,124 +266,559 @@ async fn append_locked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<Aud
         policy_ids: rec.policy_ids.clone(),
         request_id: rec.request_id.clone(),
         detail,
-        prev_hash,
-        hash,
+        prev_hash: None,
+        hash: None,
+    })
+}
+
+/// Links up to `batch_size` committed unlinked rows for `org` inside an open
+/// transaction, returning how many rows were linked.
+///
+/// Takes a per-org linker-only transaction advisory lock (`audit-link:<org>`)
+/// so even two racing linkers (e.g. during a leader-lock handoff window)
+/// serialize per org and can never fork the chain. Request paths never take
+/// this lock.
+///
+/// For each row whose `prev_hash` was `NULL`, also inserts the linked
+/// `daimyo.audit.v1` CloudEvent into `outbox` in the same transaction so
+/// downstream NATS consumers receive complete, hash-chained records in `seq`
+/// order.
+pub async fn link_org_batch(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    batch_size: i64,
+) -> Result<usize> {
+    if batch_size <= 0 {
+        return Ok(0);
+    }
+
+    // Serialize linkers for this org only; request-path appends take no lock.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("audit-link:{org}"))
+        .execute(&mut *conn)
+        .await?;
+
+    // Current chain head by one descent of `audit_org_seq_idx` (org_id, seq)
+    // WHERE seq IS NOT NULL: the tuple comparison and two-column ordering
+    // force a single index lookup and never scan `audit_pkey` backwards.
+    let head: Option<(i64, String)> = sqlx::query_as(
+        r#"
+        SELECT seq, hash FROM (
+            SELECT org_id, seq, hash FROM audit
+            WHERE seq IS NOT NULL AND (org_id, seq) <= ($1, 9223372036854775807)
+            ORDER BY org_id DESC, seq DESC
+            LIMIT 1
+        ) AS newest
+        WHERE org_id = $1
+        "#,
+    )
+    .bind(org.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let (mut next_seq, mut prev_hash) = match head {
+        Some((seq, hash)) => (seq + 1, hash),
+        None => (1_i64, GENESIS_PREV_HASH.to_owned()),
     };
 
-    let event = CloudEvent::new(
-        format!("/orgs/{}", rec.org),
-        format!("audit/{id}"),
-        AUDIT_V1,
-        id,
-        serde_json::to_value(&row).expect("audit row is serializable"),
-    );
-    sqlx::query!(
-        "INSERT INTO outbox (org_id, subject, event) VALUES ($1, $2, $3)",
-        rec.org.as_str(),
-        audit_subject(&rec.org),
-        serde_json::to_value(&event).expect("event is serializable")
+    // Fetch committed unlinked rows visible to this snapshot via
+    // `audit_unlinked_idx` (org_id, id) WHERE seq IS NULL. Rows still open in
+    // concurrent transactions are invisible now and will be linked in a later
+    // batch with a higher `seq`.
+    let unlinked: Vec<AuditRow> = sqlx::query_as(
+        r#"
+        SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
+               policy_ids, request_id, detail, prev_hash, hash
+        FROM audit
+        WHERE org_id = $1 AND seq IS NULL
+        ORDER BY id
+        LIMIT $2
+        FOR UPDATE
+        "#,
     )
+    .bind(org.as_str())
+    .bind(batch_size)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    if unlinked.is_empty() {
+        return Ok(0);
+    }
+
+    let count = unlinked.len();
+    let mut ids = Vec::with_capacity(count);
+    let mut seqs = Vec::with_capacity(count);
+    let mut prev_hashes = Vec::with_capacity(count);
+    let mut hashes = Vec::with_capacity(count);
+    let mut outbox_events = Vec::with_capacity(count);
+
+    for mut row in unlinked {
+        let had_no_outbox = row.prev_hash.is_none();
+        let seq = next_seq;
+        next_seq += 1;
+        let hash = chain_hash(&prev_hash, &canonical_record(&row_shape_of(&row)));
+        ids.push(row.id);
+        seqs.push(seq);
+        prev_hashes.push(prev_hash.clone());
+        hashes.push(hash.clone());
+        row.seq = Some(seq);
+        row.prev_hash = Some(prev_hash);
+        row.hash = Some(hash.clone());
+        if had_no_outbox {
+            let event = CloudEvent::new(
+                format!("/orgs/{org}"),
+                format!("audit/{}", row.id),
+                AUDIT_V1,
+                seq,
+                serde_json::to_value(&row).expect("audit row is serializable"),
+            );
+            outbox_events.push(serde_json::to_value(&event).expect("event is serializable"));
+        }
+        prev_hash = hash;
+    }
+
+    let updated = sqlx::query(
+        r#"
+        UPDATE audit AS a
+        SET seq = u.seq,
+            prev_hash = u.prev_hash,
+            hash = u.hash
+        FROM unnest($1::bigint[], $2::bigint[], $3::text[], $4::text[])
+            AS u(id, seq, prev_hash, hash)
+        WHERE a.id = u.id AND a.seq IS NULL
+        "#,
+    )
+    .bind(&ids)
+    .bind(&seqs)
+    .bind(&prev_hashes)
+    .bind(&hashes)
     .execute(&mut *conn)
     .await?;
 
-    Ok(row)
+    if updated.rows_affected() != count as u64 {
+        return Err(StoreError::InvalidValue {
+            entity: "audit linker",
+            value: format!(
+                "expected to link {count} rows for {org}, updated {}",
+                updated.rows_affected()
+            ),
+        });
+    }
+
+    if !outbox_events.is_empty() {
+        sqlx::query(
+            r#"
+            INSERT INTO outbox (org_id, subject, event)
+            SELECT $1, $2, e
+            FROM unnest($3::jsonb[]) AS e
+            "#,
+        )
+        .bind(org.as_str())
+        .bind(audit_subject(org))
+        .bind(&outbox_events)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    Ok(count)
 }
 
-/// Lists one UTC day's records for an org, oldest first.
+/// Lists every org that currently has at least one unlinked audit row.
+///
+/// Uses the small partial index `audit_unlinked_idx`.
+pub async fn list_unlinked_orgs(conn: &mut PgConnection) -> Result<Vec<OrgName>> {
+    let raw: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT org_id FROM audit WHERE seq IS NULL ORDER BY org_id")
+            .fetch_all(&mut *conn)
+            .await?;
+    let mut orgs = Vec::with_capacity(raw.len());
+    for org_id in raw {
+        match OrgName::new(org_id) {
+            Ok(org) => orgs.push(org),
+            Err(err) => {
+                warn!(error = %err, "skipping unlinked audit rows with invalid org_id");
+            }
+        }
+    }
+    Ok(orgs)
+}
+
+/// Runs one round-robin linking pass across all orgs with unlinked audit rows,
+/// linking up to [`LINK_BATCH`] rows per org. Returns `(linked, has_more)`.
+pub async fn link_pending_pass(store: &Store) -> Result<(usize, bool)> {
+    let orgs = {
+        let mut conn = store.engine_conn().await?;
+        list_unlinked_orgs(&mut conn).await?
+    };
+    let mut total = 0_usize;
+    let mut has_more = false;
+    for org in orgs {
+        let mut tx = store.engine_tx().await?;
+        let linked = link_org_batch(&mut tx, &org, LINK_BATCH).await?;
+        tx.commit().await?;
+        total += linked;
+        if linked >= LINK_BATCH as usize {
+            has_more = true;
+        }
+    }
+    Ok((total, has_more))
+}
+
+/// Drains every currently committed unlinked audit row across all orgs,
+/// returning how many rows were linked.
+pub async fn link_pending(store: &Store) -> Result<usize> {
+    let mut total = 0_usize;
+    loop {
+        let (linked, has_more) = link_pending_pass(store).await?;
+        total += linked;
+        if linked == 0 || !has_more {
+            // Check once more if a batch ran and another org appeared? When
+            // `!has_more`, every org discovered had `< LINK_BATCH` rows so all
+            // committed rows visible when we queried are now linked.
+            return Ok(total);
+        }
+    }
+}
+
+/// Drains every currently committed unlinked audit row for one org using `conn`
+/// (opening its own short transaction per batch), returning how many rows were
+/// linked.
+pub async fn link_org_on(conn: &mut PgConnection, org: &OrgName) -> Result<usize> {
+    let mut total = 0_usize;
+    loop {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        let linked = link_org_batch(&mut tx, org, LINK_BATCH).await?;
+        tx.commit().await?;
+        total += linked;
+        if linked < LINK_BATCH as usize {
+            return Ok(total);
+        }
+    }
+}
+
+/// Drains every currently committed unlinked audit row across all orgs using
+/// `conn`, returning how many rows were linked.
+pub async fn link_all_on(conn: &mut PgConnection) -> Result<usize> {
+    let mut total = 0_usize;
+    loop {
+        let orgs = list_unlinked_orgs(conn).await?;
+        if orgs.is_empty() {
+            return Ok(total);
+        }
+        let mut pass = 0_usize;
+        for org in orgs {
+            pass += link_org_on(conn, &org).await?;
+        }
+        total += pass;
+        if pass == 0 {
+            return Ok(total);
+        }
+    }
+}
+
+/// Leader-elected background loop that links committed audit rows off the
+/// request path ([`LockKey::AuditLinker`]).
+///
+/// Wakes promptly on insert via `LogWake::work(&store, "audit")` (backed by
+/// transactional `daimyo_mark_wake('w:audit')` over NATS or in-process) and
+/// runs a periodic backstop sweep (default 1 s) so even lost wakes are linked
+/// promptly.
+pub struct AuditLinker {
+    store: Store,
+    backstop: Duration,
+}
+
+impl AuditLinker {
+    /// Builds an audit linker over `store` with the default 1 s backstop sweep.
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            backstop: DEFAULT_LINKER_BACKSTOP,
+        }
+    }
+
+    /// Overrides the idle backstop sweep interval.
+    pub fn with_backstop(mut self, backstop: Duration) -> Self {
+        self.backstop = backstop;
+        self
+    }
+
+    /// Holds [`LockKey::AuditLinker`] and links unlinked audit rows until
+    /// `shutdown` is cancelled.
+    ///
+    /// A replica that does not hold the lock waits and retries so it takes over
+    /// when the leader stops. A holder whose lock is lost (its session died)
+    /// stops linking and goes back to acquiring.
+    pub async fn run(self, shutdown: CancellationToken) {
+        let mut backoff = LINKER_INITIAL_BACKOFF;
+        let mut wake = LogWake::work(&self.store, "audit");
+        loop {
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let guard = match self.store.try_advisory_lock(LockKey::AuditLinker).await {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    debug!("audit linker lock held elsewhere; waiting");
+                    sleep_or_shutdown(&shutdown, self.backstop).await;
+                    continue;
+                }
+                Err(err) => {
+                    warn!(error = %err, "audit linker lock failed");
+                    sleep_or_shutdown(&shutdown, backoff).await;
+                    backoff = (backoff * 2).min(LINKER_MAX_BACKOFF);
+                    continue;
+                }
+            };
+            info!("audit linker holds the lock");
+            backoff = LINKER_INITIAL_BACKOFF;
+            let lost = tokio::select! {
+                () = guard.lost() => true,
+                () = self.link_until(&shutdown, &mut wake) => false,
+            };
+            if lost {
+                warn!("audit linker lost its lock; stopping and re-acquiring");
+                continue;
+            }
+            if let Err(err) = guard.release().await {
+                warn!(error = %err, "releasing the audit linker lock failed");
+            }
+            return;
+        }
+    }
+
+    async fn link_until(&self, shutdown: &CancellationToken, wake: &mut LogWake) {
+        let mut backoff = LINKER_INITIAL_BACKOFF;
+        while !shutdown.is_cancelled() {
+            wake.drain();
+            match link_pending_pass(&self.store).await {
+                Ok((_linked, true)) => {
+                    backoff = LINKER_INITIAL_BACKOFF;
+                }
+                Ok((_linked, false)) => {
+                    backoff = LINKER_INITIAL_BACKOFF;
+                    tokio::select! {
+                        () = shutdown.cancelled() => {}
+                        () = wake.changed() => {}
+                        () = sleep(self.backstop) => {}
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "audit linker pass failed; backing off");
+                    sleep_or_shutdown(shutdown, backoff).await;
+                    backoff = (backoff * 2).min(LINKER_MAX_BACKOFF);
+                }
+            }
+        }
+    }
+}
+
+async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) {
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = sleep(duration) => {}
+    }
+}
+
+/// Lists one UTC day's records for an org: linked rows first in chain (`seq`)
+/// order, followed by any unlinked tail rows in `id` order.
 pub async fn list_day(
     conn: &mut PgConnection,
     org: &OrgName,
     day: NaiveDate,
 ) -> Result<Vec<AuditRow>> {
-    let start = day
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is a valid time")
-        .and_utc();
-    let end = (day + chrono::Duration::days(1))
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is a valid time")
-        .and_utc();
-    let rows = sqlx::query!(
+    let (start, end) = day_bounds(day);
+    let rows: Vec<AuditRow> = sqlx::query_as(
         r#"
-        SELECT id, org_id, ts, principal, act, action, resource, decision,
+        SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
                policy_ids, request_id, detail, prev_hash, hash
         FROM audit
         WHERE org_id = $1 AND ts >= $2 AND ts < $3
-        ORDER BY id
+        ORDER BY seq ASC NULLS LAST, id ASC
         "#,
-        org.as_str(),
-        start,
-        end
     )
+    .bind(org.as_str())
+    .bind(start)
+    .bind(end)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| AuditRow {
-            id: row.id,
-            org: row.org_id,
-            ts: row.ts,
-            principal: row.principal,
-            act: row.act,
-            action: row.action,
-            resource: row.resource,
-            decision: row.decision,
-            policy_ids: row.policy_ids,
-            request_id: row.request_id,
-            detail: row.detail,
-            prev_hash: row.prev_hash,
-            hash: row.hash,
-        })
-        .collect())
+    Ok(rows)
+}
+
+/// Lists one UTC day's **linked** records for an org in chain (`seq`) order.
+///
+/// Daily export uses this after [`claim_export`] has confirmed no unlinked rows
+/// exist on or before `day`.
+pub async fn list_linked_day(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    day: NaiveDate,
+) -> Result<Vec<AuditRow>> {
+    let (start, end) = day_bounds(day);
+    let rows: Vec<AuditRow> = sqlx::query_as(
+        r#"
+        SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
+               policy_ids, request_id, detail, prev_hash, hash
+        FROM audit
+        WHERE org_id = $1 AND seq IS NOT NULL AND ts >= $2 AND ts < $3
+        ORDER BY seq ASC
+        "#,
+    )
+    .bind(org.as_str())
+    .bind(start)
+    .bind(end)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows)
+}
+
+/// Counts unlinked audit rows (`seq IS NULL`) for `org`.
+pub async fn count_unlinked(conn: &mut PgConnection, org: &OrgName) -> Result<u64> {
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit WHERE org_id = $1 AND seq IS NULL")
+            .bind(org.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(count.max(0) as u64)
+}
+
+/// Counts unlinked audit rows (`seq IS NULL`) for `org` written strictly before
+/// `before`.
+pub async fn count_unlinked_before(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    before: DateTime<Utc>,
+) -> Result<u64> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit WHERE org_id = $1 AND seq IS NULL AND ts < $2",
+    )
+    .bind(org.as_str())
+    .bind(before)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(count.max(0) as u64)
 }
 
 /// Checks that `rows` are one unbroken chain starting at the org's first
 /// record, reporting the first record that does not link to the one before it.
+///
+/// Trailing unlinked rows (`seq`, `prev_hash` and `hash` all `None`) are
+/// allowed as an unlinked tail and are not treated as a break; a linked row
+/// after an unlinked row, or a partially linked row, is reported as broken.
 pub fn verify(rows: &[AuditRow]) -> std::result::Result<(), ChainBreak> {
     verify_from(rows, GENESIS_PREV_HASH)
 }
 
 /// Checks a chain segment anchored on `prev_hash` — the `hash` of the record
-/// written just before the segment, or [`GENESIS_PREV_HASH`] when the segment
-/// starts at the org's first record. Reports the first record that does not
-/// link, as its index in `rows` and its `audit.id`.
+/// just before the segment, or [`GENESIS_PREV_HASH`] when the segment starts
+/// at the org's first record. Reports the first record that does not link, as
+/// its index in `rows` and its `audit.id`.
 pub fn verify_from(rows: &[AuditRow], prev_hash: &str) -> std::result::Result<(), ChainBreak> {
-    let mut prev_hash = prev_hash.to_owned();
-    for (index, row) in rows.iter().enumerate() {
-        if row.prev_hash != prev_hash {
-            return Err(ChainBreak::Broken {
-                index,
-                id: row.id,
-                reason: "prev_hash does not match the previous record",
-            });
-        }
-        let expected = chain_hash(&row.prev_hash, &canonical_record(&row_shape_of(row)));
-        if row.hash != expected {
-            return Err(ChainBreak::Broken {
-                index,
-                id: row.id,
-                reason: "hash does not match the record",
-            });
-        }
-        prev_hash.clone_from(&row.hash);
-    }
-    Ok(())
+    verify_segment(rows, prev_hash, None).map(|_| ())
 }
 
-/// The `hash` of the org's last record written strictly before `before`.
+/// Verifies a slice of rows anchored on `prev_hash`, optionally enforcing the
+/// starting `seq` (`expected_seq`). Returns `(linked_checked, next_prev_hash, next_seq)`.
+fn verify_segment(
+    rows: &[AuditRow],
+    prev_hash: &str,
+    mut expected_seq: Option<i64>,
+) -> std::result::Result<(usize, String, Option<i64>), ChainBreak> {
+    let mut prev_hash = prev_hash.to_owned();
+    let mut seen_unlinked = false;
+    let mut linked = 0_usize;
+
+    for (index, row) in rows.iter().enumerate() {
+        match (row.seq, row.prev_hash.as_deref(), row.hash.as_deref()) {
+            (None, None, None) => {
+                seen_unlinked = true;
+                continue;
+            }
+            (Some(seq), Some(row_prev), Some(row_hash)) => {
+                if seen_unlinked {
+                    return Err(ChainBreak::Broken {
+                        index,
+                        id: row.id,
+                        reason: "linked record appears after an unlinked record",
+                    });
+                }
+                if let Some(exp) = expected_seq {
+                    if seq != exp {
+                        return Err(ChainBreak::Broken {
+                            index,
+                            id: row.id,
+                            reason: "seq is not contiguous",
+                        });
+                    }
+                    expected_seq = Some(exp + 1);
+                } else {
+                    expected_seq = Some(seq + 1);
+                }
+                if row_prev != prev_hash {
+                    return Err(ChainBreak::Broken {
+                        index,
+                        id: row.id,
+                        reason: "prev_hash does not match the previous record",
+                    });
+                }
+                let expected = chain_hash(row_prev, &canonical_record(&row_shape_of(row)));
+                if row_hash != expected {
+                    return Err(ChainBreak::Broken {
+                        index,
+                        id: row.id,
+                        reason: "hash does not match the record",
+                    });
+                }
+                prev_hash = row_hash.to_owned();
+                linked += 1;
+            }
+            _ => {
+                return Err(ChainBreak::Broken {
+                    index,
+                    id: row.id,
+                    reason: "record has incomplete chain link metadata",
+                });
+            }
+        }
+    }
+
+    Ok((linked, prev_hash, expected_seq))
+}
+
+/// The `hash` of the org's linked record at exact chain sequence `seq`.
+pub async fn hash_at_seq(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    seq: i64,
+) -> Result<Option<String>> {
+    if seq < 1 {
+        return Ok(None);
+    }
+    let hash = sqlx::query_scalar(
+        "SELECT hash FROM audit WHERE org_id = $1 AND seq = $2 AND seq IS NOT NULL",
+    )
+    .bind(org.as_str())
+    .bind(seq)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(hash)
+}
+
+/// The `hash` of the org's last linked record written strictly before `before`,
+/// ordered by chain `seq`.
 pub async fn last_hash_before(
     conn: &mut PgConnection,
     org: &OrgName,
     before: DateTime<Utc>,
 ) -> Result<Option<String>> {
-    // Same single index descent as the append's lookup (see `append_locked`),
+    // Single descent of `audit_org_seq_idx` (org_id, seq) WHERE seq IS NOT NULL,
     // skipping the org's rows at or after `before`.
     let hash = sqlx::query_scalar(
         r#"
         SELECT hash FROM (
             SELECT org_id, hash FROM audit
-            WHERE (org_id, id) <= ($1, 9223372036854775807) AND ts < $2
-            ORDER BY org_id DESC, id DESC
+            WHERE seq IS NOT NULL AND (org_id, seq) <= ($1, 9223372036854775807) AND ts < $2
+            ORDER BY org_id DESC, seq DESC
             LIMIT 1
         ) AS newest
         WHERE org_id = $1
@@ -370,50 +831,60 @@ pub async fn last_hash_before(
     Ok(hash)
 }
 
-/// Verifies `org`'s whole chain from its first record, reading it in pages so
-/// memory stays bounded however long the chain is.
+/// Verifies `org`'s whole linked chain from `seq = 1`, reading it in pages so
+/// memory stays bounded however long the chain is, and reports the count of
+/// unlinked rows separately (never as a break).
 ///
-/// The report's break index counts from the org's first record, so it names
-/// the same position whichever page the break falls in.
+/// The report's break index counts from the org's first linked record, so it
+/// names the same position whichever page the break falls in.
 pub async fn verify_org(conn: &mut PgConnection, org: &OrgName) -> Result<ChainReport> {
+    let unlinked = count_unlinked(conn, org).await?;
     let mut prev_hash = GENESIS_PREV_HASH.to_owned();
-    let mut after = 0_i64;
+    let mut after_seq = 0_i64;
+    let mut expected_seq = 1_i64;
     let mut seen = 0_usize;
     loop {
         let rows: Vec<AuditRow> = sqlx::query_as(
             r#"
-            SELECT id, org_id, ts, principal, act, action, resource, decision,
+            SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
                    policy_ids, request_id, detail, prev_hash, hash
             FROM audit
-            WHERE org_id = $1 AND id > $2
-            ORDER BY id
+            WHERE org_id = $1 AND seq IS NOT NULL AND seq > $2
+            ORDER BY seq ASC
             LIMIT $3
             "#,
         )
         .bind(org.as_str())
-        .bind(after)
+        .bind(after_seq)
         .bind(VERIFY_PAGE)
         .fetch_all(&mut *conn)
         .await?;
         let Some(last) = rows.last() else {
             return Ok(ChainReport {
                 records: seen as u64,
+                unlinked,
                 broken: None,
             });
         };
-        if let Err(ChainBreak::Broken { index, id, reason }) = verify_from(&rows, &prev_hash) {
-            return Ok(ChainReport {
-                records: (seen + index + 1) as u64,
-                broken: Some(ChainBreak::Broken {
-                    index: seen + index,
-                    id,
-                    reason,
-                }),
-            });
+        match verify_segment(&rows, &prev_hash, Some(expected_seq)) {
+            Ok((checked, next_hash, next_seq)) => {
+                seen += checked;
+                after_seq = last.seq.expect("query filters seq IS NOT NULL");
+                expected_seq = next_seq.unwrap_or(after_seq + 1);
+                prev_hash = next_hash;
+            }
+            Err(ChainBreak::Broken { index, id, reason }) => {
+                return Ok(ChainReport {
+                    records: (seen + index + 1) as u64,
+                    unlinked,
+                    broken: Some(ChainBreak::Broken {
+                        index: seen + index,
+                        id,
+                        reason,
+                    }),
+                });
+            }
         }
-        seen += rows.len();
-        after = last.id;
-        prev_hash.clone_from(&last.hash);
     }
 }
 
@@ -424,8 +895,9 @@ pub async fn verify_org(conn: &mut PgConnection, org: &OrgName) -> Result<ChainR
 /// Runs as the table owner from [`crate::Store::migrate`]: it disables the
 /// append-only trigger inside its own transaction, which also takes the
 /// table's `ACCESS EXCLUSIVE` lock so no append interleaves. Rows before an
-/// org's first version 1 record are left untouched. Once every row is
-/// version 2 this is a single cheap query.
+/// org's first version 1 record are left untouched, and chain order follows
+/// `seq` (with any unsequenced legacy rows ordered after linked rows by `id`).
+/// Once every row is version 2 this is a single cheap query.
 pub async fn rehash_legacy(conn: &mut PgConnection) -> Result<u64> {
     let pending: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM audit WHERE chain_version < $1)")
@@ -440,50 +912,94 @@ pub async fn rehash_legacy(conn: &mut PgConnection) -> Result<u64> {
         .execute(&mut *tx)
         .await?;
     // Re-read under the table lock: an append may have landed since the check.
-    let starts: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT org_id, min(id) FROM audit WHERE chain_version < $1 GROUP BY org_id",
+    let orgs: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT org_id FROM audit WHERE chain_version < $1 ORDER BY org_id",
     )
     .bind(CHAIN_VERSION)
     .fetch_all(&mut *tx)
     .await?;
     let mut rewritten = 0_u64;
-    for (org, first) in starts {
-        // The org's newest row before `first`, by the same single index
-        // descent as the append's lookup (see `append_locked`).
-        let anchor: Option<String> = sqlx::query_scalar(
-            r#"
-            SELECT hash FROM (
-                SELECT org_id, hash FROM audit
-                WHERE (org_id, id) < ($1, $2)
-                ORDER BY org_id DESC, id DESC
-                LIMIT 1
-            ) AS newest
-            WHERE org_id = $1
-            "#,
+    for org in orgs {
+        // Earliest linked seq of a legacy row for this org, if any.
+        let first_seq: Option<i64> = sqlx::query_scalar(
+            "SELECT min(seq) FROM audit WHERE org_id = $1 AND chain_version < $2 AND seq IS NOT NULL",
         )
         .bind(&org)
-        .bind(first)
-        .fetch_optional(&mut *tx)
+        .bind(CHAIN_VERSION)
+        .fetch_one(&mut *tx)
         .await?;
+
+        let (start_seq, anchor): (i64, Option<String>) = match first_seq {
+            Some(first) => {
+                let anchor: Option<String> = if first > 1 {
+                    sqlx::query_scalar(
+                        r#"
+                        SELECT hash FROM (
+                            SELECT org_id, hash FROM audit
+                            WHERE seq IS NOT NULL AND (org_id, seq) < ($1, $2)
+                            ORDER BY org_id DESC, seq DESC
+                            LIMIT 1
+                        ) AS newest
+                        WHERE org_id = $1
+                        "#,
+                    )
+                    .bind(&org)
+                    .bind(first)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                } else {
+                    None
+                };
+                (first, anchor)
+            }
+            None => {
+                // Only unlinked legacy rows exist; anchor on the current linked head.
+                let head: Option<(i64, String)> = sqlx::query_as(
+                    r#"
+                    SELECT seq, hash FROM (
+                        SELECT org_id, seq, hash FROM audit
+                        WHERE seq IS NOT NULL AND (org_id, seq) <= ($1, 9223372036854775807)
+                        ORDER BY org_id DESC, seq DESC
+                        LIMIT 1
+                    ) AS newest
+                    WHERE org_id = $1
+                    "#,
+                )
+                .bind(&org)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match head {
+                    Some((seq, hash)) => (seq + 1, Some(hash)),
+                    None => (1, None),
+                }
+            }
+        };
+
         let mut prev_hash = anchor.unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
+        let mut next_seq = start_seq;
         let rows: Vec<AuditRow> = sqlx::query_as(
             r#"
-            SELECT id, org_id, ts, principal, act, action, resource, decision,
+            SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
                    policy_ids, request_id, detail, prev_hash, hash
             FROM audit
-            WHERE org_id = $1 AND id >= $2
-            ORDER BY id
+            WHERE org_id = $1
+              AND ((seq IS NOT NULL AND seq >= $2) OR (seq IS NULL AND chain_version < $3))
+            ORDER BY seq ASC NULLS LAST, id ASC
             "#,
         )
         .bind(&org)
-        .bind(first)
+        .bind(start_seq)
+        .bind(CHAIN_VERSION)
         .fetch_all(&mut *tx)
         .await?;
         for row in rows {
+            let seq = row.seq.unwrap_or(next_seq);
+            next_seq = seq + 1;
             let hash = chain_hash(&prev_hash, &canonical_record(&row_shape_of(&row)));
             sqlx::query(
-                "UPDATE audit SET prev_hash = $1, hash = $2, chain_version = $3 WHERE id = $4",
+                "UPDATE audit SET seq = $1, prev_hash = $2, hash = $3, chain_version = $4 WHERE id = $5",
             )
+            .bind(seq)
             .bind(&prev_hash)
             .bind(&hash)
             .bind(CHAIN_VERSION)
@@ -503,13 +1019,20 @@ pub async fn rehash_legacy(conn: &mut PgConnection) -> Result<u64> {
 
 /// Claims the export of `org`'s `day` for this replica.
 ///
-/// Takes a transaction-scoped advisory lock on (org, day), held until the
-/// caller's transaction ends, and returns `false` when another replica has
-/// already recorded the day with [`record_export`]. A second replica blocks
-/// here until the first commits, then sees its row and skips, so exactly one
-/// replica exports each day; a failed export rolls back and leaves the day
-/// claimable.
-pub async fn claim_export(conn: &mut PgConnection, org: &OrgName, day: NaiveDate) -> Result<bool> {
+/// Takes a transaction-scoped advisory lock on `(org, day)`, held until the
+/// caller's transaction ends. Returns:
+/// - [`ExportClaim::AlreadyExported`] when another replica has already recorded
+///   the day with [`record_export`].
+/// - [`ExportClaim::UnlinkedPending`] when any unlinked audit row exists for
+///   `org` on or before `day` (`ts < day + 1 day`): export must never advance
+///   past an unlinked row.
+/// - [`ExportClaim::Claimed`] when this replica owns the export and all rows up
+///   to the end of `day` are linked.
+pub async fn claim_export(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    day: NaiveDate,
+) -> Result<ExportClaim> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("audit-export:{org}:{day}"))
         .execute(&mut *conn)
@@ -521,7 +1044,15 @@ pub async fn claim_export(conn: &mut PgConnection, org: &OrgName, day: NaiveDate
     .bind(day)
     .fetch_one(&mut *conn)
     .await?;
-    Ok(!exported)
+    if exported {
+        return Ok(ExportClaim::AlreadyExported);
+    }
+    let (_, day_end) = day_bounds(day);
+    let unlinked = count_unlinked_before(conn, org, day_end).await?;
+    if unlinked > 0 {
+        return Ok(ExportClaim::UnlinkedPending(unlinked));
+    }
+    Ok(ExportClaim::Claimed)
 }
 
 /// Records that `org`'s `day` was exported with `records` records, inside the
@@ -539,6 +1070,19 @@ pub async fn record_export(
         .execute(&mut *conn)
         .await?;
     Ok(())
+}
+
+/// UTC half-open `[start, end)` bounds for `day`.
+fn day_bounds(day: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
+    let start = day
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc();
+    let end = (day + chrono::Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc();
+    (start, end)
 }
 
 /// The hashable view of a stored row (Q6).
@@ -611,23 +1155,6 @@ fn write_canonical(value: &Value, out: &mut Vec<u8>) {
 /// escaping and number formatting.
 fn write_json<T: serde::Serialize + ?Sized>(value: &T, out: &mut Vec<u8>) {
     serde_json::to_writer(out, value).expect("a JSON scalar always serializes into memory");
-}
-
-/// The record as it enters the hash: the row without `id`, `prev_hash` and
-/// `hash` (Q6).
-fn row_shape(rec: &AuditRecord, ts: DateTime<Utc>, detail: &Value) -> Value {
-    json!({
-        "org": rec.org.to_string(),
-        "ts": ts,
-        "principal": rec.principal,
-        "act": rec.act,
-        "action": rec.action,
-        "resource": rec.resource,
-        "decision": rec.decision.as_str(),
-        "policy_ids": rec.policy_ids,
-        "request_id": rec.request_id,
-        "detail": detail,
-    })
 }
 
 impl From<ChainBreak> for StoreError {

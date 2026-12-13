@@ -2,6 +2,7 @@
 
 use std::io;
 
+use chrono::NaiveDate;
 use daimyo_store::StoreError;
 
 /// Why an archive write or audit export failed.
@@ -37,6 +38,17 @@ pub enum ArchiveError {
     /// Reading the audit chain failed.
     #[error(transparent)]
     Audit(#[from] StoreError),
+
+    /// Unlinked audit rows still exist on or before the UTC day being exported.
+    #[error("audit export deferred for {org} on {day}: {unlinked} unlinked record(s) pending")]
+    AuditUnlinked {
+        /// Org whose day could not advance.
+        org: String,
+        /// UTC day blocked by unlinked records.
+        day: NaiveDate,
+        /// Number of unlinked records on or before `day`.
+        unlinked: u64,
+    },
 
     /// A session workspace key is not
     /// `sessions/<project>/<agent>/<session_id>/workspace-<n>.tar.zst`.

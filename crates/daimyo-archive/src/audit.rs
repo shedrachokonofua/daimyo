@@ -1,13 +1,13 @@
 //! Daily export of an org's audit chain to its bucket (§15.2).
 
-use chrono::{DateTime, NaiveDate, Utc};
-use daimyo_store::audit::{self, AuditRow, ChainBreak};
+use chrono::NaiveDate;
+use daimyo_store::audit::{self, AuditRow, ChainBreak, ExportClaim};
 use daimyo_store::{Store, StoreError};
 use daimyo_types::ids::OrgName;
 use object_store::ObjectStoreExt as _;
 use object_store::path::Path;
 
-use crate::error::Result;
+use crate::error::{ArchiveError, Result};
 use crate::record::{audit_key, compress_jsonl};
 use crate::store::ObjectStores;
 
@@ -47,9 +47,12 @@ impl AuditExporter {
     /// replica waits for the first, then finds the row and skips. A failed
     /// export rolls back and leaves the day for the next attempt.
     ///
-    /// The day's records are read with [`audit::list_day`] and written to
-    /// `audit/<yyyy>/<mm>/<dd>.jsonl.zst` whether or not the chain holds: a broken
-    /// chain is reported in [`ExportReport::broken`], not hidden.
+    /// The day's linked records are read in chain (`seq`) order with
+    /// [`audit::list_linked_day`] and written to `audit/<yyyy>/<mm>/<dd>.jsonl.zst`
+    /// whether or not the chain holds: a broken chain is reported in
+    /// [`ExportReport::broken`], not hidden. If any unlinked rows exist on or
+    /// before `day`, export returns [`ArchiveError::AuditUnlinked`] without
+    /// recording `audit_exports`, so a day never advances past an unlinked row.
     pub async fn export_day(
         &self,
         store: &Store,
@@ -57,22 +60,33 @@ impl AuditExporter {
         day: NaiveDate,
     ) -> Result<Option<ExportReport>> {
         let mut conn = store.engine_tx().await?;
-        if !audit::claim_export(&mut conn, org, day).await? {
-            return Ok(None);
+        match audit::claim_export(&mut conn, org, day).await? {
+            ExportClaim::AlreadyExported => return Ok(None),
+            ExportClaim::UnlinkedPending(unlinked) => {
+                return Err(ArchiveError::AuditUnlinked {
+                    org: org.to_string(),
+                    day,
+                    unlinked,
+                });
+            }
+            ExportClaim::Claimed => {}
         }
-        let rows = audit::list_day(&mut conn, org, day).await?;
+        let rows = audit::list_linked_day(&mut conn, org, day).await?;
 
         // A day is a segment of the org's chain, so it only verifies when its
-        // first record links to the last record written before it — the genesis
-        // hash when the org's chain starts on this day. Without the anchor every
-        // day but the org's first would report a break at index 0, hiding the
-        // records that really broke.
+        // first record links to the record immediately preceding it in `seq`
+        // order — the genesis hash when the org's chain starts on this day.
+        // Without the anchor every day but the org's first would report a
+        // break at index 0, hiding the records that really broke.
         let broken = match rows.first() {
             None => None,
             Some(first) => {
-                let anchor = audit::last_hash_before(&mut conn, org, day_start(first.ts))
-                    .await?
-                    .unwrap_or_else(|| audit::GENESIS_PREV_HASH.to_owned());
+                let anchor = match first.seq {
+                    Some(seq) if seq > 1 => audit::hash_at_seq(&mut conn, org, seq - 1)
+                        .await?
+                        .unwrap_or_else(|| audit::GENESIS_PREV_HASH.to_owned()),
+                    _ => audit::GENESIS_PREV_HASH.to_owned(),
+                };
                 audit::verify_from(&rows, &anchor).err()
             }
         };
@@ -95,15 +109,6 @@ impl AuditExporter {
             broken,
         }))
     }
-}
-
-/// Midnight UTC of the day `instant` falls in.
-fn day_start(instant: DateTime<Utc>) -> DateTime<Utc> {
-    instant
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is a valid time")
-        .and_utc()
 }
 
 /// Serializes the day's records as JSON Lines, one record per line.

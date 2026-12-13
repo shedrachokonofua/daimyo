@@ -505,6 +505,20 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             },
         );
 
+        // Asynchronous audit-chain linker (§15.2, Q6) under `LockKey::AuditLinker`:
+        // links committed unlinked rows per org off the request path, woken on
+        // commit via `w:audit` with a <= 1 s backstop sweep.
+        let linker_store = store.share();
+        let linker_backstop = work_backstop.min(std::time::Duration::from_secs(1));
+        spawn_supervised(&mut tasks, "audit linker", &shutdown, move |shutdown| {
+            let linker = daimyo_store::audit::AuditLinker::new(linker_store.share())
+                .with_backstop(linker_backstop);
+            async move {
+                linker.run(shutdown).await;
+                Ok(())
+            }
+        });
+
         // Daily audit export at 00:15 UTC for the previous day (§15.2).
         let export_deps = deps.clone();
         let export_store = store.share();

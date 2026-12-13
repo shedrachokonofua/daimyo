@@ -31,11 +31,13 @@ pub struct AuditPath {
 #[derive(Clone, Debug, PartialEq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditVerifyDoc {
-    /// Whether the whole chain verifies.
+    /// Whether the linked chain verifies.
     pub ok: bool,
-    /// Records checked: the whole chain, or up to and including the first
-    /// broken record.
+    /// Linked records checked: the whole linked chain, or up to and including
+    /// the first broken record.
     pub records: u64,
+    /// Unlinked records currently awaiting the audit linker (not a failure).
+    pub unlinked: u64,
     /// The first record that breaks the chain; absent when `ok`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub broken: Option<AuditBreakDoc>,
@@ -58,6 +60,7 @@ impl From<audit::ChainReport> for AuditVerifyDoc {
         Self {
             ok: report.broken.is_none(),
             records: report.records,
+            unlinked: report.unlinked,
             broken: report
                 .broken
                 .map(|ChainBreak::Broken { index, id, reason }| AuditBreakDoc {

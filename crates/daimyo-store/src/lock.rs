@@ -66,6 +66,8 @@ pub enum LockKey {
     MemoryUpkeep,
     /// The MCP SEP-3415 webhook event delivery worker.
     McpWebhooks,
+    /// The asynchronous audit-chain linker (§15.2, Q6).
+    AuditLinker,
 }
 
 impl LockKey {
@@ -84,6 +86,7 @@ impl LockKey {
             LockKey::DeskplaneCleanup => 10,
             LockKey::MemoryUpkeep => 11,
             LockKey::McpWebhooks => 12,
+            LockKey::AuditLinker => 13,
         }
     }
 }
