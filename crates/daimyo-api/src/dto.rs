@@ -313,6 +313,10 @@ pub struct TaskView {
     /// Resolved container image digest for command tasks (§8.6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_image: Option<String>,
+    /// Canonical §4.2 SHA-256 digest pinning the assignment and resolved file-set
+    /// selection (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_digest: Option<String>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.

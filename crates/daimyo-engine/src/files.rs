@@ -868,15 +868,61 @@ async fn ensure_project(conn: &mut PgConnection, org: &OrgName, dir: &str) -> Re
         .ok_or_else(|| invalid(format!("project {project} does not exist in this org")))
 }
 
-/// Checks a task's or turn's file inputs before admission (§11c.2).
+/// One resolved file entry inside a pinned file-set selection (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedFileSetEntry {
+    /// Entry relative path inside the file set.
+    pub path: String,
+    /// Relative destination path beneath `/workspace/inputs`.
+    pub dest_path: String,
+    /// MIME media type.
+    pub media: String,
+    /// Verified byte size.
+    pub size: u64,
+    /// Verified lowercase hex SHA-256.
+    pub sha256: String,
+    /// Retained owned S3 object key.
+    pub storage_key: String,
+}
+
+/// One resolved `FileInput { fileSet, subset?, path }` pinned at admission (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedFileSetSelection {
+    /// Immutable file set id.
+    pub file_set_id: String,
+    /// Destination slot directory under `/workspace/inputs` (e.g. `<assignment>/<slot>`).
+    pub slot: String,
+    /// Full §4.2 index digest of the file set.
+    pub index_digest: String,
+    /// §4.2 canonical digest of the exact selected entries (equals `index_digest`
+    /// when no `subset` was requested).
+    pub selection_digest: String,
+    /// Exact sorted entries selected for this slot.
+    pub entries: Vec<PinnedFileSetEntry>,
+}
+
+/// Result of validating and pinning a task/turn's file inputs at admission (§8.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedInputs {
+    /// Distinct file set ids referenced by this admission (to pin in `file_set_pins`).
+    pub file_set_ids: Vec<String>,
+    /// Resolved pinned file-set selections.
+    pub selections: Vec<PinnedFileSetSelection>,
+    /// Canonical §4.2 SHA-256 digest binding the assignment and pinned selection.
+    pub assignment_digest: Option<String>,
+}
+
+/// Checks a task's, turn's, or command task's file inputs before admission
+/// (§11c.2, §8.6).
 ///
-/// Shape first: at most [`files::MAX_FILE_INPUTS`] entries, each naming one
-/// key or prefix and a path that cannot escape `/workspace/inputs`. Then
-/// authorization and existence: a key or prefix the caller may not read is
-/// `policy-denied` and one that is not in the bucket is `not-found`, so
-/// neither starts a pod. A prefix is authorized as the directory it names,
-/// so one decision covers every object under it. The 1 GiB total is the sum
-/// of the objects the entries name; a prefix that lists nothing counts zero.
+/// Shape first: at most [`files::MAX_FILE_INPUTS`] entries (one `fileSet`
+/// counts as one input), each naming exactly one of `fileSet`, `key`, or
+/// `prefix`, a safe destination `path`, and no overlapping destinations. Then
+/// authorization, retention/existence, subset resolution, and the combined
+/// 1 GiB cap. Returns the exact pinned selection and its canonical §4.2
+/// `assignment_digest`.
 ///
 /// Database reads run on `conn`, the caller's admission transaction: taking a
 /// second engine connection while holding that one could deadlock the pool.
@@ -886,57 +932,225 @@ pub async fn check_inputs(
     principal: &Principal,
     org: &OrgName,
     inputs: &[files::FileInput],
-) -> Result<(), Problem> {
+    assignment: Option<&str>,
+) -> Result<PinnedInputs, Problem> {
     files::validate_inputs(inputs).map_err(|err| invalid(err.to_string()))?;
     if inputs.is_empty() {
-        return Ok(());
+        return Ok(PinnedInputs::default());
     }
-    let bucket = org_bucket_on(conn, org).await?;
-    let store = bucket_store(deps, &bucket).map_err(|err| *err)?;
+    let needs_s3 = inputs.iter().any(|i| i.key.is_some() || i.prefix.is_some());
+    let store = if needs_s3 {
+        let bucket = org_bucket_on(conn, org).await?;
+        Some(bucket_store(deps, &bucket).map_err(|err| *err)?)
+    } else {
+        None
+    };
+
     let mut total: i64 = 0;
+    let mut file_set_ids: Vec<String> = Vec::new();
+    let mut selections: Vec<PinnedFileSetSelection> = Vec::new();
+    let mut resolved_destinations: Vec<String> = Vec::new();
+    let mut raw_digest_inputs: Vec<serde_json::Value> = Vec::new();
+
     for input in inputs {
-        match (&input.key, &input.prefix) {
-            (Some(key), None) => {
-                let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
-                authorize(deps, principal, org, key.as_str(), Action::FileRead, None).await?;
-                // One byte is enough to prove the object exists and to read
-                // its size: a ranged GET needs only object-level access.
-                let head = store
-                    .get_opts(
-                        &object_store::path::Path::from(key.as_str()),
-                        object_store::GetOptions {
-                            range: Some(object_store::GetRange::Bounded(0..1)),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .map_err(|_| {
-                        Problem::new(ProblemKind::NotFound)
-                            .with_detail(format!("file {key} does not exist"))
-                    })?;
-                total = total.saturating_add(head.meta.size as i64);
-            }
-            (None, Some(prefix)) => {
-                let dir = input_dir(prefix).map_err(|err| *err)?;
-                authorize(deps, principal, org, &dir, Action::FileRead, None).await?;
-                ensure_project(conn, org, &dir).await?;
-                let mut listed = store.list(Some(&object_store::path::Path::from(dir.as_str())));
-                while let Some(item) = listed.next().await {
-                    let meta = item.map_err(|err| *unavailable(err))?;
-                    total = total.saturating_add(meta.size as i64);
+        if let Some(key) = &input.key {
+            let store = store.as_ref().expect("s3 store initialized");
+            let key = files::validate_key(key).map_err(|err| invalid(err.to_string()))?;
+            authorize(deps, principal, org, key.as_str(), Action::FileRead, None).await?;
+            // One byte is enough to prove the object exists and to read
+            // its size: a ranged GET needs only object-level access.
+            let head = store
+                .get_opts(
+                    &object_store::path::Path::from(key.as_str()),
+                    object_store::GetOptions {
+                        range: Some(object_store::GetRange::Bounded(0..1)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|_| {
+                    Problem::new(ProblemKind::NotFound)
+                        .with_detail(format!("file {key} does not exist"))
+                })?;
+            total = total.saturating_add(head.meta.size as i64);
+            resolved_destinations.push(input.path.clone());
+            raw_digest_inputs.push(json!({
+                "kind": "key",
+                "key": key.as_str(),
+                "path": input.path,
+                "size": head.meta.size,
+            }));
+        } else if let Some(prefix) = &input.prefix {
+            let store = store.as_ref().expect("s3 store initialized");
+            let dir = input_dir(prefix).map_err(|err| *err)?;
+            authorize(deps, principal, org, &dir, Action::FileRead, None).await?;
+            ensure_project(conn, org, &dir).await?;
+            let mut listed = store.list(Some(&object_store::path::Path::from(dir.as_str())));
+            while let Some(item) = listed.next().await {
+                let meta = item.map_err(|err| *unavailable(err))?;
+                total = total.saturating_add(meta.size as i64);
+                let obj_key = meta.location.as_ref();
+                let remainder = obj_key.strip_prefix(dir.as_str()).unwrap_or(obj_key);
+                if !remainder.is_empty() {
+                    resolved_destinations.push(format!("{}/{}", input.path, remainder));
                 }
             }
-            _ => {
-                return Err(invalid(
-                    "a file input names either a key or a prefix".to_owned(),
-                ));
+            raw_digest_inputs.push(json!({
+                "kind": "prefix",
+                "prefix": dir,
+                "path": input.path,
+            }));
+        } else if let Some(set_id) = &input.file_set {
+            // Take `FOR SHARE` on the file set row so a concurrent owner
+            // release waits until our admission transaction commits its pin.
+            let row = daimyo_store::file_sets::get_file_set_for_share(conn, org.as_str(), set_id)
+                .await
+                .map_err(|err| *unavailable(err))?
+                .ok_or_else(|| {
+                    Problem::new(ProblemKind::NotFound)
+                        .with_detail(format!("file set {set_id} does not exist"))
+                })?;
+            if principal.org() != org || row.owner != principal.sub() {
+                return Err(denied(&format!(
+                    "caller is not authorized to stage file set {set_id}"
+                )));
             }
+            if row.state != "active" {
+                return Err(Problem::new(ProblemKind::Gone)
+                    .with_detail(format!("file set {set_id} has been released"))
+                    .with_extra("code", json!("file_set_released"))
+                    .with_extra("id", json!(row.id)));
+            }
+            let all_entries = daimyo_store::file_sets::list_all_entries(conn, org.as_str(), set_id)
+                .await
+                .map_err(|err| *unavailable(err))?;
+
+            let selected_rows: Vec<daimyo_store::file_sets::FileSetEntryRow> =
+                if let Some(subset) = &input.subset {
+                    let by_path: std::collections::BTreeMap<&str, _> = all_entries
+                        .iter()
+                        .map(|e| (e.path.as_str(), e.clone()))
+                        .collect();
+                    let mut picked = Vec::with_capacity(subset.len());
+                    for req_path in subset {
+                        let entry = by_path.get(req_path.as_str()).ok_or_else(|| {
+                            invalid(format!(
+                                "subset path {req_path:?} does not exist in file set {set_id}"
+                            ))
+                        })?;
+                        picked.push(entry.clone());
+                    }
+                    picked.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
+                    picked
+                } else {
+                    all_entries
+                };
+
+            let mut pinned_entries = Vec::with_capacity(selected_rows.len());
+            let mut verified_for_digest = Vec::with_capacity(selected_rows.len());
+            for entry in selected_rows {
+                total = total.saturating_add(entry.size_bytes);
+                let dest_path = format!("{}/{}", input.path, entry.path);
+                resolved_destinations.push(dest_path.clone());
+                verified_for_digest.push(daimyo_types::file_sets::VerifiedFileSetEntry {
+                    path: entry.path.clone(),
+                    media: entry.media.clone(),
+                    size: entry.size_bytes as u64,
+                    sha256: entry.sha256.clone(),
+                });
+                pinned_entries.push(PinnedFileSetEntry {
+                    path: entry.path,
+                    dest_path,
+                    media: entry.media,
+                    size: entry.size_bytes as u64,
+                    sha256: entry.sha256,
+                    storage_key: entry.storage_key,
+                });
+            }
+            let selection_digest =
+                daimyo_types::file_sets::file_set_index_digest(&verified_for_digest);
+            if !file_set_ids.iter().any(|existing| existing == set_id) {
+                file_set_ids.push(set_id.clone());
+            }
+            selections.push(PinnedFileSetSelection {
+                file_set_id: set_id.clone(),
+                slot: input.path.clone(),
+                index_digest: row.index_digest,
+                selection_digest: selection_digest.clone(),
+                entries: pinned_entries,
+            });
+            raw_digest_inputs.push(json!({
+                "kind": "file_set",
+                "fileSet": set_id,
+                "path": input.path,
+                "selectionDigest": selection_digest,
+            }));
+        } else {
+            return Err(invalid(
+                "a file input names exactly one of fileSet, key, or prefix".to_owned(),
+            ));
         }
+
         if total > files::MAX_INPUT_BYTES {
             return Err(Problem::new(ProblemKind::QuotaExceeded)
                 .with_detail("the task's file inputs exceed 1 GiB")
                 .with_extra("limit", json!({"bytes": files::MAX_INPUT_BYTES})));
         }
+    }
+
+    // Reject overlapping resolved file destinations across all inputs (§8.6).
+    files::check_no_overlapping_destinations(resolved_destinations.iter().map(String::as_str))
+        .map_err(|err| invalid(err.to_string()))?;
+
+    let assignment_digest = if !selections.is_empty() || assignment.is_some() {
+        let digest_doc = json!({
+            "assignment": assignment,
+            "inputs": raw_digest_inputs,
+            "selections": selections.iter().map(|s| json!({
+                "fileSetId": s.file_set_id,
+                "slot": s.slot,
+                "indexDigest": s.index_digest,
+                "selectionDigest": s.selection_digest,
+            })).collect::<Vec<_>>(),
+        });
+        Some(daimyo_types::file_sets::canonical_json_sha256(&digest_doc).map_err(invalid)?)
+    } else {
+        None
+    };
+
+    Ok(PinnedInputs {
+        file_set_ids,
+        selections,
+        assignment_digest,
+    })
+}
+
+/// Persists admission consumer pins (`file_set_pins`) and pinned input
+/// selection / assignment digest (`task_pinned_inputs`) inside the admission
+/// transaction (§8.6).
+pub async fn persist_pinned_inputs(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    task_id: &daimyo_types::ids::TaskId,
+    pinned: &PinnedInputs,
+) -> Result<(), Problem> {
+    for set_id in &pinned.file_set_ids {
+        daimyo_store::file_sets::pin_consumer(conn, org.as_str(), set_id, task_id.as_str())
+            .await
+            .map_err(|err| *unavailable(err))?;
+    }
+    if let Some(digest) = &pinned.assignment_digest {
+        let selection_json =
+            serde_json::to_value(&pinned.selections).map_err(|err| *unavailable(err))?;
+        daimyo_store::file_sets::upsert_task_pinned_inputs(
+            conn,
+            task_id.as_str(),
+            org.as_str(),
+            digest,
+            &selection_json,
+        )
+        .await
+        .map_err(|err| *unavailable(err))?;
     }
     Ok(())
 }

@@ -747,6 +747,7 @@ pub(super) fn task_doc(view: &TaskView) -> TaskDoc {
         mode: view.mode.clone(),
         command_class: view.command_class.clone(),
         command_image: view.command_image.clone(),
+        assignment_digest: view.assignment_digest.clone(),
     }
 }
 
@@ -819,6 +820,7 @@ mod tests {
             mode: None,
             command_class: None,
             command_image: None,
+            assignment_digest: None,
         };
 
         let without_cost = serde_json::to_value(task_doc(&view)).unwrap();

@@ -410,11 +410,14 @@ async fn seed(store: &Store, user_issuer: &Url, svc_issuer: &Url) {
     let spec: AgentSpec = serde_json::from_value(json!({
         "project": PROJECT,
         "image": "registry.example/designer@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "resources": { "cpu": "1", "memory": "1Gi", "workspace": "1Gi" },
         "operations": [{
             "name": "produce",
+            "deadline": "1h",
             "inputSchema": { "type": "object" },
             "outputSchema": { "type": "object" },
-        }]
+        }],
+        "sessions": { "enabled": true },
     }))
     .unwrap();
     daimyo_store::agents::upsert(
@@ -428,6 +431,40 @@ async fn seed(store: &Store, user_issuer: &Url, svc_issuer: &Url) {
     )
     .await
     .expect("upsert agent");
+    let compiled = json!({
+        "image": "registry.example/designer@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "contract": "v1",
+        "resources": { "cpu": "1", "memory": "1Gi", "workspace": "1Gi" },
+        "operations": [{
+            "name": "produce",
+            "deadline": "1h",
+            "inputSchema": { "type": "object" },
+            "outputSchema": { "type": "object" },
+        }],
+        "grants": [],
+        "sandboxes": [],
+        "calls": [],
+        "config": { "bundle": "designer", "version": 1 },
+        "configContents": {},
+        "sessions": { "enabled": true },
+        "contentHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    daimyo_store::revisions::insert(
+        &mut tx,
+        ORG,
+        AGENT,
+        "r-1",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        &compiled,
+    )
+    .await
+    .expect("insert revision");
+    daimyo_store::revisions::set_ready(&mut tx, ORG, AGENT, "r-1", true, &json!([]))
+        .await
+        .expect("set revision ready");
+    daimyo_store::endpoints::upsert(&mut tx, ORG, AGENT, "stable", "r-1", None, None)
+        .await
+        .expect("upsert endpoint");
     tx.commit().await.expect("commit");
 }
 
@@ -1098,4 +1135,209 @@ async fn concurrent_file_set_creates_with_same_key_produce_one_set() {
     );
     assert_eq!(created_count, 1);
     assert_eq!(replayed_count, 7);
+}
+
+#[tokio::test]
+async fn file_input_file_set_pinning_subset_overlap_and_session_creation_files() {
+    let fx = Fixture::new().await;
+    let cicada = fx.service_token("cicada");
+    let other_svc = fx.service_token("other");
+    let prod_task = fx.seed_running_task(Some(ASSIGNMENT_A)).await;
+    let prod_tok = fx.task_token(&prod_task).await;
+
+    let f1 = fx
+        .upload_artifact(&prod_task, &prod_tok, "a.txt", b"alpha")
+        .await;
+    let f2 = fx
+        .upload_artifact(&prod_task, &prod_tok, "b.txt", b"beta-two")
+        .await;
+    let create_fs = fx
+        .call(json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/file-sets"),
+            &cicada,
+            Some("fs-part3-1"),
+            Some(json!({
+                "assignment": ASSIGNMENT_A,
+                "sourceTask": prod_task.as_str(),
+                "sealDigest": sha256_hex(b"part3"),
+                "source": {
+                    "kind": "files",
+                    "files": [
+                        { "path": "dir/a.txt", "media": "text/plain", "handle": f1["handle"] },
+                        { "path": "dir/b.txt", "media": "text/plain", "handle": f2["handle"] },
+                    ]
+                }
+            })),
+        ))
+        .await;
+    assert_eq!(create_fs.status(), StatusCode::CREATED);
+    let fs_id = json_body(create_fs).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Task admission with full fileSet vs declared subset pins distinct assignmentDigest values.
+    let task_full = fx
+        .call(json_req(
+            "POST",
+            &format!(
+                "/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks"
+            ),
+            &cicada,
+            Some("task-full-1"),
+            Some(json!({
+                "input": {},
+                "assignment": ASSIGNMENT_A,
+                "files": [{
+                    "fileSet": fs_id,
+                    "path": format!("{ASSIGNMENT_A}/design"),
+                }]
+            })),
+        ))
+        .await;
+    assert_eq!(task_full.status(), StatusCode::OK);
+    let full_doc = json_body(task_full).await;
+    let full_task_id = full_doc["id"].as_str().unwrap().to_owned();
+    let full_digest = full_doc["assignmentDigest"]
+        .as_str()
+        .expect("assignmentDigest")
+        .to_owned();
+    assert_eq!(full_digest.len(), 64);
+
+    let task_sub = fx
+        .call(json_req(
+            "POST",
+            &format!(
+                "/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks"
+            ),
+            &cicada,
+            Some("task-sub-1"),
+            Some(json!({
+                "input": {},
+                "assignment": ASSIGNMENT_A,
+                "files": [{
+                    "fileSet": fs_id,
+                    "subset": ["dir/a.txt"],
+                    "path": format!("{ASSIGNMENT_A}/design"),
+                }]
+            })),
+        ))
+        .await;
+    assert_eq!(task_sub.status(), StatusCode::OK);
+    let sub_doc = json_body(task_sub).await;
+    let sub_digest = sub_doc["assignmentDigest"]
+        .as_str()
+        .expect("sub assignmentDigest")
+        .to_owned();
+    assert_ne!(
+        full_digest, sub_digest,
+        "subset must change assignmentDigest"
+    );
+
+    // 2. Overlapping destinations rejected (exact match and nested path).
+    let overlap = fx
+        .call(json_req(
+            "POST",
+            &format!(
+                "/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks"
+            ),
+            &cicada,
+            Some("task-overlap-1"),
+            Some(json!({
+                "input": {},
+                "files": [
+                    { "fileSet": fs_id, "path": format!("{ASSIGNMENT_A}/slot") },
+                    { "fileSet": fs_id, "path": format!("{ASSIGNMENT_A}/slot/nested") },
+                ]
+            })),
+        ))
+        .await;
+    assert_eq!(overlap.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Another service principal cannot attach Cicada's file set.
+    let unauth = fx
+        .call(json_req(
+            "POST",
+            &format!(
+                "/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks"
+            ),
+            &other_svc,
+            Some("task-unauth-1"),
+            Some(json!({
+                "input": {},
+                "files": [{ "fileSet": fs_id, "path": format!("{ASSIGNMENT_A}/design") }]
+            })),
+        ))
+        .await;
+    assert_eq!(unauth.status(), StatusCode::FORBIDDEN);
+
+    // 4. Session creation rejects `files` without an initial `message`, and accepts `files` WITH `message`.
+    let sess_no_msg = fx
+        .call(json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/sessions"),
+            &cicada,
+            Some("sess-no-msg"),
+            Some(json!({
+                "operation": OPERATION,
+                "files": [{ "fileSet": fs_id, "path": format!("{ASSIGNMENT_A}/design") }]
+            })),
+        ))
+        .await;
+    assert_eq!(sess_no_msg.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let sess_with_files = fx
+        .call(json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/sessions"),
+            &cicada,
+            Some("sess-with-files"),
+            Some(json!({
+                "operation": OPERATION,
+                "message": {},
+                "files": [{ "fileSet": fs_id, "path": format!("{ASSIGNMENT_A}/design") }]
+            })),
+        ))
+        .await;
+    assert_eq!(sess_with_files.status(), StatusCode::OK);
+
+    // 5. Release the file set: already-admitted consumer retains its DB pin, while new admissions get 410 Gone.
+    let rel = fx
+        .call(json_req(
+            "DELETE",
+            &format!("/v1/orgs/{ORG}/file-sets/{fs_id}"),
+            &cicada,
+            None,
+            None,
+        ))
+        .await;
+    assert_eq!(rel.status(), StatusCode::NO_CONTENT);
+
+    {
+        let mut tx = fx.store.engine_tx().await.unwrap();
+        assert!(
+            daimyo_store::file_sets::is_pinned_for_task(&mut tx, ORG, &fs_id, &full_task_id)
+                .await
+                .unwrap(),
+            "already-admitted task must stay pinned after release"
+        );
+        tx.commit().await.unwrap();
+    }
+
+    let after_release = fx
+        .call(json_req(
+            "POST",
+            &format!(
+                "/v1/orgs/{ORG}/projects/{PROJECT}/agents/{AGENT}/operations/{OPERATION}/tasks"
+            ),
+            &cicada,
+            Some("task-after-release"),
+            Some(json!({
+                "input": {},
+                "files": [{ "fileSet": fs_id, "path": format!("{ASSIGNMENT_A}/design") }]
+            })),
+        ))
+        .await;
+    assert_eq!(after_release.status(), StatusCode::GONE);
 }

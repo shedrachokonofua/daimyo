@@ -265,7 +265,15 @@ pub(crate) async fn create_command_task(
     let deadline_at = admitted_at + TimeDelta::seconds(effective_secs as i64);
 
     // 6. Validate file inputs against caller read authority.
-    crate::files::check_inputs(&mut tx, deps.as_ref(), principal, &req.org, &req.files).await?;
+    let pinned_inputs = crate::files::check_inputs(
+        &mut tx,
+        deps.as_ref(),
+        principal,
+        &req.org,
+        &req.files,
+        Some(req.assignment.as_str()),
+    )
+    .await?;
 
     // 7. Validate grants directly against org allowlists and reject any model grant (§8.6).
     let org_row = orgs::get(&mut tx, req.org.as_str())
@@ -402,6 +410,7 @@ pub(crate) async fn create_command_task(
     )
     .await
     .map_err(unavailable)?;
+    crate::files::persist_pinned_inputs(&mut tx, &req.org, &task, &pinned_inputs).await?;
 
     let events = TaskEvents::new(&req.org, &req.project, &agent, &task);
     let (state, reason) = next_state(TaskState::Pending, TaskInput::Admit).expect("pending admits");

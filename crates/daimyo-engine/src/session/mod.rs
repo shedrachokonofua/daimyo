@@ -115,6 +115,9 @@ pub struct CreateSession {
     pub max_lifetime: Option<Duration>,
     /// The first turn's input, when the caller sends one with the create.
     pub message: Option<Value>,
+    /// File inputs staged into `/workspace/inputs` for the initial message (§8.6).
+    /// Rejected with `invalid-input` if non-empty without an initial `message`.
+    pub files: Vec<daimyo_types::files::FileInput>,
     /// Grade the first turn's result and iterate on the feedback (§6.4).
     pub outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
     /// Caller-supplied key making the create at-most-once.
@@ -147,6 +150,7 @@ impl Default for CreateSession {
             idle_ttl: None,
             max_lifetime: None,
             message: None,
+            files: Vec::new(),
             outcome: None,
             idempotency_key: String::new(),
             trigger: TriggerKind::Api,
@@ -563,6 +567,10 @@ impl Sessions {
         first: Option<&Value>,
     ) -> Result<(SessionView, Option<TurnView>), Problem> {
         let endpoint = req.endpoint.as_deref().unwrap_or("stable");
+        if !req.files.is_empty() && first.is_none() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("files on session creation require an initial message"));
+        }
         if let Some(raw_key) = req.key.as_deref() {
             validate_session_key(raw_key)
                 .map_err(|msg| Problem::new(ProblemKind::InvalidInput).with_detail(msg))?;
@@ -613,6 +621,7 @@ impl Sessions {
                     &row,
                     &caller,
                     first,
+                    &req.files,
                     &req.idempotency_key,
                     req.trigger,
                     req.outcome.clone(),
@@ -663,6 +672,7 @@ impl Sessions {
                             &existing,
                             &caller,
                             first,
+                            &req.files,
                             &req.idempotency_key,
                             req.trigger,
                             req.outcome.clone(),
@@ -835,6 +845,7 @@ impl Sessions {
                         &row,
                         &caller,
                         first,
+                        &req.files,
                         &req.idempotency_key,
                         req.trigger,
                         req.outcome.clone(),
@@ -960,6 +971,7 @@ impl Sessions {
                 &row,
                 &caller,
                 first,
+                &req.files,
                 &req.idempotency_key,
                 req.trigger,
                 req.outcome.clone(),
@@ -1145,6 +1157,7 @@ impl Sessions {
             idle_ttl: req.idle_ttl,
             max_lifetime: req.max_lifetime,
             message: None,
+            files: Vec::new(),
             outcome: None,
             idempotency_key: req.idempotency_key.clone(),
             trigger: req.trigger,
@@ -1320,6 +1333,7 @@ impl Sessions {
         row: &sessions::SessionRow,
         caller: &daimyo_authz::AuthzContext,
         first: Option<&Value>,
+        files: &[daimyo_types::files::FileInput],
         key: &str,
         trigger: TriggerKind,
         outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
@@ -1328,19 +1342,8 @@ impl Sessions {
             return Ok(None);
         };
         authorize_session(&self.deps, principal, Action::SessionUse, row, caller).await?;
-        // A session's first turn carries no file inputs: they arrive with
-        // the messages sent to the session (§11c.2).
         queue_turn(
-            &self.deps,
-            conn,
-            principal,
-            row,
-            input,
-            false,
-            key,
-            trigger,
-            &[],
-            outcome,
+            &self.deps, conn, principal, row, input, false, key, trigger, files, outcome,
         )
         .await
         .map(Some)
@@ -2641,9 +2644,11 @@ async fn queue_turn_inner(
     }
     sessions::touch(conn, &session).await.map_err(unavailable)?;
 
-    // The turn's inputs are checked here, exactly as a task's are at
-    // admission: an unreadable or missing object queues no turn (§11c.2).
-    crate::files::check_inputs(conn, deps, principal, &org, files).await?;
+    // The turn's inputs are checked and pinned here, exactly as a task's are at
+    // admission: an unreadable, released, overlapping, or missing input queues
+    // no turn (§11c.2, §8.6).
+    let pinned_inputs =
+        crate::files::check_inputs(conn, deps, principal, &org, files, assignment).await?;
 
     let deadline = row.expires_at;
     let task = TaskId::generate();
@@ -2786,6 +2791,7 @@ async fn queue_turn_inner(
         .await
         .map_err(unavailable)?;
     }
+    crate::files::persist_pinned_inputs(conn, &org, &task, &pinned_inputs).await?;
     if let Some((swarm_id, reserved_usd)) = swarm_reservation {
         tasks::set_swarm_turn(conn, &task, &swarm_id, reserved_usd, swarm_hop)
             .await
@@ -2824,8 +2830,10 @@ async fn queue_turn_inner(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| not_found(&session))?;
-    let view =
+    let mut view =
         TaskView::from_row(&admission::load_row(conn, &task).await?).map_err(row_unreadable)?;
+    view.assignment = assignment.map(str::to_owned);
+    view.assignment_digest = pinned_inputs.assignment_digest;
     Ok(TurnView {
         session: SessionView::from_row(&current)?,
         task: view,
@@ -3769,6 +3777,9 @@ fn session_request_hash(req: &CreateSession, endpoint: &str, first: Option<&Valu
     });
     if !req.memory.is_empty() {
         shape["memory"] = json!(&req.memory);
+    }
+    if !req.files.is_empty() {
+        shape["files"] = json!(&req.files);
     }
     if let Some(expected) = &req.expected_revision {
         shape["expectedRevision"] = json!(expected.as_str());

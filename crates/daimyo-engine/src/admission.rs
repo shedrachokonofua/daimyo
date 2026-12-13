@@ -419,12 +419,18 @@ impl Admission {
             }
         }
 
-        // 3c. File inputs (§11c.2): at most 32 entries, each naming one
-        // readable object or prefix and a path that cannot escape
-        // /workspace/inputs. A key the caller may not read, or that does not
-        // exist, fails admission here and starts no pod.
-        crate::files::check_inputs(&mut tx, self.deps.as_ref(), principal, &req.org, &req.files)
-            .await?;
+        // 3c. File inputs (§11c.2, §8.6): at most 32 entries, each naming one
+        // readable object, prefix, or retained file set and a path that cannot
+        // escape /workspace/inputs, with no overlapping destinations.
+        let pinned_inputs = crate::files::check_inputs(
+            &mut tx,
+            self.deps.as_ref(),
+            principal,
+            &req.org,
+            &req.files,
+            req.assignment.as_deref(),
+        )
+        .await?;
 
         // The requested deadline is input too: positive and at most the §17
         // maximum. The operation's deadline may still shorten it.
@@ -686,6 +692,7 @@ impl Admission {
             .await
             .map_err(unavailable)?;
         }
+        crate::files::persist_pinned_inputs(&mut tx, &req.org, &task, &pinned_inputs).await?;
         crate::memory::record_attachments(
             &mut tx,
             &req.org,
@@ -2647,6 +2654,13 @@ async fn view_of_without_cost(
             view.command_class = Some(spec.class);
             view.command_image = Some(spec.image);
         }
+    }
+    if let Some(pinned) =
+        daimyo_store::file_sets::get_task_pinned_inputs(conn, &row.org_id, &row.id)
+            .await
+            .map_err(unavailable)?
+    {
+        view.assignment_digest = Some(pinned.assignment_digest);
     }
     if row.state.is_terminal()
         && row.outcome.is_some()
