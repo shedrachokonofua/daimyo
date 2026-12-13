@@ -333,17 +333,19 @@ pub async fn revoke_task_grants(
     else {
         return crate::problem_response(not_found("task", task));
     };
-    let req: crate::dto::RevokeGrantsRequest = if body.0.is_empty() {
-        Default::default()
-    } else {
-        match serde_json::from_slice(&body.0) {
-            Ok(req) => req,
-            Err(error) => {
-                return crate::problem_response(
-                    Problem::new(ProblemKind::InvalidInput)
-                        .with_detail(format!("invalid revoke-grants request: {error}")),
-                );
-            }
+    if body.0.is_empty() {
+        return crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail("revoke-grants requires a JSON body with epoch and effectiveDigest"),
+        );
+    }
+    let req: crate::dto::RevokeGrantsRequest = match serde_json::from_slice(&body.0) {
+        Ok(req) => req,
+        Err(error) => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail(format!("invalid revoke-grants request: {error}")),
+            );
         }
     };
     let request_id = crate::request_id(&headers);
@@ -353,8 +355,8 @@ pub async fn revoke_task_grants(
             &principal,
             &task,
             &daimyo_engine::RevokeGrants {
-                epoch: req.epoch,
-                effective_digest: req.effective_digest,
+                epoch: Some(req.epoch),
+                effective_digest: Some(req.effective_digest),
             },
             Some(request_id.as_str()),
         )

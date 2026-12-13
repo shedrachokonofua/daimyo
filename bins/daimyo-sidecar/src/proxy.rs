@@ -480,11 +480,20 @@ pub async fn forward(
     if let crate::config::PathRule::Git {
         refs,
         expected_old_sha,
+        fast_forward_only,
         ..
     } = &route.rule
         && method == http::Method::POST
         && is_git_receive_pack_target(target)
     {
+        if *fast_forward_only {
+            tracing::warn!(%target, "refused git push: fastForwardOnly cannot be enforced by proxy");
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "git fastForwardOnly cannot be enforced without ancestry verification",
+            );
+        }
         let guard = GitWriteGuard::enter(&clients.in_flight_git_writes);
         if refs.is_some() || expected_old_sha.is_some() {
             return forward_scoped_git_receive_pack(

@@ -149,6 +149,15 @@ pub struct BudgetView {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Reads the effective background-job budget ceiling in USD for `session`,
+/// sourcing from its backing `session-bg:<id>` `Budget` resource when present.
+pub async fn background_session_budget(
+    deps: &EngineDeps,
+    session: &daimyo_types::ids::SessionId,
+) -> Result<Option<f64>, String> {
+    crate::completion::background_session_budget(deps, session).await
+}
+
 /// Read view of `GET /v1/orgs/{org}/budgets/{id}/mutations/{key_digest}` (§8.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1194,7 +1203,7 @@ impl Budgets {
 ///   `provider_state == "synced"`.
 /// - Effective reservation cap = `min(requested_cap, min(remaining across chain))`.
 /// - Fails with `402 BudgetExceeded` if any ancestor is disabled or exhausted.
-pub(crate) async fn reserve_for_task(
+pub async fn reserve_for_task(
     conn: &mut PgConnection,
     org: &OrgName,
     budget_id: &str,

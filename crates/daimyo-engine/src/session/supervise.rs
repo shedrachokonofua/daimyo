@@ -1970,6 +1970,9 @@ impl Guard {
             .replace_grants(&handle, &set.file)
             .await
             .map_err(|e| format!("installing per-turn budget grants failed: {e}"))?;
+        if let Ok(mut conn) = self.deps.store.engine_conn().await {
+            let _ = daimyo_store::grant_state::bump_session_grant_epoch(&mut conn, &session).await;
+        }
         Ok(())
     }
 
@@ -2907,13 +2910,60 @@ impl Guard {
             return Ok(BudgetGate::Open);
         }
         let session = self.session()?;
+        let reading =
+            crate::completion::refresh_background_session_spend(&self.deps, &session).await;
+        // Gate directly on the session's `session-bg:<id>` Budget resource when
+        // present (0.2 #9, review 4.1 & 5.2).
+        let org = self.org()?;
+        let bg_budget = {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Ok(Some((_, _, Some(bg_id)))) =
+                daimyo_store::budgets::get_session_accounting(&mut conn, &session).await
+            {
+                daimyo_store::budgets::get(&mut conn, org.as_str(), &bg_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                None
+            }
+        };
+        if let Some(bg) = bg_budget {
+            if !bg.enabled {
+                return Ok(BudgetGate::Spent);
+            }
+            let effective_limit =
+                daimyo_types::budget::microusd_to_usd_f64(bg.limit_microusd.max(0));
+            return match reading {
+                Ok(spent) => {
+                    let spent_micro =
+                        daimyo_types::budget::usd_f64_to_microusd(spent.max(0.0)).unwrap_or(0);
+                    let effective_spent = bg
+                        .settled_microusd
+                        .max(bg.provider_spend_microusd)
+                        .max(spent_micro);
+                    if effective_spent < bg.limit_microusd {
+                        Ok(BudgetGate::Open)
+                    } else {
+                        Ok(BudgetGate::Spent)
+                    }
+                }
+                Err(error) => Ok(budget_gate(
+                    Err(error),
+                    effective_limit,
+                    Utc::now() - admitted,
+                )),
+            };
+        }
         let Some(budget) =
             crate::completion::background_session_budget(&self.deps, &session).await?
         else {
             return Ok(BudgetGate::Open);
         };
-        let reading =
-            crate::completion::refresh_background_session_spend(&self.deps, &session).await;
         Ok(budget_gate(reading, budget, Utc::now() - admitted))
     }
 
@@ -3992,14 +4042,17 @@ impl Guard {
             {
                 cap = Some(reserved);
             } else if let Ok(Some(swarm)) = daimyo_store::swarms::get(&mut conn, &swarm_id).await {
+                let settled = crate::swarm::swarm_settled_spend_usd(&mut conn, &swarm)
+                    .await
+                    .unwrap_or(swarm.settled_spend_usd);
                 let member_cap = cap.or(swarm.member_turn_budget_usd);
                 cap = match (member_cap, swarm.budget_usd) {
                     (Some(m), Some(total)) => {
-                        let rem = (total - swarm.settled_spend_usd).max(0.0);
+                        let rem = (total - settled).max(0.0);
                         Some(m.min(rem))
                     }
                     (Some(m), None) => Some(m),
-                    (None, Some(total)) => Some((total - swarm.settled_spend_usd).max(0.0)),
+                    (None, Some(total)) => Some((total - settled).max(0.0)),
                     (None, None) => None,
                 };
             }
@@ -4202,9 +4255,11 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|e| e.to_string())?;
-        sessions::set_grants_expires_at(&mut tx, &self.session()?, Some(expires))
+        let sess_id = self.session()?;
+        sessions::set_grants_expires_at(&mut tx, &sess_id, Some(expires))
             .await
             .map_err(|e| e.to_string())?;
+        let _ = daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &sess_id).await;
         tx.commit().await.map_err(|e| e.to_string())?;
         self.row.grants_expires_at = Some(expires);
         Ok(())

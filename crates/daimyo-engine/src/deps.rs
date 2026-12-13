@@ -138,6 +138,15 @@ impl EngineDeps {
                 .replace_grants(handle, &file)
                 .await
                 .map_err(|e| e.to_string())?;
+            match &context.workload {
+                daimyo_types::workload::Workload::Task(id) => {
+                    let _ = daimyo_store::grant_state::bump_task_grant_epoch(&mut conn, id).await;
+                }
+                daimyo_types::workload::Workload::Session(id) => {
+                    let _ =
+                        daimyo_store::grant_state::bump_session_grant_epoch(&mut conn, id).await;
+                }
+            }
         }
         Ok(())
     }

@@ -1153,23 +1153,32 @@ pub(super) async fn add_swarm_spend(
     if !usd.is_finite() || usd <= 0.0 {
         return Ok(());
     }
-    swarms::add_settled_spend(conn, swarm_id, usd)
-        .await
-        .map_err(|err| err.to_string())?;
     if let Some(swarm_row) = swarms::get(conn, swarm_id)
         .await
         .map_err(|err| err.to_string())?
-        && let Ok(delta_micro) = daimyo_types::budget::usd_decimal_to_microusd(delta)
-        && delta_micro > 0
     {
-        let swarm_budget_id = format!("swarm:{swarm_id}");
-        crate::budgets::record_direct_spend_in_tx(
-            conn,
-            &swarm_row.org_id,
-            &swarm_budget_id,
-            delta_micro,
-        )
-        .await?;
+        // Single ledger (review 5.1): budget-backed swarms record settled spend
+        // exclusively onto their backing `Budget` resource; pre-migration swarms
+        // with no backing `Budget` keep using `swarms.settled_spend_usd`.
+        if let Ok(Some((Some(budget_id), _))) =
+            daimyo_store::budgets::get_swarm_accounting(conn, swarm_id).await
+        {
+            if let Ok(delta_micro) = daimyo_types::budget::usd_decimal_to_microusd(delta)
+                && delta_micro > 0
+            {
+                crate::budgets::record_direct_spend_in_tx(
+                    conn,
+                    &swarm_row.org_id,
+                    &budget_id,
+                    delta_micro,
+                )
+                .await?;
+            }
+        } else {
+            swarms::add_settled_spend(conn, swarm_id, usd)
+                .await
+                .map_err(|err| err.to_string())?;
+        }
     }
     Ok(())
 }

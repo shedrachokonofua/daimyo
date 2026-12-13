@@ -907,9 +907,16 @@ impl Admission {
             .ok_or_else(|| {
                 Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
             })?;
-        if let Some(expected_epoch) = req.epoch
-            && expected_epoch != current.grant_epoch
-        {
+        let Some(expected_epoch) = req.epoch else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("epoch is required on revoke-grants"));
+        };
+        let Some(expected_digest) = req.effective_digest.as_deref().filter(|d| !d.is_empty())
+        else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("effectiveDigest is required on revoke-grants"));
+        };
+        if expected_epoch != current.grant_epoch {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!(
                     "grant epoch mismatch: expected {expected_epoch}, current {}",
@@ -917,9 +924,7 @@ impl Admission {
                 ))
                 .with_extra("code", json!("grant_epoch_mismatch")));
         }
-        if let Some(expected_digest) = req.effective_digest.as_deref()
-            && current.effective_grant_digest.as_deref() != Some(expected_digest)
-        {
+        if current.effective_grant_digest.as_deref() != Some(expected_digest) {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail("effective grant digest mismatch")
                 .with_extra("code", json!("grant_digest_mismatch")));

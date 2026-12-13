@@ -855,12 +855,15 @@ impl Swarms {
             .iter()
             .map(item_view_of)
             .collect::<Result<Vec<_>, _>>()?;
+        let settled_spend_usd = swarm_settled_spend_usd(&mut conn, &row)
+            .await
+            .unwrap_or(row.settled_spend_usd);
         Ok(SwarmStepSnapshotInfo {
             state: row.state,
             quiescent,
             owner_messages,
             items,
-            settled_spend_usd: row.settled_spend_usd,
+            settled_spend_usd,
         })
     }
 
@@ -2321,13 +2324,9 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &tasks::TaskRow, se
     let Ok(Some(swarm)) = swarms::lock(&mut tx, &swarm_id).await else {
         return;
     };
-    if settled_usd > 0.0
-        && let Err(err) = swarms::add_settled_spend(&mut tx, &swarm_id, settled_usd).await
-    {
-        warn!(swarm = %swarm_id, error = %err, "failed to add swarm settled spend");
-    }
-    // Settle reservation legs and roll settled spend onto the swarm's backing
-    // `Budget` resource (and any parent intent budget).
+    // Single ledger (review 5.1): budget-backed swarms settle exclusively onto
+    // their backing `Budget` resource (and any parent intent budget); pre-migration
+    // swarms with no backing `Budget` keep updating `swarms.settled_spend_usd`.
     if let Ok(org) = swarm.org()
         && let Ok(Some((Some(budget_id), label))) =
             daimyo_store::budgets::get_swarm_accounting(&mut tx, &swarm_id).await
@@ -2349,6 +2348,10 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &tasks::TaskRow, se
         {
             warn!(swarm = %swarm_id, error = ?err, "failed to settle swarm turn onto backing budget");
         }
+    } else if settled_usd > 0.0
+        && let Err(err) = swarms::add_settled_spend(&mut tx, &swarm_id, settled_usd).await
+    {
+        warn!(swarm = %swarm_id, error = %err, "failed to add swarm settled spend");
     }
 
     // External member auto-post to `replyTo` (default `"owner"`).
@@ -2491,6 +2494,9 @@ async fn maybe_emit_idle(conn: &mut PgConnection, swarm: &swarms::SwarmRow) -> R
     }
     let org = swarm.org().map_err(row_unreadable)?;
     let project = swarm.project_name().map_err(row_unreadable)?;
+    let settled_spend_usd = swarm_settled_spend_usd(conn, swarm)
+        .await
+        .unwrap_or(swarm.settled_spend_usd);
     swarms::append_event(
         conn,
         &id,
@@ -2501,7 +2507,7 @@ async fn maybe_emit_idle(conn: &mut PgConnection, swarm: &swarms::SwarmRow) -> R
         SwarmAuthorKind::Engine,
         "engine",
         json!({
-            "settledSpendUsd": swarm.settled_spend_usd,
+            "settledSpendUsd": settled_spend_usd,
         }),
         true,
     )
@@ -2975,6 +2981,28 @@ async fn lock_swarm(conn: &mut PgConnection, id: &SwarmId) -> Result<swarms::Swa
         .ok_or_else(|| not_found_swarm(id))
 }
 
+/// Reads the swarm's settled spend from its single authoritative ledger (5.1):
+/// the backing `Budget` resource when budget-backed, or legacy
+/// `swarms.settled_spend_usd` for pre-migration swarms with no backing Budget.
+pub(crate) async fn swarm_settled_spend_usd(
+    conn: &mut PgConnection,
+    row: &swarms::SwarmRow,
+) -> Result<f64, String> {
+    let id = row.swarm_id().map_err(|e| e.to_string())?;
+    if let Some((Some(budget_id), _)) = daimyo_store::budgets::get_swarm_accounting(conn, &id)
+        .await
+        .map_err(|e| e.to_string())?
+        && let Some(b) = daimyo_store::budgets::get(conn, &row.org_id, &budget_id)
+            .await
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(daimyo_types::budget::microusd_to_usd_f64(
+            b.settled_microusd.max(b.provider_spend_microusd).max(0),
+        ));
+    }
+    Ok(row.settled_spend_usd)
+}
+
 async fn load_swarm_view(
     conn: &mut PgConnection,
     row: &swarms::SwarmRow,
@@ -3012,6 +3040,9 @@ async fn load_swarm_view(
                 .map_err(unavailable)?,
         ),
     };
+    let settled_spend_usd = swarm_settled_spend_usd(conn, row)
+        .await
+        .unwrap_or(row.settled_spend_usd);
     let members = swarms::list_members(conn, &id)
         .await
         .map_err(unavailable)?
@@ -3028,7 +3059,7 @@ async fn load_swarm_view(
         expires_at: row.expires_at,
         budget_usd: row.budget_usd,
         member_turn_budget_usd: row.member_turn_budget_usd,
-        settled_spend_usd: row.settled_spend_usd,
+        settled_spend_usd,
         reserved_spend_usd: reserved,
         max_hops: u32::try_from(row.max_hops).unwrap_or(DEFAULT_SWARM_MAX_HOPS),
         max_members: u32::try_from(row.max_members).unwrap_or(DEFAULT_SWARM_MAX_MEMBERS),

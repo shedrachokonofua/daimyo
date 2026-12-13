@@ -110,6 +110,46 @@ pub async fn set_session_grants(
     Ok(())
 }
 
+/// Increments a task's `grant_epoch` after a live grant rotation/renewal (§8.6).
+/// No-op if the task's grants have already been revoked.
+pub async fn bump_task_grant_epoch(
+    conn: &mut PgConnection,
+    task_id: &TaskId,
+) -> Result<Option<i64>> {
+    let epoch = sqlx::query_scalar::<_, i64>(
+        r#"
+        UPDATE tasks
+        SET grant_epoch = grant_epoch + 1
+        WHERE id = $1 AND grant_revoked_epoch IS NULL
+        RETURNING grant_epoch
+        "#,
+    )
+    .bind(task_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(epoch)
+}
+
+/// Increments a session's `grant_epoch` after a live grant rotation/renewal (§8.6).
+/// No-op if the session's grants have already been revoked.
+pub async fn bump_session_grant_epoch(
+    conn: &mut PgConnection,
+    session_id: &SessionId,
+) -> Result<Option<i64>> {
+    let epoch = sqlx::query_scalar::<_, i64>(
+        r#"
+        UPDATE sessions
+        SET grant_epoch = grant_epoch + 1
+        WHERE id = $1 AND grant_revoked_epoch IS NULL
+        RETURNING grant_epoch
+        "#,
+    )
+    .bind(session_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(epoch)
+}
+
 /// Reads the grant state of a task.
 pub async fn get_task(
     conn: &mut PgConnection,

@@ -831,12 +831,18 @@ impl GitGrant {
                         .to_owned(),
                 );
             }
-            let mut seen = std::collections::BTreeSet::new();
+            let mut parsed: Vec<(&str, crate::git_pattern::RefPattern)> =
+                Vec::with_capacity(refs.len());
             for raw in refs {
-                crate::git_pattern::RefPattern::parse(raw)?;
-                if !seen.insert(raw.as_str()) {
-                    return Err(format!("duplicate git ref entry {raw:?}"));
+                let pat = crate::git_pattern::RefPattern::parse(raw)?;
+                for (prev_raw, prev_pat) in &parsed {
+                    if pat.overlaps(prev_pat) {
+                        return Err(format!(
+                            "ambiguous overlapping git ref entries {prev_raw:?} and {raw:?}"
+                        ));
+                    }
                 }
+                parsed.push((raw.as_str(), pat));
             }
         }
         if let Some(sha) = &self.expected_old_sha {
@@ -859,12 +865,10 @@ impl GitGrant {
             }
         }
         if self.fast_forward_only {
-            if self.access != GitAccess::Write {
-                return Err("git grant fastForwardOnly requires write access".to_owned());
-            }
-            if self.refs.is_none() {
-                return Err("git grant fastForwardOnly requires scoped refs".to_owned());
-            }
+            return Err(
+                "git grant fastForwardOnly=true is declined: commit ancestry cannot be enforced by the Git HTTP proxy without provider-side enforcement"
+                    .to_owned(),
+            );
         }
         Ok(repo_pattern)
     }

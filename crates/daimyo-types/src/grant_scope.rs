@@ -592,4 +592,65 @@ mod tests {
             effective_grant_digest(&[b, a])
         );
     }
+
+    #[test]
+    fn git_grant_rejects_overlapping_refs_and_declines_fast_forward_only() {
+        // Overlapping prefix + literal MUST be rejected as ambiguous (§8.6, 4.3).
+        let overlap_literal = GitGrant {
+            repo: "seven30/routefit".to_owned(),
+            access: GitAccess::Write,
+            refs: Some(vec![
+                "refs/heads/a/*".to_owned(),
+                "refs/heads/a/b".to_owned(),
+            ]),
+            expected_old_sha: None,
+            fast_forward_only: false,
+        };
+        assert!(
+            overlap_literal.validate().is_err(),
+            "overlapping prefix + literal refs must be rejected"
+        );
+
+        // Overlapping nested prefixes MUST be rejected.
+        let overlap_prefix = GitGrant {
+            repo: "seven30/routefit".to_owned(),
+            access: GitAccess::Write,
+            refs: Some(vec![
+                "refs/heads/a/*".to_owned(),
+                "refs/heads/a/b/*".to_owned(),
+            ]),
+            expected_old_sha: None,
+            fast_forward_only: false,
+        };
+        assert!(
+            overlap_prefix.validate().is_err(),
+            "overlapping nested prefix refs must be rejected"
+        );
+
+        // Disjoint refs still pass.
+        let disjoint = GitGrant {
+            repo: "seven30/routefit".to_owned(),
+            access: GitAccess::Write,
+            refs: Some(vec![
+                "refs/heads/a/*".to_owned(),
+                "refs/heads/b/*".to_owned(),
+            ]),
+            expected_old_sha: None,
+            fast_forward_only: false,
+        };
+        assert!(disjoint.validate().is_ok());
+
+        // fastForwardOnly=true MUST be declined when ancestry cannot be enforced (§8.6, 4.3).
+        let ff = GitGrant {
+            repo: "seven30/routefit".to_owned(),
+            access: GitAccess::Write,
+            refs: Some(vec!["refs/heads/cicada/a".to_owned()]),
+            expected_old_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+            fast_forward_only: true,
+        };
+        assert!(
+            ff.validate().is_err(),
+            "fastForwardOnly=true must be declined without ancestry verification"
+        );
+    }
 }

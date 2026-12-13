@@ -1702,3 +1702,310 @@ async fn disable_budget_fences_live_shared_users_on_self_and_descendants() {
         );
     }
 }
+
+/// M1 concurrency test (Review §3): 12 concurrent `Sessions::send` turns across
+/// 12 distinct sessions sharing ONE parent budget (limit = $2.00, each turn
+/// reserves $1.00). `Sessions::send` does NOT hold `tasks::lock_admission`, so
+/// ONLY `daimyo-store/src/budgets.rs::lock_sorted` (`SELECT ... FOR UPDATE`)
+/// prevents over-admission! Removing `FOR UPDATE` MUST fail this test.
+#[tokio::test]
+async fn concurrent_session_turns_across_sessions_enforce_shared_budget_limit() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let sessions = Arc::new(daimyo_engine::session::Sessions::new(h.deps.clone()));
+    let p = h.principal();
+
+    b.create(
+        &p,
+        &CreateBudget {
+            org: h.org.clone(),
+            id: Some("b-m1-shared".to_owned()),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: 2_000_000, // Exactly 2 turns at $1.00 each
+            enabled: true,
+            idempotency_key: Some("c-m1-shared".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Create 12 distinct sessions bound to `b-m1-shared`.
+    let mut sess_ids = Vec::new();
+    for i in 0..12 {
+        let s = sessions
+            .create(
+                &p,
+                &daimyo_engine::session::CreateSession {
+                    org: h.org.clone(),
+                    project: h.project.clone(),
+                    agent: AgentName::new(AGENT).unwrap(),
+                    operation: OperationName::new("say").unwrap(),
+                    endpoint: None,
+                    idle_ttl: None,
+                    max_lifetime: None,
+                    message: None,
+                    outcome: None,
+                    idempotency_key: format!("m1-sess-{i}"),
+                    trigger: TriggerKind::Api,
+                    memory: Vec::new(),
+                    key: None,
+                    on_closed: Default::default(),
+                    expected_revision: None,
+                    grant_scope: None,
+                    accounting: Some(AccountingBinding {
+                        budget_id: "b-m1-shared".to_owned(),
+                        budget_org: None,
+                        label: Some(format!("s-{i}")),
+                        operation: None,
+                    }),
+                },
+            )
+            .await
+            .expect("session created");
+        sess_ids.push(s.id);
+    }
+    // Put all 12 sessions into `hot` state so `Sessions::send` skips the
+    // cold-session `warm()` per-org lock — ONLY `budgets::lock_sorted`'s
+    // `SELECT ... FOR UPDATE` serializes the concurrent reservations!
+    {
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        sqlx::query("UPDATE sessions SET state = 'hot' WHERE org_id = $1")
+            .bind(ORG)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+
+    // Fire 12 concurrent turns behind a barrier so they hit `reserve_for_task` together.
+    let barrier = Arc::new(tokio::sync::Barrier::new(12));
+    let mut handles = Vec::new();
+    for (i, sid) in sess_ids.into_iter().enumerate() {
+        let sessions = Arc::clone(&sessions);
+        let barrier = Arc::clone(&barrier);
+        let p = p.clone();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            sessions
+                .send(
+                    &p,
+                    &sid,
+                    &daimyo_engine::session::SendMessage {
+                        input: json!({"n": i}),
+                        idempotency_key: format!("m1-turn-{i}"),
+                        ..Default::default()
+                    },
+                )
+                .await
+        }));
+    }
+
+    let mut admitted = 0usize;
+    let mut budget_exceeded = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(_) => admitted += 1,
+            Err(err) if err.kind == ProblemKind::BudgetExceeded => budget_exceeded += 1,
+            Err(other) => panic!("unexpected error on concurrent turn send: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        admitted, 2,
+        "shared $2.00 budget with $1.00/turn cap must admit exactly 2 of 12 concurrent session turns (admitted={admitted}, exceeded={budget_exceeded})"
+    );
+    assert_eq!(budget_exceeded, 10);
+
+    // Part 2 (deterministic M1 lock check): open 8 concurrent Postgres
+    // transactions simultaneously behind a barrier (no audit/org lock in front)
+    // and race `budgets::reserve_for_task` on one fresh $2.00 budget ($1.00/task).
+    // Without `SELECT ... FOR UPDATE` in `lock_sorted`, all 8 transactions read
+    // reserved=0 and over-admit > 2 tasks!
+    b.create(
+        &p,
+        &CreateBudget {
+            org: h.org.clone(),
+            id: Some("b-m1-tx-race".to_owned()),
+            parent_id: None,
+            period: BudgetPeriod::Lifetime,
+            limit_microusd: 2_000_000,
+            enabled: true,
+            idempotency_key: Some("c-m1-tx-race".to_owned()),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Pre-insert 8 task rows so FK constraints on `budget_reservation_legs` hold.
+    let mut task_ids = Vec::new();
+    for _ in 0..8 {
+        let tid = daimyo_types::ids::TaskId::generate();
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        daimyo_store::tasks::insert(
+            &mut conn,
+            &daimyo_store::tasks::NewTask {
+                id: tid.clone(),
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new(AGENT).unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
+                state: TaskState::Pending,
+                input: json!({}),
+                trigger: json!({"kind": "api", "by": "user:m1"}),
+                principal: p.sub(),
+                act: None,
+                deadline: chrono::Utc::now() + chrono::Duration::minutes(10),
+                session_id: None,
+                files: json!([]),
+                outcome: None,
+                endpoint: None,
+                config_version: 1,
+                fingerprint: None,
+                turn: None,
+                parent_turn: None,
+                background_call: false,
+                model: None,
+                reasoning_effort: None,
+            },
+        )
+        .await
+        .unwrap();
+        task_ids.push(tid);
+    }
+
+    let tx_barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut tx_handles = Vec::new();
+    for tid in task_ids {
+        let store = h.deps.store.clone();
+        let org = h.org.clone();
+        let barrier = Arc::clone(&tx_barrier);
+        tx_handles.push(tokio::spawn(async move {
+            let mut tx = store.engine_tx().await.unwrap();
+            barrier.wait().await;
+            let res = daimyo_engine::budgets::reserve_for_task(
+                &mut tx,
+                &org,
+                "b-m1-tx-race",
+                &tid,
+                Some(1_000_000),
+            )
+            .await;
+            if res.is_ok() {
+                tx.commit().await.unwrap();
+            }
+            res
+        }));
+    }
+
+    let mut tx_admitted = 0usize;
+    let mut tx_exceeded = 0usize;
+    for handle in tx_handles {
+        match handle.await.unwrap() {
+            Ok(_) => tx_admitted += 1,
+            Err(err) if err.kind == ProblemKind::BudgetExceeded => tx_exceeded += 1,
+            Err(other) => panic!("unexpected reserve error: {other:?}"),
+        }
+    }
+    assert_eq!(
+        tx_admitted, 2,
+        "M1: lock_sorted FOR UPDATE must serialize concurrent reservations so at most 2 of 8 succeed (admitted={tx_admitted}, exceeded={tx_exceeded})"
+    );
+    assert_eq!(tx_exceeded, 6);
+}
+
+/// 4.1 + 5.2: background-session ceiling MUST actually be gated by the
+/// `session-bg:<id>` Budget resource (disabling blocks it, funding raises it),
+/// not just a write-only mirror of the static revision JSON.
+#[tokio::test]
+async fn background_session_ceiling_is_enforced_by_session_bg_budget() {
+    let h = BudgetHarness::new(0).await;
+    let b = Budgets::new(h.deps.clone());
+    let sessions = daimyo_engine::session::Sessions::new(h.deps.clone());
+    let p = h.principal();
+
+    // Enable backgroundJobs with budgetUsd = 5.0 on the agent's compiled revision.
+    {
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        sqlx::query(
+            "UPDATE revisions \
+             SET compiled = jsonb_set(compiled, '{configContents}', '{\"harness\":{\"backgroundJobs\":{\"enabled\":true,\"budgetUsd\":5.0}}}'::jsonb) \
+             WHERE org_id = $1 AND agent = $2 AND id = 'r-1'",
+        )
+        .bind(ORG)
+        .bind(AGENT)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    let sess = sessions
+        .create(
+            &p,
+            &daimyo_engine::session::CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: AgentName::new(AGENT).unwrap(),
+                operation: OperationName::new("say").unwrap(),
+                endpoint: None,
+                idle_ttl: None,
+                max_lifetime: None,
+                message: None,
+                outcome: None,
+                idempotency_key: "bg-budget-sess-1".to_owned(),
+                trigger: TriggerKind::Api,
+                memory: Vec::new(),
+                key: None,
+                on_closed: Default::default(),
+                expected_revision: None,
+                grant_scope: None,
+                accounting: None,
+            },
+        )
+        .await
+        .expect("bg session created");
+
+    let bg_budget_id = format!("session-bg:{}", sess.id);
+    let bg_view = b
+        .get(&p, &h.org, &bg_budget_id)
+        .await
+        .expect("session-bg budget created");
+    assert_eq!(bg_view.limit_microusd, "5000000");
+
+    // 1. Disabling `session-bg:<id>` MUST reduce effective background budget to 0.0.
+    b.disable(&p, &h.org, &bg_budget_id)
+        .await
+        .expect("disable session-bg");
+    let disabled_cap = daimyo_engine::budgets::background_session_budget(&h.deps, &sess.id)
+        .await
+        .expect("read bg cap");
+    assert_eq!(
+        disabled_cap,
+        Some(0.0),
+        "disabling session-bg:<id> must zero the enforced background ceiling"
+    );
+
+    // 2. Re-enabling and funding `session-bg:<id>` to $8.00 MUST dynamically raise the live ceiling!
+    b.fund(
+        &p,
+        &h.org,
+        &bg_budget_id,
+        &FundBudget {
+            limit_microusd: Some(8_000_000),
+            add_microusd: None,
+            if_match: None,
+            idempotency_key: Some("fund-bg-8".into()),
+            enabled: Some(true),
+        },
+    )
+    .await
+    .expect("fund session-bg");
+    let raised_cap = daimyo_engine::budgets::background_session_budget(&h.deps, &sess.id)
+        .await
+        .expect("read raised bg cap");
+    assert_eq!(
+        raised_cap,
+        Some(8.0),
+        "funding session-bg:<id> must dynamically raise the enforced background ceiling"
+    );
+}

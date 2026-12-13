@@ -163,6 +163,11 @@ impl RefPattern {
             (Self::Prefix(_), Self::Literal(_)) => false,
         }
     }
+
+    /// Whether `self` and `other` can match any common ref (§8.6 ambiguity check).
+    pub fn overlaps(&self, other: &RefPattern) -> bool {
+        self.within(other) || other.within(self)
+    }
 }
 
 fn valid_ref_segments(rest: &str) -> bool {

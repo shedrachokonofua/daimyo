@@ -676,15 +676,13 @@ pub struct CreateTaskRequest {
 }
 
 /// Request body of `POST /v1/{tasks|sessions}/{id}:revoke-grants` (§8.6).
-#[derive(Clone, Debug, Default, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RevokeGrantsRequest {
-    /// Expected grant epoch; returns 409 on mismatch.
-    #[serde(default)]
-    pub epoch: Option<i64>,
-    /// Expected effective grant digest; returns 409 on mismatch.
-    #[serde(default)]
-    pub effective_digest: Option<String>,
+    /// Expected grant epoch; required and returns 409 on mismatch.
+    pub epoch: i64,
+    /// Expected effective grant digest; required and returns 409 on mismatch.
+    pub effective_digest: String,
 }
 
 /// Durable grant revocation and drain state of a workload (§8.6).

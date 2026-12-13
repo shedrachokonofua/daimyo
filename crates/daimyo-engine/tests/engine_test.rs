@@ -6915,6 +6915,18 @@ async fn task_expected_revision_grant_scope_and_revoke_grants() {
     assert_eq!(gs.state, daimyo_store::grant_state::GrantDrainState::Active);
     assert_eq!(gs.epoch, 1);
 
+    // 4b. Empty/missing epoch or effectiveDigest MUST be rejected with InvalidInput (§8.6, 4.3).
+    let missing_fields = admission
+        .revoke_grants(
+            &principal,
+            &task.id,
+            &daimyo_engine::RevokeGrants::default(),
+            None,
+        )
+        .await
+        .expect_err("missing epoch/effectiveDigest must be rejected");
+    assert_eq!(missing_fields.kind, ProblemKind::InvalidInput);
+
     // 5. Revoke with wrong epoch or wrong digest fails with 409.
     let wrong_epoch = admission
         .revoke_grants(
@@ -6922,7 +6934,7 @@ async fn task_expected_revision_grant_scope_and_revoke_grants() {
             &task.id,
             &daimyo_engine::RevokeGrants {
                 epoch: Some(99),
-                effective_digest: None,
+                effective_digest: Some(expected_digest.clone()),
             },
             None,
         )
@@ -7367,7 +7379,10 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
         .revoke_grants(
             &principal,
             &task.id,
-            &daimyo_engine::RevokeGrants::default(),
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: task.effective_grant_digest.clone(),
+            },
             None,
         )
         .await
@@ -7407,7 +7422,10 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
         .revoke_grants(
             &principal,
             &starting_task.id,
-            &daimyo_engine::RevokeGrants::default(),
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: starting_task.effective_grant_digest.clone(),
+            },
             None,
         )
         .await
@@ -7501,11 +7519,37 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
             .await
             .unwrap();
     }
+    // Bumping session grant_epoch (e.g. after grant rotation/renewal) advances
+    // epoch from 1 -> 2 and makes stale epoch=1 revoke return 409 Conflict (§8.6, 4.3).
+    let bumped_epoch = {
+        let mut conn = harness.store.engine_conn().await.unwrap();
+        daimyo_store::grant_state::bump_session_grant_epoch(&mut conn, &sess.id)
+            .await
+            .unwrap()
+            .expect("epoch bumped")
+    };
+    assert_eq!(bumped_epoch, 2);
+    let stale_err = sessions
+        .revoke_grants(
+            &principal,
+            &sess.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: sess.effective_grant_digest.clone(),
+            },
+        )
+        .await
+        .expect_err("stale epoch 1 must conflict after rotation to epoch 2");
+    assert_eq!(stale_err.kind, ProblemKind::Conflict);
+
     let sess_gs = sessions
         .revoke_grants(
             &principal,
             &sess.id,
-            &daimyo_engine::RevokeGrants::default(),
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(2),
+                effective_digest: sess.effective_grant_digest.clone(),
+            },
         )
         .await
         .expect("revoke live session succeeds");
