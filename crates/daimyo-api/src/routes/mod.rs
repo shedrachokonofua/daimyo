@@ -77,7 +77,11 @@ fn authenticated_routes(
         // and the handler strips it.
         .route(
             "/v1/tasks/{id}",
-            get(tasks::get_task).post(tasks::cancel_task),
+            get(tasks::get_task).post(tasks::task_action),
+        )
+        .route(
+            "/v1/tasks/{id}/grant-state",
+            get(tasks::get_task_grant_state),
         )
         .route("/v1/tasks/{id}/events", get(tasks::task_events))
         .route(
@@ -98,6 +102,10 @@ fn authenticated_routes(
         .route(
             "/v1/sessions/{id}",
             get(sessions::get_session).post(sessions::session_action),
+        )
+        .route(
+            "/v1/sessions/{id}/grant-state",
+            get(sessions::get_session_grant_state),
         )
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
         .route(

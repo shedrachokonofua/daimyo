@@ -248,6 +248,20 @@ pub async fn get_task(
     }
 }
 
+/// Dispatches `POST /v1/tasks/{id}:cancel` and `POST /v1/tasks/{id}:revoke-grants`.
+pub async fn task_action(
+    state: State<Arc<ApiState>>,
+    principal: axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+    body: crate::extract::Bytes,
+) -> Response {
+    if task.ends_with(":revoke-grants") {
+        return revoke_task_grants(state, principal, Path(task), headers, body).await;
+    }
+    cancel_task(state, principal, Path(task), headers).await
+}
+
 /// `POST /v1/tasks/{id}:cancel`.
 ///
 /// The `:cancel` suffix is part of the `{id}` path segment, so it is stripped
@@ -282,6 +296,107 @@ pub async fn cancel_task(
         .await
     {
         Ok(view) => Json(task_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/tasks/{id}:revoke-grants` — durably revokes grants and fences the
+/// live sidecar (§8.6). Returns 200 when `drained`, 202 while `revoking`.
+#[utoipa::path(
+    post,
+    path = "/v1/tasks/{id}:revoke-grants",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    request_body = crate::dto::RevokeGrantsRequest,
+    responses(
+        (status = 200, description = "Grants revoked and drained.", body = crate::dto::GrantStateDoc),
+        (status = 202, description = "Revocation persisted; drain still in progress.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Epoch or digest mismatch.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn revoke_task_grants(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<String>,
+    headers: HeaderMap,
+    body: crate::extract::Bytes,
+) -> Response {
+    let Some(task) = task
+        .strip_suffix(":revoke-grants")
+        .and_then(|raw| raw.parse::<TaskId>().ok())
+    else {
+        return crate::problem_response(not_found("task", task));
+    };
+    let req: crate::dto::RevokeGrantsRequest = if body.0.is_empty() {
+        Default::default()
+    } else {
+        match serde_json::from_slice(&body.0) {
+            Ok(req) => req,
+            Err(error) => {
+                return crate::problem_response(
+                    Problem::new(ProblemKind::InvalidInput)
+                        .with_detail(format!("invalid revoke-grants request: {error}")),
+                );
+            }
+        }
+    };
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .revoke_grants(
+            &principal,
+            &task,
+            &daimyo_engine::RevokeGrants {
+                epoch: req.epoch,
+                effective_digest: req.effective_digest,
+            },
+            Some(request_id.as_str()),
+        )
+        .await
+    {
+        Ok(view) => {
+            let status = if view.state == daimyo_store::grant_state::GrantDrainState::Drained {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            (status, Json(crate::dto::GrantStateDoc::from(view))).into_response()
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/tasks/{id}/grant-state` — reads durable grant revocation and drain state (§8.6).
+#[utoipa::path(
+    get,
+    path = "/v1/tasks/{id}/grant-state",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses(
+        (status = 200, description = "Durable grant revocation and drain state.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such task.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_task_grant_state(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(task): Path<TaskId>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = crate::request_id(&headers);
+    match state
+        .admission()
+        .grant_state(&principal, &task, Some(request_id.as_str()))
+        .await
+    {
+        Ok(view) => Json(crate::dto::GrantStateDoc::from(view)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

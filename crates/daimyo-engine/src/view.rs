@@ -279,3 +279,41 @@ pub struct Page<T> {
     /// The cursor for the next page, when one exists.
     pub next_cursor: Option<String>,
 }
+
+/// Request payload for `POST /v1/{tasks|sessions}/{id}:revoke-grants` (§8.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeGrants {
+    /// Expected grant epoch; mismatch returns `409 Conflict`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<i64>,
+    /// Expected effective grant digest; mismatch returns `409 Conflict`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_digest: Option<String>,
+}
+
+/// Durable grant revocation and drain state of a task or session (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantStateView {
+    /// Workload kind (`task` or `session`).
+    pub workload_kind: String,
+    /// Workload id.
+    pub workload_id: String,
+    /// Current grant epoch.
+    pub epoch: i64,
+    /// Revoked grant epoch, once revocation has been recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_epoch: Option<i64>,
+    /// Canonical SHA-256 hex digest of the effective grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_digest: Option<String>,
+    /// Drain state (`active`, `revoking`, or `drained`).
+    pub state: daimyo_store::grant_state::GrantDrainState,
+    /// When revocation was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// When drain was confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drained_at: Option<DateTime<Utc>>,
+}

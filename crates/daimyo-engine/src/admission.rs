@@ -651,6 +651,9 @@ impl Admission {
         } else {
             None
         };
+        daimyo_store::grant_state::mark_task_revoking(&mut tx, task)
+            .await
+            .map_err(unavailable)?;
         crate::audit::append_in(
             &mut tx,
             &crate::audit::AuditRecord {
@@ -668,6 +671,7 @@ impl Admission {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
+        let _ = self.fence_task_grants(task, &row).await;
         let Some((ended, admitted)) = ended else {
             return Ok(view);
         };
@@ -677,6 +681,158 @@ impl Admission {
         let view = load_view(&mut tx, task).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// Reads the durable grant revocation and drain state of `task` (§8.6).
+    pub async fn grant_state(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        request_id: Option<&str>,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let row = load_row(&mut conn, task).await?;
+        let caller = caller_context(&mut conn, principal).await;
+        authorize_task(
+            &self.deps,
+            &mut conn,
+            principal,
+            Action::TaskRead,
+            &row,
+            &caller,
+            request_id,
+        )
+        .await?;
+        let state = daimyo_store::grant_state::get_task(&mut conn, task)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
+            })?;
+        Ok(task_grant_state_view(task, state))
+    }
+
+    /// Revokes `task`'s grants durably and fences any running sidecar (§8.6).
+    pub async fn revoke_grants(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        req: &crate::view::RevokeGrants,
+        request_id: Option<&str>,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, task).await?;
+        let caller = caller_context(&mut tx, principal).await;
+        let view = authorize_task(
+            &self.deps,
+            &mut tx,
+            principal,
+            Action::TaskCancel,
+            &row,
+            &caller,
+            request_id,
+        )
+        .await?;
+        let current = daimyo_store::grant_state::get_task(&mut tx, task)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
+            })?;
+        if let Some(expected_epoch) = req.epoch
+            && expected_epoch != current.grant_epoch
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "grant epoch mismatch: expected {expected_epoch}, current {}",
+                    current.grant_epoch
+                ))
+                .with_extra("code", json!("grant_epoch_mismatch")));
+        }
+        if let Some(expected_digest) = req.effective_digest.as_deref()
+            && current.effective_grant_digest.as_deref() != Some(expected_digest)
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("effective grant digest mismatch")
+                .with_extra("code", json!("grant_digest_mismatch")));
+        }
+        if current.drain_state == daimyo_store::grant_state::GrantDrainState::Drained {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(task_grant_state_view(task, current));
+        }
+        let revoking = daimyo_store::grant_state::mark_task_revoking(&mut tx, task)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound).with_detail(format!("task {task} not found"))
+            })?;
+        crate::audit::append_in(
+            &mut tx,
+            &crate::audit::AuditRecord {
+                org: view.org.clone(),
+                principal: principal.sub(),
+                act: daimyo_authz::act_chain(principal),
+                action: "task::revoke_grants".to_owned(),
+                resource: format!("agents/{}/tasks/{task}", view.agent.as_str()),
+                decision: crate::audit::Decision::Allow,
+                policy_ids: Vec::new(),
+                request_id: request_id.map(str::to_owned),
+                detail: json!({
+                    "task": task.to_string(),
+                    "epoch": revoking.grant_epoch,
+                }),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+
+        match self.fence_task_grants(task, &row).await {
+            Ok(state) => Ok(task_grant_state_view(task, state)),
+            Err(_) => Ok(task_grant_state_view(task, revoking)),
+        }
+    }
+
+    async fn fence_task_grants(
+        &self,
+        task: &TaskId,
+        row: &tasks::TaskRow,
+    ) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
+        let workload = daimyo_types::workload::Workload::Task(task.clone());
+        if let Ok(mut conn) = self.deps.store.engine_conn().await {
+            let _ = self
+                .deps
+                .broker
+                .revoke_except_models(&mut conn, &workload)
+                .await;
+        }
+        let drained = if row.state.is_terminal() || row.backend_handle.is_none() {
+            true
+        } else if let Some(raw_handle) = row.backend_handle.clone() {
+            let handle = daimyo_launcher::Handle(raw_handle);
+            let empty = daimyo_types::grants::GrantsFile::new(workload, Vec::new());
+            match self.deps.backend.replace_grants(&handle, &empty).await {
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
+                Err(error) => {
+                    tracing::warn!(%task, %error, "live task grant fence did not confirm drain yet");
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
+        if drained {
+            daimyo_store::grant_state::mark_task_drained(&mut conn, task)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())
+        } else {
+            daimyo_store::grant_state::get_task(&mut conn, task)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())
+        }
     }
 
     /// Reads one task, authorized against the task's own org.
@@ -1858,6 +2014,22 @@ pub(crate) async fn load_row(
 
 async fn load_view(conn: &mut PgConnection, task: &TaskId) -> Result<TaskView, Problem> {
     view_of(&load_row(conn, task).await?, conn).await
+}
+
+fn task_grant_state_view(
+    task: &TaskId,
+    state: daimyo_store::grant_state::WorkloadGrantState,
+) -> crate::view::GrantStateView {
+    crate::view::GrantStateView {
+        workload_kind: "task".to_owned(),
+        workload_id: task.to_string(),
+        epoch: state.grant_epoch,
+        revoked_epoch: state.grant_revoked_epoch,
+        effective_digest: state.effective_grant_digest,
+        state: state.drain_state,
+        revoked_at: state.revoked_at,
+        drained_at: state.drained_at,
+    }
 }
 
 /// The task view with its grades once ended (§6.4), without querying the ledger.

@@ -652,6 +652,59 @@ pub struct CreateTaskRequest {
     pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
 }
 
+/// Request body of `POST /v1/{tasks|sessions}/{id}:revoke-grants` (§8.6).
+#[derive(Clone, Debug, Default, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RevokeGrantsRequest {
+    /// Expected grant epoch; returns 409 on mismatch.
+    #[serde(default)]
+    pub epoch: Option<i64>,
+    /// Expected effective grant digest; returns 409 on mismatch.
+    #[serde(default)]
+    pub effective_digest: Option<String>,
+}
+
+/// Durable grant revocation and drain state of a workload (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GrantStateDoc {
+    /// Workload kind (`task` or `session`).
+    pub workload_kind: String,
+    /// Workload id.
+    pub workload_id: String,
+    /// Current grant epoch.
+    pub epoch: i64,
+    /// Revoked grant epoch, when revocation has been persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_epoch: Option<i64>,
+    /// Canonical SHA-256 hex digest of the effective grants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_digest: Option<String>,
+    /// Drain state (`active`, `revoking`, or `drained`).
+    pub state: String,
+    /// When revocation was persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// When drain was confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drained_at: Option<DateTime<Utc>>,
+}
+
+impl From<daimyo_engine::GrantStateView> for GrantStateDoc {
+    fn from(view: daimyo_engine::GrantStateView) -> Self {
+        Self {
+            workload_kind: view.workload_kind,
+            workload_id: view.workload_id,
+            epoch: view.epoch,
+            revoked_epoch: view.revoked_epoch,
+            effective_digest: view.effective_digest,
+            state: view.state.as_str().to_owned(),
+            revoked_at: view.revoked_at,
+            drained_at: view.drained_at,
+        }
+    }
+}
+
 /// Query parameters of `GET /v1/tasks`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]

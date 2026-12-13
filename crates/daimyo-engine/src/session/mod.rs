@@ -1420,6 +1420,9 @@ impl Sessions {
             return Err(closed(id));
         }
         let ended = close_in(&mut tx, id, &row).await?;
+        daimyo_store::grant_state::mark_session_revoking(&mut tx, id)
+            .await
+            .map_err(unavailable)?;
         audit::append_in(
             &mut tx,
             &AuditRecord {
@@ -1438,8 +1441,139 @@ impl Sessions {
         .map_err(unavailable)?;
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
+        let _ = self.fence_session_grants(id, &row).await;
         supervise::release_closed(&self.deps, id.clone(), ended);
         Ok(view)
+    }
+
+    /// Reads the durable grant revocation and drain state of session `id` (§8.6).
+    pub async fn grant_state(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let (row, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let row = load_row(&mut conn, id).await?;
+            let caller = admission::caller_context(&mut conn, principal).await;
+            (row, caller)
+        };
+        authorize_session(&self.deps, principal, Action::SessionRead, &row, &caller).await?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let state = daimyo_store::grant_state::get_session(&mut conn, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        Ok(session_grant_state_view(id, state))
+    }
+
+    /// Revokes session `id`'s grants durably and fences any running sidecar (§8.6).
+    pub async fn revoke_grants(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &crate::view::RevokeGrants,
+    ) -> Result<crate::view::GrantStateView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, id).await?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        authorize_session(&self.deps, principal, Action::SessionClose, &row, &caller).await?;
+        let current = daimyo_store::grant_state::get_session(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        if let Some(expected_epoch) = req.epoch
+            && expected_epoch != current.grant_epoch
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "grant epoch mismatch: expected {expected_epoch}, current {}",
+                    current.grant_epoch
+                ))
+                .with_extra("code", json!("grant_epoch_mismatch")));
+        }
+        if let Some(expected_digest) = req.effective_digest.as_deref()
+            && current.effective_grant_digest.as_deref() != Some(expected_digest)
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("effective grant digest mismatch")
+                .with_extra("code", json!("grant_digest_mismatch")));
+        }
+        if current.drain_state == daimyo_store::grant_state::GrantDrainState::Drained {
+            tx.commit().await.map_err(unavailable)?;
+            return Ok(session_grant_state_view(id, current));
+        }
+        let revoking = daimyo_store::grant_state::mark_session_revoking(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
+        audit::append_in(
+            &mut tx,
+            &AuditRecord {
+                org: row.org().map_err(row_unreadable)?,
+                principal: principal.sub(),
+                act: daimyo_authz::act_chain(principal),
+                action: "session::revoke_grants".to_owned(),
+                resource: format!("agents/{}/sessions/{id}", row.agent),
+                decision: audit::Decision::Allow,
+                policy_ids: Vec::new(),
+                request_id: None,
+                detail: json!({
+                    "session": id.to_string(),
+                    "epoch": revoking.grant_epoch,
+                }),
+            },
+        )
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+
+        match self.fence_session_grants(id, &row).await {
+            Ok(state) => Ok(session_grant_state_view(id, state)),
+            Err(_) => Ok(session_grant_state_view(id, revoking)),
+        }
+    }
+
+    async fn fence_session_grants(
+        &self,
+        id: &SessionId,
+        row: &sessions::SessionRow,
+    ) -> Result<daimyo_store::grant_state::WorkloadGrantState, ()> {
+        let workload = daimyo_types::workload::Workload::Session(id.clone());
+        if let Ok(mut conn) = self.deps.store.engine_conn().await {
+            let _ = self
+                .deps
+                .broker
+                .revoke_except_models(&mut conn, &workload)
+                .await;
+        }
+        let drained = if row.state != SessionState::Hot || row.pod_handle.is_none() {
+            true
+        } else if let Some(raw_handle) = row.pod_handle.clone() {
+            let handle = daimyo_launcher::Handle(raw_handle);
+            let empty = daimyo_types::grants::GrantsFile::new(workload, Vec::new());
+            match self.deps.backend.replace_grants(&handle, &empty).await {
+                Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_)) => true,
+                Err(error) => {
+                    tracing::warn!(%id, %error, "live session grant fence did not confirm drain yet");
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        let mut conn = self.deps.store.engine_conn().await.map_err(|_| ())?;
+        if drained {
+            daimyo_store::grant_state::mark_session_drained(&mut conn, id)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())
+        } else {
+            daimyo_store::grant_state::get_session(&mut conn, id)
+                .await
+                .map_err(|_| ())?
+                .ok_or(())
+        }
     }
 
     /// Pins the session to the endpoint's current revision (§11a.1).
@@ -3024,6 +3158,22 @@ async fn authorize_session(
     .await?
     .or_deny()?;
     Ok(view)
+}
+
+fn session_grant_state_view(
+    id: &SessionId,
+    state: daimyo_store::grant_state::WorkloadGrantState,
+) -> crate::view::GrantStateView {
+    crate::view::GrantStateView {
+        workload_kind: "session".to_owned(),
+        workload_id: id.to_string(),
+        epoch: state.grant_epoch,
+        revoked_epoch: state.grant_revoked_epoch,
+        effective_digest: state.effective_grant_digest,
+        state: state.drain_state,
+        revoked_at: state.revoked_at,
+        drained_at: state.drained_at,
+    }
 }
 
 /// Evaluates and audits one Cedar request against the principal's org.

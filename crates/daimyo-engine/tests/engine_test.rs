@@ -6851,3 +6851,133 @@ async fn a_presigned_download_is_authorized_by_the_key_it_names() {
         assert_eq!(problem.kind, ProblemKind::PolicyDenied, "{key}");
     }
 }
+
+/// §8.6 acceptance: `expectedRevision` rejects drift (409), `grantScope` rejects
+/// widening (403), narrows cleanly, and `revoke_grants` persists durable drain state.
+#[tokio::test]
+async fn task_expected_revision_grant_scope_and_revoke_grants() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+
+    // 1. Stale expectedRevision is refused with 409 revision_changed.
+    let mut stale = harness.request(AGENT, json!({"opportunity": "0550"}));
+    stale.idempotency_key = "rev-drift".to_owned();
+    stale.expected_revision = Some(RevisionId::new("r-999").unwrap());
+    let err = admission
+        .create_task(&principal, &stale)
+        .await
+        .expect_err("stale expectedRevision refused");
+    assert_eq!(err.kind, ProblemKind::Conflict);
+    assert_eq!(err.extra.get("code"), Some(&json!("revision_changed")));
+
+    // 2. Widening grantScope (unknown grant) is refused with 403 grant_scope_denied.
+    let mut wide = harness.request(AGENT, json!({"opportunity": "0550"}));
+    wide.idempotency_key = "wide-scope".to_owned();
+    wide.grant_scope = Some(vec![GrantSpec {
+        name: "nonexistent".to_owned(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    }]);
+    let err = admission
+        .create_task(&principal, &wide)
+        .await
+        .expect_err("widening grantScope refused");
+    assert_eq!(err.kind, ProblemKind::PolicyDenied);
+    assert_eq!(err.extra.get("code"), Some(&json!("grant_scope_denied")));
+
+    // 3. Narrowing grantScope to empty succeeds, records effective_grant_digest and epoch 1.
+    let mut narrowed = harness.request(AGENT, json!({"opportunity": "0550"}));
+    narrowed.idempotency_key = "narrow-scope".to_owned();
+    narrowed.expected_revision = Some(RevisionId::new("r-1").unwrap());
+    narrowed.grant_scope = Some(Vec::new());
+    let task = admission
+        .create_task(&principal, &narrowed)
+        .await
+        .expect("narrowed task admitted");
+    let expected_digest = daimyo_types::grant_scope::effective_grant_digest(&[]);
+    assert_eq!(
+        task.effective_grant_digest.as_deref(),
+        Some(expected_digest.as_str())
+    );
+    assert_eq!(task.grant_epoch, Some(1));
+
+    // 4. Grant state starts active.
+    let gs = admission
+        .grant_state(&principal, &task.id, None)
+        .await
+        .expect("grant state");
+    assert_eq!(gs.state, daimyo_store::grant_state::GrantDrainState::Active);
+    assert_eq!(gs.epoch, 1);
+
+    // 5. Revoke with wrong epoch or wrong digest fails with 409.
+    let wrong_epoch = admission
+        .revoke_grants(
+            &principal,
+            &task.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(99),
+                effective_digest: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("wrong epoch refused");
+    assert_eq!(wrong_epoch.kind, ProblemKind::Conflict);
+
+    let wrong_digest = admission
+        .revoke_grants(
+            &principal,
+            &task.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: Some("deadbeef".to_owned()),
+            },
+            None,
+        )
+        .await
+        .expect_err("wrong digest refused");
+    assert_eq!(wrong_digest.kind, ProblemKind::Conflict);
+
+    // 6. Valid revoke transitions to drained and is idempotent.
+    let revoked = admission
+        .revoke_grants(
+            &principal,
+            &task.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: Some(expected_digest.clone()),
+            },
+            None,
+        )
+        .await
+        .expect("revoke succeeds");
+    assert_eq!(
+        revoked.state,
+        daimyo_store::grant_state::GrantDrainState::Drained
+    );
+    assert_eq!(revoked.revoked_epoch, Some(1));
+    assert!(revoked.drained_at.is_some());
+
+    let again = admission
+        .revoke_grants(
+            &principal,
+            &task.id,
+            &daimyo_engine::RevokeGrants {
+                epoch: Some(1),
+                effective_digest: Some(expected_digest),
+            },
+            None,
+        )
+        .await
+        .expect("repeat revoke is idempotent");
+    assert_eq!(
+        again.state,
+        daimyo_store::grant_state::GrantDrainState::Drained
+    );
+}

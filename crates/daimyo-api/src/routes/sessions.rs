@@ -918,6 +918,9 @@ pub async fn session_action(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if session.ends_with(":revoke-grants") {
+        return revoke_session_grants(state, principal, Path(session), body).await;
+    }
     if session.ends_with(":rewind") {
         return rewind_session(state, principal, Path(session), headers, body).await;
     }
@@ -931,6 +934,95 @@ pub async fn session_action(
         upgrade_session(state, principal, Path(session)).await
     } else {
         close_session(state, principal, Path(session)).await
+    }
+}
+
+/// `POST /v1/sessions/{id}:revoke-grants` — durably revokes session grants and
+/// fences the live sidecar (§8.6). Returns 200 when `drained`, 202 while `revoking`.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}:revoke-grants",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = crate::dto::RevokeGrantsRequest,
+    responses(
+        (status = 200, description = "Session grants revoked and drained.", body = crate::dto::GrantStateDoc),
+        (status = 202, description = "Revocation persisted; drain still in progress.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Epoch or digest mismatch.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn revoke_session_grants(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<String>,
+    body: Bytes,
+) -> Response {
+    let Some(session) = action_target(&session, ":revoke-grants") else {
+        return crate::problem_response(not_found("session", session));
+    };
+    let req: crate::dto::RevokeGrantsRequest = if body.0.is_empty() {
+        Default::default()
+    } else {
+        match serde_json::from_slice(&body.0) {
+            Ok(req) => req,
+            Err(error) => {
+                return crate::problem_response(
+                    Problem::new(ProblemKind::InvalidInput)
+                        .with_detail(format!("invalid revoke-grants request: {error}")),
+                );
+            }
+        }
+    };
+    match state
+        .sessions()
+        .revoke_grants(
+            &principal,
+            &session,
+            &daimyo_engine::RevokeGrants {
+                epoch: req.epoch,
+                effective_digest: req.effective_digest,
+            },
+        )
+        .await
+    {
+        Ok(view) => {
+            let status = if view.state == daimyo_store::grant_state::GrantDrainState::Drained {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            (status, Json(crate::dto::GrantStateDoc::from(view))).into_response()
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/sessions/{id}/grant-state` — reads durable grant revocation and drain state (§8.6).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/grant-state",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "Durable grant revocation and drain state.", body = crate::dto::GrantStateDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_session_grant_state(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+) -> Response {
+    match state.sessions().grant_state(&principal, &session).await {
+        Ok(view) => Json(crate::dto::GrantStateDoc::from(view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
     }
 }
 

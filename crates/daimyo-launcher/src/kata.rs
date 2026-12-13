@@ -477,11 +477,14 @@ impl Backend for KataPodBackend {
             .expect("grants_data holds the grants file");
         let mut line = candidate.0.clone();
         line.push(b'\n');
-        let args = [
+        let mut args = vec![
             "install-grants".to_owned(),
             "--expected-sha256".to_owned(),
             expected,
         ];
+        if grants.grants.is_empty() {
+            args.push("--wait-drain".to_owned());
+        }
         match tokio::time::timeout(
             INSTALL_GRANTS_TIMEOUT,
             self.exec(handle, &args, Some(&line)),
