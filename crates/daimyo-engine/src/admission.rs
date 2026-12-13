@@ -194,19 +194,31 @@ impl Admission {
                 return Err(idempotency_conflict_problem());
             }
             let existing = parse_task_id(&resource_id)?;
-            let row = load_row(&mut tx, &existing).await?;
             let caller = caller_context(&mut tx, principal).await;
-            let view = authorize_task(
+            let decision = authorize(
                 &self.deps,
-                &mut tx,
                 principal,
-                Action::TaskRead,
-                &row,
+                Action::AgentInvoke,
+                Resource::Operation {
+                    org: req.org.clone(),
+                    project: req.project.clone(),
+                    agent: req.agent.clone(),
+                    operation: req.operation.clone(),
+                },
                 &caller,
                 req.request_id.as_deref(),
             )
             .await?;
-            return Ok(view);
+            if !decision.allowed {
+                return Err(denied_invocation(
+                    principal,
+                    &caller,
+                    &req.agent,
+                    &req.operation,
+                    decision,
+                ));
+            }
+            return load_view(&mut tx, &existing).await;
         }
         // The task's `created_at` is this transaction's start (`now()`), so the
         // deadline counts from here too: a slow admission must not stretch the

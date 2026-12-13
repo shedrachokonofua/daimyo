@@ -1281,7 +1281,7 @@ pub(crate) async fn reconcile_task_budget(
 
 /// Creates an internal `Budget` row inside an existing transaction (for swarm
 /// and background-session ceilings moving onto the `Budget` resource).
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn ensure_internal_budget_in_tx(
     conn: &mut PgConnection,
     org: &OrgName,
@@ -1316,6 +1316,70 @@ pub(crate) async fn ensure_internal_budget_in_tx(
     )
     .await
     .map_err(unavailable)
+}
+
+/// Raises an internal `Budget`'s limit inside an existing transaction (e.g.
+/// when a session upgrades to a revision with a larger `backgroundJobs.budgetUsd`).
+pub(crate) async fn raise_internal_budget_limit_in_tx(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    id: &str,
+    new_limit_microusd: i64,
+) -> Result<(), Problem> {
+    let Some(existing) = store::get(conn, org.as_str(), id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    if new_limit_microusd > existing.limit_microusd {
+        store::update_applied(
+            conn,
+            org.as_str(),
+            id,
+            new_limit_microusd,
+            existing.enabled,
+            None,
+            &existing.provider_state,
+            None,
+        )
+        .await
+        .map_err(unavailable)?;
+    }
+    Ok(())
+}
+
+/// Rolls a background-session cumulative spend delta onto its backing `Budget`
+/// resource (and every ancestor in its parent chain) inside an existing
+/// transaction.
+pub(crate) async fn record_background_spend_in_tx(
+    conn: &mut PgConnection,
+    org: &str,
+    budget_id: &str,
+    delta_microusd: i64,
+    cumulative_microusd: i64,
+) -> Result<(), String> {
+    let chain = match store::walk_chain_ids(conn, org, budget_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Ok(chain) => chain,
+        Err(_) => return Ok(()),
+    };
+    let locked = store::lock_sorted(conn, org, &chain)
+        .await
+        .map_err(|e| e.to_string())?;
+    if delta_microusd > 0 {
+        for row in &locked {
+            store::add_settled(conn, org, &row.id, delta_microusd)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    store::update_provider_spend(conn, org, budget_id, cumulative_microusd.max(0))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Converts a [`BudgetMintInfo`] into a broker [`daimyo_broker::SharedUserBudget`].

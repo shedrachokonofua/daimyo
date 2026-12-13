@@ -131,6 +131,20 @@ pub(super) async fn settle_background_session_spend(
         .await
         .map_err(|err| err.to_string())?;
     super::add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await?;
+    if let Ok(Some((_, _, Some(bg_budget_id)))) =
+        daimyo_store::budgets::get_session_accounting(&mut tx, session).await
+    {
+        let delta_micro = daimyo_types::budget::usd_decimal_to_microusd(delta).unwrap_or(0);
+        let reading_micro = daimyo_types::budget::usd_decimal_to_microusd(reading).unwrap_or(0);
+        crate::budgets::record_background_spend_in_tx(
+            &mut tx,
+            &row.org_id,
+            &bg_budget_id,
+            delta_micro,
+            reading_micro,
+        )
+        .await?;
+    }
     let total = daimyo_store::ledger::session_total(&mut tx, session)
         .await
         .map_err(|err| err.to_string())?;

@@ -2044,6 +2044,7 @@ async fn swarm_create(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
         on_closed: args
             .on_closed
             .unwrap_or(daimyo_types::session::SessionClosedPolicy::Recreate),
+        accounting: None,
     };
     let view = state.swarms().create(principal, &req).await?;
     Ok(serde_json::to_value(crate::routes::swarms::swarm_doc(&view)).unwrap_or(Value::Null))

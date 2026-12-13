@@ -7112,6 +7112,7 @@ async fn idempotency_hardening_and_admission_lookup() {
         idempotency_key: "idem-swarm-1".to_owned(),
         key: None,
         on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+        accounting: None,
     };
     let swarm_first = swarms
         .create(&principal, &swarm_req)

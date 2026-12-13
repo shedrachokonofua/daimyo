@@ -285,12 +285,41 @@ impl BudgetHarness {
             daimyo_store::projects::upsert(&mut conn, ORG, PROJECT, &json!({}), 1)
                 .await
                 .unwrap();
+            let agent_spec = serde_json::to_value(daimyo_types::crd::AgentSpec {
+                trust: Default::default(),
+                project: project.clone(),
+                description: None,
+                contract: "v1".into(),
+                image: Some(compiled.image.clone()),
+                harness: None,
+                resources: compiled.resources.clone(),
+                operations: Vec::new(),
+                config: compiled.config.clone(),
+                grants: Vec::new(),
+                calls: Vec::new(),
+                sandboxes: Vec::new(),
+                triggers: Vec::new(),
+                sessions: Some(daimyo_types::crd::SessionsSpec {
+                    enabled: true,
+                    idle_ttl: None,
+                    max_lifetime: None,
+                    background_jobs: false,
+                    budget_usd: None,
+                }),
+                memory: Vec::new(),
+                mounts: Vec::new(),
+                durability: None,
+                endpoints: Default::default(),
+                schedules: Vec::new(),
+                git: None,
+            })
+            .unwrap();
             daimyo_store::agents::upsert(
                 &mut conn,
                 ORG,
                 PROJECT,
                 AGENT,
-                &json!({}),
+                &agent_spec,
                 1,
                 daimyo_store::mirror::Origin::Crd,
             )
@@ -872,4 +901,130 @@ async fn guarded_budget_put_preconditions_idempotency_and_mutation_lookup() {
         .await
         .expect_err("stale period refused");
     assert_eq!(stale_period.kind, ProblemKind::PreconditionFailed);
+}
+
+/// Role swarm ceiling backed by a child `Budget` under an intent's parent `Budget`:
+/// swarm turns draw on both, and disabling the intent budget stops swarm turns in one call.
+#[tokio::test]
+async fn swarm_ceiling_draws_on_budget_and_parent_intent_budget() {
+    let harness = BudgetHarness::new(0).await;
+    let budgets = Budgets::new(harness.deps.clone());
+    let swarms = daimyo_engine::Swarms::new(harness.deps.clone());
+    let sessions = daimyo_engine::session::Sessions::new(harness.deps.clone());
+    let principal = harness.principal();
+
+    // Create parent intent budget ($2.00).
+    budgets
+        .create(
+            &principal,
+            &CreateBudget {
+                org: harness.org.clone(),
+                id: Some("b-intent-7".to_owned()),
+                parent_id: None,
+                period: BudgetPeriod::Lifetime,
+                limit_microusd: 2_000_000,
+                enabled: true,
+                idempotency_key: Some("c-intent-7".to_owned()),
+            },
+        )
+        .await
+        .expect("intent budget");
+
+    // Create a role swarm with its own $1.50 ceiling as a child of b-intent-7.
+    let swarm = swarms
+        .create(
+            &principal,
+            &daimyo_engine::swarm::CreateSwarm {
+                org: harness.org.clone(),
+                project: harness.project.clone(),
+                ttl: Some(Duration::from_secs(3600)),
+                budget_usd: Some(1.5),
+                member_turn_budget_usd: Some(1.0),
+                idempotency_key: "sw-budget-1".to_owned(),
+                members: vec![daimyo_engine::swarm::CreateSwarmMember {
+                    agent: AgentName::new(AGENT).unwrap(),
+                    operation: OperationName::new("say").unwrap(),
+                    endpoint: None,
+                    alias: Some("helper".to_owned()),
+                    idle_ttl: None,
+                    turn_budget_usd: None,
+                    warm: false,
+                    reply_to: None,
+                    memory: Vec::new(),
+                    declared_memory: Vec::new(),
+                    idempotency_key: None,
+                }],
+                accounting: Some(AccountingBinding {
+                    budget_id: "b-intent-7".to_owned(),
+                    budget_org: None,
+                    label: Some("c2/inst/intent/7".to_owned()),
+                    operation: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("swarm created");
+
+    let swarm_budget_id = format!("swarm:{}", swarm.id);
+    let sb = budgets
+        .get(&principal, &harness.org, &swarm_budget_id)
+        .await
+        .expect("swarm backing budget exists");
+    assert_eq!(sb.parent_id.as_deref(), Some("b-intent-7"));
+    assert_eq!(sb.limit_microusd, "1500000");
+
+    // Queue a turn on the member session: reserves $1.00 on BOTH swarm:<id> and b-intent-7.
+    let member_sid = swarm.members[0].session_id.clone();
+    sessions
+        .send(
+            &principal,
+            &member_sid,
+            &daimyo_engine::session::SendMessage {
+                input: json!({}),
+                idempotency_key: "sw-turn-1".to_owned(),
+                trigger: TriggerKind::Api,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 1 queued");
+
+    let parent_after = budgets
+        .get(&principal, &harness.org, "b-intent-7")
+        .await
+        .unwrap();
+    let swarm_b_after = budgets
+        .get(&principal, &harness.org, &swarm_budget_id)
+        .await
+        .unwrap();
+    assert_eq!(parent_after.reserved_microusd, "1000000");
+    assert_eq!(swarm_b_after.reserved_microusd, "1000000");
+
+    // Disabling the intent's parent budget immediately stops new swarm turns!
+    budgets
+        .disable(&principal, &harness.org, "b-intent-7")
+        .await
+        .expect("intent budget disabled");
+    let refused = sessions
+        .send(
+            &principal,
+            &member_sid,
+            &daimyo_engine::session::SendMessage {
+                input: json!({}),
+                idempotency_key: "sw-turn-2".to_owned(),
+                trigger: TriggerKind::Api,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("disabled parent budget blocks swarm turn");
+    assert_eq!(refused.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        refused
+            .extra
+            .get("code")
+            .and_then(serde_json::Value::as_str),
+        Some("budget_disabled")
+    );
 }

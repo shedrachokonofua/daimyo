@@ -438,6 +438,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-foreign".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -463,6 +464,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-owner-alias".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -490,6 +492,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-ext-mem".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -519,6 +522,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 idempotency_key: "k-valid".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -584,6 +588,7 @@ async fn swarm_messaging_hop_cap_and_owner_reset() {
                 idempotency_key: "k-hops".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -761,6 +766,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 idempotency_key: "k-items".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1022,6 +1028,7 @@ async fn swarm_max_concurrent_sessions_and_quiescence_idle() {
                 idempotency_key: "k-conc".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1079,6 +1086,7 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                 idempotency_key: "k-leases".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1482,6 +1490,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 idempotency_key: "kw-1".into(),
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1506,6 +1515,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 idempotency_key: "kw-2".into(),
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                accounting: None,
             },
         )
         .await
@@ -1569,6 +1579,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 idempotency_key: "kw-3".into(),
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Reject,
+                accounting: None,
             },
         )
         .await
@@ -1779,6 +1790,7 @@ async fn swarm_workflow_kickoff_on_busy_and_live_output_schema_validation() {
                 idempotency_key: "wf-kickoff-busy".into(),
                 key: Some("inc-busy-schema".into()),
                 on_closed: Default::default(),
+                accounting: None,
             },
         )
         .await
@@ -2023,6 +2035,7 @@ async fn provisional_session_spend_reconciliation_rolls_into_swarm_settled_spend
                 idempotency_key: "spend-rollup-swarm".into(),
                 key: None,
                 on_closed: Default::default(),
+                accounting: None,
             },
         )
         .await

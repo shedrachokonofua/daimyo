@@ -115,6 +115,10 @@ pub struct CreateSwarmRequest {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub on_closed: Option<SessionClosedPolicy>,
+    /// Optional accounting binding naming an org-owned `Budget` resource (§8.3 / §0.2 item 9).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
 }
 
 /// Query parameters of `GET /v1/orgs/{org}/projects/{project}/swarms`.
@@ -373,6 +377,10 @@ pub struct SwarmDoc {
     /// Optional stable lookup key scoped to `(org, project, owner)` (SPEC-0005 Stage 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Accounting binding / backing `Budget` resource for this swarm (§8.3 / §0.2 item 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub accounting: Option<daimyo_types::budget::AccountingBinding>,
     /// Member roster.
     pub members: Vec<SwarmMemberDoc>,
 }
@@ -537,6 +545,7 @@ pub async fn create_swarm(
         idempotency_key: key,
         key: body.key,
         on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
+        accounting: body.accounting,
     };
     match state.swarms().create(&principal, &req).await {
         Ok(view) => (StatusCode::CREATED, Json(swarm_doc(&view))).into_response(),
@@ -1284,6 +1293,7 @@ pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
         updated_at: view.updated_at,
         ended_at: view.ended_at,
         key: view.key.clone(),
+        accounting: view.accounting.clone(),
         members: view.members.iter().map(member_doc).collect(),
     }
 }

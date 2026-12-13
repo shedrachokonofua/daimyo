@@ -884,6 +884,32 @@ impl Sessions {
             .await
             .map_err(unavailable)?;
         }
+        // Back a background-jobs session ceiling on an org-owned `Budget` resource
+        // (`00-read-first.md` §0.2 item 9), parenting it under the session's bound
+        // budget when present.
+        if let Some(bg_usd) = background_jobs_budget_usd(&compiled.config_contents)
+            && let Ok(limit_microusd) = daimyo_types::budget::usd_f64_to_microusd(bg_usd)
+        {
+            let bg_budget_id = format!("session-bg:{id}");
+            crate::budgets::ensure_internal_budget_in_tx(
+                &mut tx,
+                &req.org,
+                &bg_budget_id,
+                req.accounting.as_ref().map(|a| a.budget_id.as_str()),
+                limit_microusd,
+                &principal.sub(),
+            )
+            .await?;
+            daimyo_store::budgets::set_session_accounting(
+                &mut tx,
+                &id,
+                None,
+                None,
+                Some(bg_budget_id.as_str()),
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &id, parent_session)
                 .await
@@ -1747,6 +1773,19 @@ impl Sessions {
         sessions::set_runtime(&mut tx, id, runtime_class(&next))
             .await
             .map_err(unavailable)?;
+        if let Some(Some(next_bg_usd)) = shared_budget(&next.config_contents)
+            && let Ok(new_limit) = daimyo_types::budget::usd_f64_to_microusd(next_bg_usd)
+            && let Ok(Some((_, _, Some(bg_budget_id)))) =
+                daimyo_store::budgets::get_session_accounting(&mut tx, id).await
+        {
+            crate::budgets::raise_internal_budget_limit_in_tx(
+                &mut tx,
+                &org,
+                &bg_budget_id,
+                new_limit,
+            )
+            .await?;
+        }
         let view = load_view(&mut tx, id).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
@@ -2617,8 +2656,11 @@ async fn queue_turn_inner(
     // admission: an unreadable or missing object queues no turn (§11c.2).
     crate::files::check_inputs(conn, deps, principal, &org, files).await?;
 
-    // Swarm turns lock the single swarms row and reserve tail-safe spend (SPEC-0005 §5.5).
-    let swarm_reservation = crate::swarm::reserve_turn_budget(conn, &row).await?;
+    let deadline = row.expires_at;
+    let task = TaskId::generate();
+
+    // Swarm turns lock the swarm & its backing Budget hierarchy and reserve tail-safe spend.
+    let swarm_reservation = crate::swarm::reserve_turn_budget(conn, &row, &task).await?;
 
     // Resolve effective turn accounting: a session's budget_id and label are
     // fixed for its lifetime (§8.3); a turn may supply its own operation and
@@ -2649,11 +2691,11 @@ async fn queue_turn_inner(
     };
     let effective_operation = accounting.and_then(|a| a.operation.clone());
 
-    let deadline = row.expires_at;
-    let task = TaskId::generate();
-
-    // Reserve spend on the named Budget hierarchy when this turn is paid (§8.3–8.4).
-    if let Some(budget_id) = &effective_budget_id {
+    // Reserve spend on the named Budget hierarchy when this turn is paid and
+    // not already reserved via the swarm's backing budget (§8.3–8.4).
+    if swarm_reservation.is_none()
+        && let Some(budget_id) = &effective_budget_id
+    {
         let grants_slice = turn_effective_grants
             .as_deref()
             .unwrap_or(compiled.grants.as_slice());
@@ -3658,6 +3700,15 @@ fn turn_request_hash(
         shape["assignment"] = json!(assign);
     }
     idempotency::request_hash(&shape)
+}
+
+/// Extracts `harness.backgroundJobs.budgetUsd` when background jobs are enabled.
+fn background_jobs_budget_usd(config_contents: &Value) -> Option<f64> {
+    let config = config_contents.pointer("/harness/backgroundJobs")?;
+    (config.get("enabled").and_then(Value::as_bool) == Some(true))
+        .then(|| config.get("budgetUsd").and_then(Value::as_f64))
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 0.0)
 }
 
 /// Starts the session supervisor until `shutdown` (§11a, X3).
