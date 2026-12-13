@@ -1965,7 +1965,26 @@ impl Supervisor {
 
     async fn mint_grants_set(&self) -> Result<daimyo_broker::MintedSet, StepError> {
         let context = self.mint_context();
-        let grants = self.compiled.grants.as_slice();
+        let grant_state = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
+                StepError::Failed(format!("opening connection to read grant state: {err}"))
+            })?;
+            daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
+                .await
+                .map_err(|err| StepError::Failed(format!("reading task grant state: {err}")))?
+        };
+        if grant_state
+            .as_ref()
+            .is_some_and(|state| state.grant_revoked_epoch.is_some())
+        {
+            return Err(StepError::Failed(
+                "task grants have been revoked; refusing to mint credentials".to_owned(),
+            ));
+        }
+        let effective_grants = grant_state.and_then(|state| state.effective_grants);
+        let grants = effective_grants
+            .as_deref()
+            .unwrap_or(self.compiled.grants.as_slice());
         let operation = self.context_operation();
         let act = row_act(&self.row)?;
         let broker = self.deps.broker.clone();

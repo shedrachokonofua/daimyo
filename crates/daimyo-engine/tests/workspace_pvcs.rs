@@ -243,6 +243,7 @@ impl PvcHarness {
             outcome: None,
             key: None,
             on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+            ..Default::default()
         }
     }
 

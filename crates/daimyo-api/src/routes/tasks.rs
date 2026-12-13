@@ -108,6 +108,8 @@ pub async fn create_task(
         parent_tool_call_id: body.parent_tool_call_id,
         model: body.model,
         reasoning_effort: body.reasoning_effort,
+        expected_revision: body.expected_revision,
+        grant_scope: body.grant_scope,
     };
     match state.admission().create_task(&principal, &request).await {
         Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),
@@ -576,6 +578,8 @@ pub(super) fn task_doc(view: &TaskView) -> TaskDoc {
         model: view.model.clone(),
         reasoning_effort: view.reasoning_effort.clone(),
         cost_usd: view.cost_usd,
+        effective_grant_digest: view.effective_grant_digest.clone(),
+        grant_epoch: view.grant_epoch,
     }
 }
 
@@ -641,6 +645,8 @@ mod tests {
             model: None,
             reasoning_effort: None,
             cost_usd: None,
+            effective_grant_digest: None,
+            grant_epoch: None,
         };
 
         let without_cost = serde_json::to_value(task_doc(&view)).unwrap();

@@ -214,6 +214,26 @@ impl Admission {
             Err(ResolveError::Store(err)) => return Err(unavailable(err)),
         };
         let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        if let Some(expected) = &req.expected_revision
+            && *expected != revision
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "endpoint {endpoint:?} resolved to revision {revision}, expected {expected}"
+                ))
+                .with_extra("code", json!("revision_changed"))
+                .with_extra("expectedRevision", json!(expected.as_str()))
+                .with_extra("actualRevision", json!(revision.as_str())));
+        }
+        if let Some(scope) = &req.grant_scope {
+            daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope).map_err(
+                |detail| {
+                    Problem::new(ProblemKind::PolicyDenied)
+                        .with_detail(detail)
+                        .with_extra("code", json!("grant_scope_denied"))
+                },
+            )?;
+        }
         let operation = compiled
             .operations
             .iter()
@@ -1404,6 +1424,12 @@ fn request_hash(req: &CreateTask, endpoint: &str) -> String {
     if let Some(effort) = &req.reasoning_effort {
         shape["reasoningEffort"] = json!(effort);
     }
+    if let Some(expected) = &req.expected_revision {
+        shape["expectedRevision"] = json!(expected.as_str());
+    }
+    if let Some(scope) = &req.grant_scope {
+        shape["grantScope"] = json!(scope);
+    }
     idempotency::request_hash(&shape)
 }
 
@@ -1518,6 +1544,18 @@ async fn insert_task(
     .await
     .map_err(unavailable)?;
     tasks::set_runtime(conn, id, crate::session::runtime_class(compiled))
+        .await
+        .map_err(unavailable)?;
+    let effective_grants = req.grant_scope.as_deref().map(|scope| {
+        daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+            .expect("grant_scope validated before insert_task")
+    });
+    let digest = daimyo_types::grant_scope::effective_grant_digest(
+        effective_grants
+            .as_deref()
+            .unwrap_or(compiled.grants.as_slice()),
+    );
+    daimyo_store::grant_state::set_task_grants(conn, id, effective_grants.as_deref(), &digest)
         .await
         .map_err(unavailable)?;
     if let Some(parent) = parent {
@@ -1832,6 +1870,13 @@ async fn view_of_without_cost(
 ) -> Result<TaskView, Problem> {
     let mut view = TaskView::from_row(row).map_err(row_unreadable)?;
     view.parent_task_id = tasks::parent(conn, &view.id).await.map_err(unavailable)?;
+    if let Some(grant_state) = daimyo_store::grant_state::get_task(conn, &view.id)
+        .await
+        .map_err(unavailable)?
+    {
+        view.effective_grant_digest = grant_state.effective_grant_digest;
+        view.grant_epoch = Some(grant_state.grant_epoch);
+    }
     if row.state.is_terminal()
         && row.outcome.is_some()
         && let Ok(task) = row.task_id()
@@ -1973,6 +2018,8 @@ mod tests {
             parent_tool_call_id: None,
             model: model.map(str::to_owned),
             reasoning_effort: reasoning_effort.map(str::to_owned),
+            expected_revision: None,
+            grant_scope: None,
         }
     }
 

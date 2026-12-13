@@ -16,6 +16,7 @@ pub mod event_waits;
 pub mod files;
 pub mod git_identities;
 pub mod grades;
+pub mod grant_state;
 pub mod grants;
 pub mod idempotency;
 pub mod ledger;

@@ -62,6 +62,39 @@ pub struct CreateTask {
     /// whose kind supports `reasoningEffort` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Optional expected revision id; admission fails with `409 revision_changed`
+    /// if the resolved endpoint points at a different revision (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<RevisionId>,
+    /// Optional narrow-only subset of the pinned revision's grants (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+}
+
+impl Default for CreateTask {
+    fn default() -> Self {
+        Self {
+            org: OrgName::new("default").expect("valid org"),
+            project: ProjectName::new("default").expect("valid project"),
+            agent: AgentName::new("default").expect("valid agent"),
+            operation: OperationName::new("default").expect("valid operation"),
+            input: Value::Null,
+            endpoint: None,
+            idempotency_key: String::new(),
+            trigger: TriggerInfo::new(daimyo_types::task::TriggerKind::Api, ""),
+            deadline: None,
+            request_id: None,
+            files: Vec::new(),
+            outcome: None,
+            background: false,
+            parent_tool_call_id: None,
+            memory: Vec::new(),
+            model: None,
+            reasoning_effort: None,
+            expected_revision: None,
+            grant_scope: None,
+        }
+    }
 }
 
 /// One task as the API returns it (§14.1).
@@ -138,6 +171,12 @@ pub struct TaskView {
     /// Recorded spend of this task in USD from the spend ledger, when present.
     #[serde(default, rename = "costUsd", skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Canonical SHA-256 hex digest of the effective grants admitted for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
+    /// Grant epoch bound to this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_epoch: Option<i64>,
 }
 
 impl TaskView {
@@ -190,6 +229,8 @@ impl TaskView {
             model: row.model.clone(),
             reasoning_effort: row.reasoning_effort.clone(),
             cost_usd: None,
+            effective_grant_digest: None,
+            grant_epoch: None,
         })
     }
 }

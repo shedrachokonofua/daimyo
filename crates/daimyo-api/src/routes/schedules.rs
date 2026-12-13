@@ -571,6 +571,7 @@ async fn run_now(state: &ApiState, row: &ScheduleRow) -> Response {
                     parent_tool_call_id: None,
                     model: None,
                     reasoning_effort: None,
+                    ..Default::default()
                 },
                 &declared,
             )

@@ -80,6 +80,14 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub on_closed: Option<SessionClosedPolicy>,
+    /// Optional expected revision id; returns `409 revision_changed` on drift (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub expected_revision: Option<daimyo_types::ids::RevisionId>,
+    /// Optional narrow-only grant subset retained from the pinned revision (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<Object>>)]
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
 }
 /// Query of `GET /v1/sessions/{id}/jobs/{job_id}/output`.
 #[derive(Clone, Debug, Default, serde::Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
@@ -125,6 +133,10 @@ pub struct SendMessageRequest {
     /// Optional reasoning effort override for this turn (supported harnesses only).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional narrow-only grant subset retained from the session's ceiling (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<Object>>)]
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
 }
 
 /// Metadata returned when a message was admitted as an in-turn steer rather
@@ -225,6 +237,12 @@ pub struct SessionDoc {
     /// Optional stable lookup key scoped to `(org, project, agent, owner)` (SPEC-0005 Stage 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Canonical SHA-256 hex digest of the effective grants admitted for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
+    /// Grant epoch bound to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_epoch: Option<i64>,
 }
 
 /// State filter accepted by `GET /v1/sessions` (`open` matches `hot` or `cold`).
@@ -387,6 +405,8 @@ pub async fn create_session(
         outcome,
         key: body.key,
         on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
+        expected_revision: body.expected_revision,
+        grant_scope: body.grant_scope,
     };
     match state.sessions().create(&principal, &request).await {
         Ok(session) => (StatusCode::OK, Json(session_doc(&session))).into_response(),
@@ -670,6 +690,7 @@ pub async fn send_message(
         outcome,
         model: body.model,
         reasoning_effort: body.reasoning_effort,
+        grant_scope: body.grant_scope,
     };
     match state.sessions().send(&principal, &session, &message).await {
         Ok(turn) => Json(turn_doc(&turn)).into_response(),
@@ -1427,6 +1448,8 @@ fn session_doc(view: &SessionView) -> SessionDoc {
         swarm_id: view.swarm_id.clone(),
         swarm_alias: view.swarm_alias.clone(),
         key: view.key.clone(),
+        effective_grant_digest: view.effective_grant_digest.clone(),
+        grant_epoch: view.grant_epoch,
     }
 }
 

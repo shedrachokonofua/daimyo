@@ -291,6 +291,12 @@ pub struct TaskView {
     /// Recorded spend of this task in USD from the spend ledger, when present.
     #[serde(default, rename = "costUsd", skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Canonical SHA-256 hex digest of the effective grants admitted for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
+    /// Grant epoch bound to this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_epoch: Option<i64>,
 }
 
 /// An arbitrary JSON document, for endpoints whose body is not a fixed shape.
@@ -586,6 +592,9 @@ pub struct AgentView {
     /// Operations the stable revision serves, in declaration order; empty
     /// when the agent has no stable endpoint or its revision is not ready.
     pub operations: Vec<OperationView>,
+    /// Compiled content hash of the spec accepted by `PUT`/`PATCH .../agents/{name}` (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiled_revision_hash: Option<String>,
 }
 
 /// The body of `POST …/tasks`.
@@ -633,6 +642,14 @@ pub struct CreateTaskRequest {
     /// kinds only).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional expected revision id; returns `409 revision_changed` on drift (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub expected_revision: Option<RevisionId>,
+    /// Optional narrow-only grant subset retained from the pinned revision (§8.6).
+    #[serde(default)]
+    #[schema(value_type = Option<Vec<Object>>)]
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
 }
 
 /// Query parameters of `GET /v1/tasks`.

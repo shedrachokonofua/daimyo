@@ -128,6 +128,33 @@ pub struct CreateSession {
     pub key: Option<String>,
     /// Behavior when `key` matches a previously closed session (defaults to `Recreate`).
     pub on_closed: SessionClosedPolicy,
+    /// Optional expected revision id; fails with `409 revision_changed` on drift (§8.6).
+    pub expected_revision: Option<RevisionId>,
+    /// Optional narrow-only subset of the pinned revision's grants (§8.6).
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
+}
+
+impl Default for CreateSession {
+    fn default() -> Self {
+        Self {
+            org: OrgName::new("default").expect("valid org"),
+            project: ProjectName::new("default").expect("valid project"),
+            agent: AgentName::new("default").expect("valid agent"),
+            operation: OperationName::new("default").expect("valid operation"),
+            endpoint: None,
+            idle_ttl: None,
+            max_lifetime: None,
+            message: None,
+            outcome: None,
+            idempotency_key: String::new(),
+            trigger: TriggerKind::Api,
+            memory: Vec::new(),
+            key: None,
+            on_closed: SessionClosedPolicy::Recreate,
+            expected_revision: None,
+            grant_scope: None,
+        }
+    }
 }
 
 /// Request to deliver a turn to a keyed session, creating, reusing, recreating, or
@@ -239,6 +266,8 @@ pub struct SendMessage {
     pub model: Option<String>,
     /// Optional reasoning effort override for this turn (supported harnesses only).
     pub reasoning_effort: Option<String>,
+    /// Optional narrow-only subset of the session's effective grants for this turn (§8.6).
+    pub grant_scope: Option<Vec<daimyo_types::crd::GrantSpec>>,
 }
 
 impl Default for SendMessage {
@@ -253,6 +282,7 @@ impl Default for SendMessage {
             outcome: None,
             model: None,
             reasoning_effort: None,
+            grant_scope: None,
         }
     }
 }
@@ -316,6 +346,12 @@ pub struct SessionView {
     pub steer: daimyo_types::session::SteerCapability,
     /// Live agent and command jobs, independent of the foreground turn.
     pub job_counts: daimyo_types::jobs::JobCounts,
+    /// Canonical SHA-256 hex digest of the effective grants admitted for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
+    /// Grant epoch bound to this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_epoch: Option<i64>,
 }
 
 impl SessionView {
@@ -371,6 +407,8 @@ impl SessionView {
                     == Some("molecule"),
             },
             job_counts: daimyo_types::jobs::JobCounts::default(),
+            effective_grant_digest: None,
+            grant_epoch: None,
         })
     }
 }
@@ -635,7 +673,35 @@ impl Sessions {
         }
 
         let revision = resolve(&mut tx, req, endpoint).await?;
+        if let Some(expected) = &req.expected_revision
+            && *expected != revision
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "endpoint {endpoint:?} resolved to revision {revision}, expected {expected}"
+                ))
+                .with_extra("code", json!("revision_changed"))
+                .with_extra("expectedRevision", json!(expected.as_str()))
+                .with_extra("actualRevision", json!(revision.as_str())));
+        }
         let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        let narrowed_grants = match &req.grant_scope {
+            Some(scope) => {
+                let narrowed = daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
+                    .map_err(|detail| {
+                        Problem::new(ProblemKind::PolicyDenied)
+                            .with_detail(detail)
+                            .with_extra("code", json!("grant_scope_denied"))
+                    })?;
+                Some(narrowed)
+            }
+            None => None,
+        };
+        let effective_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
+            narrowed_grants
+                .as_deref()
+                .unwrap_or(compiled.grants.as_slice()),
+        );
         require_operation(&compiled, &req.operation, &revision)?;
         let spec = agent_spec(&mut tx, req).await?;
         let sessions_spec = spec.sessions.clone().filter(|sessions| sessions.enabled);
@@ -713,6 +779,14 @@ impl Sessions {
         sessions::set_runtime(&mut tx, &id, runtime)
             .await
             .map_err(unavailable)?;
+        daimyo_store::grant_state::set_session_grants(
+            &mut tx,
+            &id,
+            narrowed_grants.as_deref(),
+            &effective_grant_digest,
+        )
+        .await
+        .map_err(unavailable)?;
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &id, parent_session)
                 .await
@@ -939,6 +1013,7 @@ impl Sessions {
             memory: req.memory.clone(),
             key: Some(req.key.clone()),
             on_closed: req.on_closed,
+            ..Default::default()
         };
         let revision = resolve(&mut tx, &create_probe, endpoint).await?;
         let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
@@ -1028,6 +1103,10 @@ impl Sessions {
         .await
         .map_err(unavailable)?;
         sessions::set_runtime(&mut tx, &id, runtime)
+            .await
+            .map_err(unavailable)?;
+        let digest = daimyo_types::grant_scope::effective_grant_digest(&compiled.grants);
+        daimyo_store::grant_state::set_session_grants(&mut tx, &id, None, &digest)
             .await
             .map_err(unavailable)?;
         if let Some(parent_session) = &parent_session {
@@ -1180,6 +1259,7 @@ impl Sessions {
         }
         let steer_allowed = msg.model.is_none()
             && msg.reasoning_effort.is_none()
+            && msg.grant_scope.is_none()
             && operation.is_none_or(|operation| operation.as_str() == row.turn_operation);
         if let Some(turn) =
             admit_steer(&self.deps, &mut tx, principal, &row, msg, steer_allowed).await?
@@ -1200,6 +1280,7 @@ impl Sessions {
             msg.outcome.clone(),
             msg.model.as_deref(),
             msg.reasoning_effort.as_deref(),
+            msg.grant_scope.as_deref(),
         )
         .await?;
         tx.commit().await.map_err(unavailable)?;
@@ -2063,7 +2144,7 @@ async fn queue_turn(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0, None,
-        None,
+        None, None,
     )
     .await
 }
@@ -2082,6 +2163,7 @@ async fn queue_turn_with_overrides(
     outcome: Option<daimyo_types::outcome::ResolvedOutcome>,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
+    grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps,
@@ -2098,6 +2180,7 @@ async fn queue_turn_with_overrides(
         0,
         model,
         reasoning_effort,
+        grant_scope,
     )
     .await
 }
@@ -2118,7 +2201,7 @@ pub(crate) async fn queue_turn_with_hop(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
-        swarm_hop, None, None,
+        swarm_hop, None, None, None,
     )
     .await
 }
@@ -2139,6 +2222,7 @@ async fn queue_turn_inner(
     swarm_hop: i32,
     model: Option<&str>,
     reasoning_effort: Option<&str>,
+    grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -2182,6 +2266,30 @@ async fn queue_turn_inner(
     let operation_spec = require_operation(&compiled, &operation, &revision)?;
     validate_turn_input(input, trigger, &operation_spec.input_schema, &operation)?;
     admission::validate_harness_overrides(&compiled, model, reasoning_effort)?;
+    let session_grant_state = daimyo_store::grant_state::get_session(conn, &session)
+        .await
+        .map_err(unavailable)?;
+    let session_ceiling = session_grant_state
+        .as_ref()
+        .and_then(|s| s.effective_grants.as_deref())
+        .unwrap_or(compiled.grants.as_slice());
+    let turn_effective_grants = match grant_scope {
+        Some(scope) => {
+            let narrowed = daimyo_types::grant_scope::narrow_grants(session_ceiling, scope)
+                .map_err(|detail| {
+                    Problem::new(ProblemKind::PolicyDenied)
+                        .with_detail(detail)
+                        .with_extra("code", json!("grant_scope_denied"))
+                })?;
+            Some(narrowed)
+        }
+        None => session_grant_state.and_then(|s| s.effective_grants),
+    };
+    let turn_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
+        turn_effective_grants
+            .as_deref()
+            .unwrap_or(compiled.grants.as_slice()),
+    );
 
     // Replaying an existing task costs nothing. Check new turns (including
     // job deliveries) before warming a cold session or reserving swarm spend.
@@ -2260,6 +2368,14 @@ async fn queue_turn_inner(
     tasks::set_runtime(conn, &task, runtime_class(&compiled))
         .await
         .map_err(unavailable)?;
+    daimyo_store::grant_state::set_task_grants(
+        conn,
+        &task,
+        turn_effective_grants.as_deref(),
+        &turn_grant_digest,
+    )
+    .await
+    .map_err(unavailable)?;
     if let Some((swarm_id, reserved_usd)) = swarm_reservation {
         tasks::set_swarm_turn(conn, &task, &swarm_id, reserved_usd, swarm_hop)
             .await
@@ -2822,6 +2938,13 @@ async fn load_view(conn: &mut PgConnection, id: &SessionId) -> Result<SessionVie
     view.background_jobs = jobs::capability(&compiled);
     view.steer = steer_capability(&compiled, &row);
     view.job_counts = jobs::counts(conn, id).await;
+    if let Some(grant_state) = daimyo_store::grant_state::get_session(conn, id)
+        .await
+        .map_err(unavailable)?
+    {
+        view.effective_grant_digest = grant_state.effective_grant_digest;
+        view.grant_epoch = Some(grant_state.grant_epoch);
+    }
     Ok(view)
 }
 

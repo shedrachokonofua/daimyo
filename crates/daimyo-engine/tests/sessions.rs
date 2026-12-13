@@ -303,6 +303,7 @@ impl Harness {
             outcome: None,
             key: None,
             on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+            ..Default::default()
         }
     }
 
@@ -13091,6 +13092,7 @@ fn background_call(org: &OrgName) -> daimyo_engine::CreateTask {
         parent_tool_call_id: Some("mcp:s:1".into()),
         model: None,
         reasoning_effort: None,
+        ..Default::default()
     }
 }
 
@@ -13331,6 +13333,7 @@ async fn external_agent_refuses_request_time_memory_attachments() {
         parent_tool_call_id: None,
         model: None,
         reasoning_effort: None,
+        ..Default::default()
     };
     let task_err = daimyo_engine::Admission::new(harness.deps.clone())
         .create_task(&harness.principal(), &task_req)

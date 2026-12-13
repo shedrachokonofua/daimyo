@@ -1093,7 +1093,7 @@ pub(crate) async fn write_agent(
         None
     };
     let schemas = store.schemas(namespace);
-    if let Err(errors) = tokio::time::timeout(
+    let compiled_hash = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
         compile_revision(
             &typed,
@@ -1106,8 +1106,12 @@ pub(crate) async fn write_agent(
     .await
     .map_err(|_| unavailable("agent compiler input lookup timed out"))?
     {
-        conditions.extend(errors);
-    }
+        Ok(compiled) => Some(compiled.content_hash),
+        Err(errors) => {
+            conditions.extend(errors);
+            None
+        }
+    };
     if !conditions.is_empty() {
         return Err(invalid("agent spec failed compiler validation")
             .with_extra("errors", json!(conditions)));
@@ -1149,7 +1153,7 @@ pub(crate) async fn write_agent(
         .await?;
     let labels = metadata_labels(&applied)?;
     drop(lock);
-    agent_view(state, &org, project, agent, labels, summary).await
+    agent_view(state, &org, project, agent, labels, summary, compiled_hash).await
 }
 
 fn metadata_labels(object: &Value) -> Result<BTreeMap<String, String>, Problem> {
@@ -1166,6 +1170,7 @@ async fn agent_view(
     agent: AgentName,
     labels: BTreeMap<String, String>,
     mut summary: crate::dto::AgentSpecSummary,
+    compiled_revision_hash: Option<String>,
 ) -> Result<Value, Problem> {
     let revisions = crate::state::agent_revisions(state.store(), org, agent.as_str()).await?;
     let endpoints = crate::state::agent_endpoints(state.store(), org, agent.as_str()).await?;
@@ -1184,6 +1189,7 @@ async fn agent_view(
         revisions,
         endpoints,
         operations,
+        compiled_revision_hash,
     })
     .map_err(|e| unavailable(e.to_string()))
 }
@@ -1228,7 +1234,7 @@ pub(crate) async fn delete_agent(
             |doc| serde::Deserialize::deserialize(&doc["spec"]),
         )
         .map_err(|e| unavailable(format!("invalid agent summary: {e}")))?;
-    let snapshot = agent_view(state, &org, project, agent.clone(), labels, summary).await?;
+    let snapshot = agent_view(state, &org, project, agent.clone(), labels, summary, None).await?;
     if let Some(previous) = &previous {
         store
             .delete(&namespace, "Agent", agent.as_str(), previous)

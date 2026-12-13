@@ -1270,6 +1270,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 memory: Vec::new(),
                 key: Some("incident:talos-oom".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                ..Default::default()
             },
         )
         .await
@@ -1294,6 +1295,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 memory: Vec::new(),
                 key: Some("incident:talos-oom".into()),
                 on_closed: SessionClosedPolicy::Recreate,
+                ..Default::default()
             },
         )
         .await
@@ -1352,6 +1354,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 memory: Vec::new(),
                 key: Some("incident:talos-oom".into()),
                 on_closed: SessionClosedPolicy::Reject,
+                ..Default::default()
             },
         )
         .await
@@ -1602,6 +1605,7 @@ async fn stage2_session_alarms_cold_wake_and_close_cancel() {
                 memory: Vec::new(),
                 key: None,
                 on_closed: SessionClosedPolicy::Recreate,
+                ..Default::default()
             },
         )
         .await

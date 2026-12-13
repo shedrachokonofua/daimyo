@@ -2547,6 +2547,7 @@ impl Guard {
                 0,
                 None,
                 None,
+                None,
             )
             .await
             .map_err(|e| format!("steer fallback admission: {e:?}"))?;
@@ -3787,7 +3788,29 @@ impl Guard {
         // chain names them: the file read rule (§11c.2) walks it to the
         // caller the session was opened by.
         let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
-        let grants = self.compiled.grants.as_slice();
+        let grant_state =
+            {
+                let mut conn =
+                    self.deps.store.engine_conn().await.map_err(|e| {
+                        format!("opening connection to read session grant state: {e}")
+                    })?;
+                daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
+                    .await
+                    .map_err(|e| format!("reading session grant state: {e}"))?
+            };
+        if grant_state
+            .as_ref()
+            .is_some_and(|state| state.grant_revoked_epoch.is_some())
+        {
+            return Err(
+                "session grants have been revoked; refusing to mint or renew credentials"
+                    .to_owned(),
+            );
+        }
+        let effective_grants = grant_state.and_then(|state| state.effective_grants);
+        let grants = effective_grants
+            .as_deref()
+            .unwrap_or(self.compiled.grants.as_slice());
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
         let set = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
