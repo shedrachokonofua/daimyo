@@ -233,9 +233,9 @@ async fn insert_unlinked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<A
         r#"
         INSERT INTO audit (
             org_id, ts, principal, act, action, resource, decision, policy_ids,
-            request_id, detail, chain_version
+            request_id, detail, prev_hash, hash, chain_version
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, '', '', $11)
         RETURNING id
         "#,
     )
@@ -324,11 +324,23 @@ pub async fn link_org_batch(
     // Fetch committed unlinked rows visible to this snapshot via
     // `audit_unlinked_idx` (org_id, id) WHERE seq IS NULL. Rows still open in
     // concurrent transactions are invisible now and will be linked in a later
-    // batch with a higher `seq`.
-    let unlinked: Vec<AuditRow> = sqlx::query_as(
+    // batch with a higher `seq`. New replicas store `hash = ''`; old replicas
+    // during a rolling deploy or after rollback store a non-empty hash (and
+    // already emitted an outbox event).
+    #[derive(sqlx::FromRow)]
+    struct UnlinkedRow {
+        #[sqlx(flatten)]
+        row: AuditRow,
+        needs_outbox: bool,
+    }
+
+    let unlinked: Vec<UnlinkedRow> = sqlx::query_as(
         r#"
         SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
-               policy_ids, request_id, detail, prev_hash, hash
+               policy_ids, request_id, detail,
+               NULL::text AS prev_hash,
+               NULL::text AS hash,
+               (hash = '') AS needs_outbox
         FROM audit
         WHERE org_id = $1 AND seq IS NULL
         ORDER BY id
@@ -352,8 +364,11 @@ pub async fn link_org_batch(
     let mut hashes = Vec::with_capacity(count);
     let mut outbox_events = Vec::with_capacity(count);
 
-    for mut row in unlinked {
-        let had_no_outbox = row.prev_hash.is_none();
+    for UnlinkedRow {
+        mut row,
+        needs_outbox,
+    } in unlinked
+    {
         let seq = next_seq;
         next_seq += 1;
         let hash = chain_hash(&prev_hash, &canonical_record(&row_shape_of(&row)));
@@ -364,7 +379,7 @@ pub async fn link_org_batch(
         row.seq = Some(seq);
         row.prev_hash = Some(prev_hash);
         row.hash = Some(hash.clone());
-        if had_no_outbox {
+        if needs_outbox {
             let event = CloudEvent::new(
                 format!("/orgs/{org}"),
                 format!("audit/{}", row.id),
@@ -631,7 +646,9 @@ pub async fn list_day(
     let rows: Vec<AuditRow> = sqlx::query_as(
         r#"
         SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
-               policy_ids, request_id, detail, prev_hash, hash
+               policy_ids, request_id, detail,
+               CASE WHEN seq IS NOT NULL THEN prev_hash END AS prev_hash,
+               CASE WHEN seq IS NOT NULL THEN hash END AS hash
         FROM audit
         WHERE org_id = $1 AND ts >= $2 AND ts < $3
         ORDER BY seq ASC NULLS LAST, id ASC
@@ -980,7 +997,9 @@ pub async fn rehash_legacy(conn: &mut PgConnection) -> Result<u64> {
         let rows: Vec<AuditRow> = sqlx::query_as(
             r#"
             SELECT id, seq, org_id, ts, principal, act, action, resource, decision,
-                   policy_ids, request_id, detail, prev_hash, hash
+                   policy_ids, request_id, detail,
+                   CASE WHEN seq IS NOT NULL THEN prev_hash END AS prev_hash,
+                   CASE WHEN seq IS NOT NULL THEN hash END AS hash
             FROM audit
             WHERE org_id = $1
               AND ((seq IS NOT NULL AND seq >= $2) OR (seq IS NULL AND chain_version < $3))

@@ -623,8 +623,8 @@ async fn claim_export_blocks_on_unlinked_row_but_ignores_next_day_unlinked() {
 
     // Insert an unlinked row on `day`.
     sqlx::query(
-        "INSERT INTO audit (org_id, ts, principal, action, resource, decision, chain_version) \
-         VALUES ($1, $2, 'user:a', 'task::read', 'tasks/1', 'allow', 2)",
+        "INSERT INTO audit (org_id, ts, principal, action, resource, decision, prev_hash, hash, chain_version) \
+         VALUES ($1, $2, 'user:a', 'task::read', 'tasks/1', 'allow', '', '', 2)",
     )
     .bind(org.as_str())
     .bind(day.and_hms_opt(12, 0, 0).unwrap().and_utc())
@@ -642,8 +642,8 @@ async fn claim_export_blocks_on_unlinked_row_but_ignores_next_day_unlinked() {
     // Link `day`'s row, then insert an unlinked row on `next_day`.
     audit::link_org_on(&mut conn, &org).await.expect("link");
     sqlx::query(
-        "INSERT INTO audit (org_id, ts, principal, action, resource, decision, chain_version) \
-         VALUES ($1, $2, 'user:a', 'task::read', 'tasks/2', 'allow', 2)",
+        "INSERT INTO audit (org_id, ts, principal, action, resource, decision, prev_hash, hash, chain_version) \
+         VALUES ($1, $2, 'user:a', 'task::read', 'tasks/2', 'allow', '', '', 2)",
     )
     .bind(org.as_str())
     .bind(next_day.and_hms_opt(0, 1, 0).unwrap().and_utc())
@@ -669,6 +669,261 @@ async fn claim_export_blocks_on_unlinked_row_but_ignores_next_day_unlinked() {
         .expect("claim next_day");
     assert_eq!(claim, ExportClaim::UnlinkedPending(1));
     tx.rollback().await.expect("rollback");
+}
+
+/// Regression for B1 (rolling deploy and Helm rollback):
+/// - New replicas write `seq IS NULL` with `prev_hash = ''` and `hash = ''`
+///   (`NOT NULL`), so old replicas running `origin/main`'s non-null `hash!`
+///   head query never fail with `UnexpectedNullError` during a rolling deploy
+///   or after rolling back to an old release without a linker.
+/// - When the linker runs (during rolling deploy or after re-deploying), both
+///   new-replica unlinked rows and old-replica `seq IS NULL` rows are linked
+///   into one unbroken chain without duplicating outbox events for old rows.
+#[tokio::test]
+async fn old_replica_append_and_rollback_succeed_alongside_unlinked_rows() {
+    let (_db, owner_url) = fresh_database().await;
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    let org = OrgName::new("seven30").unwrap();
+
+    // 1. Seed one linked row so the org has a real chain head.
+    audit::append(&mut conn, &record("seven30", "pre-rollout"))
+        .await
+        .expect("append pre-rollout");
+    audit::link_org_on(&mut conn, &org).await.expect("link 1");
+
+    // 2. New replica appends an unlinked row (`seq IS NULL`, `hash = ''`).
+    audit::append(&mut conn, &record("seven30", "new-replica-unlinked"))
+        .await
+        .expect("append unlinked");
+
+    // 3. Old replica (`origin/main` `append_locked`) runs its exact non-null
+    //    head query while the newest row by `id` is still unlinked, then
+    //    inserts an old-style row (simulating rolling deploy or Helm rollback).
+    for idx in 0..2 {
+        let old_head: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT hash FROM (
+                SELECT org_id, hash FROM audit
+                WHERE (org_id, id) <= ($1, 9223372036854775807)
+                ORDER BY org_id DESC, id DESC
+                LIMIT 1
+            ) AS newest
+            WHERE org_id = $1
+            "#,
+        )
+        .bind(org.as_str())
+        .fetch_optional(&mut conn)
+        .await
+        .expect("old replica non-null head read must not fail with UnexpectedNullError");
+
+        let prev = old_head.unwrap_or_else(|| audit::GENESIS_PREV_HASH.to_owned());
+        if idx == 0 {
+            assert_eq!(
+                prev, "",
+                "unlinked newest row returns empty string, not NULL"
+            );
+        } else {
+            assert_ne!(
+                prev, "",
+                "second old-replica append reads the first old-replica hash"
+            );
+        }
+
+        let old_hash = format!("{:064x}", idx + 1);
+        sqlx::query(
+            "INSERT INTO audit (org_id, ts, principal, action, resource, decision, \
+                                policy_ids, detail, prev_hash, hash, chain_version) \
+             VALUES ($1, now(), 'user:old', $2, 'tasks/old', 'allow', ARRAY['baseline'], \
+                     '{}'::jsonb, $3, $4, 2)",
+        )
+        .bind(org.as_str())
+        .bind(format!("old-replica-{idx}"))
+        .bind(&prev)
+        .bind(&old_hash)
+        .execute(&mut conn)
+        .await
+        .expect("old replica insert succeeds");
+    }
+
+    // Old-style non-null read of prev_hash/hash also never encounters NULL.
+    let non_null_rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT prev_hash, hash FROM audit WHERE org_id = $1 ORDER BY id")
+            .bind(org.as_str())
+            .fetch_all(&mut conn)
+            .await
+            .expect("all prev_hash/hash values remain NOT NULL");
+    assert_eq!(non_null_rows.len(), 4);
+
+    let outbox_before: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+        .fetch_one(&mut conn)
+        .await
+        .expect("outbox before");
+    assert_eq!(outbox_before, 1, "only pre-rollout row was linked so far");
+
+    // 4. Linker catches up: links the new-replica row AND both old-replica rows
+    //    onto the true chain head, emitting outbox only for the new-replica row.
+    let linked = audit::link_org_on(&mut conn, &org)
+        .await
+        .expect("link mixed rows");
+    assert_eq!(linked, 3);
+
+    let report = audit::verify_org(&mut conn, &org).await.expect("verify");
+    assert_eq!(
+        report,
+        audit::ChainReport {
+            records: 4,
+            unlinked: 0,
+            broken: None,
+        }
+    );
+
+    let outbox_after: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+        .fetch_one(&mut conn)
+        .await
+        .expect("outbox after");
+    assert_eq!(
+        outbox_after, 2,
+        "linker emits outbox for new-replica row without duplicating old-replica outbox rows"
+    );
+}
+
+/// Regression for B2: migration `0098_audit_backfill_seq.sql` backfills in
+/// committed 10,000-row batches (`-- no-transaction`), resumes cleanly if
+/// interrupted mid-org, and `0101` validates `audit_linked_hashes_chk`.
+#[tokio::test]
+async fn migration_0098_backfill_is_batched_and_resumable() {
+    let admin_url = base_url();
+    let db_name = format!(
+        "daimyo_test_b2_{}",
+        ulid::Ulid::generate().to_string().to_lowercase()
+    );
+    let mut admin = PgConnection::connect(&admin_url).await.expect("admin");
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {db_name}")))
+        .execute(&mut admin)
+        .await
+        .expect("create empty db");
+    let db_url = url_for(&admin_url, "daimyo", &db_name);
+
+    let test_result = async {
+        // Apply migrations 0001..=0097 (schema added, backfill not yet run).
+        let mut pre_migrator = sqlx::migrate::Migrator::new(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/migrations"
+        )))
+        .await
+        .expect("load migrations");
+        pre_migrator.migrations = pre_migrator
+            .migrations
+            .iter()
+            .filter(|m| m.version <= 97)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&db_url)
+            .await
+            .expect("connect pool");
+        pre_migrator.run(&pool).await.expect("run 0001..=0097");
+        pool.close().await;
+
+        let mut conn = PgConnection::connect(&db_url).await.expect("connect db");
+        // Seed 23,000 rows across 2 orgs (> 2 batches of 10,000 for alpha).
+        sqlx::query(
+            r#"
+            INSERT INTO audit (org_id, ts, principal, action, resource, decision,
+                               detail, prev_hash, hash, chain_version)
+            SELECT
+                CASE WHEN g <= 21000 THEN 'alpha' ELSE 'beta' END,
+                now() - ((23000 - g) * interval '1 second'),
+                'user:seed',
+                'task::read',
+                'tasks/' || g,
+                'allow',
+                '{}'::jsonb,
+                repeat('0', 64),
+                lpad(to_hex(g), 64, '0'),
+                2
+            FROM generate_series(1, 23000) AS g
+            "#,
+        )
+        .execute(&mut conn)
+        .await
+        .expect("seed 23000 rows");
+
+        // Simulate an interrupted first attempt of 0098: first 10,000 rows of
+        // `alpha` were committed before interruption.
+        sqlx::query(
+            r#"
+            WITH first_batch AS (
+                SELECT id, row_number() OVER (ORDER BY id) AS new_seq
+                FROM audit
+                WHERE org_id = 'alpha'
+                ORDER BY id
+                LIMIT 10000
+            )
+            UPDATE audit a
+            SET seq = b.new_seq
+            FROM first_batch b
+            WHERE a.id = b.id
+            "#,
+        )
+        .execute(&mut conn)
+        .await
+        .expect("simulate partial batch");
+        conn.close().await.expect("close before migrate");
+
+        // Run remaining migrations (0098 batched backfill, 0099-0100 indexes, 0101 validate).
+        Store::migrate(&db_url).await.expect("Store::migrate");
+
+        let mut conn = PgConnection::connect(&db_url).await.expect("reconnect");
+        for (org, expected) in [("alpha", 21000_i64), ("beta", 2000_i64)] {
+            let (count, min_seq, max_seq, distinct_seq, out_of_order): (
+                i64,
+                Option<i64>,
+                Option<i64>,
+                i64,
+                i64,
+            ) = sqlx::query_as(
+                r#"
+                WITH ordered AS (
+                    SELECT id, seq, lag(id) OVER (ORDER BY seq) AS prev_id
+                    FROM audit
+                    WHERE org_id = $1
+                )
+                SELECT count(*), min(seq), max(seq), count(DISTINCT seq),
+                       count(*) FILTER (WHERE prev_id IS NOT NULL AND id <= prev_id)
+                FROM ordered
+                "#,
+            )
+            .bind(org)
+            .fetch_one(&mut conn)
+            .await
+            .expect("check org");
+            assert_eq!(count, expected, "{org} row count");
+            assert_eq!(min_seq, Some(1), "{org} min seq");
+            assert_eq!(max_seq, Some(expected), "{org} max seq");
+            assert_eq!(distinct_seq, expected, "{org} contiguous distinct seq");
+            assert_eq!(out_of_order, 0, "{org} seq matches id order");
+        }
+
+        let validated: bool = sqlx::query_scalar(
+            "SELECT convalidated FROM pg_constraint WHERE conname = 'audit_linked_hashes_chk'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .expect("check constraint");
+        assert!(validated, "0101 must validate audit_linked_hashes_chk");
+        conn.close().await.expect("close");
+    }
+    .await;
+
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {db_name} WITH (FORCE)"
+    )))
+    .execute(&mut admin)
+    .await;
+    test_result
 }
 
 /// Pre-0097 migration test: runs only migrations 0001..=0096 on a fresh

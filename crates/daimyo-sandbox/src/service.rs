@@ -558,13 +558,12 @@ impl SandboxService {
     /// One org's stale `creating` sandboxes, judged against one listing of its
     /// pods: a pod that is running means the launch had started it, so the row
     /// catches up to `ready`; every other row goes through `fail`.
+    ///
+    /// Never finishes rows on a missing `orgs` row alone: a transient Org CR
+    /// delete/recreate must not mark live sandboxes `deleted`. Only a
+    /// confirmed-absent tasks namespace (HTTP 404) finishes rows without
+    /// deleting pods.
     async fn resolve_org_creating(&self, org: &OrgName, rows: &[SandboxRow]) -> Result<usize> {
-        if !self.org_configured(org).await? {
-            let reason = format!("org {org} is not configured on this server");
-            return self
-                .finish_rows_without_pod_delete(org, rows, &reason)
-                .await;
-        }
         let listed = match self
             .pods(org)
             .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
@@ -573,8 +572,7 @@ impl SandboxService {
             Ok(listed) => listed,
             Err(err) => {
                 if self.tasks_namespace_missing(org).await {
-                    let ns = daimyo_types::crd::tasks_namespace(org);
-                    let reason = format!("tasks namespace {ns} does not exist");
+                    let reason = self.missing_namespace_reason(org).await;
                     return self
                         .finish_rows_without_pod_delete(org, rows, &reason)
                         .await;
@@ -1147,23 +1145,31 @@ impl SandboxService {
         Ok(finished)
     }
 
+    /// Explains why a sandbox was finished without a Kubernetes pod delete
+    /// after confirming `<org>-tasks` is absent (404).
+    async fn missing_namespace_reason(&self, org: &OrgName) -> String {
+        let ns = daimyo_types::crd::tasks_namespace(org);
+        match self.org_configured(org).await {
+            Ok(false) => {
+                format!("org {org} is not configured and tasks namespace {ns} does not exist")
+            }
+            _ => format!("tasks namespace {ns} does not exist"),
+        }
+    }
+
     /// Deletes the pod (and any SandboxClaim) and records `deleted`, emitting
     /// both state changes.
     ///
-    /// A sandbox whose org is not configured on this server, or whose tasks
-    /// namespace does not exist (confirmed by checking the Namespace object,
-    /// not by trusting a 403), is finished as `deleted` with a reason, once,
-    /// with one log line.
+    /// Always attempts the Kubernetes delete first so expired sandboxes in an
+    /// existing tasks namespace still have their pods removed (even if the
+    /// org's mirrored row briefly disappeared). Only when the delete fails and
+    /// `GET /api/v1/namespaces/<org>-tasks` confirms the tasks namespace does
+    /// not exist (404) is the sandbox finished as `deleted` with a reason,
+    /// once, with one log line. A 403 in an existing namespace stays an error.
     async fn destroy(&self, row: &SandboxRow) -> Result<()> {
         let org = OrgName::new(&row.org_id).map_err(|source| {
             daimyo_store::StoreError::invalid_id("org", row.org_id.clone(), source)
         })?;
-        if !self.org_configured(&org).await? {
-            let reason = format!("org {org} is not configured on this server");
-            self.finish_without_pod_delete(row, &org, row.state, &reason)
-                .await?;
-            return Ok(());
-        }
         let mut tx = self.store.org_tx(&org).await?;
         // A retry after a failed pod delete is already in `deleting`.
         let changed = if row.state == SandboxState::Deleting {
@@ -1179,8 +1185,7 @@ impl SandboxService {
 
         if let Err(err) = self.backend.delete(&org, &row.id, row.pod.as_deref()).await {
             if self.tasks_namespace_missing(&org).await {
-                let ns = daimyo_types::crd::tasks_namespace(&org);
-                let reason = format!("tasks namespace {ns} does not exist");
+                let reason = self.missing_namespace_reason(&org).await;
                 self.finish_without_pod_delete(row, &org, SandboxState::Deleting, &reason)
                     .await?;
                 return Ok(());
@@ -1359,13 +1364,11 @@ impl SandboxService {
     }
 
     /// The lost sandboxes of one org, judged against one listing of its pods.
+    ///
+    /// Never finishes live `ready` or `creating` rows just because the org's
+    /// mirrored `orgs` row is absent (e.g. a transient Org CR recreate): only a
+    /// confirmed-absent tasks namespace (HTTP 404) finishes them as `deleted`.
     async fn reconcile_org(&self, org: &OrgName, rows: &[SandboxRow]) -> Result<usize> {
-        if !self.org_configured(org).await? {
-            let reason = format!("org {org} is not configured on this server");
-            return self
-                .finish_rows_without_pod_delete(org, rows, &reason)
-                .await;
-        }
         let listed = match self
             .pods(org)
             .list(&ListParams::default().labels(manifest::LABEL_SANDBOX))
@@ -1374,8 +1377,7 @@ impl SandboxService {
             Ok(listed) => listed,
             Err(err) => {
                 if self.tasks_namespace_missing(org).await {
-                    let ns = daimyo_types::crd::tasks_namespace(org);
-                    let reason = format!("tasks namespace {ns} does not exist");
+                    let reason = self.missing_namespace_reason(org).await;
                     return self
                         .finish_rows_without_pod_delete(org, rows, &reason)
                         .await;
