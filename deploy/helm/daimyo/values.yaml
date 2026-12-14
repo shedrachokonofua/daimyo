@@ -237,7 +237,7 @@ secrets:
 initContainer:
   image:
     repository: busybox
-    tag: "1.37"
+    tag: "1.38"
     pullPolicy: IfNotPresent
 
 # -- Files the server reads credentials from. Each entry mounts one key of
