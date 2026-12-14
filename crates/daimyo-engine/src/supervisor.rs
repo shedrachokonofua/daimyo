@@ -2640,7 +2640,7 @@ impl Supervisor {
             files,
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: journalled,
-            readonly_inputs: crate::files::has_file_set_inputs(&self.row.files),
+            readonly_input_slots: crate::files::file_set_slots(&self.row.files),
             mounts: self.compiled.mounts.clone(),
             workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
             cache_affinity: None,

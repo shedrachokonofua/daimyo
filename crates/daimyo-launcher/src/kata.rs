@@ -2370,7 +2370,7 @@ mod restore_tests {
             files: None,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
-            readonly_inputs: false,
+            readonly_input_slots: Vec::new(),
             mounts: Vec::new(),
             workspace: WorkspaceVolume::EmptyDir,
             cache_affinity: None,

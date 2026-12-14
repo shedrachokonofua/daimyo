@@ -80,7 +80,7 @@ fn spec() -> LaunchSpec {
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
-        readonly_inputs: false,
+        readonly_input_slots: Vec::new(),
         mounts: Vec::new(),
         workspace: crate::WorkspaceVolume::EmptyDir,
         cache_affinity: None,
@@ -775,12 +775,15 @@ fn rendered_pods_never_nest_writable_mounts_under_read_only_mounts() {
     for with_memory in [false, true] {
         for session in [false, true] {
             for with_inputs in [false, true] {
-                for readonly_inputs in [false, true] {
+                for readonly_slots in [
+                    Vec::new(),
+                    vec!["asgn-1/design".to_owned(), "asgn-1/assets".to_owned()],
+                ] {
                     for with_journal in [false, true] {
                         for with_nix in [false, true] {
                             let mut spec = if with_memory { memory_spec() } else { spec() };
                             spec.workspace_readonly_in_sidecar = session;
-                            spec.readonly_inputs = readonly_inputs;
+                            spec.readonly_input_slots = readonly_slots.clone();
                             spec.files = with_inputs.then(|| {
                                 json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}])
                                     .to_string()
@@ -819,7 +822,7 @@ fn rendered_pods_never_nest_writable_mounts_under_read_only_mounts() {
                                                 &writable.mount_path,
                                                 &read_only.mount_path,
                                             ),
-                                            "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, readonly_inputs={readonly_inputs}, journal={with_journal}, nix={with_nix})",
+                                            "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, readonly_slots={readonly_slots:?}, journal={with_journal}, nix={with_nix})",
                                             container.name,
                                             writable.mount_path,
                                             read_only.mount_path,
@@ -2137,9 +2140,12 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
     {
         let mut cfg = config();
         cfg.runtime_class = runtime_class.to_owned();
-        // 1. Standalone task with fileSet inputs (`readonly_inputs = true`).
+        // 1. Standalone task with fileSet slot (`readonly_input_slots = ["asgn-1/design"]`)
+        //    plus a legacy keyed input alongside it: `/workspace/inputs/asgn-1/design`
+        //    is mounted RO on `agent`, while `/workspace/inputs` itself stays on
+        //    the persistent `workspace` volume (never masked!).
         let mut task_spec = spec();
-        task_spec.readonly_inputs = true;
+        task_spec.readonly_input_slots = vec!["asgn-1/design".to_owned()];
         task_spec.files = Some(
             json!({
                 "files": [{
@@ -2150,8 +2156,10 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
                     "slot": "asgn-1/design",
                     "entryPath": "spec.md",
                     "media": "text/markdown"
+                }, {
+                    "url": "https://s3.example/notes",
+                    "path": "notes.txt"
                 }],
-                "pruneStale": false,
                 "verifiedSlots": [{
                     "slot": "asgn-1/design",
                     "indexDigest": "a".repeat(64),
@@ -2168,16 +2176,18 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
             .iter()
             .find(|c| c.name == AGENT_CONTAINER)
             .unwrap();
+        let agent_mounts = agent.volume_mounts.as_ref().unwrap();
         assert!(
-            agent
-                .volume_mounts
-                .as_ref()
-                .unwrap()
+            agent_mounts.iter().any(|m| m.name == "inputs-fs-0"
+                && m.mount_path == "/workspace/inputs/asgn-1/design"
+                && m.read_only == Some(true)),
+            "{runtime_class:?} task agent must mount /workspace/inputs/asgn-1/design read-only"
+        );
+        assert!(
+            !agent_mounts
                 .iter()
-                .any(|m| m.name == "inputs"
-                    && m.mount_path == "/workspace/inputs"
-                    && m.read_only == Some(true)),
-            "{runtime_class:?} task agent must mount /workspace/inputs read-only"
+                .any(|m| m.mount_path == "/workspace/inputs"),
+            "{runtime_class:?} task agent must NOT mask /workspace/inputs itself"
         );
         let fetch = pod_spec
             .init_containers
@@ -2186,24 +2196,31 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
             .iter()
             .find(|c| c.name == manifest::INPUTS_CONTAINER)
             .unwrap();
+        let fetch_mounts = fetch.volume_mounts.as_ref().unwrap();
         assert!(
-            fetch
-                .volume_mounts
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|m| m.name == "inputs"
-                    && m.mount_path == "/workspace/inputs"
-                    && m.read_only == Some(false)),
-            "{runtime_class:?} fetch-inputs must mount /workspace/inputs read-write"
+            fetch_mounts.iter().any(|m| m.name == "workspace"
+                && m.mount_path == "/workspace"
+                && m.read_only == Some(false)),
+            "{runtime_class:?} fetch-inputs must mount workspace RW so alongside keyed inputs persist"
+        );
+        assert!(
+            fetch_mounts.iter().any(|m| m.name == "inputs-fs-0"
+                && m.mount_path == "/workspace/inputs/asgn-1/design"
+                && m.read_only == Some(false)),
+            "{runtime_class:?} fetch-inputs must mount /workspace/inputs/asgn-1/design read-write"
         );
 
-        // 2. Session pod with `readonly_inputs = true` mounts inputs RO on
-        // agent and RW at disjoint /live-inputs on daimyo-sidecar.
+        // 2. Session pod with restore + fileSet slot: `bootstrap` mounts BOTH
+        //    `workspace` RW (restoring prior keyed inputs like brief.txt and
+        //    persisting alongside keyed inputs) AND `inputs-fs-0` RW at the slot;
+        //    `agent` mounts `inputs-fs-0` RO at the slot without masking
+        //    `/workspace/inputs`; `daimyo-sidecar` mounts only `workspace` so
+        //    snapshots persist keyed inputs and exclude ephemeral fileSet slots.
         let mut session_spec = spec();
         session_spec.workspace_readonly_in_sidecar = true;
-        session_spec.readonly_inputs = true;
-        session_spec.files = None;
+        session_spec.restore = Some(Url::parse("https://s3.example/ws.tar.zst").unwrap());
+        session_spec.readonly_input_slots = vec!["asgn-1/design".to_owned()];
+        session_spec.files = task_spec.files.clone();
         let session_pod = manifest::task_objects(&session_spec, &cfg).pod;
         let s_spec = session_pod.spec.as_ref().unwrap();
         assert_eq!(s_spec.runtime_class_name, expected_rc);
@@ -2212,17 +2229,33 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
             .iter()
             .find(|c| c.name == AGENT_CONTAINER)
             .unwrap();
+        let s_agent_mounts = s_agent.volume_mounts.as_ref().unwrap();
         assert!(
-            s_agent
-                .volume_mounts
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|m| m.name == "inputs"
-                    && m.mount_path == "/workspace/inputs"
-                    && m.read_only == Some(true)),
-            "{runtime_class:?} session agent must mount /workspace/inputs read-only"
+            s_agent_mounts.iter().any(|m| m.name == "inputs-fs-0"
+                && m.mount_path == "/workspace/inputs/asgn-1/design"
+                && m.read_only == Some(true)),
+            "{runtime_class:?} session agent must mount slot read-only"
         );
+        assert!(
+            !s_agent_mounts
+                .iter()
+                .any(|m| m.mount_path == "/workspace/inputs"),
+            "{runtime_class:?} session agent must NOT mask /workspace/inputs (preserves prior keyed files)"
+        );
+        let boot = s_spec
+            .init_containers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name == manifest::BOOTSTRAP_CONTAINER)
+            .unwrap();
+        let boot_mounts = boot.volume_mounts.as_ref().unwrap();
+        assert!(boot_mounts.iter().any(|m| m.name == "workspace"
+            && m.mount_path == "/workspace"
+            && m.read_only == Some(false)));
+        assert!(boot_mounts.iter().any(|m| m.name == "inputs-fs-0"
+            && m.mount_path == "/workspace/inputs/asgn-1/design"
+            && m.read_only == Some(false)));
         let sidecar = s_spec
             .init_containers
             .as_ref()
@@ -2231,29 +2264,16 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
             .find(|c| c.name == SIDECAR_CONTAINER)
             .unwrap();
         assert!(
-            sidecar
+            !sidecar
                 .volume_mounts
                 .as_ref()
                 .unwrap()
                 .iter()
-                .any(|m| m.name == "inputs"
-                    && m.mount_path == "/live-inputs"
-                    && m.read_only == Some(false)),
-            "{runtime_class:?} session sidecar must mount inputs RW at /live-inputs"
-        );
-        assert!(
-            sidecar
-                .env
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|e| e.name == "DAIMYO_LIVE_INPUTS_DIR"
-                    && e.value.as_deref() == Some("/live-inputs")),
-            "{runtime_class:?} session sidecar must set DAIMYO_LIVE_INPUTS_DIR=/live-inputs"
+                .any(|m| m.name.starts_with("inputs-fs-")),
+            "{runtime_class:?} session sidecar must snapshot only workspace, never ephemeral fileSet slots"
         );
 
-        // 3. Command task with file inputs mounts /workspace/inputs RO on agent
-        // and populates via fetch-inputs.
+        // 3. Command task with fileSet slot mounts `/workspace/inputs/<slot>` RO on agent.
         let cmd = daimyo_types::command_task::CommandTaskSpec {
             class: "default".to_owned(),
             image: "registry.example/tool@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
@@ -2280,58 +2300,10 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
                 .as_ref()
                 .unwrap()
                 .iter()
-                .any(|m| m.name == "inputs"
-                    && m.mount_path == "/workspace/inputs"
+                .any(|m| m.name == "inputs-fs-0"
+                    && m.mount_path == "/workspace/inputs/asgn-1/design"
                     && m.read_only == Some(true)),
-            "{runtime_class:?} command task agent must mount /workspace/inputs read-only"
-        );
-
-        // 4. Legacy session pod (`readonly_inputs = false`) must NOT mount an
-        // emptyDir over `/workspace/inputs` so existing workspace inputs survive
-        // turns, cold resumes, and deploys (B1).
-        let mut legacy_session = spec();
-        legacy_session.workspace_readonly_in_sidecar = true;
-        legacy_session.readonly_inputs = false;
-        let l_pod = manifest::task_objects(&legacy_session, &cfg).pod;
-        let l_spec = l_pod.spec.as_ref().unwrap();
-        assert!(
-            !l_spec
-                .volumes
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|v| v.name == "inputs"),
-            "{runtime_class:?} legacy session must not add inputs emptyDir volume"
-        );
-        let l_agent = l_spec
-            .containers
-            .iter()
-            .find(|c| c.name == AGENT_CONTAINER)
-            .unwrap();
-        assert!(
-            !l_agent
-                .volume_mounts
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|m| m.mount_path == "/workspace/inputs"),
-            "{runtime_class:?} legacy session must not mask /workspace/inputs"
-        );
-        let l_sidecar = l_spec
-            .init_containers
-            .as_ref()
-            .unwrap()
-            .iter()
-            .find(|c| c.name == SIDECAR_CONTAINER)
-            .unwrap();
-        assert!(
-            !l_sidecar
-                .volume_mounts
-                .as_ref()
-                .unwrap()
-                .iter()
-                .any(|m| m.mount_path == "/live-inputs"),
-            "{runtime_class:?} legacy session sidecar must use /live-workspace/inputs"
+            "{runtime_class:?} command task agent must mount /workspace/inputs/asgn-1/design read-only"
         );
     }
 }

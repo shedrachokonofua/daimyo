@@ -697,7 +697,7 @@ pub(crate) async fn supervise_command_task(
             files,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
-            readonly_inputs: crate::files::has_file_set_inputs(&row.files),
+            readonly_input_slots: crate::files::file_set_slots(&row.files),
             mounts: Vec::new(),
             workspace: WorkspaceVolume::EmptyDir,
             cache_affinity: None,

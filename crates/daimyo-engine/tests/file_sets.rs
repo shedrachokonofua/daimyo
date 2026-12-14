@@ -13,6 +13,7 @@
 //!    standalone tasks, command tasks, cold sessions, and live session turns.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -153,13 +154,16 @@ impl AuthzSource for PermitAllAuthz {
     }
 }
 
-/// Wraps `FakeBackend` and records every `LaunchSpec.files`, `readonly_inputs`,
-/// and live `fetch_inputs` payload delivered to workloads.
+type RecordedStart = (String, Option<String>, Vec<String>);
+
+/// Wraps `FakeBackend` and records every `LaunchSpec.files`,
+/// `readonly_input_slots`, and live `fetch_inputs` payload delivered to workloads.
 struct RecordingBackend {
     inner: FakeBackend,
-    starts: Mutex<Vec<(String, Option<String>, bool)>>,
-    command_starts: Mutex<Vec<(String, Option<String>, bool)>>,
+    starts: Mutex<Vec<RecordedStart>>,
+    command_starts: Mutex<Vec<RecordedStart>>,
     live_inputs: Mutex<Vec<(String, Value)>>,
+    fail_live_inputs: AtomicBool,
 }
 
 impl RecordingBackend {
@@ -169,19 +173,28 @@ impl RecordingBackend {
             starts: Mutex::new(Vec::new()),
             command_starts: Mutex::new(Vec::new()),
             live_inputs: Mutex::new(Vec::new()),
+            fail_live_inputs: AtomicBool::new(false),
         }
     }
 
-    fn starts(&self) -> Vec<(String, Option<String>, bool)> {
+    fn starts(&self) -> Vec<RecordedStart> {
         self.starts.lock().unwrap().clone()
     }
 
-    fn command_starts(&self) -> Vec<(String, Option<String>, bool)> {
+    fn command_starts(&self) -> Vec<RecordedStart> {
         self.command_starts.lock().unwrap().clone()
     }
 
     fn live_inputs(&self) -> Vec<(String, Value)> {
         self.live_inputs.lock().unwrap().clone()
+    }
+
+    fn clear_live_inputs(&self) {
+        self.live_inputs.lock().unwrap().clear();
+    }
+
+    fn set_fail_live_inputs(&self, fail: bool) {
+        self.fail_live_inputs.store(fail, Ordering::SeqCst);
     }
 }
 
@@ -207,7 +220,7 @@ impl Backend for RecordingBackend {
         self.starts.lock().unwrap().push((
             spec.target.workload.to_string(),
             spec.files.clone(),
-            spec.readonly_inputs,
+            spec.readonly_input_slots.clone(),
         ));
         self.inner.start(spec).await
     }
@@ -220,7 +233,7 @@ impl Backend for RecordingBackend {
         self.command_starts.lock().unwrap().push((
             spec.target.workload.to_string(),
             spec.files.clone(),
-            spec.readonly_inputs,
+            spec.readonly_input_slots.clone(),
         ));
         self.inner.start_command(spec, cmd).await
     }
@@ -248,6 +261,11 @@ impl Backend for RecordingBackend {
     async fn fetch_inputs(&self, handle: &Handle, files: &Value) -> Result<(), LaunchError> {
         let task = handle.0["task"].as_str().unwrap_or_default().to_owned();
         self.live_inputs.lock().unwrap().push((task, files.clone()));
+        if self.fail_live_inputs.load(Ordering::SeqCst) {
+            return Err(LaunchError::Inputs(
+                "injected live input delivery failure".to_owned(),
+            ));
+        }
         // Simulate a live modern sidecar accepting `/inputs` when the pod exists.
         if self.inner.locate(handle).await?.is_some() {
             Ok(())
@@ -916,14 +934,16 @@ async fn full_section_18_4_acceptance_trace_across_task_session_and_command_task
     let spec_key = format!("{ASGN_1}/design/spec.md");
     let schema_key = format!("{ASGN_1}/design/schema.json");
 
+    let expected_slots = vec![format!("{ASGN_1}/design")];
+
     let (task_files, task_ro) = starts
         .iter()
         .find(|(wl, _, _)| wl == &Workload::Task(standalone.id.clone()).to_string())
-        .map(|(_, f, ro)| (f.as_deref().expect("standalone task files"), *ro))
+        .map(|(_, f, ro)| (f.as_deref().expect("standalone task files"), ro.clone()))
         .expect("standalone task launch spec files");
-    assert!(
-        task_ro,
-        "standalone task with fileSet must use readonly_inputs"
+    assert_eq!(
+        task_ro, expected_slots,
+        "standalone task with fileSet must mount exact readonly_input_slots"
     );
     let (_, task_bytes) = fetch_and_verify_envelope(task_files).await;
     assert_eq!(task_bytes[&spec_key], orig_spec);
@@ -932,9 +952,12 @@ async fn full_section_18_4_acceptance_trace_across_task_session_and_command_task
     let (sess_files, sess_ro) = starts
         .iter()
         .find(|(wl, _, _)| wl == &Workload::Session(session_view.id.clone()).to_string())
-        .map(|(_, f, ro)| (f.as_deref().expect("session files"), *ro))
+        .map(|(_, f, ro)| (f.as_deref().expect("session files"), ro.clone()))
         .expect("session launch spec files");
-    assert!(sess_ro, "session with fileSet must use readonly_inputs");
+    assert_eq!(
+        sess_ro, expected_slots,
+        "session with fileSet must mount exact readonly_input_slots"
+    );
     let (_, sess_bytes) = fetch_and_verify_envelope(sess_files).await;
     assert_eq!(sess_bytes[&spec_key], orig_spec);
     assert_eq!(sess_bytes[&schema_key], orig_schema);
@@ -942,9 +965,12 @@ async fn full_section_18_4_acceptance_trace_across_task_session_and_command_task
     let (cmd_files, cmd_ro) = cmd_starts
         .iter()
         .find(|(wl, _, _)| wl == &Workload::Task(cmd_view.id.clone()).to_string())
-        .map(|(_, f, ro)| (f.as_deref().expect("command task files"), *ro))
+        .map(|(_, f, ro)| (f.as_deref().expect("command task files"), ro.clone()))
         .expect("command task launch spec files");
-    assert!(cmd_ro, "command task with fileSet must use readonly_inputs");
+    assert_eq!(
+        cmd_ro, expected_slots,
+        "command task with fileSet must mount exact readonly_input_slots"
+    );
     let (_, cmd_bytes) = fetch_and_verify_envelope(cmd_files).await;
     assert_eq!(cmd_bytes[&spec_key], orig_spec);
     assert_eq!(cmd_bytes[&schema_key], orig_schema);
@@ -1127,25 +1153,52 @@ async fn session_turn_assignment_change_prunes_stale_slots_and_stages_new_verifi
         let _ = handle.await;
     }
 
-    // Live inputs recorded ONLY the 2 assignment-change deliveries (turns 1b
-    // and 2b kept their active slots without touching /workspace/inputs):
-    //  [0] Turn 2: pruneSlots = [<ASGN_1>/design], verifiedSlots = [<ASGN_2>/review], bytes_b
-    //  [1] Turn 3: pruneSlots = [<ASGN_2>/review], files = [], verifiedSlots = []
-    let live = h.backend.live_inputs();
-    assert_eq!(live.len(), 2, "expected 2 live input deliveries: {live:?}");
+    // Per-slot read-only mounts recreate the pod ONLY when mounted fileSet slots
+    // change (turns 1b and 2b kept their active slots with zero restarts and zero
+    // live fetch_inputs calls):
+    //  [0] Turn 1: readonly_input_slots = [<ASGN_1>/design], bytes_a
+    //  [1] Turn 2: readonly_input_slots = [<ASGN_2>/review], pruneSlots = [<ASGN_1>/design], bytes_b
+    //  [2] Turn 3: readonly_input_slots = [], pruneSlots includes <ASGN_2>/review, files = []
+    assert!(
+        h.backend.live_inputs().is_empty(),
+        "per-slot RO transitions restart cleanly without live /inputs calls"
+    );
+    let sess_wl = Workload::Session(created.id.clone()).to_string();
+    let sess_starts: Vec<_> = h
+        .backend
+        .starts()
+        .into_iter()
+        .filter(|(wl, _, _)| wl == &sess_wl)
+        .collect();
+    assert_eq!(
+        sess_starts.len(),
+        3,
+        "expected 3 pod starts (T1, T2 slot swap, T3 assignment clear): {sess_starts:?}"
+    );
+    assert_eq!(sess_starts[0].2, vec![format!("{ASGN_1}/design")]);
+    assert_eq!(sess_starts[1].2, vec![format!("{ASGN_2}/review")]);
+    assert!(sess_starts[2].2.is_empty());
 
-    let (prune2, bytes2) = fetch_and_verify_envelope(&live[0].1.to_string()).await;
+    let env2_str = sess_starts[1].1.as_deref().expect("turn 2 envelope");
+    let env2_json: Value = serde_json::from_str(env2_str).unwrap();
+    let (prune2, bytes2) = fetch_and_verify_envelope(env2_str).await;
     assert_eq!(prune2, vec![format!("{ASGN_1}/design")]);
     assert!(
-        live[0].1.get("pruneStale").is_none(),
+        env2_json.get("pruneStale").is_none(),
         "targeted pruneSlots must replace blind pruneStale"
     );
     assert_eq!(bytes2[&format!("{ASGN_2}/review/review.md")], bytes_b);
     assert!(!bytes2.contains_key(&format!("{ASGN_1}/design/doc.md")));
 
-    assert_eq!(live[1].1["pruneSlots"], json!([format!("{ASGN_2}/review")]));
-    assert_eq!(live[1].1["files"], json!([]));
-    assert_eq!(live[1].1["verifiedSlots"], json!([]));
+    let env3_json: Value =
+        serde_json::from_str(sess_starts[2].1.as_deref().expect("turn 3 envelope")).unwrap();
+    let prune3: Vec<String> = serde_json::from_value(env3_json["pruneSlots"].clone()).unwrap();
+    assert!(
+        prune3.contains(&format!("{ASGN_2}/review")),
+        "leaving ASGN_2 must prune <ASGN_2>/review: {prune3:?}"
+    );
+    assert_eq!(env3_json["files"], json!([]));
+    assert_eq!(env3_json["verifiedSlots"], json!([]));
 }
 
 #[tokio::test]
@@ -1553,7 +1606,7 @@ async fn legacy_session_file_inputs_survive_empty_and_additive_turns_and_send_le
     );
     assert_eq!(live_after_t3[0].1[0]["path"], json!("notes.txt"));
 
-    // Initial session pod started with readonly_inputs == false and legacy array `files`.
+    // Initial session pod started with readonly_input_slots == [] and legacy array `files`.
     let sess_wl = Workload::Session(created.id.clone()).to_string();
     let starts_before_t4: Vec<_> = h
         .backend
@@ -1563,15 +1616,15 @@ async fn legacy_session_file_inputs_survive_empty_and_additive_turns_and_send_le
         .collect();
     assert_eq!(starts_before_t4.len(), 1);
     assert!(
-        !starts_before_t4[0].2,
-        "legacy session pod must NOT mount readonly inputs overlay"
+        starts_before_t4[0].2.is_empty(),
+        "legacy session pod must NOT mount any readonly file-set slots"
     );
     let init_files: Value =
         serde_json::from_str(starts_before_t4[0].1.as_deref().unwrap()).unwrap();
     assert!(init_files.is_array(), "legacy initial files must be array");
 
     // Turn 4: introducing a `fileSet` on a legacy pod cleanly restarts the pod
-    // onto `readonly_inputs == true`!
+    // onto per-slot `readonly_input_slots = [<ASGN_1>/design]`!
     let turn4 = sessions
         .send(
             &h.controller(),
@@ -1609,11 +1662,12 @@ async fn legacy_session_file_inputs_survive_empty_and_additive_turns_and_send_le
     assert_eq!(
         starts_after_t4.len(),
         2,
-        "introducing a fileSet on a legacy pod must restart onto a readonly_inputs pod"
+        "introducing a fileSet on a legacy pod must restart onto per-slot readonly_input_slots"
     );
-    assert!(
+    assert_eq!(
         starts_after_t4[1].2,
-        "restarted pod must set readonly_inputs = true"
+        vec![format!("{ASGN_1}/design")],
+        "restarted pod must mount only the file-set slot read-only without masking /workspace/inputs"
     );
 }
 
@@ -1807,5 +1861,534 @@ async fn molecule_runtime_refuses_file_set_inputs_on_tasks_sessions_and_turns() 
     assert_eq!(
         turn_err.extra.get("code"),
         Some(&json!("file_set_unsupported_runtime"))
+    );
+}
+
+#[tokio::test]
+async fn session_persistence_mixed_keyed_and_file_set_across_hibernation_same_assignment() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+
+    // Put three ordinary legacy org files in S3.
+    let s3 = h.archive.stores().for_bucket(BUCKET).unwrap();
+    let brief_key = format!("projects/{PROJECT}/persist-brief.txt");
+    let notes_key = format!("projects/{PROJECT}/persist-notes.txt");
+    let extra_key = format!("projects/{PROJECT}/persist-extra.txt");
+    for (k, body) in [
+        (&brief_key, &b"brief on workspace"[..]),
+        (&notes_key, &b"notes alongside fileSet"[..]),
+        (&extra_key, &b"extra live follow-up"[..]),
+    ] {
+        s3.put(
+            &object_store::path::Path::from(k.as_str()),
+            bytes::Bytes::copy_from_slice(body).into(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let doc_bytes = b"verified assignment 1 spec";
+    let (prod_a, up_a) = h
+        .produce_artifacts(ASGN_1, &[("spec.md", "text/markdown", doc_bytes)])
+        .await;
+    let set_a = create_file_set(
+        &h.deps,
+        &h.controller(),
+        &h.org,
+        &CreateFileSetRequest {
+            idempotency_key: "seal-persist-a".to_owned(),
+            assignment: Some(ASGN_1.to_owned()),
+            source_task: Some(prod_a),
+            source_scope: None,
+            source: FileSetSource::Files {
+                files: vec![FileSetEntryInput {
+                    path: up_a[0].0.clone(),
+                    media: up_a[0].1.clone(),
+                    handle: up_a[0].2.clone(),
+                }],
+            },
+            seal_digest: Some(format!("sha256:{}", "d".repeat(64))),
+            expected_producer: None,
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+
+    let shutdown = CancellationToken::new();
+    let handles = h.spawn_engines(&shutdown);
+    let sessions = Sessions::new(Arc::clone(&h.deps));
+
+    // Turn 1: stage `brief.txt` by key on the persistent workspace.
+    let created = sessions
+        .create(
+            &h.controller(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: h.agent.clone(),
+                operation: h.operation.clone(),
+                idempotency_key: "persist-mixed-1".to_owned(),
+                message: Some(json!({"prompt": "turn 1 brief"})),
+                files: vec![FileInput {
+                    key: Some(brief_key.clone()),
+                    path: "brief.txt".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t1_id = h.first_turn_id(&created.id).await;
+    assert_eq!(
+        h.wait_for_terminal(&t1_id).await.state,
+        TaskState::Succeeded
+    );
+
+    // Turn 2 (ASGN_1): add a verified `fileSet` ALONGSIDE a keyed `notes.txt`.
+    // Must mount ONLY `/workspace/inputs/<ASGN_1>/design` read-only (never
+    // masking `/workspace/inputs/brief.txt`) and stage `notes.txt` onto the
+    // persistent `workspace` volume alongside the verified slot!
+    let turn2 = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 2 mixed fileSet + key"}),
+                files: vec![
+                    FileInput {
+                        file_set: Some(set_a),
+                        path: format!("{ASGN_1}/design"),
+                        ..Default::default()
+                    },
+                    FileInput {
+                        key: Some(notes_key.clone()),
+                        path: "notes.txt".to_owned(),
+                        ..Default::default()
+                    },
+                ],
+                idempotency_key: "persist-mixed-2".to_owned(),
+                assignment: Some(ASGN_1.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&turn2.task.id).await.state,
+        TaskState::Succeeded
+    );
+
+    // Turn 2b (ASGN_1): send another keyed file `extra.txt` while the fileSet
+    // stays mounted. Must deliver live as a legacy JSON array into persistent
+    // `/live-workspace/inputs` WITHOUT restarting the pod!
+    let turn2b = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 2b live key while fileSet mounted"}),
+                files: vec![FileInput {
+                    key: Some(extra_key.clone()),
+                    path: "extra.txt".to_owned(),
+                    ..Default::default()
+                }],
+                idempotency_key: "persist-mixed-2b".to_owned(),
+                assignment: Some(ASGN_1.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&turn2b.task.id).await.state,
+        TaskState::Succeeded
+    );
+
+    let sess_wl = Workload::Session(created.id.clone()).to_string();
+    let starts_before_hibernate: Vec<_> = h
+        .backend
+        .starts()
+        .into_iter()
+        .filter(|(wl, _, _)| wl == &sess_wl)
+        .collect();
+    assert_eq!(
+        starts_before_hibernate.len(),
+        2,
+        "Turn 2 restarts onto per-slot RO mount; Turn 2b delivers extra.txt live without restart"
+    );
+    assert!(starts_before_hibernate[0].2.is_empty());
+    assert_eq!(
+        starts_before_hibernate[1].2,
+        vec![format!("{ASGN_1}/design")]
+    );
+    let env2_str = starts_before_hibernate[1]
+        .1
+        .as_deref()
+        .expect("turn 2 envelope");
+    let env2_val: Value = serde_json::from_str(env2_str).unwrap();
+    let env2_paths: Vec<&str> = env2_val["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert!(
+        env2_paths.contains(&"notes.txt"),
+        "alongside keyed notes.txt must be staged on workspace: {env2_paths:?}"
+    );
+    assert!(
+        env2_paths.contains(&format!("{ASGN_1}/design/spec.md").as_str()),
+        "verified fileSet entry must be staged in RO slot: {env2_paths:?}"
+    );
+
+    let live_after_2b = h.backend.live_inputs();
+    assert_eq!(live_after_2b.len(), 1);
+    assert!(
+        live_after_2b[0].1.is_array(),
+        "live keyed delivery while fileSet is mounted must remain a legacy JSON array"
+    );
+    assert_eq!(live_after_2b[0].1[0]["path"], json!("extra.txt"));
+
+    // Stop the engine and hibernate the session (`Hot` -> `Cold`, pod gone).
+    shutdown.cancel();
+    for handle in handles {
+        let _ = handle.await;
+    }
+    {
+        let mut conn = h.store.engine_conn().await.unwrap();
+        let pod_handle: Option<Value> =
+            sqlx::query_scalar("SELECT pod_handle FROM sessions WHERE id = $1")
+                .bind(created.id.as_str())
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        if let Some(raw) = pod_handle {
+            let _ = h.backend.finish(&Handle(raw)).await;
+        }
+        sqlx::query(
+            "UPDATE sessions \
+             SET state = 'cold', pod_handle = NULL, lease_owner = NULL, lease_expires_at = NULL \
+             WHERE id = $1",
+        )
+        .bind(created.id.as_str())
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    // Turn 3 (ASGN_1, EMPTY `files: []`): wake the hibernated session in the
+    // SAME assignment. The resumed pod MUST re-mount `<ASGN_1>/design` read-only
+    // and re-verify/re-stage `spec.md` (while the restored workspace keeps
+    // `brief.txt`, `notes.txt`, and `extra.txt` unmasked at `/workspace/inputs/`).
+    let turn3 = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 3 after hibernation, same assignment"}),
+                files: Vec::new(),
+                idempotency_key: "persist-mixed-3-wake".to_owned(),
+                assignment: Some(ASGN_1.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let shutdown2 = CancellationToken::new();
+    let handles2 = h.spawn_engines(&shutdown2);
+    assert_eq!(
+        h.wait_for_terminal(&turn3.task.id).await.state,
+        TaskState::Succeeded
+    );
+    shutdown2.cancel();
+    for handle in handles2 {
+        let _ = handle.await;
+    }
+
+    let starts_after_wake: Vec<_> = h
+        .backend
+        .starts()
+        .into_iter()
+        .filter(|(wl, _, _)| wl == &sess_wl)
+        .collect();
+    assert_eq!(
+        starts_after_wake.len(),
+        3,
+        "hibernated session must cold-resume a new pod for Turn 3"
+    );
+    assert_eq!(
+        starts_after_wake[2].2,
+        vec![format!("{ASGN_1}/design")],
+        "empty follow-up after hibernation in the same assignment MUST restore the active fileSet RO slot"
+    );
+    let wake_env_str = starts_after_wake[2]
+        .1
+        .as_deref()
+        .expect("cold-resumed pod must re-stage inherited verified fileSet");
+    let (_, wake_bytes) = fetch_and_verify_envelope(wake_env_str).await;
+    assert_eq!(
+        wake_bytes[&format!("{ASGN_1}/design/spec.md")],
+        doc_bytes,
+        "cold-resumed pod must stage exact verified bytes of the inherited fileSet"
+    );
+}
+
+#[tokio::test]
+async fn adoption_does_not_skip_failed_delivery_retry_or_forget_mounted_set_after_empty_followup() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+
+    let s3 = h.archive.stores().for_bucket(BUCKET).unwrap();
+    let retry_key = format!("projects/{PROJECT}/retry-input.txt");
+    s3.put(
+        &object_store::path::Path::from(retry_key.as_str()),
+        bytes::Bytes::from_static(b"must be delivered on retry").into(),
+    )
+    .await
+    .unwrap();
+
+    let doc_bytes = b"mounted before empty follow-up";
+    let (prod_a, up_a) = h
+        .produce_artifacts(ASGN_1, &[("design.md", "text/markdown", doc_bytes)])
+        .await;
+    let set_a = create_file_set(
+        &h.deps,
+        &h.controller(),
+        &h.org,
+        &CreateFileSetRequest {
+            idempotency_key: "seal-adopt-a".to_owned(),
+            assignment: Some(ASGN_1.to_owned()),
+            source_task: Some(prod_a),
+            source_scope: None,
+            source: FileSetSource::Files {
+                files: vec![FileSetEntryInput {
+                    path: up_a[0].0.clone(),
+                    media: up_a[0].1.clone(),
+                    handle: up_a[0].2.clone(),
+                }],
+            },
+            seal_digest: Some(format!("sha256:{}", "e".repeat(64))),
+            expected_producer: None,
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+
+    let sessions = Sessions::new(Arc::clone(&h.deps));
+
+    // --- Part A: Pre-deploy failed live delivery retry after supervisor adoption ---
+    let shutdown1 = CancellationToken::new();
+    let handles1 = h.spawn_engines(&shutdown1);
+
+    let sess_a = sessions
+        .create(
+            &h.controller(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: h.agent.clone(),
+                operation: h.operation.clone(),
+                idempotency_key: "adopt-retry-sess".to_owned(),
+                message: Some(json!({"prompt": "turn 1 warmup"})),
+                files: Vec::new(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a_t1 = h.first_turn_id(&sess_a.id).await;
+    assert_eq!(h.wait_for_terminal(&a_t1).await.state, TaskState::Succeeded);
+
+    // Inject live delivery failure for Turn 2 (`key: retry.txt`).
+    h.backend.set_fail_live_inputs(true);
+    let a_t2 = sessions
+        .send(
+            &h.controller(),
+            &sess_a.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 2 fails live delivery"}),
+                files: vec![FileInput {
+                    key: Some(retry_key.clone()),
+                    path: "retry.txt".to_owned(),
+                    ..Default::default()
+                }],
+                idempotency_key: "adopt-retry-t2".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let a_t2_row = h.wait_for_terminal(&a_t2.task.id).await;
+    assert_eq!(a_t2_row.state, TaskState::Failed);
+    assert!(
+        a_t2_row.a2a_task_id.is_none(),
+        "failed live delivery turn must not record an a2a_task_id"
+    );
+
+    // --- Part B setup: session with mounted fileSet followed by empty follow-up ---
+    let sess_b = sessions
+        .create(
+            &h.controller(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: h.agent.clone(),
+                operation: h.operation.clone(),
+                idempotency_key: "adopt-empty-sess".to_owned(),
+                message: Some(json!({"prompt": "turn 1 mount fileSet"})),
+                files: vec![FileInput {
+                    file_set: Some(set_a),
+                    path: format!("{ASGN_1}/design"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let b_t1 = h.first_turn_id(&sess_b.id).await;
+    assert_eq!(h.wait_for_terminal(&b_t1).await.state, TaskState::Succeeded);
+
+    let b_t2 = sessions
+        .send(
+            &h.controller(),
+            &sess_b.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 2 empty same-assignment follow-up"}),
+                files: Vec::new(),
+                idempotency_key: "adopt-empty-t2".to_owned(),
+                assignment: Some(ASGN_1.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&b_t2.task.id).await.state,
+        TaskState::Succeeded
+    );
+
+    // Simulate engine deploy/restart: stop supervisors while leaving BOTH live
+    // pods intact in FakeBackend and `pod_handle` intact in Postgres, then clear
+    // leases so the new replica adopts both running pods.
+    shutdown1.cancel();
+    for handle in handles1 {
+        let _ = handle.await;
+    }
+    {
+        let mut conn = h.store.engine_conn().await.unwrap();
+        sqlx::query(
+            "UPDATE sessions SET lease_owner = NULL, lease_expires_at = NULL \
+             WHERE id = ANY($1)",
+        )
+        .bind(vec![sess_a.id.as_str(), sess_b.id.as_str()])
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+
+    h.backend.set_fail_live_inputs(false);
+    h.backend.clear_live_inputs();
+
+    let shutdown2 = CancellationToken::new();
+    let handles2 = h.spawn_engines(&shutdown2);
+
+    // Part A check: retry Turn 3 with IDENTICAL `key: retry.txt` on the adopted
+    // pod. The adopted supervisor MUST NOT treat failed Turn 2 as loaded — it
+    // MUST deliver `retry.txt` via `fetch_inputs`!
+    let a_t3 = sessions
+        .send(
+            &h.controller(),
+            &sess_a.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 3 identical retry after adoption"}),
+                files: vec![FileInput {
+                    key: Some(retry_key.clone()),
+                    path: "retry.txt".to_owned(),
+                    ..Default::default()
+                }],
+                idempotency_key: "adopt-retry-t3".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&a_t3.task.id).await.state,
+        TaskState::Succeeded
+    );
+
+    let live_after_adopt = h.backend.live_inputs();
+    assert_eq!(
+        live_after_adopt.len(),
+        1,
+        "adopted supervisor MUST deliver identical retry after pre-deploy failure: {live_after_adopt:?}"
+    );
+    assert_eq!(live_after_adopt[0].1[0]["path"], json!("retry.txt"));
+
+    // Part B check: send Turn 3 on session B with a NEW assignment (`ASGN_2`,
+    // empty `files: []`). Because the adopted supervisor remembered the still-
+    // mounted `<ASGN_1>/design` slot across empty Turn 2, it MUST restart the
+    // pod without `<ASGN_1>/design` and pass `pruneSlots: [<ASGN_1>/design]`!
+    let b_t3 = sessions
+        .send(
+            &h.controller(),
+            &sess_b.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 3 assignment changed after adoption"}),
+                files: Vec::new(),
+                idempotency_key: "adopt-empty-t3-asgn2".to_owned(),
+                assignment: Some(ASGN_2.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&b_t3.task.id).await.state,
+        TaskState::Succeeded
+    );
+
+    shutdown2.cancel();
+    for handle in handles2 {
+        let _ = handle.await;
+    }
+
+    let sess_b_wl = Workload::Session(sess_b.id.clone()).to_string();
+    let sess_b_starts: Vec<_> = h
+        .backend
+        .starts()
+        .into_iter()
+        .filter(|(wl, _, _)| wl == &sess_b_wl)
+        .collect();
+    assert_eq!(
+        sess_b_starts.len(),
+        2,
+        "adopted supervisor must restart pod when assignment changes after an empty follow-up: {sess_b_starts:?}"
+    );
+    assert_eq!(sess_b_starts[0].2, vec![format!("{ASGN_1}/design")]);
+    assert!(
+        sess_b_starts[1].2.is_empty(),
+        "restarted pod after assignment change must unmount old fileSet slots"
+    );
+    let b_t3_env: Value = serde_json::from_str(
+        sess_b_starts[1]
+            .1
+            .as_deref()
+            .expect("restarted pod must carry pruneSlots envelope"),
+    )
+    .unwrap();
+    assert_eq!(
+        b_t3_env["pruneSlots"],
+        json!([format!("{ASGN_1}/design")]),
+        "adopted supervisor must prune <ASGN_1>/design on assignment change"
     );
 }

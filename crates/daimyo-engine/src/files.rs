@@ -1198,6 +1198,29 @@ pub fn file_set_slots(task_files: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
+/// Returns only the `fileSet` entries from a serialized `tasks.files` JSON array.
+pub fn file_set_inputs_only(task_files: &serde_json::Value) -> Vec<serde_json::Value> {
+    task_files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("fileSet").is_some())
+        .cloned()
+        .collect()
+}
+
+/// Returns only the legacy (`key`/`prefix`) entries from a serialized
+/// `tasks.files` JSON array.
+pub fn legacy_inputs_only(task_files: &serde_json::Value) -> Vec<serde_json::Value> {
+    task_files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("fileSet").is_none())
+        .cloned()
+        .collect()
+}
+
 /// The presigned GETs one task's file inputs are fetched with (§11c.2).
 ///
 /// Wrapper for callers that do not pass a task id or stale-slot prune list
@@ -1215,11 +1238,28 @@ pub async fn presign_inputs(
 /// Presigns and verifies one task's or turn's file inputs before staging
 /// (§8.6, §11c.2, §18.4).
 ///
+/// Wrapper for callers that do not inherit an active session file set from an
+/// earlier turn.
+pub async fn presign_inputs_for_task(
+    deps: &EngineDeps,
+    org: &OrgName,
+    task_id: Option<&daimyo_types::ids::TaskId>,
+    task_files: &serde_json::Value,
+    prune_slots: &[String],
+) -> Result<Option<String>, PresignInputsError> {
+    presign_inputs_for_task_with_inherited(deps, org, task_id, task_files, prune_slots, None).await
+}
+
+/// Presigns and verifies one task's or turn's file inputs before staging
+/// (§8.6, §11c.2, §18.4), optionally re-staging an inherited active session
+/// `fileSet` selection (for example, on cold resume of a same-assignment
+/// follow-up turn whose own `files` array has no `fileSet` entries).
+///
 /// For `fileSet` inputs:
 /// - Loads the exact pinned selection from `task_pinned_inputs` (never relists
 ///   any S3 prefix to rebuild a file set).
 /// - Verifies that every referenced file set is still active or pinned to
-///   `task_id`.
+///   its pinning task id.
 /// - Streams and verifies every retained blob's exact byte size and SHA-256
 ///   against the pinned selection, and recomputes the canonical §4.2 selection
 ///   index digest. Any missing or corrupt blob returns
@@ -1228,12 +1268,13 @@ pub async fn presign_inputs(
 ///   file sets or targeted `prune_slots` are involved; ordinary legacy
 ///   `key`/`prefix` deliveries always emit the legacy JSON array `[{url,path}]`
 ///   so pre-deploy sidecars and Molecule runners stay 100% compatible.
-pub async fn presign_inputs_for_task(
+pub async fn presign_inputs_for_task_with_inherited(
     deps: &EngineDeps,
     org: &OrgName,
     task_id: Option<&daimyo_types::ids::TaskId>,
     task_files: &serde_json::Value,
     prune_slots: &[String],
+    inherited_file_set: Option<(&daimyo_types::ids::TaskId, &serde_json::Value)>,
 ) -> Result<Option<String>, PresignInputsError> {
     let inputs: Vec<files::FileInput> = match serde_json::from_value(task_files.clone()) {
         Ok(inputs) => inputs,
@@ -1243,7 +1284,32 @@ pub async fn presign_inputs_for_task(
             )));
         }
     };
-    if inputs.is_empty() {
+    let task_fs_inputs: Vec<files::FileInput> = inputs
+        .iter()
+        .filter(|i| i.file_set.is_some())
+        .cloned()
+        .collect();
+    let (fs_task_id, fs_inputs): (Option<&daimyo_types::ids::TaskId>, Vec<files::FileInput>) =
+        if !task_fs_inputs.is_empty() {
+            (task_id, task_fs_inputs)
+        } else if let Some((inherited_tid, inherited_files)) = inherited_file_set {
+            let inherited: Vec<files::FileInput> = serde_json::from_value(inherited_files.clone())
+                .map_err(|err| {
+                    PresignInputsError::Other(format!("unreadable inherited file inputs: {err}"))
+                })?;
+            let inherited_fs: Vec<files::FileInput> = inherited
+                .into_iter()
+                .filter(|i| i.file_set.is_some())
+                .collect();
+            (Some(inherited_tid), inherited_fs)
+        } else {
+            (None, Vec::new())
+        };
+
+    let has_file_sets = !fs_inputs.is_empty();
+    let has_raw_inputs = inputs.iter().any(|i| i.key.is_some() || i.prefix.is_some());
+
+    if !has_file_sets && !has_raw_inputs {
         if !prune_slots.is_empty() {
             let envelope = json!({
                 "files": [],
@@ -1255,14 +1321,11 @@ pub async fn presign_inputs_for_task(
         return Ok(None);
     }
 
-    let has_file_sets = inputs.iter().any(|i| i.file_set.is_some());
-    let has_raw_inputs = inputs.iter().any(|i| i.key.is_some() || i.prefix.is_some());
-
     let mut out: Vec<serde_json::Value> = Vec::new();
     let mut verified_slots: Vec<serde_json::Value> = Vec::new();
 
     if has_file_sets {
-        let tid = task_id.ok_or_else(|| {
+        let tid = fs_task_id.ok_or_else(|| {
             PresignInputsError::AvailabilityHold(
                 "cannot stage fileSet inputs without a pinned task id".to_owned(),
             )
@@ -1302,7 +1365,7 @@ pub async fn presign_inputs_for_task(
                 })?;
 
             // Confirm every requested fileSet input is represented in the pinned selection.
-            for input in inputs.iter().filter(|i| i.file_set.is_some()) {
+            for input in &fs_inputs {
                 let set_id = input.file_set.as_deref().unwrap_or_default();
                 if !selections
                     .iter()

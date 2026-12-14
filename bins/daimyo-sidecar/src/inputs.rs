@@ -572,123 +572,172 @@ fn apply_prune(dir: &Path, payload: &InputsPayload) -> std::result::Result<(), E
     Ok(())
 }
 
-fn clear_directory_contents(dir: &Path) -> std::result::Result<(), Error> {
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(Error::SnapshotRequest(format!(
-                "inspecting inputs dir: {err}"
-            )));
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(Error::SnapshotRequest(
+#[cfg(test)]
+std::thread_local! {
+    /// Deterministic test hook fired right after opening a child directory fd
+    /// during pruning (before `fchmod` and `Dir::read_from`), proving that
+    /// replacing the path with a symlink at that window never redirects chmod
+    /// or deletion to the symlink target.
+    static BEFORE_DIR_MUTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+fn open_existing_inputs_root(dir: &Path) -> std::result::Result<Option<OwnedFd>, Error> {
+    match rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => Err(Error::SnapshotRequest(
             "inputs dir is not a real directory".to_owned(),
-        ));
+        )),
+        Err(err) => Err(Error::SnapshotRequest(format!("opening inputs dir: {err}"))),
     }
-    for entry in std::fs::read_dir(dir)
-        .map_err(|err| Error::SnapshotRequest(format!("reading inputs dir: {err}")))?
-    {
-        let entry =
-            entry.map_err(|err| Error::SnapshotRequest(format!("iterating inputs dir: {err}")))?;
-        remove_entry_nofollow(&entry.path())?;
+}
+
+fn clear_directory_contents(dir: &Path) -> std::result::Result<(), Error> {
+    let Some(root_fd) = open_existing_inputs_root(dir)? else {
+        return Ok(());
+    };
+    clear_dir_fd(&root_fd)
+}
+
+/// Removes all children inside an already-opened directory fd using strictly
+/// fd-relative `fchmod` / `openat(O_DIRECTORY | O_NOFOLLOW)` / `unlinkat`
+/// operations so concurrent symlink replacement can never escape `dir_fd`.
+fn clear_dir_fd(dir_fd: &OwnedFd) -> std::result::Result<(), Error> {
+    use std::os::unix::ffi::OsStringExt;
+    let _ = rustix::fs::fchmod(dir_fd, Mode::from_raw_mode(0o700));
+    let dup_fd = dir_fd
+        .try_clone()
+        .map_err(|err| Error::SnapshotRequest(format!("duplicating inputs dir fd: {err}")))?;
+    let mut names = Vec::new();
+    let dir = rustix::fs::Dir::read_from(dup_fd)
+        .map_err(|err| Error::SnapshotRequest(format!("reading inputs dir: {err}")))?;
+    for entry in dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(err) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "iterating inputs dir: {err}"
+                )));
+            }
+        };
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        names.push(OsString::from_vec(raw.to_vec()));
+    }
+    for name in names {
+        remove_child_nofollow(dir_fd, name.as_os_str())?;
     }
     Ok(())
 }
 
-/// Recursively removes `path` without ever following symlinks or calling
-/// `chmod(2)` (`set_permissions`) through a symlink.
-fn remove_entry_nofollow(path: &Path) -> std::result::Result<(), Error> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(Error::SnapshotRequest(format!(
-                "stat stale input {}: {err}",
-                path.display()
-            )));
+/// Atomically removes one child entry beneath `parent_fd` using fd-relative
+/// `unlinkat` and `openat(O_DIRECTORY | O_NOFOLLOW)` + `fchmod`, never
+/// following symlinks even under concurrent replacement.
+fn remove_child_nofollow(
+    parent_fd: &OwnedFd,
+    name: &std::ffi::OsStr,
+) -> std::result::Result<(), Error> {
+    for _ in 0..8 {
+        match rustix::fs::unlinkat(parent_fd, name, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(rustix::io::Errno::ISDIR | rustix::io::Errno::PERM | rustix::io::Errno::ACCESS) => {
+            }
+            Err(err) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "removing stale input: {err}"
+                )));
+            }
         }
-    };
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        // Never chmod a symlink (chmod follows symlinks); unlink directly.
-        std::fs::remove_file(path)
-            .map_err(|err| Error::SnapshotRequest(format!("removing stale symlink: {err}")))?;
-        return Ok(());
-    }
-    if ft.is_dir() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-        for entry in std::fs::read_dir(path)
-            .map_err(|err| Error::SnapshotRequest(format!("reading stale slot dir: {err}")))?
-        {
-            let entry = entry.map_err(|err| {
-                Error::SnapshotRequest(format!("iterating stale slot dir: {err}"))
-            })?;
-            remove_entry_nofollow(&entry.path())?;
+        let child_fd = match rustix::fs::openat(
+            parent_fd,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            // Replaced concurrently by a symlink or non-directory; loop back to
+            // unlink it directly without following.
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => continue,
+            Err(err) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "opening stale slot dir: {err}"
+                )));
+            }
+        };
+        #[cfg(test)]
+        BEFORE_DIR_MUTATION.with(|hook| {
+            if let Some(cb) = hook.borrow_mut().take() {
+                cb();
+            }
+        });
+        clear_dir_fd(&child_fd)?;
+        drop(child_fd);
+        match rustix::fs::unlinkat(parent_fd, name, AtFlags::REMOVEDIR) {
+            // `BUSY` occurs only if `name` is an active mountpoint whose
+            // contents were just emptied above.
+            Ok(()) | Err(rustix::io::Errno::NOENT | rustix::io::Errno::BUSY) => return Ok(()),
+            // Swapped concurrently to a symlink/file or populated while rmdir raced.
+            Err(
+                rustix::io::Errno::NOTDIR | rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST,
+            ) => continue,
+            Err(err) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "removing stale slot dir: {err}"
+                )));
+            }
         }
-        std::fs::remove_dir(path)
-            .map_err(|err| Error::SnapshotRequest(format!("removing stale slot dir: {err}")))?;
-        return Ok(());
     }
-    if ft.is_file() {
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::remove_file(path)
-        .map_err(|err| Error::SnapshotRequest(format!("removing stale input: {err}")))
+    Err(Error::SnapshotRequest(
+        "stale input entry changed concurrently during removal".to_owned(),
+    ))
 }
 
 fn remove_slot_dir(dir: &Path, slot: &str) -> std::result::Result<(), Error> {
-    let root_meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(Error::SnapshotRequest(format!(
-                "inspecting inputs dir: {err}"
-            )));
-        }
+    let Some(mut cur_fd) = open_existing_inputs_root(dir)? else {
+        return Ok(());
     };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(Error::SnapshotRequest(
-            "inputs dir is not a real directory".to_owned(),
-        ));
-    }
     let parts = safe_relative_components(slot)?;
-    let mut current = dir.to_path_buf();
-    let mut ancestors = Vec::new();
-    for (idx, part) in parts.iter().enumerate() {
-        current.push(part);
-        let meta = match std::fs::symlink_metadata(&current) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+    let mut ancestors: Vec<(OwnedFd, OsString)> = Vec::new();
+    for seg in &parts[..parts.len() - 1] {
+        match rustix::fs::openat(
+            &cur_fd,
+            seg.as_os_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(next_fd) => {
+                ancestors.push((cur_fd, seg.clone()));
+                cur_fd = next_fd;
+            }
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "refusing to traverse non-directory or symlink while pruning slot {slot}"
+                )));
+            }
             Err(err) => {
                 return Err(Error::SnapshotRequest(format!(
                     "inspecting stale slot {slot}: {err}"
                 )));
             }
-        };
-        let is_last = idx + 1 == parts.len();
-        if !is_last {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(Error::SnapshotRequest(format!(
-                    "refusing to traverse non-directory or symlink while pruning slot {slot}"
-                )));
-            }
-            ancestors.push(current.clone());
         }
     }
-    remove_entry_nofollow(&current)?;
-    // Clean up now-empty parent directories (e.g. `<assignment>/`) up to `dir`
+    let _ = rustix::fs::fchmod(&cur_fd, Mode::from_raw_mode(0o700));
+    remove_child_nofollow(&cur_fd, parts.last().expect("non-empty slot").as_os_str())?;
+    drop(cur_fd);
+    // Clean up now-empty parent directories (e.g. `<assignment>/`) fd-relatively
     // without touching non-empty siblings.
-    for parent in ancestors.into_iter().rev() {
-        let Ok(meta) = std::fs::symlink_metadata(&parent) else {
-            break;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            break;
-        }
-        if std::fs::remove_dir(&parent).is_err() {
+    for (parent_fd, child_name) in ancestors.into_iter().rev() {
+        if rustix::fs::unlinkat(&parent_fd, child_name.as_os_str(), AtFlags::REMOVEDIR).is_err() {
             break;
         }
     }
@@ -1934,5 +1983,118 @@ mod tests {
         // Restore write bit on secret_dir so TestDir drop can clean up cleanly.
         std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn prune_resists_toctou_symlink_swap_between_open_and_chmod_or_walk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new();
+        let outside = root.0.join("outside");
+        let victim_dir = outside.join("victim");
+        let victim_file = victim_dir.join("secret.txt");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::write(&victim_file, b"untouched victim bytes").unwrap();
+        std::fs::set_permissions(&victim_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&victim_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let inputs_dir = root.0.join("inputs");
+        let slot_path = inputs_dir.join("asgn-1/design");
+        let displaced = root.0.join("displaced-slot");
+        std::fs::create_dir_all(&slot_path).unwrap();
+        std::fs::write(slot_path.join("spec.md"), b"stale").unwrap();
+        std::fs::set_permissions(
+            slot_path.join("spec.md"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+
+        // Arm deterministic TOCTOU hook: the instant `asgn-1/design` is opened,
+        // swap the path `asgn-1/design` for a symlink to `outside/victim`.
+        // Path-based check-then-use would chmod & delete `outside/victim/secret.txt`!
+        let swap_slot = slot_path.clone();
+        let swap_displaced = displaced.clone();
+        let swap_victim = victim_dir.clone();
+        BEFORE_DIR_MUTATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(&swap_slot, &swap_displaced).unwrap();
+                std::os::unix::fs::symlink(&swap_victim, &swap_slot).unwrap();
+            }));
+        });
+
+        remove_slot_dir(&inputs_dir, "asgn-1/design").unwrap();
+
+        // The symlink swapped into `asgn-1/design` was unlinked, while `outside/victim`
+        // and its contents + permissions remain 100% untouched!
+        assert!(slot_path.symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777,
+            0o500,
+            "victim_dir permissions must never be chmodded via TOCTOU symlink swap"
+        );
+        assert_eq!(
+            std::fs::metadata(&victim_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400,
+            "victim_file permissions must never be chmodded via TOCTOU symlink swap"
+        );
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"untouched victim bytes"
+        );
+        // The real directory that was opened before the swap had its file removed via dir_fd.
+        assert!(!displaced.join("spec.md").exists());
+
+        // Also stress-test concurrent multithreaded directory/symlink swapping.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let race_root = root.0.join("race-inputs");
+        let race_parent = race_root.join("asgn-race");
+        let race_slot = race_parent.join("slot");
+        let race_victim = victim_dir.clone();
+        std::fs::create_dir_all(&race_parent).unwrap();
+        let swapper = std::thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                i += 1;
+                let tmp_dir = race_parent.join(format!("tmp-d-{i}"));
+                if std::fs::create_dir_all(&tmp_dir).is_ok() {
+                    let _ = std::fs::write(tmp_dir.join("f.txt"), b"x");
+                    let _ = std::fs::rename(&tmp_dir, &race_slot);
+                }
+                let _ = std::fs::remove_dir_all(&race_slot);
+                let _ = std::fs::remove_file(&race_slot);
+                let _ = std::os::unix::fs::symlink(&race_victim, &race_slot);
+            }
+        });
+        for _ in 0..100 {
+            let _ = remove_slot_dir(&race_root, "asgn-race/slot");
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        swapper.join().unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert_eq!(
+            std::fs::metadata(&victim_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(
+            std::fs::read(&victim_file).unwrap(),
+            b"untouched victim bytes"
+        );
+
+        // Restore write bits so TestDir drop can clean up cleanly.
+        std::fs::set_permissions(&victim_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&victim_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }
