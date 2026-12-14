@@ -186,6 +186,11 @@ if printf '%s\n' "$job" | grep 'helm.sh/hook' | grep -q 'pre-install'; then
 fi
 printf '%s\n' "$job" | grep -Fqx '  backoffLimit: 0' \
   || fail "migrate Job does not make a single attempt (backoffLimit 0)"
+printf '%s\n' "$job" | grep -Fqx '  activeDeadlineSeconds: 600' \
+  || fail "migrate Job does not default activeDeadlineSeconds to 600"
+custom_deadline_job="$(render --set migrate.activeDeadlineSeconds=1800 | docs_of_kind Job)"
+printf '%s\n' "$custom_deadline_job" | grep -Fqx '  activeDeadlineSeconds: 1800' \
+  || fail "migrate Job ignores migrate.activeDeadlineSeconds override"
 printf '%s\n' "$job" | grep -Eq '^  ttlSecondsAfterFinished: [0-9]+$' \
   || fail "migrate Job has no ttlSecondsAfterFinished"
 [ -z "$(render --set migrate.enabled=false | docs_of_kind Job)" ] \
