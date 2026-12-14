@@ -1951,7 +1951,7 @@ async fn check_inputs_response(
             .await
             .map_err(|_| LaunchError::Inputs("invalid sidecar response".into()))?
     } else {
-        serde_json::Value::Null
+        response.json().await.unwrap_or(serde_json::Value::Null)
     };
     parse_live_inputs_response(status, body, files)
 }
@@ -1964,8 +1964,23 @@ fn parse_live_inputs_response(
 ) -> Result<(), LaunchError> {
     match status {
         404 | 405 | 501 => return Err(LaunchError::InputsUnsupported),
+        400 if files.is_object()
+            && body
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|e| e.contains("expected input list")) =>
+        {
+            // A pre-deploy sidecar only parses the legacy array form and rejects
+            // the verified object envelope with 400; fall back to pod restart.
+            return Err(LaunchError::InputsUnsupported);
+        }
         200 => {}
         status => {
+            if let Some(detail) = body.get("error").and_then(serde_json::Value::as_str) {
+                return Err(LaunchError::Inputs(format!(
+                    "sidecar answered HTTP {status}: {detail}"
+                )));
+            }
             return Err(LaunchError::Inputs(format!(
                 "sidecar answered HTTP {status}"
             )));
@@ -1985,6 +2000,7 @@ fn parse_live_inputs_response(
         .map_err(|_| LaunchError::Inputs("invalid sidecar response".into()))?;
     let expected = files
         .as_array()
+        .or_else(|| files.get("files").and_then(serde_json::Value::as_array))
         .ok_or_else(|| LaunchError::Inputs("inputs are not a list".into()))?;
     if result.files.len() != expected.len() {
         return Err(LaunchError::Inputs("incomplete sidecar response".into()));
@@ -2201,6 +2217,16 @@ mod pod_state_tests {
                 Err(LaunchError::Inputs(_))
             ));
         }
+        // A pre-deploy sidecar rejecting the object envelope with 400 "expected input list"
+        // maps to InputsUnsupported so the engine restarts the pod cleanly.
+        assert!(matches!(
+            check_inputs_response(
+                input_response(400, r#"{"error":"expected input list of {url,path}"}"#),
+                &serde_json::json!({"files": [], "pruneSlots": ["asgn-1/design"], "verifiedSlots": []}),
+            )
+            .await,
+            Err(LaunchError::InputsUnsupported)
+        ));
     }
 
     /// A pod in `phase` whose agent container is in `state`.
@@ -2344,6 +2370,7 @@ mod restore_tests {
             files: None,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
+            readonly_input_slots: Vec::new(),
             mounts: Vec::new(),
             workspace: WorkspaceVolume::EmptyDir,
             cache_affinity: None,

@@ -2494,6 +2494,166 @@ async fn artifacts_round_trip_through_the_api() {
             .any(|row| row.event.r#type == "daimyo.task.artifact.v1"),
         "the artifact write emits daimyo.task.artifact.v1"
     );
+    let expected_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"{\"ok\":true}"));
+    assert_eq!(
+        stored.get("sha256").and_then(Value::as_str),
+        Some(expected_sha.as_str())
+    );
+    assert!(
+        stored
+            .get("handle")
+            .and_then(Value::as_str)
+            .is_some_and(|h| h.starts_with("fh_")),
+        "put artifact must return a verified handle: {stored}"
+    );
+}
+
+#[tokio::test]
+async fn artifact_upload_returns_verified_handle_bound_to_task_assignment_and_immutable_version() {
+    let fixture = Fixture::new().await;
+    let task = seeded_task(&fixture).await;
+    let assignment = "529500a3-c914-412a-8e17-8482459cec9a";
+    {
+        let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+        daimyo_store::budgets::set_task_accounting(
+            &mut tx,
+            &task,
+            None,
+            None,
+            None,
+            Some(assignment),
+        )
+        .await
+        .expect("record assignment");
+        tx.commit().await.expect("commit");
+    }
+
+    let own = fixture.task_token(ORG, &task).await;
+    let path = format!("/v1/tasks/{task}/artifacts/screen.png");
+
+    let v1_bytes = b"version-one-bytes".to_vec();
+    let v1_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&v1_bytes));
+    let put1 = fixture
+        .call(raw_request("PUT", &path, &own, v1_bytes.clone()))
+        .await;
+    assert_eq!(put1.status(), StatusCode::OK);
+    let doc1 = json_body(put1).await;
+    let handle1 = doc1["handle"].as_str().expect("handle1").to_owned();
+    assert_eq!(doc1["sha256"].as_str(), Some(v1_sha.as_str()));
+    assert_eq!(doc1["size"].as_u64(), Some(v1_bytes.len() as u64));
+
+    // Overwriting the same artifact name produces a distinct handle and preserves v1's immutable version.
+    let v2_bytes = b"version-two-different-bytes!".to_vec();
+    let v2_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&v2_bytes));
+    let put2 = fixture
+        .call(raw_request("PUT", &path, &own, v2_bytes.clone()))
+        .await;
+    assert_eq!(put2.status(), StatusCode::OK);
+    let doc2 = json_body(put2).await;
+    let handle2 = doc2["handle"].as_str().expect("handle2").to_owned();
+    assert_ne!(handle1, handle2);
+    assert_eq!(doc2["sha256"].as_str(), Some(v2_sha.as_str()));
+    assert_eq!(doc2["size"].as_u64(), Some(v2_bytes.len() as u64));
+
+    // Verify DB provenance bindings and both immutable versions in S3.
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    let row1 = daimyo_store::file_sets::get_upload_handle(&mut tx, ORG, &handle1)
+        .await
+        .expect("get handle1")
+        .expect("handle1 exists");
+    let row2 = daimyo_store::file_sets::get_upload_handle(&mut tx, ORG, &handle2)
+        .await
+        .expect("get handle2")
+        .expect("handle2 exists");
+    tx.commit().await.expect("commit");
+
+    assert_eq!(row1.org_id, ORG);
+    assert_eq!(row1.source_kind, "task_artifact");
+    assert_eq!(row1.task_id.as_deref(), Some(task.as_str()));
+    assert_eq!(row1.assignment_id.as_deref(), Some(assignment));
+    assert_eq!(
+        row1.producer,
+        format!("task:{ORG}/{PROJECT}/{AGENT}/{task}")
+    );
+    assert_eq!(row1.sha256, v1_sha);
+    assert_eq!(row1.size_bytes, v1_bytes.len() as i64);
+    assert_ne!(row1.version_key, row2.version_key);
+
+    let archive = fixture.engine.archive.as_ref().expect("archive");
+    let v1_stored = daimyo_archive::read_object(archive.stores(), "daimyo-dev", &row1.version_key)
+        .await
+        .expect("read v1")
+        .expect("v1 bytes");
+    assert_eq!(v1_stored.as_ref(), v1_bytes.as_slice());
+}
+
+#[tokio::test]
+async fn file_complete_returns_200_with_verified_handle_sha256_and_size() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let key = format!("users/alice/verified-{}.bin", ulid::Ulid::generate());
+    let payload = b"hello verified org file bytes".to_vec();
+    let expected_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&payload));
+
+    let presign = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/files"),
+            Some(&token),
+            Some(json!({
+                "key": key,
+                "contentType": "application/octet-stream",
+                "sizeBytes": payload.len(),
+            })),
+        ))
+        .await;
+    assert_eq!(presign.status(), StatusCode::OK);
+    let url = json_body(presign).await["url"]
+        .as_str()
+        .expect("presigned url")
+        .to_owned();
+
+    // Upload the real bytes to SeaweedFS S3 via the presigned PUT URL.
+    let put_res = reqwest::Client::new()
+        .put(&url)
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("s3 put");
+    assert!(
+        put_res.status().is_success(),
+        "s3 put failed: {}",
+        put_res.status()
+    );
+
+    // Complete returns 200 OK with {handle, sha256, size} computed on the stored bytes.
+    let complete = fixture
+        .call(request(
+            "POST",
+            &format!("/v1/orgs/{ORG}/files/{key}:complete"),
+            Some(&token),
+            Some(json!({ "sizeBytes": payload.len() })),
+        ))
+        .await;
+    assert_eq!(complete.status(), StatusCode::OK);
+    let doc = json_body(complete).await;
+    let handle = doc["handle"].as_str().expect("handle").to_owned();
+    assert!(handle.starts_with("fh_"));
+    assert_eq!(doc["sha256"].as_str(), Some(expected_sha.as_str()));
+    assert_eq!(doc["size"].as_u64(), Some(payload.len() as u64));
+
+    let mut tx = fixture.store.engine_tx().await.expect("engine tx");
+    let row = daimyo_store::file_sets::get_upload_handle(&mut tx, ORG, &handle)
+        .await
+        .expect("get handle")
+        .expect("handle row");
+    tx.commit().await.expect("commit");
+    assert_eq!(row.org_id, ORG);
+    assert_eq!(row.source_kind, "org_file");
+    assert_eq!(row.producer, "user:alice");
+    assert_eq!(row.source_key, key);
+    assert_eq!(row.sha256, expected_sha);
+    assert_eq!(row.size_bytes, payload.len() as i64);
 }
 
 #[tokio::test]

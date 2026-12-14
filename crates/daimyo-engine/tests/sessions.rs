@@ -7583,6 +7583,7 @@ async fn a_session_turn_file_inputs_reach_the_pod() {
                     key: Some(key.clone()),
                     prefix: None,
                     path: "notes/n.txt".to_owned(),
+                    ..Default::default()
                 }],
                 outcome: None,
                 ..Default::default()
@@ -7678,6 +7679,7 @@ async fn interrupted_hot_live_inputs(lose_lease: bool) {
                     key: Some(key),
                     prefix: None,
                     path: "notes/n.txt".into(),
+                    ..Default::default()
                 }],
                 outcome: None,
                 ..Default::default()
@@ -7759,6 +7761,7 @@ async fn hot_live_inputs_scenario(mode: usize) {
                     "notes/other.txt"
                 }
                 .into(),
+                ..Default::default()
             }]
         };
         let sent = sessions
@@ -7881,6 +7884,7 @@ async fn an_unreadable_session_turn_input_queues_no_turn() {
                     key: Some(format!("users/someone-else/{}", ulid::Ulid::generate())),
                     prefix: None,
                     path: "n.txt".to_owned(),
+                    ..Default::default()
                 }],
                 outcome: None,
                 ..Default::default()
@@ -10772,6 +10776,7 @@ async fn a_forks_first_message_delivers_its_files() {
                         key: Some(key.clone()),
                         prefix: None,
                         path: "notes/fork.txt".to_owned(),
+                        ..Default::default()
                     }],
                 }),
                 idempotency_key: "fork-files".into(),

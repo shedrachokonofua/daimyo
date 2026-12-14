@@ -11,6 +11,7 @@ pub mod command_task;
 pub mod contract;
 pub mod crd;
 pub mod events;
+pub mod file_sets;
 pub mod files;
 pub mod git_pattern;
 pub mod grant_scope;

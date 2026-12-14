@@ -162,6 +162,10 @@ pub struct EngineConfig {
     /// Persistent block PVC workspace settings for Pod sessions (`None` keeps
     /// ephemeral `emptyDir` + S3 workspace snapshots).
     pub workspace_pvc: Option<WorkspacePvcConfig>,
+    /// Optional allowlist of service principal `sub`s permitted to create and
+    /// release file sets (§8.6). Empty permits any authenticated same-org
+    /// `Principal::Service`; workloads and human users are always denied.
+    pub file_set_owners: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -204,6 +208,7 @@ impl Default for EngineConfig {
             memory_upkeep: daimyo_types::memory::Upkeep::default(),
             memory_upkeep_interval: Duration::from_secs(5 * 60),
             workspace_pvc: None,
+            file_set_owners: Vec::new(),
         }
     }
 }

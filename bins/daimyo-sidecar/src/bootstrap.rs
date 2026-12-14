@@ -36,7 +36,7 @@ pub async fn bootstrap_command(args: &[String]) -> Result<(), Error> {
     let spool = snapshot::spool_dir();
 
     let memory_files = if parsed.memory_list.is_some() || parsed.memory_list_file.is_some() {
-        Some(inputs::load_list_arg(
+        Some(inputs::load_payload_arg(
             parsed.memory_list.as_deref(),
             parsed.memory_list_file.as_deref(),
         )?)
@@ -44,7 +44,7 @@ pub async fn bootstrap_command(args: &[String]) -> Result<(), Error> {
         None
     };
     let input_files = if parsed.inputs_list.is_some() || parsed.inputs_list_file.is_some() {
-        Some(inputs::load_list_arg(
+        Some(inputs::load_payload_arg(
             parsed.inputs_list.as_deref(),
             parsed.inputs_list_file.as_deref(),
         )?)
@@ -77,10 +77,11 @@ pub async fn bootstrap_command(args: &[String]) -> Result<(), Error> {
                 "bootstrap restored journal"
             );
         }
-        if let Some(files) = &input_files {
-            inputs::fetch_all(files, &parsed.inputs_dir).await?;
+        if let Some(payload) = &input_files {
+            inputs::fetch_payload(payload, &parsed.inputs_dir).await?;
             tracing::info!(
-                count = files.len(),
+                count = payload.files.len(),
+                slots = payload.verified_slots.len(),
                 dir = %parsed.inputs_dir.display(),
                 "bootstrap fetched file inputs"
             );
@@ -89,10 +90,10 @@ pub async fn bootstrap_command(args: &[String]) -> Result<(), Error> {
     };
 
     let memory_step = async {
-        if let Some(files) = &memory_files {
-            inputs::fetch_all(files, &parsed.memory_dir).await?;
+        if let Some(payload) = &memory_files {
+            inputs::fetch_payload(payload, &parsed.memory_dir).await?;
             tracing::info!(
-                count = files.len(),
+                count = payload.files.len(),
                 dir = %parsed.memory_dir.display(),
                 "bootstrap fetched memory documents"
             );

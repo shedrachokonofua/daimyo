@@ -11,12 +11,13 @@ use object_store::ObjectStoreExt as _;
 use object_store::buffered::BufWriter;
 use object_store::path::Path;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{ArchiveError, Result};
 use crate::record::{
-    ArchiveRef, ArtifactRef, JSONL_ZST, SessionRecord, TaskKey, TaskRecord, artifact_key,
-    compress_jsonl, events_jsonl, task_prefix,
+    ArchiveRef, ArtifactRef, JSONL_ZST, SessionRecord, TaskKey, TaskRecord, VerifiedArtifactRef,
+    artifact_key, artifact_version_key, compress_jsonl, events_jsonl, task_prefix,
 };
 use crate::store::ObjectStores;
 
@@ -134,6 +135,43 @@ impl TaskArchive {
             bucket: bucket.to_owned(),
             key,
             size,
+        })
+    }
+
+    /// Stores an artifact under both its logical key and an immutable version
+    /// key (`artifacts/.versions/<handle>`), computing `size` and `sha256` on
+    /// the stored bytes read back from object storage (§8.6).
+    pub async fn put_artifact_versioned(
+        &self,
+        bucket: &str,
+        task: &TaskKey,
+        name: &str,
+        handle: &str,
+        body: impl futures::Stream<Item = std::io::Result<Bytes>> + Send,
+        max: u64,
+    ) -> Result<VerifiedArtifactRef> {
+        validate_name(name)?;
+        let cap = max.min(MAX_ARTIFACT_BYTES);
+        let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
+        let key = artifact_key(task, name);
+        let version_key = artifact_version_key(task, handle);
+        // Write to the immutable handle-scoped version key FIRST, then hash and
+        // copy to the mutable logical key so concurrent PUTs of the same name
+        // can never bind this caller's handle to another writer's bytes.
+        write_capped(&store, &version_key, body, cap, None).await?;
+        let (size, sha256) = match hash_and_copy_on_store(&store, &version_key, &key, cap).await {
+            Ok(verified) => verified,
+            Err(err) => {
+                let _ = store.delete(&Path::from(version_key.as_str())).await;
+                return Err(err);
+            }
+        };
+        Ok(VerifiedArtifactRef {
+            bucket: bucket.to_owned(),
+            key,
+            version_key,
+            size,
+            sha256,
         })
     }
 
@@ -403,4 +441,120 @@ pub async fn write_object(
 ) -> Result<()> {
     let store: Arc<dyn ObjectStore> = stores.for_bucket(bucket)?;
     put_bytes(&store, key, bytes).await
+}
+
+/// Streams `src_key` from `bucket`, computes exact `(size, sha256)` on the
+/// stored bytes, and writes an immutable copy to `dst_key`.
+///
+/// Returns `Ok(None)` when `src_key` does not exist in `bucket`.
+pub async fn hash_and_copy_object(
+    stores: &ObjectStores,
+    bucket: &str,
+    src_key: &str,
+    dst_key: &str,
+    max_bytes: u64,
+) -> Result<Option<(u64, String)>> {
+    let store: Arc<dyn ObjectStore> = stores.for_bucket(bucket)?;
+    match hash_and_copy_on_store(&store, src_key, dst_key, max_bytes).await {
+        Ok(verified) => Ok(Some(verified)),
+        Err(ArchiveError::Store(object_store::Error::NotFound { .. })) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Streams `key` from `bucket` and computes `(size, sha256)` on the stored
+/// bytes without writing a copy. Returns `Ok(None)` when `key` is absent.
+pub async fn verify_object_sha256(
+    stores: &ObjectStores,
+    bucket: &str,
+    key: &str,
+    max_bytes: u64,
+) -> Result<Option<(u64, String)>> {
+    let store: Arc<dyn ObjectStore> = stores.for_bucket(bucket)?;
+    let get = match store.get(&Path::from(key)).await {
+        Ok(get) => get,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut stream = get.into_stream();
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            return Err(ArchiveError::TooLarge);
+        }
+        hasher.update(&chunk);
+    }
+    Ok(Some((total, hex::encode(hasher.finalize()))))
+}
+
+/// Reads an object from `bucket` up to `max_bytes`, returning `None` if absent
+/// and `ArchiveError::TooLarge` if its length exceeds `max_bytes`.
+pub async fn read_object_capped(
+    stores: &ObjectStores,
+    bucket: &str,
+    key: &str,
+    max_bytes: u64,
+) -> Result<Option<(Bytes, String)>> {
+    let store: Arc<dyn ObjectStore> = stores.for_bucket(bucket)?;
+    let get = match store.get(&Path::from(key)).await {
+        Ok(get) => get,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut stream = get.into_stream();
+    let mut buf = Vec::new();
+    let mut hasher = Sha256::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(ArchiveError::TooLarge);
+        }
+        hasher.update(&chunk);
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(Some((Bytes::from(buf), hex::encode(hasher.finalize()))))
+}
+
+async fn hash_and_copy_on_store(
+    store: &Arc<dyn ObjectStore>,
+    src_key: &str,
+    dst_key: &str,
+    max_bytes: u64,
+) -> Result<(u64, String)> {
+    let get = store.get(&Path::from(src_key)).await?;
+    let mut stream = get.into_stream();
+    let mut writer = BufWriter::with_capacity(
+        Arc::clone(store),
+        Path::from(dst_key),
+        ARTIFACT_BUFFER_BYTES,
+    );
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => {
+                abort(&mut writer, dst_key).await;
+                return Err(err.into());
+            }
+        };
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            abort(&mut writer, dst_key).await;
+            return Err(ArchiveError::TooLarge);
+        }
+        hasher.update(&chunk);
+        if let Err(err) = writer.write_all(&chunk).await {
+            abort(&mut writer, dst_key).await;
+            return Err(ArchiveError::Body(err));
+        }
+    }
+    if let Err(err) = writer.shutdown().await {
+        abort(&mut writer, dst_key).await;
+        return Err(ArchiveError::Body(err));
+    }
+    Ok((total, hex::encode(hasher.finalize())))
 }

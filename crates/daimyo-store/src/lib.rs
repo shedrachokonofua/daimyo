@@ -15,6 +15,7 @@ pub mod config_bundles;
 pub mod deskplane_cleanup;
 pub mod endpoints;
 pub mod event_waits;
+pub mod file_sets;
 pub mod files;
 pub mod git_identities;
 pub mod grades;

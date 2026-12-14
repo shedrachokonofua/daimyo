@@ -37,6 +37,21 @@ pub struct ArtifactRef {
     pub size: u64,
 }
 
+/// A verified artifact upload with its immutable version key and SHA-256 (§8.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifiedArtifactRef {
+    /// The org bucket.
+    pub bucket: String,
+    /// The logical artifact key (`tasks/.../artifacts/<name>`).
+    pub key: String,
+    /// The immutable version object key (`tasks/.../artifacts/.versions/<handle>`).
+    pub version_key: String,
+    /// Exact verified byte size computed on the stored bytes.
+    pub size: u64,
+    /// Lowercase 64-char hex SHA-256 computed on the stored bytes.
+    pub sha256: String,
+}
+
 /// The identity of the task an artifact belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskKey {
@@ -296,6 +311,11 @@ impl SessionRecord {
 /// The object key of an artifact of a task.
 pub(crate) fn artifact_key(key: &TaskKey, name: &str) -> String {
     format!("{}/artifacts/{name}", task_prefix(key))
+}
+
+/// The immutable version object key of an artifact upload (§8.6).
+pub(crate) fn artifact_version_key(key: &TaskKey, handle: &str) -> String {
+    format!("{}/artifacts/.versions/{handle}", task_prefix(key))
 }
 
 /// The audit export key for one UTC day: `audit/<yyyy>/<mm>/<dd>.jsonl.zst`.

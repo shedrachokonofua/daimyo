@@ -62,6 +62,11 @@ pub struct CreateSessionRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub message: Option<serde_json::Value>,
+    /// File inputs staged into `/workspace/inputs` for the initial `message` (§8.6).
+    /// Rejected with 422 when non-empty without an initial `message`.
+    #[serde(default)]
+    #[schema(value_type = Array<Object>)]
+    pub files: Vec<daimyo_types::files::FileInput>,
     /// Grade the first turn's result against a rubric (§6.4).
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
@@ -415,6 +420,7 @@ pub async fn create_session(
         idle_ttl,
         max_lifetime,
         message: body.message,
+        files: body.files,
         idempotency_key: key,
         trigger: daimyo_types::task::TriggerKind::Api,
         outcome,

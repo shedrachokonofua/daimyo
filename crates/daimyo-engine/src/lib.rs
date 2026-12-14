@@ -17,6 +17,7 @@ mod datasets;
 mod deps;
 mod engine;
 mod events;
+pub mod file_sets;
 pub mod files;
 pub(crate) mod journal;
 mod machine;

@@ -141,11 +141,14 @@ pub enum FailureReason {
     /// The outcome's grader rejected the result, or the grader task itself
     /// failed (§6.4).
     Outcome,
+    /// A required pinned input (file set or verified object) was missing or
+    /// corrupt at launch (§8.6).
+    AvailabilityHold,
 }
 
 impl FailureReason {
     /// Every failure reason, in declaration order.
-    pub const ALL: [FailureReason; 11] = [
+    pub const ALL: [FailureReason; 12] = [
         FailureReason::Start,
         FailureReason::Crash,
         FailureReason::Lost,
@@ -157,6 +160,7 @@ impl FailureReason {
         FailureReason::Policy,
         FailureReason::Limits,
         FailureReason::Outcome,
+        FailureReason::AvailabilityHold,
     ];
 
     /// The message a failure of this reason carries when its cause gave none
@@ -174,6 +178,7 @@ impl FailureReason {
             FailureReason::Policy => "a policy denied the task",
             FailureReason::Limits => "the task exceeded an output limit",
             FailureReason::Outcome => "the outcome was not met",
+            FailureReason::AvailabilityHold => "a required input is missing or corrupt",
         }
     }
 }
@@ -225,6 +230,7 @@ impl FromStr for FailureReason {
             "policy" => Ok(FailureReason::Policy),
             "limits" => Ok(FailureReason::Limits),
             "outcome" => Ok(FailureReason::Outcome),
+            "availability_hold" => Ok(FailureReason::AvailabilityHold),
             other => Err(format!("unknown failure reason {other:?}")),
         }
     }
@@ -244,6 +250,7 @@ impl fmt::Display for FailureReason {
             FailureReason::Policy => "policy",
             FailureReason::Limits => "limits",
             FailureReason::Outcome => "outcome",
+            FailureReason::AvailabilityHold => "availability_hold",
         };
         f.write_str(text)
     }

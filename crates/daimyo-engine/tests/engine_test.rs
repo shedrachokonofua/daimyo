@@ -5518,6 +5518,7 @@ async fn a_task_file_inputs_reach_the_launch_spec() {
         key: Some(key.clone()),
         prefix: None,
         path: "notes/n.txt".to_owned(),
+        ..Default::default()
     }];
     let created = admission
         .create_task(&harness.principal(), &request)
@@ -5581,6 +5582,7 @@ async fn unreadable_and_missing_file_inputs_fail_admission() {
         key: Some("users/shdrch/n.txt".to_owned()),
         prefix: None,
         path: "n.txt".to_owned(),
+        ..Default::default()
     };
 
     // Past the §17 entry cap.
@@ -5686,6 +5688,7 @@ async fn presign_inputs_signs_owned_keys_and_skips_an_empty_list() {
         key: Some(key.clone()),
         prefix: None,
         path: "n.txt".to_owned(),
+        ..Default::default()
     }];
     let created = admission
         .create_task(&harness.principal(), &request)
@@ -6719,6 +6722,7 @@ async fn prefix_inputs_are_authorized_by_the_directory_they_name() {
         key: None,
         prefix: Some(prefix),
         path: "in".to_owned(),
+        ..Default::default()
     };
     for prefix in ["users/shdrch/".to_owned(), format!("projects/{PROJECT}/")] {
         let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
@@ -6757,6 +6761,7 @@ async fn prefix_inputs_refuse_unknown_projects_and_deny_engine_directories() {
         key: None,
         prefix: Some(prefix.to_owned()),
         path: "in".to_owned(),
+        ..Default::default()
     };
     let admit = |prefix: &str| {
         let mut request = harness.request(AGENT, json!({"opportunity": "0550"}));
@@ -7076,6 +7081,7 @@ async fn idempotency_hardening_and_admission_lookup() {
         key: Some("obj-1".to_owned()),
         prefix: None,
         path: "input.txt".to_owned(),
+        ..Default::default()
     }];
     let conflict = admission
         .create_task(&principal, &changed_files)
@@ -7228,6 +7234,7 @@ async fn pre_deploy_task_replay_with_files_matches_legacy_hash_without_files() {
         key: Some("users/alice/doc.txt".to_owned()),
         prefix: None,
         path: "doc.txt".to_owned(),
+        ..Default::default()
     }];
     let legacy_hash = daimyo_store::idempotency::request_hash(&json!({
         "project": req.project.as_str(),
@@ -7280,6 +7287,7 @@ async fn pre_deploy_task_replay_with_files_matches_legacy_hash_without_files() {
         key: Some("users/alice/other.txt".to_owned()),
         prefix: None,
         path: "other.txt".to_owned(),
+        ..Default::default()
     }];
     let conflict = admission
         .create_task(&principal, &retry_changed)
@@ -7348,6 +7356,7 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
+        readonly_input_slots: Vec::new(),
         mounts: Vec::new(),
         workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
         cache_affinity: None,
@@ -7491,6 +7500,7 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
                 idle_ttl: None,
                 max_lifetime: None,
                 message: None,
+                files: Vec::new(),
                 outcome: None,
                 idempotency_key: "revoke-live-session".to_owned(),
                 trigger: TriggerKind::Api,
@@ -7893,6 +7903,7 @@ async fn revocation_handles_stale_cold_lease_waking_lease_and_missing_session_di
         idle_ttl: None,
         max_lifetime: None,
         message: None,
+        files: Vec::new(),
         outcome: None,
         idempotency_key: key.to_owned(),
         trigger: TriggerKind::Api,
@@ -8423,6 +8434,7 @@ async fn revocation_on_legacy_sidecar_stays_revoking_until_push_window_or_teardo
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
+        readonly_input_slots: Vec::new(),
         mounts: Vec::new(),
         workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
         cache_affinity: None,
@@ -8674,6 +8686,7 @@ async fn revocation_reconciler_one_way_latch_no_pool_deadlock_and_real_fork_impo
             files: None,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
+        readonly_input_slots: Vec::new(),
             mounts: Vec::new(),
             workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
             cache_affinity: None,
@@ -8807,6 +8820,7 @@ async fn revocation_reconciler_one_way_latch_no_pool_deadlock_and_real_fork_impo
                 idle_ttl: None,
                 max_lifetime: None,
                 message: Some(json!({"msg": "turn 1"})),
+                files: Vec::new(),
                 outcome: None,
                 idempotency_key: "r3-real-parent".into(),
                 trigger: TriggerKind::Api,

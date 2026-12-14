@@ -223,16 +223,20 @@ async fn exec(
 async fn inputs(
     State(app): State<App>,
     Path(workload): Path<String>,
-    Json(files): Json<Vec<daimyo_sidecar::inputs::InputFile>>,
+    Json(raw): Json<serde_json::Value>,
 ) -> Response {
+    let payload = match daimyo_sidecar::inputs::InputsPayload::parse_value(raw) {
+        Ok(payload) => payload,
+        Err(error) => return problem(StatusCode::BAD_REQUEST, error),
+    };
     let run = match run_of(&app, &workload).await {
         Ok(run) => run,
         Err(response) => return response,
     };
-    if !files.is_empty() {
+    if !payload.files.is_empty() || payload.prune_stale {
         run.mark_workspace_mutated();
     }
-    match files::fetch_inputs(&run.dirs.work, &files).await {
+    match files::fetch_inputs_payload(&run.dirs.work, &payload).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error @ FileError::Invalid(_)) => problem(StatusCode::BAD_GATEWAY, error),
         Err(error) => file_error(error),
@@ -708,6 +712,7 @@ mod tests {
             files: None,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
+            readonly_input_slots: Vec::new(),
             workspace: daimyo_launcher::WorkspaceVolume::default(),
             mounts: Vec::new(),
             cache_affinity: None,

@@ -1127,9 +1127,9 @@ async fn start_check(
                 deadline: None,
                 request_id: None,
                 files: vec![daimyo_types::files::FileInput {
-                    key: None,
                     prefix: Some(prefix),
                     path: INPUT_DIR.to_owned(),
+                    ..Default::default()
                 }],
                 outcome: None,
                 background: false,
@@ -2234,9 +2234,9 @@ async fn dream_input(
     )
     .await?;
     let files = vec![daimyo_types::files::FileInput {
-        key: None,
         prefix: Some(prefix),
         path: INPUT_DIR.to_owned(),
+        ..Default::default()
     }];
     Ok((input, files))
 }

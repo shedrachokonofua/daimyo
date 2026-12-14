@@ -1286,7 +1286,7 @@ impl Swarms {
 
         let org = swarm.org().map_err(row_unreadable)?;
         let project = swarm.project_name().map_err(row_unreadable)?;
-        crate::files::check_inputs(&mut tx, &self.deps, principal, &org, &req.files).await?;
+        crate::files::check_inputs(&mut tx, &self.deps, principal, &org, &req.files, None).await?;
 
         let (actor, next_hop, is_owner) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
         if req.steer == Some(true) && !is_owner {

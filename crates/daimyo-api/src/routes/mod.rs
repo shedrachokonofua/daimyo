@@ -9,6 +9,7 @@ pub mod audit;
 pub mod budgets;
 pub mod command_tasks;
 pub mod datasets;
+pub mod file_sets;
 pub mod files;
 pub mod managed;
 pub mod mcp;
@@ -341,6 +342,18 @@ fn authenticated_routes(
             get(files::get_file)
                 .delete(files::delete_file)
                 .post(files::complete_file),
+        )
+        .route(
+            "/v1/orgs/{org}/file-sets",
+            post(file_sets::create_file_set).get(file_sets::list_file_sets),
+        )
+        .route(
+            "/v1/orgs/{org}/file-sets/{id}",
+            get(file_sets::get_file_set).delete(file_sets::release_file_set),
+        )
+        .route(
+            "/v1/orgs/{org}/file-sets/{id}/files/{*path}",
+            get(file_sets::get_file_set_entry),
         )
         .route(
             "/v1/orgs/{org}/memory-stores",

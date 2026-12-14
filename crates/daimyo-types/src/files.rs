@@ -229,14 +229,15 @@ pub const MAX_FILE_INPUTS: usize = 32;
 /// Total bytes one task's file inputs may carry (§17).
 pub const MAX_INPUT_BYTES: i64 = 1024 * 1024 * 1024;
 
-/// One file input to a task or session turn (§11c.2).
+/// One file input to a task, session turn, or command task (§11c.2, §8.6).
 ///
-/// Exactly one of `key` (a single object) or `prefix` (every object under
-/// it, the remainder of each key preserved) is set. `path` is where the
-/// copy lands under `/workspace/inputs`: relative, no `..`, and for a
-/// `prefix` the directory the remaining key is appended to.
+/// Exactly one of `key` (a single object), `prefix` (every object under it,
+/// the remainder of each key preserved), or `fileSet` (an immutable retained
+/// file set id) is set. `path` is where the copy lands under
+/// `/workspace/inputs`: relative, no `..`, and for a `prefix` or `fileSet`
+/// the directory entries land beneath (e.g. `<assignment>/<slot>`).
 #[derive(
-    Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 pub struct FileInput {
@@ -246,6 +247,13 @@ pub struct FileInput {
     /// Every object under this prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    /// An immutable retained file set id (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_set: Option<String>,
+    /// Optional declared subset of relative entry paths within `fileSet`
+    /// (§8.6, §13.3). Only valid when `fileSet` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subset: Option<Vec<String>>,
     /// Where the copy lands, relative to the inputs directory. Empty is
     /// refused by validation, so a client that omits it gets a clear error
     /// rather than a deserialization failure.
@@ -273,30 +281,58 @@ impl fmt::Display for InputError {
 impl std::error::Error for InputError {}
 
 impl FileInput {
-    /// Checks one entry: exactly one of `key`/`prefix`, normalized, and a
-    /// `path` that cannot escape the inputs directory (§11c.2).
+    /// Checks one entry: exactly one of `key`/`prefix`/`fileSet`, normalized,
+    /// optional `subset` only with `fileSet`, and a `path` that cannot escape
+    /// the inputs directory (§11c.2, §8.6).
     pub fn validate(&self) -> Result<(), InputError> {
-        match (&self.key, &self.prefix) {
-            (Some(_), Some(_)) => {
-                return Err(InputError::new(
-                    "a file input names either a key or a prefix, not both",
-                ));
-            }
-            (None, None) => return Err(InputError::new("a file input needs a key or a prefix")),
-            (Some(key), None) => {
-                validate_key(key).map_err(|err| InputError::new(err.to_string()))?;
-            }
-            (None, Some(prefix)) => {
-                normalize(prefix).map_err(|err| InputError::new(err.to_string()))?;
+        let count = usize::from(self.key.is_some())
+            + usize::from(self.prefix.is_some())
+            + usize::from(self.file_set.is_some());
+        if count == 0 {
+            return Err(InputError::new(
+                "a file input needs exactly one of fileSet, key, or prefix",
+            ));
+        }
+        if count > 1 {
+            return Err(InputError::new(
+                "a file input names exactly one of fileSet, key, or prefix, not multiple",
+            ));
+        }
+        if self.subset.is_some() && self.file_set.is_none() {
+            return Err(InputError::new("subset is only allowed on a fileSet input"));
+        }
+        if let Some(key) = &self.key {
+            validate_key(key).map_err(|err| InputError::new(err.to_string()))?;
+        } else if let Some(prefix) = &self.prefix {
+            normalize(prefix).map_err(|err| InputError::new(err.to_string()))?;
+        } else if let Some(file_set) = &self.file_set {
+            crate::file_sets::validate_handle_id(file_set, "fileSet").map_err(InputError::new)?;
+            if let Some(subset) = &self.subset {
+                if subset.len() > crate::file_sets::MAX_FILE_SET_FILES {
+                    return Err(InputError::new(format!(
+                        "fileSet subset exceeds {} entries",
+                        crate::file_sets::MAX_FILE_SET_FILES
+                    )));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                for entry_path in subset {
+                    crate::file_sets::validate_entry_path(entry_path).map_err(InputError::new)?;
+                    if !seen.insert(entry_path.as_str()) {
+                        return Err(InputError::new(format!(
+                            "duplicate path {entry_path:?} in fileSet subset"
+                        )));
+                    }
+                }
             }
         }
         validate_input_path(&self.path)
     }
 }
 
-/// Checks a whole input list: at most [`MAX_FILE_INPUTS`] entries and every
-/// entry valid (§11c.2). The 1 GiB total is checked against object sizes at
-/// admission, not here.
+/// Checks a whole input list: at most [`MAX_FILE_INPUTS`] entries (one
+/// `fileSet` counts as one input), every entry valid, and no overlapping
+/// destination paths (§11c.2, §8.6). The 1 GiB total is checked against object
+/// sizes at admission, not here.
 pub fn validate_inputs(inputs: &[FileInput]) -> Result<(), InputError> {
     if inputs.len() > MAX_FILE_INPUTS {
         return Err(InputError::new(format!(
@@ -306,6 +342,25 @@ pub fn validate_inputs(inputs: &[FileInput]) -> Result<(), InputError> {
     }
     for input in inputs {
         input.validate()?;
+    }
+    check_no_overlapping_destinations(inputs.iter().map(|i| i.path.as_str()))?;
+    Ok(())
+}
+
+/// Rejects duplicate or ancestor/descendant overlapping destination paths.
+pub fn check_no_overlapping_destinations<'a>(
+    paths: impl IntoIterator<Item = &'a str>,
+) -> Result<(), InputError> {
+    let mut sorted: Vec<&'a str> = paths.into_iter().collect();
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if a == b || (b.starts_with(a) && b.as_bytes().get(a.len()) == Some(&b'/')) {
+            return Err(InputError::new(format!(
+                "overlapping file input destinations {a:?} and {b:?}"
+            )));
+        }
     }
     Ok(())
 }
@@ -438,8 +493,8 @@ mod tests {
     fn a_file_input_needs_exactly_one_source_and_a_safe_path() {
         let key = |path: &str| FileInput {
             key: Some("users/ada/n.txt".to_owned()),
-            prefix: None,
             path: path.to_owned(),
+            ..Default::default()
         };
         assert!(key("notes/n.txt").validate().is_ok());
         assert!(key("n.txt").validate().is_ok());
@@ -451,15 +506,47 @@ mod tests {
                 key: Some("users/ada/n.txt".to_owned()),
                 prefix: Some("users/ada/".to_owned()),
                 path: "n.txt".to_owned(),
+                ..Default::default()
             }
             .validate()
             .is_err()
         );
         assert!(
             FileInput {
-                key: None,
-                prefix: None,
+                key: Some("users/ada/n.txt".to_owned()),
+                file_set: Some("fs_01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned()),
                 path: "n.txt".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            FileInput {
+                path: "n.txt".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        // Valid fileSet with optional subset.
+        assert!(
+            FileInput {
+                file_set: Some("fs_01J9Z8GYB2M3N4P5Q6R7S8T9V0".to_owned()),
+                subset: Some(vec!["screens/a.png".to_owned()]),
+                path: "asgn-1/design".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        // Subset without fileSet is refused.
+        assert!(
+            FileInput {
+                key: Some("users/ada/n.txt".to_owned()),
+                subset: Some(vec!["a.txt".to_owned()]),
+                path: "n.txt".to_owned(),
+                ..Default::default()
             }
             .validate()
             .is_err()
@@ -467,9 +554,9 @@ mod tests {
         // A prefix entry normalizes too.
         assert!(
             FileInput {
-                key: None,
                 prefix: Some("datasets/../x/".to_owned()),
                 path: "docs".to_owned(),
+                ..Default::default()
             }
             .validate()
             .is_err()
@@ -477,13 +564,64 @@ mod tests {
     }
 
     #[test]
-    fn at_most_32_file_inputs_are_accepted() {
-        let one = FileInput {
+    fn at_most_32_file_inputs_are_accepted_and_overlaps_rejected() {
+        let mk = |i: usize| FileInput {
             key: Some("users/ada/n.txt".to_owned()),
-            prefix: None,
-            path: "n.txt".to_owned(),
+            path: format!("slot-{i}/n.txt"),
+            ..Default::default()
         };
-        assert!(validate_inputs(&vec![one.clone(); MAX_FILE_INPUTS]).is_ok());
-        assert!(validate_inputs(&vec![one; MAX_FILE_INPUTS + 1]).is_err());
+        let ok: Vec<_> = (0..MAX_FILE_INPUTS).map(mk).collect();
+        assert!(validate_inputs(&ok).is_ok());
+        let too_many: Vec<_> = (0..=MAX_FILE_INPUTS).map(mk).collect();
+        assert!(validate_inputs(&too_many).is_err());
+
+        // Exact duplicate destination rejected.
+        assert!(
+            validate_inputs(&[
+                FileInput {
+                    file_set: Some("fs_1".to_owned()),
+                    path: "asgn/slot".to_owned(),
+                    ..Default::default()
+                },
+                FileInput {
+                    file_set: Some("fs_2".to_owned()),
+                    path: "asgn/slot".to_owned(),
+                    ..Default::default()
+                },
+            ])
+            .is_err()
+        );
+        // Nested ancestor/descendant destination rejected.
+        assert!(
+            validate_inputs(&[
+                FileInput {
+                    file_set: Some("fs_1".to_owned()),
+                    path: "asgn/slot".to_owned(),
+                    ..Default::default()
+                },
+                FileInput {
+                    key: Some("users/ada/n.txt".to_owned()),
+                    path: "asgn/slot/nested.txt".to_owned(),
+                    ..Default::default()
+                },
+            ])
+            .is_err()
+        );
+        // Sibling slots under the same assignment are allowed.
+        assert!(
+            validate_inputs(&[
+                FileInput {
+                    file_set: Some("fs_1".to_owned()),
+                    path: "asgn/d1".to_owned(),
+                    ..Default::default()
+                },
+                FileInput {
+                    file_set: Some("fs_2".to_owned()),
+                    path: "asgn/d2".to_owned(),
+                    ..Default::default()
+                },
+            ])
+            .is_ok()
+        );
     }
 }

@@ -427,9 +427,14 @@ impl Supervisor {
         let mint_fut = self
             .mint_grants_set()
             .instrument(tracing::info_span!("prepare.mint_grants"));
-        let inputs_fut =
-            crate::files::presign_inputs(&self.deps, &self.context.org, &self.row.files)
-                .instrument(tracing::info_span!("prepare.inputs"));
+        let inputs_fut = crate::files::presign_inputs_for_task(
+            &self.deps,
+            &self.context.org,
+            Some(&self.context.id),
+            &self.row.files,
+            &[],
+        )
+        .instrument(tracing::info_span!("prepare.inputs"));
         let memory_fut = async {
             let mounts = match self.deps.store.engine_tx().await {
                 Ok(mut tx) => crate::memory::workload_mounts(
@@ -465,6 +470,10 @@ impl Supervisor {
         };
         let files = match files_res {
             Ok(files) => files,
+            Err(crate::files::PresignInputsError::AvailabilityHold(msg)) => {
+                self.revoke_minted_set(&minted.id).await;
+                return self.fail_availability_hold(msg).await;
+            }
             Err(err) => {
                 self.revoke_minted_set(&minted.id).await;
                 return self
@@ -1772,19 +1781,31 @@ impl Supervisor {
                 resume_ctx.as_ref(),
             )
             .await;
-        // The journal restore carries the workspace the inputs landed in; a
-        // relaunch without one re-fetches them (§11c.2).
-        let files = if restore.is_some() {
-            None
-        } else {
-            match crate::files::presign_inputs(&self.deps, &self.context.org, &self.row.files).await
+        // The journal restore carries `/workspace`, not the dedicated read-only
+        // `/workspace/inputs` volume; always re-verify and re-fetch pinned file
+        // sets on relaunch, and re-fetch legacy inputs when not restoring
+        // (§11c.2, §8.6).
+        let files = if restore.is_none() || crate::files::has_file_set_inputs(&self.row.files) {
+            match crate::files::presign_inputs_for_task(
+                &self.deps,
+                &self.context.org,
+                Some(&self.context.id),
+                &self.row.files,
+                &[],
+            )
+            .await
             {
                 Ok(files) => files,
+                Err(crate::files::PresignInputsError::AvailabilityHold(msg)) => {
+                    return self.fail_availability_hold(msg).await;
+                }
                 Err(err) => {
                     warn!(error = %err, "presigning the file inputs for the resume failed");
                     None
                 }
             }
+        } else {
+            None
         };
         let mut spec = self.launch_spec(
             grants,
@@ -1898,31 +1919,60 @@ impl Supervisor {
         Ok(SuperviseOutcome::Terminal(self.row.state))
     }
 
+    /// Refuses launch because a required pinned input is missing or corrupt
+    /// (§8.6, §18.4).
+    async fn fail_availability_hold(
+        &mut self,
+        err: impl std::fmt::Display,
+    ) -> Result<SuperviseOutcome, StepError> {
+        let message = format!("availability hold: {err}");
+        warn!(error = %message, "task refused launch due to input availability hold");
+        if self.row.state == TaskState::Admitted {
+            self.transition(TaskInput::Launched, TaskPatch::default())
+                .await?;
+        }
+        let input = if self.row.state == TaskState::Running {
+            TaskInput::AgentFailed
+        } else {
+            TaskInput::StartFailed
+        };
+        self.transition_noted(
+            input,
+            TaskPatch {
+                failure_reason: Some(FailureReason::AvailabilityHold),
+                ..TaskPatch::default()
+            },
+            Some(message),
+        )
+        .await?;
+        Ok(SuperviseOutcome::Terminal(TaskState::Failed))
+    }
+
     /// Records a start failure as `failed/start` with its cause (§8.3).
     async fn fail_start(
         &mut self,
         err: impl std::fmt::Display,
     ) -> Result<SuperviseOutcome, StepError> {
+        let msg = err.to_string();
+        if msg.contains("availability hold:") {
+            return self.fail_availability_hold(msg).await;
+        }
         // A task that is already running has started once: a launch of it that
         // fails is a relaunch (§8.7), and its pod never became the task's. That
         // is the loss of the task's pod, so it takes the lost-or-resume decision
         // a vanished pod gets, the failed attempt counted against the budget.
         if self.row.state == TaskState::Running {
-            let message = format!("the relaunch of the task failed to start: {err}");
-            warn!(error = %err, "the task's relaunch failed to start");
+            let message = format!("the relaunch of the task failed to start: {msg}");
+            warn!(error = %msg, "the task's relaunch failed to start");
             return self.lost_or_resume(Some(message)).await;
         }
-        warn!(error = %err, "task failed to start");
+        warn!(error = %msg, "task failed to start");
         if self.row.state == TaskState::Admitted {
             self.transition(TaskInput::Launched, TaskPatch::default())
                 .await?;
         }
-        self.transition_noted(
-            TaskInput::StartFailed,
-            TaskPatch::default(),
-            Some(err.to_string()),
-        )
-        .await?;
+        self.transition_noted(TaskInput::StartFailed, TaskPatch::default(), Some(msg))
+            .await?;
         Ok(SuperviseOutcome::Terminal(TaskState::Failed))
     }
 
@@ -1980,8 +2030,12 @@ impl Supervisor {
             .map_err(|_| StepError::Failed(format!("illegal {input:?} from {from}")))?;
         // A failing grade rides the agent-failure edge, which names
         // `agent_error`; the outcome's own reason replaces it (§6.4, §8.6).
-        if patch.failure_reason == Some(FailureReason::Outcome) {
-            reason = Some(FailureReason::Outcome);
+        // Likewise, missing/corrupt staged inputs report `availability_hold`.
+        if matches!(
+            patch.failure_reason,
+            Some(FailureReason::Outcome | FailureReason::AvailabilityHold)
+        ) {
+            reason = patch.failure_reason;
         }
         patch.failure_reason = reason;
         patch.ended = to.is_terminal();
@@ -2586,6 +2640,7 @@ impl Supervisor {
             files,
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: journalled,
+            readonly_input_slots: crate::files::file_set_slots(&self.row.files),
             mounts: self.compiled.mounts.clone(),
             workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
             cache_affinity: None,

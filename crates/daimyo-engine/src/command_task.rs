@@ -265,7 +265,15 @@ pub(crate) async fn create_command_task(
     let deadline_at = admitted_at + TimeDelta::seconds(effective_secs as i64);
 
     // 6. Validate file inputs against caller read authority.
-    crate::files::check_inputs(&mut tx, deps.as_ref(), principal, &req.org, &req.files).await?;
+    let pinned_inputs = crate::files::check_inputs(
+        &mut tx,
+        deps.as_ref(),
+        principal,
+        &req.org,
+        &req.files,
+        Some(req.assignment.as_str()),
+    )
+    .await?;
 
     // 7. Validate grants directly against org allowlists and reject any model grant (§8.6).
     let org_row = orgs::get(&mut tx, req.org.as_str())
@@ -402,6 +410,7 @@ pub(crate) async fn create_command_task(
     )
     .await
     .map_err(unavailable)?;
+    crate::files::persist_pinned_inputs(&mut tx, &req.org, &task, &pinned_inputs).await?;
 
     let events = TaskEvents::new(&req.org, &req.project, &agent, &task);
     let (state, reason) = next_state(TaskState::Pending, TaskInput::Admit).expect("pending admits");
@@ -614,33 +623,45 @@ pub(crate) async fn supervise_command_task(
                 return SuperviseOutcome::Terminal(TaskState::Failed);
             }
         };
-        let files = match crate::files::presign_inputs(&deps, &org, &row.files).await {
-            Ok(files) => files,
-            Err(err) => {
-                if let Ok(mut conn) = deps.store.engine_conn().await {
-                    let _ = deps
-                        .broker
-                        .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
-                        .await;
+        let files =
+            match crate::files::presign_inputs_for_task(&deps, &org, Some(&task), &row.files, &[])
+                .await
+            {
+                Ok(files) => files,
+                Err(err) => {
+                    if let Ok(mut conn) = deps.store.engine_conn().await {
+                        let _ = deps
+                            .broker
+                            .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
+                            .await;
+                    }
+                    let (failure_reason, failure_message) = match err {
+                        crate::files::PresignInputsError::AvailabilityHold(msg) => (
+                            Some(daimyo_types::task::FailureReason::AvailabilityHold),
+                            format!("availability hold: {msg}"),
+                        ),
+                        other => (
+                            None,
+                            format!("presigning command file inputs failed: {other}"),
+                        ),
+                    };
+                    finish_terminal(
+                        &deps,
+                        &task,
+                        TaskState::Starting,
+                        TaskInput::StartFailed,
+                        tasks::TaskPatch {
+                            failure_reason,
+                            failure_message: Some(failure_message),
+                            ended: true,
+                            ..Default::default()
+                        },
+                        &events,
+                    )
+                    .await;
+                    return SuperviseOutcome::Terminal(TaskState::Failed);
                 }
-                finish_terminal(
-                    &deps,
-                    &task,
-                    TaskState::Starting,
-                    TaskInput::StartFailed,
-                    tasks::TaskPatch {
-                        failure_message: Some(format!(
-                            "presigning command file inputs failed: {err}"
-                        )),
-                        ended: true,
-                        ..Default::default()
-                    },
-                    &events,
-                )
-                .await;
-                return SuperviseOutcome::Terminal(TaskState::Failed);
-            }
-        };
+            };
 
         // Re-check cancel, revocation, Cedar authorization, and org policy RIGHT
         // BEFORE calling `start_command` (1.8, R2 §2.4) so a cancel, revocation,
@@ -676,6 +697,7 @@ pub(crate) async fn supervise_command_task(
             files,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
+            readonly_input_slots: crate::files::file_set_slots(&row.files),
             mounts: Vec::new(),
             workspace: WorkspaceVolume::EmptyDir,
             cache_affinity: None,
@@ -699,13 +721,18 @@ pub(crate) async fn supervise_command_task(
                         .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
                         .await;
                 }
+                let err_str = err.to_string();
+                let failure_reason = err_str
+                    .contains("availability hold:")
+                    .then_some(daimyo_types::task::FailureReason::AvailabilityHold);
                 finish_terminal(
                     &deps,
                     &task,
                     TaskState::Starting,
                     TaskInput::StartFailed,
                     tasks::TaskPatch {
-                        failure_message: Some(format!("launching command task failed: {err}")),
+                        failure_reason,
+                        failure_message: Some(format!("launching command task failed: {err_str}")),
                         ended: true,
                         ..Default::default()
                     },
@@ -1360,9 +1387,12 @@ async fn transition_task(
     events: &TaskEvents,
     message: Option<&str>,
 ) -> bool {
-    let Ok((to, reason)) = next_state(from, input) else {
+    let Ok((to, mut reason)) = next_state(from, input) else {
         return false;
     };
+    if patch.failure_reason == Some(daimyo_types::task::FailureReason::AvailabilityHold) {
+        reason = Some(daimyo_types::task::FailureReason::AvailabilityHold);
+    }
     let mut event = events.state(to, reason);
     if let Some(msg) = message {
         event.data["message"] = json!(msg);

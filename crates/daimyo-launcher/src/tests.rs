@@ -80,6 +80,7 @@ fn spec() -> LaunchSpec {
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
+        readonly_input_slots: Vec::new(),
         mounts: Vec::new(),
         workspace: crate::WorkspaceVolume::EmptyDir,
         cache_affinity: None,
@@ -774,51 +775,59 @@ fn rendered_pods_never_nest_writable_mounts_under_read_only_mounts() {
     for with_memory in [false, true] {
         for session in [false, true] {
             for with_inputs in [false, true] {
-                for with_journal in [false, true] {
-                    for with_nix in [false, true] {
-                        let mut spec = if with_memory { memory_spec() } else { spec() };
-                        spec.workspace_readonly_in_sidecar = session;
-                        spec.files = with_inputs.then(|| {
-                            json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}])
-                                .to_string()
-                        });
-                        if with_journal {
-                            spec.journal_restore = Some(crate::spec::JournalRestore {
-                                manifest: Url::parse("https://s3.example/journal/manifest.json")
-                                    .unwrap(),
-                                objects: vec![
-                                    Url::parse("https://s3.example/journal/1.tar.zst").unwrap(),
-                                ],
+                for readonly_slots in [
+                    Vec::new(),
+                    vec!["asgn-1/design".to_owned(), "asgn-1/assets".to_owned()],
+                ] {
+                    for with_journal in [false, true] {
+                        for with_nix in [false, true] {
+                            let mut spec = if with_memory { memory_spec() } else { spec() };
+                            spec.workspace_readonly_in_sidecar = session;
+                            spec.readonly_input_slots = readonly_slots.clone();
+                            spec.files = with_inputs.then(|| {
+                                json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}])
+                                    .to_string()
                             });
-                        }
-                        let mut cfg = config();
-                        if with_nix {
-                            cfg.nix =
-                                Some(crate::NixConfig::new("registry.example/daimyo-nix:main"));
-                        }
-                        let pod = manifest::task_objects(&spec, &cfg).pod.spec.unwrap();
-                        for container in pod
-                            .containers
-                            .iter()
-                            .chain(pod.init_containers.iter().flatten())
-                        {
-                            let mounts = container.volume_mounts.as_deref().unwrap_or_default();
-                            for writable in
-                                mounts.iter().filter(|mount| mount.read_only != Some(true))
+                            if with_journal {
+                                spec.journal_restore = Some(crate::spec::JournalRestore {
+                                    manifest: Url::parse(
+                                        "https://s3.example/journal/manifest.json",
+                                    )
+                                    .unwrap(),
+                                    objects: vec![
+                                        Url::parse("https://s3.example/journal/1.tar.zst").unwrap(),
+                                    ],
+                                });
+                            }
+                            let mut cfg = config();
+                            if with_nix {
+                                cfg.nix =
+                                    Some(crate::NixConfig::new("registry.example/daimyo-nix:main"));
+                            }
+                            let pod = manifest::task_objects(&spec, &cfg).pod.spec.unwrap();
+                            for container in pod
+                                .containers
+                                .iter()
+                                .chain(pod.init_containers.iter().flatten())
                             {
-                                for read_only in
-                                    mounts.iter().filter(|mount| mount.read_only == Some(true))
+                                let mounts = container.volume_mounts.as_deref().unwrap_or_default();
+                                for writable in
+                                    mounts.iter().filter(|mount| mount.read_only != Some(true))
                                 {
-                                    assert!(
-                                        !mount_is_nested_under(
-                                            &writable.mount_path,
-                                            &read_only.mount_path,
-                                        ),
-                                        "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, journal={with_journal}, nix={with_nix})",
-                                        container.name,
-                                        writable.mount_path,
-                                        read_only.mount_path,
-                                    );
+                                    for read_only in
+                                        mounts.iter().filter(|mount| mount.read_only == Some(true))
+                                    {
+                                        assert!(
+                                            !mount_is_nested_under(
+                                                &writable.mount_path,
+                                                &read_only.mount_path,
+                                            ),
+                                            "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, readonly_slots={readonly_slots:?}, journal={with_journal}, nix={with_nix})",
+                                            container.name,
+                                            writable.mount_path,
+                                            read_only.mount_path,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -955,7 +964,7 @@ fn a_pod_with_file_inputs_fetches_them_before_the_agent_starts() {
         .to_string(),
     );
     let pod = manifest::task_objects(&spec, &config()).pod;
-    let init = pod.spec.unwrap().init_containers.unwrap();
+    let init = pod.spec.as_ref().unwrap().init_containers.as_ref().unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec![manifest::INPUTS_CONTAINER, SIDECAR_CONTAINER]);
 
@@ -988,7 +997,7 @@ fn a_pod_with_file_inputs_fetches_them_before_the_agent_starts() {
         mounts
             .iter()
             .any(|m| m.mount_path == "/workspace" && m.read_only == Some(false)),
-        "the inputs container writes the workspace"
+        "the legacy inputs container writes the workspace"
     );
 }
 
@@ -1001,7 +1010,7 @@ fn the_workspace_restore_runs_before_the_file_inputs_are_fetched() {
     // By default 2+ sidecar init steps collapse into one `bootstrap` container
     // (which restores the workspace before writing `/workspace/inputs`).
     let pod = manifest::task_objects(&spec, &config()).pod;
-    let init = pod.spec.unwrap().init_containers.unwrap();
+    let init = pod.spec.as_ref().unwrap().init_containers.as_ref().unwrap();
     let names: Vec<&str> = init.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
@@ -2122,4 +2131,179 @@ fn launch_spec_cache_affinity_serde_is_backward_compatible() {
     );
     let reencoded = serde_json::to_value(&with_affinity).unwrap();
     assert_eq!(reencoded["cache_affinity"], "01JROOTSESSION000000000000");
+}
+
+#[test]
+fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_commands() {
+    for (runtime_class, expected_rc) in
+        [("", Some(String::new())), ("kata", Some("kata".to_owned()))]
+    {
+        let mut cfg = config();
+        cfg.runtime_class = runtime_class.to_owned();
+        // 1. Standalone task with fileSet slot (`readonly_input_slots = ["asgn-1/design"]`)
+        //    plus a legacy keyed input alongside it: `/workspace/inputs/asgn-1/design`
+        //    is mounted RO on `agent`, while `/workspace/inputs` itself stays on
+        //    the persistent `workspace` volume (never masked!).
+        let mut task_spec = spec();
+        task_spec.readonly_input_slots = vec!["asgn-1/design".to_owned()];
+        task_spec.files = Some(
+            json!({
+                "files": [{
+                    "url": "https://s3.example/blob",
+                    "path": "asgn-1/design/spec.md",
+                    "sha256": "0".repeat(64),
+                    "size": 12,
+                    "slot": "asgn-1/design",
+                    "entryPath": "spec.md",
+                    "media": "text/markdown"
+                }, {
+                    "url": "https://s3.example/notes",
+                    "path": "notes.txt"
+                }],
+                "verifiedSlots": [{
+                    "slot": "asgn-1/design",
+                    "indexDigest": "a".repeat(64),
+                    "expectedCount": 1
+                }]
+            })
+            .to_string(),
+        );
+        let task_pod = manifest::task_objects(&task_spec, &cfg).pod;
+        let pod_spec = task_pod.spec.as_ref().unwrap();
+        assert_eq!(pod_spec.runtime_class_name, expected_rc);
+        let agent = pod_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        let agent_mounts = agent.volume_mounts.as_ref().unwrap();
+        assert!(
+            agent_mounts.iter().any(|m| m.name == "inputs-fs-0"
+                && m.mount_path == "/workspace/inputs/asgn-1/design"
+                && m.read_only == Some(true)),
+            "{runtime_class:?} task agent must mount /workspace/inputs/asgn-1/design read-only"
+        );
+        assert!(
+            !agent_mounts
+                .iter()
+                .any(|m| m.mount_path == "/workspace/inputs"),
+            "{runtime_class:?} task agent must NOT mask /workspace/inputs itself"
+        );
+        let fetch = pod_spec
+            .init_containers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name == manifest::INPUTS_CONTAINER)
+            .unwrap();
+        let fetch_mounts = fetch.volume_mounts.as_ref().unwrap();
+        assert!(
+            fetch_mounts.iter().any(|m| m.name == "workspace"
+                && m.mount_path == "/workspace"
+                && m.read_only == Some(false)),
+            "{runtime_class:?} fetch-inputs must mount workspace RW so alongside keyed inputs persist"
+        );
+        assert!(
+            fetch_mounts.iter().any(|m| m.name == "inputs-fs-0"
+                && m.mount_path == "/workspace/inputs/asgn-1/design"
+                && m.read_only == Some(false)),
+            "{runtime_class:?} fetch-inputs must mount /workspace/inputs/asgn-1/design read-write"
+        );
+
+        // 2. Session pod with restore + fileSet slot: `bootstrap` mounts BOTH
+        //    `workspace` RW (restoring prior keyed inputs like brief.txt and
+        //    persisting alongside keyed inputs) AND `inputs-fs-0` RW at the slot;
+        //    `agent` mounts `inputs-fs-0` RO at the slot without masking
+        //    `/workspace/inputs`; `daimyo-sidecar` mounts only `workspace` so
+        //    snapshots persist keyed inputs and exclude ephemeral fileSet slots.
+        let mut session_spec = spec();
+        session_spec.workspace_readonly_in_sidecar = true;
+        session_spec.restore = Some(Url::parse("https://s3.example/ws.tar.zst").unwrap());
+        session_spec.readonly_input_slots = vec!["asgn-1/design".to_owned()];
+        session_spec.files = task_spec.files.clone();
+        let session_pod = manifest::task_objects(&session_spec, &cfg).pod;
+        let s_spec = session_pod.spec.as_ref().unwrap();
+        assert_eq!(s_spec.runtime_class_name, expected_rc);
+        let s_agent = s_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        let s_agent_mounts = s_agent.volume_mounts.as_ref().unwrap();
+        assert!(
+            s_agent_mounts.iter().any(|m| m.name == "inputs-fs-0"
+                && m.mount_path == "/workspace/inputs/asgn-1/design"
+                && m.read_only == Some(true)),
+            "{runtime_class:?} session agent must mount slot read-only"
+        );
+        assert!(
+            !s_agent_mounts
+                .iter()
+                .any(|m| m.mount_path == "/workspace/inputs"),
+            "{runtime_class:?} session agent must NOT mask /workspace/inputs (preserves prior keyed files)"
+        );
+        let boot = s_spec
+            .init_containers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name == manifest::BOOTSTRAP_CONTAINER)
+            .unwrap();
+        let boot_mounts = boot.volume_mounts.as_ref().unwrap();
+        assert!(boot_mounts.iter().any(|m| m.name == "workspace"
+            && m.mount_path == "/workspace"
+            && m.read_only == Some(false)));
+        assert!(boot_mounts.iter().any(|m| m.name == "inputs-fs-0"
+            && m.mount_path == "/workspace/inputs/asgn-1/design"
+            && m.read_only == Some(false)));
+        let sidecar = s_spec
+            .init_containers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name == SIDECAR_CONTAINER)
+            .unwrap();
+        assert!(
+            !sidecar
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name.starts_with("inputs-fs-")),
+            "{runtime_class:?} session sidecar must snapshot only workspace, never ephemeral fileSet slots"
+        );
+
+        // 3. Command task with fileSet slot mounts `/workspace/inputs/<slot>` RO on agent.
+        let cmd = daimyo_types::command_task::CommandTaskSpec {
+            class: "default".to_owned(),
+            image: "registry.example/tool@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "ls /workspace/inputs".to_owned()],
+            input: json!({}),
+            result_path: "/workspace/output/result.json".to_owned(),
+            resources: daimyo_types::crd::Resources::default(),
+            effective_deadline_secs: 60,
+            env: std::collections::BTreeMap::new(),
+            grants: Vec::new(),
+            principal_groups: Vec::new(),
+        };
+        let cmd_pod = manifest::command_task_objects(&task_spec, &cmd, &cfg).pod;
+        let c_spec = cmd_pod.spec.as_ref().unwrap();
+        assert_eq!(c_spec.runtime_class_name, expected_rc);
+        let c_agent = c_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        assert!(
+            c_agent
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.name == "inputs-fs-0"
+                    && m.mount_path == "/workspace/inputs/asgn-1/design"
+                    && m.read_only == Some(true)),
+            "{runtime_class:?} command task agent must mount /workspace/inputs/asgn-1/design read-only"
+        );
+    }
 }
