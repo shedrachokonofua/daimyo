@@ -51,7 +51,7 @@ daimyo-sidecar = { path = "bins/daimyo-sidecar", version = "0.1.0" }
 # Pinned by revision: the runner and its component registry must agree on the
 # WIT the agent component was built against.
 molecule-host = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "ffcb204f2ce019259896ce2ad8ad8b77681ff326" }
-molecule-cli = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "ffcb204f2ce019259896ce2ad8ad8b77681ff326" }
+molecule-cli = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "bd92c6259697b098bb3ecdf96c840f469fe637fc" }
 molecule-mcp = { git = "https://github.com/shedrachokonofua/molecule.git", rev = "ffcb204f2ce019259896ce2ad8ad8b77681ff326" }
 
 # --- async runtime ---------------------------------------------------------
