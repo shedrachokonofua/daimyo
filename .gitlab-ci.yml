@@ -97,7 +97,7 @@ default:
 
 .buildkit:
   image:
-    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.0@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.2@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
     entrypoint: [""]
   cache: []
   before_script:
@@ -304,7 +304,7 @@ build:
 helm-test:
   stage: check
   image:
-    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.0@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.2@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
     entrypoint: [""]
   script:
     - sh deploy/helm/storage-secret-test.sh
