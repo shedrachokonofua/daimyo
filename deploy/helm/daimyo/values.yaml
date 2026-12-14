@@ -201,6 +201,9 @@ migrate:
   # `helm upgrade --rollback-on-failure` the old pods stay untouched). Off
   # means no migrations at all (aether runs its own).
   enabled: true
+  # -- Maximum seconds the pre-upgrade migrate Job may run before Kubernetes
+  # terminates it. Raise for large backfills or concurrent index builds.
+  activeDeadlineSeconds: 600
   # -- Seconds a finished migrate Job is kept. A failed one keeps its pod (the
   # only place its error is logged) until then.
   ttlSecondsAfterFinished: 86400

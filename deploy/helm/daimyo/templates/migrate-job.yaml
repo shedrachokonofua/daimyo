@@ -23,7 +23,7 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 0
-  activeDeadlineSeconds: 600
+  activeDeadlineSeconds: {{ .Values.migrate.activeDeadlineSeconds }}
   # A failed Job keeps its pod (the log is the only record of the failure)
   # until this many seconds after it finishes.
   ttlSecondsAfterFinished: {{ .Values.migrate.ttlSecondsAfterFinished }}

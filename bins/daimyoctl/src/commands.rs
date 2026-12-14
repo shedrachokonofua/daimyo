@@ -2196,10 +2196,13 @@ fn build_tar(path: &std::path::Path) -> Result<Vec<u8>> {
 /// The outcome of verifying an org's audit chain, as the API returns it.
 #[derive(Debug, Deserialize, serde::Serialize)]
 pub struct AuditVerifyDoc {
-    /// Whether the whole chain verifies.
+    /// Whether the linked chain verifies.
     pub ok: bool,
-    /// Records checked.
+    /// Linked records checked.
     pub records: u64,
+    /// Unlinked records awaiting the audit linker (not a failure).
+    #[serde(default)]
+    pub unlinked: u64,
     /// The first record that breaks the chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<AuditBreakDoc>,
@@ -2233,6 +2236,11 @@ pub async fn audit(
                 println!(
                     "audit chain of {org} is broken at record {} (index {}): {}",
                     broken.id, broken.index, broken.reason
+                );
+            } else if doc.unlinked > 0 {
+                println!(
+                    "audit chain of {org} verifies ({} records, {} unlinked)",
+                    doc.records, doc.unlinked
                 );
             } else {
                 println!("audit chain of {org} verifies ({} records)", doc.records);

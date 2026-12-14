@@ -502,11 +502,11 @@ fn url_for_role(url: &str, role: &str) -> String {
     format!("{scheme}://{role}:{password}@{tail}")
 }
 
-/// Appends `count` audit records for `org`.
+/// Appends `count` audit records for `org` and links them.
 async fn append_chain(store: &Store, org: &OrgName, count: i64) {
     let mut tx = store.engine_tx().await.expect("tx");
     for index in 0..count {
-        audit::append(
+        audit::append_in(
             &mut tx,
             &AuditRecord {
                 org: org.clone(),
@@ -524,6 +524,7 @@ async fn append_chain(store: &Store, org: &OrgName, count: i64) {
         .expect("append");
     }
     tx.commit().await.expect("commit");
+    audit::link_pending(store).await.expect("link audit rows");
 }
 
 /// An exporter writing into the dev bucket.
@@ -675,6 +676,63 @@ async fn concurrent_exporters_write_a_day_once() {
             .await
             .expect("count exports");
     assert_eq!(exports, 1);
+}
+
+#[tokio::test]
+async fn export_refuses_to_advance_past_an_unlinked_row() {
+    let store = store().await;
+    let org = OrgName::new("seven30").unwrap();
+    append_chain(&store, &org, 2).await;
+    // Append a third row and deliberately leave it unlinked.
+    let mut tx = store.engine_tx().await.expect("tx");
+    audit::append_in(
+        &mut tx,
+        &AuditRecord {
+            org: org.clone(),
+            principal: "user:shdrch".to_owned(),
+            act: None,
+            action: "agent::invoke_unlinked".to_owned(),
+            resource: "agents/marrow/tasks/unlinked".to_owned(),
+            decision: Decision::Allow,
+            policy_ids: vec![],
+            request_id: None,
+            detail: json!({"n": 2}),
+        },
+    )
+    .await
+    .expect("append unlinked");
+    tx.commit().await.expect("commit");
+
+    let day = Utc::now().date_naive();
+    let _serialized = export_lock().await;
+    let err = exporter()
+        .export_day(&store, &org, day)
+        .await
+        .expect_err("export must not advance past an unlinked row");
+    assert!(
+        matches!(err, ArchiveError::AuditUnlinked { unlinked: 1, .. }),
+        "expected AuditUnlinked, got {err:?}"
+    );
+    let mut conn = store.engine_conn().await.expect("conn");
+    let exports: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_exports WHERE org_id = $1 AND day = $2")
+            .bind(org.as_str())
+            .bind(day)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count exports");
+    assert_eq!(exports, 0, "unlinked row prevented recording the export");
+    drop(conn);
+
+    // Once the linker links the pending row, the day exports all 3 records.
+    audit::link_pending(&store).await.expect("link pending");
+    let report = exporter()
+        .export_day(&store, &org, day)
+        .await
+        .expect("export after linking")
+        .expect("day exported");
+    assert_eq!(report.records, 3);
+    assert_eq!(report.broken, None);
 }
 
 #[tokio::test]

@@ -25,12 +25,11 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// concurrent request; the pool only has to exist apart from the engine pool.
 const AUDIT_POOL_SIZE: u32 = 4;
 
-/// The longest an audit append waits for its org's chain lock.
+/// The longest an audit pool statement waits for any database lock.
 ///
-/// Every chain holder commits within one short transaction, so a wait this
-/// long means the caller holds the lock itself (it appended in a transaction
-/// still open, then authorized). The append then fails, and the request with
-/// it, instead of waiting forever.
+/// Request-path audit inserts take no org-wide advisory lock, so this timeout
+/// bounds unexpected DDL or table lock waits instead of letting an audit write
+/// hang indefinitely.
 const AUDIT_LOCK_TIMEOUT: &str = "15s";
 
 /// Maximum time DDL statements inside [`Store::migrate`] may wait for a table
@@ -227,17 +226,15 @@ impl Store {
         Ok(())
     }
 
-    /// Appends `rec` to its org's audit chain in a transaction of its own.
+    /// Appends `rec` to its org's audit table in a transaction of its own.
     ///
     /// The record commits whatever the caller's transactions do, so a refused
-    /// request that rolls its work back still leaves its denial on the chain.
-    /// It runs on the dedicated audit pool: callers authorize while holding an
-    /// engine transaction, and taking a second engine connection there could
-    /// exhaust the engine pool with every holder waiting on the next.
-    ///
-    /// The caller must not hold the org's audit lock, that is, must not have
-    /// appended to the same org's chain in a transaction still open, or the
-    /// append waits on the caller forever.
+    /// request that rolls its work back still leaves its denial in the audit
+    /// log. It runs on the dedicated audit pool: callers authorize while
+    /// holding an engine transaction, and taking a second engine connection
+    /// there could exhaust the engine pool with every holder waiting on the
+    /// next. No org-wide lock is taken; the background audit linker links the
+    /// committed row off the request path.
     pub async fn append_audit(&self, rec: &AuditRecord) -> Result<AuditRow> {
         let mut conn = self.audit.acquire().await?;
         audit::append(&mut conn, rec).await

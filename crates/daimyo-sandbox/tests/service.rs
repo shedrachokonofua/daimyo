@@ -1832,3 +1832,467 @@ async fn class_env_is_forwarded_to_created_sandbox_pod() {
         ])
     );
 }
+
+fn k8s_status(code: u16, reason: &str, message: &str) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(code).set_body_json(json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "metadata": {},
+        "status": "Failure",
+        "message": message,
+        "reason": reason,
+        "code": code,
+    }))
+}
+
+async fn seed_deleting_sandbox(store: &Store, org: &str, id: &str) {
+    let mut tx = store.engine_tx().await.expect("tx");
+    sandboxes::insert(
+        &mut tx,
+        &sandboxes::NewSandbox {
+            id: id.to_owned(),
+            org: OrgName::new(org).unwrap(),
+            class: "seven30".to_owned(),
+            owner_kind: sandboxes::OwnerKind::Principal,
+            owner: format!("svc:{org}"),
+            image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
+            expires_at: Utc::now() - TimeDelta::days(14),
+            labels: json!({}),
+            pod: daimyo_sandbox::pod_name(id),
+        },
+    )
+    .await
+    .expect("insert");
+    sandboxes::fail_lost(
+        &mut tx,
+        id,
+        SandboxState::Creating,
+        "the sandbox pod was lost (pod not found)",
+    )
+    .await
+    .expect("fail_lost");
+    sandboxes::transition(
+        &mut tx,
+        id,
+        SandboxState::Failed,
+        SandboxState::Deleting,
+        None,
+    )
+    .await
+    .expect("to deleting");
+    tx.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn reaper_finishes_five_cicada_sandboxes_when_org_retired_and_namespace_absent() {
+    let store = store().await;
+    // Exact production scenario: `cicada` is no longer in `orgs`, its tasks
+    // namespace `cicada-tasks` no longer exists (404), and pod deletes get 403.
+    let ids = [
+        "01J9Z8GYB2M3N4P5Q6R7S8TC01",
+        "01J9Z8GYB2M3N4P5Q6R7S8TC02",
+        "01J9Z8GYB2M3N4P5Q6R7S8TC03",
+        "01J9Z8GYB2M3N4P5Q6R7S8TC04",
+        "01J9Z8GYB2M3N4P5Q6R7S8TC05",
+    ];
+    for id in ids {
+        seed_deleting_sandbox(&store, "cicada", id).await;
+    }
+
+    let cluster = wiremock::MockServer::start().await;
+    for id in ids {
+        wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+            .and(wiremock::matchers::path(format!(
+                "/api/v1/namespaces/cicada-tasks/pods/{}",
+                daimyo_sandbox::pod_name(id)
+            )))
+            .respond_with(k8s_status(
+                403,
+                "Forbidden",
+                "pods is forbidden in namespace cicada-tasks",
+            ))
+            .mount(&cluster)
+            .await;
+    }
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v1/namespaces/cicada-tasks"))
+        .respond_with(k8s_status(
+            404,
+            "NotFound",
+            "namespaces \"cicada-tasks\" not found",
+        ))
+        .mount(&cluster)
+        .await;
+
+    let client = kube::Client::try_from(kube::Config::new(cluster.uri().parse().unwrap())).unwrap();
+    let service = SandboxService::new(client, store.share(), SandboxConfig::default());
+
+    let first_pass = service.reap_expired().await.expect("first reap");
+    assert_eq!(first_pass, 5, "all five retired-org sandboxes finish");
+
+    let mut conn = store.engine_conn().await.expect("conn");
+    for id in ids {
+        let row = sandboxes::get(&mut conn, id)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.state, SandboxState::Deleted);
+        assert_eq!(
+            row.failure_message.as_deref(),
+            Some("org cicada is not configured and tasks namespace cicada-tasks does not exist")
+        );
+    }
+    let outbox_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE org_id = 'cicada'")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("outbox count");
+    assert_eq!(outbox_count, 5, "one deleted event per sandbox");
+    drop(conn);
+
+    // Second pass is a no-op: rows are already `deleted` and never retried.
+    let requests_before = cluster.received_requests().await.expect("requests").len();
+    let second_pass = service.reap_expired().await.expect("second reap");
+    assert_eq!(second_pass, 0);
+    assert_eq!(
+        cluster.received_requests().await.expect("requests").len(),
+        requests_before,
+        "second pass makes zero Kubernetes requests"
+    );
+    let mut conn = store.engine_conn().await.expect("conn");
+    let outbox_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE org_id = 'cicada'")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("outbox count after");
+    assert_eq!(outbox_after, 5, "no duplicate events on subsequent passes");
+}
+
+/// Regression for B3: if the mirrored `orgs` row disappears briefly (e.g.
+/// `kubectl replace --force` or a GitOps prune/recreate), live `ready` and
+/// `creating` sandboxes whose pods are still running in `<org>-tasks` must NOT
+/// be marked `deleted`, and when the `orgs` row returns `reap_orphans` must
+/// not kill their running pods.
+#[tokio::test]
+async fn transient_org_row_absence_preserves_ready_sandboxes_and_pods() {
+    let store = store().await;
+    seed(&store, true).await;
+
+    const READY_ID: &str = "01J9Z8GYB2M3N4P5Q6R7S8TR01";
+    const CREATING_ID: &str = "01J9Z8GYB2M3N4P5Q6R7S8TR02";
+    let mut tx = store.engine_tx().await.expect("tx");
+    for id in [READY_ID, CREATING_ID] {
+        sandboxes::insert(
+            &mut tx,
+            &sandboxes::NewSandbox {
+                id: id.to_owned(),
+                org: OrgName::new(ORG).unwrap(),
+                class: CLASS.to_owned(),
+                owner_kind: sandboxes::OwnerKind::Principal,
+                owner: "user:alice".to_owned(),
+                image: "registry.example/daimyo/shell@sha256:abc".to_owned(),
+                expires_at: Utc::now() + TimeDelta::hours(1),
+                labels: json!({}),
+                pod: daimyo_sandbox::pod_name(id),
+            },
+        )
+        .await
+        .expect("insert");
+    }
+    sandboxes::transition(
+        &mut tx,
+        READY_ID,
+        SandboxState::Creating,
+        SandboxState::Ready,
+        None,
+    )
+    .await
+    .expect("ready");
+    // Make CREATING_ID old enough that `resolve_stale_creating` inspects it.
+    sqlx::query("UPDATE sandboxes SET created_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(CREATING_ID)
+        .execute(&mut *tx)
+        .await
+        .expect("age creating row");
+    // Transiently remove the mirrored `orgs` row.
+    sqlx::query("DELETE FROM orgs WHERE org_id = $1")
+        .bind(ORG)
+        .execute(&mut *tx)
+        .await
+        .expect("remove org row");
+    tx.commit().await.expect("commit");
+
+    let (cluster, client) = mock_cluster().await;
+    let running_pod = |id: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": daimyo_sandbox::pod_name(id),
+                "namespace": "seven30-tasks",
+                "labels": {"daimyo.shdr.ch/sandbox": id}
+            },
+            "status": {"phase": "Running"}
+        })
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path(PODS))
+        .and(wiremock::matchers::query_param(
+            "labelSelector",
+            "daimyo.shdr.ch/sandbox",
+        ))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "PodList",
+            "metadata": {"resourceVersion": "1"},
+            "items": [running_pod(READY_ID), running_pod(CREATING_ID)]
+        })))
+        .mount(&cluster)
+        .await;
+
+    let service = SandboxService::new(client, store.share(), SandboxConfig::default());
+
+    // Reaper reconcile passes run while the `orgs` row is transiently absent.
+    assert_eq!(service.reconcile_lost().await.expect("reconcile_lost"), 0);
+    assert_eq!(
+        service
+            .resolve_stale_creating()
+            .await
+            .expect("resolve_stale_creating"),
+        1,
+        "stale creating with a running pod resolves to ready, not deleted"
+    );
+
+    let mut conn = store.engine_conn().await.expect("conn");
+    assert_eq!(
+        sandboxes::get(&mut conn, READY_ID)
+            .await
+            .expect("get ready")
+            .unwrap()
+            .state,
+        SandboxState::Ready,
+        "live ready sandbox must not be marked deleted on an org row blip"
+    );
+    assert_eq!(
+        sandboxes::get(&mut conn, CREATING_ID)
+            .await
+            .expect("get creating")
+            .unwrap()
+            .state,
+        SandboxState::Ready,
+        "running pod resolves creating sandbox to ready"
+    );
+    drop(conn);
+
+    // The Org CR returns and `reap_orphans` runs: neither running pod is touched.
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::orgs::upsert(&mut tx, ORG, &json!({ "quotas": {} }), 2)
+        .await
+        .expect("restore org row");
+    tx.commit().await.expect("commit");
+
+    assert_eq!(service.reap_orphans().await.expect("reap_orphans"), 0);
+    assert!(
+        deleted_pods(&cluster).await.is_empty(),
+        "no running pod may be deleted during or after an org row blip"
+    );
+}
+
+/// Related B3 leak check: if an org row is gone while `<org>-tasks` still
+/// exists and accepts pod deletes, `destroy` deletes the pod in Kubernetes
+/// instead of skipping Kubernetes and leaking the pod.
+#[tokio::test]
+async fn destroy_deletes_pod_in_existing_namespace_even_when_org_row_absent() {
+    let store = store().await;
+    const ID: &str = "01J9Z8GYB2M3N4P5Q6R7S8TL01";
+    // Do NOT insert `seven30` into `orgs`, simulating an org removed before
+    // its tasks namespace was torn down.
+    seed_deleting_sandbox(&store, ORG, ID).await;
+
+    let (cluster, client) = mock_cluster().await;
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .and(wiremock::matchers::path(format!(
+            "{PODS}/{}",
+            daimyo_sandbox::pod_name(ID)
+        )))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": daimyo_sandbox::pod_name(ID), "namespace": "seven30-tasks"}
+        })))
+        .with_priority(1)
+        .mount(&cluster)
+        .await;
+
+    let service = SandboxService::new(client, store.share(), SandboxConfig::default());
+    assert_eq!(service.reap_expired().await.expect("reap"), 1);
+    assert_eq!(
+        deleted_pods(&cluster).await,
+        vec![daimyo_sandbox::pod_name(ID)],
+        "pod must still be deleted when the tasks namespace still exists"
+    );
+    let mut conn = store.engine_conn().await.expect("conn");
+    assert_eq!(
+        sandboxes::get(&mut conn, ID)
+            .await
+            .expect("get")
+            .unwrap()
+            .state,
+        SandboxState::Deleted
+    );
+}
+
+#[tokio::test]
+async fn reaper_finishes_sandbox_when_tasks_namespace_does_not_exist() {
+    let store = store().await;
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::orgs::upsert(&mut tx, "cicada", &json!({ "quotas": {} }), 1)
+        .await
+        .expect("upsert org");
+    tx.commit().await.expect("commit");
+    let id = "01J9Z8GYB2M3N4P5Q6R7S8TN01";
+    seed_deleting_sandbox(&store, "cicada", id).await;
+
+    let cluster = wiremock::MockServer::start().await;
+    // Kubernetes checks RBAC before namespace existence -> 403 on pod delete.
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .and(wiremock::matchers::path(format!(
+            "/api/v1/namespaces/cicada-tasks/pods/{}",
+            daimyo_sandbox::pod_name(id)
+        )))
+        .respond_with(k8s_status(
+            403,
+            "Forbidden",
+            "pods is forbidden in namespace cicada-tasks",
+        ))
+        .mount(&cluster)
+        .await;
+    // Namespace lookup confirms `cicada-tasks` does not exist (404).
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v1/namespaces/cicada-tasks"))
+        .respond_with(k8s_status(
+            404,
+            "NotFound",
+            "namespaces \"cicada-tasks\" not found",
+        ))
+        .mount(&cluster)
+        .await;
+
+    let client = kube::Client::try_from(kube::Config::new(cluster.uri().parse().unwrap())).unwrap();
+    let service = SandboxService::new(client, store.share(), SandboxConfig::default());
+
+    assert_eq!(service.reap_expired().await.expect("reap"), 1);
+
+    let mut conn = store.engine_conn().await.expect("conn");
+    let row = sandboxes::get(&mut conn, id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.state, SandboxState::Deleted);
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("tasks namespace cicada-tasks does not exist")
+    );
+    drop(conn);
+
+    // Second pass does nothing.
+    assert_eq!(service.reap_expired().await.expect("reap again"), 0);
+}
+
+#[tokio::test]
+async fn reaper_keeps_403_as_an_error_when_tasks_namespace_exists() {
+    let store = store().await;
+    seed(&store, true).await;
+    let id = "01J9Z8GYB2M3N4P5Q6R7S8TE01";
+    seed_deleting_sandbox(&store, ORG, id).await;
+
+    let cluster = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .and(wiremock::matchers::path(format!(
+            "/api/v1/namespaces/seven30-tasks/pods/{}",
+            daimyo_sandbox::pod_name(id)
+        )))
+        .respond_with(k8s_status(
+            403,
+            "Forbidden",
+            "pods is forbidden in namespace seven30-tasks",
+        ))
+        .mount(&cluster)
+        .await;
+    // Namespace DOES exist -> 403 on pod delete must stay an error.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v1/namespaces/seven30-tasks"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": "seven30-tasks"},
+            "status": {"phase": "Active"}
+        })))
+        .mount(&cluster)
+        .await;
+
+    let client = kube::Client::try_from(kube::Config::new(cluster.uri().parse().unwrap())).unwrap();
+    let service = SandboxService::new(client, store.share(), SandboxConfig::default());
+
+    assert_eq!(
+        service.reap_expired().await.expect("reap pass"),
+        0,
+        "403 in an existing namespace must stay an error and not delete the row"
+    );
+
+    let mut conn = store.engine_conn().await.expect("conn");
+    let row = sandboxes::get(&mut conn, id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.state, SandboxState::Deleting);
+    assert_eq!(
+        row.failure_message.as_deref(),
+        Some("the sandbox pod was lost (pod not found)")
+    );
+    let requests = cluster.received_requests().await.expect("requests");
+    assert!(
+        requests
+            .iter()
+            .any(|req| req.method == "GET" && req.url.path() == "/api/v1/namespaces/seven30-tasks"),
+        "reaper must verify namespace existence rather than assuming from 403"
+    );
+}
+
+#[tokio::test]
+async fn reaper_keeps_403_as_an_error_when_namespace_check_is_forbidden() {
+    let store = store().await;
+    seed(&store, true).await;
+    let id = "01J9Z8GYB2M3N4P5Q6R7S8TF01";
+    seed_deleting_sandbox(&store, ORG, id).await;
+
+    let cluster = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+        .and(wiremock::matchers::path(format!(
+            "/api/v1/namespaces/seven30-tasks/pods/{}",
+            daimyo_sandbox::pod_name(id)
+        )))
+        .respond_with(k8s_status(403, "Forbidden", "pods is forbidden"))
+        .mount(&cluster)
+        .await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v1/namespaces/seven30-tasks"))
+        .respond_with(k8s_status(403, "Forbidden", "namespaces is forbidden"))
+        .mount(&cluster)
+        .await;
+
+    let client = kube::Client::try_from(kube::Config::new(cluster.uri().parse().unwrap())).unwrap();
+    let service = SandboxService::new(client, store.share(), SandboxConfig::default());
+
+    assert_eq!(
+        service.reap_expired().await.expect("reap pass"),
+        0,
+        "unconfirmed namespace absence must stay an error"
+    );
+    let mut conn = store.engine_conn().await.expect("conn");
+    let row = sandboxes::get(&mut conn, id)
+        .await
+        .expect("get")
+        .expect("row");
+    assert_eq!(row.state, SandboxState::Deleting);
+}

@@ -13,14 +13,9 @@ use sqlx::postgres::PgConnection;
 /// Appends `rec` inside the caller's transaction.
 ///
 /// Unlike [`audit::append`] this never commits on its own: the caller owns the
-/// transaction, and the hash chain still serializes per org through the
-/// transaction-scoped advisory lock, because the lock lives until the caller
-/// commits.
-///
-/// Authorize first: once this holds the org's chain lock, an
-/// [`daimyo_authz::Authorizer::authorize`] for the same org in the same
-/// transaction waits on the lock forever, because the decision audit commits
-/// on a connection of its own.
+/// transaction, so a rolled-back caller leaves no row behind. No org-wide
+/// advisory lock is taken; the leader-elected audit linker links committed rows
+/// asynchronously off the request path.
 pub async fn append_in(
     conn: &mut PgConnection,
     rec: &AuditRecord,

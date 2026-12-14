@@ -2937,6 +2937,10 @@ async fn policy_decisions_append_allow_and_deny_rows_to_a_verifying_chain() {
         .await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
 
+    daimyo_store::audit::link_pending(&fixture.store)
+        .await
+        .expect("link audit rows");
+
     let today = chrono::Utc::now().date_naive();
     let mut conn = fixture.store.engine_tx().await.expect("engine tx");
     let own = daimyo_store::audit::list_day(&mut conn, &OrgName::new(ORG).unwrap(), today)
@@ -4631,6 +4635,25 @@ async fn audit_verify_reports_the_chain_to_admins_only() {
     assert_eq!(denied.status(), StatusCode::FORBIDDEN, "no baseline grant");
 
     let admin = fixture.issuer.token("alice", &["admins"]);
+    // Before the linker runs, verify reports unlinked rows without failing.
+    let before_link = fixture
+        .call(request("GET", &path, Some(&admin), None))
+        .await;
+    assert_eq!(before_link.status(), StatusCode::OK);
+    let body = json_body(before_link).await;
+    assert_eq!(body["ok"], json!(true), "{body}");
+    assert_eq!(body["records"], json!(0), "{body}");
+    assert!(
+        body["unlinked"].as_u64().unwrap_or(0) >= 1,
+        "unlinked rows reported before linking: {body}"
+    );
+    assert!(body.get("broken").is_none(), "{body}");
+
+    // Link pending audit rows; the verify call itself appends a new unlinked
+    // audit record for `audit::verify`, so linked records >= 1 and unlinked == 1.
+    daimyo_store::audit::link_pending(&fixture.store)
+        .await
+        .expect("link audit rows");
     let ok = fixture
         .call(request("GET", &path, Some(&admin), None))
         .await;
@@ -4639,17 +4662,23 @@ async fn audit_verify_reports_the_chain_to_admins_only() {
     assert_eq!(body["ok"], json!(true), "{body}");
     let records = body["records"].as_u64().expect("records");
     assert!(records >= 1, "{body}");
+    assert_eq!(body["unlinked"], json!(1), "{body}");
     assert!(body.get("broken").is_none(), "{body}");
 
-    // An app role may still append; a forged row that does not link breaks
-    // the chain and verify names it.
+    // Link the verify call's own audit row too, then insert a forged linked
+    // row at the next `seq`: verify must report it as the first break.
+    daimyo_store::audit::link_pending(&fixture.store)
+        .await
+        .expect("link audit rows");
+    let expected_records = records + 1;
     let mut tx = fixture.store.engine_tx().await.expect("engine tx");
     let forged: i64 = sqlx::query_scalar(
-        "INSERT INTO audit (org_id, principal, action, resource, decision, prev_hash, hash, chain_version) \
-         VALUES ($1, 'user:mallory', 'agent::invoke', 'agents/echo', 'allow', 'forged', 'forged', 2) \
+        "INSERT INTO audit (org_id, seq, principal, action, resource, decision, prev_hash, hash, chain_version) \
+         VALUES ($1, $2, 'user:mallory', 'agent::invoke', 'agents/echo', 'allow', 'forged', 'forged', 2) \
          RETURNING id",
     )
     .bind(ORG)
+    .bind((expected_records + 1) as i64)
     .fetch_one(&mut *tx)
     .await
     .expect("forged row");
@@ -4661,8 +4690,8 @@ async fn audit_verify_reports_the_chain_to_admins_only() {
     assert_eq!(broken.status(), StatusCode::OK);
     let body = json_body(broken).await;
     assert_eq!(body["ok"], json!(false), "{body}");
-    assert_eq!(body["records"], json!(records + 1), "{body}");
-    assert_eq!(body["broken"]["index"], json!(records), "{body}");
+    assert_eq!(body["records"], json!(expected_records + 1), "{body}");
+    assert_eq!(body["broken"]["index"], json!(expected_records), "{body}");
     assert_eq!(body["broken"]["id"], json!(forged), "{body}");
 
     let openapi = fixture

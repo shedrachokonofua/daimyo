@@ -2429,6 +2429,9 @@ async fn task_principal_calling_outside_its_calls_is_denied() {
     );
 
     // The denial is audited although no task row exists, and the chain holds.
+    daimyo_store::audit::link_pending(&harness.store)
+        .await
+        .expect("link audit rows");
     let mut tx = harness.store.engine_tx().await.expect("tx");
     let rows =
         daimyo_store::audit::list_day(&mut tx, &harness.org, chrono::Utc::now().date_naive())
