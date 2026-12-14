@@ -137,6 +137,10 @@ async fn rig_with_ask(allow: Option<bool>) -> Rig {
 }
 
 /// POSTs one JSON-RPC message to the built-in endpoint on port 15006.
+///
+/// Sends an explicit `traceparent` so `server::proxy_request` does not perform
+/// an ambient §15.4 trace turn lookup on `/v1/workload/parent`: these tests
+/// assert the turn lookups performed by `ask_user` itself.
 async fn rpc(message: &Value) -> Value {
     http()
         .post(format!(
@@ -144,6 +148,10 @@ async fn rpc(message: &Value) -> Value {
             ports::MCP,
             crate::memory::MCP_PATH
         ))
+        .header(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
         .json(message)
         .send()
         .await
