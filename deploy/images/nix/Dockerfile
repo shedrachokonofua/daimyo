@@ -10,7 +10,7 @@
 # Build from deploy/images/nix:
 #   buildah bud --platform linux/amd64 -f deploy/images/nix/Dockerfile deploy/images/nix
 
-FROM docker.io/library/alpine:3.21 AS fetch
+FROM docker.io/library/alpine:3.25 AS fetch
 
 # Official Hydra `buildStatic.nix-cli.x86_64-linux` (Nix 2.34.10, static musl)
 # published on cache.nixos.org and verified by SHA-256 below.
