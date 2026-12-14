@@ -153,12 +153,12 @@ impl AuthzSource for PermitAllAuthz {
     }
 }
 
-/// Wraps `FakeBackend` and records every `LaunchSpec.files` and live
-/// `fetch_inputs` payload delivered to workloads.
+/// Wraps `FakeBackend` and records every `LaunchSpec.files`, `readonly_inputs`,
+/// and live `fetch_inputs` payload delivered to workloads.
 struct RecordingBackend {
     inner: FakeBackend,
-    starts: Mutex<Vec<(String, Option<String>)>>,
-    command_starts: Mutex<Vec<(String, Option<String>)>>,
+    starts: Mutex<Vec<(String, Option<String>, bool)>>,
+    command_starts: Mutex<Vec<(String, Option<String>, bool)>>,
     live_inputs: Mutex<Vec<(String, Value)>>,
 }
 
@@ -172,11 +172,11 @@ impl RecordingBackend {
         }
     }
 
-    fn starts(&self) -> Vec<(String, Option<String>)> {
+    fn starts(&self) -> Vec<(String, Option<String>, bool)> {
         self.starts.lock().unwrap().clone()
     }
 
-    fn command_starts(&self) -> Vec<(String, Option<String>)> {
+    fn command_starts(&self) -> Vec<(String, Option<String>, bool)> {
         self.command_starts.lock().unwrap().clone()
     }
 
@@ -204,10 +204,11 @@ impl Backend for RecordingBackend {
     }
 
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        self.starts
-            .lock()
-            .unwrap()
-            .push((spec.target.workload.to_string(), spec.files.clone()));
+        self.starts.lock().unwrap().push((
+            spec.target.workload.to_string(),
+            spec.files.clone(),
+            spec.readonly_inputs,
+        ));
         self.inner.start(spec).await
     }
 
@@ -216,10 +217,11 @@ impl Backend for RecordingBackend {
         spec: &LaunchSpec,
         cmd: &CommandTaskSpec,
     ) -> Result<Handle, LaunchError> {
-        self.command_starts
-            .lock()
-            .unwrap()
-            .push((spec.target.workload.to_string(), spec.files.clone()));
+        self.command_starts.lock().unwrap().push((
+            spec.target.workload.to_string(),
+            spec.files.clone(),
+            spec.readonly_inputs,
+        ));
         self.inner.start_command(spec, cmd).await
     }
 
@@ -246,7 +248,12 @@ impl Backend for RecordingBackend {
     async fn fetch_inputs(&self, handle: &Handle, files: &Value) -> Result<(), LaunchError> {
         let task = handle.0["task"].as_str().unwrap_or_default().to_owned();
         self.live_inputs.lock().unwrap().push((task, files.clone()));
-        self.inner.fetch_inputs(handle, files).await
+        // Simulate a live modern sidecar accepting `/inputs` when the pod exists.
+        if self.inner.locate(handle).await?.is_some() {
+            Ok(())
+        } else {
+            Err(LaunchError::Handle("pod is gone".to_owned()))
+        }
     }
 
     async fn exec_in_sidecar(
@@ -636,10 +643,18 @@ impl Harness {
 }
 
 /// Downloads every entry in a verified inputs envelope from real SeaweedFS S3,
-/// checks SHA-256 + size + §4.2 index digest, and returns `(pruneStale, path -> bytes)`.
-async fn fetch_and_verify_envelope(envelope_json: &str) -> (bool, BTreeMap<String, Vec<u8>>) {
+/// checks SHA-256 + size + §4.2 index digest, and returns `(pruneSlots, path -> bytes)`.
+async fn fetch_and_verify_envelope(
+    envelope_json: &str,
+) -> (Vec<String>, BTreeMap<String, Vec<u8>>) {
     let env: Value = serde_json::from_str(envelope_json).expect("valid envelope JSON");
-    let prune_stale = env["pruneStale"].as_bool().unwrap_or(false);
+    let prune_slots: Vec<String> = env["pruneSlots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
     let client = reqwest::Client::new();
     let mut bytes_by_path = BTreeMap::new();
     let mut by_slot: BTreeMap<String, Vec<VerifiedFileSetEntry>> = BTreeMap::new();
@@ -681,7 +696,7 @@ async fn fetch_and_verify_envelope(envelope_json: &str) -> (bool, BTreeMap<Strin
         );
     }
 
-    (prune_stale, bytes_by_path)
+    (prune_slots, bytes_by_path)
 }
 
 #[tokio::test]
@@ -901,29 +916,35 @@ async fn full_section_18_4_acceptance_trace_across_task_session_and_command_task
     let spec_key = format!("{ASGN_1}/design/spec.md");
     let schema_key = format!("{ASGN_1}/design/schema.json");
 
-    let task_files = starts
+    let (task_files, task_ro) = starts
         .iter()
-        .find(|(wl, _)| wl == &Workload::Task(standalone.id.clone()).to_string())
-        .and_then(|(_, f)| f.as_deref())
+        .find(|(wl, _, _)| wl == &Workload::Task(standalone.id.clone()).to_string())
+        .map(|(_, f, ro)| (f.as_deref().expect("standalone task files"), *ro))
         .expect("standalone task launch spec files");
+    assert!(
+        task_ro,
+        "standalone task with fileSet must use readonly_inputs"
+    );
     let (_, task_bytes) = fetch_and_verify_envelope(task_files).await;
     assert_eq!(task_bytes[&spec_key], orig_spec);
     assert_eq!(task_bytes[&schema_key], orig_schema);
 
-    let sess_files = starts
+    let (sess_files, sess_ro) = starts
         .iter()
-        .find(|(wl, _)| wl == &Workload::Session(session_view.id.clone()).to_string())
-        .and_then(|(_, f)| f.as_deref())
+        .find(|(wl, _, _)| wl == &Workload::Session(session_view.id.clone()).to_string())
+        .map(|(_, f, ro)| (f.as_deref().expect("session files"), *ro))
         .expect("session launch spec files");
+    assert!(sess_ro, "session with fileSet must use readonly_inputs");
     let (_, sess_bytes) = fetch_and_verify_envelope(sess_files).await;
     assert_eq!(sess_bytes[&spec_key], orig_spec);
     assert_eq!(sess_bytes[&schema_key], orig_schema);
 
-    let cmd_files = cmd_starts
+    let (cmd_files, cmd_ro) = cmd_starts
         .iter()
-        .find(|(wl, _)| wl == &Workload::Task(cmd_view.id.clone()).to_string())
-        .and_then(|(_, f)| f.as_deref())
+        .find(|(wl, _, _)| wl == &Workload::Task(cmd_view.id.clone()).to_string())
+        .map(|(_, f, ro)| (f.as_deref().expect("command task files"), *ro))
         .expect("command task launch spec files");
+    assert!(cmd_ro, "command task with fileSet must use readonly_inputs");
     let (_, cmd_bytes) = fetch_and_verify_envelope(cmd_files).await;
     assert_eq!(cmd_bytes[&spec_key], orig_spec);
     assert_eq!(cmd_bytes[&schema_key], orig_schema);
@@ -1023,6 +1044,25 @@ async fn session_turn_assignment_change_prunes_stale_slots_and_stages_new_verifi
     let t1 = h.wait_for_terminal(&t1_id).await;
     assert_eq!(t1.state, TaskState::Succeeded);
 
+    // Turn 1b: follow-up turn in the SAME assignment (`ASGN_1`) with empty files
+    // MUST keep `<ASGN_1>/design` staged without triggering a prune delivery!
+    let turn1b = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 1b same assignment"}),
+                files: Vec::new(),
+                idempotency_key: "turn-1b".to_owned(),
+                assignment: Some(ASGN_1.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t1b = h.wait_for_terminal(&turn1b.task.id).await;
+    assert_eq!(t1b.state, TaskState::Succeeded);
+
     // Turn 2: switch to new assignment `<ASGN_2>/review` on the same live pod.
     let turn2 = sessions
         .send(
@@ -1045,13 +1085,33 @@ async fn session_turn_assignment_change_prunes_stale_slots_and_stages_new_verifi
     let t2 = h.wait_for_terminal(&turn2.task.id).await;
     assert_eq!(t2.state, TaskState::Succeeded);
 
-    // Turn 3: switch to empty `files: []` — stale slot must STILL be pruned!
+    // Turn 2b: follow-up turn in the SAME assignment (`ASGN_2`) with empty files
+    // MUST keep `<ASGN_2>/review` staged without pruning!
+    let turn2b = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "turn 2b same assignment"}),
+                files: Vec::new(),
+                idempotency_key: "turn-2b".to_owned(),
+                assignment: Some(ASGN_2.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t2b = h.wait_for_terminal(&turn2b.task.id).await;
+    assert_eq!(t2b.state, TaskState::Succeeded);
+
+    // Turn 3: assignment changes (leaving ASGN_2 with empty `files: []`) —
+    // ONLY `<ASGN_2>/review` is pruned via targeted `pruneSlots`!
     let turn3 = sessions
         .send(
             &h.controller(),
             &created.id,
             &SendMessage {
-                input: json!({"prompt": "turn 3 no files"}),
+                input: json!({"prompt": "turn 3 assignment changed"}),
                 files: Vec::new(),
                 idempotency_key: "turn-3".to_owned(),
                 ..Default::default()
@@ -1067,18 +1127,23 @@ async fn session_turn_assignment_change_prunes_stale_slots_and_stages_new_verifi
         let _ = handle.await;
     }
 
-    // Live inputs recorded 2 deliveries:
-    //  [0] Turn 2: pruneStale = true, verifiedSlots = [<ASGN_2>/review], bytes_b
-    //  [1] Turn 3: pruneStale = true, files = [], verifiedSlots = []
+    // Live inputs recorded ONLY the 2 assignment-change deliveries (turns 1b
+    // and 2b kept their active slots without touching /workspace/inputs):
+    //  [0] Turn 2: pruneSlots = [<ASGN_1>/design], verifiedSlots = [<ASGN_2>/review], bytes_b
+    //  [1] Turn 3: pruneSlots = [<ASGN_2>/review], files = [], verifiedSlots = []
     let live = h.backend.live_inputs();
     assert_eq!(live.len(), 2, "expected 2 live input deliveries: {live:?}");
 
     let (prune2, bytes2) = fetch_and_verify_envelope(&live[0].1.to_string()).await;
-    assert!(prune2, "turn 2 must set pruneStale: true");
+    assert_eq!(prune2, vec![format!("{ASGN_1}/design")]);
+    assert!(
+        live[0].1.get("pruneStale").is_none(),
+        "targeted pruneSlots must replace blind pruneStale"
+    );
     assert_eq!(bytes2[&format!("{ASGN_2}/review/review.md")], bytes_b);
     assert!(!bytes2.contains_key(&format!("{ASGN_1}/design/doc.md")));
 
-    assert_eq!(live[1].1["pruneStale"], json!(true));
+    assert_eq!(live[1].1["pruneSlots"], json!([format!("{ASGN_2}/review")]));
     assert_eq!(live[1].1["files"], json!([]));
     assert_eq!(live[1].1["verifiedSlots"], json!([]));
 }
@@ -1333,17 +1398,414 @@ async fn missing_or_corrupt_retained_blob_refuses_launch_with_availability_hold(
     assert!(
         !starts
             .iter()
-            .any(|(wl, _)| wl == &Workload::Task(standalone.id.clone()).to_string()),
+            .any(|(wl, _, _)| wl == &Workload::Task(standalone.id.clone()).to_string()),
         "corrupt standalone task must never start a pod"
     );
     assert!(
         !starts
             .iter()
-            .any(|(wl, _)| wl == &Workload::Session(cold_session.id.clone()).to_string()),
+            .any(|(wl, _, _)| wl == &Workload::Session(cold_session.id.clone()).to_string()),
         "corrupt cold session must never start a pod"
     );
     assert!(
         cmd_starts.is_empty(),
         "missing command task must never start a pod"
+    );
+}
+
+#[tokio::test]
+async fn legacy_session_file_inputs_survive_empty_and_additive_turns_and_send_legacy_array() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+
+    // Put two ordinary legacy org files in S3.
+    let s3 = h.archive.stores().for_bucket(BUCKET).unwrap();
+    let brief_key = format!("projects/{PROJECT}/brief.txt");
+    let notes_key = format!("projects/{PROJECT}/notes.txt");
+    s3.put(
+        &object_store::path::Path::from(brief_key.as_str()),
+        bytes::Bytes::from_static(b"legacy brief v1").into(),
+    )
+    .await
+    .unwrap();
+    s3.put(
+        &object_store::path::Path::from(notes_key.as_str()),
+        bytes::Bytes::from_static(b"legacy notes v1").into(),
+    )
+    .await
+    .unwrap();
+
+    // Also seal a fileSet so we can verify upgrading a legacy session pod when
+    // a later turn introduces a fileSet.
+    let (prod_a, up_a) = h
+        .produce_artifacts(ASGN_1, &[("doc.md", "text/markdown", b"sealed doc")])
+        .await;
+    let set_a = create_file_set(
+        &h.deps,
+        &h.controller(),
+        &h.org,
+        &CreateFileSetRequest {
+            idempotency_key: "seal-legacy-upgrade".to_owned(),
+            assignment: Some(ASGN_1.to_owned()),
+            source_task: Some(prod_a),
+            source_scope: None,
+            source: FileSetSource::Files {
+                files: vec![FileSetEntryInput {
+                    path: up_a[0].0.clone(),
+                    media: up_a[0].1.clone(),
+                    handle: up_a[0].2.clone(),
+                }],
+            },
+            seal_digest: Some(format!("sha256:{}", "f".repeat(64))),
+            expected_producer: None,
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+
+    let shutdown = CancellationToken::new();
+    let handles = h.spawn_engines(&shutdown);
+    let sessions = Sessions::new(Arc::clone(&h.deps));
+
+    // Turn 1: legacy `key` input at session creation.
+    let created = sessions
+        .create(
+            &h.controller(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: h.agent.clone(),
+                operation: h.operation.clone(),
+                idempotency_key: "legacy-sess-1".to_owned(),
+                message: Some(json!({"prompt": "read brief.txt"})),
+                files: vec![FileInput {
+                    key: Some(brief_key.clone()),
+                    path: "brief.txt".to_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t1_id = h.first_turn_id(&created.id).await;
+    assert_eq!(
+        h.wait_for_terminal(&t1_id).await.state,
+        TaskState::Succeeded
+    );
+
+    // Turn 2: follow-up turn with empty `files: []` — MUST NOT prune brief.txt!
+    let turn2 = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "summarize section 2"}),
+                files: Vec::new(),
+                idempotency_key: "legacy-turn-2".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&turn2.task.id).await.state,
+        TaskState::Succeeded
+    );
+    assert!(
+        h.backend.live_inputs().is_empty(),
+        "empty legacy follow-up turn must never send a prune request"
+    );
+
+    // Turn 3: another legacy `key` input — MUST send legacy JSON array (B2)
+    // and remain additive (no pruneStale / pruneSlots)!
+    let turn3 = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "also read notes.txt"}),
+                files: vec![FileInput {
+                    key: Some(notes_key.clone()),
+                    path: "notes.txt".to_owned(),
+                    ..Default::default()
+                }],
+                idempotency_key: "legacy-turn-3".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&turn3.task.id).await.state,
+        TaskState::Succeeded
+    );
+
+    let live_after_t3 = h.backend.live_inputs();
+    assert_eq!(live_after_t3.len(), 1);
+    assert!(
+        live_after_t3[0].1.is_array(),
+        "legacy live input delivery MUST be a plain JSON array for pre-deploy sidecar compatibility: {:?}",
+        live_after_t3[0].1
+    );
+    assert_eq!(live_after_t3[0].1[0]["path"], json!("notes.txt"));
+
+    // Initial session pod started with readonly_inputs == false and legacy array `files`.
+    let sess_wl = Workload::Session(created.id.clone()).to_string();
+    let starts_before_t4: Vec<_> = h
+        .backend
+        .starts()
+        .into_iter()
+        .filter(|(wl, _, _)| wl == &sess_wl)
+        .collect();
+    assert_eq!(starts_before_t4.len(), 1);
+    assert!(
+        !starts_before_t4[0].2,
+        "legacy session pod must NOT mount readonly inputs overlay"
+    );
+    let init_files: Value =
+        serde_json::from_str(starts_before_t4[0].1.as_deref().unwrap()).unwrap();
+    assert!(init_files.is_array(), "legacy initial files must be array");
+
+    // Turn 4: introducing a `fileSet` on a legacy pod cleanly restarts the pod
+    // onto `readonly_inputs == true`!
+    let turn4 = sessions
+        .send(
+            &h.controller(),
+            &created.id,
+            &SendMessage {
+                input: json!({"prompt": "now stage verified fileSet"}),
+                files: vec![FileInput {
+                    file_set: Some(set_a),
+                    path: format!("{ASGN_1}/design"),
+                    ..Default::default()
+                }],
+                idempotency_key: "legacy-turn-4-fs".to_owned(),
+                assignment: Some(ASGN_1.to_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.wait_for_terminal(&turn4.task.id).await.state,
+        TaskState::Succeeded
+    );
+
+    shutdown.cancel();
+    for handle in handles {
+        let _ = handle.await;
+    }
+
+    let starts_after_t4: Vec<_> = h
+        .backend
+        .starts()
+        .into_iter()
+        .filter(|(wl, _, _)| wl == &sess_wl)
+        .collect();
+    assert_eq!(
+        starts_after_t4.len(),
+        2,
+        "introducing a fileSet on a legacy pod must restart onto a readonly_inputs pod"
+    );
+    assert!(
+        starts_after_t4[1].2,
+        "restarted pod must set readonly_inputs = true"
+    );
+}
+
+#[tokio::test]
+async fn molecule_runtime_refuses_file_set_inputs_on_tasks_sessions_and_turns() {
+    let Some(h) = Harness::new().await else {
+        return;
+    };
+
+    // Seed a Molecule agent in the same org/project.
+    const MOL_AGENT: &str = "mol-worker";
+    let mol_agent = AgentName::new(MOL_AGENT).unwrap();
+    let mol_spec: AgentSpec = serde_json::from_value(json!({
+        "project": PROJECT,
+        "harness": { "kind": "molecule", "model": "test-model" },
+        "resources": { "cpu": "500m", "memory": "512Mi", "workspace": "1Gi" },
+        "operations": [{
+            "name": OPERATION,
+            "deadline": "1h",
+            "inputSchema": { "type": "object" },
+            "outputSchema": { "type": "object" },
+        }],
+        "sessions": { "enabled": true },
+    }))
+    .unwrap();
+    let mol_compiled = json!({
+        "image": FIXED_IMAGE,
+        "harness": "molecule",
+        "contract": "v1",
+        "resources": { "cpu": "500m", "memory": "512Mi", "workspace": "1Gi" },
+        "operations": [{
+            "name": OPERATION,
+            "deadline": "1h",
+            "inputSchema": { "type": "object" },
+            "outputSchema": { "type": "object" },
+        }],
+        "grants": [],
+        "sandboxes": [],
+        "calls": [],
+        "config": { "bundle": MOL_AGENT, "version": 1 },
+        "configContents": {},
+        "sessions": { "enabled": true },
+        "contentHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    });
+    {
+        let mut tx = h.store.engine_tx().await.unwrap();
+        daimyo_store::agents::upsert(
+            &mut tx,
+            ORG,
+            PROJECT,
+            MOL_AGENT,
+            &serde_json::to_value(&mol_spec).unwrap(),
+            1,
+            daimyo_store::mirror::Origin::Crd,
+        )
+        .await
+        .unwrap();
+        daimyo_store::revisions::insert(
+            &mut tx,
+            ORG,
+            MOL_AGENT,
+            "r-1",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &mol_compiled,
+        )
+        .await
+        .unwrap();
+        daimyo_store::revisions::set_ready(&mut tx, ORG, MOL_AGENT, "r-1", true, &json!([]))
+            .await
+            .unwrap();
+        daimyo_store::endpoints::upsert(&mut tx, ORG, MOL_AGENT, "stable", "r-1", None, None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    let (prod, uploaded) = h
+        .produce_artifacts(ASGN_1, &[("spec.md", "text/markdown", b"hello")])
+        .await;
+    let set_id = create_file_set(
+        &h.deps,
+        &h.controller(),
+        &h.org,
+        &CreateFileSetRequest {
+            idempotency_key: "seal-mol-reject".to_owned(),
+            assignment: Some(ASGN_1.to_owned()),
+            source_task: Some(prod),
+            source_scope: None,
+            source: FileSetSource::Files {
+                files: vec![FileSetEntryInput {
+                    path: uploaded[0].0.clone(),
+                    media: uploaded[0].1.clone(),
+                    handle: uploaded[0].2.clone(),
+                }],
+            },
+            seal_digest: Some(format!("sha256:{}", "e".repeat(64))),
+            expected_producer: None,
+        },
+        None,
+    )
+    .await
+    .unwrap()
+    .id;
+
+    let fs_input = FileInput {
+        file_set: Some(set_id),
+        path: format!("{ASGN_1}/design"),
+        ..Default::default()
+    };
+
+    // 1. Standalone task on Molecule refuses fileSet at admission.
+    let admission = Admission::new(Arc::clone(&h.deps));
+    let task_err = admission
+        .create_task(
+            &h.controller(),
+            &CreateTask {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: mol_agent.clone(),
+                operation: h.operation.clone(),
+                input: json!({"prompt": "mol task"}),
+                idempotency_key: "mol-task-fs".to_owned(),
+                files: vec![fs_input.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(task_err.kind, ProblemKind::PolicyDenied);
+    assert_eq!(
+        task_err.extra.get("code"),
+        Some(&json!("file_set_unsupported_runtime"))
+    );
+
+    // 2. Session creation with fileSet on Molecule is refused at admission.
+    let sessions = Sessions::new(Arc::clone(&h.deps));
+    let sess_err = sessions
+        .create(
+            &h.controller(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: mol_agent.clone(),
+                operation: h.operation.clone(),
+                idempotency_key: "mol-sess-fs".to_owned(),
+                message: Some(json!({"prompt": "mol session"})),
+                files: vec![fs_input.clone()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sess_err.kind, ProblemKind::PolicyDenied);
+    assert_eq!(
+        sess_err.extra.get("code"),
+        Some(&json!("file_set_unsupported_runtime"))
+    );
+
+    // 3. Session creation without fileSet succeeds on Molecule, then a turn
+    //    referencing fileSet is refused at admission.
+    let mol_sess = sessions
+        .create(
+            &h.controller(),
+            &CreateSession {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                agent: mol_agent.clone(),
+                operation: h.operation.clone(),
+                idempotency_key: "mol-sess-ok".to_owned(),
+                message: Some(json!({"prompt": "plain turn"})),
+                files: Vec::new(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let turn_err = sessions
+        .send(
+            &h.controller(),
+            &mol_sess.id,
+            &SendMessage {
+                input: json!({"prompt": "turn with fileSet"}),
+                files: vec![fs_input],
+                idempotency_key: "mol-turn-fs".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(turn_err.kind, ProblemKind::PolicyDenied);
+    assert_eq!(
+        turn_err.extra.get("code"),
+        Some(&json!("file_set_unsupported_runtime"))
     );
 }

@@ -761,6 +761,12 @@ impl Sessions {
                 .with_detail("scoped git write grants are unsupported on molecule runtime")
                 .with_extra("code", json!("scoped_git_unsupported_runtime")));
         }
+        if runtime_class(&compiled) == "molecule" && req.files.iter().any(|f| f.file_set.is_some())
+        {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("fileSet inputs are unsupported on molecule runtime")
+                .with_extra("code", json!("file_set_unsupported_runtime")));
+        }
         let effective_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
             narrowed_grants
                 .as_deref()
@@ -2643,6 +2649,14 @@ async fn queue_turn_inner(
         }
     }
     sessions::touch(conn, &session).await.map_err(unavailable)?;
+
+    // Molecule stages inputs into the mutable work directory; refuse `fileSet`
+    // inputs there until a read-only tree exists (§8.6).
+    if row.runtime == "molecule" && files.iter().any(|f| f.file_set.is_some()) {
+        return Err(Problem::new(ProblemKind::PolicyDenied)
+            .with_detail("fileSet inputs are unsupported on molecule runtime")
+            .with_extra("code", json!("file_set_unsupported_runtime")));
+    }
 
     // The turn's inputs are checked and pinned here, exactly as a task's are at
     // admission: an unreadable, released, overlapping, or missing input queues

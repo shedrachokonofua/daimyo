@@ -623,50 +623,45 @@ pub(crate) async fn supervise_command_task(
                 return SuperviseOutcome::Terminal(TaskState::Failed);
             }
         };
-        let files = match crate::files::presign_inputs_for_task(
-            &deps,
-            &org,
-            Some(&task),
-            &row.files,
-            false,
-        )
-        .await
-        {
-            Ok(files) => files,
-            Err(err) => {
-                if let Ok(mut conn) = deps.store.engine_conn().await {
-                    let _ = deps
-                        .broker
-                        .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
-                        .await;
+        let files =
+            match crate::files::presign_inputs_for_task(&deps, &org, Some(&task), &row.files, &[])
+                .await
+            {
+                Ok(files) => files,
+                Err(err) => {
+                    if let Ok(mut conn) = deps.store.engine_conn().await {
+                        let _ = deps
+                            .broker
+                            .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
+                            .await;
+                    }
+                    let (failure_reason, failure_message) = match err {
+                        crate::files::PresignInputsError::AvailabilityHold(msg) => (
+                            Some(daimyo_types::task::FailureReason::AvailabilityHold),
+                            format!("availability hold: {msg}"),
+                        ),
+                        other => (
+                            None,
+                            format!("presigning command file inputs failed: {other}"),
+                        ),
+                    };
+                    finish_terminal(
+                        &deps,
+                        &task,
+                        TaskState::Starting,
+                        TaskInput::StartFailed,
+                        tasks::TaskPatch {
+                            failure_reason,
+                            failure_message: Some(failure_message),
+                            ended: true,
+                            ..Default::default()
+                        },
+                        &events,
+                    )
+                    .await;
+                    return SuperviseOutcome::Terminal(TaskState::Failed);
                 }
-                let (failure_reason, failure_message) = match err {
-                    crate::files::PresignInputsError::AvailabilityHold(msg) => (
-                        Some(daimyo_types::task::FailureReason::AvailabilityHold),
-                        format!("availability hold: {msg}"),
-                    ),
-                    other => (
-                        None,
-                        format!("presigning command file inputs failed: {other}"),
-                    ),
-                };
-                finish_terminal(
-                    &deps,
-                    &task,
-                    TaskState::Starting,
-                    TaskInput::StartFailed,
-                    tasks::TaskPatch {
-                        failure_reason,
-                        failure_message: Some(failure_message),
-                        ended: true,
-                        ..Default::default()
-                    },
-                    &events,
-                )
-                .await;
-                return SuperviseOutcome::Terminal(TaskState::Failed);
-            }
-        };
+            };
 
         // Re-check cancel, revocation, Cedar authorization, and org policy RIGHT
         // BEFORE calling `start_command` (1.8, R2 §2.4) so a cancel, revocation,
@@ -702,6 +697,7 @@ pub(crate) async fn supervise_command_task(
             files,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
+            readonly_inputs: crate::files::has_file_set_inputs(&row.files),
             mounts: Vec::new(),
             workspace: WorkspaceVolume::EmptyDir,
             cache_affinity: None,

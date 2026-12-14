@@ -52,6 +52,7 @@ pub(crate) fn spec(runtime: Runtime) -> LaunchSpec {
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
+        readonly_inputs: false,
         mounts: Vec::new(),
         workspace: crate::WorkspaceVolume::EmptyDir,
         cache_affinity: None,

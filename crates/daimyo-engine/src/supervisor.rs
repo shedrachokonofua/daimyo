@@ -432,7 +432,7 @@ impl Supervisor {
             &self.context.org,
             Some(&self.context.id),
             &self.row.files,
-            false,
+            &[],
         )
         .instrument(tracing::info_span!("prepare.inputs"));
         let memory_fut = async {
@@ -1791,7 +1791,7 @@ impl Supervisor {
                 &self.context.org,
                 Some(&self.context.id),
                 &self.row.files,
-                false,
+                &[],
             )
             .await
             {
@@ -2640,6 +2640,7 @@ impl Supervisor {
             files,
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: journalled,
+            readonly_inputs: crate::files::has_file_set_inputs(&self.row.files),
             mounts: self.compiled.mounts.clone(),
             workspace: daimyo_launcher::WorkspaceVolume::EmptyDir,
             cache_affinity: None,

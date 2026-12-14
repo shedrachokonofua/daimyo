@@ -326,6 +326,7 @@ pub async fn fetch_inputs(
     let payload = daimyo_sidecar::inputs::InputsPayload {
         files: files.to_vec(),
         prune_stale: false,
+        prune_slots: Vec::new(),
         verified_slots: Vec::new(),
     };
     fetch_inputs_payload(work, &payload).await

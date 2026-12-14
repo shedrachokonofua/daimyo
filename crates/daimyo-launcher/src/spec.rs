@@ -170,6 +170,13 @@ pub struct LaunchSpec {
     /// Session pods set this; one-shot tasks leave the sidecar off the workspace.
     #[serde(default)]
     pub workspace_readonly_in_sidecar: bool,
+    /// Mount a dedicated read-only `inputs` volume at `/workspace/inputs` in
+    /// the workload container (populated only by trusted staging containers,
+    /// §8.6). Set only for workloads staging immutable `fileSet` inputs so
+    /// ordinary legacy `key`/`prefix` session inputs continue living on the
+    /// session workspace volume across turns, cold resumes, and deploys.
+    #[serde(default)]
+    pub readonly_inputs: bool,
     /// PersistentVolumeClaims of the task namespace mounted at `/mnt/<name>`
     /// (§11c.4) in the agent container, and in the sidecar so a tool call
     /// can name a file there (§9.6). A molecule run takes none.
@@ -232,6 +239,7 @@ impl std::fmt::Debug for LaunchSpec {
                 "workspace_readonly_in_sidecar",
                 &self.workspace_readonly_in_sidecar,
             )
+            .field("readonly_inputs", &self.readonly_inputs)
             .field("mounts", &self.mounts)
             .field("workspace", &self.workspace)
             .field("cache_affinity", &self.cache_affinity)

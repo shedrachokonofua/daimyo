@@ -1185,16 +1185,29 @@ pub fn has_file_set_inputs(task_files: &serde_json::Value) -> bool {
         .is_some_and(|arr| arr.iter().any(|item| item.get("fileSet").is_some()))
 }
 
+/// Returns the destination slot paths (`path`) of every `fileSet` input in a
+/// serialized `tasks.files` JSON array.
+pub fn file_set_slots(task_files: &serde_json::Value) -> Vec<String> {
+    task_files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("fileSet").is_some())
+        .filter_map(|item| item.get("path").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The presigned GETs one task's file inputs are fetched with (§11c.2).
 ///
-/// Wrapper for callers that do not pass a task id or stale-slot pruning flag
+/// Wrapper for callers that do not pass a task id or stale-slot prune list
 /// (legacy `key`/`prefix` inputs only).
 pub async fn presign_inputs(
     deps: &EngineDeps,
     org: &OrgName,
     task_files: &serde_json::Value,
 ) -> Result<Option<String>, String> {
-    presign_inputs_for_task(deps, org, None, task_files, false)
+    presign_inputs_for_task(deps, org, None, task_files, &[])
         .await
         .map_err(|err| err.to_string())
 }
@@ -1211,15 +1224,16 @@ pub async fn presign_inputs(
 ///   against the pinned selection, and recomputes the canonical §4.2 selection
 ///   index digest. Any missing or corrupt blob returns
 ///   [`PresignInputsError::AvailabilityHold`].
-/// - Emits the verified envelope `{files, pruneStale, verifiedSlots}` so
-///   `fetch-inputs`, `bootstrap`, and `daimyo-sidecar` also re-verify every
-///   byte and slot digest before the workload executes.
+/// - Emits the verified envelope `{files, pruneSlots, verifiedSlots}` ONLY when
+///   file sets or targeted `prune_slots` are involved; ordinary legacy
+///   `key`/`prefix` deliveries always emit the legacy JSON array `[{url,path}]`
+///   so pre-deploy sidecars and Molecule runners stay 100% compatible.
 pub async fn presign_inputs_for_task(
     deps: &EngineDeps,
     org: &OrgName,
     task_id: Option<&daimyo_types::ids::TaskId>,
     task_files: &serde_json::Value,
-    prune_stale: bool,
+    prune_slots: &[String],
 ) -> Result<Option<String>, PresignInputsError> {
     let inputs: Vec<files::FileInput> = match serde_json::from_value(task_files.clone()) {
         Ok(inputs) => inputs,
@@ -1230,10 +1244,10 @@ pub async fn presign_inputs_for_task(
         }
     };
     if inputs.is_empty() {
-        if prune_stale {
+        if !prune_slots.is_empty() {
             let envelope = json!({
                 "files": [],
-                "pruneStale": true,
+                "pruneSlots": prune_slots,
                 "verifiedSlots": [],
             });
             return Ok(Some(envelope.to_string()));
@@ -1459,10 +1473,10 @@ pub async fn presign_inputs_for_task(
         }
     }
 
-    if prune_stale || !verified_slots.is_empty() {
+    if !prune_slots.is_empty() || !verified_slots.is_empty() {
         let envelope = json!({
             "files": out,
-            "pruneStale": prune_stale,
+            "pruneSlots": prune_slots,
             "verifiedSlots": verified_slots,
         });
         return Ok(Some(envelope.to_string()));

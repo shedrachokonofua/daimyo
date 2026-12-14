@@ -155,8 +155,11 @@ impl TaskArchive {
         let store: Arc<dyn ObjectStore> = self.stores.for_bucket(bucket)?;
         let key = artifact_key(task, name);
         let version_key = artifact_version_key(task, handle);
-        write_capped(&store, &key, body, cap, None).await?;
-        let (size, sha256) = match hash_and_copy_on_store(&store, &key, &version_key, cap).await {
+        // Write to the immutable handle-scoped version key FIRST, then hash and
+        // copy to the mutable logical key so concurrent PUTs of the same name
+        // can never bind this caller's handle to another writer's bytes.
+        write_capped(&store, &version_key, body, cap, None).await?;
+        let (size, sha256) = match hash_and_copy_on_store(&store, &version_key, &key, cap).await {
             Ok(verified) => verified,
             Err(err) => {
                 let _ = store.delete(&Path::from(version_key.as_str())).await;

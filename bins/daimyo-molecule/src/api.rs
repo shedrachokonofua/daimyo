@@ -712,6 +712,7 @@ mod tests {
             files: None,
             memory_fetch: None,
             workspace_readonly_in_sidecar: false,
+            readonly_inputs: false,
             workspace: daimyo_launcher::WorkspaceVolume::default(),
             mounts: Vec::new(),
             cache_affinity: None,

@@ -102,9 +102,7 @@ where
             );
         }
     };
-    if payload.prune_stale
-        && let Err(err) = clear_directory_contents(dir)
-    {
+    if let Err(err) = apply_prune(dir, &payload) {
         return json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             serde_json::json!({"error": format!("pruning stale inputs failed: {err}")}),
@@ -259,6 +257,10 @@ pub struct InputsPayload {
     /// staging so stale assignment slots become unreachable (§8.6).
     #[serde(default)]
     pub prune_stale: bool,
+    /// Specific stale file-set slot directories (relative to the inputs root)
+    /// to remove before staging without touching sibling legacy inputs (§8.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prune_slots: Vec<String>,
     /// File-set slots whose §4.2 index digest must verify after download (§8.6).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verified_slots: Vec<VerifiedSlotSpec>,
@@ -285,6 +287,7 @@ impl InputsPayload {
             Ok(Self {
                 files,
                 prune_stale: false,
+                prune_slots: Vec::new(),
                 verified_slots: Vec::new(),
             })
         } else {
@@ -317,6 +320,7 @@ pub async fn fetch_all(files: &[InputFile], dir: &Path) -> std::result::Result<(
     let payload = InputsPayload {
         files: files.to_vec(),
         prune_stale: false,
+        prune_slots: Vec::new(),
         verified_slots: Vec::new(),
     };
     fetch_payload(&payload, dir).await
@@ -326,9 +330,7 @@ pub async fn fetch_all(files: &[InputFile], dir: &Path) -> std::result::Result<(
 /// under the per-delivery byte and time budget, pruning stale slots when
 /// requested and cleaning up on any verification failure (§11c.2, §8.6).
 pub async fn fetch_payload(payload: &InputsPayload, dir: &Path) -> std::result::Result<(), Error> {
-    if payload.prune_stale {
-        clear_directory_contents(dir)?;
-    }
+    apply_prune(dir, payload)?;
     if payload.files.is_empty() && payload.verified_slots.is_empty() {
         return Ok(());
     }
@@ -559,12 +561,27 @@ struct FetchedFile {
     sha256: String,
 }
 
-fn clear_directory_contents(dir: &Path) -> std::result::Result<(), Error> {
-    if !dir.exists() {
-        return Ok(());
+fn apply_prune(dir: &Path, payload: &InputsPayload) -> std::result::Result<(), Error> {
+    if !payload.prune_slots.is_empty() {
+        for slot in &payload.prune_slots {
+            remove_slot_dir(dir, slot)?;
+        }
+    } else if payload.prune_stale {
+        clear_directory_contents(dir)?;
     }
-    let meta = std::fs::symlink_metadata(dir)
-        .map_err(|err| Error::SnapshotRequest(format!("inspecting inputs dir: {err}")))?;
+    Ok(())
+}
+
+fn clear_directory_contents(dir: &Path) -> std::result::Result<(), Error> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(Error::SnapshotRequest(format!(
+                "inspecting inputs dir: {err}"
+            )));
+        }
+    };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(Error::SnapshotRequest(
             "inputs dir is not a real directory".to_owned(),
@@ -575,51 +592,105 @@ fn clear_directory_contents(dir: &Path) -> std::result::Result<(), Error> {
     {
         let entry =
             entry.map_err(|err| Error::SnapshotRequest(format!("iterating inputs dir: {err}")))?;
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|err| Error::SnapshotRequest(format!("stat stale input: {err}")))?;
-        if file_type.is_dir() {
-            make_tree_writable(&path);
-            std::fs::remove_dir_all(&path)
-                .map_err(|err| Error::SnapshotRequest(format!("removing stale slot dir: {err}")))?;
-        } else {
-            let _ = std::fs::set_permissions(
-                &path,
-                std::os::unix::fs::PermissionsExt::from_mode(0o600),
-            );
-            std::fs::remove_file(&path)
-                .map_err(|err| Error::SnapshotRequest(format!("removing stale input: {err}")))?;
-        }
+        remove_entry_nofollow(&entry.path())?;
     }
     Ok(())
 }
 
-fn make_tree_writable(path: &Path) {
+/// Recursively removes `path` without ever following symlinks or calling
+/// `chmod(2)` (`set_permissions`) through a symlink.
+fn remove_entry_nofollow(path: &Path) -> std::result::Result<(), Error> {
     use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                make_tree_writable(&p);
-            } else {
-                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
-            }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(Error::SnapshotRequest(format!(
+                "stat stale input {}: {err}",
+                path.display()
+            )));
         }
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        // Never chmod a symlink (chmod follows symlinks); unlink directly.
+        std::fs::remove_file(path)
+            .map_err(|err| Error::SnapshotRequest(format!("removing stale symlink: {err}")))?;
+        return Ok(());
     }
+    if ft.is_dir() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        for entry in std::fs::read_dir(path)
+            .map_err(|err| Error::SnapshotRequest(format!("reading stale slot dir: {err}")))?
+        {
+            let entry = entry.map_err(|err| {
+                Error::SnapshotRequest(format!("iterating stale slot dir: {err}"))
+            })?;
+            remove_entry_nofollow(&entry.path())?;
+        }
+        std::fs::remove_dir(path)
+            .map_err(|err| Error::SnapshotRequest(format!("removing stale slot dir: {err}")))?;
+        return Ok(());
+    }
+    if ft.is_file() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::remove_file(path)
+        .map_err(|err| Error::SnapshotRequest(format!("removing stale input: {err}")))
 }
 
 fn remove_slot_dir(dir: &Path, slot: &str) -> std::result::Result<(), Error> {
-    let parts = safe_relative_components(slot)?;
-    let mut target = dir.to_path_buf();
-    for p in parts {
-        target.push(p);
+    let root_meta = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(Error::SnapshotRequest(format!(
+                "inspecting inputs dir: {err}"
+            )));
+        }
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(Error::SnapshotRequest(
+            "inputs dir is not a real directory".to_owned(),
+        ));
     }
-    if target.exists() {
-        make_tree_writable(&target);
-        std::fs::remove_dir_all(&target)
-            .map_err(|err| Error::SnapshotRequest(format!("cleaning unverified slot: {err}")))?;
+    let parts = safe_relative_components(slot)?;
+    let mut current = dir.to_path_buf();
+    let mut ancestors = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        current.push(part);
+        let meta = match std::fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                return Err(Error::SnapshotRequest(format!(
+                    "inspecting stale slot {slot}: {err}"
+                )));
+            }
+        };
+        let is_last = idx + 1 == parts.len();
+        if !is_last {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::SnapshotRequest(format!(
+                    "refusing to traverse non-directory or symlink while pruning slot {slot}"
+                )));
+            }
+            ancestors.push(current.clone());
+        }
+    }
+    remove_entry_nofollow(&current)?;
+    // Clean up now-empty parent directories (e.g. `<assignment>/`) up to `dir`
+    // without touching non-empty siblings.
+    for parent in ancestors.into_iter().rev() {
+        let Ok(meta) = std::fs::symlink_metadata(&parent) else {
+            break;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            break;
+        }
+        if std::fs::remove_dir(&parent).is_err() {
+            break;
+        }
     }
     Ok(())
 }
@@ -1574,6 +1645,7 @@ mod tests {
                 },
             ],
             prune_stale: false,
+            prune_slots: Vec::new(),
             verified_slots: vec![VerifiedSlotSpec {
                 slot: "asgn-1/design".to_owned(),
                 index_digest: expected_index_digest.clone(),
@@ -1611,6 +1683,7 @@ mod tests {
                 media: Some("text/markdown".to_owned()),
             }],
             prune_stale: false,
+            prune_slots: Vec::new(),
             verified_slots: vec![VerifiedSlotSpec {
                 slot: "asgn-bad/design".to_owned(),
                 index_digest: file_set_index_digest(&[VerifiedFileSetEntry {
@@ -1659,6 +1732,7 @@ mod tests {
                 },
             ],
             prune_stale: false,
+            prune_slots: Vec::new(),
             verified_slots: vec![VerifiedSlotSpec {
                 slot: "asgn-miss/design".to_owned(),
                 index_digest: expected_index_digest.clone(),
@@ -1680,6 +1754,7 @@ mod tests {
         let mismatch_payload = InputsPayload {
             files: payload1.files.clone(),
             prune_stale: false,
+            prune_slots: Vec::new(),
             verified_slots: vec![VerifiedSlotSpec {
                 slot: "asgn-1/design".to_owned(),
                 index_digest: "f".repeat(64),
@@ -1695,7 +1770,7 @@ mod tests {
             "slot must be removed on index digest mismatch"
         );
 
-        // 5. Assignment change with pruneStale: true makes old slot unreachable.
+        // 5. Assignment change with targeted pruneSlots removes old slot and empty parent.
         let payload2 = InputsPayload {
             files: vec![InputFile {
                 url: Url::parse(&format!("{url}/b")).unwrap(),
@@ -1707,7 +1782,8 @@ mod tests {
                 entry_path: Some("meta.json".to_owned()),
                 media: Some("application/json".to_owned()),
             }],
-            prune_stale: true,
+            prune_stale: false,
+            prune_slots: vec!["asgn-1/design".to_owned()],
             verified_slots: vec![VerifiedSlotSpec {
                 slot: "asgn-2/kit".to_owned(),
                 index_digest: file_set_index_digest(&[VerifiedFileSetEntry {
@@ -1722,29 +1798,31 @@ mod tests {
         fetch_payload(&payload2, &inputs_dir).await.unwrap();
         assert!(
             !inputs_dir.join("asgn-1").exists(),
-            "stale slot from previous assignment must be unreachable"
+            "stale slot and its empty assignment dir must be unreachable"
         );
         assert_eq!(
             std::fs::read(inputs_dir.join("asgn-2/kit/meta.json")).unwrap(),
             doc_b
         );
 
-        // 6. Switching to empty inputs with pruneStale: true clears all stale slots.
+        // 6. Targeted pruneSlots with empty files clears only the named slot.
         let empty_prune = InputsPayload {
             files: Vec::new(),
-            prune_stale: true,
+            prune_stale: false,
+            prune_slots: vec!["asgn-2/kit".to_owned()],
             verified_slots: Vec::new(),
         };
         fetch_payload(&empty_prune, &inputs_dir).await.unwrap();
         assert!(
             !inputs_dir.join("asgn-2").exists(),
-            "empty pruneStale payload must clear previous slots"
+            "targeted pruneSlots must clear previous slot"
         );
 
         // 7. Empty verified file set still materializes its slot directory.
         let empty_set = InputsPayload {
             files: Vec::new(),
-            prune_stale: true,
+            prune_stale: false,
+            prune_slots: Vec::new(),
             verified_slots: vec![VerifiedSlotSpec {
                 slot: "asgn-3/empty".to_owned(),
                 index_digest: file_set_index_digest(&[]),
@@ -1755,5 +1833,106 @@ mod tests {
         assert!(inputs_dir.join("asgn-3/empty").is_dir());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn prune_slots_preserves_legacy_files_and_never_chmods_or_follows_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestDir::new();
+        let outside = root.0.join("outside");
+        let inputs_dir = root.0.join("inputs");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(inputs_dir.join("asgn-1/design")).unwrap();
+        std::fs::create_dir_all(inputs_dir.join("asgn-1/keep")).unwrap();
+
+        // Legacy file and sibling slot that must survive targeted slot pruning.
+        std::fs::write(inputs_dir.join("brief.txt"), b"legacy brief").unwrap();
+        std::fs::write(inputs_dir.join("asgn-1/design/spec.md"), b"stale spec").unwrap();
+        std::fs::set_permissions(
+            inputs_dir.join("asgn-1/design/spec.md"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::write(inputs_dir.join("asgn-1/keep/other.md"), b"keep me").unwrap();
+
+        // Outside secret file (0400) and dir (0500) pointed to by symlinks inside inputs/.
+        let secret_file = outside.join("secret.txt");
+        let secret_dir = outside.join("secret-dir");
+        std::fs::write(&secret_file, b"do not touch").unwrap();
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(secret_dir.join("nested.txt"), b"intact").unwrap();
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        std::os::unix::fs::symlink(&secret_file, inputs_dir.join("asgn-1/design/link-file"))
+            .unwrap();
+        std::os::unix::fs::symlink(&secret_dir, inputs_dir.join("asgn-1/design/link-dir")).unwrap();
+
+        // 1. Targeted pruneSlots removes only asgn-1/design, preserves brief.txt
+        //    and asgn-1/keep, and never chmods or follows symlinks.
+        let payload = InputsPayload {
+            files: Vec::new(),
+            prune_stale: false,
+            prune_slots: vec!["asgn-1/design".to_owned()],
+            verified_slots: Vec::new(),
+        };
+        fetch_payload(&payload, &inputs_dir).await.unwrap();
+        assert!(!inputs_dir.join("asgn-1/design").exists());
+        assert_eq!(
+            std::fs::read(inputs_dir.join("brief.txt")).unwrap(),
+            b"legacy brief"
+        );
+        assert_eq!(
+            std::fs::read(inputs_dir.join("asgn-1/keep/other.md")).unwrap(),
+            b"keep me"
+        );
+        assert_eq!(
+            std::fs::metadata(&secret_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400,
+            "symlink target file permissions must never be modified"
+        );
+        assert_eq!(
+            std::fs::metadata(&secret_dir).unwrap().permissions().mode() & 0o777,
+            0o500,
+            "symlink target dir permissions must never be modified"
+        );
+        assert_eq!(std::fs::read(&secret_file).unwrap(), b"do not touch");
+
+        // 2. Intermediate symlink in pruneSlots is refused without touching outside dir.
+        std::os::unix::fs::symlink(&outside, inputs_dir.join("escape-asgn")).unwrap();
+        let escape_payload = InputsPayload {
+            files: Vec::new(),
+            prune_stale: false,
+            prune_slots: vec!["escape-asgn/secret-dir".to_owned()],
+            verified_slots: Vec::new(),
+        };
+        assert!(fetch_payload(&escape_payload, &inputs_dir).await.is_err());
+        assert!(secret_dir.exists());
+
+        // 3. Full clear_directory_contents unlinks symlinks without chmodding targets.
+        std::os::unix::fs::symlink(&secret_file, inputs_dir.join("top-link")).unwrap();
+        clear_directory_contents(&inputs_dir).unwrap();
+        assert!(!inputs_dir.join("top-link").exists());
+        assert!(!inputs_dir.join("escape-asgn").exists());
+        assert_eq!(
+            std::fs::metadata(&secret_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(
+            std::fs::metadata(&secret_dir).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        // Restore write bit on secret_dir so TestDir drop can clean up cleanly.
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 }

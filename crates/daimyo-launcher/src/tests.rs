@@ -80,6 +80,7 @@ fn spec() -> LaunchSpec {
         files: None,
         memory_fetch: None,
         workspace_readonly_in_sidecar: false,
+        readonly_inputs: false,
         mounts: Vec::new(),
         workspace: crate::WorkspaceVolume::EmptyDir,
         cache_affinity: None,
@@ -774,51 +775,56 @@ fn rendered_pods_never_nest_writable_mounts_under_read_only_mounts() {
     for with_memory in [false, true] {
         for session in [false, true] {
             for with_inputs in [false, true] {
-                for with_journal in [false, true] {
-                    for with_nix in [false, true] {
-                        let mut spec = if with_memory { memory_spec() } else { spec() };
-                        spec.workspace_readonly_in_sidecar = session;
-                        spec.files = with_inputs.then(|| {
-                            json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}])
-                                .to_string()
-                        });
-                        if with_journal {
-                            spec.journal_restore = Some(crate::spec::JournalRestore {
-                                manifest: Url::parse("https://s3.example/journal/manifest.json")
-                                    .unwrap(),
-                                objects: vec![
-                                    Url::parse("https://s3.example/journal/1.tar.zst").unwrap(),
-                                ],
+                for readonly_inputs in [false, true] {
+                    for with_journal in [false, true] {
+                        for with_nix in [false, true] {
+                            let mut spec = if with_memory { memory_spec() } else { spec() };
+                            spec.workspace_readonly_in_sidecar = session;
+                            spec.readonly_inputs = readonly_inputs;
+                            spec.files = with_inputs.then(|| {
+                                json!([{"url": "https://s3.example/n.txt", "path": "n.txt"}])
+                                    .to_string()
                             });
-                        }
-                        let mut cfg = config();
-                        if with_nix {
-                            cfg.nix =
-                                Some(crate::NixConfig::new("registry.example/daimyo-nix:main"));
-                        }
-                        let pod = manifest::task_objects(&spec, &cfg).pod.spec.unwrap();
-                        for container in pod
-                            .containers
-                            .iter()
-                            .chain(pod.init_containers.iter().flatten())
-                        {
-                            let mounts = container.volume_mounts.as_deref().unwrap_or_default();
-                            for writable in
-                                mounts.iter().filter(|mount| mount.read_only != Some(true))
+                            if with_journal {
+                                spec.journal_restore = Some(crate::spec::JournalRestore {
+                                    manifest: Url::parse(
+                                        "https://s3.example/journal/manifest.json",
+                                    )
+                                    .unwrap(),
+                                    objects: vec![
+                                        Url::parse("https://s3.example/journal/1.tar.zst").unwrap(),
+                                    ],
+                                });
+                            }
+                            let mut cfg = config();
+                            if with_nix {
+                                cfg.nix =
+                                    Some(crate::NixConfig::new("registry.example/daimyo-nix:main"));
+                            }
+                            let pod = manifest::task_objects(&spec, &cfg).pod.spec.unwrap();
+                            for container in pod
+                                .containers
+                                .iter()
+                                .chain(pod.init_containers.iter().flatten())
                             {
-                                for read_only in
-                                    mounts.iter().filter(|mount| mount.read_only == Some(true))
+                                let mounts = container.volume_mounts.as_deref().unwrap_or_default();
+                                for writable in
+                                    mounts.iter().filter(|mount| mount.read_only != Some(true))
                                 {
-                                    assert!(
-                                        !mount_is_nested_under(
-                                            &writable.mount_path,
-                                            &read_only.mount_path,
-                                        ),
-                                        "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, journal={with_journal}, nix={with_nix})",
-                                        container.name,
-                                        writable.mount_path,
-                                        read_only.mount_path,
-                                    );
+                                    for read_only in
+                                        mounts.iter().filter(|mount| mount.read_only == Some(true))
+                                    {
+                                        assert!(
+                                            !mount_is_nested_under(
+                                                &writable.mount_path,
+                                                &read_only.mount_path,
+                                            ),
+                                            "container {} nests writable {} under read-only {} (memory={with_memory}, session={session}, inputs={with_inputs}, readonly_inputs={readonly_inputs}, journal={with_journal}, nix={with_nix})",
+                                            container.name,
+                                            writable.mount_path,
+                                            read_only.mount_path,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -983,29 +989,12 @@ fn a_pod_with_file_inputs_fetches_them_before_the_agent_starts() {
     let mounts = fetch
         .volume_mounts
         .as_ref()
-        .expect("it mounts the dedicated inputs volume");
+        .expect("it mounts the workspace");
     assert!(
         mounts
             .iter()
-            .any(|m| m.mount_path == "/workspace/inputs" && m.read_only == Some(false)),
-        "the inputs container writes the dedicated /workspace/inputs volume"
-    );
-    let agent = pod
-        .spec
-        .as_ref()
-        .unwrap()
-        .containers
-        .iter()
-        .find(|c| c.name == AGENT_CONTAINER)
-        .unwrap();
-    assert!(
-        agent
-            .volume_mounts
-            .as_ref()
-            .unwrap()
-            .iter()
-            .any(|m| m.mount_path == "/workspace/inputs" && m.read_only == Some(true)),
-        "the agent container mounts /workspace/inputs read-only"
+            .any(|m| m.mount_path == "/workspace" && m.read_only == Some(false)),
+        "the legacy inputs container writes the workspace"
     );
 }
 
@@ -1295,7 +1284,6 @@ fn a_pod_with_memory_mounts_fetches_and_mounts_the_stores() {
             ("sidecar-spool", "/sidecar-spool", Some(false)),
             (NOTES_VOLUME, "/memory/notes", Some(false)),
             (REFS_VOLUME, "/memory/refs", Some(false)),
-            ("inputs", "/workspace/inputs", Some(false)),
         ]
     );
 
@@ -2149,8 +2137,9 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
     {
         let mut cfg = config();
         cfg.runtime_class = runtime_class.to_owned();
-        // 1. Standalone task with file inputs.
+        // 1. Standalone task with fileSet inputs (`readonly_inputs = true`).
         let mut task_spec = spec();
+        task_spec.readonly_inputs = true;
         task_spec.files = Some(
             json!({
                 "files": [{
@@ -2209,10 +2198,11 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
             "{runtime_class:?} fetch-inputs must mount /workspace/inputs read-write"
         );
 
-        // 2. Session pod (even with empty initial files) mounts inputs RO on
+        // 2. Session pod with `readonly_inputs = true` mounts inputs RO on
         // agent and RW at disjoint /live-inputs on daimyo-sidecar.
         let mut session_spec = spec();
         session_spec.workspace_readonly_in_sidecar = true;
+        session_spec.readonly_inputs = true;
         session_spec.files = None;
         let session_pod = manifest::task_objects(&session_spec, &cfg).pod;
         let s_spec = session_pod.spec.as_ref().unwrap();
@@ -2294,6 +2284,54 @@ fn verified_inputs_are_read_only_for_workload_across_pod_kata_sessions_and_comma
                     && m.mount_path == "/workspace/inputs"
                     && m.read_only == Some(true)),
             "{runtime_class:?} command task agent must mount /workspace/inputs read-only"
+        );
+
+        // 4. Legacy session pod (`readonly_inputs = false`) must NOT mount an
+        // emptyDir over `/workspace/inputs` so existing workspace inputs survive
+        // turns, cold resumes, and deploys (B1).
+        let mut legacy_session = spec();
+        legacy_session.workspace_readonly_in_sidecar = true;
+        legacy_session.readonly_inputs = false;
+        let l_pod = manifest::task_objects(&legacy_session, &cfg).pod;
+        let l_spec = l_pod.spec.as_ref().unwrap();
+        assert!(
+            !l_spec
+                .volumes
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|v| v.name == "inputs"),
+            "{runtime_class:?} legacy session must not add inputs emptyDir volume"
+        );
+        let l_agent = l_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .unwrap();
+        assert!(
+            !l_agent
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.mount_path == "/workspace/inputs"),
+            "{runtime_class:?} legacy session must not mask /workspace/inputs"
+        );
+        let l_sidecar = l_spec
+            .init_containers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|c| c.name == SIDECAR_CONTAINER)
+            .unwrap();
+        assert!(
+            !l_sidecar
+                .volume_mounts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|m| m.mount_path == "/live-inputs"),
+            "{runtime_class:?} legacy session sidecar must use /live-workspace/inputs"
         );
     }
 }

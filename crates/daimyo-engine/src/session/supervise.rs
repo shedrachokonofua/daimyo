@@ -71,6 +71,31 @@ enum NextTurnInputsError {
     Other(String),
 }
 
+#[derive(Default)]
+struct NextTurnInputs {
+    files: Option<Value>,
+    presigned: Option<String>,
+    assignment: Option<String>,
+}
+
+/// Extracts the shared leading `<assignment>` path component when every staged
+/// slot follows `<assignment>/<slot>` (at least two segments).
+fn slots_assignment_prefix(slots: &[String]) -> Option<String> {
+    let mut prefix: Option<&str> = None;
+    for slot in slots {
+        let (first, rest) = slot.split_once('/')?;
+        if first.is_empty() || rest.is_empty() {
+            return None;
+        }
+        match prefix {
+            None => prefix = Some(first),
+            Some(existing) if existing == first => {}
+            Some(_) => return None,
+        }
+    }
+    prefix.map(str::to_owned)
+}
+
 /// The cold resume in flight (§15.4): the session moved `cold` → `hot`, and
 /// this supervisor is serving the wake. Stamped by [`crate::session::warm`]
 /// in the store before the claim; the pod its launch serves owes an
@@ -577,6 +602,16 @@ struct Guard {
     policy_refresh_after: Option<Instant>,
     /// The `files` most recently fetched successfully by the live pod.
     inputs_loaded: Option<Value>,
+    /// Whether the live pod mounts `/workspace/inputs` read-only via the
+    /// dedicated `inputs` volume (true only for pods serving `fileSet` turns).
+    pod_readonly_inputs: bool,
+    /// Destination slot paths currently staged on the live pod by `fileSet` turns.
+    loaded_file_set_slots: Vec<String>,
+    /// Effective assignment of `loaded_file_set_slots` (explicit turn assignment
+    /// or common `<assignment>` path prefix of staged slots).
+    loaded_assignment: Option<String>,
+    /// Whether `loaded_assignment` came from an explicit `assignment` UUID on a turn.
+    loaded_assignment_explicit: bool,
     /// Turns a dead supervisor left in flight on the pod this supervisor
     /// found, oldest first: they finish here before any queued turn (§8.5).
     adopt: Vec<tasks::TaskRow>,
@@ -659,6 +694,10 @@ impl Guard {
             pod_watch_after: None,
             policy_refresh_after: None,
             inputs_loaded: None,
+            pod_readonly_inputs: false,
+            loaded_file_set_slots: Vec::new(),
+            loaded_assignment: None,
+            loaded_assignment_explicit: false,
             adopt: Vec::new(),
             replay_skip: 0,
             resume_turn: None,
@@ -754,34 +793,40 @@ impl Guard {
                         };
                         url = relaunched;
                     }
-                    if delivery == Delivery::Fresh && self.inputs_stale(&turn) {
-                        match self.load_live_inputs(&turn, shutdown).await? {
-                            LiveInputs::Loaded => {}
-                            LiveInputs::Failed => {
-                                self.cold_resume = None;
-                                continue;
-                            }
-                            LiveInputs::Restart => {
-                                if shutdown.is_cancelled()
-                                    || !self.input_turn_pending(&turn).await?
-                                {
+                    if delivery == Delivery::Fresh {
+                        let turn_assignment = self.turn_assignment(&turn).await?;
+                        if self.inputs_stale(&turn, turn_assignment.as_deref()) {
+                            match self
+                                .load_live_inputs(&turn, turn_assignment, shutdown)
+                                .await?
+                            {
+                                LiveInputs::Loaded => {}
+                                LiveInputs::Failed => {
+                                    self.cold_resume = None;
                                     continue;
                                 }
-                                if self.row.pod_handle.is_some() {
-                                    self.snapshot().await?;
+                                LiveInputs::Restart => {
                                     if shutdown.is_cancelled()
                                         || !self.input_turn_pending(&turn).await?
                                     {
                                         continue;
                                     }
-                                    self.tear_down().await;
+                                    if self.row.pod_handle.is_some() {
+                                        self.snapshot().await?;
+                                        if shutdown.is_cancelled()
+                                            || !self.input_turn_pending(&turn).await?
+                                        {
+                                            continue;
+                                        }
+                                        self.tear_down().await;
+                                    }
+                                    self.row.pod_handle = None;
+                                    self.clear_loaded_inputs();
+                                    let Some(relaunched) = self.ensure_pod().await? else {
+                                        return Ok(());
+                                    };
+                                    url = relaunched;
                                 }
-                                self.row.pod_handle = None;
-                                self.inputs_loaded = None;
-                                let Some(relaunched) = self.ensure_pod().await? else {
-                                    return Ok(());
-                                };
-                                url = relaunched;
                             }
                         }
                     }
@@ -930,6 +975,7 @@ impl Guard {
                     // A pod that outlived the supervisor which drove its turns
                     // still holds them: they finish here instead (§8.5).
                     self.adopt = self.in_flight_turns().await?;
+                    self.restore_live_inputs_state().await?;
                     return Ok(Some(url));
                 }
                 Ok(None) => {
@@ -1130,8 +1176,8 @@ impl Guard {
         };
         let (inputs_res, mint_res, memory_res) =
             tokio::join!(self.next_turn_inputs(), self.mint_set(), memory_fut);
-        let (inputs, presigned) = match inputs_res {
-            Ok(pair) => pair,
+        let next_inputs = match inputs_res {
+            Ok(next) => next,
             Err(NextTurnInputsError::AvailabilityHold { turn, message }) => {
                 if mint_res.is_ok() {
                     self.tear_down().await;
@@ -1254,11 +1300,16 @@ impl Guard {
         } else {
             daimyo_launcher::WorkspaceVolume::EmptyDir
         };
+        let readonly_inputs = next_inputs
+            .files
+            .as_ref()
+            .is_some_and(crate::files::has_file_set_inputs);
         let mut spec = self.launch_spec(
             set.file.clone(),
             restore,
             journal_restore,
-            presigned,
+            next_inputs.presigned,
+            readonly_inputs,
             memory,
             generation.as_deref(),
             workspace,
@@ -1559,7 +1610,7 @@ impl Guard {
             self.row.workspace_snapshot = None;
             self.row.workspace_pvc_detached_at = None;
         }
-        self.inputs_loaded = inputs;
+        self.record_launched_inputs(next_inputs.files, next_inputs.assignment, readonly_inputs);
         self.resumed = resumed;
         self.adopt.extend(self.resume_turn.take());
         // The pod read its grants at start: whatever an earlier pod of this
@@ -3452,7 +3503,7 @@ impl Guard {
             return Err("retiring upgraded session pod cleanup failed".to_owned());
         }
         self.clear_retiring_pod().await?;
-        self.inputs_loaded = None;
+        self.clear_loaded_inputs();
         self.reload().await?;
         Ok(true)
     }
@@ -4522,10 +4573,12 @@ impl Guard {
     }
 
     /// Re-sign each attempt: queued inputs or a slow download may outlive a URL.
-    /// Only unsupported images or a confirmed lost pod justify a relaunch.
+    /// Only unsupported images, read-only mount transitions, or a confirmed
+    /// lost pod justify a relaunch.
     async fn load_live_inputs(
         &mut self,
         turn: &tasks::TaskRow,
+        turn_assignment: Option<String>,
         shutdown: &CancellationToken,
     ) -> Result<LiveInputs, String> {
         let handle = self
@@ -4536,8 +4589,16 @@ impl Guard {
             .ok_or_else(|| "live input delivery has no pod handle".to_owned())?;
         let turn_id = turn.task_id().map_err(|err| err.to_string())?;
         let turn_empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
-        let prune_stale =
-            self.inputs_loaded.is_some() || crate::files::has_file_set_inputs(&turn.files);
+        let has_fs = crate::files::has_file_set_inputs(&turn.files);
+        // Switching between legacy workspace inputs and dedicated read-only
+        // `fileSet` inputs requires recreating the pod with the matching mount.
+        if (has_fs && !self.pod_readonly_inputs)
+            || (!has_fs && !turn_empty && self.pod_readonly_inputs)
+        {
+            return Ok(LiveInputs::Restart);
+        }
+        let next_slots = crate::files::file_set_slots(&turn.files);
+        let prune_slots = self.stale_file_set_slots(turn, turn_assignment.as_deref());
         let mut error = String::new();
         for attempt in 0..3 {
             self.check_lease()?;
@@ -4550,7 +4611,7 @@ impl Guard {
                     &self.org()?,
                     Some(&turn_id),
                     &turn.files,
-                    prune_stale,
+                    &prune_slots,
                 )
                 .await
                 {
@@ -4581,11 +4642,24 @@ impl Guard {
             }
             match result {
                 Ok(()) => {
-                    self.inputs_loaded = if turn_empty {
-                        None
-                    } else {
-                        Some(turn.files.clone())
-                    };
+                    if !next_slots.is_empty() {
+                        self.loaded_assignment_explicit = turn_assignment.is_some();
+                        self.loaded_assignment =
+                            turn_assignment.or_else(|| slots_assignment_prefix(&next_slots));
+                        self.loaded_file_set_slots = next_slots;
+                    } else if !prune_slots.is_empty() {
+                        self.loaded_file_set_slots
+                            .retain(|slot| !prune_slots.contains(slot));
+                        if self.loaded_file_set_slots.is_empty() {
+                            self.loaded_assignment = None;
+                            self.loaded_assignment_explicit = false;
+                        }
+                    }
+                    if !turn_empty {
+                        self.inputs_loaded = Some(turn.files.clone());
+                    } else if !prune_slots.is_empty() && self.loaded_file_set_slots.is_empty() {
+                        self.inputs_loaded = None;
+                    }
                     return Ok(LiveInputs::Loaded);
                 }
                 Err(daimyo_launcher::LaunchError::InputsUnsupported) => {
@@ -4809,20 +4883,133 @@ impl Guard {
         Ok(())
     }
 
-    /// Whether `turn` carries file inputs the live pod did not fetch, OR the
-    /// live pod still holds stale staged inputs that must be pruned before
-    /// `turn` runs (§8.6, §18.4).
-    fn inputs_stale(&self, turn: &tasks::TaskRow) -> bool {
-        let turn_empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
-        let loaded_non_empty = self
-            .inputs_loaded
+    fn clear_loaded_inputs(&mut self) {
+        self.inputs_loaded = None;
+        self.pod_readonly_inputs = false;
+        self.loaded_file_set_slots.clear();
+        self.loaded_assignment = None;
+        self.loaded_assignment_explicit = false;
+    }
+
+    fn record_launched_inputs(
+        &mut self,
+        files: Option<Value>,
+        assignment: Option<String>,
+        readonly_inputs: bool,
+    ) {
+        self.pod_readonly_inputs = readonly_inputs;
+        let slots = files
             .as_ref()
-            .is_some_and(|v| !v.as_array().map(Vec::is_empty).unwrap_or(true));
-        if turn_empty {
-            loaded_non_empty
+            .map(crate::files::file_set_slots)
+            .unwrap_or_default();
+        if !slots.is_empty() {
+            self.loaded_assignment_explicit = assignment.is_some();
+            self.loaded_assignment = assignment.or_else(|| slots_assignment_prefix(&slots));
+            self.loaded_file_set_slots = slots;
         } else {
-            self.inputs_loaded.as_ref() != Some(&turn.files)
+            self.loaded_file_set_slots.clear();
+            self.loaded_assignment = None;
+            self.loaded_assignment_explicit = false;
         }
+        self.inputs_loaded = files;
+    }
+
+    /// Reconstructs loaded input/slot state when adopting an already-running pod.
+    async fn restore_live_inputs_state(&mut self) -> Result<(), String> {
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let turns = sessions::turns(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let last_started = turns
+            .into_iter()
+            .rev()
+            .find(|t| t.state != TaskState::Pending);
+        let Some(turn) = last_started else {
+            return Ok(());
+        };
+        let assignment = if let Ok(tid) = turn.task_id() {
+            daimyo_store::budgets::get_task_accounting(&mut tx, &tid)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|acct| acct.assignment_id)
+        } else {
+            None
+        };
+        tx.commit().await.map_err(|e| e.to_string())?;
+        let empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
+        let has_fs = crate::files::has_file_set_inputs(&turn.files);
+        self.record_launched_inputs((!empty).then_some(turn.files), assignment, has_fs);
+        Ok(())
+    }
+
+    async fn turn_assignment(&self, turn: &tasks::TaskRow) -> Result<Option<String>, String> {
+        let tid = turn.task_id().map_err(|e| e.to_string())?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let assignment = daimyo_store::budgets::get_task_accounting(&mut tx, &tid)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|acct| acct.assignment_id);
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(assignment)
+    }
+
+    /// Returns previously staged `fileSet` slot paths that must be pruned
+    /// before `turn` runs because the assignment changed or new file-set slots
+    /// replaced them (§8.6). Always empty when no file-set slots are staged, so
+    /// ordinary legacy `key`/`prefix` session inputs are never pruned.
+    fn stale_file_set_slots(
+        &self,
+        turn: &tasks::TaskRow,
+        turn_assignment: Option<&str>,
+    ) -> Vec<String> {
+        if self.loaded_file_set_slots.is_empty() {
+            return Vec::new();
+        }
+        let next_slots = crate::files::file_set_slots(&turn.files);
+        let assignment_changed = match (
+            self.loaded_assignment.as_deref(),
+            self.loaded_assignment_explicit,
+            turn_assignment,
+        ) {
+            (Some(prev), _, Some(next)) => next != prev,
+            (Some(_), true, None) => true,
+            (None, _, Some(_)) => true,
+            _ => false,
+        };
+        if assignment_changed || !next_slots.is_empty() {
+            self.loaded_file_set_slots
+                .iter()
+                .filter(|slot| !next_slots.contains(slot))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether `turn` carries file inputs the live pod did not fetch, requires
+    /// switching between legacy and read-only `fileSet` mounts, OR needs stale
+    /// `fileSet` slots pruned because the assignment changed (§11c.2, §8.6).
+    fn inputs_stale(&self, turn: &tasks::TaskRow, turn_assignment: Option<&str>) -> bool {
+        let turn_empty = turn.files.as_array().map(Vec::is_empty).unwrap_or(true);
+        let has_fs = crate::files::has_file_set_inputs(&turn.files);
+        let needs_restart = (has_fs && !self.pod_readonly_inputs)
+            || (!has_fs && !turn_empty && self.pod_readonly_inputs);
+        let has_prune = !self.stale_file_set_slots(turn, turn_assignment).is_empty();
+        needs_restart
+            || has_prune
+            || (!turn_empty && self.inputs_loaded.as_ref() != Some(&turn.files))
     }
 
     /// The next pending turn's file inputs, raw and presigned (§11c.2, §8.6).
@@ -4831,9 +5018,7 @@ impl Guard {
     /// agent sees them before it starts; the URLs are signed here rather than
     /// at admission because a presigned GET outlives neither a queued turn nor
     /// a relaunch.
-    async fn next_turn_inputs(
-        &self,
-    ) -> Result<(Option<Value>, Option<String>), NextTurnInputsError> {
+    async fn next_turn_inputs(&self) -> Result<NextTurnInputs, NextTurnInputsError> {
         let turn = match &self.resume_turn {
             Some(turn) => turn.clone(),
             None => {
@@ -4853,24 +5038,28 @@ impl Guard {
                     .await
                     .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
                 let Some(turn) = turn else {
-                    return Ok((None, None));
+                    return Ok(NextTurnInputs::default());
                 };
                 turn
             }
         };
         if turn.files.as_array().map(Vec::is_empty).unwrap_or(true) {
-            return Ok((None, None));
+            return Ok(NextTurnInputs::default());
         }
         let turn_id = turn
             .task_id()
             .map_err(|e| NextTurnInputsError::Other(e.to_string()))?;
+        let assignment = self
+            .turn_assignment(&turn)
+            .await
+            .map_err(NextTurnInputsError::Other)?;
         let org = self.org().map_err(NextTurnInputsError::Other)?;
         let presigned = crate::files::presign_inputs_for_task(
             &self.deps,
             &org,
             Some(&turn_id),
             &turn.files,
-            false,
+            &[],
         )
         .await
         .map_err(|err| match err {
@@ -4882,7 +5071,11 @@ impl Guard {
             }
             crate::files::PresignInputsError::Other(msg) => NextTurnInputsError::Other(msg),
         })?;
-        Ok((Some(turn.files), presigned))
+        Ok(NextTurnInputs {
+            files: Some(turn.files),
+            presigned,
+            assignment,
+        })
     }
     fn launch_target(&self) -> Result<LaunchTarget, String> {
         Ok(LaunchTarget {
@@ -4912,6 +5105,7 @@ impl Guard {
         restore: Option<url::Url>,
         journal_restore: Option<daimyo_launcher::JournalRestore>,
         files: Option<String>,
+        readonly_inputs: bool,
         memory: crate::memory::ResolvedMounts,
         generation: Option<&str>,
         workspace: daimyo_launcher::WorkspaceVolume,
@@ -4946,6 +5140,7 @@ impl Guard {
             files,
             memory_fetch: memory.fetch,
             workspace_readonly_in_sidecar: true,
+            readonly_inputs,
             mounts: self.compiled.mounts.clone(),
             workspace,
             cache_affinity: self.cache_affinity.clone(),

@@ -510,6 +510,11 @@ impl Admission {
                 .with_detail("scoped git write grants are unsupported on molecule runtime")
                 .with_extra("code", json!("scoped_git_unsupported_runtime")));
         }
+        if runtime == "molecule" && req.files.iter().any(|f| f.file_set.is_some()) {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("fileSet inputs are unsupported on molecule runtime")
+                .with_extra("code", json!("file_set_unsupported_runtime")));
+        }
         if let Some((scope, limit, active)) =
             quota_exceeded(&mut tx, req, &agent_row, runtime, &self.deps.cfg).await?
         {
