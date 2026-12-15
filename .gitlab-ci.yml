@@ -27,7 +27,10 @@ include:
       dockerfile: deploy/ci/Dockerfile
       input_paths: deploy/ci
       rules:
-        - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+        # A newer merge can cancel preparation before its content tag exists.
+        # Verify the tag on every main pipeline and rebuild only on a miss.
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes:
             - deploy/ci/**
   - component: $CI_SERVER_FQDN/so/ci-templates/oci-promote@1
@@ -95,7 +98,7 @@ workflow:
 
 # Check/test jobs run in the CI image (deploy/ci) that carries the Rust
 # toolchain, the postgres client, curl, uv and the pinned bun. The image
-# rebuilds in `prepare` when its inputs change (see build:ci below), so a
+# resolves the content tag in `prepare` on main and rebuilds on a miss, so a
 # pipeline that edits deploy/ci tests against the image it just built.
 default:
   image: $CI_REGISTRY_IMAGE/ci:$DAIMYO_CI_TAG

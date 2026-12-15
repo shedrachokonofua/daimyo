@@ -25,6 +25,8 @@ migrations, Cargo configuration or Molecule preparation reset the slot.
   new `DAIMYO_CI_INPUTS` value for `.gitlab-ci.yml`. The changing pipeline uses
   its SHA image. Subsequent pipelines use the content tag published on main
   so nodes with an old cached `latest` use the current tools.
+  Every main pipeline checks for that tag and builds it if missing, including
+  when a later merge canceled the original image preparation.
 
 ## Test selection
 
