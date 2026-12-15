@@ -391,8 +391,13 @@ impl Harness {
     async fn with_cleanup(concurrent_tasks: Option<u32>, enabled: bool) -> Self {
         // The engine logs why a supervision step failed; without a subscriber
         // those warnings vanish and a timeout is the only symptom.
+        // Avoid capturing every SQL statement in the polling loops. Use
+        // RUST_LOG=debug to include queries when investigating a failure.
         let _ = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug,sqlx=warn")),
+            )
             .with_test_writer()
             .try_init();
         // `TestDatabase` is already migrated (copied from the template); only
@@ -2995,6 +3000,14 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
         .wait_for_state(&created.id, TaskState::Running)
         .await;
     let emitted = harness.wait_for_progress(&created.id, 1).await;
+    // The sweeper's initial pass can predate the grant. Exercise a pass
+    // while the owner is live, then hand off the worker during adoption.
+    let successor = harness.deps(LEASE_TTL);
+    harness.cleanup.stop().await;
+    deps.broker
+        .cleanup_once(&harness.store)
+        .await
+        .expect("sweep with a running task");
     assert_eq!(
         fake.release_count(),
         0,
@@ -3027,14 +3040,27 @@ async fn an_adopted_task_releases_its_deskplane_owner_after_backend_teardown() {
     assert_eq!(recorded["agent"], DESKPLANE_AGENT);
 
     first.abort();
-    let (second, second_shutdown) = start_engine(harness.deps(LEASE_TTL));
+    let (second, second_shutdown) = start_engine(successor.clone());
     let row = harness.terminal(&created.id).await;
     assert_eq!(row.state, TaskState::Succeeded);
 
-    // Sweeps run every 30 s; the injected 503 is retried from the durable
-    // row. The documented terminal-to-release bound is 120 s, so one
-    // recoverable failure must still land inside it.
-    let release = fake.wait_for_release(Duration::from_secs(120)).await;
+    // Revocation can precede the commit clearing the backend handle. Start
+    // the worker at eligibility so its immediate pass hits the injected 503.
+    // The durable retry and the worker's next 30 s tick use real time.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    while harness.row(&created.id).await.backend_handle.is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "adopted backend handle never cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness
+        .cleanup
+        .start_worker(successor.broker.clone(), harness.store.share());
+    let release = fake
+        .wait_for_release(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .await;
     let settled = harness.row(&created.id).await;
     assert_eq!(settled.state, TaskState::Succeeded);
     assert!(

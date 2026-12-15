@@ -9,7 +9,7 @@ use daimyo_authz::Authorizer;
 use daimyo_broker::{
     Broker, BrokerConfig, ModelKeyRequest, ModelKeys, SharedUserInfo, StaticSecrets,
 };
-use daimyo_engine::budgets::{Budgets, COST_EVENT_TYPE, CostFeedQuery, CreateBudget};
+use daimyo_engine::budgets::{Budgets, COST_EVENT_TYPE, CostFeedPage, CostFeedQuery, CreateBudget};
 use daimyo_engine::command_task::CreateCommandTask;
 use daimyo_engine::{Admission, AuthzSource, Engine, EngineConfig, EngineDeps, Metrics};
 use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
@@ -364,6 +364,37 @@ async fn wait_for_state(
     }
 }
 
+// Task success commits before settlement. Keep the engine running until the
+// charge is visible, or shutdown can interrupt settlement between commits.
+async fn wait_for_cost_feed(
+    deps: &Arc<EngineDeps>,
+    principal: &Principal,
+    org: &OrgName,
+    budget_id: &str,
+) -> CostFeedPage {
+    let budgets = Budgets::new(Arc::clone(deps));
+    let query = CostFeedQuery {
+        after: None,
+        limit: Some(20),
+        snapshot: false,
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let feed = budgets
+            .list_costs(principal, org, budget_id, &query)
+            .await
+            .expect("cost feed");
+        if !feed.items.is_empty() {
+            return feed;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for zero-cost feed entry for {budget_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test]
 async fn command_task_validation_image_deadline_grants_and_idempotency() {
     let backend = Arc::new(FakeBackend::new());
@@ -553,6 +584,7 @@ async fn command_task_executes_captures_result_and_emits_zero_cost_feed() {
     });
 
     let done = wait_for_state(&admission, &principal, &created.id, TaskState::Succeeded).await;
+    let feed = wait_for_cost_feed(&h.deps, &principal, &h.org, "b-exec").await;
     shutdown.cancel();
     let _ = handle.await;
 
@@ -568,20 +600,6 @@ async fn command_task_executes_captures_result_and_emits_zero_cost_feed() {
     assert!(result["resultBytes"].as_u64().unwrap() > 0);
 
     // Bound budget has a final zero-cost entry and outbox emitted daimyo.task.cost.v1.
-    let budgets = Budgets::new(Arc::clone(&h.deps));
-    let feed = budgets
-        .list_costs(
-            &principal,
-            &h.org,
-            "b-exec",
-            &CostFeedQuery {
-                after: None,
-                limit: Some(20),
-                snapshot: false,
-            },
-        )
-        .await
-        .expect("cost feed");
     assert_eq!(feed.items.len(), 1);
     assert_eq!(feed.items[0].task_id, created.id.as_str());
     assert_eq!(feed.items[0].amount_microusd, "0");
@@ -1329,31 +1347,7 @@ async fn command_task_conformance_lost_admit_class_change_restart_replay_one_zer
 
     // 7. Wait for settlement to record the final zero-cost charge before
     //    shutting down Engine #2.
-    let budgets = Budgets::new(Arc::clone(&deps_2));
-    let feed_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let feed = loop {
-        let feed = budgets
-            .list_costs(
-                &principal,
-                &h.org,
-                "b-conf",
-                &CostFeedQuery {
-                    after: None,
-                    limit: Some(20),
-                    snapshot: false,
-                },
-            )
-            .await
-            .expect("cost feed");
-        if !feed.items.is_empty() {
-            break feed;
-        }
-        assert!(
-            tokio::time::Instant::now() < feed_deadline,
-            "timed out waiting for zero-cost feed entry"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
+    let feed = wait_for_cost_feed(&deps_2, &principal, &h.org, "b-conf").await;
     shutdown_2.cancel();
     let _ = handle_2.await;
 

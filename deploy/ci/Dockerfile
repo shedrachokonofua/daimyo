@@ -12,6 +12,7 @@
 #   nats-server         — tests that start their own NATS server with an accounts
 #                         config (daimyo-events accounts_test, the chart test)
 #   helm                — the chart render test (daimyo-server config tests)
+#   mold                — faster dev and test links on Linux
 #
 # Rebuilt by the `build:ci` job when this directory changes; check/test jobs
 # run on the image that change produced (via `needs`, optional when skipped).
@@ -25,6 +26,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        rsync \
+        util-linux \
         postgresql-client
 
 COPY --from=docker.io/library/nats:2.11-alpine /usr/local/bin/nats-server /usr/local/bin/nats-server
@@ -52,3 +55,20 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv pip install --python /opt/awscli/bin/python awscli \
     && ln -sf /opt/awscli/bin/aws /usr/local/bin/aws \
     && aws --version
+
+# Link the many Rust test executables with mold. Keep release images on
+# the toolchain linker. Verify the archive before extracting the binary.
+ARG MOLD_VERSION=3.0.0
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) sha=6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189 ;; \
+        aarch64) sha=52c759d3689babaea4c42af2f31062a74ab83e17ffb5a8090232534c67b70577 ;; \
+        *) exit 0 ;; \
+    esac; \
+    name="mold-${MOLD_VERSION}-$(uname -m)-linux"; \
+    curl -fsSL --retry 3 "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/$name.tar.gz" -o /tmp/mold.tar.gz; \
+    echo "$sha  /tmp/mold.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/mold.tar.gz -C /usr/local/bin --strip-components=2 "$name/bin/mold"; \
+    ln -s mold /usr/local/bin/ld.mold; \
+    rm /tmp/mold.tar.gz; \
+    ld.mold --version

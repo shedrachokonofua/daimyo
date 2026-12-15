@@ -3,7 +3,7 @@
 //! a 3M-row migration benchmark for 0097–0101.
 //!
 //! Run explicitly with:
-//! `cargo test -p daimyo-store --test audit_load_check -- --ignored --nocapture`
+//! `cargo test -p daimyo-store --bench audit_load_check -- --ignored --nocapture`
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

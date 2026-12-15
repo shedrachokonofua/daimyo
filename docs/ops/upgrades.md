@@ -1234,8 +1234,8 @@ Use either creation command, not both; replace the branch/ref together for
 other feature branches. Keep the returned pipeline ID/URL to track that exact
 run rather than whichever pipeline happens to be newest on the branch.
 
-Before running the gate, wait for that pipeline's server and CLI image jobs to
-succeed and verify the pipeline SHA equals `GATE_SHA`. Resolve both
+Before running the gate, wait for `build:daimyo-server` to publish both the
+server and CLI images and verify the pipeline SHA equals `GATE_SHA`. Resolve both
 `daimyo-server` and `daimyoctl` registry tags for that exact full SHA using the
 registry API pattern above. Do not substitute a prior successful pipeline,
 short SHA, mutable branch tag, or fallback server/CLI image.

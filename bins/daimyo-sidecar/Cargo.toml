@@ -10,6 +10,8 @@ publish.workspace = true
 [[bin]]
 name = "daimyo-sidecar"
 path = "src/main.rs"
+# The tests live in the library and integration targets. No main.rs cases.
+test = false
 
 [dependencies]
 daimyo-types.workspace = true

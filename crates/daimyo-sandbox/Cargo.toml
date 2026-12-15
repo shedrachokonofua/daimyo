@@ -39,3 +39,7 @@ http.workspace = true
 insta.workspace = true
 tar.workspace = true
 wiremock.workspace = true
+
+[[test]]
+name = "kind"
+required-features = ["kind-tests"]
