@@ -7,7 +7,7 @@
 # ES256 key. Runs as uid 65534 with a read-only root filesystem: results go
 # to a mounted directory (`--out`) and the dataset cache to
 # `MEMORY_EVAL_CACHE`.
-FROM docker.io/library/python:3.12-slim AS runtime
+FROM docker.io/library/python:3.15-slim AS runtime
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m venv /opt/venv \
     && /opt/venv/bin/pip install cryptography==44.0.0 \
