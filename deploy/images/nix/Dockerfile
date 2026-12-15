@@ -37,7 +37,7 @@ RUN set -eux; \
     /dist/bin/nix --version | grep -Fq "${NIX_VERSION}"; \
     rm -f /tmp/nix.nar.zst /tmp/extract-nar.py
 
-FROM docker.io/library/busybox:1.37-musl AS runtime
+FROM docker.io/library/busybox:1.38-musl AS runtime
 
 COPY --from=fetch /dist /dist
 COPY install-nix.sh /install-nix
