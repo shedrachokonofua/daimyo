@@ -67,35 +67,46 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
 
 # ---------------------------------------------------------------------------
-# Builders: one per binary, so `docker build --target sidecar` compiles only
-# the sidecar's subgraph. The server and ctl builders additionally need the
-# committed `.sqlx/` offline query cache (`SQLX_OFFLINE=true` is set in the
-# cacher stage).
-# ---------------------------------------------------------------------------
-FROM cacher AS builder-sidecar
+# The .sqlx query cache is required for offline compilation.
+FROM cacher AS native-sources
 COPY crates/ crates/
 COPY bins/ bins/
 COPY .sqlx/ .sqlx/
+
+# One Cargo invocation shares the server and CLI dependency graph. Keep the
+# chef layer above, but avoid exporting another workspace target directory
+# in the registry cache. The sidecar shares this build on main and tags.
+FROM native-sources AS native-compiler
+ARG DAIMYO_GIT_SHA
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo build --release --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar \
+    && mkdir /out \
+    && mv target/release/daimyo-server target/release/daimyoctl target/release/daimyo-sidecar /out/ \
+    && strip /out/* \
+    && rm -rf target
+
+# Match the paths used by the runtime COPY instructions below. CI passes
+# this export back to BuildKit as a named context for each builder stage.
+FROM scratch AS native-binaries
+COPY --from=native-compiler /out/ /src/target/release/
+
+# Direct docker builds still compile just the requested binary.
+FROM native-sources AS builder-sidecar
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --bin daimyo-sidecar \
     && strip target/release/daimyo-sidecar \
     && ls -la target/release/daimyo-sidecar
 
-FROM cacher AS builder-server
-COPY crates/ crates/
-COPY bins/ bins/
-COPY .sqlx/ .sqlx/
+FROM native-sources AS builder-server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --bin daimyo-server \
     && strip target/release/daimyo-server \
     && ls -la target/release/daimyo-server
 
-FROM cacher AS builder-ctl
-COPY crates/ crates/
-COPY bins/ bins/
-COPY .sqlx/ .sqlx/
+FROM native-sources AS builder-ctl
 # The commit daimyoctl pairs its default conformance sidecar image with.
 ARG DAIMYO_GIT_SHA=""
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -156,10 +167,7 @@ RUN cd /molecule/target/components \
        > agents/molecule-agent.sha256 \
     && ls -la . agents
 
-FROM cacher AS builder-molecule
-COPY crates/ crates/
-COPY bins/ bins/
-COPY .sqlx/ .sqlx/
+FROM native-sources AS builder-molecule
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --bin daimyo-molecule \

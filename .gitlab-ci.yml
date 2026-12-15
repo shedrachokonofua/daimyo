@@ -7,12 +7,8 @@
 #             rust-test-engine, against PostgreSQL 17 with pgvector + nats from the CI image +
 #             rustfs S3 services; pytest for the Python SDK; bun test + tsc
 #             for the TypeScript SDK.
-#   images  — buildah builds of the deployable images (server, sidecar, CLI,
+#   images  — BuildKit builds of the deployable images (server, sidecar, CLI,
 #             sandboxes, harnesses, example agents), on main and tags.
-#
-# The runner tags, the .buildah template, registry login and image naming are
-# copied from the colony repo's .gitlab-ci.yml, which proves them on this
-# fleet (image builds run on the `buildah`-tagged runners).
 
 stages:
   - prepare
@@ -60,8 +56,7 @@ variables:
 workflow:
   auto_cancel:
     on_new_commit: interruptible
-  # Docs-only commits (specs, plans) run no pipeline: every pipeline builds
-  # the full image set, which is wasted work when nothing buildable changed.
+  # Docs-only commits (specs, plans) run no pipeline.
   rules:
     # Explicit manual branch pipelines publish immutable images for isolated gates.
     - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $DAIMYO_BRANCH_IMAGES == "1" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
@@ -70,7 +65,7 @@ workflow:
         paths:
           - Cargo.toml
           - Cargo.lock
-          - .cargo/config.toml
+          - .cargo/**/*
           - rust-toolchain.toml
           - .sqlx/**/*
           - crates/**/*
@@ -122,6 +117,7 @@ default:
           - Cargo.lock
           - .cargo/config.toml
           - scripts/prepare-molecule.sh
+          - scripts/build-native-images.sh
           - harness/molecule/patches/**/*
           - rust-toolchain.toml
           - .sqlx/**/*
@@ -187,8 +183,51 @@ chart:check:
 tag-unchanged:
   needs: null
 
-# Rust jobs share a cargo cache (registry + target) keyed on Cargo.lock, so a
-# pipeline whose dependencies did not change reuses the previous compile.
+# Keep complete checks on main, tags and explicit branch image builds. For
+# MRs, include files consumed outside the workspace by include_str!, the
+# server's Helm render tests, CRD pruning and the test service setup.
+.rust-checks:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
+    - changes:
+        paths:
+          - .gitlab-ci.yml
+          - .cargo/**/*
+          - .sqlx/**/*
+          - Cargo.toml
+          - Cargo.lock
+          - rust-toolchain.toml
+          - bins/**/*
+          - crates/**/*
+          - harness/molecule/**/*
+          - scripts/prepare-molecule.sh
+          - scripts/build-native-images.sh
+          - deploy/ci/**/*
+          - deploy/conformance/**/*
+          - deploy/dev/daimyo.toml
+          - deploy/dev/initdb.sql
+          - deploy/e2e/*.yaml
+          - deploy/examples/**/*
+          - deploy/helm/daimyo/**/*
+          - Dockerfile
+          - .dockerignore
+          - flake.nix
+          - flake.lock
+
+# These checks peaked below 600 MiB of working memory and 900 MiB on disk.
+# Leave burst room without reserving an entire Rust build slot for each one.
+.small-check:
+  variables:
+    KUBERNETES_CPU_REQUEST: "500m"
+    KUBERNETES_MEMORY_REQUEST: "768Mi"
+    KUBERNETES_MEMORY_LIMIT: "2Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "2Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "4Gi"
+
+# Isolate lint, dev and test artifacts. The old shared archive could restore
+# 14 GiB of test output into a Clippy job. Cargo re-extracts crate sources
+# from its local archives. Keep compiled libraries and build-script output,
+# leaving final executables and test binaries out of the cache.
 .cargo-job:
   before_script:
     - bash scripts/prepare-molecule.sh
@@ -196,17 +235,25 @@ tag-unchanged:
     MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
+    CARGO_CACHE_GROUP: build
   cache:
     key:
       files:
         - Cargo.lock
-      prefix: cargo
-    fallback_keys:
-      - cargo-main
+        - rust-toolchain.toml
+      prefix: cargo-v2-$CARGO_CACHE_GROUP
     paths:
-      - .cargo-home/
-      - .cargo-target/
-    policy: pull-push
+      - .cargo-home/registry/index/
+      - .cargo-home/registry/cache/
+      - .cargo-home/git/db/
+      - .cargo-target/debug/.fingerprint/
+      - .cargo-target/debug/build/
+      - .cargo-target/debug/deps/*.rlib
+      - .cargo-target/debug/deps/*.rmeta
+      - .cargo-target/debug/deps/*.a
+      - .cargo-target/debug/deps/*.so
+      - .cargo-target/debug/deps/*.d
+    policy: pull
   needs:
     - job: build:ci
       optional: true
@@ -217,18 +264,7 @@ tag-unchanged:
 # two jobs compile the same workspace into one cache, so only rust-test
 # pushes it.
 .rust-test-base:
-  extends: .cargo-job
-  cache:
-    key:
-      files:
-        - Cargo.lock
-      prefix: cargo
-    fallback_keys:
-      - cargo-main
-    paths:
-      - .cargo-home/
-      - .cargo-target/
-    policy: pull
+  extends: [.cargo-job, .rust-checks]
   services:
     - name: pgvector/pgvector:pg17-trixie
       alias: postgres
@@ -236,6 +272,7 @@ tag-unchanged:
       alias: minio
       command: ["/data"]
   variables:
+    CARGO_CACHE_GROUP: test
     # The runner pod has 2 CPUs; host-wide test concurrency starves lease renewals.
     RUST_TEST_THREADS: "2"
     POSTGRES_USER: daimyo
@@ -277,6 +314,7 @@ tag-unchanged:
 
 
 fmt:
+  extends: [.small-check, .rust-checks]
   stage: check
   needs:
     - job: build:ci
@@ -286,13 +324,19 @@ fmt:
 
 clippy:
   stage: check
-  extends: .cargo-job
+  extends: [.cargo-job, .rust-checks]
+  variables:
+    CARGO_CACHE_GROUP: clippy
+  cache:
+    policy: pull-push
   script:
     - cargo clippy --workspace --all-targets -- -D warnings
 
 build:
   stage: check
-  extends: .cargo-job
+  extends: [.cargo-job, .rust-checks]
+  cache:
+    policy: pull-push
   script:
     - cargo build --workspace
 
@@ -302,6 +346,7 @@ build:
 # (container securityContexts, the upgrade-only migrate hook, the CNPG role
 # Secrets). No cluster.
 helm-test:
+  extends: .small-check
   stage: check
   image:
     name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.2@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
@@ -322,11 +367,13 @@ helm-test:
 # eval harness against a fake model and a fake Daimyo. Needs bash, git and
 # python3, as the operator's machine does.
 scripts-test:
+  extends: .small-check
   stage: check
   script:
     - bash scripts/tests/nats-coordinated-restart-test.sh
     - bash scripts/tests/e2e-aether-test.sh
     - bash scripts/tests/memory-eval-test.sh
+    - sh scripts/tests/build-native-images-test.sh
 
 # Everything `cargo test --workspace` runs except the engine_test integration
 # binary, which is slow enough to deserve its own job. Cargo 1.97 has no
@@ -347,12 +394,9 @@ scripts-test:
 rust-test:
   stage: test
   extends: .rust-test-base
-  # Both jobs stay at the runner default of 2 CPU / 4Gi. neo is the only node
-  # that could take more, and it can't: its 32 CPUs are held by the game
-  # server and the Coder workspace (8 each) plus the platform, leaving about
-  # 5, and the two test pods run at the same time. A 6 CPU pod pended with
-  # "Insufficient cpu". The overwrite maxima (8 / 16Gi) are there for when
-  # neo has room.
+  # Even a cold workspace test uses over 10 GiB in the repo emptyDir.
+  variables:
+    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
   cache:
     policy: pull-push
   script:
@@ -420,6 +464,7 @@ conformance:echo-agent:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
 
 python-test:
+  extends: .small-check
   stage: test
   needs:
     - job: build:ci
@@ -430,6 +475,7 @@ python-test:
     - uv run pytest
 
 ts-test:
+  extends: .small-check
   stage: test
   needs:
     - job: build:ci
@@ -440,21 +486,13 @@ ts-test:
     - bun test
     - bunx tsc --noEmit
 
+# One native compilation for the server, CLI and sidecar. Explicit branch
+# builds still publish only the server and CLI under immutable commit tags.
 build:daimyo-server:
   extends: [.buildkit-image, .isolated-rust-image-rules]
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/daimyo-server
-    DOCKERFILE: Dockerfile
-    CONTEXT: .
-    BUILD_ARGS: --opt target=server --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
-
-build:daimyo-sidecar:
-  extends: [.buildkit-image, .rust-image-rules]
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/daimyo-sidecar
-    DOCKERFILE: Dockerfile
-    CONTEXT: .
-    BUILD_ARGS: --opt target=sidecar --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+  timeout: 2h
+  script:
+    - sh scripts/build-native-images.sh
 
 # The molecule runner (spec 2026-10-25-molecule-runtime-design.md, D-M1): the
 # `molecule` Dockerfile target also builds the wasm components stage from
@@ -471,14 +509,6 @@ build:daimyo-molecule:
     DOCKERFILE: Dockerfile
     CONTEXT: .
     BUILD_ARGS: --opt target=molecule --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
-
-build:daimyoctl:
-  extends: [.buildkit-image, .isolated-rust-image-rules]
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/daimyoctl
-    DOCKERFILE: Dockerfile
-    CONTEXT: .
-    BUILD_ARGS: --opt target=ctl --opt build-arg:DAIMYO_GIT_SHA=$CI_COMMIT_SHA --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 # Python example agents: the SDK plus the example's own directory.
 .python-agent:
