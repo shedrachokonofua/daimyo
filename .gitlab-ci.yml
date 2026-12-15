@@ -50,6 +50,10 @@ variables:
   SQLX_OFFLINE: "true"
   CARGO_TERM_COLOR: "always"
   RUST_BACKTRACE: "1"
+  # The runner uses if-not-present. Select ci-image@1’s content tag so a
+  # cached :latest cannot silently leave a node without rsync or mold.
+  DAIMYO_CI_INPUTS: "2cd649a3b52b772d"
+  DAIMYO_CI_TAG: "in-$DAIMYO_CI_INPUTS"
 
 # Cancel superseded pipelines before they compete for runners and the shared
 # registry-backed layer cache.
@@ -60,7 +64,14 @@ workflow:
   rules:
     # Explicit manual branch pipelines publish immutable images for isolated gates.
     - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $DAIMYO_BRANCH_IMAGES == "1" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+      variables:
+        DAIMYO_CI_TAG: latest
     - if: $CI_COMMIT_TAG
+    # Unprotected branches publish the CI image only at their SHA.
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event" || $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: [deploy/ci/**]
+      variables:
+        DAIMYO_CI_TAG: $CI_COMMIT_SHA
     - changes:
         paths:
           - Cargo.toml
@@ -87,7 +98,7 @@ workflow:
 # rebuilds in `prepare` when its inputs change (see build:ci below), so a
 # pipeline that edits deploy/ci tests against the image it just built.
 default:
-  image: $CI_REGISTRY_IMAGE/ci:latest
+  image: $CI_REGISTRY_IMAGE/ci:$DAIMYO_CI_TAG
   interruptible: true
 
 .buildkit:
@@ -189,7 +200,7 @@ tag-unchanged:
 # Keep complete checks on main, tags and explicit branch image builds. For
 # MRs, include files consumed outside the workspace by include_str!, the
 # server's Helm render tests, CRD pruning and the test service setup.
-.rust-checks:
+.rust-shared:
   rules:
     - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
     - changes:
@@ -200,12 +211,14 @@ tag-unchanged:
           - Cargo.toml
           - Cargo.lock
           - rust-toolchain.toml
-          - bins/**/*
+          - bins/*/Cargo.toml
           - crates/**/*
           - harness/molecule/**/*
           - scripts/prepare-molecule.sh
           - scripts/build-native-images.sh
           - scripts/check-molecule-inputs.sh
+          - scripts/ci-cargo.sh
+          - scripts/ci-test-workspace.sh
           - deploy/ci/**/*
           - deploy/conformance/**/*
           - deploy/dev/daimyo.toml
@@ -218,6 +231,11 @@ tag-unchanged:
           - flake.nix
           - flake.lock
 
+.rust-checks:
+  rules:
+    - !reference [.rust-shared, rules]
+    - changes: [bins/**/*]
+
 # These checks peaked below 600 MiB of working memory and 900 MiB on disk.
 # Leave burst room without reserving an entire Rust build slot for each one.
 .small-check:
@@ -228,9 +246,10 @@ tag-unchanged:
     KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "2Gi"
     KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "4Gi"
 
-# Isolate lint, dev and test artifacts. The old shared archive could restore
-# 14 GiB of test output into a Clippy job. Cargo re-extracts crate sources
-# from its local archives. Keep compiled libraries and build-script output,
+# Build and Clippy opt out of archives and use scripts/ci-cargo.sh. The old
+# shared archive could restore 14 GiB of test output into a Clippy job.
+# Cargo re-extracts crate sources from its local archives. Keep compiled
+# libraries and build-script output in test caches,
 # leaving final executables and test binaries out of the cache.
 .cargo-job:
   before_script:
@@ -328,21 +347,16 @@ fmt:
 clippy:
   stage: check
   extends: [.cargo-job, .rust-checks]
-  variables:
-    CARGO_CACHE_GROUP: clippy
-  cache:
-    policy: pull-push
+  cache: []
   script:
-    - cargo clippy --workspace --all-targets -- -D warnings
+    - bash scripts/ci-cargo.sh clippy
 
 build:
   stage: check
   extends: [.cargo-job, .rust-checks]
-  cache:
-    policy: pull-push
+  cache: []
   script:
-    - cargo build --workspace
-    - bash scripts/check-molecule-inputs.sh
+    - bash scripts/ci-cargo.sh build
 
 # Chart render tests (POSIX sh + awk + helm, alpine/helm image): the S3
 # secret never renders into a ConfigMap, the per-org RBAC (spec §18.2) is what
@@ -378,10 +392,16 @@ scripts-test:
     - bash scripts/tests/e2e-aether-test.sh
     - bash scripts/tests/memory-eval-test.sh
     - sh scripts/tests/build-native-images-test.sh
+    - bash scripts/check-ci-image.sh
 
 # Split by package so Cargo discovers new tests without a CI allowlist.
 # The workspace job used to run the remaining engine tests serially.
 rust-test:
+  rules:
+    - !reference [.rust-shared, rules]
+    - changes: [bins/**/*]
+      variables:
+        DAIMYO_BIN_TESTS: "1"
   stage: test
   extends: .rust-test-base
   # Even a cold workspace test uses over 10 GiB in the repo emptyDir.
@@ -390,9 +410,10 @@ rust-test:
   cache:
     policy: pull-push
   script:
-    - cargo test --workspace --exclude daimyo-engine
+    - bash scripts/ci-test-workspace.sh
 
 rust-test-engine:
+  rules: !reference [.rust-shared, rules]
   stage: test
   extends: .rust-test-base
   variables:
@@ -400,7 +421,7 @@ rust-test-engine:
   cache:
     policy: pull-push
   script:
-    - cargo test -p daimyo-engine
+    - cargo test --locked -p daimyo-engine
 
 # Conformance template (M5): agent repos include this job to check their image
 # against the agent contract and post the report as an attestation.

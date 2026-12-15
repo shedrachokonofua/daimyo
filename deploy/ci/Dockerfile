@@ -26,6 +26,8 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        rsync \
+        util-linux \
         postgresql-client
 
 COPY --from=docker.io/library/nats:2.11-alpine /usr/local/bin/nats-server /usr/local/bin/nats-server

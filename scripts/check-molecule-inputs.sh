@@ -2,7 +2,7 @@
 # If a new local crate joins the runner's dependency graph, edits to its
 # source must still rebuild the image after the Cargo.lock change lands.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd -P "$(dirname "$0")/.."
 
 inputs=$(awk '
     /^build:daimyo-molecule:$/ { job=1; next }
