@@ -276,6 +276,8 @@ impl Fixture {
             ),
             Arc::new(daimyo_broker::StaticSecrets::new()),
         ));
+        let cfg = EngineConfig::default();
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: Some(nats.clone()),
@@ -293,9 +295,10 @@ impl Fixture {
             a2a_http: reqwest::Client::new(),
             // Org `Policy` rows apply, so a test can add a `forbid`.
             authz: Arc::new(StoreAuthz::new(store.share())),
-            cfg: EngineConfig::default(),
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         let state = ApiState::new(
             deps.clone(),

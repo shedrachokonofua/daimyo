@@ -88,6 +88,29 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.s3 }}
                   key: AWS_SECRET_ACCESS_KEY
+            {{- if eq (((.Values.search).backend) | default "postgres") "delphi" }}
+            {{- $delphi := (.Values.search).delphi | default dict }}
+            - name: DAIMYO_SEARCH_BACKEND
+              value: "delphi"
+            - name: DAIMYO_DELPHI_URL
+              value: {{ required "search.delphi.url is required when search.backend=delphi" $delphi.url | quote }}
+            - name: DAIMYO_DELPHI_TOKEN_FILE
+              value: "/var/run/secrets/delphi/token"
+            - name: DAIMYO_DELPHI_EGRESS_ALLOWED
+              value: {{ ($delphi.egressAllowed | default false) | toString | quote }}
+            {{- with $delphi.egressOrgs }}
+            - name: DAIMYO_DELPHI_EGRESS_ORGS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with $delphi.collectionPrefix }}
+            - name: DAIMYO_DELPHI_COLLECTION_PREFIX
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $delphi.timeoutMs }}
+            - name: DAIMYO_DELPHI_TIMEOUT_MS
+              value: {{ . | toString | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -107,6 +130,12 @@ spec:
             # `<fullname>-molecule-token` Secret mounted whole-directory.
             - name: molecule-token
               mountPath: /var/run/daimyo/molecule
+              readOnly: true
+            {{- end }}
+            {{- if eq (((.Values.search).backend) | default "postgres") "delphi" }}
+            # Projected ServiceAccount token for Delphi HTTP authentication.
+            - name: delphi-token
+              mountPath: /var/run/secrets/delphi
               readOnly: true
             {{- end }}
             {{- with .Values.extraVolumeMounts }}
@@ -151,6 +180,16 @@ spec:
             items:
               - key: token
                 path: token
+        {{- end }}
+        {{- if eq (((.Values.search).backend) | default "postgres") "delphi" }}
+        {{- $delphi := (.Values.search).delphi | default dict }}
+        - name: delphi-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ $delphi.tokenAudience | default "delphi" | quote }}
+                  expirationSeconds: {{ $delphi.tokenExpirationSeconds | default 3600 }}
+                  path: token
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}

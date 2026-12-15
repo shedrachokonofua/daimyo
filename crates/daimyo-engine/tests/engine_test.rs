@@ -530,6 +530,17 @@ impl Harness {
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
         self.cleanup
             .start_worker(broker.clone(), self.store.share());
+        let cfg = EngineConfig {
+            replica_id: format!("test-{}", ulid::Ulid::generate()),
+            lease_ttl,
+            lease_renew: lease_ttl / 4,
+            cancel_grace: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(20),
+            adoption_interval: Duration::from_millis(20),
+            ..EngineConfig::default()
+        };
+        let search =
+            daimyo_engine::postgres_search_backend(self.store.share(), broker.clone(), &cfg);
         Arc::new(daimyo_engine::EngineDeps {
             store: self.store.share(),
             live: None,
@@ -539,17 +550,10 @@ impl Harness {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz(authorizer)),
-            cfg: EngineConfig {
-                replica_id: format!("test-{}", ulid::Ulid::generate()),
-                lease_ttl,
-                lease_renew: lease_ttl / 4,
-                cancel_grace: Duration::from_millis(500),
-                poll_interval: Duration::from_millis(20),
-                adoption_interval: Duration::from_millis(20),
-                ..EngineConfig::default()
-            },
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         })
     }
 
@@ -573,6 +577,7 @@ impl Harness {
             cfg: plain.cfg.clone(),
             sandbox: Some(sandbox),
             workflow: None,
+            search: plain.search.clone(),
         })
     }
 
@@ -628,6 +633,7 @@ impl Harness {
             cfg: plain.cfg.clone(),
             sandbox: None,
             workflow: None,
+            search: plain.search.clone(),
         })
     }
     /// The dev stack's archive, for tests that read a record back.
@@ -3879,6 +3885,7 @@ fn deps_with_hook(harness: &Harness, hook: Arc<RecordingHook>) -> Arc<daimyo_eng
         cfg: plain.cfg.clone(),
         sandbox: None,
         workflow: Some(hook),
+        search: plain.search.clone(),
     })
 }
 
@@ -4107,6 +4114,7 @@ fn replica_of(
         cfg,
         sandbox: base.sandbox.clone(),
         workflow: base.workflow.clone(),
+        search: base.search.clone(),
     })
 }
 
@@ -5796,6 +5804,7 @@ fn deps_with_runner_image(
         },
         sandbox: None,
         workflow: None,
+        search: plain.search.clone(),
     })
 }
 
@@ -7828,6 +7837,7 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
         cfg: base_deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: base_deps.search.clone(),
     });
     let legacy_admission = Admission::new(legacy_deps.clone());
     let mut pod_req = harness.request(pod_agent, json!({"n": 2}));
@@ -8231,6 +8241,7 @@ async fn revocation_install_race_interleaving_and_teardown_error_stay_fenced() {
             cfg: base_deps.cfg.clone(),
             sandbox: None,
             workflow: None,
+            search: base_deps.search.clone(),
         })
     };
 
@@ -8426,6 +8437,7 @@ async fn revocation_on_legacy_sidecar_stays_revoking_until_push_window_or_teardo
         cfg: base_deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: base_deps.search.clone(),
     });
     let adm = Admission::new(legacy_deps.clone());
     let mut req = harness.request(AGENT, json!({"n": 1}));
@@ -8674,6 +8686,7 @@ async fn revocation_reconciler_one_way_latch_no_pool_deadlock_and_real_fork_impo
         cfg: base_deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: base_deps.search.clone(),
     });
     let adm = Admission::new(deps.clone());
 
@@ -9141,6 +9154,7 @@ async fn many_slow_revoking_workloads_do_not_delay_orphaned_task_adoption() {
         cfg: base_deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: base_deps.search.clone(),
     });
 
     let started = tokio::time::Instant::now();
@@ -9387,6 +9401,7 @@ async fn persist_handle_if_not_revoked_aborts_when_revoked_during_scoped_install
         cfg: base_deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: base_deps.search.clone(),
     });
     let adm = Admission::new(deps.clone());
 

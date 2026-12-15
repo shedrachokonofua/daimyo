@@ -88,6 +88,9 @@ pub struct Config {
     /// Memory store indexing and dreams (§11c.3).
     #[serde(default)]
     pub memory: MemorySection,
+    /// Pluggable search backend (`postgres` default or `delphi`).
+    #[serde(default)]
+    pub search: SearchSection,
     /// Lost-notification backstop shared by the database work loops.
     #[serde(default)]
     pub polling: PollingSection,
@@ -996,6 +999,97 @@ fn default_max_mount_bytes() -> i64 {
 /// The engine's default upkeep interval, in seconds.
 fn default_upkeep_interval_secs() -> u64 {
     EngineConfig::default().memory_upkeep_interval.as_secs()
+}
+
+/// Pluggable search backend selection (`[search]`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct SearchSection {
+    /// `"postgres"` (default) or `"delphi"`.
+    pub backend: daimyo_engine::SearchBackendKind,
+    /// Delphi connection and policy settings (`[search.delphi]`).
+    pub delphi: DelphiSection,
+}
+
+/// Delphi client settings (`[search.delphi]`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct DelphiSection {
+    /// Base URL of the Delphi HTTP service.
+    pub url: Option<String>,
+    /// Path to a projected Kubernetes ServiceAccount JWT (cached 60s).
+    pub token_file: Option<PathBuf>,
+    /// Optional static bearer token (local development / tests).
+    pub token: Option<String>,
+    /// Default `egress_allowed` policy for provisioned collections.
+    pub egress_allowed: bool,
+    /// Org names allowed to enable `egress_allowed: true` even when the global
+    /// default is `false` (e.g. `["personal"]`).
+    pub egress_orgs: Vec<String>,
+    /// Prefix for Delphi collections (`<prefix><org>.memory` / `.recall`).
+    #[serde(default = "default_delphi_collection_prefix")]
+    pub collection_prefix: String,
+    /// Request timeout in milliseconds (default `10000`).
+    #[serde(default = "default_delphi_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for DelphiSection {
+    fn default() -> Self {
+        Self {
+            url: None,
+            token_file: None,
+            token: None,
+            egress_allowed: false,
+            egress_orgs: Vec::new(),
+            collection_prefix: default_delphi_collection_prefix(),
+            timeout_ms: default_delphi_timeout_ms(),
+        }
+    }
+}
+
+fn default_delphi_collection_prefix() -> String {
+    daimyo_engine::DEFAULT_DELPHI_COLLECTION_PREFIX.to_owned()
+}
+
+fn default_delphi_timeout_ms() -> u64 {
+    daimyo_engine::DEFAULT_DELPHI_TIMEOUT_MS
+}
+
+impl SearchSection {
+    /// Resolves TOML settings overlaid with `DAIMYO_SEARCH_*` / `DAIMYO_DELPHI_*`
+    /// environment variables and validates the resulting [`daimyo_engine::SearchConfig`].
+    pub fn resolve_with_env(&self) -> Result<daimyo_engine::SearchConfig, String> {
+        self.resolve_with_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Resolves TOML settings overlaid with a custom env lookup (for tests).
+    pub fn resolve_with_lookup<F>(&self, lookup: F) -> Result<daimyo_engine::SearchConfig, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = daimyo_engine::SearchConfig {
+            backend: self.backend,
+            delphi: daimyo_engine::DelphiConfig {
+                url: self
+                    .delphi
+                    .url
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                token_file: self.delphi.token_file.clone(),
+                token: self.delphi.token.clone(),
+                egress_allowed: self.delphi.egress_allowed,
+                egress_orgs: self.delphi.egress_orgs.clone(),
+                collection_prefix: self.delphi.collection_prefix.clone(),
+                timeout: std::time::Duration::from_millis(self.delphi.timeout_ms),
+            },
+        };
+        cfg.apply_env_lookup(lookup)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
 }
 
 /// Which launcher the config selects.
@@ -2273,5 +2367,128 @@ mod tests {
         assert!(has_rule("snapshot.storage.k8s.io", "volumesnapshots"));
         assert!(has_rule("extensions.agents.x-k8s.io", "sandboxclaims"));
         assert!(has_rule("agents.x-k8s.io", "sandboxes"));
+    }
+
+    #[test]
+    fn search_section_defaults_env_overrides_and_validation() {
+        let default = dev("")
+            .unwrap()
+            .search
+            .resolve_with_lookup(|_| None)
+            .expect("default postgres config validates");
+        assert_eq!(default.backend, daimyo_engine::SearchBackendKind::Postgres);
+
+        // TOML configures delphi; env vars can override individual fields.
+        let toml_delphi = dev("[search]\nbackend = \"delphi\"\n[search.delphi]\n\
+             url = \"http://delphi.delphi.svc.cluster.local:8080\"\n\
+             tokenFile = \"/var/run/secrets/delphi/token\"\n\
+             egressOrgs = [\"personal\"]\n")
+        .unwrap()
+        .search
+        .resolve_with_lookup(|k| match k {
+            "DAIMYO_DELPHI_TIMEOUT_MS" => Some("7500".to_owned()),
+            _ => None,
+        })
+        .expect("toml delphi resolves");
+        assert_eq!(
+            toml_delphi.backend,
+            daimyo_engine::SearchBackendKind::Delphi
+        );
+        assert_eq!(
+            toml_delphi.delphi.url,
+            "http://delphi.delphi.svc.cluster.local:8080"
+        );
+        assert!(toml_delphi.delphi.egress_allowed_for_org("personal"));
+        assert!(!toml_delphi.delphi.egress_allowed_for_org("seven30"));
+        assert_eq!(
+            toml_delphi.delphi.timeout,
+            std::time::Duration::from_millis(7500)
+        );
+
+        // Env selects delphi without URL -> fails fast.
+        let err = dev("")
+            .unwrap()
+            .search
+            .resolve_with_lookup(|k| match k {
+                "DAIMYO_SEARCH_BACKEND" => Some("delphi".to_owned()),
+                _ => None,
+            })
+            .expect_err("delphi without URL must fail");
+        assert!(err.contains("DAIMYO_DELPHI_URL"), "{err}");
+    }
+
+    #[test]
+    fn chart_renders_delphi_search_backend_and_projected_token() {
+        // Default chart uses Postgres and does not mount delphi-token.
+        let default_docs = render_chart(&[]);
+        let default_cfg = rendered_config(&default_docs);
+        assert_eq!(
+            default_cfg.search.backend,
+            daimyo_engine::SearchBackendKind::Postgres
+        );
+        let default_server =
+            &find(&default_docs, "Deployment", "daimyo-server")["spec"]["template"]["spec"];
+        assert!(
+            !default_server["volumes"]
+                .as_sequence()
+                .expect("volumes")
+                .iter()
+                .any(|v| v["name"] == "delphi-token")
+        );
+
+        // Delphi enabled: ConfigMap renders [search.delphi], Deployment mounts projected SA token.
+        let docs = render_chart(&[
+            "--set",
+            "search.backend=delphi",
+            "--set",
+            "search.delphi.url=http://delphi.delphi.svc.cluster.local:8080",
+            "--set",
+            "search.delphi.egressAllowed=false",
+            "--set",
+            "search.delphi.egressOrgs[0]=personal",
+            "--set",
+            "search.delphi.collectionPrefix=daimyo.",
+        ]);
+        let config = rendered_config(&docs);
+        assert_eq!(
+            config.search.backend,
+            daimyo_engine::SearchBackendKind::Delphi
+        );
+        assert_eq!(
+            config.search.delphi.url.as_deref(),
+            Some("http://delphi.delphi.svc.cluster.local:8080")
+        );
+        assert_eq!(
+            config.search.delphi.token_file,
+            Some(PathBuf::from("/var/run/secrets/delphi/token"))
+        );
+        assert!(!config.search.delphi.egress_allowed);
+        assert_eq!(config.search.delphi.egress_orgs, vec!["personal"]);
+
+        let server = &find(&docs, "Deployment", "daimyo-server")["spec"]["template"]["spec"];
+        let vol = server["volumes"]
+            .as_sequence()
+            .expect("volumes")
+            .iter()
+            .find(|v| v["name"] == "delphi-token")
+            .expect("delphi-token projected volume");
+        let sat = &vol["projected"]["sources"][0]["serviceAccountToken"];
+        assert_eq!(sat["audience"], "delphi");
+        assert_eq!(sat["path"], "token");
+
+        let mount = server["containers"][0]["volumeMounts"]
+            .as_sequence()
+            .expect("mounts")
+            .iter()
+            .find(|m| m["name"] == "delphi-token")
+            .expect("delphi-token mount");
+        assert_eq!(mount["mountPath"], "/var/run/secrets/delphi");
+        assert_eq!(mount["readOnly"], true);
+
+        // Missing URL when search.backend=delphi fails helm template.
+        let missing = helm_template(&["--set", "search.backend=delphi"]);
+        assert!(!missing.status.success());
+        let stderr = String::from_utf8_lossy(&missing.stderr);
+        assert!(stderr.contains("search.delphi.url"), "{stderr}");
     }
 }

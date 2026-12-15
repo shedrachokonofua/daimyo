@@ -276,6 +276,30 @@ openbao:
     # -- Key inside the Secret.
     key: token
 
+# -- Search backend for `memory_search`, `recall_search`, and `recall_query`'s
+# `semantic_score()`. Defaults to `postgres` (standalone PostgreSQL FTS +
+# pgvector). Set `backend: delphi` to delegate indexing and hybrid/judged
+# retrieval to a Delphi service authenticated via a projected ServiceAccount
+# token mounted at `/var/run/secrets/delphi/token`.
+search:
+  # -- `postgres` (default) or `delphi`.
+  backend: postgres
+  delphi:
+    # -- Base URL of the Delphi HTTP API (e.g. `http://delphi.delphi.svc.cluster.local:8080`).
+    url: ""
+    # -- Global default `egress_allowed` for provisioned Delphi collections.
+    egressAllowed: false
+    # -- Org names permitted to enable `egress_allowed: true` even when `egressAllowed` is false.
+    egressOrgs: []
+    # -- Collection name prefix (`<prefix><org>.memory` / `<prefix><org>.recall`).
+    collectionPrefix: "daimyo."
+    # -- HTTP request timeout in milliseconds.
+    timeoutMs: 10000
+    # -- Audience of the projected ServiceAccount token mounted at `/var/run/secrets/delphi/token`.
+    tokenAudience: delphi
+    # -- Lifetime of the projected ServiceAccount token in seconds.
+    tokenExpirationSeconds: 3600
+
 # -- Server configuration, rendered verbatim into daimyo.toml (camelCase,
 # exactly the fields of the Rust `Config` struct).
 config:

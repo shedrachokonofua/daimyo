@@ -246,6 +246,14 @@ impl Harness {
             Arc::new(StaticSecrets::new()),
         ));
         cleanup.start_worker(broker.clone(), store.share());
+        let cfg = EngineConfig {
+            replica_id: format!("test-{}", ulid::Ulid::generate()),
+            lease_ttl: Duration::from_secs(30),
+            lease_renew: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(20),
+            ..EngineConfig::default()
+        };
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: None,
@@ -255,15 +263,10 @@ impl Harness {
             metrics: Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(Baseline(Arc::new(Authorizer::new(&[]).expect("baseline")))),
-            cfg: EngineConfig {
-                replica_id: format!("test-{}", ulid::Ulid::generate()),
-                lease_ttl: Duration::from_secs(30),
-                lease_renew: Duration::from_secs(5),
-                poll_interval: Duration::from_millis(20),
-                ..EngineConfig::default()
-            },
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         Self {
             cleanup,
@@ -2507,6 +2510,7 @@ async fn a_sessions_sandboxes_survive_going_cold_and_go_on_close() {
         cfg: plain.cfg.clone(),
         sandbox: Some(cleaner.clone() as Arc<dyn daimyo_engine::SandboxCleaner>),
         workflow: plain.workflow.clone(),
+        search: plain.search.clone(),
     });
     let created = Sessions::new(deps.clone())
         .create(&harness.principal(), &harness.create(None))
@@ -3511,6 +3515,7 @@ async fn a_crashed_engine_is_adopted() {
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let (engine, shutdown) = start(deps);
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -4115,6 +4120,7 @@ async fn a_blocked_turn_ends_awaiting_input_and_the_reply_is_the_next_turn() {
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let sessions = Sessions::new(deps.clone());
     let principal = harness.principal();
@@ -4196,6 +4202,7 @@ async fn a_cold_session_resumes_with_checkpoint_and_history() {
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let row = daimyo_store::orgs::get(&mut conn, ORG)
@@ -4395,6 +4402,7 @@ async fn a_turn_past_its_model_budget_fails() {
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let sessions = Sessions::new(deps.clone());
     let principal = harness.principal();
@@ -4751,6 +4759,7 @@ async fn deps_with_authz(
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     })
 }
 
@@ -5258,6 +5267,7 @@ fn with_cfg(deps: &Arc<EngineDeps>, change: impl FnOnce(&mut EngineConfig)) -> A
         cfg,
         sandbox: deps.sandbox.clone(),
         workflow: deps.workflow.clone(),
+        search: deps.search.clone(),
     })
 }
 
@@ -7330,6 +7340,7 @@ async fn cancelling_a_turn_while_its_grader_runs_cancels_both() {
         },
         sandbox: None,
         workflow: None,
+        search: base.search.clone(),
     });
     let principal = harness.principal();
     let created = Sessions::new(deps.clone())
@@ -7524,6 +7535,7 @@ fn deps_with_metrics(
             cfg,
             sandbox: None,
             workflow: None,
+            search: harness.deps.search.clone(),
         }),
         backend,
     )
@@ -7929,6 +7941,7 @@ async fn forking_a_session_at_a_turn_copies_its_context() {
         cfg: deps0.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let sessions = Sessions::new(deps.clone());
     let created = sessions
@@ -8162,6 +8175,7 @@ async fn launched_s3_prefixes(grant: GrantSpec) -> (SessionId, Vec<String>) {
         cfg: harness.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let created = Sessions::new(deps.clone())
         .create(&harness.principal(), &harness.create(None))
@@ -8273,6 +8287,7 @@ async fn launched_mount_prefixes(
         cfg: harness.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let created = Sessions::new(deps.clone())
         .create(&harness.principal(), &harness.create(None))
@@ -8564,6 +8579,7 @@ async fn gateway_deps(harness: &Harness, gateway: Arc<Gateway>) -> Arc<EngineDep
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     })
 }
 
@@ -8806,6 +8822,7 @@ fn deps_with_backend(harness: &Harness, backend: Arc<dyn Backend>) -> Arc<Engine
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     })
 }
 
@@ -9857,6 +9874,7 @@ async fn rewind_setup_over<B: Backend + 'static>(
         cfg: deps0.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let sessions = Sessions::new(deps.clone());
     let created = sessions
@@ -10728,6 +10746,7 @@ async fn a_forks_first_message_delivers_its_files() {
         cfg: deps0.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let sessions = Sessions::new(deps.clone());
     let created = sessions
@@ -10827,6 +10846,7 @@ async fn background_job_routes_report_list_and_stop() {
         cfg: harness.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let (engine, shutdown) = start(deps);
     // Turn 1 completes against the fake backend; the registration it would
@@ -11051,6 +11071,7 @@ async fn deps_with_model_keys(
         cfg: harness.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     })
 }
 
@@ -11211,6 +11232,7 @@ async fn background_completion_wakes_one_job_turn_once() {
         cfg: harness.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let _sessions = Sessions::new(deps.clone());
     let (engine, shutdown) = start(deps);
@@ -12713,6 +12735,7 @@ async fn background_concurrent_settlement_preserves_admission_and_exact_total() 
         cfg: harness.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     });
     let sessions = Sessions::new(deps.clone());
     let created = sessions

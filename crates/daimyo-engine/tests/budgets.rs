@@ -387,18 +387,20 @@ impl BudgetHarness {
             Arc::new(StaticSecrets::new()),
         ));
         let backend = Arc::new(FakeBackend::new());
+        let cfg = EngineConfig {
+            replica_id: "budget-test-replica".to_owned(),
+            lease_ttl: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(50),
+            ..EngineConfig::default()
+        };
         let deps = Arc::new(EngineDeps {
+            search: daimyo_engine::postgres_search_backend(store.clone(), broker.clone(), &cfg),
             store,
             live: None,
             authz: Arc::new(BaselineAuthz),
             broker,
             backend,
-            cfg: EngineConfig {
-                replica_id: "budget-test-replica".to_owned(),
-                lease_ttl: Duration::from_secs(30),
-                poll_interval: Duration::from_millis(50),
-                ..EngineConfig::default()
-            },
+            cfg,
             metrics: Metrics::new(),
             archive: None,
             workflow: None,
@@ -2544,6 +2546,7 @@ async fn per_turn_install_race_with_revocation_stays_fenced() {
         workflow: None,
         sandbox: None,
         a2a_http: h.deps.a2a_http.clone(),
+        search: h.deps.search.clone(),
     });
     let budgets = Budgets::new(deps.clone());
     let sessions = daimyo_engine::session::Sessions::new(deps.clone());

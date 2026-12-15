@@ -233,6 +233,14 @@ impl Fixture {
             ),
             Arc::new(StaticSecrets::new()),
         ));
+        let engine_cfg = EngineConfig {
+            poll_interval: Duration::from_millis(20),
+            adoption_interval: Duration::from_millis(20),
+            cancel_grace: Duration::from_millis(200),
+            ..EngineConfig::default()
+        };
+        let search =
+            daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &engine_cfg);
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: Some(nats.clone()),
@@ -244,14 +252,10 @@ impl Fixture {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz),
-            cfg: EngineConfig {
-                poll_interval: Duration::from_millis(20),
-                adoption_interval: Duration::from_millis(20),
-                cancel_grace: Duration::from_millis(200),
-                ..EngineConfig::default()
-            },
+            cfg: engine_cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
             .expect("loopback kube");

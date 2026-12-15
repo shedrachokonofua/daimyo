@@ -61,6 +61,7 @@ fn broker_config(config: &Config) -> Result<BrokerConfig, Error> {
 
 /// Starts every selected role and returns when they have all stopped.
 pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) -> Result<(), Error> {
+    let search_cfg = config.search.resolve_with_env().map_err(Error::Usage)?;
     let molecule = molecule_runners(&config)?;
     let work_backstop = config.polling.backstop();
     let store = Store::connect(&config.database.api_url, &config.database.engine_url).await?;
@@ -189,8 +190,22 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             config.memory.upkeep_interval_secs.max(1),
         ),
         workspace_pvc: config.launcher.workspace.to_engine_config(),
+        search: search_cfg.clone(),
         ..EngineConfig::default()
     };
+    let search_backend: Arc<dyn daimyo_engine::SearchBackend> = match search_cfg.backend {
+        daimyo_engine::SearchBackendKind::Postgres => {
+            daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &engine_cfg)
+        }
+        daimyo_engine::SearchBackendKind::Delphi => Arc::new(
+            daimyo_engine::DelphiSearchBackend::new(search_cfg.delphi.clone())
+                .map_err(Error::Usage)?,
+        ),
+    };
+    tracing::info!(
+        backend = search_backend.backend_name(),
+        "configured search backend"
+    );
     // The sandbox service the API routes call (§10): placement from
     // `[sandbox]`, falling back to the launcher's values field by field.
     // Without a cluster the loopback client fails every pod call as 503
@@ -212,6 +227,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         sandbox: Some(sandbox.clone() as Arc<dyn daimyo_engine::SandboxCleaner>),
         // The workflow hook is wired below, once the workflow services exist.
         workflow: None,
+        search: search_backend.clone(),
     });
     // Workflow services (§11): agent steps start tasks through the task engine's
     // admission (the `TaskLauncher` port), and every terminal task transition of
@@ -237,6 +253,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         cfg: engine_cfg,
         sandbox: deps.sandbox.clone(),
         workflow: Some(workflow_hook as Arc<dyn daimyo_engine::TaskTerminal>),
+        search: search_backend,
     });
 
     let mcp_webhooks = config.mcp_webhooks.to_api_config().map_err(Error::Usage)?;
@@ -583,6 +600,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     harness_images: config.harness.harness_images(),
                     instance: config.controller.instance.clone(),
                     object_stores: Some(Arc::new(daimyo_archive::ObjectStores::new(&storage))),
+                    org_cleanup: Some(Arc::new(SearchOrgCleanup(deps.search.clone()))),
                     ..daimyo_config::ControllerConfig::default()
                 };
                 spawn_supervised(
@@ -653,6 +671,25 @@ fn spawn_supervised<F, Fut>(
         daimyo_supervise::supervise_fallible(name, &shutdown, || start(shutdown.clone())).await;
         Ok(())
     });
+}
+
+/// Bridges `Org` CR deletion in the config controller to best-effort external
+/// search collection cleanup (e.g. `DELETE /v1/collections/daimyo.<org>.*`).
+struct SearchOrgCleanup(Arc<dyn daimyo_engine::SearchBackend>);
+
+impl std::fmt::Debug for SearchOrgCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SearchOrgCleanup")
+            .field(&self.0.backend_name())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl daimyo_config::OrgCleanupHook for SearchOrgCleanup {
+    async fn on_org_deleted(&self, org: &str) {
+        self.0.delete_org_collections(org).await;
+    }
 }
 
 /// Every CRD as one YAML document, for `daimyo-server crds`.

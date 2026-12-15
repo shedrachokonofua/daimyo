@@ -11,6 +11,7 @@ use daimyo_types::ids::OrgName;
 use daimyo_types::problem::Problem;
 
 use crate::config::EngineConfig;
+use crate::search::SearchBackend;
 
 /// Where the engine reads an org's Cedar policies from.
 ///
@@ -89,6 +90,9 @@ pub struct EngineDeps {
     /// `Some` when the workflow engine is built. Failures are logged inside
     /// the port, never returned.
     pub workflow: Option<Arc<dyn TaskTerminal>>,
+    /// Pluggable search & indexing backend for `memory_search`,
+    /// `recall_search`, and `recall_query`'s `semantic_score()`.
+    pub search: Arc<dyn SearchBackend>,
 }
 
 impl EngineDeps {

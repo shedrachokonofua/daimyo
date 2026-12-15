@@ -226,6 +226,14 @@ impl Harness {
             Arc::new(StaticSecrets::new()),
         ));
         cleanup.start_worker(broker.clone(), store.share());
+        let cfg = EngineConfig {
+            replica_id: format!("test-{}", ulid::Ulid::generate()),
+            lease_ttl: Duration::from_secs(30),
+            lease_renew: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(20),
+            ..EngineConfig::default()
+        };
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: None,
@@ -235,15 +243,10 @@ impl Harness {
             metrics: Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(Baseline(Arc::new(Authorizer::new(&[]).expect("baseline")))),
-            cfg: EngineConfig {
-                replica_id: format!("test-{}", ulid::Ulid::generate()),
-                lease_ttl: Duration::from_secs(30),
-                lease_renew: Duration::from_secs(5),
-                poll_interval: Duration::from_millis(20),
-                ..EngineConfig::default()
-            },
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         Self {
             cleanup,
@@ -671,6 +674,7 @@ async fn deps_with_authz(
         cfg,
         sandbox: None,
         workflow: None,
+        search: harness.deps.search.clone(),
     })
 }
 

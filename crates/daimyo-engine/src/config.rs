@@ -1,6 +1,217 @@
 //! Timing, caps and defaults the engine runs with (§8.5, §17).
 
+use std::path::PathBuf;
 use std::time::Duration;
+
+/// Which search engine backs `memory_search`, `recall_search`, and
+/// `recall_query`'s `semantic_score()`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchBackendKind {
+    /// Standalone built-in PostgreSQL FTS + pgvector hybrid search (default).
+    #[default]
+    Postgres,
+    /// External Delphi HTTP search & rerank service.
+    Delphi,
+}
+
+impl SearchBackendKind {
+    /// Parses `"postgres"` or `"delphi"` (case-insensitive, trimmed).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "postgres" => Ok(Self::Postgres),
+            "delphi" => Ok(Self::Delphi),
+            other => Err(format!(
+                "invalid DAIMYO_SEARCH_BACKEND {other:?}: expected \"postgres\" or \"delphi\""
+            )),
+        }
+    }
+
+    /// Lowercase canonical backend name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Delphi => "delphi",
+        }
+    }
+}
+
+/// Default collection name prefix in Delphi (`<prefix><org>.memory` / `<prefix><org>.recall`).
+pub const DEFAULT_DELPHI_COLLECTION_PREFIX: &str = "daimyo.";
+
+/// Default HTTP request timeout for Delphi calls (10 seconds).
+pub const DEFAULT_DELPHI_TIMEOUT_MS: u64 = 10_000;
+
+/// Client configuration for the Delphi search backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelphiConfig {
+    /// Base URL of the Delphi HTTP API (e.g. `http://delphi.delphi.svc.cluster.local:8080`).
+    pub url: String,
+    /// Path to a projected Kubernetes ServiceAccount JWT (cached 60s).
+    pub token_file: Option<PathBuf>,
+    /// Optional static bearer token for local development or tests.
+    pub token: Option<String>,
+    /// Global default for `egress_allowed` on provisioned Delphi collections.
+    pub egress_allowed: bool,
+    /// Per-org allowlist permitted to set `egress_allowed: true` even when
+    /// `egress_allowed` is `false` (e.g. `["personal"]`).
+    pub egress_orgs: Vec<String>,
+    /// Collection prefix (default `"daimyo."`).
+    pub collection_prefix: String,
+    /// HTTP request timeout (default 10s).
+    pub timeout: Duration,
+}
+
+impl Default for DelphiConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            token_file: None,
+            token: None,
+            egress_allowed: false,
+            egress_orgs: Vec::new(),
+            collection_prefix: DEFAULT_DELPHI_COLLECTION_PREFIX.to_owned(),
+            timeout: Duration::from_millis(DEFAULT_DELPHI_TIMEOUT_MS),
+        }
+    }
+}
+
+impl DelphiConfig {
+    /// Whether `org`'s Delphi collections should enable external model egress
+    /// (LLM Decision Judge + Router) rather than staying local-only.
+    pub fn egress_allowed_for_org(&self, org: &str) -> bool {
+        self.egress_allowed || self.egress_orgs.iter().any(|allowed| allowed == org)
+    }
+
+    /// Validates that Delphi settings are complete and well-formed.
+    pub fn validate(&self) -> Result<(), String> {
+        let trimmed = self.url.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "search backend is set to \"delphi\" but DAIMYO_DELPHI_URL (or search.delphi.url) is empty"
+                    .to_owned(),
+            );
+        }
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|err| format!("invalid Delphi URL {trimmed:?}: {err}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!(
+                "invalid Delphi URL {trimmed:?}: scheme must be http or https"
+            ));
+        }
+        if self.collection_prefix.trim().is_empty() {
+            return Err("DAIMYO_DELPHI_COLLECTION_PREFIX must not be empty".to_owned());
+        }
+        if self.timeout.is_zero() {
+            return Err("DAIMYO_DELPHI_TIMEOUT_MS must be greater than 0".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Pluggable search backend selection and settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchConfig {
+    /// Selected search backend (`Postgres` by default).
+    pub backend: SearchBackendKind,
+    /// Delphi connection and policy settings (required when `backend == Delphi`).
+    pub delphi: DelphiConfig,
+}
+
+impl SearchConfig {
+    /// Builds a [`SearchConfig`] from process environment variables and validates it.
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Builds a [`SearchConfig`] from a custom key lookup (deterministic in tests).
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut cfg = Self::default();
+        cfg.apply_env_lookup(lookup)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Applies `DAIMYO_SEARCH_*` / `DAIMYO_DELPHI_*` overrides from process environment.
+    pub fn apply_env_overrides(&mut self) -> Result<(), String> {
+        self.apply_env_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Applies `DAIMYO_SEARCH_*` / `DAIMYO_DELPHI_*` overrides from a lookup closure.
+    pub fn apply_env_lookup<F>(&mut self, lookup: F) -> Result<(), String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(raw) = lookup("DAIMYO_SEARCH_BACKEND")
+            && !raw.trim().is_empty()
+        {
+            self.backend = SearchBackendKind::parse(&raw)?;
+        }
+        if let Some(raw) = lookup("DAIMYO_DELPHI_URL") {
+            self.delphi.url = raw.trim().to_owned();
+        }
+        if let Some(raw) = lookup("DAIMYO_DELPHI_TOKEN_FILE") {
+            let trimmed = raw.trim();
+            self.delphi.token_file = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+        }
+        if let Some(raw) = lookup("DAIMYO_DELPHI_TOKEN") {
+            let trimmed = raw.trim();
+            self.delphi.token = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(raw) = lookup("DAIMYO_DELPHI_EGRESS_ALLOWED")
+            && !raw.trim().is_empty()
+        {
+            self.delphi.egress_allowed = parse_env_bool("DAIMYO_DELPHI_EGRESS_ALLOWED", &raw)?;
+        }
+        if let Some(raw) = lookup("DAIMYO_DELPHI_EGRESS_ORGS") {
+            self.delphi.egress_orgs = parse_comma_list(&raw);
+        }
+        if let Some(raw) = lookup("DAIMYO_DELPHI_COLLECTION_PREFIX")
+            && !raw.trim().is_empty()
+        {
+            self.delphi.collection_prefix = raw.trim().to_owned();
+        }
+        if let Some(raw) = lookup("DAIMYO_DELPHI_TIMEOUT_MS")
+            && !raw.trim().is_empty()
+        {
+            let ms: u64 = raw.trim().parse().map_err(|_| {
+                format!("invalid DAIMYO_DELPHI_TIMEOUT_MS {raw:?}: expected a positive integer")
+            })?;
+            if ms == 0 {
+                return Err("DAIMYO_DELPHI_TIMEOUT_MS must be greater than 0".to_owned());
+            }
+            self.delphi.timeout = Duration::from_millis(ms);
+        }
+        Ok(())
+    }
+
+    /// Validates the active search backend configuration.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.backend {
+            SearchBackendKind::Postgres => Ok(()),
+            SearchBackendKind::Delphi => self.delphi.validate(),
+        }
+    }
+}
+
+fn parse_env_bool(name: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!("invalid {name} {other:?}: expected true or false")),
+    }
+}
+
+fn parse_comma_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
 
 /// Output caps of one task (§8.5, §17).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +377,8 @@ pub struct EngineConfig {
     /// release file sets (§8.6). Empty permits any authenticated same-org
     /// `Principal::Service`; workloads and human users are always denied.
     pub file_set_owners: Vec<String>,
+    /// Pluggable search backend selection and settings (`Postgres` by default).
+    pub search: SearchConfig,
 }
 
 impl Default for EngineConfig {
@@ -209,6 +422,7 @@ impl Default for EngineConfig {
             memory_upkeep_interval: Duration::from_secs(5 * 60),
             workspace_pvc: None,
             file_set_owners: Vec::new(),
+            search: SearchConfig::default(),
         }
     }
 }
@@ -261,5 +475,76 @@ mod tests {
     #[test]
     fn default_max_event_bytes_accommodates_molecule_mcp_limit() {
         assert_eq!(super::Caps::default().max_event_bytes, 1024 * 1024);
+    }
+
+    #[test]
+    fn search_config_defaults_to_postgres_and_validates_delphi() {
+        let default = super::SearchConfig::from_lookup(|_| None).expect("defaults valid");
+        assert_eq!(default.backend, super::SearchBackendKind::Postgres);
+        assert_eq!(default.delphi.collection_prefix, "daimyo.");
+        assert_eq!(default.delphi.timeout, std::time::Duration::from_secs(10));
+        assert!(!default.delphi.egress_allowed);
+        assert!(default.delphi.egress_orgs.is_empty());
+
+        // Delphi without URL fails fast with a clear error.
+        let missing_url = super::SearchConfig::from_lookup(|k| match k {
+            "DAIMYO_SEARCH_BACKEND" => Some("delphi".to_owned()),
+            _ => None,
+        })
+        .expect_err("delphi without URL must fail");
+        assert!(
+            missing_url.contains("DAIMYO_DELPHI_URL"),
+            "unexpected error: {missing_url}"
+        );
+
+        // Unknown backend fails cleanly.
+        let bad_backend = super::SearchConfig::from_lookup(|k| match k {
+            "DAIMYO_SEARCH_BACKEND" => Some("elasticsearch".to_owned()),
+            _ => None,
+        })
+        .expect_err("unknown backend must fail");
+        assert!(bad_backend.contains("DAIMYO_SEARCH_BACKEND"));
+
+        // Full Delphi configuration parses all env vars and per-org egress allowlist.
+        let delphi = super::SearchConfig::from_lookup(|k| match k {
+            "DAIMYO_SEARCH_BACKEND" => Some("delphi".to_owned()),
+            "DAIMYO_DELPHI_URL" => Some("http://delphi.delphi.svc.cluster.local:8080".to_owned()),
+            "DAIMYO_DELPHI_TOKEN_FILE" => Some("/var/run/secrets/delphi/token".to_owned()),
+            "DAIMYO_DELPHI_EGRESS_ALLOWED" => Some("false".to_owned()),
+            "DAIMYO_DELPHI_EGRESS_ORGS" => Some("personal, lab ".to_owned()),
+            "DAIMYO_DELPHI_COLLECTION_PREFIX" => Some("custom.".to_owned()),
+            "DAIMYO_DELPHI_TIMEOUT_MS" => Some("4500".to_owned()),
+            _ => None,
+        })
+        .expect("full delphi config parses");
+        assert_eq!(delphi.backend, super::SearchBackendKind::Delphi);
+        assert_eq!(
+            delphi.delphi.url,
+            "http://delphi.delphi.svc.cluster.local:8080"
+        );
+        assert_eq!(
+            delphi.delphi.token_file,
+            Some(std::path::PathBuf::from("/var/run/secrets/delphi/token"))
+        );
+        assert!(!delphi.delphi.egress_allowed);
+        assert!(delphi.delphi.egress_allowed_for_org("personal"));
+        assert!(delphi.delphi.egress_allowed_for_org("lab"));
+        assert!(!delphi.delphi.egress_allowed_for_org("seven30"));
+        assert_eq!(delphi.delphi.collection_prefix, "custom.");
+        assert_eq!(
+            delphi.delphi.timeout,
+            std::time::Duration::from_millis(4500)
+        );
+
+        // Zero timeout fails.
+        assert!(
+            super::SearchConfig::from_lookup(|k| match k {
+                "DAIMYO_SEARCH_BACKEND" => Some("delphi".to_owned()),
+                "DAIMYO_DELPHI_URL" => Some("http://delphi:8080".to_owned()),
+                "DAIMYO_DELPHI_TIMEOUT_MS" => Some("0".to_owned()),
+                _ => None,
+            })
+            .is_err()
+        );
     }
 }

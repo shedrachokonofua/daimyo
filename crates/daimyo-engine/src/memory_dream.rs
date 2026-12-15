@@ -2559,6 +2559,7 @@ fn engine_arc(deps: &EngineDeps) -> std::sync::Arc<EngineDeps> {
         cfg: deps.cfg.clone(),
         sandbox: deps.sandbox.clone(),
         workflow: deps.workflow.clone(),
+        search: deps.search.clone(),
     })
 }
 

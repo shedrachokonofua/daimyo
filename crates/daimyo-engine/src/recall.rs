@@ -277,7 +277,7 @@ pub async fn round(deps: &EngineDeps, batch: i64, budget: std::time::Duration) -
             break embedder_up;
         }
     };
-    let healed = if embedder_up {
+    let healed = if embedder_up && deps.search.uses_local_embeddings() {
         embed_pending(deps, batch).await
     } else {
         0
@@ -368,6 +368,62 @@ async fn index_pass(deps: &EngineDeps, limit: i64) -> Pass {
         .await;
         let calls = extract_tool_calls(&events_jsonl);
         turn_tools.push((turn_seq, calls));
+    }
+
+    if !deps.search.uses_local_embeddings() {
+        for (turn, (turn_seq, calls)) in owed.iter().zip(turn_tools) {
+            let full_text =
+                turn_text_with_tools(&turn.owner, &turn.input, turn.result.as_ref(), &calls);
+            let (kind, conversation) = match &turn.session_id {
+                Some(session) => ("session".to_owned(), session.clone()),
+                None => ("task".to_owned(), turn.task_id.clone()),
+            };
+            let turn_doc = crate::search::RecallTurnDoc {
+                org: turn.org_id.clone(),
+                owner: turn.owner.clone(),
+                agent: turn.agent.clone(),
+                kind,
+                task_id: turn.task_id.clone(),
+                conversation,
+                turn_seq,
+                at: turn.ended_at,
+                text: full_text.clone(),
+            };
+            if let Err(err) = deps
+                .search
+                .index_recall_turns(&turn.org_id, vec![turn_doc])
+                .await
+            {
+                warn!(
+                    error = ?err.detail,
+                    task = %turn.task_id,
+                    backend = deps.search.backend_name(),
+                    "a turn was not indexed in external search backend; the next round retries"
+                );
+                continue;
+            }
+            let text_chunks = chunk(&full_text);
+            let written = async {
+                let mut tx = deps.store.engine_tx().await?;
+                let recorded =
+                    rows::index_turn_without_embeddings(&mut tx, turn, text_chunks).await?;
+                if recorded && !calls.is_empty() {
+                    rows::insert_tool_calls(&mut tx, turn, turn_seq, &calls).await?;
+                }
+                rows::dequeue(&mut tx, std::slice::from_ref(&turn.task_id)).await?;
+                tx.commit().await?;
+                Ok::<bool, daimyo_store::StoreError>(recorded)
+            }
+            .await;
+            match written {
+                Ok(true) => pass.indexed += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(error = %err, task = %turn.task_id, "a turn's recall ledger was not written; the next round retries");
+                }
+            }
+        }
+        return pass;
     }
 
     let mut embedded: Vec<Vec<rows::TurnChunk>> = Vec::with_capacity(owed.len());
@@ -628,9 +684,6 @@ fn turn_text_with_tools(
     }
 }
 
-/// How many passages each pass hands the reranker when one is configured.
-const RERANK_PER_PASS: i64 = 15;
-
 /// Searches the caller's own past conversations (§11c.3).
 pub async fn search(
     deps: &EngineDeps,
@@ -656,68 +709,70 @@ pub async fn search(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let limit = query.limit.clamp(1, MAX_HITS);
-    let rerank_model = deps.cfg.memory_rerank_model.as_deref();
-    let per_pass = match rerank_model {
-        Some(_) => RERANK_PER_PASS.max(limit),
-        None => limit.saturating_mul(2).max(10),
-    };
-    let scope = rows::Scope {
-        org_id: org.as_str(),
-        owner: &owner,
-        agents: agents.as_deref(),
-        since: query.since,
-        until: query.until,
-    };
-    let filters = rows::SearchFilters {
-        conversation: conversation.as_deref(),
-        tool,
-    };
-    let asked = match &deps.cfg.memory_embedding_query_prefix {
-        Some(prefix) => format!("{prefix}{text}"),
-        None => text.to_owned(),
-    };
-    let embedding = embed_texts(deps, &[asked])
-        .await
-        .into_iter()
-        .next()
-        .filter(|vector| !vector.is_empty());
-    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    let lexical = rows::search_lexical_filtered(&mut tx, &scope, &filters, text, per_pass)
-        .await
-        .map_err(unavailable)?;
-    let vector = match &embedding {
-        Some(embedding) => {
-            rows::search_vector_filtered(&mut tx, &scope, &filters, embedding, per_pass)
+    let limit = query.limit.clamp(1, MAX_HITS) as usize;
+    let allowed_task_ids = if let Some(tool_name) = tool
+        && !deps.search.uses_local_embeddings()
+    {
+        let scope = rows::Scope {
+            org_id: org.as_str(),
+            owner: &owner,
+            agents: agents.as_deref(),
+            since: query.since,
+            until: query.until,
+        };
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let task_ids =
+            rows::task_ids_for_tool(&mut tx, &scope, conversation.as_deref(), tool_name, 1000)
                 .await
-                .map_err(unavailable)?
+                .map_err(unavailable)?;
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
         }
-        None => Vec::new(),
+        Some(task_ids)
+    } else {
+        None
     };
-    let fused = fuse(lexical, vector);
-    let ordered = match rerank_model {
-        Some(model) => {
-            drop(tx);
-            rerank(deps, model, text, fused).await
-        }
-        None => {
-            drop(tx);
-            fused
-        }
-    };
-    let mut hits: Vec<RecallHit> = ordered.into_iter().take(limit as usize).collect();
+
+    let outcome = deps
+        .search
+        .search_recall(crate::search::RecallSearchRequest {
+            org: org.as_str().to_owned(),
+            owner,
+            agents,
+            kind: None,
+            conversation,
+            tool: tool.map(str::to_owned),
+            allowed_task_ids,
+            since: query.since,
+            until: query.until,
+            query: text.to_owned(),
+            limit,
+        })
+        .await?;
+    let mut hits = outcome.hits;
     if !hits.is_empty() {
-        let task_ids: Vec<String> = hits.iter().map(|hit| hit.task.clone()).collect();
-        let seqs = match deps.store.engine_tx().await {
-            Ok(mut tx) => rows::turn_seqs_for_tasks(&mut tx, org.as_str(), &task_ids)
-                .await
-                .unwrap_or_default(),
-            Err(_) => HashMap::new(),
+        let missing_turn_tasks: Vec<String> = hits
+            .iter()
+            .filter(|hit| hit.turn.is_none())
+            .map(|hit| hit.task.clone())
+            .collect();
+        let seqs = if missing_turn_tasks.is_empty() {
+            HashMap::new()
+        } else {
+            match deps.store.engine_tx().await {
+                Ok(mut tx) => rows::turn_seqs_for_tasks(&mut tx, org.as_str(), &missing_turn_tasks)
+                    .await
+                    .unwrap_or_default(),
+                Err(_) => HashMap::new(),
+            }
         };
         for hit in &mut hits {
-            hit.turn = seqs.get(&hit.task).copied();
+            if hit.turn.is_none() {
+                hit.turn = seqs.get(&hit.task).copied();
+            }
             hit.reference = format_ref(&hit.conversation, hit.turn);
-            hit.text = fence_chunk_tool_lines(&hit.agent, &hit.text);
+            let scrubbed = scrub_secrets(&hit.text);
+            hit.text = fence_chunk_tool_lines(&hit.agent, &scrubbed);
         }
     }
     Ok(hits)
@@ -1030,14 +1085,29 @@ pub async fn query(
     let plan = plan_query(&req.sql).map_err(map_sql_err)?;
     let (org, owner, agents) = authorize_scope(deps, principal).await?;
 
-    let embeddings = if plan.semantic_queries.is_empty() {
-        Vec::new()
+    let compiled = if plan.semantic_queries.is_empty() {
+        plan.finalize(&[], MAX_QUERY_ROWS).map_err(map_sql_err)?
+    } else if deps.search.uses_local_embeddings() {
+        let embeddings = embed_texts(deps, &plan.semantic_queries).await;
+        plan.finalize(&embeddings, MAX_QUERY_ROWS)
+            .map_err(map_sql_err)?
     } else {
-        embed_texts(deps, &plan.semantic_queries).await
+        let futs = plan.semantic_queries.iter().map(|q| {
+            deps.search
+                .score_recall_tasks(crate::search::RecallTaskScoreRequest {
+                    org: org.as_str().to_owned(),
+                    owner: owner.clone(),
+                    agents: agents.clone(),
+                    since: req.since,
+                    until: req.until,
+                    query: q.clone(),
+                    limit: 100,
+                })
+        });
+        let task_scores = futures::future::try_join_all(futs).await?;
+        plan.finalize_with_task_scores(&task_scores, MAX_QUERY_ROWS)
+            .map_err(map_sql_err)?
     };
-    let compiled = plan
-        .finalize(&embeddings, MAX_QUERY_ROWS)
-        .map_err(map_sql_err)?;
 
     let scope = rows::Scope {
         org_id: org.as_str(),
@@ -1145,47 +1215,6 @@ fn render_fenced_transcript_turn(agent: &str, rendered: &str) -> String {
     out
 }
 
-/// Orders `hits` by how well each answers `query`, as the cross-encoder
-/// `model` scores it at the gateway.
-async fn rerank(
-    deps: &EngineDeps,
-    model: &str,
-    query: &str,
-    mut hits: Vec<RecallHit>,
-) -> Vec<RecallHit> {
-    if hits.len() < 2 {
-        return hits;
-    }
-    let passages: Vec<String> = hits
-        .iter_mut()
-        .map(|hit| std::mem::take(&mut hit.text))
-        .collect();
-    let scored = deps.broker.rerank(model, query, &passages).await;
-    for (hit, passage) in hits.iter_mut().zip(passages) {
-        hit.text = passage;
-    }
-    match scored {
-        Ok(scores) if scores.len() == hits.len() => {
-            for (hit, score) in hits.iter_mut().zip(scores) {
-                hit.score = score;
-            }
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.at.cmp(&a.at)));
-        }
-        Ok(scores) => {
-            warn!(
-                model,
-                passages = hits.len(),
-                scores = scores.len(),
-                "the reranker answered the wrong number of scores; recall keeps the fused order"
-            );
-        }
-        Err(err) => {
-            warn!(error = %err, model, "the reranker was not reached; recall keeps the fused order");
-        }
-    }
-    hits
-}
-
 /// The fewest characters a forget's `containing` may have.
 const MIN_FORGET_CHARS: usize = 3;
 
@@ -1224,6 +1253,29 @@ pub async fn forget(
     }
     let org = principal.org().clone();
     let owner = principal.sub();
+    if !deps.search.uses_local_embeddings() {
+        let external_ids: Vec<String> = {
+            let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+            rows::list_forget_turns(
+                &mut tx,
+                org.as_str(),
+                &owner,
+                conversation,
+                containing,
+                everything,
+            )
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|(task_id, turn_seq)| format!("turn:{task_id}:{turn_seq}"))
+            .collect()
+        };
+        if !external_ids.is_empty() {
+            deps.search
+                .delete_recall_turns(org.as_str(), external_ids)
+                .await?;
+        }
+    }
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     let forgotten = rows::forget(
         &mut tx,
@@ -1291,7 +1343,7 @@ pub(crate) fn normalize_conversation_id(raw: &str) -> String {
     without_turn.trim().to_owned()
 }
 
-fn format_ref(conversation: &str, turn: Option<i32>) -> String {
+pub(crate) fn format_ref(conversation: &str, turn: Option<i32>) -> String {
     match turn {
         Some(n) => format!("conv:{conversation}#t{n}"),
         None => format!("conv:{conversation}"),
@@ -1396,7 +1448,7 @@ fn mounts(spec: &Value) -> Vec<String> {
 }
 
 /// Fuses the two passes by reciprocal rank.
-fn fuse(lexical: Vec<rows::Hit>, vector: Vec<rows::Hit>) -> Vec<RecallHit> {
+pub(crate) fn fuse(lexical: Vec<rows::Hit>, vector: Vec<rows::Hit>) -> Vec<RecallHit> {
     let mut fused: Vec<RecallHit> = Vec::new();
     for pass in [lexical, vector] {
         for (rank, hit) in pass.into_iter().enumerate() {

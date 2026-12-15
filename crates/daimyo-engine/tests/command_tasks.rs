@@ -280,11 +280,12 @@ impl CommandHarness {
             store: store.clone(),
             live: None,
             backend,
-            broker,
+            broker: broker.clone(),
             archive: None,
             metrics: Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz),
+            search: daimyo_engine::postgres_search_backend(store.clone(), broker, &cfg),
             cfg,
             sandbox: None,
             workflow: None,
@@ -881,6 +882,7 @@ async fn command_task_persists_result_before_pod_teardown() {
         cfg: h.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: h.deps.search.clone(),
     });
     let admission = Admission::new(Arc::clone(&deps));
     let principal = h.principal();
@@ -941,6 +943,7 @@ async fn command_task_keeps_pod_alive_when_terminal_persist_fails() {
         cfg: h.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: h.deps.search.clone(),
     });
     let admission = Admission::new(Arc::clone(&deps));
     let principal = h.principal();
@@ -1111,6 +1114,7 @@ async fn command_task_missing_project_and_project_authz_denied() {
         cfg: h.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: h.deps.search.clone(),
     });
     let forbid_admission = Admission::new(forbid_deps);
     let err = forbid_admission
@@ -1419,6 +1423,7 @@ async fn command_task_launch_recheck_enforces_cedar_and_pre_start_cancel() {
         cfg: h1.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: h1.deps.search.clone(),
     });
     let admission1 = Admission::new(Arc::clone(&deps1));
     let principal = h1.principal();
@@ -1509,6 +1514,7 @@ async fn command_task_launch_recheck_enforces_cedar_and_pre_start_cancel() {
         cfg: h2.deps.cfg.clone(),
         sandbox: None,
         workflow: None,
+        search: h2.deps.search.clone(),
     });
     let admission2 = Admission::new(Arc::clone(&deps2));
 

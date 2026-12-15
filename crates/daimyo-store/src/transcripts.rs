@@ -208,6 +208,63 @@ pub async fn index_turn(
     Ok(true)
 }
 
+/// Records one turn in the recall ledger and writes its text-only chunks with
+/// `embedding = NULL` and `embedded = true`.
+///
+/// Used when an external search backend (such as Delphi) owns semantic
+/// indexing: Postgres keeps the scrubbed turn text for `recall_query` virtual
+/// tables (`turns`, `fts()`, `fuzzy()`, `snippet()`, `ILIKE`) without calling a
+/// local embedder or storing pgvector embeddings, and `embedded = true` keeps
+/// `list_unembedded` from retrying local embeddings.
+pub async fn index_turn_without_embeddings(
+    conn: &mut PgConnection,
+    turn: &UnindexedTurn,
+    chunks: Vec<String>,
+) -> Result<bool> {
+    let recorded = sqlx::query(
+        r#"
+        INSERT INTO transcript_turns (org_id, task_id, chunks, embedded)
+        VALUES ($1, $2, $3, true)
+        ON CONFLICT (task_id) DO NOTHING
+        "#,
+    )
+    .bind(&turn.org_id)
+    .bind(&turn.task_id)
+    .bind(chunks.len() as i32)
+    .execute(&mut *conn)
+    .await?;
+    if recorded.rows_affected() == 0 {
+        return Ok(false);
+    }
+    let (kind, conversation) = match &turn.session_id {
+        Some(session) => ("session", session.as_str()),
+        None => ("task", turn.task_id.as_str()),
+    };
+    for (index, content) in chunks.into_iter().enumerate() {
+        sqlx::query(
+            r#"
+            INSERT INTO transcript_chunks
+                (org_id, project, agent, owner, kind, conversation, task_id, at, chunk,
+                 content, embedding)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL)
+            "#,
+        )
+        .bind(&turn.org_id)
+        .bind(&turn.project)
+        .bind(&turn.agent)
+        .bind(&turn.owner)
+        .bind(kind)
+        .bind(conversation)
+        .bind(&turn.task_id)
+        .bind(turn.ended_at)
+        .bind(index as i32)
+        .bind(content)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(true)
+}
+
 /// A turn that was indexed without vectors, with its chunks' texts in order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnembeddedTurn {
@@ -562,6 +619,103 @@ pub async fn forget(
         passages: removed.rows_affected(),
         turns: skipped.rows_affected(),
     })
+}
+
+/// Lists `(task_id, turn_seq)` pairs for indexed recall turns matching a
+/// [`forget`] request, so an external search backend (such as Delphi) can
+/// delete the corresponding turn records (`turn:<task_id>:<turn_seq>`).
+pub async fn list_forget_turns(
+    conn: &mut PgConnection,
+    org_id: &str,
+    owner: &str,
+    conversation: Option<&str>,
+    containing: Option<&str>,
+    everything: bool,
+) -> Result<Vec<(String, i32)>> {
+    if conversation.is_none() && containing.is_none() && !everything {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        r#"
+        SELECT DISTINCT t.id AS task_id,
+               (SELECT COUNT(*)::int FROM tasks t2
+                WHERE t2.org_id = t.org_id
+                  AND COALESCE(t2.session_id, t2.id) = COALESCE(t.session_id, t.id)
+                  AND t2.ended_at IS NOT NULL
+                  AND (t2.created_at, t2.id) <= (t.created_at, t.id)) AS turn_seq
+        FROM tasks t
+        LEFT JOIN sessions s ON s.id = t.session_id
+        JOIN transcript_turns tt ON tt.task_id = t.id AND tt.chunks > 0
+        WHERE t.org_id = $1
+          AND t.ended_at IS NOT NULL
+          AND COALESCE(s.owner, t.trigger->>'by') = $2
+          AND ($3::text IS NULL OR COALESCE(t.session_id, t.id) = $3)
+          AND ($4::text IS NULL OR EXISTS (
+              SELECT 1 FROM transcript_chunks c
+              WHERE c.org_id = $1
+                AND c.owner = $2
+                AND c.task_id = t.id
+                AND position(lower($4) in lower(c.content)) > 0
+          ))
+        ORDER BY t.id
+        "#,
+    )
+    .bind(org_id)
+    .bind(owner)
+    .bind(conversation)
+    .bind(containing)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let task_id: String = row.try_get("task_id")?;
+            let turn_seq: i32 = row.try_get("turn_seq")?;
+            Ok((task_id, turn_seq.max(1)))
+        })
+        .collect()
+}
+
+/// Lists up to `limit` most-recent task IDs within `scope` that invoked `tool`
+/// (exact name or `<server>__<tool>` suffix), optionally narrowed to one
+/// `conversation`. Used to push tool filtering down to external search backends.
+pub async fn task_ids_for_tool(
+    conn: &mut PgConnection,
+    scope: &Scope<'_>,
+    conversation: Option<&str>,
+    tool: &str,
+    limit: i64,
+) -> Result<Vec<String>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT task_id
+        FROM (
+            SELECT tc.task_id, MAX(tc.at) AS latest_at
+            FROM transcript_tool_calls tc
+            WHERE tc.org_id = $1 AND tc.owner = $2
+              AND ($3::text[] IS NULL OR tc.agent = ANY($3))
+              AND ($4::timestamptz IS NULL OR tc.at >= $4)
+              AND ($5::timestamptz IS NULL OR tc.at < $5)
+              AND ($6::text IS NULL OR tc.conversation = $6)
+              AND (tc.tool_name = $7 OR tc.tool_name LIKE '%__' || $7)
+            GROUP BY tc.task_id
+        ) matched
+        ORDER BY matched.latest_at DESC, matched.task_id DESC
+        LIMIT $8
+        "#,
+    )
+    .bind(scope.org_id)
+    .bind(scope.owner)
+    .bind(scope.agents)
+    .bind(scope.since)
+    .bind(scope.until)
+    .bind(conversation)
+    .bind(tool)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| Ok(row.try_get::<String, _>("task_id")?))
+        .collect()
 }
 
 /// One structured tool call extracted from a finished turn, already scrubbed.
@@ -1247,6 +1401,10 @@ pub enum RecallSqlParam {
     Bool(bool),
     /// Bound as `real[]` (cast to `::vector` by the compiled query).
     VecF32(Vec<f32>),
+    /// Bound as `text[]` (for external semantic score `unnest()` CTEs).
+    VecText(Vec<String>),
+    /// Bound as `double precision[]` (for external semantic score `unnest()` CTEs).
+    VecF64(Vec<f64>),
 }
 
 /// Raw decoded columns and rows returned by [`execute_recall_sql`].
@@ -1303,6 +1461,8 @@ pub async fn execute_recall_sql(
             RecallSqlParam::Float64(v) => q.bind(*v),
             RecallSqlParam::Bool(v) => q.bind(*v),
             RecallSqlParam::VecF32(v) => q.bind(v.as_slice()),
+            RecallSqlParam::VecText(v) => q.bind(v.as_slice()),
+            RecallSqlParam::VecF64(v) => q.bind(v.as_slice()),
         };
     }
 

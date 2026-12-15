@@ -158,6 +158,12 @@ impl Harness {
         ));
         cleanup.start_worker(broker.clone(), store.share());
         let authorizer = Arc::new(daimyo_authz::Authorizer::new(&[]).expect("baseline loads"));
+        let cfg = EngineConfig {
+            replica_id: format!("canary-{}", ulid::Ulid::generate()),
+            poll_interval: Duration::from_millis(20),
+            ..EngineConfig::default()
+        };
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: None,
@@ -167,13 +173,10 @@ impl Harness {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz(authorizer)),
-            cfg: EngineConfig {
-                replica_id: format!("canary-{}", ulid::Ulid::generate()),
-                poll_interval: Duration::from_millis(20),
-                ..EngineConfig::default()
-            },
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         Self {
             _cleanup: cleanup,

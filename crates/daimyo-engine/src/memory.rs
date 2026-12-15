@@ -226,23 +226,17 @@ pub struct SearchHit {
 /// The reciprocal rank fusion constant: a rank's weight is `1 / (K + rank)`.
 const RRF_K: f64 = 60.0;
 
-/// How many chunks each pass hands the reranker when one is configured: as
-/// recall does, for the same reason. On one person's 84 chunks, fifteen from
-/// each pass put the right document first for 84% of 168 questions and in
-/// the first two for 98%; thirty from each, 84% and 99%.
-const RERANK_PER_PASS: i64 = 15;
-
 /// One chunk a search found, before the hits are gathered by document.
 #[derive(Clone, Debug, PartialEq)]
-struct Candidate {
-    path: String,
-    chunk: i32,
-    version: i64,
-    score: f64,
-    snippet: String,
-    content: String,
-    text: bool,
-    vector: bool,
+pub(crate) struct Candidate {
+    pub(crate) path: String,
+    pub(crate) chunk: i32,
+    pub(crate) version: i64,
+    pub(crate) score: f64,
+    pub(crate) snippet: String,
+    pub(crate) content: String,
+    pub(crate) text: bool,
+    pub(crate) vector: bool,
 }
 
 /// Creates a store (§11c.3).
@@ -515,6 +509,18 @@ pub async fn delete_store(
     )
     .await?;
     let (bucket, objects) = object_store(deps, &org).await?;
+    let external_keys = if !deps.search.uses_local_embeddings() {
+        let mut tx = deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|err| *unavailable(err))?;
+        rows::list_store_doc_keys(&mut tx, org.as_str(), &name)
+            .await
+            .map_err(|err| *unavailable(err))?
+    } else {
+        Vec::new()
+    };
     delete_prefix(&objects, &memory::version_prefix(&name)).await;
     delete_prefix(&objects, &format!("memory/{name}/")).await;
     let mut tx = deps
@@ -536,6 +542,23 @@ pub async fn delete_store(
     )
     .await?;
     tx.commit().await.map_err(|err| *unavailable(err))?;
+    for (namespace, path, current_version) in external_keys {
+        let key = crate::search::MemoryDocKey {
+            org: org.as_str().to_owned(),
+            store: name.clone(),
+            namespace,
+            path,
+            version: current_version.saturating_add(1),
+        };
+        if let Err(err) = deps.search.delete_memory_doc(key).await {
+            tracing::warn!(
+                org = %org,
+                store = %name,
+                error = ?err.detail,
+                "best-effort external search delete failed during store deletion"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1175,65 +1198,22 @@ pub async fn search(
         Some(prefix) => memory::validate_prefix(prefix).map_err(|err| invalid(err.to_string()))?,
         None => String::new(),
     };
-    let limit = query.limit.clamp(1, 50);
-    let rerank_model = deps.cfg.memory_rerank_model.as_deref();
-    // Without a reranker each pass returns twice the asked-for hits, so
-    // fusion has room to reorder without losing a document that only one
-    // pass found. A reranker reads more than that: it is what orders them.
-    let per_pass = match rerank_model {
-        Some(_) => RERANK_PER_PASS.max(limit),
-        None => limit.saturating_mul(2).max(10),
-    };
+    let limit = query.limit.clamp(1, 50) as usize;
     let started = std::time::Instant::now();
-    let mut tx = deps
-        .store
-        .engine_tx()
-        .await
-        .map_err(|err| *unavailable(err))?;
-    let lexical = rows::search_lexical(
-        &mut tx,
-        org.as_str(),
-        &row.name,
-        &namespace,
-        &prefix,
-        text,
-        per_pass,
-    )
-    .await
-    .map_err(|err| *unavailable(err))?;
-    // An embedding model trained with an instruction on the question's side
-    // is given it; the chunks were embedded bare.
-    let asked = match &deps.cfg.memory_embedding_query_prefix {
-        Some(instruction) => format!("{instruction}{text}"),
-        None => text.to_owned(),
-    };
-    let embedding = embed(deps, &[asked])
-        .await
-        .into_iter()
-        .next()
-        .filter(|vector| !vector.is_empty());
-    let vector = match embedding {
-        Some(vector) => rows::search_vector(
-            &mut tx,
-            org.as_str(),
-            &row.name,
-            &namespace,
-            &prefix,
-            per_pass,
-            vector,
-        )
-        .await
-        .map_err(|err| *unavailable(err))?,
-        None => Vec::new(),
-    };
-    drop(tx);
-    let mut candidates = fuse(lexical, vector);
-    if let Some(model) = rerank_model {
-        rerank(deps, model, text, &mut candidates).await;
-    }
+    let outcome = deps
+        .search
+        .search_memory(crate::search::MemorySearchRequest {
+            org: org.as_str().to_owned(),
+            store: row.name,
+            namespace,
+            path_prefix: prefix,
+            query: text.to_owned(),
+            limit,
+        })
+        .await?;
     deps.metrics
         .observe_memory_search(org.as_str(), started.elapsed().as_secs_f64());
-    Ok(documents(candidates, limit as usize))
+    Ok(outcome.hits)
 }
 
 /// Fuses the two passes' chunks by reciprocal rank fusion (§11c.3), best
@@ -1242,7 +1222,7 @@ pub async fn search(
 /// A chunk both passes found outranks one either found alone at the same
 /// ranks, and keeps the snippet of the full-text pass, which is the one that
 /// highlights the matched words.
-fn fuse(lexical: Vec<rows::LexicalHit>, vector: Vec<rows::VectorHit>) -> Vec<Candidate> {
+pub(crate) fn fuse(lexical: Vec<rows::LexicalHit>, vector: Vec<rows::VectorHit>) -> Vec<Candidate> {
     let mut fused: Vec<Candidate> = Vec::with_capacity(lexical.len() + vector.len());
     for (rank, hit) in lexical.into_iter().enumerate() {
         fused.push(Candidate {
@@ -1288,45 +1268,6 @@ fn fuse(lexical: Vec<rows::LexicalHit>, vector: Vec<rows::VectorHit>) -> Vec<Can
     fused
 }
 
-/// Orders `candidates` by how well each chunk answers `query`, as the
-/// cross-encoder `model` scores it at the gateway; a chunk's score becomes
-/// that relevance. A reranker that cannot be reached, or that does not score
-/// every chunk, leaves the fused order and its scores: the search still
-/// answers.
-async fn rerank(deps: &EngineDeps, model: &str, query: &str, candidates: &mut [Candidate]) {
-    if candidates.len() < 2 {
-        return;
-    }
-    let passages: Vec<String> = candidates
-        .iter_mut()
-        .map(|candidate| std::mem::take(&mut candidate.content))
-        .collect();
-    match deps.broker.rerank(model, query, &passages).await {
-        Ok(scores) if scores.len() == candidates.len() => {
-            for (candidate, score) in candidates.iter_mut().zip(scores) {
-                candidate.score = score;
-            }
-            candidates.sort_by(|a, b| {
-                b.score
-                    .total_cmp(&a.score)
-                    .then_with(|| a.path.cmp(&b.path))
-                    .then(a.chunk.cmp(&b.chunk))
-            });
-        }
-        Ok(scores) => {
-            tracing::warn!(
-                model,
-                chunks = candidates.len(),
-                scores = scores.len(),
-                "the reranker answered the wrong number of scores; memory search keeps the fused order"
-            );
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, model, "the reranker was not reached; memory search keeps the fused order");
-        }
-    }
-}
-
 /// Gathers ranked chunks into hits, one a document, at most `limit`.
 ///
 /// A document stands where its best chunk stands, with that chunk's score
@@ -1335,7 +1276,7 @@ async fn rerank(deps: &EngineDeps, model: &str, query: &str, candidates: &mut [C
 /// long document with many middling chunks ahead of a short one with the
 /// chunk that answers: of 168 questions about one person's 11 documents the
 /// right document came first for 61%, and for 77% placed by best chunk.
-fn documents(candidates: Vec<Candidate>, limit: usize) -> Vec<SearchHit> {
+pub(crate) fn documents(candidates: Vec<Candidate>, limit: usize) -> Vec<SearchHit> {
     let mut hits: Vec<SearchHit> = Vec::new();
     for candidate in candidates {
         let found = match (candidate.text, candidate.vector) {
@@ -1361,36 +1302,6 @@ fn documents(candidates: Vec<Candidate>, limit: usize) -> Vec<SearchHit> {
     }
     hits.truncate(limit);
     hits
-}
-
-/// Embeds `texts` through the model gateway (§11c.3).
-///
-/// An empty list is what a search falls back to when the gateway has no
-/// embedding model or refuses the call: full text still ranks, and the indexer
-/// records the chunk without a vector rather than dropping it.
-async fn embed(deps: &EngineDeps, texts: &[String]) -> Vec<Vec<f32>> {
-    if texts.is_empty() {
-        return Vec::new();
-    }
-    match deps
-        .broker
-        .embed(&deps.cfg.memory_embedding_model, texts)
-        .await
-    {
-        Ok(vectors) if vectors.len() == texts.len() => vectors,
-        Ok(vectors) => {
-            tracing::warn!(
-                asked = texts.len(),
-                got = vectors.len(),
-                "the embedding gateway answered a different number of vectors"
-            );
-            Vec::new()
-        }
-        Err(err) => {
-            tracing::warn!(error = %err, model = %deps.cfg.memory_embedding_model, "embedding failed; memory search stays lexical");
-            Vec::new()
-        }
-    }
 }
 
 /// What a launch needs to mount a revision's stores (§11c.3).

@@ -737,6 +737,18 @@ impl Rig {
         self.cleanup
             .start_worker(broker.clone(), self.store.share());
         let authorizer = Arc::new(Authorizer::new(&[]).expect("baseline policies load"));
+        let cfg = EngineConfig {
+            replica_id: format!("test-{}", ulid::Ulid::generate()),
+            lease_ttl,
+            lease_renew: lease_ttl / 4,
+            cancel_grace: Duration::from_millis(500),
+            poll_interval: Duration::from_millis(20),
+            adoption_interval: Duration::from_millis(20),
+            molecule_agent_component: molecule_agent_component.map(str::to_owned),
+            ..EngineConfig::default()
+        };
+        let search =
+            daimyo_engine::postgres_search_backend(self.store.share(), broker.clone(), &cfg);
         Arc::new(daimyo_engine::EngineDeps {
             store: self.store.share(),
             live: None,
@@ -748,18 +760,10 @@ impl Rig {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(BaselineAuthz(authorizer)),
-            cfg: EngineConfig {
-                replica_id: format!("test-{}", ulid::Ulid::generate()),
-                lease_ttl,
-                lease_renew: lease_ttl / 4,
-                cancel_grace: Duration::from_millis(500),
-                poll_interval: Duration::from_millis(20),
-                adoption_interval: Duration::from_millis(20),
-                molecule_agent_component: molecule_agent_component.map(str::to_owned),
-                ..EngineConfig::default()
-            },
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         })
     }
 

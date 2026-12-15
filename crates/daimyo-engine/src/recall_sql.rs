@@ -113,6 +113,29 @@ pub struct UsedTables {
     pub tool_calls: bool,
 }
 
+/// One `semantic_score(...)` call site recorded during AST compilation so
+/// [`RecallSqlPlan::finalize_with`] can emit either a local `pgvector`
+/// subquery or an external `unnest()` CTE lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SemanticCall {
+    /// Index into [`RecallSqlPlan::semantic_queries`].
+    slot: usize,
+    /// Compiled SQL expression yielding the row's `task_id`.
+    task_id_sql: String,
+}
+
+/// How `semantic_score()` queries in a [`RecallSqlPlan`] are fulfilled at
+/// finalization time.
+#[derive(Clone, Copy, Debug)]
+pub enum SemanticScores<'a> {
+    /// Local Postgres `pgvector` mode: one non-empty embedding vector per entry
+    /// in [`RecallSqlPlan::semantic_queries`].
+    Embeddings(&'a [Vec<f32>]),
+    /// External search backend mode (e.g. Delphi): one `(task_id, score)` list
+    /// per entry in [`RecallSqlPlan::semantic_queries`].
+    TaskScores(&'a [Vec<(String, f64)>]),
+}
+
 /// Intermediate compiled SQL plan before embedding `semantic_score(...)` queries.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecallSqlPlan {
@@ -128,6 +151,8 @@ pub struct RecallSqlPlan {
     pub used_tables: UsedTables,
     /// Deduplicated literal query strings passed to `semantic_score(...)`.
     pub semantic_queries: Vec<String>,
+    /// Recorded `semantic_score(...)` call sites in `compiled_body` and `user_ctes`.
+    semantic_calls: Vec<SemanticCall>,
     /// User literal parameters bound starting at `$6`.
     params: Vec<SqlParam>,
     /// Whether the query referenced `tool_calls.result_summary` (directly or via `*`).
@@ -151,7 +176,7 @@ pub struct CompiledRecallQuery {
 
 impl RecallSqlPlan {
     /// Finalizes the plan into an executable Postgres query after any required
-    /// `semantic_queries` have been embedded.
+    /// `semantic_queries` have been embedded (standalone Postgres `pgvector` mode).
     ///
     /// `embeddings` must have the exact same length as `self.semantic_queries`,
     /// with each entry non-empty.
@@ -160,11 +185,27 @@ impl RecallSqlPlan {
         embeddings: &[Vec<f32>],
         max_rows: usize,
     ) -> Result<CompiledRecallQuery, SqlQueryError> {
-        if embeddings.len() != self.semantic_queries.len() {
-            return Err(SqlQueryError::Invalid(
-                "semantic_score() requires an embedding model, which is unavailable".to_owned(),
-            ));
-        }
+        self.finalize_with(SemanticScores::Embeddings(embeddings), max_rows)
+    }
+
+    /// Finalizes the plan using precomputed `(task_id, score)` lists returned
+    /// by an external search backend such as Delphi, emitting `unnest()` CTEs
+    /// with zero reference to `transcript_chunks.embedding` or `pgvector`.
+    pub fn finalize_with_task_scores(
+        &self,
+        task_scores: &[Vec<(String, f64)>],
+        max_rows: usize,
+    ) -> Result<CompiledRecallQuery, SqlQueryError> {
+        self.finalize_with(SemanticScores::TaskScores(task_scores), max_rows)
+    }
+
+    /// Finalizes the plan using either local embeddings or precomputed
+    /// external `(task_id, score)` tables.
+    pub fn finalize_with(
+        &self,
+        scores: SemanticScores<'_>,
+        max_rows: usize,
+    ) -> Result<CompiledRecallQuery, SqlQueryError> {
         let mut params = self.params.clone();
         let mut ctes: Vec<String> = Vec::new();
 
@@ -178,24 +219,61 @@ impl RecallSqlPlan {
             ctes.push(TOOL_CALLS_CTE.to_owned());
         }
 
-        for (idx, vec) in embeddings.iter().enumerate() {
-            if vec.is_empty() {
-                return Err(SqlQueryError::Invalid(
-                    "semantic_score() requires an embedding model, which returned no vector"
-                        .to_owned(),
-                ));
+        let use_embeddings = match scores {
+            SemanticScores::Embeddings(embeddings) => {
+                if embeddings.len() != self.semantic_queries.len() {
+                    return Err(SqlQueryError::Invalid(
+                        "semantic_score() requires an embedding model, which is unavailable"
+                            .to_owned(),
+                    ));
+                }
+                for (idx, vec) in embeddings.iter().enumerate() {
+                    if vec.is_empty() {
+                        return Err(SqlQueryError::Invalid(
+                            "semantic_score() requires an embedding model, which returned no vector"
+                                .to_owned(),
+                        ));
+                    }
+                    let slot = FIRST_USER_PARAM + params.len();
+                    params.push(SqlParam::VecF32(vec.clone()));
+                    ctes.push(format!(
+                        "\"{INTERNAL_PREFIX}vec_{idx}\" AS MATERIALIZED (\
+                         SELECT ${slot}::real[]::vector AS v, cardinality(${slot}::real[]) AS dims)"
+                    ));
+                }
+                true
             }
-            let slot = FIRST_USER_PARAM + params.len();
-            params.push(SqlParam::VecF32(vec.clone()));
-            ctes.push(format!(
-                "\"{INTERNAL_PREFIX}vec_{idx}\" AS MATERIALIZED (\
-                 SELECT ${slot}::real[]::vector AS v, cardinality(${slot}::real[]) AS dims)"
-            ));
-        }
+            SemanticScores::TaskScores(score_lists) => {
+                if score_lists.len() != self.semantic_queries.len() {
+                    return Err(SqlQueryError::Invalid(
+                        "semantic_score() score list count did not match semantic queries"
+                            .to_owned(),
+                    ));
+                }
+                for (idx, pairs) in score_lists.iter().enumerate() {
+                    let (task_ids, task_scores) = dedup_task_scores(pairs);
+                    let id_slot = FIRST_USER_PARAM + params.len();
+                    params.push(SqlParam::VecText(task_ids));
+                    let score_slot = FIRST_USER_PARAM + params.len();
+                    params.push(SqlParam::VecF64(task_scores));
+                    ctes.push(format!(
+                        "\"{INTERNAL_PREFIX}sem_{idx}\" AS MATERIALIZED (\
+                         SELECT task_id, score \
+                         FROM unnest(${id_slot}::text[], ${score_slot}::double precision[]) \
+                         AS t(task_id, score))"
+                    ));
+                }
+                false
+            }
+        };
 
         for (name, body) in &self.user_ctes {
-            ctes.push(format!("{name} AS ({body})"));
+            let expanded = expand_semantic_markers(body, &self.semantic_calls, use_embeddings);
+            ctes.push(format!("{name} AS ({expanded})"));
         }
+
+        let compiled_body =
+            expand_semantic_markers(&self.compiled_body, &self.semantic_calls, use_embeddings);
 
         let cap = (max_rows.saturating_add(1).min(MAX_QUERY_ROWS + 1)) as i64;
         let effective_limit = self.root_limit.map_or(cap, |l| l.min(cap));
@@ -210,9 +288,9 @@ impl RecallSqlPlan {
         }
 
         let sql = if ctes.is_empty() {
-            format!("{}{tail}", self.compiled_body)
+            format!("{compiled_body}{tail}")
         } else {
-            format!("WITH {}\n{}{tail}", ctes.join(",\n"), self.compiled_body)
+            format!("WITH {}\n{compiled_body}{tail}", ctes.join(",\n"))
         };
 
         Ok(CompiledRecallQuery {
@@ -222,6 +300,72 @@ impl RecallSqlPlan {
             references_tool_results: self.references_tool_results,
         })
     }
+}
+
+/// Deduplicates `(task_id, score)` entries keeping the highest finite score
+/// per `task_id`, so scalar subqueries over `"__daimyo_sem_{slot}"` return at
+/// most one row per task.
+fn dedup_task_scores(pairs: &[(String, f64)]) -> (Vec<String>, Vec<f64>) {
+    let mut best: HashMap<&str, f64> = HashMap::with_capacity(pairs.len());
+    let mut order: Vec<&str> = Vec::with_capacity(pairs.len());
+    for (task_id, score) in pairs {
+        if !score.is_finite() {
+            continue;
+        }
+        match best.get_mut(task_id.as_str()) {
+            Some(existing) => {
+                if *score > *existing {
+                    *existing = *score;
+                }
+            }
+            None => {
+                best.insert(task_id.as_str(), *score);
+                order.push(task_id.as_str());
+            }
+        }
+    }
+    let mut ids = Vec::with_capacity(order.len());
+    let mut vals = Vec::with_capacity(order.len());
+    for task_id in order {
+        ids.push(task_id.to_owned());
+        vals.push(best[task_id]);
+    }
+    (ids, vals)
+}
+
+fn semantic_marker(call_idx: usize) -> String {
+    format!("__DAIMYO_SEMANTIC_EXPR_{call_idx}__")
+}
+
+fn expand_semantic_markers(sql: &str, calls: &[SemanticCall], use_embeddings: bool) -> String {
+    if calls.is_empty() {
+        return sql.to_owned();
+    }
+    let mut out = sql.to_owned();
+    for (call_idx, call) in calls.iter().enumerate().rev() {
+        let marker = semantic_marker(call_idx);
+        if !out.contains(&marker) {
+            continue;
+        }
+        let slot = call.slot;
+        let task_id_sql = &call.task_id_sql;
+        let replacement = if use_embeddings {
+            format!(
+                "COALESCE((SELECT MAX(1.0 - (__vc.embedding <=> (SELECT v FROM \"{INTERNAL_PREFIX}vec_{slot}\"))) \
+                 FROM transcript_chunks __vc \
+                 WHERE __vc.org_id = $1 AND __vc.owner = $2 \
+                   AND ($3::text[] IS NULL OR __vc.agent = ANY($3)) \
+                   AND __vc.task_id = {task_id_sql} \
+                   AND __vc.embedding_dims = (SELECT dims FROM \"{INTERNAL_PREFIX}vec_{slot}\")), 0.0)::double precision"
+            )
+        } else {
+            format!(
+                "COALESCE((SELECT score FROM \"{INTERNAL_PREFIX}sem_{slot}\" WHERE task_id = {task_id_sql}), 0.0)::double precision"
+            )
+        };
+        out = out.replace(&marker, &replacement);
+    }
+    out
 }
 
 /// Parses, validates, and compiles an untrusted SQL `SELECT` statement into a
@@ -268,6 +412,7 @@ pub fn plan_query(sql: &str) -> Result<RecallSqlPlan, SqlQueryError> {
         user_ctes: root.user_ctes,
         used_tables: compiler.used_tables,
         semantic_queries: compiler.semantic_queries,
+        semantic_calls: compiler.semantic_calls,
         params: compiler.params,
         references_tool_results: compiler.references_tool_results,
         fenced_result_cols: root.fenced_cols,
@@ -552,6 +697,7 @@ struct Compiler {
     used_tables: UsedTables,
     params: Vec<SqlParam>,
     semantic_queries: Vec<String>,
+    semantic_calls: Vec<SemanticCall>,
     user_cte_names: HashSet<String>,
     references_tool_results: bool,
     depth: usize,
@@ -2250,14 +2396,9 @@ impl Compiler {
         };
 
         let slot = self.register_semantic_query(&query_str)?;
-        Ok(format!(
-            "COALESCE((SELECT MAX(1.0 - (__vc.embedding <=> (SELECT v FROM \"{INTERNAL_PREFIX}vec_{slot}\"))) \
-             FROM transcript_chunks __vc \
-             WHERE __vc.org_id = $1 AND __vc.owner = $2 \
-               AND ($3::text[] IS NULL OR __vc.agent = ANY($3)) \
-               AND __vc.task_id = {task_id_sql} \
-               AND __vc.embedding_dims = (SELECT dims FROM \"{INTERNAL_PREFIX}vec_{slot}\")), 0.0)::double precision"
-        ))
+        let call_idx = self.semantic_calls.len();
+        self.semantic_calls.push(SemanticCall { slot, task_id_sql });
+        Ok(semantic_marker(call_idx))
     }
 }
 
@@ -2761,5 +2902,109 @@ mod tests {
         );
         assert!(by_bytes.truncated);
         assert!(by_bytes.row_count < 10);
+    }
+
+    #[test]
+    fn finalize_with_task_scores_single_and_multiple_queries_without_pgvector() {
+        // Query over tool_calls using semantic_score(task_id, ...) should have
+        // ZERO reference to transcript_chunks or ::vector.
+        let plan = plan_query(
+            "SELECT tc.task_id, tc.tool_name, \
+                    semantic_score(tc.task_id, 'auth bug') AS auth_s, \
+                    semantic_score(tc.task_id, 'timeout error') AS to_s \
+             FROM tool_calls tc \
+             WHERE semantic_score(tc.task_id, 'auth bug') > 0.5 \
+             ORDER BY auth_s DESC, to_s DESC \
+             LIMIT 15",
+        )
+        .expect("compiles multi semantic query");
+        assert_eq!(plan.semantic_queries, vec!["auth bug", "timeout error"]);
+
+        let compiled = plan
+            .finalize_with_task_scores(
+                &[
+                    vec![
+                        ("t1".to_owned(), 0.4),
+                        ("t1".to_owned(), 0.92),
+                        ("t2".to_owned(), 0.61),
+                    ],
+                    vec![("t2".to_owned(), 0.85)],
+                ],
+                MAX_QUERY_ROWS,
+            )
+            .expect("finalizes with task scores");
+
+        assert!(
+            !compiled.sql.contains("transcript_chunks"),
+            "tool_calls query must not reference transcript_chunks: {}",
+            compiled.sql
+        );
+        assert!(
+            !compiled.sql.contains("::vector"),
+            "task scores mode must not use ::vector: {}",
+            compiled.sql
+        );
+        assert!(
+            !compiled.sql.contains("<=>"),
+            "task scores mode must not use pgvector operator: {}",
+            compiled.sql
+        );
+        assert!(!compiled.sql.contains("__daimyo_vec_"));
+        assert!(compiled.sql.contains("\"__daimyo_sem_0\" AS MATERIALIZED"));
+        assert!(compiled.sql.contains("\"__daimyo_sem_1\" AS MATERIALIZED"));
+        assert!(compiled.sql.contains("unnest("));
+        assert!(
+            compiled
+                .sql
+                .contains("COALESCE((SELECT score FROM \"__daimyo_sem_0\" WHERE task_id = \"tc\".\"task_id\"), 0.0)::double precision")
+        );
+        assert!(
+            compiled
+                .sql
+                .contains("COALESCE((SELECT score FROM \"__daimyo_sem_1\" WHERE task_id = \"tc\".\"task_id\"), 0.0)::double precision")
+        );
+        // Verify duplicate t1 collapsed to max score 0.92.
+        assert!(
+            compiled
+                .params
+                .contains(&SqlParam::VecText(vec!["t1".to_owned(), "t2".to_owned()]))
+        );
+        assert!(
+            compiled
+                .params
+                .contains(&SqlParam::VecF64(vec![0.92, 0.61]))
+        );
+        assert!(
+            compiled
+                .params
+                .contains(&SqlParam::VecText(vec!["t2".to_owned()]))
+        );
+        assert!(compiled.params.contains(&SqlParam::VecF64(vec![0.85])));
+    }
+
+    #[test]
+    fn finalize_with_task_scores_handles_empty_scores_ctes_and_order_by() {
+        let plan = plan_query(
+            "WITH scored AS ( \
+                 SELECT t.conversation, t.task_id, semantic_score('deploy failure') AS s \
+                 FROM turns t \
+             ) \
+             SELECT conversation, s FROM scored WHERE s > 0.5 ORDER BY s DESC LIMIT 10",
+        )
+        .expect("compiles CTE with semantic_score");
+
+        // Empty score list is valid in TaskScores mode (evaluates to 0.0 via COALESCE).
+        let empty = plan
+            .finalize_with_task_scores(&[vec![]], MAX_QUERY_ROWS)
+            .expect("empty task scores finalize cleanly");
+        assert!(empty.sql.contains("\"__daimyo_sem_0\" AS MATERIALIZED"));
+        assert!(!empty.sql.contains("::vector"));
+        assert!(!empty.sql.contains("<=>"));
+        assert!(!empty.sql.contains("__daimyo_vec_"));
+        assert!(empty.params.contains(&SqlParam::VecText(vec![])));
+        assert!(empty.params.contains(&SqlParam::VecF64(vec![])));
+
+        // Wrong number of score lists fails cleanly.
+        assert!(plan.finalize_with_task_scores(&[], MAX_QUERY_ROWS).is_err());
     }
 }

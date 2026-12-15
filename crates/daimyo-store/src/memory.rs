@@ -821,6 +821,38 @@ pub async fn delete_store(conn: &mut PgConnection, org_id: &str, name: &str) -> 
     Ok(removed.is_some())
 }
 
+/// Lists `(namespace, path, current_version)` for all documents in a store
+/// that have been indexed (`indexed_version > 0`) or are currently live, so an
+/// external search backend can remove them before the store is deleted.
+pub async fn list_store_doc_keys(
+    conn: &mut PgConnection,
+    org_id: &str,
+    store: &str,
+) -> Result<Vec<(String, String, i64)>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT namespace, path, current_version
+        FROM memory_documents
+        WHERE org_id = $1 AND store = $2
+          AND (NOT deleted OR indexed_version > 0)
+        ORDER BY namespace, path
+        "#,
+    )
+    .bind(org_id)
+    .bind(store)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<String, _>("namespace")?,
+                row.try_get::<String, _>("path")?,
+                row.try_get::<i64, _>("current_version")?,
+            ))
+        })
+        .collect()
+}
+
 /// How many live documents a store holds, across every namespace (§17).
 pub async fn count_documents(conn: &mut PgConnection, org_id: &str, store: &str) -> Result<i64> {
     let count = sqlx::query_scalar!(

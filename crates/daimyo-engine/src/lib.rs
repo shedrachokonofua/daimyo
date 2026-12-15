@@ -33,6 +33,8 @@ pub mod recall;
 pub mod recall_scrub;
 pub mod recall_sql;
 mod redact;
+pub mod search;
+pub mod search_delphi;
 pub mod session;
 mod store_rows;
 pub mod supervisor;
@@ -48,7 +50,6 @@ pub use command_task::CreateCommandTask;
 pub use completion::{
     cleanup_workload_sandboxes, reap_orphan_task_objects, reconcile_provisional, settle_terminal,
 };
-
 #[doc(hidden)]
 pub async fn refresh_background_session_spend_for_test(
     deps: &EngineDeps,
@@ -56,7 +57,10 @@ pub async fn refresh_background_session_spend_for_test(
 ) -> Result<f64, String> {
     completion::refresh_background_session_spend(deps, session).await
 }
-pub use config::{Caps, EngineConfig, WorkspacePvcConfig};
+pub use config::{
+    Caps, DEFAULT_DELPHI_COLLECTION_PREFIX, DEFAULT_DELPHI_TIMEOUT_MS, DelphiConfig, EngineConfig,
+    SearchBackendKind, SearchConfig, WorkspacePvcConfig,
+};
 pub use datasets::{DatasetEntry, DatasetWritten, list_datasets, read_dataset, write_dataset};
 pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};
 pub use engine::Engine;
@@ -64,6 +68,12 @@ pub use machine::{Illegal, TaskInput, next_state};
 pub use memory_dream::DreamView;
 pub use metrics::{Metrics, TerminalObservation};
 pub use outcome::grades_of;
+pub use search::{
+    IndexOutcome, MemoryDocKey, MemoryIndexDoc, MemorySearchOutcome, MemorySearchRequest,
+    PostgresSearchBackend, RecallSearchOutcome, RecallSearchRequest, RecallTaskScoreRequest,
+    RecallTurnDoc, SearchBackend, postgres_search_backend,
+};
+pub use search_delphi::DelphiSearchBackend;
 pub use swarm::Swarms;
 pub use trace::TraceContext;
 pub use view::{

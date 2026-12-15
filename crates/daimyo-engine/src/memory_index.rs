@@ -175,16 +175,16 @@ async fn index_one(deps: &EngineDeps, document: &rows::Unindexed) -> Result<bool
     };
     let version = document.current_version;
     if document.deleted {
+        deps.search
+            .delete_memory_doc(crate::search::MemoryDocKey {
+                org: document.org_id.clone(),
+                store: document.store.clone(),
+                namespace: document.namespace.clone(),
+                path: document.path.clone(),
+                version,
+            })
+            .await?;
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        rows::delete_chunks(
-            &mut tx,
-            &document.org_id,
-            &document.store,
-            &document.namespace,
-            &document.path,
-        )
-        .await
-        .map_err(unavailable)?;
         rows::set_indexed(
             &mut tx,
             &document.org_id,
@@ -199,7 +199,7 @@ async fn index_one(deps: &EngineDeps, document: &rows::Unindexed) -> Result<bool
         deps.metrics.observe_memory_index(org.as_str(), "deleted");
         return Ok(true);
     }
-    let sha = {
+    let loaded = {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         let current = rows::get_document(
             &mut tx,
@@ -210,54 +210,64 @@ async fn index_one(deps: &EngineDeps, document: &rows::Unindexed) -> Result<bool
         )
         .await
         .map_err(unavailable)?;
-        match current {
-            Some(current) if !current.deleted => current.sha256,
+        let store_row = rows::get_store(&mut tx, &document.org_id, &document.store)
+            .await
+            .map_err(unavailable)?;
+        match (current, store_row) {
+            (Some(current), Some(store_row)) if !current.deleted => current.sha256.map(|sha| {
+                (
+                    sha,
+                    current.current_version,
+                    current.updated_at,
+                    store_row.project,
+                    store_row.owner,
+                )
+            }),
             // Deleted or gone between the listing and here: the next round
             // sees the tombstone and removes the chunks.
             _ => None,
         }
     };
-    let Some(sha) = sha else {
+    let Some((sha, current_version, updated_at, project, owner)) = loaded else {
         return Ok(false);
     };
     let body = version_body(deps, &org, &document.store, &sha).await?;
-    let text = String::from_utf8_lossy(&body);
-    let chunks = chunk(&text);
-    let vectors = embed_texts(deps, &chunks).await;
-    let degraded = !chunks.is_empty() && vectors.len() != chunks.len();
-    let indexed: Vec<rows::Chunk> = chunks
-        .into_iter()
-        .enumerate()
-        .map(|(index, content)| rows::Chunk {
-            content,
-            embedding: vectors.get(index).cloned().unwrap_or_default(),
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let outcome = deps
+        .search
+        .index_memory_doc(crate::search::MemoryIndexDoc {
+            org: document.org_id.clone(),
+            store: document.store.clone(),
+            namespace: document.namespace.clone(),
+            project,
+            owner,
+            path: document.path.clone(),
+            version: current_version,
+            content_sha256: sha,
+            text,
+            updated_at,
         })
-        .collect();
+        .await?;
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    rows::replace_chunks(
-        &mut tx,
-        &document.org_id,
-        &document.store,
-        &document.namespace,
-        &document.path,
-        version,
-        indexed,
-    )
-    .await
-    .map_err(unavailable)?;
     rows::set_indexed(
         &mut tx,
         &document.org_id,
         &document.store,
         &document.namespace,
         &document.path,
-        version,
+        current_version,
     )
     .await
     .map_err(unavailable)?;
     tx.commit().await.map_err(unavailable)?;
-    deps.metrics
-        .observe_memory_index(org.as_str(), if degraded { "degraded" } else { "indexed" });
+    deps.metrics.observe_memory_index(
+        org.as_str(),
+        if outcome == crate::search::IndexOutcome::Degraded {
+            "degraded"
+        } else {
+            "indexed"
+        },
+    );
     Ok(true)
 }
 

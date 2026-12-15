@@ -342,6 +342,8 @@ impl Fixture {
             ),
             Arc::new(StaticSecrets::new()),
         ));
+        let cfg = EngineConfig::default();
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let engine_deps = Arc::new(EngineDeps {
             store: store.share(),
             live: None,
@@ -353,9 +355,10 @@ impl Fixture {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(daimyo_api::BaselineAuthz),
-            cfg: EngineConfig::default(),
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
             .expect("a client that is never used for pod work");

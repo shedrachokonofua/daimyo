@@ -427,6 +427,8 @@ impl Fixture {
             )
             .with_embedder(Arc::new(KeywordEmbedder)),
         );
+        let cfg = engine_config(dreamer_model, observer_model);
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: None,
@@ -438,9 +440,10 @@ impl Fixture {
             metrics: daimyo_engine::Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz,
-            cfg: engine_config(dreamer_model, observer_model),
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         let kube = kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
             .expect("a client that is never used for pod work");

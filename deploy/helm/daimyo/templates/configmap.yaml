@@ -12,6 +12,8 @@
 {{- if .Values.config.signer.tokenFile }}{{ fail "config.signer.tokenFile was removed: the chart sets OpenBao auth from openbao.* (openbao.kubernetesAuth, or openbao.auth=token with openbao.token)" }}{{- end }}
 {{- if .Values.config.secrets.tokenFile }}{{ fail "config.secrets.tokenFile was removed: the chart sets OpenBao auth from openbao.* (openbao.kubernetesAuth, or openbao.auth=token with openbao.token)" }}{{- end }}
 {{- if (.Values.secretFiles).openbaoToken }}{{ fail "secretFiles.openbaoToken was removed: use openbao.kubernetesAuth, or openbao.auth=token with openbao.token" }}{{- end }}
+{{- $searchBackend := ((.Values.search).backend) | default "postgres" }}
+{{- if not (has $searchBackend (list "postgres" "delphi")) }}{{ fail (printf "search.backend must be postgres or delphi, not %q" $searchBackend) }}{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -356,5 +358,25 @@ data:
     {{- with .observeAfterMinutes }}
     observeAfterMinutes = {{ . }}
     {{- end }}
+    {{- end }}
+    {{- end }}
+    {{- if eq (((.Values.search).backend) | default "postgres") "delphi" }}
+    {{- $delphi := (.Values.search).delphi | default dict }}
+
+    [search]
+    backend = "delphi"
+
+    [search.delphi]
+    url = {{ required "search.delphi.url is required when search.backend=delphi" $delphi.url | quote }}
+    tokenFile = "/var/run/secrets/delphi/token"
+    egressAllowed = {{ $delphi.egressAllowed | default false }}
+    {{- with $delphi.egressOrgs }}
+    egressOrgs = {{ . | toJson }}
+    {{- end }}
+    {{- with $delphi.collectionPrefix }}
+    collectionPrefix = {{ . | quote }}
+    {{- end }}
+    {{- with $delphi.timeoutMs }}
+    timeoutMs = {{ . }}
     {{- end }}
     {{- end }}

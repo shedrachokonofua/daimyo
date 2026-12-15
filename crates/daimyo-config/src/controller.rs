@@ -85,6 +85,15 @@ pub const CONFIRM_DELETE_ANNOTATION: &str = "daimyo.shdr.ch/confirm-delete";
 /// The controller instance when the server config names none.
 pub const DEFAULT_INSTANCE: &str = "daimyo";
 
+/// Best-effort hook notified when an `Org` CR is deleted from the cluster, so
+/// external subsystems (such as Delphi search collections) can clean up
+/// org-scoped state.
+#[async_trait::async_trait]
+pub trait OrgCleanupHook: Send + Sync + std::fmt::Debug {
+    /// Called after the deleted `Org` row has been removed from the store.
+    async fn on_org_deleted(&self, org: &str);
+}
+
 /// The controller's gating behavior (M5, F3), built-in harness images (§6.3)
 /// and install scoping (§18).
 #[derive(Clone, Debug)]
@@ -108,6 +117,8 @@ pub struct ControllerConfig {
     /// Object stores used to read storage-backed `ConfigBundle` versions from
     /// each org's S3 bucket. `None` in tests that only use inline bundles.
     pub object_stores: Option<Arc<daimyo_archive::ObjectStores>>,
+    /// Best-effort external cleanup invoked when an `Org` CR is deleted.
+    pub org_cleanup: Option<Arc<dyn OrgCleanupHook>>,
 }
 
 impl Default for ControllerConfig {
@@ -120,6 +131,7 @@ impl Default for ControllerConfig {
             harness_images: HarnessImages::new(),
             instance: DEFAULT_INSTANCE.to_owned(),
             object_stores: None,
+            org_cleanup: None,
         }
     }
 }
@@ -2045,6 +2057,12 @@ where
                             );
                             resync.get_or_insert((1, Instant::now() + retry_delay(1)));
                         }
+                        if K::KIND == MirroredKind::Org
+                            && let Some((org, _)) = store_key(&key)
+                            && let Some(hook) = &config.org_cleanup
+                        {
+                            hook.on_org_deleted(&org).await;
+                        }
                         if K::KIND == MirroredKind::Agent
                             && let Some((org, name)) = store_key(&key)
                             && let Ok(org) = OrgName::new(org)
@@ -2090,6 +2108,11 @@ where
                         );
                     }
                     for (org, name) in removed {
+                        if K::KIND == MirroredKind::Org
+                            && let Some(hook) = &config.org_cleanup
+                        {
+                            hook.on_org_deleted(&org).await;
+                        }
                         if K::KIND == MirroredKind::Agent
                             && let Ok(org_name) = OrgName::new(org.clone())
                             && let Err(err) =

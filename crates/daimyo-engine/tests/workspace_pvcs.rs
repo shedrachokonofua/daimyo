@@ -178,6 +178,22 @@ impl PvcHarness {
             Arc::new(StaticSecrets::new()),
         ));
         let backend = Arc::new(FakeBackend::new().with_workspace_pvcs());
+        let cfg = EngineConfig {
+            replica_id: format!("test-{}", ulid::Ulid::generate()),
+            lease_ttl: Duration::from_secs(30),
+            lease_renew: Duration::from_secs(5),
+            poll_interval: Duration::from_millis(20),
+            snapshot_timeout: Duration::from_secs(1),
+            workspace_pvc: Some(WorkspacePvcConfig {
+                storage_class: "ceph-rbd".to_owned(),
+                snapshot_class: "ceph-rbd-snapshot".to_owned(),
+                default_size: "20Gi".to_owned(),
+                pvc_grace,
+                compaction_interval: Duration::from_secs(1),
+            }),
+            ..EngineConfig::default()
+        };
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let deps = Arc::new(EngineDeps {
             store: store.share(),
             live: None,
@@ -187,23 +203,10 @@ impl PvcHarness {
             metrics: Metrics::new(),
             a2a_http: reqwest::Client::new(),
             authz: Arc::new(Baseline(Arc::new(Authorizer::new(&[]).expect("baseline")))),
-            cfg: EngineConfig {
-                replica_id: format!("test-{}", ulid::Ulid::generate()),
-                lease_ttl: Duration::from_secs(30),
-                lease_renew: Duration::from_secs(5),
-                poll_interval: Duration::from_millis(20),
-                snapshot_timeout: Duration::from_secs(1),
-                workspace_pvc: Some(WorkspacePvcConfig {
-                    storage_class: "ceph-rbd".to_owned(),
-                    snapshot_class: "ceph-rbd-snapshot".to_owned(),
-                    default_size: "20Gi".to_owned(),
-                    pvc_grace,
-                    compaction_interval: Duration::from_secs(1),
-                }),
-                ..EngineConfig::default()
-            },
+            cfg,
             sandbox: None,
             workflow: None,
+            search,
         });
         Self {
             _cleanup: cleanup,

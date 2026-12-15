@@ -219,6 +219,8 @@ impl SwarmHarness {
             ),
             Arc::new(StaticSecrets::new()),
         ));
+        let cfg = EngineConfig::default();
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
         let deps = Arc::new(EngineDeps {
             store,
             live: None,
@@ -230,7 +232,8 @@ impl SwarmHarness {
             workflow: None,
             a2a_http: reqwest::Client::new(),
             metrics: Metrics::new(),
-            cfg: EngineConfig::default(),
+            cfg,
+            search,
         });
 
         Self {
