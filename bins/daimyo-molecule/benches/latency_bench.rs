@@ -6,7 +6,7 @@
 //! Run with:
 //! ```sh
 //! MOLECULE_COMPONENTS_DIR=~/src/molecule-wt-orion-parity/target/components \
-//!   cargo test -p daimyo-molecule --test latency_bench -- --ignored --nocapture
+//!   cargo test -p daimyo-molecule --bench latency_bench -- --ignored --nocapture
 //! ```
 
 use std::collections::BTreeMap;
