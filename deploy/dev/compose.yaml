@@ -1,7 +1,7 @@
 services:
   postgres:
     # postgres:17 with the pgvector extension, which migration 0067 creates.
-    image: pgvector/pgvector:pg17-trixie
+    image: pgvector/pgvector:pg17-trixie@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
     container_name: daimyo-postgres
     environment:
       POSTGRES_USER: daimyo
@@ -21,7 +21,7 @@ services:
   # used because the default (scratch) image ships no shell, so it cannot run a
   # healthcheck command.
   nats:
-    image: nats:2.15-alpine
+    image: nats:2.15-alpine@sha256:558394a23dd3c36f2d3a64b51865fd09908010e80a542cea5e75c2af543ed62a
     container_name: daimyo-nats
     command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:
@@ -42,7 +42,7 @@ services:
   # MinIO is not published on Docker Hub any more, so the dev stack runs RustFS,
   # an S3-API-compatible server that speaks the same protocol on the same ports.
   minio:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs:latest@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     container_name: daimyo-minio
     command: ["/data"]
     environment:
@@ -63,7 +63,7 @@ services:
       retries: 24
 
   minio-init:
-    image: amazon/aws-cli:latest
+    image: amazon/aws-cli:latest@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959
     container_name: daimyo-minio-init
     depends_on:
       minio:
