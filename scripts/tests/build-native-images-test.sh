@@ -25,7 +25,7 @@ verify() {
     : > "$fixture/log"
     CI_COMMIT_BRANCH=$1 CI_COMMIT_TAG=$2 sh scripts/build-native-images.sh
     [ "$(wc -l < "$fixture/log")" -eq "$3" ]
-    grep -F 'target=native-binaries' "$fixture/log" | grep -F "DAIMYO_GIT_SHA=$CI_COMMIT_SHA" | grep -Fq 'type=local,dest='
+    grep -F 'target=native-binaries' "$fixture/log" | grep -F 'DAIMYO_COOK=native' | grep -F "DAIMYO_GIT_SHA=$CI_COMMIT_SHA" | grep -Fq 'type=local,dest='
     for pair in server:daimyo-server ctl:daimyoctl sidecar:daimyo-sidecar; do
         if [ "$3" -eq 3 ] && [ "$pair" = sidecar:daimyo-sidecar ]; then continue; fi
         target=${pair%:*}

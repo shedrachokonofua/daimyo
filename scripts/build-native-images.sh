@@ -17,6 +17,7 @@ output=$(mktemp -d "$CI_PROJECT_DIR/.native.XXXXXX")
 trap 'rm -rf "$output"' EXIT
 cache="type=registry,ref=$CI_REGISTRY_IMAGE/daimyo-server:buildcache"
 build --local context=. --opt target=native-binaries \
+    --opt build-arg:DAIMYO_COOK=native \
     --opt "build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git" \
     --opt "build-arg:DAIMYO_GIT_SHA=$CI_COMMIT_SHA" \
     --import-cache "$cache" --export-cache "$cache,mode=max" \

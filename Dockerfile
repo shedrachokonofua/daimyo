@@ -59,9 +59,18 @@ COPY --from=planner /tmp/recipe.json /tmp/recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml .cargo/config.toml
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
+# CI maintains separate registry caches. Match the final Cargo targets so
+# a native cache miss does not compile Wasmtime. Direct builds keep all bins.
+ARG DAIMYO_COOK=all
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo chef cook --release --recipe-path /tmp/recipe.json
+    case "$DAIMYO_COOK" in \
+        native) set -- --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar ;; \
+        molecule) set -- --bin daimyo-molecule ;; \
+        all) set -- ;; \
+        *) exit 1 ;; \
+    esac \
+    && cargo chef cook --release --recipe-path /tmp/recipe.json "$@"
 # Chef synthesizes path-dependency stubs; restore the real patched host/WIT
 # before any binary builder inherits this stage.
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/

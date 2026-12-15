@@ -490,7 +490,7 @@ build:daimyo-molecule:
     IMAGE: $CI_REGISTRY_IMAGE/daimyo-molecule
     DOCKERFILE: Dockerfile
     CONTEXT: .
-    BUILD_ARGS: --opt target=molecule --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+    BUILD_ARGS: --opt target=molecule --opt build-arg:DAIMYO_COOK=molecule --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 # Python example agents: the SDK plus the example's own directory.
 .python-agent:
