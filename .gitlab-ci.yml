@@ -258,11 +258,8 @@ tag-unchanged:
     - job: build:ci
       optional: true
 
-# rust-test and rust-test-engine both talk to PostgreSQL 17 (the pgvector
-# image: migration 0067 creates the extension) and rustfs, and
-# both start nats-server from the CI image. The template is pull-only: the
-# two jobs compile the same workspace into one cache, so only rust-test
-# pushes it.
+# Both jobs run PostgreSQL 17 with pgvector, RustFS and NATS. The engine
+# job builds a smaller dependency graph, so each job owns its own cache.
 .rust-test-base:
   extends: [.cargo-job, .rust-checks]
   services:
@@ -375,22 +372,8 @@ scripts-test:
     - bash scripts/tests/memory-eval-test.sh
     - sh scripts/tests/build-native-images-test.sh
 
-# Everything `cargo test --workspace` runs except the engine_test integration
-# binary, which is slow enough to deserve its own job. Cargo 1.97 has no
-# --exclude-test, so rust-test is three commands whose union is that set:
-#   cargo test --workspace --exclude daimyo-engine
-#     lib tests of every other library, bin tests of daimyo-server,
-#     daimyo-sidecar and daimyoctl, their integration binaries and doctests
-#   cargo test -p daimyo-engine --lib --test agent --test canary
-#     --test durable --test session_files --test sessions
-#   cargo test -p daimyo-engine --doc
-#     and every integration binary but engine_test. --doc can't be combined
-#     with --test, so it is its own command. The crate has no [[bin]].
-# rust-test-engine runs `cargo test -p daimyo-engine --test engine_test`.
-# tests/outcomes/mod.rs is a module of engine_test, not its own target, so it
-# runs there. daimyo-sandbox's kind binary is cfg(feature = "kind-tests") and
-# is not in the default set, so neither job runs it and neither does
-# `cargo test --workspace`.
+# Split by package so Cargo discovers new tests without a CI allowlist.
+# The workspace job used to run the remaining engine tests serially.
 rust-test:
   stage: test
   extends: .rust-test-base
@@ -400,20 +383,17 @@ rust-test:
   cache:
     policy: pull-push
   script:
-    # Cargo 1.97 has no --exclude-test, and --doc can't be combined with
-    # --test. The two engine commands are its lib tests, doctests and every
-    # integration binary but engine_test; the crate has no [[bin]].
     - cargo test --workspace --exclude daimyo-engine
-    - cargo test -p daimyo-engine --lib --test agent --test canary --test durable --test session_files --test sessions
-    - cargo test -p daimyo-engine --doc
 
-# The slow engine integration binary, in parallel with rust-test. Pull-only:
-# rust-test owns the cache push, and two writers of one cache key race.
 rust-test-engine:
   stage: test
   extends: .rust-test-base
+  variables:
+    CARGO_CACHE_GROUP: engine
+  cache:
+    policy: pull-push
   script:
-    - cargo test -p daimyo-engine --test engine_test
+    - cargo test -p daimyo-engine
 
 # Conformance template (M5): agent repos include this job to check their image
 # against the agent contract and post the report as an attestation.

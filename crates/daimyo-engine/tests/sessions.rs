@@ -3520,7 +3520,6 @@ async fn a_crashed_engine_is_adopted() {
     engine.await.expect("stops");
 }
 
-#[path = "agent.rs"]
 mod agent;
 
 /// A backend that records every launch spec and every agent message.

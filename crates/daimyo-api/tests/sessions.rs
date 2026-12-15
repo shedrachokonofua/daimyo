@@ -22,7 +22,7 @@ use url::Url;
 
 // Reuse the engine's protocol agent so this acceptance exercises the same wire path.
 #[allow(dead_code)]
-#[path = "../../daimyo-engine/tests/agent.rs"]
+#[path = "../../daimyo-engine/tests/agent/mod.rs"]
 mod scripted_agent;
 
 /// The org the fixtures use.
