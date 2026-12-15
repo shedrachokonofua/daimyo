@@ -21,7 +21,7 @@ services:
   # used because the default (scratch) image ships no shell, so it cannot run a
   # healthcheck command.
   nats:
-    image: nats:2.11-alpine
+    image: nats:2.15-alpine
     container_name: daimyo-nats
     command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:

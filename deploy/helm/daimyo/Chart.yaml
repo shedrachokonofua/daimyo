@@ -15,6 +15,6 @@ dependencies:
   # on, 3 replicas in production. Set `nats.enabled=false` when an
   # external NATS is used and point `config.nats.default.url` at it.
   - name: nats
-    version: 2.15.0
+    version: 2.15.3
     repository: https://nats-io.github.io/k8s/helm/charts/
     condition: nats.enabled
