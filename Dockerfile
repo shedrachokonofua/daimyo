@@ -69,6 +69,9 @@ COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molec
 # ---------------------------------------------------------------------------
 # The .sqlx query cache is required for offline compilation.
 FROM cacher AS native-sources
+# cargo-chef substitutes synthetic workspace versions when it cooks. Restore
+# the real manifest and lockfile before embedding package versions.
+COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY bins/ bins/
 COPY .sqlx/ .sqlx/
@@ -80,7 +83,7 @@ FROM native-sources AS native-compiler
 ARG DAIMYO_GIT_SHA
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo build --release --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar \
+    cargo build --release --locked --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar \
     && mkdir /out \
     && mv target/release/daimyo-server target/release/daimyoctl target/release/daimyo-sidecar /out/ \
     && strip /out/* \
