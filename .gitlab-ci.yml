@@ -231,6 +231,8 @@ tag-unchanged:
 .cargo-job:
   before_script:
     - bash scripts/prepare-molecule.sh
+    # Older ci:latest images lack mold during rollout. Respect custom flags.
+    - if command -v ld.mold >/dev/null && [ -z "${RUSTFLAGS:-}" ]; then export RUSTFLAGS="-C link-arg=-fuse-ld=mold"; fi
   variables:
     MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
