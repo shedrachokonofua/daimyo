@@ -1243,15 +1243,10 @@ async fn create_makes_a_hot_session_and_three_turns_share_its_context() {
             .expect("queued");
     }
     // The turns run in order against the one pod; each carries the session id.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let turns = {
-        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-        let rows = daimyo_store::sessions::turns(&mut conn, &created.id)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        rows
-    };
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 3) && turn.state == TaskState::Succeeded
+    })
+    .await;
     assert_eq!(turns.len(), 3, "three turns were queued");
     assert!(
         turns
@@ -2706,20 +2701,11 @@ async fn an_interrupt_cancels_the_running_turn() {
         .await
         .expect("created");
     let (engine, shutdown) = start(harness.deps.clone());
-    for _ in 0..40 {
-        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-        let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
-            .await
-            .unwrap();
-        conn.close().await.unwrap();
-        if turns
-            .iter()
-            .any(|turn| turn.state == daimyo_types::task::TaskState::Running)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let running = until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Running
+    })
+    .await;
+    let interrupted = &running[0].id;
     sessions
         .send(
             &principal,
@@ -2737,18 +2723,10 @@ async fn an_interrupt_cancels_the_running_turn() {
         )
         .await
         .expect("interrupts");
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
-    let turns = daimyo_store::sessions::turns(&mut conn, &created.id)
-        .await
-        .unwrap();
-    conn.close().await.unwrap();
-    assert!(
-        turns
-            .iter()
-            .any(|turn| turn.state == daimyo_types::task::TaskState::Canceled),
-        "the running turn was canceled: {turns:?}"
-    );
+    until_turn_within(&harness, &created.id, Duration::from_secs(3), |turn| {
+        &turn.id == interrupted && turn.state == TaskState::Canceled
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
 }
