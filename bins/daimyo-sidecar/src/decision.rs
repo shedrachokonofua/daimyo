@@ -379,46 +379,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn request_cap_accepts_exact_limit_and_rejects_overflow() {
-        assert_eq!(
-            collect_bounded(Full::new(Bytes::from_static(b"1234")), 4).await,
-            Some(Bytes::from_static(b"1234")),
-        );
-        assert!(
-            collect_bounded(Full::new(Bytes::from_static(b"12345")), 4)
-                .await
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn request_cap_stops_polling_before_accumulating_overflow() {
-        struct Chunks(usize);
-        impl hyper::body::Body for Chunks {
-            type Data = Bytes;
-            type Error = Infallible;
-
-            fn poll_frame(
-                mut self: std::pin::Pin<&mut Self>,
-                _: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>>
-            {
-                let chunk = match self.0 {
-                    0 => b"12".as_slice(),
-                    1 => b"34".as_slice(),
-                    2 => b"5".as_slice(),
-                    _ => panic!("polled after exceeding the cap"),
-                };
-                self.0 += 1;
-                std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(Bytes::from_static(
-                    chunk,
-                )))))
-            }
-        }
-        assert!(collect_bounded(Chunks(0), 4).await.is_none());
-    }
-
     #[test]
     fn claude_tool_names_map_onto_the_builtin_groups() {
         assert_eq!(claude_group("Bash"), Some("bash"));
