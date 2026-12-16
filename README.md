@@ -6,11 +6,11 @@ Daimyo is a self-hosted, multi-tenant control plane for AI agents on Kubernetes.
 
 ## At a glance
 
-- **Isolated runtimes.** Dedicated Kata microVMs or a shared [Molecule](https://github.com/shedrachokonofua/molecule) Wasm runner pool, with sidecars and host proxies keeping upstream credentials out of agent code.
+- **Decoupled runtimes and sandboxes.** Separate the agent loop from heavy compute: run agents in lightweight [Molecule](https://github.com/shedrachokonofua/molecule) Wasm sandboxes or dedicated Kata pods, and attach on-demand, TTL-reaped Kata `SandboxClass` microVMs only when tools need native Linux. Sidecars and host proxies keep upstream credentials out of guest code.
 - **Tasks and persistent agents.** One-shot tasks or resumable agents with live steering, durable alarms, and delegated sub-agent calls.
 - **Topology-agnostic swarms.** Peer rooms, coordinators, or workflow-driven boards with shared budgets, leases, and task dependencies.
 - **Durable workflows.** Compose agents, TypeScript/Python scripts, approvals, signals, and long-running state machines with crash recovery.
-- **Memory and recall.** Versioned Markdown stores, automated observation and daily consolidation, and SQL search over past turns.
+- **Self-maintaining memory and hybrid SQL recall.** Versioned, namespace-isolated Markdown stores maintained by built-in observer, dreamer, and checker loops with atomic rollback (`:revert`), paired with cross-agent read-only SQL + `pgvector`/pluggable semantic recall that scrubs secrets and XML-fences untrusted tool outputs.
 - **Multi-tenant.** Per-org namespaces, PostgreSQL row-level security, Cedar policies, and hash-chained audit logs.
 
 ## Quick example
@@ -322,7 +322,7 @@ steps:
 ## Memory and recall
 
 - **Stores** mount versioned Markdown at `/memory/<store>` with `read` or `write` access. Use `memory_patch` with `expectedVersion` for optimistic updates or restore a prior version.
-- **Upkeep** observes quiet conversations and consolidates notes daily in the store’s timezone. Customize the observer, dreamer, and checker with `upkeep.instructions`.
+- **Upkeep** runs built-in observer, dreamer, and checker loops per store—observing quiet conversations, consolidating notes nightly in the store’s timezone, and recording written versions for atomic rollback via `POST /v1/memory-dreams/{dream}:revert`. Customize them with `upkeep.instructions`.
 - **Recall** indexes finished turns from memory-enabled workloads. Tool summaries undergo secret scrubbing. Recalled tool output is marked as untrusted. Agents can recall conversations for the same owner across agents sharing a store.
 - **Search** with `recall_list`, `recall_read`, and `recall_search`. The pluggable `SearchBackend` defaults to PostgreSQL full-text and vector search. Set `DAIMYO_SEARCH_BACKEND=delphi` and configure Delphi for external indexing and retrieval.
 - **Forget** selected passages of your own conversations with `POST /v1/recall:forget`. This excludes them from recall and preserves the source conversations.
