@@ -101,7 +101,7 @@ pub fn next(
     match walk("steps", &spec.steps, scope, steps, now)? {
         Walk::Done(output) => Ok(Directive::Succeed { output }),
         Walk::Blocked(directive) => Ok(directive),
-        Walk::Failed { path, error } => Ok(Directive::Fail { path, error }),
+        Walk::Failed { path, error, .. } => Ok(Directive::Fail { path, error }),
     }
 }
 
@@ -358,7 +358,12 @@ fn apply_frame(scope: &mut Scope, row: &WorkflowStepRow) {
 enum Walk {
     Done(Value),
     Blocked(Directive),
-    Failed { path: String, error: String },
+    // Completed siblings belong to the list that failed, even for nested failures.
+    Failed {
+        path: String,
+        error: String,
+        outputs: Value,
+    },
 }
 
 fn walk(
@@ -409,6 +414,11 @@ fn walk(
                             StepStatus::Pending { attempt } => {
                                 Walk::Blocked(ready(comp_path, (**compensation).clone(), attempt))
                             }
+                            StepStatus::Descend(Walk::Failed { path, error, .. }) => Walk::Failed {
+                                path,
+                                error,
+                                outputs: Value::Object(outputs),
+                            },
                             StepStatus::Descend(child) => child,
                             StepStatus::Running => Walk::Blocked(Directive::Wait),
                             StepStatus::Succeeded { .. } => {
@@ -422,13 +432,25 @@ fn walk(
                             StepStatus::Failed { error } => Walk::Failed {
                                 path: comp_path,
                                 error,
+                                outputs: Value::Object(outputs),
                             },
                         }
                     }
-                    None => Walk::Failed { path, error },
+                    None => Walk::Failed {
+                        path,
+                        error,
+                        outputs: Value::Object(outputs),
+                    },
                 });
             }
             StepStatus::Descend(walk) => match walk {
+                Walk::Failed { path, error, .. } => {
+                    return Ok(Walk::Failed {
+                        path,
+                        error,
+                        outputs: Value::Object(outputs),
+                    });
+                }
                 Walk::Done(output) => {
                     outputs.insert(step.id.clone(), output);
                 }
@@ -676,9 +698,7 @@ fn parallel_status(
             Walk::Blocked(Directive::Wait) => waiting = true,
             Walk::Blocked(Directive::Start { steps }) => ready_steps.extend(steps),
             Walk::Blocked(_) => waiting = true,
-            Walk::Failed { path, error } => {
-                return Ok(StepStatus::Descend(Walk::Failed { path, error }));
-            }
+            failure @ Walk::Failed { .. } => return Ok(StepStatus::Descend(failure)),
         }
     }
     if !ready_steps.is_empty() {
@@ -723,9 +743,7 @@ fn map_status(
         apply_frame_value(&mut child, &frame);
         match walk(&prefix, &map.steps, child, steps, now)? {
             Walk::Done(output) => outputs[index] = output,
-            Walk::Failed { path, error } => {
-                return Ok(StepStatus::Descend(Walk::Failed { path, error }));
-            }
+            failure @ Walk::Failed { .. } => return Ok(StepStatus::Descend(failure)),
             Walk::Blocked(Directive::Wait) => inflight += 1,
             Walk::Blocked(Directive::Start { steps }) => {
                 if inflight < map.max_concurrency {
@@ -939,9 +957,9 @@ pub fn settled_containers(
                 Ok(output.get("output").cloned().unwrap_or(Value::Null))
             }
             StepStatus::Failed { error } => Err(error),
-            StepStatus::Descend(Walk::Failed { path: child, error }) => {
-                Err(format!("{child}: {error}"))
-            }
+            StepStatus::Descend(Walk::Failed {
+                path: child, error, ..
+            }) => Err(format!("{child}: {error}")),
             StepStatus::Pending { .. } | StepStatus::Descend(_) => continue,
             StepStatus::Running => continue,
         };
@@ -1064,28 +1082,45 @@ fn machine_status(
         .with_machine(v["machine"].clone())
         .with_steps(json!({}));
     let prefix = format!("{path}.visit[{}-{n}:{name}]", row.attempt);
-    match walk(&prefix, &state.enter, child.clone(), steps, now)? {
-        Walk::Done(outputs) => child = child.with_steps(outputs),
-        Walk::Failed { error, .. } => return Err(error),
+    let (edges, failure) = match walk(&prefix, &state.enter, child.clone(), steps, now)? {
+        Walk::Done(outputs) => {
+            child = child.with_steps(outputs);
+            if let Some(c) = &state.r#continue {
+                let input = eval_input(&c.input, &child, "continue.input")
+                    .map_err(|_| "continuation_rejected".to_owned())?;
+                return Ok(StepStatus::Descend(Walk::Blocked(Directive::Continue {
+                    path: path.to_owned(),
+                    input,
+                    version: c.version,
+                })));
+            }
+            if let Some(expr) = &state.r#return {
+                let output = eval_input(expr, &child, "machine.return")?;
+                return Ok(StepStatus::Succeeded {
+                    output: json!({"output":output,"state":"succeeded"}),
+                    frame: None,
+                });
+            }
+
+            (&state.transitions, None)
+        }
+        Walk::Failed {
+            path: failed_path,
+            error,
+            outputs,
+        } => {
+            if state.on_failure.is_empty() {
+                return Err(error);
+            }
+            let mut binding = error_binding(&failed_path, &error, steps);
+            binding["state"] = json!(name);
+            binding["transitions"] = json!(n);
+            child = child.with_steps(outputs).with_error(binding);
+            (&state.on_failure, Some(error))
+        }
         other => return Ok(StepStatus::Descend(other)),
-    }
-    if let Some(c) = &state.r#continue {
-        let input = eval_input(&c.input, &child, "continue.input")
-            .map_err(|_| "continuation_rejected".to_owned())?;
-        return Ok(StepStatus::Descend(Walk::Blocked(Directive::Continue {
-            path: path.to_owned(),
-            input,
-            version: c.version,
-        })));
-    }
-    if let Some(expr) = &state.r#return {
-        let output = eval_input(expr, &child, "machine.return")?;
-        return Ok(StepStatus::Succeeded {
-            output: json!({"output":output,"state":"succeeded"}),
-            frame: None,
-        });
-    }
-    for t in &state.transitions {
+    };
+    for t in edges {
         if let Some(expr) = &t.when
             && !Expr::compile(expr)
                 .map_err(|e| e.to_string())?
@@ -1117,7 +1152,7 @@ fn machine_status(
             }],
         })));
     }
-    Err("no_matching_transition".into())
+    Err(failure.unwrap_or_else(|| "no_matching_transition".into()))
 }
 
 #[cfg(test)]

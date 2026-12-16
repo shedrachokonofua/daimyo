@@ -191,7 +191,8 @@ Generate CRDs with `daimyo-server crds` or use the [Helm CRDs](deploy/helm/daimy
 - **Request work** with `board.request`. Supply `input`, set `assignee` to wake a member, or omit it for an open pool item. The engine checks `resultSchema` on completion and preserves the first terminal outcome (`done`, `failed` with a reason, or `canceled`).
 - **Read or cancel** with `board.collect` for a snapshot, `board.await` for completion, or `board.cancel`. The default `try` cancels immediately. For active work, `wait` records `cancel_requested`, releases the lease, and waits for acknowledgment, turn end, or a racing `done`.
 - **Defer a wait** with `approval.wait: false` or `workflow.wait: false`. The step returns `approvalId` or `runId`. Board requests use `onRunClose` and children use `onParentClose` to choose `abandon` (default) or `cancel`.
-- **Race sources** with `await.any`. The first ready source in declaration order wins. Combine `signal`, `approval`, `board` (`item` or `items`), `workflow` (`run` or `runs`), `after` durations, and `until` timestamps. Lists of items or runs support `mode: any` or `all`.
+- **Race sources** with `await.any`. The first ready source in declaration order wins. Combine `signal`, `approval`, `board` (`item` or `items`), `workflow` (`run` or `runs`), `after` durations, and `until` timestamps. Lists of items, runs, or approvals support `mode: any` or `all` (default).
+- **Wait for approvals** with `approval: input.id` or `approval: {id: input.id}` for a single decision. Use `approval: {ids: run.openHandles.approvals, mode: any}` for the first settled approvals and the remaining `pendingIds`.
 
 ### Durable signals
 
@@ -199,14 +200,15 @@ Generate CRDs with `daimyo-server crds` or use the [Helm CRDs](deploy/helm/daimy
 - Declare optional payload schemas in `spec.signals`. Invalid direct submissions return HTTP 400. Invalid trigger payloads and signals that fail per-message selection go to dead letters.
 - Select `one`, `all`, or `latest`. Use CEL `filter` to match messages, `orderBy` to rank them, and `supersedeThrough` to retire matches at or below a cutoff.
 - Keyed event triggers support `onOverlap: skip`, `defer`, or `signal` (requires `signalName`). Triggers also support cooldowns and batching. HMAC webhooks can publish external events.
-- Within a workflow, target runs by ID or by `workflow` and `key` with `workflow.signal` and `workflow.cancel`. Targets must share the caller’s org, project, and principal.
+- HTTP and `workflow.signal` require Cedar `workflow::signal`. User and service owners can signal their own runs. Org policies can authorize other senders without granting cancellation.
+- Within a workflow, signal or cancel another run by ID or by `workflow` and `key` in the same org and project. Waiting on or canceling a run also requires the same principal.
 
 ### Machines and continuation
 
 - **Start** with a state name or CEL expression in `initial`. The machine inherits workflow input unless `input` overrides it.
 - **Visit** a state’s `enter` graph, then take the first matching transition. Omit `with` to keep `state.input`.
 - **Bound** nonterminal transitions with `maxTransitions`. At the limit, a terminal target still runs. Other targets divert to a terminal `onLimit` state or fail with `max_transitions`.
-- **Handle failures** in `onFailure` using `error.code`, `error.message`, and `error.path`. Machine failures can also expose `error.state` and `error.transitions`.
+- **Recover from entry failures** with an ordered state-level `onFailure` list. Guards and `with` can read completed steps and `error` (`code`, `message`, `path`, `state`, `transitions`). An unmatched error reaches the machine step’s own `onFailure` handler.
 - **Finish** with `return`, or use `continue` in a top-level machine to start a successor. The prior run records `continued` and `successorRunId`. Up to 100 handoffs carry the trigger key and pending signals forward without extending the deadline.
 - **Choose a revision.** The default `version: latest` tries the active definition and falls back to the pinned one. Use `pin` to skip the upgrade. A rejected handoff raises `continuation_rejected`.
 - **Track ownership** with `run.id` and `run.openHandles`. The successor takes over open `children`, `boardItems`, and `approvals`, each tagged with `policy`. `await.any` workflow sources, `workflow.signal`, and `workflow.cancel` follow successor IDs.

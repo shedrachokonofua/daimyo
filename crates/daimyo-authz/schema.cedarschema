@@ -131,6 +131,7 @@ action
   "workflow::start",
   "workflow::read",
   "workflow::cancel",
+  "workflow::signal",
   "approval::read",
   "approval::resolve",
   "sandbox::create",

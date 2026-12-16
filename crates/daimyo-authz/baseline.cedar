@@ -419,6 +419,26 @@ when {
   resource.owner == principal.sub
 };
 
+@id("baseline-workflow-run-owner-signal")
+permit (
+  principal is User,
+  action == Action::"workflow::signal",
+  resource is WorkflowRun
+)
+when {
+  resource.owner == principal.sub
+};
+
+@id("baseline-workflow-run-owner-signal-service")
+permit (
+  principal is Service,
+  action == Action::"workflow::signal",
+  resource is WorkflowRun
+)
+when {
+  resource.owner == principal.sub
+};
+
 // Attestations (M5): org users and services (CI) may post them; rule 1 still
 // confines them to their own org, and any org `forbid` overrides these permits.
 @id("baseline-default-attestation-write")

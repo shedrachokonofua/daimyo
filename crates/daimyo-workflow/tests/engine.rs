@@ -290,6 +290,32 @@ impl FakeLauncher {
 
 #[async_trait]
 impl TaskLauncher for FakeLauncher {
+    async fn authorize_workflow_signal(
+        &self,
+        principal: &Principal,
+        org: &OrgName,
+        workflow: &str,
+        run_id: &str,
+        owner: &str,
+    ) -> Result<(), Problem> {
+        let decision = permit_workflows().evaluate(&daimyo_authz::AuthzRequest {
+            principal: principal.clone(),
+            action: daimyo_authz::Action::WorkflowSignal,
+            resource: daimyo_authz::Resource::WorkflowRun {
+                org: org.clone(),
+                workflow: workflow.into(),
+                id: run_id.into(),
+                owner: owner.into(),
+            },
+            context: Default::default(),
+        });
+        if decision.allowed {
+            Ok(())
+        } else {
+            Err(Problem::new(ProblemKind::PolicyDenied))
+        }
+    }
+
     async fn authorize_board(
         &self,
         _principal: &Principal,
@@ -570,6 +596,11 @@ impl daimyo_workflow::AuthzSource for BaselineAuthz {
 }
 fn permit_workflows() -> Authorizer {
     let permits = [
+        (
+            "gitlab-signal",
+            r#"permit(principal is Service, action == Action::"workflow::signal",
+            resource in Workflow::"cicada-intent") when { principal.sub like "trigger:ext.gitlab.*" };"#,
+        ),
         (
             "org-workflow-start",
             r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#,
@@ -4500,6 +4531,19 @@ async fn signal_child_deferred_approval_and_cancel() {
     );
     assert_eq!(w.drain(&id, 3).await, WorkflowRunState::Running);
     let approval = step_output(&w.store, &id, "steps.review").await.unwrap();
+    // The original shorthand persisted a singular snapshot. A rolling upgrade
+    // must resume that wait without evaluating the selector again.
+    let mut conn = w.store.engine_conn().await.unwrap();
+    let changed = sqlx::query(
+        "UPDATE workflow_steps SET input=$1 WHERE workflow_run_id=$2 AND step_path='steps.human'",
+    )
+    .bind(json!({"any":[{"kind":"approval","id":approval["approvalId"]}]}))
+    .bind(&id)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    drop(conn);
     w.approvals()
         .resolve_with_note(
             &user(),
@@ -4875,5 +4919,301 @@ async fn unassigned_request_survives_sweep_and_wait_cancel_observes_completion()
     assert_eq!(
         step_output(&w.store, &run, "steps.stop").await.unwrap()["result"],
         42
+    );
+}
+
+#[tokio::test]
+async fn state_failure_routes_in_order_with_completed_visit_outputs_and_error_context() {
+    let w = World::new(&[("siege/prepare", json!("ready"))]).await;
+    w.launcher.refuse("siege/strict");
+    w.mirror("recover",spec(json!([{"id":"flow","machine":{
+        "initial":"first","maxTransitions":1,"onLimit":"wrong",
+        "states":{
+            "first":{"transitions":[{"to":"check"}]},
+            "check":{"enter":[agent("prepare","prepare","state.input"),agent("check","strict","input")],
+                "return":"false",
+                "onFailure":[
+                    {"when":"error.code == 'timeout'","to":"wrong"},
+                    {"when":"error.code == 'step_failed' && error.state == state.name && error.transitions == machine.transitions",
+                     "to":"end","with":"[error.path, error.message, error.state, error.transitions, steps.prepare.output, run.id, state.input, input]"},
+                    {"to":"wrong"}
+                ]},
+            "end":{"return":"state.input"},
+            "wrong":{"return":"false"}
+        }
+    }}]))).await;
+    let input = json!({"id":"draft"});
+    let id = w.start("recover", input.clone()).await;
+    assert_eq!(
+        w.drain(&id, 6).await,
+        WorkflowRunState::Succeeded,
+        "{:?}",
+        w.run_row(&id).await.failure
+    );
+    assert_eq!(
+        step_output(&w.store, &id, "steps.flow").await,
+        Some(json!([
+            "steps.flow.visit[1-1:check].check",
+            "input does not match the schema of strict",
+            "check",
+            1,
+            "ready",
+            id,
+            input,
+            input
+        ]))
+    );
+}
+
+#[tokio::test]
+async fn state_failure_limit_inherits_input_and_unmatched_errors_reach_outer_handler() {
+    let w = World::new(&[]).await;
+    w.launcher.refuse("siege/strict");
+    let mut machine = json!({"initial":"retry","maxTransitions":1,"onLimit":"limit","input":"input.value",
+        "states":{"retry":{"enter":[agent("bad","strict","input")],"transitions":[{"to":"limit"}],
+            "onFailure":[{"to":"retry"}]},"limit":{"return":"[machine.nextState,state.input]"}}});
+    let limited = machine.clone();
+    machine["states"]["retry"]["onFailure"][0]["when"] = json!("false");
+    w.mirror(
+        "retry",
+        spec(json!([
+            {"id":"limited","machine":limited},
+            {"id":"bubble","machine":machine,"onFailure":agent("handle","handle","error.message")}
+        ])),
+    )
+    .await;
+    let id = w.start("retry", json!({"value":42})).await;
+    assert_eq!(
+        w.drain(&id, 8).await,
+        WorkflowRunState::Succeeded,
+        "{:?}",
+        w.run_row(&id).await.failure
+    );
+    assert_eq!(
+        step_output(&w.store, &id, "steps.limited").await,
+        Some(json!(["retry", 42]))
+    );
+    assert_eq!(
+        step_row(&w.store, &id, "steps.bubble")
+            .await
+            .error
+            .as_deref(),
+        Some("input does not match the schema of strict")
+    );
+    assert_eq!(
+        step_row(&w.store, &id, "steps.bubble.onFailure.handle")
+            .await
+            .state,
+        WorkflowStepState::Succeeded
+    );
+}
+
+fn deferred_review(id: &str) -> Value {
+    json!({"id":id,"approval":{"wait":false,"title":"'Review'","assignees":["user:shdrch"],"form":{"type":"object"},"decisions":["accept"]}})
+}
+
+#[tokio::test]
+async fn approval_waits_snapshot_handles_aggregate_and_expire_once() {
+    let w = World::new(&[]).await;
+    let both = "[steps.a.output.approvalId,steps.b.output.approvalId,steps.a.output.approvalId]";
+    w.mirror("reviews",spec(json!([
+        deferred_review("a"),deferred_review("b"),
+        {"id":"first","await":{"any":[{"approval":{"ids":"run.openHandles.approvals","mode":"any"}}]}},
+        {"id":"both","await":{"any":[{"approval":{"ids":both,"mode":"all"}}]}},
+        {"id":"one","await":{"any":[{"approval":{"id":"steps.a.output.approvalId"}}]}},
+        {"id":"short","await":{"any":[{"approval":"steps.a.output.approvalId"}]}},
+        {"id":"empty","await":{"any":[{"approval":{"ids":"run.openHandles.approvals"}}]}}
+    ]))).await;
+    let run = w.start("reviews", json!({})).await;
+    assert_eq!(w.drain(&run, 3).await, WorkflowRunState::Running);
+    let a = step_output(&w.store, &run, "steps.a").await.unwrap()["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = step_output(&w.store, &run, "steps.b").await.unwrap()["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    w.approvals()
+        .resolve(
+            &user(),
+            &a,
+            Resolution {
+                decision: "accept".into(),
+                values: json!({"note":"yes"}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.drain(&run, 3).await, WorkflowRunState::Running);
+    let resolved = json!({"approvalId":a,"outcome":"resolved","decision":"accept","values":{"note":"yes"},"resolvedBy":"user:shdrch"});
+    assert_eq!(
+        step_output(&w.store, &run, "steps.first").await,
+        Some(json!({"kind":"approval","results":[resolved],"pendingIds":[b]}))
+    );
+    let mut conn = w.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE approvals SET expires_at=now()-interval '1 minute' WHERE id=$1")
+        .bind(&b)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.drain(&run, 4).await,
+        WorkflowRunState::Succeeded,
+        "{:?}",
+        w.run_row(&run).await.failure
+    );
+    let expired =
+        json!({"approvalId":b,"outcome":"expired","decision":null,"values":null,"resolvedBy":null});
+    assert_eq!(
+        step_output(&w.store, &run, "steps.both").await,
+        Some(json!({"kind":"approval","results":[resolved,expired],"pendingIds":[]}))
+    );
+    let mut single = resolved;
+    single["kind"] = json!("approval");
+    for path in ["steps.one", "steps.short"] {
+        assert_eq!(
+            step_output(&w.store, &run, path).await.as_ref(),
+            Some(&single)
+        );
+    }
+    assert_eq!(
+        step_output(&w.store, &run, "steps.empty").await,
+        Some(json!({"kind":"approval","results":[],"pendingIds":[]}))
+    );
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit WHERE action='approval::expire' AND detail->>'approvalId'=$1",
+    )
+    .bind(&b)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn workflow_signal_can_cross_owners_by_policy_but_join_and_cancel_cannot() {
+    let w = World::new(&[]).await;
+    w.mirror(
+        "cicada-intent",
+        spec(json!([{"id":"wait","await":{"any":[{"signal":"merge"}]}}])),
+    )
+    .await;
+    let target = w.start("cicada-intent", json!({})).await;
+    assert_eq!(w.drain(&target, 2).await, WorkflowRunState::Running);
+    let send = json!({"id":"send","workflow":{"signal":{"run":"input.target","name":"merge","input":"run.id"}}});
+    let join = json!({"id":"join","await":{"any":[{"workflow":{"run":"input.target"}}]}});
+    let cancel = json!({"id":"stop","workflow":{"cancel":{"run":"input.target"}}});
+    for (name, step, sub, expected) in [
+        (
+            "denied",
+            send.clone(),
+            "trigger:other",
+            WorkflowRunState::Failed,
+        ),
+        (
+            "join",
+            join,
+            "trigger:ext.gitlab.push",
+            WorkflowRunState::Failed,
+        ),
+        (
+            "cancel",
+            cancel,
+            "trigger:ext.gitlab.push",
+            WorkflowRunState::Failed,
+        ),
+        (
+            "allowed",
+            send,
+            "trigger:ext.gitlab.push",
+            WorkflowRunState::Succeeded,
+        ),
+    ] {
+        w.mirror(name, spec(json!([step]))).await;
+        let sender = Principal::Service {
+            org: ORG.parse().unwrap(),
+            id: sub.into(),
+        };
+        let run = w
+            .admission()
+            .start(
+                &sender,
+                StartWorkflow {
+                    org: ORG.parse().unwrap(),
+                    project: PROJECT.parse().unwrap(),
+                    workflow: name.into(),
+                    input: json!({"target":target}),
+                    idempotency_key: None,
+                    trigger: TriggerInfo::new(TriggerKind::Api, sub),
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            w.drain(&run, 3).await,
+            expected,
+            "{name}: {:?}",
+            w.run_row(&run).await.failure
+        );
+        let inbox = w.admission().get(&user(), &target).await.unwrap().signals;
+        if expected == WorkflowRunState::Succeeded {
+            assert_eq!(inbox.len(), 1);
+            assert_eq!(w.drain(&target, 3).await, WorkflowRunState::Succeeded);
+            assert_eq!(
+                step_output(&w.store, &target, "steps.wait").await.unwrap()["input"],
+                run
+            );
+        } else {
+            assert!(inbox.is_empty());
+            assert_eq!(w.run_row(&target).await.state, WorkflowRunState::Running);
+        }
+    }
+}
+
+#[tokio::test]
+async fn approval_lists_cannot_read_or_expire_another_runs_approval() {
+    let w = World::new(&[]).await;
+    w.mirror(
+        "owner",
+        spec(json!([
+            deferred_review("review"),{"id":"park","await":{"any":[{"signal":"next"}]}}
+        ])),
+    )
+    .await;
+    let owner = w.start("owner", json!({})).await;
+    assert_eq!(w.drain(&owner, 2).await, WorkflowRunState::Running);
+    let approval = step_output(&w.store, &owner, "steps.review").await.unwrap();
+    let id = approval["approvalId"].as_str().unwrap();
+    let mut conn = w.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE approvals SET expires_at=now()-interval '1 minute' WHERE id=$1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    w.mirror(
+        "foreign",
+        spec(json!([
+            {"id":"check","await":{"any":[{"approval":{"ids":"input.ids"}}]}}
+        ])),
+    )
+    .await;
+    let other = w.start("foreign", json!({"ids":[id]})).await;
+    assert_eq!(w.drain(&other, 2).await, WorkflowRunState::Failed);
+    assert_eq!(
+        step_row(&w.store, &other, "steps.check")
+            .await
+            .error
+            .as_deref(),
+        Some("unknown approval")
+    );
+    assert_eq!(
+        daimyo_store::approvals::get(&mut conn, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        daimyo_store::approvals::ApprovalState::Open
     );
 }

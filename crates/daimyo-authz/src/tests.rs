@@ -2453,3 +2453,80 @@ fn swarm_baseline_permits_owner_and_own_member_only_and_blocks_external() {
             .allowed
     );
 }
+
+#[test]
+fn signal_is_confined_to_run_owners_by_default() {
+    let authz = authorizer(&[]);
+    for owner in [
+        user("seven30", "alice", &[]),
+        service("seven30", "trigger:nightly"),
+    ] {
+        for (sub, allowed) in [(owner.sub(), true), ("user:bob".into(), false)] {
+            let decision = authz.evaluate(&request(
+                owner.clone(),
+                Action::WorkflowSignal,
+                user_run_resource(&sub),
+            ));
+            assert_eq!(decision.allowed, allowed, "{decision:?}");
+        }
+    }
+    for foreign in [
+        user("other", "alice", &[]),
+        service("other", "trigger:nightly"),
+    ] {
+        let run = user_run_resource(&foreign.sub());
+        assert!(
+            !authz
+                .evaluate(&request(foreign, Action::WorkflowSignal, run))
+                .allowed
+        );
+    }
+}
+
+#[test]
+fn a_trigger_can_be_granted_signal_only_on_runs_of_one_workflow() {
+    let authz = authorizer(&[(
+        "gitlab-signal",
+        r#"
+        permit(principal is Service, action == Action::"workflow::signal",
+               resource in Workflow::"cicada-intent")
+        when { principal.sub like "trigger:ext.gitlab.*" };"#,
+    )]);
+    let allowed = |tenant, sub, action, name: &str| {
+        let run = Resource::WorkflowRun {
+            org: org("seven30"),
+            workflow: name.to_owned(),
+            id: "run1".into(),
+            owner: "user:alice".into(),
+        };
+        authz
+            .evaluate(&request(service(tenant, sub), action, run))
+            .allowed
+    };
+    let sub = "trigger:ext.gitlab.merge";
+    assert!(allowed(
+        "seven30",
+        sub,
+        Action::WorkflowSignal,
+        "cicada-intent"
+    ));
+    assert!(!allowed(
+        "seven30",
+        sub,
+        Action::WorkflowCancel,
+        "cicada-intent"
+    ));
+    assert!(!allowed("seven30", sub, Action::WorkflowSignal, "nightly"));
+    assert!(!allowed(
+        "seven30",
+        "trigger:other",
+        Action::WorkflowSignal,
+        "cicada-intent"
+    ));
+    assert!(!allowed(
+        "other",
+        sub,
+        Action::WorkflowSignal,
+        "cicada-intent"
+    ));
+}

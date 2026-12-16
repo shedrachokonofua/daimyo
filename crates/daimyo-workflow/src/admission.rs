@@ -444,7 +444,7 @@ impl WorkflowAdmission {
         Ok(view)
     }
 
-    /// Authorize a message against the run using its existing mutation permission.
+    /// Authorize delivery with `workflow::signal` on the addressed run.
     pub async fn signal(
         &self,
         principal: &Principal,
@@ -460,7 +460,7 @@ impl WorkflowAdmission {
             .ok_or_else(|| not_found("workflow run", id))?;
         self.authorize(
             principal,
-            Action::WorkflowCancel,
+            Action::WorkflowSignal,
             Resource::WorkflowRun {
                 org: row.org_id.parse().map_err(into_problem)?,
                 workflow: row.workflow,

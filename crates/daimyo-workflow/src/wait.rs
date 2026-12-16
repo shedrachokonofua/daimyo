@@ -6,22 +6,30 @@ use daimyo_expr::Scope;
 use daimyo_store::{board, swarms, workflow_runs::WorkflowRunRow};
 use daimyo_types::crd::{SignalOptions, SignalSource, WorkflowTarget};
 use daimyo_types::{
-    crd::{AwaitSource, BoardOperation, BoardSelection, StepKind},
+    crd::{ApprovalSource, AwaitSource, BoardOperation, BoardSelection, StepKind},
     ids::{SwarmId, SwarmItemId},
     swarm::SwarmState,
 };
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 
-pub(crate) fn ids(
-    scope: &Scope,
-    one: &Option<String>,
-    many: &Option<String>,
-) -> Result<Vec<String>, String> {
+fn ids(scope: &Scope, one: Option<&str>, many: Option<&str>) -> Result<Vec<String>, String> {
     let mut values = match (one, many) {
         (Some(expr), None) => vec![graph::eval_string(expr, scope, "item")?],
-        (None, Some(expr)) => serde_json::from_value(graph::eval_input(expr, scope, "items")?)
-            .map_err(|e| format!("expected ID list: {e}"))?,
+        (None, Some(expr)) => {
+            let list = graph::eval_input(expr, scope, "items")?;
+            list.as_array()
+                .ok_or("expected ID list")?
+                .iter()
+                .map(|v| {
+                    // run.openHandles entries share an id field across all three kinds.
+                    v.as_str()
+                        .or_else(|| v.get("id")?.as_str())
+                        .map(str::to_owned)
+                        .ok_or_else(|| "expected an ID or open handle".to_owned())
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        }
         _ => return Err("expected one ID or a list".into()),
     };
     let mut seen = std::collections::HashSet::new();
@@ -60,7 +68,7 @@ async fn selection(
     swarm: &SwarmId,
     s: &BoardSelection,
 ) -> Result<Value, StartError> {
-    let items = ids(scope, &s.item, &s.items).map_err(Step)?;
+    let items = ids(scope, s.item.as_deref(), s.items.as_deref()).map_err(Step)?;
     for item in &items {
         let id = SwarmItemId::new(item.clone()).map_err(|e| Step(e.to_string()))?;
         swarms::get_item(c, swarm, &id)
@@ -140,30 +148,61 @@ pub(crate) async fn start(
         StepKind::Await(a) => {
             for src in &a.any {
                 match src {
-AwaitSource::After(_) | AwaitSource::Until(_)=>{
- let at=match src{
- AwaitSource::After(v) if v=="0s"=>Utc::now(),
- AwaitSource::After(v)=>Utc::now()+daimyo_types::crd::Duration::parse(v).map_err(Step)?.to_time_delta(),
- AwaitSource::Until(expr)=>graph::eval_string(expr,scope,"until").map_err(Step)?.parse::<DateTime<Utc>>().map_err(|e|Step(e.to_string()))?,
- _=>unreachable!()
- };
- crate::engine::schedule_deadline(c,run,"await",at).await?;
- sources.push(json!({"kind":"timer","at":at}));
- }
- AwaitSource::Approval(expr)=>sources.push(json!({"kind":"approval","id":graph::eval_string(expr,scope,"approval").map_err(Step)?})),
- AwaitSource::Workflow(t)=>sources.push(json!({"kind":"workflow","ids":ids(scope,&t.run,&t.runs).map_err(Step)?,"single":t.run.is_some(),"mode":t.mode})),
- AwaitSource::Signal(sel)=>{
- let opts=match sel{SignalSource::Name(name)=>SignalOptions{name:name.clone(),..Default::default()},SignalSource::Options(o)=>o.clone()};
- let mut snap=json!(opts);
- snap["kind"]=json!("signal");
- if let Some(expr)=opts.supersede_through{snap["cutoff"]=graph::eval_input(&expr,scope,"supersedeThrough").map_err(Step)?;}
- sources.push(snap);
- }
+                    AwaitSource::After(_) | AwaitSource::Until(_) => {
+                        let at = match src {
+                            AwaitSource::After(v) if v == "0s" => Utc::now(),
+                            AwaitSource::After(v) => {
+                                Utc::now()
+                                    + daimyo_types::crd::Duration::parse(v)
+                                        .map_err(Step)?
+                                        .to_time_delta()
+                            }
+                            AwaitSource::Until(expr) => graph::eval_string(expr, scope, "until")
+                                .map_err(Step)?
+                                .parse::<DateTime<Utc>>()
+                                .map_err(|e| Step(e.to_string()))?,
+                            _ => unreachable!(),
+                        };
+                        crate::engine::schedule_deadline(c, run, "await", at).await?;
+                        sources.push(json!({"kind":"timer","at":at}));
+                    }
+                    AwaitSource::Approval(sel) => {
+                        let (one, many, mode) = match sel {
+                            ApprovalSource::Id(expr) => (Some(expr.as_str()), None, None),
+                            ApprovalSource::Selection(s) => {
+                                (s.id.as_deref(), s.ids.as_deref(), s.mode.as_deref())
+                            }
+                        };
+                        let ids = ids(scope, one, many).map_err(Step)?;
+                        sources.push(
+                            json!({"kind":"approval","ids":ids,"single":one.is_some(),"mode":mode}),
+                        );
+                    }
+                    AwaitSource::Workflow(t) => {
+                        let ids = ids(scope, t.run.as_deref(), t.runs.as_deref()).map_err(Step)?;
+                        sources.push(json!({"kind":"workflow","ids":ids,"single":t.run.is_some(),"mode":t.mode}));
+                    }
+                    AwaitSource::Signal(sel) => {
+                        let opts = match sel {
+                            SignalSource::Name(name) => SignalOptions {
+                                name: name.clone(),
+                                ..Default::default()
+                            },
+                            SignalSource::Options(o) => o.clone(),
+                        };
+                        let mut snap = json!(opts);
+                        snap["kind"] = json!("signal");
+                        if let Some(expr) = opts.supersede_through {
+                            snap["cutoff"] = graph::eval_input(&expr, scope, "supersedeThrough")
+                                .map_err(Step)?;
+                        }
+                        sources.push(snap);
+                    }
                     AwaitSource::Board {
                         swarm: expr,
                         selection: s,
                     } => {
-                        let id = swarm(tasks,false,c, run, scope, expr).await?;
+                        let id = swarm(tasks, false, c, run, scope, expr).await?;
                         sources.push(selection(c, scope, &id, s).await?);
                     }
                 }
@@ -191,6 +230,40 @@ fn aggregate(src: &Value, results: Vec<Value>, pending: Vec<String>) -> Option<V
         return Some(result);
     }
     Some(json!({"kind":src["kind"],"results":results,"pendingIds":pending}))
+}
+
+async fn approval_result(
+    c: &mut PgConnection,
+    run: &WorkflowRunRow,
+    id: &str,
+) -> Result<Option<Value>, StartError> {
+    use daimyo_store::approvals::{self, ApprovalState};
+
+    let owned = |a: &approvals::ApprovalRow| a.org_id == run.org_id && a.workflow_run_id == run.id;
+    let mut a = approvals::get(c, id)
+        .await
+        .map_err(into_problem)?
+        .filter(owned)
+        .ok_or_else(|| Step("unknown approval".into()))?;
+    if a.state == ApprovalState::Open && a.expires_at.is_some_and(|at| at <= Utc::now()) {
+        if approvals::expire(c, id).await.map_err(into_problem)? {
+            crate::approvals::audit_terminal_approval(c, &a, "expired").await?;
+            a.state = ApprovalState::Expired;
+        } else {
+            // A concurrent resolver won the conditional update.
+            a = approvals::get(c, id)
+                .await
+                .map_err(into_problem)?
+                .filter(owned)
+                .ok_or_else(|| Step("unknown approval".into()))?;
+        }
+    }
+    Ok((a.state != ApprovalState::Open).then(|| {
+        json!({
+            "approvalId":a.id,"outcome":a.state.as_str(),"decision":a.decision,
+            "values":a.values,"resolvedBy":a.resolved_by,
+        })
+    }))
 }
 
 pub(crate) async fn check(
@@ -234,39 +307,33 @@ pub(crate) async fn check(
                 }
                 continue;
             }
-            Some("approval") => {
-                use daimyo_store::approvals::{self, ApprovalState};
-                let a = approvals::get(c, src["id"].as_str().unwrap_or_default())
-                    .await
-                    .map_err(into_problem)?
-                    .filter(|a| a.workflow_run_id == run.id)
-                    .ok_or_else(|| Step("unknown approval".into()))?;
-                if a.state == ApprovalState::Open {
-                    if a.expires_at.is_some_and(|at| at <= Utc::now())
-                        && approvals::expire(c, &a.id).await.map_err(into_problem)?
-                    {
-                        crate::approvals::audit_terminal_approval(c, &a, "expired").await?;
-                        return Ok(Some(
-                            json!({"kind":"approval","approvalId":a.id,"outcome":"expired"}),
-                        ));
-                    }
-                    continue;
-                }
-                return Ok(Some(
-                    json!({"kind":"approval","approvalId":a.id,"outcome":a.state.as_str(),"decision":a.decision,"values":a.values,"resolvedBy":a.resolved_by}),
-                ));
-            }
             _ => {}
         }
         let mut results = vec![];
         let mut pending = vec![];
+        // Runs already parked before approval lists shipped have a singular snapshot.
+        let legacy;
+        let src = if src["kind"] == "approval" && src["id"].is_string() {
+            legacy = json!({"kind":"approval","ids":[src["id"]],"single":true});
+            &legacy
+        } else {
+            src
+        };
         for id in src["ids"]
             .as_array()
             .ok_or_else(|| Step("missing ids".into()))?
         {
             let id = id.as_str().ok_or_else(|| Step("invalid id".into()))?;
+            if src["kind"] == "approval" {
+                if let Some(result) = approval_result(c, run, id).await? {
+                    results.push(result);
+                } else {
+                    pending.push(id.to_owned());
+                }
+                continue;
+            }
             if src["kind"] == "workflow" {
-                let child = target(c, run, id).await?;
+                let child = target(c, run, id, TargetAccess::SamePrincipal).await?;
                 if child.state.is_terminal() {
                     results.push(json!({"id":id,"runId":child.id,"outcome":child.state.as_str(),"output":child.output,"error":child.failure}));
                 } else {
@@ -295,9 +362,83 @@ pub(crate) async fn check(
     Ok(None)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TargetAccess<'a> {
+    SamePrincipal,
+    Signal(&'a dyn crate::TaskLauncher),
+}
+
+async fn target(
+    c: &mut PgConnection,
+    parent: &WorkflowRunRow,
+    id: &str,
+    access: TargetAccess<'_>,
+) -> Result<WorkflowRunRow, StartError> {
+    let unavailable = || Step("unavailable workflow target".into());
+    let row = daimyo_store::workflow_runs::follow(c, id, false)
+        .await
+        .map_err(into_problem)?
+        .filter(|r| r.org_id == parent.org_id && r.project == parent.project && r.id != parent.id)
+        .ok_or_else(unavailable)?;
+    match access {
+        TargetAccess::SamePrincipal if row.principal != parent.principal => {
+            return Err(unavailable());
+        }
+        TargetAccess::SamePrincipal => {}
+        TargetAccess::Signal(tasks) => {
+            let principal = crate::engine::workflow_principal(parent)?;
+            tasks
+                .authorize_workflow_signal(
+                    &principal,
+                    principal.org(),
+                    &row.workflow,
+                    &row.id,
+                    &row.principal,
+                )
+                .await
+                .map_err(crate::engine::admission_error)?;
+        }
+    }
+    Ok(row)
+}
+
+pub(crate) async fn targets(
+    c: &mut PgConnection,
+    parent: &WorkflowRunRow,
+    scope: &Scope,
+    t: &WorkflowTarget,
+    access: TargetAccess<'_>,
+) -> Result<Vec<String>, StartError> {
+    let list = if let (Some(workflow), Some(expr)) = (&t.workflow, &t.key) {
+        let key = graph::eval_string(expr, scope, "workflow.key").map_err(Step)?;
+        vec![
+            daimyo_store::workflow_trigger_keys::get(c, &parent.org_id, workflow, &key)
+                .await
+                .map_err(into_problem)?
+                .and_then(|row| row.active_run_id)
+                .ok_or_else(|| Step("no active workflow key".into()))?,
+        ]
+    } else {
+        ids(scope, t.run.as_deref(), t.runs.as_deref()).map_err(Step)?
+    };
+    let mut targets = vec![];
+    for id in list {
+        targets.push(target(c, parent, &id, access).await?.id);
+    }
+    Ok(targets)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handle_lists_and_strings_share_stable_id_order() {
+        let scope = Scope::new().with_input(json!(["b",{"id":"a","policy":"cancel"},"b"]));
+        assert_eq!(ids(&scope, None, Some("input")).unwrap(), ["b", "a"]);
+        let invalid = Scope::new().with_input(json!([{"name":"missing"}]));
+        assert!(ids(&invalid, None, Some("input")).is_err());
+    }
+
     #[test]
     fn empty_and_partial_sets() {
         for mode in ["any", "all", "wait"] {
@@ -314,46 +455,4 @@ mod tests {
             }
         }
     }
-}
-
-pub(crate) async fn target(
-    c: &mut PgConnection,
-    parent: &WorkflowRunRow,
-    id: &str,
-) -> Result<WorkflowRunRow, StartError> {
-    daimyo_store::workflow_runs::follow(c, id, false)
-        .await
-        .map_err(into_problem)?
-        .filter(|r| {
-            r.org_id == parent.org_id
-                && r.project == parent.project
-                && r.principal == parent.principal
-                && r.id != parent.id
-        })
-        .ok_or_else(|| Step("unavailable workflow target".into()))
-}
-
-pub(crate) async fn targets(
-    c: &mut PgConnection,
-    parent: &WorkflowRunRow,
-    scope: &Scope,
-    t: &WorkflowTarget,
-) -> Result<Vec<String>, StartError> {
-    let list = if let (Some(workflow), Some(expr)) = (&t.workflow, &t.key) {
-        let key = graph::eval_string(expr, scope, "workflow.key").map_err(Step)?;
-        vec![
-            daimyo_store::workflow_trigger_keys::get(c, &parent.org_id, workflow, &key)
-                .await
-                .map_err(into_problem)?
-                .and_then(|row| row.active_run_id)
-                .ok_or_else(|| Step("no active workflow key".into()))?,
-        ]
-    } else {
-        ids(scope, &t.run, &t.runs).map_err(Step)?
-    };
-    let mut targets = vec![];
-    for id in list {
-        targets.push(target(c, parent, &id).await?.id);
-    }
-    Ok(targets)
 }

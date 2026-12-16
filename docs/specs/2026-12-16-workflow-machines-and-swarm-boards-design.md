@@ -38,10 +38,11 @@ For example, a publisher starts a draft review with an existing editorial team's
 - **`initial`** selects the first state (a static state name, or a CEL expression that evaluates to a declared state name so a continued run can resume where it left off).
 - **`enter`** runs ordinary workflow steps on each visit. A state can run an agent, a swarm, a child workflow, or deterministic operations alone.
 - **`transitions`** run after the entry steps finish. The first matching CEL condition selects the next state. `with` supplies its input. An unconditional final transition is the fallback. If none matches, the step fails (`error.code == "no_matching_transition"`).
+- **State-level `onFailure`** is an ordered list of transitions for an unhandled `enter` failure, after step retries and compensation. The first matching `when` wins. Guards and `with` see `input`, `run`, `state`, `machine`, completed siblings in `steps`, and `error` with the failing path, code, message, current state and transition count. Both transition lists preserve `state.input` when `with` is absent and share the same transition budget and `onLimit`. If no recovery edge matches, the original error reaches the machine step’s handler or fails the run.
 - **`return`** completes the machine and exposes its output to the surrounding graph. A terminal state may also declare **`continue`** (top-level machines only) to hand off to a linked successor run. Neither terminal form may declare `transitions`.
 - **`onLimit`** (optional) names a terminal state (`return` or top-level `continue`, validated at admission to have no `transitions`). Entering a terminal state on transition `maxTransitions` completes normally. If a non-terminal transition would exceed `maxTransitions`, Daimyo diverts it to `onLimit` with the chosen transition's `with` value as `state.input` and its intended target as `machine.nextState`. If `onLimit` is omitted, the machine step fails with `error.code == "max_transitions"` (matching [`loop.maxIterations`](../../crates/daimyo-workflow/src/graph.rs#L712)).
 
-The workflow's original `input` stays available throughout. `state.input` holds the value for the current visit, initially supplied by `machine.input`. Inside a state, `steps` refers to that visit's step outputs. Read-only `run` metadata (`run.id` and `run.openHandles`, listing open `children`, `boardItems` and `approvals` owned or tracked by the chain, each tagged with its close `policy`) is available across steps and visits. When a step fails and runs `onFailure`, Daimyo binds a structured `error` object (`code`, `message`, `path`, plus `state` and `transitions` for machines) in `onFailure`'s CEL scope so existing `condition` steps can branch on `error.code` (such as `"max_transitions"` or `"timeout"`).
+The workflow's original `input` stays available throughout. `state.input` holds the value for the current visit, initially supplied by `machine.input` or inherited from `input`. Inside a state, `steps` refers to that visit's step outputs. Read-only `run` metadata (`run.id` and `run.openHandles`, listing open `children`, `boardItems` and `approvals` owned or tracked by the chain, each tagged with its close `policy`) is available across steps and visits. When a step fails and runs `onFailure`, Daimyo binds a structured `error` object (`code`, `message`, `path`, plus `state` and `transitions` for machines) in `onFailure`'s CEL scope so existing `condition` steps can branch on `error.code` (such as `"max_transitions"` or `"timeout"`).
 
 For independent progress, place machines in separate `parallel` branches or inside a `map`. Each instance has its own visits, inputs and transition count (nested machines may use `return` for `onLimit`, not `continue`). Within a run, `maxTransitions` counts committed transitions, including deliberate re-entry into the same state. Receiving, filtering or consuming signals costs no transitions. The enclosing deadlines still apply.
 
@@ -94,7 +95,9 @@ Content-Type: application/json
 {"name":"draft.revised","input":{"draft":{"id":"guide","revision":8,"reviewBy":"2026-12-16T18:00:00Z"}}}
 ```
 
-Authorize the sender against the target run. A workflow may declare JSON Schemas for its signals under `spec.signals` (just like `spec.input.schema`). Validate incoming payloads against any declared schema **before** acknowledging receipt: direct calls receive `400` with validation details, and trigger-routed deliveries are dead-lettered without entering the inbox. Persist the signal ID, sequence, name, input and sender before acknowledging receipt. A retry with the same key and payload returns the same receipt. Reusing the key for different input is a conflict.
+HTTP signal delivery and `workflow.signal` authorize and audit Cedar `workflow::signal` on the target `WorkflowRun`. User and service owners have this permission by default within their org. An org policy can grant a trigger service permission to signal runs of a specific workflow independently of `workflow::cancel`. In-workflow targets must be other runs in the same org and project. Waiting and cancellation also require the same principal.
+
+A workflow may declare JSON Schemas for its signals under `spec.signals` (just like `spec.input.schema`). Validate incoming payloads against any declared schema **before** acknowledging receipt: direct calls receive `400` with validation details, and trigger-routed deliveries are dead-lettered without entering the inbox. Persist the signal ID, sequence, name, input and sender before acknowledging receipt. A retry with the same key and payload returns the same receipt. Reusing the key for different input is a conflict.
 
 Today's [`waitEvent`](../../crates/daimyo-workflow/src/engine.rs#L203) matches events against open waits. A signal remains available even if no step is listening yet. It never rewrites `input`, interrupts an entry step or automatically steers an agent.
 
@@ -125,7 +128,7 @@ Decide whether to start or signal under the [trigger key lock](../../crates/daim
 
 ## Asking and waiting
 
-Requesting work and waiting for it are separate decisions. Proposed `wait: false` options on `approval` and child [`workflow`](../../crates/daimyo-types/src/crd.rs#L4626) steps return their handle (`approvalId` or `runId`) immediately, matching `board.request`. The workflow can commission independent work before it waits. Both steps keep blocking (`wait: true`) as their default. Only the approval service can record an authorized approval decision.
+Requesting work and waiting for it are separate decisions. The `wait: false` options on `approval` and child [`workflow`](../../crates/daimyo-types/src/crd.rs#L4626) steps return their handle (`approvalId` or `runId`) immediately, matching `board.request`. The workflow can commission independent work before it waits. Both steps keep blocking (`wait: true`) as their default. Only the approval service can record an authorized approval decision.
 
 ```yaml
 - id: next
@@ -143,12 +146,18 @@ The step returns the first ready source as `kind` with its recorded data. When m
 | Source | What the next step can read |
 |---|---|
 | `signal` | One matching signal by default, or a list when the source requests `mode: all`. |
-| `approval` | The decision and values for that approval ID, or its terminal outcome. |
+| `approval` | A single `approvalId`, `outcome`, `decision`, `values`, and `resolvedBy`, or a list of settled `results` and `pendingIds`. |
 | `board` | The outcome for an `item`, or the completed results and `pendingIds` for an `items` list. |
 | `workflow` | The terminal outcome and output/error for a `run`, or settled results and `pendingIds` for a `runs` list. |
 | `after` or `until` | A `timer` result with outcome `timed_out` at a relative or absolute deadline. Recovery preserves the recorded deadline. |
 
 To check for a signal without blocking, put the signal first and `after: 0s` last. To keep a fixed deadline across separate visits, use `until` with an absolute timestamp.
+
+### Selecting approvals
+
+- `approval: input.id` and `approval: {id: input.id}` select one approval. Specify exactly one of `id` and `ids`.
+- `approval: {ids: run.openHandles.approvals, mode: any}` snapshots the chain’s open approvals. The CEL list can contain IDs or handles. Duplicate IDs count once, in first-seen order.
+- `any` returns all settled results once at least one is ready. The default `all` waits for every ID and completes immediately for an empty list. Only approvals belonging to this run and org are eligible. Overdue approvals expire with an audit record.
 
 ### Selecting signals
 

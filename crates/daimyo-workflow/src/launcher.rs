@@ -245,6 +245,22 @@ pub struct TaskSnapshot {
 /// existing task instead of starting another (D14, §11.3).
 #[async_trait]
 pub trait TaskLauncher: Send + Sync {
+    /// Authorize a signal to the resolved run. Test launchers default to owner-only access.
+    async fn authorize_workflow_signal(
+        &self,
+        principal: &Principal,
+        org: &OrgName,
+        _workflow: &str,
+        _run_id: &str,
+        owner: &str,
+    ) -> Result<(), Problem> {
+        if principal.org() == org && principal.sub() == owner {
+            Ok(())
+        } else {
+            Err(crate::error::denied(&[]))
+        }
+    }
+
     /// Check board access through the swarm service before persisting any handle.
     async fn authorize_board(
         &self,

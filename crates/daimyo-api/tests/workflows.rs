@@ -1065,10 +1065,31 @@ async fn the_start_route_serves_workflow_runs() {
             .insert("idempotency-key", "revision".parse().unwrap());
         req
     };
+    // This fixture grants workflow::cancel to everyone. That permission
+    // must not let another user send messages to the owner's run.
+    let other = fixture.token("other", &[]);
+    let mut denied = signal(1);
+    denied
+        .headers_mut()
+        .insert("authorization", format!("Bearer {other}").parse().unwrap());
+    assert_eq!(fixture.call(denied).await.status(), StatusCode::FORBIDDEN);
     let receipt = json_body(fixture.call(signal(1)).await).await;
     assert_eq!(receipt["runId"], id);
     assert_eq!(json_body(fixture.call(signal(1)).await).await, receipt);
     assert_eq!(fixture.call(signal(2)).await.status(), StatusCode::CONFLICT);
+    let mut conn = fixture.store.engine_conn().await.unwrap();
+    let signals: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit WHERE action='workflow::signal' AND resource=$1",
+    )
+    .bind(format!(
+        "orgs/{}/workflows/{WORKFLOW}/runs/{id}",
+        fixture.org
+    ))
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(signals, 4, "each allowed and denied signal is audited");
+    drop(conn);
     let read = json_body(
         fixture
             .call(request(

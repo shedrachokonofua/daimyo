@@ -846,18 +846,7 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                     .await?;
                     continue;
                 }
-                match start_step(
-                    &mut tx,
-                    deps,
-                    &run,
-                    &spec,
-                    &ready.path,
-                    &ready.step,
-                    ready.attempt,
-                    &mut orphans,
-                )
-                .await
-                {
+                match start_step(&mut tx, deps, &run, &spec, &ready, &mut orphans).await {
                     Ok(()) => {}
                     Err(StartError::Unavailable(problem)) => return Err(problem),
                     Err(StartError::Step(error)) => {
@@ -2098,18 +2087,17 @@ async fn start_step(
     deps: &WorkflowDeps,
     run: &WorkflowRunRow,
     spec: &WorkflowSpec,
-    path: &str,
-    step: &WorkflowStep,
-    attempt: i32,
+    ready: &graph::ReadyStep,
     orphans: &mut Vec<Orphan>,
 ) -> Result<(), StartError> {
+    let (path, step, attempt) = (ready.path.as_str(), &ready.step, ready.attempt);
     let rows = workflow_steps::list_by_run(conn, &run.id)
         .await
         .map_err(into_problem)?;
     let indexed = graph::index_steps(&rows);
     let scope = graph::scope_at(&run.input, &indexed, path)
         .map_err(StartError::Step)?
-        .with_run(crate::continuation::metadata(&run));
+        .with_run(crate::continuation::metadata(run));
     // Condition branches encode the choice in the sign of `attempt`.
     let (attempt, taken) = if matches!(step.kind, StepKind::Condition { .. }) {
         (1, graph::condition_taken(attempt))
@@ -2314,7 +2302,12 @@ async fn start_step(
         }
         StepKind::Workflow(call) => {
             if let Some(t) = call.signal.as_ref().or(call.cancel.as_ref()) {
-                let ids = crate::wait::targets(conn, run, &scope, t).await?;
+                let access = if call.signal.is_some() {
+                    crate::wait::TargetAccess::Signal(deps.tasks.as_ref())
+                } else {
+                    crate::wait::TargetAccess::SamePrincipal
+                };
+                let ids = crate::wait::targets(conn, run, &scope, t, access).await?;
                 let output = if call.signal.is_some() {
                     let [id] = ids.as_slice() else {
                         return Err(StartError::Step("signal needs one target".into()));

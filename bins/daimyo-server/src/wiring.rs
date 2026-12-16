@@ -1009,6 +1009,44 @@ impl AdmissionLauncher {
 
 #[async_trait]
 impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
+    async fn authorize_workflow_signal(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        org: &OrgName,
+        workflow: &str,
+        run_id: &str,
+        owner: &str,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        use daimyo_authz::{Action, AuthzRequest, Resource};
+        use daimyo_types::problem::{Problem, ProblemKind};
+
+        let authorizer = self.deps.authz.authorizer(principal.org()).await?;
+        let request = AuthzRequest {
+            principal: principal.clone(),
+            action: Action::WorkflowSignal,
+            resource: Resource::WorkflowRun {
+                org: org.clone(),
+                workflow: workflow.to_owned(),
+                id: run_id.to_owned(),
+                owner: owner.to_owned(),
+            },
+            context: Default::default(),
+        };
+        let decision = authorizer
+            .authorize(&self.deps.store, &request, None)
+            .await
+            .map_err(|err| {
+                tracing::warn!(error = %err, "workflow signal authorization failed");
+                Problem::new(ProblemKind::Unavailable)
+            })?;
+        if !decision.allowed {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail("workflow signal denied")
+                .with_extra("policies", serde_json::json!(decision.policy_ids)));
+        }
+        Ok(())
+    }
+
     async fn authorize_board(
         &self,
         principal: &daimyo_types::principal::Principal,

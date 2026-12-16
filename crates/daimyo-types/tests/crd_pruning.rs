@@ -424,7 +424,7 @@ fn kind_name(kind: &StepKind) -> &'static str {
 fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
     let mut kinds = vec![
  serde_json::from_value(serde_json::json!({"board":{"swarm":"input.id","request":{"assignee":"a","title":"t","input":"input","resultSchema":{},"onRunClose":"cancel","maxAttempts":1}}})).unwrap(),
- serde_json::from_value(serde_json::json!({"await":{"any":[{"board":{"swarm":"input.id","items":"input.items","mode":"any"}}]}})).unwrap(),
+ serde_json::from_value(serde_json::json!({"await":{"any":[{"board":{"swarm":"input.id","items":"input.items","mode":"any"}},{"approval":"input.id"},{"approval":{"id":"input.id"}},{"approval":{"ids":"run.openHandles.approvals","mode":"all"}}]}})).unwrap(),
         StepKind::Agent(AgentStep {
             memory: Vec::new(),
             agent: "siege".to_owned(),
@@ -519,7 +519,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
                 max_concurrency: 4,
                 steps: nested("map"),
             }),
-StepKind::Machine(serde_json::from_value(serde_json::json!({"initial":"a","maxTransitions":1,"input":"input","onLimit":"b","states":{"a":{"enter":nested("machine"),"transitions":[{"to":"b","when":"true","with":"state.input"}]},"b":{"return":"state.input"}}})).unwrap()),
+StepKind::Machine(serde_json::from_value(serde_json::json!({"initial":"a","maxTransitions":1,"input":"input","onLimit":"b","states":{"a":{"enter":nested("machine"),"onFailure":[{"to":"b","when":"true","with":"error.path"}],"transitions":[{"to":"b","when":"true","with":"state.input"}]},"b":{"return":"state.input"}}})).unwrap()),
             StepKind::Loop(LoopStep {
                 r#while: "true".to_owned(),
                 max_iterations: 5,

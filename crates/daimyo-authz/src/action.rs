@@ -32,6 +32,8 @@ pub enum Action {
     WorkflowRead,
     /// `workflow::cancel` — cancel a workflow run.
     WorkflowCancel,
+    /// `workflow::signal` — send a signal to a workflow run.
+    WorkflowSignal,
     /// `workflow::create` — create a workflow definition inside a project.
     WorkflowCreate,
     /// `workflow::update` — update a workflow definition inside a project.
@@ -143,6 +145,7 @@ impl Action {
             Self::WorkflowStart => "workflow::start",
             Self::WorkflowRead => "workflow::read",
             Self::WorkflowCancel => "workflow::cancel",
+            Self::WorkflowSignal => "workflow::signal",
             Self::WorkflowCreate => "workflow::create",
             Self::WorkflowUpdate => "workflow::update",
             Self::WorkflowDelete => "workflow::delete",

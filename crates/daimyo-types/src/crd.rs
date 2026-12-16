@@ -4345,8 +4345,8 @@ pub struct AwaitStep {
 pub enum AwaitSource {
     /// Oldest, latest or all matching signals.
     Signal(SignalSource),
-    /// CEL approval ID.
-    Approval(String),
+    /// One approval or a group of approvals.
+    Approval(ApprovalSource),
     /// Child results.
     Workflow(WorkflowTarget),
     /// Relative duration, including zero.
@@ -4361,6 +4361,27 @@ pub enum AwaitSource {
         #[serde(flatten)]
         selection: BoardSelection,
     },
+}
+
+/// Approval ID shorthand or explicit selection for an await source.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ApprovalSource {
+    /// CEL approval ID.
+    Id(String),
+    /// Single or multiple approval IDs.
+    Selection(ApprovalSelection),
+}
+
+/// Snapshot one approval or a list of approvals at wait registration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalSelection {
+    /// CEL expression for one ID.
+    pub id: Option<String>,
+    /// CEL expression for IDs or open approval handles.
+    pub ids: Option<String>,
+    /// Wait for any or all (default) of the selected approvals.
+    pub mode: Option<String>,
 }
 
 /// Signal selector shorthand or detailed options.
@@ -4452,6 +4473,9 @@ pub struct MachineStep {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// One machine state.
 pub struct MachineState {
+    /// Ordered recovery edges for unhandled failures in this visit's enter graph.
+    #[serde(rename = "onFailure", default, skip_serializing_if = "Vec::is_empty")]
+    pub on_failure: Vec<MachineTransition>,
     /// Hand off at this checkpoint. Only root machines may continue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub r#continue: Option<Continuation>,
@@ -4598,9 +4622,18 @@ impl StepKind {
                 for src in &a.any {
                     match src {
                         AwaitSource::After(_) | AwaitSource::Signal(SignalSource::Name(_)) => {}
-                        AwaitSource::Approval(v) | AwaitSource::Until(v) => {
-                            out.push((path.to_string(), v))
+                        AwaitSource::Approval(ApprovalSource::Id(v)) => {
+                            out.push((format!("{path}.await.approval"), v))
                         }
+                        AwaitSource::Approval(ApprovalSource::Selection(s)) => {
+                            if let Some(v) = &s.id {
+                                out.push((format!("{path}.await.approval.id"), v));
+                            }
+                            if let Some(v) = &s.ids {
+                                out.push((format!("{path}.await.approval.ids"), v));
+                            }
+                        }
+                        AwaitSource::Until(v) => out.push((path.to_string(), v)),
                         AwaitSource::Signal(SignalSource::Options(o)) => {
                             for e in [&o.filter, &o.order_by, &o.supersede_through]
                                 .into_iter()
@@ -4637,12 +4670,17 @@ impl StepKind {
                     if let Some(v) = &state.r#return {
                         out.push((format!("{p}.return"), v));
                     }
-                    for (i, t) in state.transitions.iter().enumerate() {
-                        if let Some(v) = &t.when {
-                            out.push((format!("{p}.transitions[{i}].when"), v));
-                        }
-                        if let Some(v) = &t.with {
-                            out.push((format!("{p}.transitions[{i}].with"), v));
+                    for (field, edges) in [
+                        ("transitions", &state.transitions),
+                        ("onFailure", &state.on_failure),
+                    ] {
+                        for (i, t) in edges.iter().enumerate() {
+                            if let Some(v) = &t.when {
+                                out.push((format!("{p}.{field}[{i}].when"), v));
+                            }
+                            if let Some(v) = &t.with {
+                                out.push((format!("{p}.{field}[{i}].with"), v));
+                            }
                         }
                     }
                 }
@@ -4792,6 +4830,12 @@ fn validate_kind(
                             return Err(format!("{path}: invalid signal selector"));
                         }
                     }
+                    AwaitSource::Approval(ApprovalSource::Selection(s))
+                        if s.id.is_some() == s.ids.is_some()
+                            || !matches!(s.mode.as_deref(), None | Some("all" | "any")) =>
+                    {
+                        return Err(format!("{path}: invalid approval wait"));
+                    }
                     AwaitSource::Workflow(t)
                         if t.run.is_some() == t.runs.is_some()
                             || !matches!(t.mode.as_deref(), None | Some("all" | "any")) =>
@@ -4830,11 +4874,19 @@ fn validate_kind(
                         "{path}: invalid machine state {name}, expected return, root continue or transitions"
                     ));
                 }
-                for (i, t) in state.transitions.iter().enumerate() {
-                    if !m.states.contains_key(&t.to)
-                        || (t.when.is_none() && i + 1 != state.transitions.len())
-                    {
-                        return Err(format!("{path}: invalid transition {name} to {}", t.to));
+                for (field, edges) in [
+                    ("transitions", &state.transitions),
+                    ("onFailure", &state.on_failure),
+                ] {
+                    for (i, t) in edges.iter().enumerate() {
+                        if !m.states.contains_key(&t.to)
+                            || (t.when.is_none() && i + 1 != edges.len())
+                        {
+                            return Err(format!(
+                                "{path}: invalid transition {name}.{field}[{i}] to {}",
+                                t.to
+                            ));
+                        }
                     }
                 }
                 validate_siblings(
@@ -5462,6 +5514,72 @@ spec:
         let rendered = serde_yaml::to_string(&workflow).unwrap();
         let again: Workflow = serde_yaml::from_str(&rendered).unwrap();
         assert_eq!(again.spec, workflow.spec);
+    }
+
+    #[test]
+    fn machine_recovery_edges_are_validated_and_compiled() {
+        let spec = |edges: Value| {
+            serde_json::from_value::<WorkflowSpec>(serde_json::json!({
+                "project":"demo","input":{"schema":{}},
+                "steps":[{"id":"flow","machine":{"initial":"work","maxTransitions":2,"states":{
+                    "work":{"transitions":[{"to":"finish"}],"onFailure":edges},
+                    "finish":{"return":"state.input"}
+                }}}]
+            }))
+            .unwrap()
+        };
+        let w = spec(
+            serde_json::json!([{"when":"error.code == 'timeout'","with":"error.path","to":"finish"}]),
+        );
+        w.validate().unwrap();
+        for (field, expr) in [("when", "error.code == 'timeout'"), ("with", "error.path")] {
+            assert!(w.cel_expressions().contains(&(
+                format!("steps.flow.machine.states.work.onFailure[0].{field}"),
+                expr
+            )));
+        }
+        let wire = serde_json::to_value(&w).unwrap();
+        let states = &wire["steps"][0]["machine"]["states"];
+        assert!(states["finish"].get("onFailure").is_none());
+        assert_eq!(states["work"]["onFailure"][0]["to"], "finish");
+        for invalid in [
+            serde_json::json!([{"to":"missing"}]),
+            serde_json::json!([{"to":"finish"},{"to":"work"}]),
+        ] {
+            assert!(spec(invalid).validate().unwrap_err().contains("onFailure"));
+        }
+    }
+
+    #[test]
+    fn approval_wait_accepts_exactly_one_selector_and_collects_cel() {
+        use serde_json::json;
+        let spec = |selection: Value| {
+            serde_json::from_value::<WorkflowSpec>(json!({
+                "project":"demo","input":{"schema":{}},
+                "steps":[{"id":"human","await":{"any":[{"approval":selection}]}}]
+            }))
+            .unwrap()
+        };
+        for (source, expr) in [
+            (json!("input.id"), "input.id"),
+            (json!({"id":"input.id"}), "input.id"),
+            (
+                json!({"ids":"run.openHandles.approvals","mode":"any"}),
+                "run.openHandles.approvals",
+            ),
+            (json!({"ids":"input.ids","mode":"all"}), "input.ids"),
+        ] {
+            let w = spec(source);
+            w.validate().unwrap();
+            assert_eq!(w.cel_expressions()[0].1, expr);
+        }
+        for invalid in [
+            json!({}),
+            json!({"id":"a","ids":"b"}),
+            json!({"ids":"input.ids","mode":"one"}),
+        ] {
+            assert!(spec(invalid).validate().is_err());
+        }
     }
 
     #[test]
