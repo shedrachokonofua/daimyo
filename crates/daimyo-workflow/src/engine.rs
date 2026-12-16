@@ -444,6 +444,11 @@ pub async fn fire_due_timers(deps: &WorkflowDeps) -> Result<usize, Problem> {
             continue;
         }
         match timer.kind.as_str() {
+            "workflow_run" => {
+                workflow_runs::flag_for_advance(&mut tx, &timer.target_id)
+                    .await
+                    .map_err(into_problem)?;
+            }
             KIND_SESSION_ALARM => {
                 fire_session_alarm(&mut tx, &timer).await?;
             }
@@ -631,6 +636,18 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         .await
         .map_err(into_problem)?;
         run.state = WorkflowRunState::Running;
+        if let Some(deadline) = run.deadline {
+            timers::insert(
+                &mut tx,
+                &ulid::Ulid::generate().to_string(),
+                &run.org_id,
+                deadline,
+                "workflow_run",
+                &run.id,
+            )
+            .await
+            .map_err(into_problem)?;
+        }
         emit_run(
             &mut tx,
             &org,
@@ -713,10 +730,16 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
     }
     let indexed = graph::index_steps(&rows);
     let now = Utc::now();
-    let settled =
-        graph::settled_containers(&spec, &run.input, &indexed, now).map_err(into_problem)?;
+    let settled = graph::settled_containers(
+        crate::continuation::metadata(&run),
+        &spec,
+        &run.input,
+        &indexed,
+        now,
+    )
+    .map_err(into_problem)?;
     let directive = graph::next(
-        graph::run_metadata(&run.id),
+        crate::continuation::metadata(&run),
         &spec,
         &run.input,
         &indexed,
@@ -735,6 +758,35 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         }
     }
     match directive {
+        Directive::Continue {
+            path,
+            input,
+            version,
+        } => {
+            let row = indexed
+                .get(&path)
+                .ok_or_else(|| into_problem("missing checkpoint"))?;
+            if let Some(successor) =
+                crate::continuation::handoff(&mut tx, &run, &spec, &input, version, &path).await?
+            {
+                complete_step(&mut tx, &run, row, &json!({"successorRunId":successor})).await?;
+                emit_run(
+                    &mut tx,
+                    &org,
+                    &project,
+                    &run.workflow,
+                    &run.id,
+                    "continued",
+                    None,
+                )
+                .await?;
+            } else {
+                fail_step(&mut tx, &run, row, "continuation_rejected").await?;
+                workflow_runs::release_lease(&mut tx, &run.id, true)
+                    .await
+                    .map_err(into_problem)?;
+            }
+        }
         Directive::Wait => {
             // Nothing else wakes a run that only waits out a retry backoff.
             for wake in graph::retry_wakeups(&spec, &indexed, now) {
@@ -778,6 +830,20 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                     )
                     .await
                     .map_err(into_problem)?;
+                    emit_step(
+                        &mut tx,
+                        &org,
+                        &project,
+                        &run.workflow,
+                        &run.id,
+                        &ready.path,
+                        "machine",
+                        "running",
+                        ready.attempt,
+                        Some(visit),
+                        None,
+                    )
+                    .await?;
                     continue;
                 }
                 match start_step(
@@ -995,13 +1061,14 @@ struct AgentCall {
 /// Evaluates an `agent` step's expressions in the scope of `path` and parses
 /// its agent and operation names.
 fn agent_call(
-    run_id: &str,
+    run: &WorkflowRunRow,
     run_input: &Value,
     indexed: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
     agent: &AgentStep,
 ) -> Result<AgentCall, String> {
-    let scope = graph::scope_at(run_input, indexed, path)?.with_run(graph::run_metadata(run_id));
+    let scope =
+        graph::scope_at(run_input, indexed, path)?.with_run(crate::continuation::metadata(run));
     let input = graph::eval_input(&agent.input, &scope, &format!("{path}.agent.input"))?;
     let endpoint = match &agent.endpoint {
         Some(source) => Some(graph::eval_string(
@@ -1305,7 +1372,7 @@ async fn retry_deferred_agent(
         return Ok(false);
     };
     let indexed = graph::index_steps(rows);
-    let call = match agent_call(&run.id, &run.input, &indexed, &row.step_path, agent) {
+    let call = match agent_call(run, &run.input, &indexed, &row.step_path, agent) {
         Ok(call) => call,
         Err(error) => {
             fail_step(conn, run, row, &error).await?;
@@ -1444,7 +1511,7 @@ async fn retry_queued_swarm(
         return Ok(false);
     };
     let indexed = graph::index_steps(rows);
-    let call = match swarm_call(&run.id, &run.input, &indexed, &row.step_path, swarm_step) {
+    let call = match swarm_call(run, &run.input, &indexed, &row.step_path, swarm_step) {
         Ok(call) => call,
         Err(error) => {
             fail_step(conn, run, row, &error).await?;
@@ -1656,7 +1723,8 @@ async fn reconcile(
         match &step.kind {
             StepKind::Board(_) | StepKind::Await(_) => {
                 let scope = graph::scope_at(&run.input, &graph::index_steps(rows), &row.step_path)
-                    .map_err(into_problem)?;
+                    .map_err(into_problem)?
+                    .with_run(crate::continuation::metadata(run));
                 match crate::wait::check(
                     run,
                     &row.step_path,
@@ -1766,7 +1834,7 @@ async fn reconcile(
             StepKind::Workflow(_) => {
                 if let Some(child) = row.input.as_ref().and_then(|input| input.get("child")) {
                     let child_id = child.as_str().unwrap_or("");
-                    if let Some(child_run) = workflow_runs::get(conn, child_id)
+                    if let Some(child_run) = workflow_runs::follow(conn, child_id, false)
                         .await
                         .map_err(into_problem)?
                         && child_run.state.is_terminal()
@@ -1976,7 +2044,7 @@ async fn cancel_runs(
     orphans: &mut Vec<Orphan>,
 ) -> Result<(), Problem> {
     while let Some(id) = pending.pop() {
-        let Some(child) = workflow_runs::get_for_update(conn, &id)
+        let Some(child) = workflow_runs::follow(conn, &id, true)
             .await
             .map_err(into_problem)?
         else {
@@ -2018,7 +2086,7 @@ impl From<Problem> for StartError {
 
 /// Maps a refusal from task admission: only `unavailable` is retried as a
 /// whole advance; anything else (invalid input, policy, quota) fails the step.
-fn admission_error(problem: Problem) -> StartError {
+pub(crate) fn admission_error(problem: Problem) -> StartError {
     if problem.kind == ProblemKind::Unavailable {
         return StartError::Unavailable(problem);
     }
@@ -2041,7 +2109,7 @@ async fn start_step(
     let indexed = graph::index_steps(&rows);
     let scope = graph::scope_at(&run.input, &indexed, path)
         .map_err(StartError::Step)?
-        .with_run(graph::run_metadata(&run.id));
+        .with_run(crate::continuation::metadata(&run));
     // Condition branches encode the choice in the sign of `attempt`.
     let (attempt, taken) = if matches!(step.kind, StepKind::Condition { .. }) {
         (1, graph::condition_taken(attempt))
@@ -2059,7 +2127,7 @@ async fn start_step(
     match &step.kind {
         StepKind::Agent(agent) => {
             let call =
-                agent_call(&run.id, &run.input, &indexed, path, agent).map_err(StartError::Step)?;
+                agent_call(run, &run.input, &indexed, path, agent).map_err(StartError::Step)?;
             match start_agent(deps, run, path, &call, attempt).await {
                 Ok(SessionTurnOutcome::Started(started)) => {
                     // Admission's default endpoint (§8.2) when the step names none.
@@ -2359,7 +2427,7 @@ async fn start_step(
             complete_step(conn, run, &row, &execution.output).await?;
         }
         StepKind::Swarm(swarm_step) => {
-            let call = swarm_call(&run.id, &run.input, &indexed, path, swarm_step)
+            let call = swarm_call(run, &run.input, &indexed, path, swarm_step)
                 .map_err(StartError::Step)?;
             let (principal, req) = build_swarm_start_request(run, path, attempt, &call)?;
             match deps.tasks.start_swarm_step(&principal, req).await {
@@ -2443,7 +2511,8 @@ async fn start_step(
             // (`graph::settled_containers`).
         }
         StepKind::Board(_) | StepKind::Await(_) => {
-            let snapshot = crate::wait::start(conn, run, &scope, &step.kind).await?;
+            let snapshot =
+                crate::wait::start(deps.tasks.as_ref(), conn, run, &scope, &step.kind).await?;
             insert_step(
                 conn,
                 run,
@@ -2553,9 +2622,13 @@ async fn start_child(
         .await
         .map_err(into_problem)?
         .ok_or_else(|| StartError::Step(format!("workflow {name} is not mirrored")))?;
+    if child_row.project != parent.project || child_row.not_ready_reason.is_some() {
+        return Err(StartError::Step("child workflow unavailable".into()));
+    }
     let spec: WorkflowSpec = serde_json::from_value(child_row.spec).map_err(|err| {
         StartError::Step(format!("workflow {name} has an unreadable spec: {err}"))
     })?;
+    crate::admission::validate_input(&spec, &input).map_err(admission_error)?;
     let id = ulid::Ulid::generate().to_string();
     let deadline = spec
         .timeout
@@ -2725,13 +2798,14 @@ fn validate_swarm_step_result(last_owner_message: &Value, schema: &Value) -> Res
 }
 
 fn swarm_call(
-    run_id: &str,
+    run: &WorkflowRunRow,
     run_input: &Value,
     indexed: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
     step: &SwarmStep,
 ) -> Result<SwarmCall, String> {
-    let scope = graph::scope_at(run_input, indexed, path)?.with_run(graph::run_metadata(run_id));
+    let scope =
+        graph::scope_at(run_input, indexed, path)?.with_run(crate::continuation::metadata(run));
     let key = match &step.key {
         Some(source) => {
             let evaluated = graph::eval_string(source, &scope, &format!("{path}.swarm.key"))?;
@@ -3063,7 +3137,16 @@ async fn finish_one(
         failure,
     )
     .await?;
-    sqlx::query("UPDATE workflow_runs r SET needs_advance=true WHERE r.state='running' AND r.org_id=$2 AND EXISTS(SELECT FROM workflow_steps s WHERE s.workflow_run_id=r.id AND s.state='running' AND s.step_type='await' AND s.input @> jsonb_build_object('any',jsonb_build_array(jsonb_build_object('ids',jsonb_build_array($1::text)))))").bind(&run.id).bind(&run.org_id).execute(&mut *conn).await.map_err(into_problem)?;
+    // A parent may have snapshotted any earlier id in this child chain.
+    sqlx::query("WITH RECURSIVE chain AS (
+      SELECT id,parent_run_id FROM workflow_runs WHERE id=$1
+      UNION ALL SELECT r.id,r.parent_run_id FROM workflow_runs r JOIN chain c ON r.successor_run_id=c.id
+    ) UPDATE workflow_runs r SET needs_advance=true
+      WHERE r.state='running' AND r.org_id=$2 AND (r.id IN (SELECT parent_run_id FROM chain)
+      OR EXISTS (SELECT FROM workflow_steps s, chain c WHERE s.workflow_run_id=r.id
+        AND s.state='running' AND s.step_type='await' AND s.input @>
+        jsonb_build_object('any',jsonb_build_array(jsonb_build_object('ids',jsonb_build_array(c.id))))))")
+    .bind(&run.id).bind(&run.org_id).execute(&mut *conn).await.map_err(into_problem)?;
     // A child finishing must wake its parent workflow step.
     if let Some(parent) = workflow_steps::find_child_workflow(conn, &run.id)
         .await
@@ -3177,7 +3260,7 @@ async fn cancel_orphans(deps: &WorkflowDeps, orphans: Vec<Orphan>) {
 /// them.
 pub async fn cancel_run(deps: &WorkflowDeps, id: &str) -> Result<WorkflowRunRow, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
-    let Some(run) = workflow_runs::get_for_update(&mut tx, id)
+    let Some(run) = workflow_runs::follow(&mut tx, id, true)
         .await
         .map_err(into_problem)?
     else {
@@ -3195,7 +3278,7 @@ pub async fn cancel_run(deps: &WorkflowDeps, id: &str) -> Result<WorkflowRunRow,
         )
         .await?;
     }
-    let updated = workflow_runs::get(&mut tx, id)
+    let updated = workflow_runs::get(&mut tx, &run.id)
         .await
         .map_err(into_problem)?
         .ok_or_else(|| crate::error::not_found("workflow run", id))?;

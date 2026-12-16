@@ -1641,6 +1641,27 @@ impl Swarms {
         Ok(view)
     }
 
+    /// Apply the same swarm policy for workflow and interactive board operations.
+    pub async fn authorize_board(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        write: bool,
+    ) -> Result<(), Problem> {
+        let (row, caller) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+            let row = load_swarm(&mut conn, id).await?;
+            let caller = admission::caller_context(&mut conn, principal).await;
+            (row, caller)
+        };
+        let action = if write {
+            Action::SwarmPost
+        } else {
+            Action::SwarmRead
+        };
+        authorize_swarm(&self.deps, principal, action, &row, &caller).await
+    }
+
     /// Reads one work item.
     pub async fn get_item(
         &self,

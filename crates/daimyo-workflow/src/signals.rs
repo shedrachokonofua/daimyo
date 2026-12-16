@@ -34,13 +34,14 @@ pub async fn deliver(
     input: &Value,
     trigger: bool,
 ) -> Result<Value, Problem> {
-    let run = workflow_runs::get_for_update(c, id)
+    let run = workflow_runs::follow(c, id, true)
         .await
         .map_err(into_problem)?
         .ok_or_else(|| not_found("workflow run", id))?;
-    if let Some((sid,seq,old,payload))=sqlx::query_as::<_,(String,i64,String,Value)>("SELECT id,seq,name,input FROM workflow_signals WHERE run_id=$1 AND sender=$2 AND receipt_key=$3").bind(id).bind(sender).bind(key).fetch_optional(&mut *c).await.map_err(into_problem)?{
+    let id = run.id.as_str();
+    if let Some((sid,seq,old,payload,original))=sqlx::query_as::<_,(String,i64,String,Value,String)>("WITH RECURSIVE chain AS (SELECT id FROM workflow_runs WHERE id=$1 UNION ALL SELECT r.id FROM workflow_runs r JOIN chain c ON r.successor_run_id=c.id) SELECT id,seq,name,input,receipt_run_id FROM workflow_signals WHERE run_id IN (SELECT id FROM chain) AND sender=$2 AND receipt_key=$3").bind(id).bind(sender).bind(key).fetch_optional(&mut *c).await.map_err(into_problem)?{
  if old!=name || &payload!=input{return Err(conflict("signal idempotency key reused"));}
- return Ok(json!({"id":sid,"sequence":seq,"runId":id}));
+ return Ok(json!({"id":sid,"sequence":seq,"runId":original}));
  }
     if run.state.is_terminal() {
         return Err(conflict("workflow run is terminal"));
@@ -67,8 +68,20 @@ pub async fn deliver(
         return Err(conflict("signal inbox full"));
     }
     let sid = ulid::Ulid::generate().to_string();
-    let seq=sqlx::query_scalar::<_,i64>("INSERT INTO workflow_signals(id,org_id,run_id,sender,receipt_key,name,input,status,detail) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING seq")
+    let seq=sqlx::query_scalar::<_,i64>("INSERT INTO workflow_signals(id,org_id,run_id,sender,receipt_key,name,input,status,detail,receipt_run_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$3) RETURNING seq")
  .bind(&sid).bind(&run.org_id).bind(id).bind(sender).bind(key).bind(name).bind(input).bind(if error.is_some(){"dead_letter"}else{"pending"}).bind(json!({"error":error})).fetch_one(&mut *c).await.map_err(into_problem)?;
+    crate::events::signal_event(
+        c,
+        &run,
+        &sid,
+        if error.is_some() {
+            "dead_letter"
+        } else {
+            "pending"
+        },
+        json!({"name":name,"sequence":seq,"error":error}),
+    )
+    .await?;
     workflow_runs::flag_for_advance(c, id)
         .await
         .map_err(into_problem)?;
@@ -86,15 +99,21 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     }
 }
 
-async fn mark(c: &mut PgConnection, s: &Value, status: &str, detail: Value) -> Result<(), Problem> {
+async fn mark(
+    run: &WorkflowRunRow,
+    c: &mut PgConnection,
+    s: &Value,
+    status: &str,
+    detail: Value,
+) -> Result<(), Problem> {
     sqlx::query("UPDATE workflow_signals SET status=$2,detail=$3 WHERE id=$1 AND status='pending'")
         .bind(s["id"].as_str())
         .bind(status)
-        .bind(detail)
-        .execute(c)
+        .bind(&detail)
+        .execute(&mut *c)
         .await
         .map_err(into_problem)?;
-    Ok(())
+    crate::events::signal_event(c, run, s["id"].as_str().unwrap_or_default(), status, detail).await
 }
 
 fn candidate(src: &Value, scope: &Scope, s: &Value) -> Result<Option<Value>, String> {
@@ -138,7 +157,7 @@ pub async fn select(
                 }) {
                     return Err(Step(e));
                 }
-                mark(c, &s, "dead_letter", json!({"path":path,"error":e})).await?;
+                mark(run, c, &s, "dead_letter", json!({"path":path,"error":e})).await?;
                 continue;
             }
         };
@@ -147,6 +166,7 @@ pub async fn select(
                 Some(Ordering::Greater) => {}
                 Some(_) => {
                     mark(
+                        run,
                         c,
                         &s,
                         "superseded",
@@ -157,6 +177,7 @@ pub async fn select(
                 }
                 None => {
                     mark(
+                        run,
                         c,
                         &s,
                         "dead_letter",
@@ -174,6 +195,7 @@ pub async fn select(
             match compare(&order, best.as_ref().unwrap_or(&order)) {
                 None => {
                     mark(
+                        run,
                         c,
                         &s,
                         "dead_letter",
@@ -203,7 +225,7 @@ pub async fn select(
         matches[winner].clone()
     };
     out["kind"] = json!("signal");
-    if out.to_string().len() > 1024 * 1024 {
+    if out.to_string().len() > daimyo_expr::MAX_RESULT_BYTES {
         return Err(Step("signal output too large".into()));
     }
     for (i, s) in matches.iter().enumerate() {
@@ -212,7 +234,7 @@ pub async fn select(
         } else {
             "consumed"
         };
-        mark(c, s, status, json!({"path":path,"winner":out["id"]})).await?;
+        mark(run, c, s, status, json!({"path":path,"winner":out["id"]})).await?;
     }
     Ok(Some(out))
 }

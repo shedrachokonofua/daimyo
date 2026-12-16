@@ -30,6 +30,8 @@ pub(crate) fn ids(
 }
 
 async fn swarm(
+    tasks: &dyn crate::TaskLauncher,
+    write: bool,
     c: &mut PgConnection,
     run: &WorkflowRunRow,
     scope: &Scope,
@@ -40,9 +42,13 @@ async fn swarm(
     let row = swarms::get(c, &id)
         .await
         .map_err(into_problem)?
-        .filter(|s| s.org_id == run.org_id && s.project == run.project && s.owner == run.principal)
+        .filter(|s| s.org_id == run.org_id && s.project == run.project)
         .ok_or_else(|| Step("board unavailable".into()))?;
-    if row.state != SwarmState::Open {
+    tasks
+        .authorize_board(&crate::engine::workflow_principal(run)?, &id, write)
+        .await
+        .map_err(crate::engine::admission_error)?;
+    if write && row.state != SwarmState::Open {
         return Err(Step("swarm closed".into()));
     }
     Ok(id)
@@ -66,6 +72,7 @@ async fn selection(
 }
 
 pub(crate) async fn start(
+    tasks: &dyn crate::TaskLauncher,
     c: &mut PgConnection,
     run: &WorkflowRunRow,
     scope: &Scope,
@@ -74,7 +81,18 @@ pub(crate) async fn start(
     let mut sources = vec![];
     match kind {
         StepKind::Board(b) => {
-            let swarm = swarm(c, run, scope, &b.swarm).await?;
+            let swarm = swarm(
+                tasks,
+                matches!(
+                    b.operation,
+                    BoardOperation::Request(_) | BoardOperation::Cancel(_)
+                ),
+                c,
+                run,
+                scope,
+                &b.swarm,
+            )
+            .await?;
             match &b.operation {
                 BoardOperation::Request(r) => {
                     if let Some(schema) = &r.result_schema {
@@ -134,7 +152,7 @@ AwaitSource::After(_) | AwaitSource::Until(_)=>{
                         swarm: expr,
                         selection: s,
                     } => {
-                        let id = swarm(c, run, scope, expr).await?;
+                        let id = swarm(tasks,false,c, run, scope, expr).await?;
                         sources.push(selection(c, scope, &id, s).await?);
                     }
                 }
@@ -292,7 +310,7 @@ pub(crate) async fn target(
     parent: &WorkflowRunRow,
     id: &str,
 ) -> Result<WorkflowRunRow, StartError> {
-    daimyo_store::workflow_runs::get(c, id)
+    daimyo_store::workflow_runs::follow(c, id, false)
         .await
         .map_err(into_problem)?
         .filter(|r| {

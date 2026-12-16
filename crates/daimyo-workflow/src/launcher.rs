@@ -245,6 +245,15 @@ pub struct TaskSnapshot {
 /// existing task instead of starting another (D14, §11.3).
 #[async_trait]
 pub trait TaskLauncher: Send + Sync {
+    /// Check board access through the swarm service before persisting any handle.
+    async fn authorize_board(
+        &self,
+        _principal: &Principal,
+        _swarm: &SwarmId,
+        _write: bool,
+    ) -> Result<(), Problem> {
+        Err(Problem::new(ProblemKind::PolicyDenied).with_detail("board access unavailable"))
+    }
     /// Starts a task, or returns the task `idempotency_key` already created.
     async fn start_task(
         &self,

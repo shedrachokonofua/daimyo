@@ -290,6 +290,15 @@ impl FakeLauncher {
 
 #[async_trait]
 impl TaskLauncher for FakeLauncher {
+    async fn authorize_board(
+        &self,
+        _principal: &Principal,
+        _id: &daimyo_types::ids::SwarmId,
+        _write: bool,
+    ) -> Result<(), Problem> {
+        Ok(())
+    }
+
     async fn start_task(
         &self,
         _principal: &Principal,
@@ -4595,4 +4604,204 @@ async fn signal_parallel_waits_never_share_a_winner() {
         .collect();
     kinds.sort();
     assert_eq!(kinds, vec!["signal", "timer"]);
+}
+
+fn checkpoint(version: &str) -> Value {
+    spec(json!([{"id":"flow","machine":{
+    "initial":"input.start","input":"input","maxTransitions":1,"onLimit":"checkpoint",
+    "states":{
+    "first":{"transitions":[{"to":"second"}]},
+    "second":{"transitions":[{"to":"finish","with":"input.value"}]},
+    "checkpoint":{"continue":{"version":version,"input":"{'start':machine.nextState,'value':state.input}"}},
+    "finish":{"enter":[{"id":"ready","await":{"any":[{"signal":"ready"}]}}],"return":"{'version':'old','handles':run.openHandles,'value':state.input.value}"}
+    }
+    }}]))
+}
+
+#[tokio::test]
+async fn continuation_versions_pending_inbox_and_transparent_delivery() {
+    for (version, compatible, expected) in [
+        ("latest", true, "new"),
+        ("latest", false, "old"),
+        ("pin", true, "old"),
+    ] {
+        let w = World::new(&[]).await;
+        let mut def = checkpoint(version);
+        w.mirror("chain", def.clone()).await;
+        let first = w.start("chain", json!({"start":"first","value":42})).await;
+        let a = w.admission();
+        let receipt = a
+            .signal(&user(), &first, "extra", &json!("old"), Some("one"))
+            .await
+            .unwrap();
+        def["signals"] = json!({"extra":{"type":"integer"}});
+        def["steps"][0]["machine"]["states"]["finish"]["return"] =
+            json!("{'version':'new','value':input.value}");
+        if !compatible {
+            def["input"]["schema"]["required"] = json!(["unavailable"]);
+        }
+        let mut tx = w.store.engine_tx().await.unwrap();
+        workflows::upsert(&mut tx, ORG, PROJECT, "chain", &def, 2)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            w.drain(&first, 6).await,
+            WorkflowRunState::Continued,
+            "{:?}",
+            w.run_row(&first).await.failure
+        );
+        let old = w.run_row(&first).await;
+        let next = old.successor_run_id.unwrap();
+        assert_eq!(
+            old.continuation_history.unwrap()["skippedUpgrade"],
+            !compatible
+        );
+        assert_eq!(
+            a.signal(&user(), &first, "extra", &json!("old"), Some("one"))
+                .await
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(
+            w.run_row(&next).await.input,
+            json!({"start":"finish","value":42})
+        );
+        assert_eq!(
+            a.get(&user(), &next).await.unwrap().signals[0]["status"],
+            if expected == "new" {
+                "dead_letter"
+            } else {
+                "pending"
+            }
+        );
+        a.signal(&user(), &first, "ready", &json!({}), None)
+            .await
+            .unwrap();
+        assert_eq!(w.drain(&next, 4).await, WorkflowRunState::Succeeded);
+        assert_eq!(
+            step_output(&w.store, &next, "steps.flow").await.unwrap()["version"],
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn continuation_invalid_initial_compensates_and_nested_checkpoint_is_rejected() {
+    let w = World::new(&[]).await;
+    let mut def = checkpoint("pin");
+    def["steps"][0]["machine"]["states"]["checkpoint"]["continue"]["input"] =
+        json!("{'start':'missing'}");
+    def["steps"][0]["onFailure"] = json!({"id":"caught","condition":"error.code == 'continuation_rejected'","then":[{"id":"ok","await":{"any":[{"after":"0s"}]}}]});
+    let nested: WorkflowSpec = serde_json::from_value(spec(
+        json!([{"id":"outer","condition":"true","then":def["steps"]}]),
+    ))
+    .unwrap();
+    assert!(nested.validate().is_err());
+    w.mirror("chain", def).await;
+    let id = w.start("chain", json!({"start":"first","value":1})).await;
+    assert_eq!(w.drain(&id, 4).await, WorkflowRunState::Succeeded);
+    assert!(w.run_row(&id).await.successor_run_id.is_none());
+    assert_eq!(
+        step_state(&w.store, &id, "steps.flow.onFailure.caught.then.ok").await,
+        Some(WorkflowStepState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn continuation_reparents_open_handles_and_honors_cleanup_policy() {
+    let w = World::new(&[]).await;
+    let mut def = checkpoint("pin");
+    def["steps"][0]["machine"]["states"]["first"]["enter"] = json!([
+    {"id":"attached","workflow":{"workflow":"child","wait":false,"onParentClose":"cancel"}},
+    {"id":"detached","workflow":{"workflow":"child","wait":false,"onParentClose":"abandon"}},
+    {"id":"review","approval":{"title":"'review'","assignees":["user:shdrch"],"form":{"type":"object"},"decisions":["accept"],"wait":false}}
+    ]);
+    w.mirror("chain", def).await;
+    w.mirror(
+        "child",
+        spec(json!([{"id":"wait","await":{"any":[{"signal":"go"}]}}])),
+    )
+    .await;
+    let first = w.start("chain", json!({"start":"first","value":1})).await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    for policy in ["cancel", "abandon"] {
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by,owner_run_id,close_policy) VALUES($1,$2,$3,'review','blocked','owner',$4,$5)").bind(ulid::Ulid::generate().to_string()).bind(&swarm).bind(ORG).bind(&first).bind(policy).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    assert_eq!(w.drain(&first, 8).await, WorkflowRunState::Continued);
+    let next = w.run_row(&first).await.successor_run_id.unwrap();
+    let handles = w.run_row(&next).await.open_handles;
+    assert_eq!(handles["children"].as_array().unwrap().len(), 2);
+    assert_eq!(handles["boardItems"].as_array().unwrap().len(), 2);
+    assert_eq!(handles["approvals"].as_array().unwrap().len(), 1);
+    w.admission()
+        .signal(&user(), &first, "ready", &json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(w.drain(&next, 5).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_output(&w.store, &next, "steps.flow").await.unwrap()["handles"],
+        handles
+    );
+    for child in handles["children"].as_array().unwrap() {
+        assert_eq!(
+            w.run_row(child["id"].as_str().unwrap()).await.state == WorkflowRunState::Canceled,
+            child["policy"] == "cancel"
+        );
+    }
+    let mut c = w.store.engine_conn().await.unwrap();
+    let states: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM board_items WHERE owner_run_id=$1 ORDER BY close_policy",
+    )
+    .bind(&next)
+    .fetch_all(&mut *c)
+    .await
+    .unwrap();
+    assert_eq!(states, vec!["blocked", "canceled"]);
+}
+
+#[tokio::test]
+async fn continuation_parent_wait_and_delivery_race_follow_the_same_successor() {
+    let w = World::new(&[]).await;
+    w.mirror("chain", checkpoint("latest")).await;
+    w.mirror("observer",spec(json!([
+ {"id":"launch","workflow":{"workflow":"chain","input":"input","wait":false,"onParentClose":"cancel"}},
+ {"id":"observe","await":{"any":[{"workflow":{"run":"steps.launch.output.runId"}}]}}
+ ]))).await;
+    let parent = w
+        .start("observer", json!({"start":"first","value":42}))
+        .await;
+    assert_eq!(w.drain(&parent, 3).await, WorkflowRunState::Running);
+    let original = step_output(&w.store, &parent, "steps.launch")
+        .await
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for _ in 0..3 {
+        daimyo_workflow::advance_one(&w.deps, &original)
+            .await
+            .unwrap();
+    }
+    let admission = w.admission();
+    let sender = user();
+    let (state, receipt) = tokio::join!(
+        w.drain(&original, 3),
+        admission.signal(&sender, &original, "ready", &Value::Null, Some("race"))
+    );
+    receipt.unwrap();
+    assert_eq!(state, WorkflowRunState::Continued);
+    assert_eq!(w.drain(&parent, 2).await, WorkflowRunState::Running);
+    let successor = w.run_row(&original).await.successor_run_id.unwrap();
+    assert_eq!(w.drain(&successor, 4).await, WorkflowRunState::Succeeded);
+    assert!(w.run_row(&parent).await.needs_advance);
+    assert_eq!(w.drain(&parent, 2).await, WorkflowRunState::Succeeded);
+    let observed = step_output(&w.store, &parent, "steps.observe")
+        .await
+        .unwrap();
+    assert_eq!(observed["runId"], successor);
+    assert_eq!(observed["outcome"], "succeeded");
 }

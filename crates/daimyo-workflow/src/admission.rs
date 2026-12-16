@@ -527,10 +527,7 @@ impl WorkflowAdmission {
         }
         let row = engine::cancel_run(&self.deps, id).await?;
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        let step_tasks = workflow_steps::list_tasks_by_run(&mut tx, id)
-            .await
-            .map_err(into_problem)?;
-        WorkflowRunView::from_row(&row, step_tasks)
+        load_view(&mut tx, &row.id).await
     }
 
     /// Evaluates and audits one Cedar request; a cross-org request is refused
@@ -563,7 +560,10 @@ impl WorkflowAdmission {
     }
 }
 
-fn validate_input(spec: &WorkflowSpec, input: &serde_json::Value) -> Result<(), Problem> {
+pub(crate) fn validate_input(
+    spec: &WorkflowSpec,
+    input: &serde_json::Value,
+) -> Result<(), Problem> {
     let validator = jsonschema::validator_for(&spec.input.schema.0).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("workflow input schema failed to compile: {err}"))

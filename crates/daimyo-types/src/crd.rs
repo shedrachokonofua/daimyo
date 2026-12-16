@@ -3745,7 +3745,7 @@ impl WorkflowSpec {
         out
     }
 
-    /// Every `swarm.outputSchema` declared in the workflow graph, paired with
+    /// Every board and swarm result schema declared in the workflow graph, paired with
     /// its role path for controller validation.
     pub fn swarm_output_schemas(&self) -> Vec<(String, &Value)> {
         let mut out = Vec::new();
@@ -4191,6 +4191,14 @@ impl WorkflowStep {
 
     fn collect_swarm_output_schemas<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a Value)>) {
         match &self.kind {
+            StepKind::Board(BoardStep {
+                operation: BoardOperation::Request(r),
+                ..
+            }) => {
+                if let Some(schema) = &r.result_schema {
+                    out.push((format!("{path}.board.request.resultSchema"), schema));
+                }
+            }
             StepKind::Swarm(swarm) => {
                 if let Some(schema) = &swarm.output_schema {
                     out.push((format!("{path}.swarm.outputSchema"), &schema.0));
@@ -4403,6 +4411,26 @@ impl BoardSelection {
     }
 }
 
+/// Explicit handoff to a fresh run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Continuation {
+    /// CEL input for the successor.
+    pub input: String,
+    /// Definition policy, latest by default.
+    #[serde(default)]
+    pub version: ContinuationVersion,
+}
+/// Revision selection on rollover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContinuationVersion {
+    /// Prefer the active revision, falling back to the current pin.
+    #[default]
+    Latest,
+    /// Keep the current pinned revision.
+    Pin,
+}
+
 /// A state graph with a bounded number of transitions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4423,6 +4451,9 @@ pub struct MachineStep {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// One machine state.
 pub struct MachineState {
+    /// Hand off at this checkpoint. Only root machines may continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#continue: Option<Continuation>,
     #[serde(default)]
     /// Steps repeated on each visit.
     pub enter: Vec<WorkflowStep>,
@@ -4599,6 +4630,9 @@ impl StepKind {
                 for (name, state) in &m.states {
                     let p = format!("{path}.machine.states.{name}");
                     collect_steps(&format!("{p}.enter"), &state.enter, out);
+                    if let Some(c) = &state.r#continue {
+                        out.push((format!("{p}.continue.input"), &c.input));
+                    }
                     if let Some(v) = &state.r#return {
                         out.push((format!("{p}.return"), v));
                     }
@@ -4706,6 +4740,30 @@ fn validate_kind(
             }
             validate_siblings(&format!("{path}.map.steps"), &step.steps, grants)
         }
+        StepKind::Workflow(call) => {
+            if usize::from(!call.workflow.is_empty())
+                + usize::from(call.signal.is_some())
+                + usize::from(call.cancel.is_some())
+                != 1
+            {
+                return Err(format!(
+                    "{path}: expected a child workflow, signal or cancel"
+                ));
+            }
+            if let Some(t) = call.signal.as_ref().or(call.cancel.as_ref()) {
+                if t.key.is_some() != t.workflow.is_some()
+                    || usize::from(t.key.is_some())
+                        + usize::from(t.run.is_some())
+                        + usize::from(t.runs.is_some())
+                        != 1
+                    || (call.signal.is_some()
+                        && (t.runs.is_some() || t.name.as_deref().is_none_or(str::is_empty)))
+                {
+                    return Err(format!("{path}: invalid workflow target"));
+                }
+            }
+            Ok(())
+        }
         StepKind::Board(b) => match &b.operation {
             BoardOperation::Request(r)
                 if r.title.is_empty()
@@ -4751,20 +4809,23 @@ fn validate_kind(
                 ));
             }
             if let Some(limit) = &m.on_limit
-                && !m
-                    .states
-                    .get(limit)
-                    .is_some_and(|s| s.r#return.is_some() && s.transitions.is_empty())
+                && !m.states.get(limit).is_some_and(|s| {
+                    (s.r#return.is_some() || s.r#continue.is_some()) && s.transitions.is_empty()
+                })
             {
                 return Err(format!("{path}.machine.onLimit must name a terminal state"));
             }
             for (name, state) in &m.states {
                 if name.is_empty()
                     || name.contains(['.', '[', ']'])
-                    || state.r#return.is_some() == !state.transitions.is_empty()
+                    || usize::from(state.r#return.is_some())
+                        + usize::from(state.r#continue.is_some())
+                        + usize::from(!state.transitions.is_empty())
+                        != 1
+                    || (state.r#continue.is_some() && path.matches('.').count() != 1)
                 {
                     return Err(format!(
-                        "{path}: invalid machine state {name}, expected return or transitions"
+                        "{path}: invalid machine state {name}, expected return, root continue or transitions"
                     ));
                 }
                 for (i, t) in state.transitions.iter().enumerate() {
@@ -4878,8 +4939,7 @@ fn validate_kind(
         StepKind::Agent(_)
         | StepKind::Approval(_)
         | StepKind::WaitEvent(_)
-        | StepKind::Timer(_)
-        | StepKind::Workflow(_) => Ok(()),
+        | StepKind::Timer(_) => Ok(()),
     }
 }
 

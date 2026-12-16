@@ -775,6 +775,12 @@ pub struct ListTasksQuery {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunDoc {
+    /// Linked successor at a continuation checkpoint.
+    pub successor_run_id: Option<String>,
+    /// Open work owned or tracked by this chain.
+    pub open_handles: Value,
+    /// Handoff revision and fallback decision.
+    pub continuation_history: Option<Value>,
     /// Signal inbox and settlement history.
     #[serde(default)]
     pub signals: Vec<Value>,

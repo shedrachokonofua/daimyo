@@ -11,7 +11,10 @@
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
-use sqlx::postgres::PgConnection;
+use sqlx::{
+    Row,
+    postgres::{PgConnection, PgRow},
+};
 
 use crate::error::{Result, StoreError};
 
@@ -30,6 +33,8 @@ pub enum WorkflowRunState {
     Canceled,
     /// The workflow `timeout` expired.
     TimedOut,
+    /// Handed off to a successor.
+    Continued,
 }
 
 impl WorkflowRunState {
@@ -41,6 +46,7 @@ impl WorkflowRunState {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Canceled => "canceled",
+            Self::Continued => "continued",
             Self::TimedOut => "timed_out",
         }
     }
@@ -49,7 +55,7 @@ impl WorkflowRunState {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Succeeded | Self::Failed | Self::Canceled | Self::TimedOut
+            Self::Succeeded | Self::Failed | Self::Canceled | Self::TimedOut | Self::Continued
         )
     }
 }
@@ -70,6 +76,7 @@ impl std::str::FromStr for WorkflowRunState {
             "succeeded" => Ok(Self::Succeeded),
             "failed" => Ok(Self::Failed),
             "canceled" => Ok(Self::Canceled),
+            "continued" => Ok(Self::Continued),
             "timed_out" => Ok(Self::TimedOut),
             other => Err(format!("unknown workflow run state {other:?}")),
         }
@@ -83,6 +90,14 @@ pub const ACTIVE_STATES: [WorkflowRunState; 2] =
 /// A workflow run row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowRunRow {
+    /// Atomic continuation link.
+    pub successor_run_id: Option<String>,
+    /// Number of completed handoffs.
+    pub continuation_depth: i32,
+    /// Definition selection and handoff metadata.
+    pub continuation_history: Option<Value>,
+    /// Open chain handles at read time.
+    pub open_handles: Value,
     /// Run id, a 26-character ULID.
     pub id: String,
     /// Owning org.
@@ -124,31 +139,54 @@ pub struct WorkflowRunRow {
 }
 
 /// Maps a `workflow_runs` row returned by any query below.
-macro_rules! workflow_run_row {
-    ($row:expr) => {{
-        let row = $row;
-        Ok::<_, crate::error::StoreError>(WorkflowRunRow {
-            id: row.id,
-            org_id: row.org_id,
-            project: row.project,
-            workflow: row.workflow,
-            generation: row.generation,
-            input: row.input,
-            state: crate::store::parse_enum("workflow run state", &row.state)?,
-            failure: row.failure,
-            output: row.output,
-            deadline: row.deadline,
-            trigger: row.trigger,
-            principal: row.principal,
-            act: row.act,
-            needs_advance: row.needs_advance,
-            lease_owner: row.lease_owner,
-            lease_expires_at: row.lease_expires_at,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            ended_at: row.ended_at,
-        })
-    }};
+fn read_run(row: PgRow) -> Result<WorkflowRunRow> {
+    Ok(WorkflowRunRow {
+        successor_run_id: row.try_get("successor_run_id")?,
+        continuation_depth: row.try_get("continuation_depth")?,
+        continuation_history: row.try_get("continuation_history")?,
+        open_handles: row.try_get("open_handles")?,
+        id: row.try_get("id")?,
+        org_id: row.try_get("org_id")?,
+        project: row.try_get("project")?,
+        workflow: row.try_get("workflow")?,
+        generation: row.try_get("generation")?,
+        input: row.try_get("input")?,
+        state: crate::store::parse_enum("workflow run state", row.try_get("state")?)?,
+        failure: row.try_get("failure")?,
+        output: row.try_get("output")?,
+        deadline: row.try_get("deadline")?,
+        trigger: row.try_get("trigger")?,
+        principal: row.try_get("principal")?,
+        act: row.try_get("act")?,
+        needs_advance: row.try_get("needs_advance")?,
+        lease_owner: row.try_get("lease_owner")?,
+        lease_expires_at: row.try_get("lease_expires_at")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        ended_at: row.try_get("ended_at")?,
+    })
+}
+
+/// Resolve a chain inside the caller's transaction. A writer locks each link
+/// before reading its successor, serializing delivery with handoff.
+pub async fn follow(
+    conn: &mut PgConnection,
+    id: &str,
+    lock: bool,
+) -> Result<Option<WorkflowRunRow>> {
+    let mut current = id.to_owned();
+    loop {
+        let row = if lock {
+            get_for_update(conn, &current).await?
+        } else {
+            get(conn, &current).await?
+        };
+        if let Some(next) = row.as_ref().and_then(|r| r.successor_run_id.clone()) {
+            current = next;
+        } else {
+            return Ok(row);
+        }
+    }
 }
 
 /// The values of a workflow run that are written on insert.
@@ -225,19 +263,16 @@ pub async fn set_spec_hash(conn: &mut PgConnection, id: &str, spec_hash: &str) -
 
 /// Reads one workflow run row.
 pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<WorkflowRunRow>> {
-    let row = sqlx::query!(
-        r#"
+    let row = sqlx::query(r#"
         SELECT id, org_id, project, workflow, generation, input, state, failure,
                output, deadline, trigger, principal, act, needs_advance,
-               lease_owner, lease_expires_at, created_at, updated_at, ended_at
+               lease_owner, lease_expires_at, created_at, updated_at, ended_at, successor_run_id, continuation_depth, continuation_history, workflow_handles(id) AS open_handles
         FROM workflow_runs
         WHERE id = $1
-        "#,
-        id
-    )
+        "#).bind(id)
     .fetch_optional(conn)
     .await?;
-    row.map(|row| workflow_run_row!(row)).transpose()
+    row.map(read_run).transpose()
 }
 
 /// Marks a run as needing advance (W3).
@@ -273,8 +308,7 @@ pub async fn claim_for_advance(
     expires_at: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<WorkflowRunRow>> {
-    let rows = sqlx::query!(
-        r#"
+    let rows = sqlx::query(r#"
         UPDATE workflow_runs
         SET lease_owner = $1, lease_expires_at = $2, needs_advance = false,
             updated_at = now()
@@ -290,15 +324,11 @@ pub async fn claim_for_advance(
         )
         RETURNING id, org_id, project, workflow, generation, input, state, failure,
                   output, deadline, trigger, principal, act, needs_advance,
-                  lease_owner, lease_expires_at, created_at, updated_at, ended_at
-        "#,
-        owner,
-        expires_at,
-        limit
-    )
+                  lease_owner, lease_expires_at, created_at, updated_at, ended_at, successor_run_id, continuation_depth, continuation_history, workflow_handles(id) AS open_handles
+        "#).bind(owner).bind(expires_at).bind(limit)
     .fetch_all(conn)
     .await?;
-    rows.into_iter().map(|row| workflow_run_row!(row)).collect()
+    rows.into_iter().map(read_run).collect()
 }
 
 /// Moves a workflow run from `from` to `to`, optionally recording its output.
@@ -345,25 +375,19 @@ pub async fn list_by_workflow(
     cursor: Option<&str>,
     limit: i64,
 ) -> Result<Vec<WorkflowRunRow>> {
-    let rows = sqlx::query!(
-        r#"
+    let rows = sqlx::query(r#"
         SELECT id, org_id, project, workflow, generation, input, state, failure,
                output, deadline, trigger, principal, act, needs_advance,
-               lease_owner, lease_expires_at, created_at, updated_at, ended_at
+               lease_owner, lease_expires_at, created_at, updated_at, ended_at, successor_run_id, continuation_depth, continuation_history, workflow_handles(id) AS open_handles
         FROM workflow_runs
         WHERE org_id = $1 AND workflow = $2
           AND ($3::text IS NULL OR id < $3::text)
         ORDER BY id DESC
         LIMIT $4
-        "#,
-        org_id,
-        workflow,
-        cursor,
-        limit
-    )
+        "#).bind(org_id).bind(workflow).bind(cursor).bind(limit)
     .fetch_all(conn)
     .await?;
-    rows.into_iter().map(|row| workflow_run_row!(row)).collect()
+    rows.into_iter().map(read_run).collect()
 }
 
 /// Ends an advance: releases the lease and, when `again`, flags the run so
@@ -388,20 +412,17 @@ pub async fn release_lease(conn: &mut PgConnection, id: &str, again: bool) -> Re
 
 /// Reads one workflow run and locks its row for the rest of the transaction.
 pub async fn get_for_update(conn: &mut PgConnection, id: &str) -> Result<Option<WorkflowRunRow>> {
-    let row = sqlx::query!(
-        r#"
+    let row = sqlx::query(r#"
         SELECT id, org_id, project, workflow, generation, input, state, failure,
                output, deadline, trigger, principal, act, needs_advance,
-               lease_owner, lease_expires_at, created_at, updated_at, ended_at
+               lease_owner, lease_expires_at, created_at, updated_at, ended_at, successor_run_id, continuation_depth, continuation_history, workflow_handles(id) AS open_handles
         FROM workflow_runs
         WHERE id = $1
         FOR UPDATE
-        "#,
-        id
-    )
+        "#).bind(id)
     .fetch_optional(conn)
     .await?;
-    row.map(|row| workflow_run_row!(row)).transpose()
+    row.map(read_run).transpose()
 }
 
 /// Reserves the run's next CloudEvent sequence (§12.1).

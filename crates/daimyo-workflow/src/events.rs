@@ -337,3 +337,29 @@ mod tests {
         assert_eq!(approval, "daimyo.org.approvals.a%20b");
     }
 }
+
+/// Signal history shares the run sequence, so SSE replay observes the same
+/// order as the inbox and the winning step.
+pub(crate) async fn signal_event(
+    c: &mut PgConnection,
+    run: &workflow_runs::WorkflowRunRow,
+    id: &str,
+    status: &str,
+    detail: Value,
+) -> Result<(), Problem> {
+    let seq = workflow_runs::next_sequence(c, &run.id)
+        .await
+        .map_err(into_problem)?;
+    let subject = run_subject(&run.org_id, &run.project, &run.workflow, &run.id);
+    emit(
+        c,
+        &run.org_id.parse().map_err(into_problem)?,
+        &run.project.parse().map_err(into_problem)?,
+        &format!("{}.signal", subject.trim_end_matches(".state")),
+        &workflow_run_resource(&run.workflow, &run.id),
+        "daimyo.workflow.signal.v1",
+        seq,
+        json!({"workflowRunId":run.id,"signalId":id,"status":status,"detail":detail}),
+    )
+    .await
+}

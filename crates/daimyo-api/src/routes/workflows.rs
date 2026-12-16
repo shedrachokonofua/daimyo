@@ -213,6 +213,9 @@ fn last_event_id(headers: &HeaderMap) -> Option<u64> {
 /// The workflow engine's view, re-shaped as the API's document.
 pub(crate) fn workflow_doc(view: &daimyo_workflow::WorkflowRunView) -> WorkflowRunDoc {
     WorkflowRunDoc {
+        successor_run_id: view.successor_run_id.clone(),
+        open_handles: view.open_handles.clone(),
+        continuation_history: view.continuation_history.clone(),
         signals: view.signals.clone(),
         steps: view.steps.clone(),
         id: view.id.clone(),

@@ -10,6 +10,7 @@
 mod admission;
 mod approvals;
 pub mod call;
+mod continuation;
 mod engine;
 mod error;
 mod events;

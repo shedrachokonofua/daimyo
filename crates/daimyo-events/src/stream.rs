@@ -315,7 +315,7 @@ fn is_terminal_state(event: &CloudEvent) -> bool {
 }
 
 /// The `WORKFLOW_RUN_V1` terminal states.
-const WORKFLOW_TERMINAL: [&str; 4] = ["succeeded", "failed", "canceled", "timed_out"];
+const WORKFLOW_TERMINAL: [&str; 5] = ["continued", "succeeded", "failed", "canceled", "timed_out"];
 
 /// Tails a workflow run's events from JetStream (§12.5, M4 Task C).
 ///

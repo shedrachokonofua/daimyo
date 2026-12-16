@@ -23,6 +23,11 @@ pub const CANCELED_ERROR: &str = "canceled";
 /// What one advance of a workflow run should do next.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Directive {
+    Continue {
+        path: String,
+        input: Value,
+        version: daimyo_types::crd::ContinuationVersion,
+    },
     /// Start every step that is ready. One entry for a sequence; one per
     /// branch or map element that can start concurrently.
     Start {
@@ -911,6 +916,7 @@ pub struct Settled {
 /// scope sees the container's output as `steps.<id>.output`: the element
 /// outputs of a `map`, the chosen branch's outputs of a `condition`.
 pub fn settled_containers(
+    run: Value,
     spec: &WorkflowSpec,
     input: &Value,
     steps: &BTreeMap<String, WorkflowStepRow>,
@@ -927,7 +933,7 @@ pub fn settled_containers(
         if !is_container(&step.kind) {
             continue;
         }
-        let scope = scope_for(input, steps, path)?;
+        let scope = scope_for(input, steps, path)?.with_run(run.clone());
         let outcome = match container_status(path, step, &scope, steps, now)? {
             StepStatus::Succeeded { output, .. } => {
                 Ok(output.get("output").cloned().unwrap_or(Value::Null))
@@ -1062,6 +1068,15 @@ fn machine_status(
         Walk::Done(outputs) => child = child.with_steps(outputs),
         Walk::Failed { error, .. } => return Err(error),
         other => return Ok(StepStatus::Descend(other)),
+    }
+    if let Some(c) = &state.r#continue {
+        let input = eval_input(&c.input, &child, "continue.input")
+            .map_err(|_| "continuation_rejected".to_owned())?;
+        return Ok(StepStatus::Descend(Walk::Blocked(Directive::Continue {
+            path: path.to_owned(),
+            input,
+            version: c.version,
+        })));
     }
     if let Some(expr) = &state.r#return {
         let output = eval_input(expr, &child, "machine.return")?;

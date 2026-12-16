@@ -1009,6 +1009,17 @@ impl AdmissionLauncher {
 
 #[async_trait]
 impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
+    async fn authorize_board(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        id: &daimyo_types::ids::SwarmId,
+        write: bool,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        daimyo_engine::Swarms::new(self.deps.clone())
+            .authorize_board(principal, id, write)
+            .await
+    }
+
     async fn start_task(
         &self,
         principal: &daimyo_types::principal::Principal,

@@ -34,6 +34,12 @@ pub struct StartWorkflow {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunView {
+    /// Linked successor at a continuation checkpoint.
+    pub successor_run_id: Option<String>,
+    /// Open work owned or tracked by this chain.
+    pub open_handles: Value,
+    /// Handoff revision and fallback decision.
+    pub continuation_history: Option<Value>,
     /// Signal inbox and settlement history.
     #[serde(default)]
     pub signals: Vec<Value>,
@@ -95,6 +101,9 @@ impl WorkflowRunView {
     /// Builds the view of a stored workflow run row and its step tasks.
     pub fn from_row(row: &WorkflowRunRow, step_tasks: Vec<StepTaskRow>) -> Result<Self, Problem> {
         Ok(Self {
+            successor_run_id: row.successor_run_id.clone(),
+            open_handles: row.open_handles.clone(),
+            continuation_history: row.continuation_history.clone(),
             signals: vec![],
             steps: vec![],
             id: row.id.clone(),
