@@ -5217,3 +5217,91 @@ async fn approval_lists_cannot_read_or_expire_another_runs_approval() {
         daimyo_store::approvals::ApprovalState::Open
     );
 }
+
+#[tokio::test]
+async fn approval_resolved_before_continue_remains_awaitable_by_successor() {
+    let w = World::new(&[]).await;
+    w.mirror(
+        "handoff-approval",
+        spec(json!([{
+            "id": "m",
+            "machine": {
+                "initial": "input.start",
+                "maxTransitions": 4,
+                "states": {
+                    "ask": {
+                        "enter": [
+                            deferred_review("review"),
+                            {"id": "gate", "await": {"any": [{"signal": "roll"}]}}
+                        ],
+                        "transitions": [
+                            {"to": "handoff", "with": "steps.review.output.approvalId"}
+                        ]
+                    },
+                    "handoff": {
+                        "continue": {
+                            "input": "{\"start\":\"collect\",\"approvalId\":state.input}"
+                        }
+                    },
+                    "collect": {
+                        "enter": [
+                            {"id": "wait", "await": {"any": [{"approval": {"ids": "[state.input.approvalId]", "mode": "any"}}]}}
+                        ],
+                        "transitions": [
+                            {"to": "done", "with": "steps.wait.output"}
+                        ]
+                    },
+                    "done": {
+                        "return": "state.input"
+                    }
+                }
+            }
+        }])),
+    )
+    .await;
+    let run1 = w.start("handoff-approval", json!({"start": "ask"})).await;
+    assert_eq!(w.drain(&run1, 6).await, WorkflowRunState::Running);
+    let approval_id = step_output(&w.store, &run1, "steps.m.visit[1-0:ask].review")
+        .await
+        .unwrap()["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Resolve the approval BEFORE continuation so continuation leaves workflow_run_id on run1.
+    let mut conn = w.store.engine_conn().await.unwrap();
+    let settled = daimyo_store::approvals::resolve(
+        &mut conn,
+        &approval_id,
+        "approved",
+        &json!({}),
+        "user:alice",
+    )
+    .await
+    .unwrap();
+    assert!(settled);
+    w.admission()
+        .signal(&user(), &run1, "roll", &json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(w.drain(&run1, 6).await, WorkflowRunState::Continued);
+    let run2 = w.run_row(&run1).await.successor_run_id.unwrap();
+    // Confirm the resolved approval stayed attached to run1, yet run2 can still await it.
+    assert_eq!(
+        daimyo_store::approvals::get(&mut conn, &approval_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .workflow_run_id,
+        run1
+    );
+    assert_eq!(
+        w.drain(&run2, 8).await,
+        WorkflowRunState::Succeeded,
+        "{:?}",
+        w.run_row(&run2).await.failure
+    );
+    let out = step_output(&w.store, &run2, "steps.m").await.unwrap();
+    assert_eq!(out["results"][0]["approvalId"], approval_id);
+    assert_eq!(out["results"][0]["outcome"], "resolved");
+    assert_eq!(out["results"][0]["decision"], "approved");
+}

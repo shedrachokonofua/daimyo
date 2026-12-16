@@ -232,6 +232,28 @@ fn aggregate(src: &Value, results: Vec<Value>, pending: Vec<String>) -> Option<V
     Some(json!({"kind":src["kind"],"results":results,"pendingIds":pending}))
 }
 
+async fn approval_owned(
+    c: &mut PgConnection,
+    run: &WorkflowRunRow,
+    a: &daimyo_store::approvals::ApprovalRow,
+) -> Result<bool, StartError> {
+    if a.org_id != run.org_id {
+        return Ok(false);
+    }
+    if a.workflow_run_id == run.id {
+        return Ok(true);
+    }
+    if a.workflow_run_id.is_empty() {
+        return Ok(false);
+    }
+    Ok(
+        daimyo_store::workflow_runs::follow(c, &a.workflow_run_id, false)
+            .await
+            .map_err(into_problem)?
+            .is_some_and(|head| head.id == run.id),
+    )
+}
+
 async fn approval_result(
     c: &mut PgConnection,
     run: &WorkflowRunRow,
@@ -239,23 +261,25 @@ async fn approval_result(
 ) -> Result<Option<Value>, StartError> {
     use daimyo_store::approvals::{self, ApprovalState};
 
-    let owned = |a: &approvals::ApprovalRow| a.org_id == run.org_id && a.workflow_run_id == run.id;
-    let mut a = approvals::get(c, id)
-        .await
-        .map_err(into_problem)?
-        .filter(owned)
-        .ok_or_else(|| Step("unknown approval".into()))?;
+    let Some(mut a) = approvals::get(c, id).await.map_err(into_problem)? else {
+        return Err(Step("unknown approval".into()));
+    };
+    if !approval_owned(c, run, &a).await? {
+        return Err(Step("unknown approval".into()));
+    }
     if a.state == ApprovalState::Open && a.expires_at.is_some_and(|at| at <= Utc::now()) {
         if approvals::expire(c, id).await.map_err(into_problem)? {
             crate::approvals::audit_terminal_approval(c, &a, "expired").await?;
             a.state = ApprovalState::Expired;
         } else {
             // A concurrent resolver won the conditional update.
-            a = approvals::get(c, id)
-                .await
-                .map_err(into_problem)?
-                .filter(owned)
-                .ok_or_else(|| Step("unknown approval".into()))?;
+            let Some(refreshed) = approvals::get(c, id).await.map_err(into_problem)? else {
+                return Err(Step("unknown approval".into()));
+            };
+            if !approval_owned(c, run, &refreshed).await? {
+                return Err(Step("unknown approval".into()));
+            }
+            a = refreshed;
         }
     }
     Ok((a.state != ApprovalState::Open).then(|| {

@@ -4856,10 +4856,14 @@ fn validate_kind(
             }
             if let Some(limit) = &m.on_limit
                 && !m.states.get(limit).is_some_and(|s| {
-                    (s.r#return.is_some() || s.r#continue.is_some()) && s.transitions.is_empty()
+                    (s.r#return.is_some() || s.r#continue.is_some())
+                        && s.transitions.is_empty()
+                        && s.on_failure.is_empty()
                 })
             {
-                return Err(format!("{path}.machine.onLimit must name a terminal state"));
+                return Err(format!(
+                    "{path}.machine.onLimit must name a terminal state without onFailure"
+                ));
             }
             for (name, state) in &m.states {
                 if name.is_empty()
@@ -5548,6 +5552,20 @@ spec:
         ] {
             assert!(spec(invalid).validate().unwrap_err().contains("onFailure"));
         }
+        let on_limit_with_recovery: WorkflowSpec = serde_json::from_value(serde_json::json!({
+            "project":"demo","input":{"schema":{}},
+            "steps":[{"id":"flow","machine":{"initial":"work","maxTransitions":2,"onLimit":"finish","states":{
+                "work":{"transitions":[{"to":"work"}]},
+                "finish":{"return":"state.input","onFailure":[{"to":"work"}]}
+            }}}]
+        }))
+        .unwrap();
+        assert!(
+            on_limit_with_recovery
+                .validate()
+                .unwrap_err()
+                .contains("onLimit")
+        );
     }
 
     #[test]

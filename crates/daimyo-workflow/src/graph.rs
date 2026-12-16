@@ -1138,7 +1138,11 @@ fn machine_status(
         let target_state = m.states.get(&t.to).ok_or("unknown transition target")?;
         let terminal = target_state.r#return.is_some() || target_state.r#continue.is_some();
         let (target, next) = if !terminal && n >= u64::from(m.max_transitions) {
-            (m.on_limit.as_ref().ok_or("max_transitions")?, Some(&t.to))
+            let limit = m.on_limit.as_ref().ok_or("max_transitions")?;
+            if limit == name {
+                return Err("max_transitions".into());
+            }
+            (limit, Some(&t.to))
         } else {
             (&t.to, None)
         };
@@ -1174,5 +1178,85 @@ mod machine_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn on_limit_state_never_rediverts_to_itself() {
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "siege",
+            "input": {"schema": {}},
+            "steps": [{
+                "id": "m",
+                "machine": {
+                    "initial": "work",
+                    "maxTransitions": 1,
+                    "onLimit": "limit",
+                    "states": {
+                        "work": {"transitions": [{"to": "work"}]},
+                        "limit": {
+                            "enter": [{"id": "bad", "agent": {"agent": "a", "operation": "op", "input": "{}"}}],
+                            "return": "state.input",
+                            "onFailure": [{"to": "work"}]
+                        }
+                    }
+                }
+            }]
+        }))
+        .unwrap();
+        let step = &spec.steps[0];
+        let StepKind::Machine(m) = &step.kind else {
+            panic!()
+        };
+        let mut rows = BTreeMap::new();
+        let now = chrono::Utc::now();
+        rows.insert(
+            "steps.m".into(),
+            WorkflowStepRow {
+                workflow_run_id: "r1".into(),
+                org_id: "acme".into(),
+                step_path: "steps.m".into(),
+                step_id: "m".into(),
+                step_type: "machine".into(),
+                state: WorkflowStepState::Running,
+                attempt: 1,
+                input: Some(json!({"visits": [{
+                    "state": {"name": "limit", "input": {}, "visit": 1},
+                    "machine": {"maxTransitions": 1, "transitions": 1, "nextState": "work"}
+                }]})),
+                output: None,
+                error: None,
+                task_id: None,
+                approval_id: None,
+                timer_id: None,
+                swarm_id: None,
+                started_at: now,
+                ended_at: None,
+                updated_at: now,
+            },
+        );
+        rows.insert(
+            "steps.m.visit[1-1:limit].bad".into(),
+            WorkflowStepRow {
+                workflow_run_id: "r1".into(),
+                org_id: "acme".into(),
+                step_path: "steps.m.visit[1-1:limit].bad".into(),
+                step_id: "bad".into(),
+                step_type: "agent".into(),
+                state: WorkflowStepState::Failed,
+                attempt: 1,
+                input: None,
+                output: None,
+                error: Some("boom".into()),
+                task_id: None,
+                approval_id: None,
+                timer_id: None,
+                swarm_id: None,
+                started_at: now,
+                ended_at: Some(now),
+                updated_at: now,
+            },
+        );
+        let status = machine_status("steps.m", step, m, &Scope::new(), &rows, now);
+        assert!(matches!(status, Err(ref e) if e == "max_transitions"));
     }
 }
