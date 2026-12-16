@@ -4,8 +4,8 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@strands-agents/harness": "0.6.0",
-    "@strands-agents/sdk": "1.27.0",
+    "@strands-agents/harness": "0.7.0",
+    "@strands-agents/sdk": "1.28.0",
     "ajv": "^8.20.0",
     "openai": "^6.45.0",
     "sharp": "^0.35.6",
