@@ -5,17 +5,17 @@ description = "Daimyo agent contract v1: an A2A 0.3.0 JSON-RPC server for Python
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "httpx==0.28.1",
-    "starlette==1.7.0",
-    "uvicorn==0.54.0",
+    "httpx==0.29.0",
+    "starlette==1.10.0",
+    "uvicorn==0.56.0",
     "jsonschema==4.26.0",
-    "pydantic==2.14.0",
+    "pydantic==2.14.4",
 ]
 
 [dependency-groups]
 dev = [
     "pytest==9.2.0",
-    "pytest-asyncio==1.4.0",
+    "pytest-asyncio==1.5.0",
 ]
 
 [build-system]
