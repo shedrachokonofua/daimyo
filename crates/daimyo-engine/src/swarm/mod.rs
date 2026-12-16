@@ -3388,30 +3388,6 @@ fn row_unreadable(err: impl std::fmt::Display) -> Problem {
         .with_detail(format!("stored swarm record could not be read: {err}"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cycle_detection_rejects_self_and_indirect_cycles() {
-        let edges = vec![
-            ("A".into(), vec!["B".into()], SwarmItemStatus::Open),
-            ("B".into(), vec!["C".into()], SwarmItemStatus::Open),
-            ("C".into(), vec![], SwarmItemStatus::Open),
-        ];
-        // Self-loop
-        assert!(validate_blockers("A", &["A".into()], &edges).is_err());
-        // Direct cycle C -> B (since B -> C)
-        assert!(validate_blockers("C", &["B".into()], &edges).is_err());
-        // Transitive cycle C -> A (since A -> B -> C)
-        assert!(validate_blockers("C", &["A".into()], &edges).is_err());
-        // Unknown dependency
-        assert!(validate_blockers("C", &["Z".into()], &edges).is_err());
-        // Valid DAG edge D -> A
-        assert!(validate_blockers("D", &["A".into()], &edges).is_ok());
-    }
-}
-
 /// Service leases and deliver cooperative item cancellation to hot members.
 pub(crate) async fn sweep_board(deps: &EngineDeps) -> Result<(), Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
@@ -3436,4 +3412,28 @@ pub(crate) async fn sweep_board(deps: &EngineDeps) -> Result<(), Problem> {
         }
     }
     tx.commit().await.map_err(unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cycle_detection_rejects_self_and_indirect_cycles() {
+        let edges = vec![
+            ("A".into(), vec!["B".into()], SwarmItemStatus::Open),
+            ("B".into(), vec!["C".into()], SwarmItemStatus::Open),
+            ("C".into(), vec![], SwarmItemStatus::Open),
+        ];
+        // Self-loop
+        assert!(validate_blockers("A", &["A".into()], &edges).is_err());
+        // Direct cycle C -> B (since B -> C)
+        assert!(validate_blockers("C", &["B".into()], &edges).is_err());
+        // Transitive cycle C -> A (since A -> B -> C)
+        assert!(validate_blockers("C", &["A".into()], &edges).is_err());
+        // Unknown dependency
+        assert!(validate_blockers("C", &["Z".into()], &edges).is_err());
+        // Valid DAG edge D -> A
+        assert!(validate_blockers("D", &["A".into()], &edges).is_ok());
+    }
 }
