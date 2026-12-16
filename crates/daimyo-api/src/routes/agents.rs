@@ -8,17 +8,16 @@ use axum::response::{IntoResponse, Response};
 use daimyo_authz::{
     Action, AuthzContext, AuthzRequest, ListDecision, Resource, admit_list, audit_list,
 };
-use daimyo_store::agents;
-use daimyo_types::ids::{AgentName, OrgName, ProjectName};
+use daimyo_config::CompiledOperation;
+use daimyo_store::agents::{self, AgentListRow};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 use utoipa::IntoParams;
 
-use crate::dto::{AgentView, Page, RevisionView};
+use crate::dto::{AgentView, EndpointView, OperationView, Page, RevisionView};
 use crate::extract::{Path, Query};
-use crate::state::{
-    ApiState, agent_endpoints, agent_operations, agent_revisions, not_found, unavailable,
-};
+use crate::state::{ApiState, not_found, unavailable};
 
 /// Path parameters of the org-scoped agent routes.
 #[derive(serde::Deserialize, IntoParams)]
@@ -172,9 +171,57 @@ pub(crate) async fn agents_page(
             withheld += 1;
             continue;
         }
-        let revisions = agent_revisions(state.store(), &path.org, &row.name).await?;
-        let endpoints = agent_endpoints(state.store(), &path.org, &row.name).await?;
-        let operations = agent_operations(state.store(), &path.org, &row.name, &endpoints).await?;
+        let revisions = row
+            .revisions
+            .into_iter()
+            .map(|rev| {
+                Ok(RevisionView {
+                    id: RevisionId::new(rev.id).map_err(|err| unavailable(err.to_string()))?,
+                    content_hash: rev.content_hash,
+                    ready: rev.ready,
+                    conditions: Vec::new(),
+                    created_at: rev.created_at,
+                    retired_at: rev.retired_at,
+                })
+            })
+            .collect::<Result<Vec<_>, Problem>>()?;
+        let endpoints = row
+            .endpoints
+            .into_iter()
+            .map(|ep| {
+                Ok(EndpointView {
+                    name: ep.name,
+                    revision: RevisionId::new(ep.revision)
+                        .map_err(|err| unavailable(err.to_string()))?,
+                    canary_revision: ep
+                        .canary_revision
+                        .map(|revision| {
+                            RevisionId::new(revision).map_err(|err| unavailable(err.to_string()))
+                        })
+                        .transpose()?,
+                    canary_weight: ep.canary_weight,
+                })
+            })
+            .collect::<Result<Vec<_>, Problem>>()?;
+        let operations = match row.stable_operations {
+            None => Vec::new(),
+            Some(value) => {
+                let compiled_ops: Vec<CompiledOperation> =
+                    serde_json::from_value(value).map_err(|err| {
+                        unavailable(format!(
+                            "stored stable revision operations did not parse: {err}"
+                        ))
+                    })?;
+                compiled_ops
+                    .into_iter()
+                    .map(|operation| OperationView {
+                        name: operation.name,
+                        input_schema: operation.input_schema,
+                        output_schema: operation.output_schema,
+                    })
+                    .collect()
+            }
+        };
         let mut summary: crate::dto::AgentSpecSummary = serde::Deserialize::deserialize(&row.spec)
             .map_err(|err| unavailable(format!("invalid stored agent summary: {err}")))?;
         items.push(AgentView {
@@ -187,7 +234,7 @@ pub(crate) async fn agents_page(
             labels: row.labels,
             sessions: summary.sessions,
             description: summary.description,
-            revisions: redact_conditions(revisions),
+            revisions,
             endpoints,
             operations,
             compiled_revision_hash: None,
@@ -215,35 +262,28 @@ pub(crate) async fn agents_page(
     Ok((items, next))
 }
 
-/// Reads the agent rows the route addresses, or the problem that stopped it.
+/// Reads the agent rows (with revisions, endpoints, and stable operations) in a
+/// single database query, or returns the problem that stopped it.
 async fn load_rows(
     state: &ApiState,
     path: &AgentPath,
-) -> Result<Vec<daimyo_store::agents::AgentRow>, daimyo_types::problem::Problem> {
+) -> Result<Vec<AgentListRow>, daimyo_types::problem::Problem> {
     let mut tx = state
         .store()
         .org_tx(&path.org)
         .await
         .map_err(|err| unavailable(format!("database error: {err}")))?;
-    match path.agent.as_ref() {
-        Some(agent) => match agents::get(&mut tx, path.org.as_str(), agent.as_str()).await {
-            Ok(Some(row)) => Ok(vec![row]),
-            Ok(None) => Err(not_found("agent", agent)),
-            Err(err) => Err(unavailable(format!("database error: {err}"))),
-        },
-        None => agents::list(&mut tx, path.org.as_str())
-            .await
-            .map_err(|err| unavailable(format!("database error: {err}"))),
+    let rows = agents::list_with_details(
+        &mut tx,
+        path.org.as_str(),
+        path.agent.as_ref().map(AgentName::as_str),
+    )
+    .await
+    .map_err(|err| unavailable(format!("database error: {err}")))?;
+    if let Some(agent) = path.agent.as_ref()
+        && rows.is_empty()
+    {
+        return Err(not_found("agent", agent));
     }
-}
-
-/// Drops conditions from the listing; they belong to the single-agent route.
-fn redact_conditions(revisions: Vec<RevisionView>) -> Vec<RevisionView> {
-    revisions
-        .into_iter()
-        .map(|mut revision| {
-            revision.conditions.clear();
-            revision
-        })
-        .collect()
+    Ok(rows)
 }

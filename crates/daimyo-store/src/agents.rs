@@ -1,5 +1,7 @@
 //! Queries over the `agents` table (§6.3).
 
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
@@ -89,6 +91,131 @@ pub async fn get(conn: &mut PgConnection, org_id: &str, name: &str) -> Result<Op
     .fetch_optional(conn)
     .await?;
     Ok(row)
+}
+
+/// Revision metadata projected for agent list responses (omits the heavy
+/// `compiled` and `conditions` JSONB blobs).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AgentRevisionSummaryRow {
+    /// Revision id, `r-<n>`.
+    pub id: String,
+    /// SHA-256 of the compiled content.
+    pub content_hash: String,
+    /// Whether the revision is ready and not retired.
+    pub ready: bool,
+    /// When the revision was compiled.
+    pub created_at: DateTime<Utc>,
+    /// When the revision was retired, if ever.
+    pub retired_at: Option<DateTime<Utc>>,
+}
+
+/// Endpoint metadata projected for agent list responses.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AgentEndpointSummaryRow {
+    /// Endpoint name, e.g. `stable`.
+    pub name: String,
+    /// Revision routed to by this endpoint.
+    pub revision: String,
+    /// Optional canary revision.
+    pub canary_revision: Option<String>,
+    /// Optional canary traffic weight (0-100).
+    pub canary_weight: Option<i32>,
+}
+
+/// One agent row together with its revisions, endpoints, and stable revision's
+/// `operations` JSON array, fetched in a single SQL query.
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+pub struct AgentListRow {
+    /// The project the agent belongs to.
+    pub project: String,
+    /// The agent's name.
+    pub name: String,
+    /// The `Agent` spec as applied.
+    pub spec: Value,
+    /// Kubernetes metadata labels, independent of the revisioned spec.
+    #[sqlx(json)]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// Revision summaries ordered newest revision number first.
+    #[sqlx(json)]
+    pub revisions: Vec<AgentRevisionSummaryRow>,
+    /// Endpoints ordered by name.
+    #[sqlx(json)]
+    pub endpoints: Vec<AgentEndpointSummaryRow>,
+    /// `compiled -> 'operations'` of the ready, unretired `stable` revision,
+    /// or `None` when no such revision exists.
+    pub stable_operations: Option<Value>,
+}
+
+/// Lists agents of `org_id` (or a single named agent when `agent` is `Some`)
+/// together with revision metadata, endpoints, and `stable` operations in one
+/// query, avoiding per-agent N+1 round trips and historical `compiled` blobs.
+pub async fn list_with_details(
+    conn: &mut PgConnection,
+    org_id: &str,
+    agent: Option<&str>,
+) -> Result<Vec<AgentListRow>> {
+    let rows = sqlx::query_as::<_, AgentListRow>(
+        r#"
+        SELECT
+            a.project,
+            a.name,
+            a.spec,
+            a.labels,
+            COALESCE(rev.items, '[]'::jsonb) AS revisions,
+            COALESCE(ep.items, '[]'::jsonb) AS endpoints,
+            stable_op.operations AS stable_operations
+        FROM agents a
+        LEFT JOIN LATERAL (
+            SELECT jsonb_agg(
+                jsonb_build_object(
+                    'id', r.id,
+                    'content_hash', r.content_hash,
+                    'ready', (r.ready AND r.retired_at IS NULL),
+                    'created_at', r.created_at,
+                    'retired_at', r.retired_at
+                )
+                ORDER BY revision_number(r.id) DESC, r.id DESC
+            ) AS items
+            FROM revisions r
+            WHERE r.org_id = a.org_id AND r.agent = a.name
+        ) rev ON true
+        LEFT JOIN LATERAL (
+            SELECT jsonb_agg(
+                jsonb_build_object(
+                    'name', e.name,
+                    'revision', e.revision,
+                    'canary_revision', e.canary_revision,
+                    'canary_weight', e.canary_weight
+                )
+                ORDER BY e.name
+            ) AS items
+            FROM agent_endpoints e
+            WHERE e.org_id = a.org_id AND e.agent = a.name
+        ) ep ON true
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(r.compiled -> 'operations', 'null'::jsonb) AS operations
+            FROM agent_endpoints e
+            JOIN revisions r
+              ON r.org_id = e.org_id
+             AND r.agent = e.agent
+             AND r.id = e.revision
+            WHERE e.org_id = a.org_id
+              AND e.agent = a.name
+              AND e.name = 'stable'
+              AND r.ready
+              AND r.retired_at IS NULL
+            LIMIT 1
+        ) stable_op ON true
+        WHERE a.org_id = $1
+          AND ($2::text IS NULL OR a.name = $2)
+        ORDER BY a.name
+        "#,
+    )
+    .bind(org_id)
+    .bind(agent)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows)
 }
 
 /// Lists every agent of the org, ordered by name.
