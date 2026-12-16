@@ -6,10 +6,12 @@ Daimyo is a self-hosted, multi-tenant control plane for AI agents on Kubernetes.
 
 ## At a glance
 
-- **Isolate agents.** Choose a dedicated Kata pod or a shared [Molecule](https://github.com/shedrachokonofua/molecule) Wasm runner pool. Sidecars and host proxies keep upstream credentials out of agent code.
-- **Choose an execution model.** Start a task, resume a persistent agent, run topology-agnostic swarms on a shared board, or compose agents, scripts, approvals, and state machines into durable workflows.
-- **Keep context.** Mount versioned Markdown stores, automate observation and daily consolidation, and search past turns with SQL.
-- **Multi-tenant.** Use per-org namespaces, PostgreSQL row-level security, Cedar policies, and hash-chained audit logs.
+- **Isolated runtimes.** Dedicated Kata microVMs or a shared [Molecule](https://github.com/shedrachokonofua/molecule) Wasm runner pool, with sidecars and host proxies keeping upstream credentials out of agent code.
+- **Tasks and persistent agents.** One-shot tasks or resumable agents with live steering, durable alarms, and delegated sub-agent calls.
+- **Topology-agnostic swarms.** Peer rooms, coordinators, or workflow-driven boards with shared budgets, leases, and task dependencies.
+- **Durable workflows.** Compose agents, TypeScript/Python scripts, approvals, signals, and long-running state machines with crash recovery.
+- **Memory and recall.** Versioned Markdown stores, automated observation and daily consolidation, and SQL search over past turns.
+- **Multi-tenant.** Per-org namespaces, PostgreSQL row-level security, Cedar policies, and hash-chained audit logs.
 
 ## Quick example
 
