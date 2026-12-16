@@ -746,3 +746,16 @@ pub async fn list_tasks_by_run(
         })
         .collect())
 }
+
+/// Append one committed transition while the engine owns the run lease.
+pub async fn append_visit(
+    conn: &mut PgConnection,
+    run: &str,
+    path: &str,
+    attempt: i32,
+    visit: &Value,
+) -> Result<()> {
+    sqlx::query("UPDATE workflow_steps SET input=jsonb_set(input,'{visits}',(input->'visits') || jsonb_build_array($4::jsonb)) WHERE workflow_run_id=$1 AND step_path=$2 AND attempt=$3 AND state='running'")
+ .bind(run).bind(path).bind(attempt).bind(visit).execute(conn).await?;
+    Ok(())
+}

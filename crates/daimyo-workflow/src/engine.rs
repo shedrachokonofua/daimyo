@@ -715,7 +715,14 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
     let now = Utc::now();
     let settled =
         graph::settled_containers(&spec, &run.input, &indexed, now).map_err(into_problem)?;
-    let directive = graph::next(&spec, &run.input, &indexed, now).map_err(into_problem)?;
+    let directive = graph::next(
+        graph::run_metadata(&run.id),
+        &spec,
+        &run.input,
+        &indexed,
+        now,
+    )
+    .map_err(into_problem)?;
     for container in &settled {
         let Some(row) = indexed.get(&container.path) else {
             continue;
@@ -761,6 +768,18 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         }
         Directive::Start { steps } => {
             for ready in steps {
+                if let Some(visit) = &ready.visit {
+                    workflow_steps::append_visit(
+                        &mut tx,
+                        &run.id,
+                        &ready.path,
+                        ready.attempt,
+                        visit,
+                    )
+                    .await
+                    .map_err(into_problem)?;
+                    continue;
+                }
                 match start_step(
                     &mut tx,
                     deps,
@@ -975,12 +994,13 @@ struct AgentCall {
 /// Evaluates an `agent` step's expressions in the scope of `path` and parses
 /// its agent and operation names.
 fn agent_call(
+    run_id: &str,
     run_input: &Value,
     indexed: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
     agent: &AgentStep,
 ) -> Result<AgentCall, String> {
-    let scope = graph::scope_at(run_input, indexed, path)?;
+    let scope = graph::scope_at(run_input, indexed, path)?.with_run(graph::run_metadata(run_id));
     let input = graph::eval_input(&agent.input, &scope, &format!("{path}.agent.input"))?;
     let endpoint = match &agent.endpoint {
         Some(source) => Some(graph::eval_string(
@@ -1284,7 +1304,7 @@ async fn retry_deferred_agent(
         return Ok(false);
     };
     let indexed = graph::index_steps(rows);
-    let call = match agent_call(&run.input, &indexed, &row.step_path, agent) {
+    let call = match agent_call(&run.id, &run.input, &indexed, &row.step_path, agent) {
         Ok(call) => call,
         Err(error) => {
             fail_step(conn, run, row, &error).await?;
@@ -1423,7 +1443,7 @@ async fn retry_queued_swarm(
         return Ok(false);
     };
     let indexed = graph::index_steps(rows);
-    let call = match swarm_call(&run.input, &indexed, &row.step_path, swarm_step) {
+    let call = match swarm_call(&run.id, &run.input, &indexed, &row.step_path, swarm_step) {
         Ok(call) => call,
         Err(error) => {
             fail_step(conn, run, row, &error).await?;
@@ -1993,7 +2013,9 @@ async fn start_step(
         .await
         .map_err(into_problem)?;
     let indexed = graph::index_steps(&rows);
-    let scope = graph::scope_at(&run.input, &indexed, path).map_err(StartError::Step)?;
+    let scope = graph::scope_at(&run.input, &indexed, path)
+        .map_err(StartError::Step)?
+        .with_run(graph::run_metadata(&run.id));
     // Condition branches encode the choice in the sign of `attempt`.
     let (attempt, taken) = if matches!(step.kind, StepKind::Condition { .. }) {
         (1, graph::condition_taken(attempt))
@@ -2010,7 +2032,8 @@ async fn start_step(
     }
     match &step.kind {
         StepKind::Agent(agent) => {
-            let call = agent_call(&run.input, &indexed, path, agent).map_err(StartError::Step)?;
+            let call =
+                agent_call(&run.id, &run.input, &indexed, path, agent).map_err(StartError::Step)?;
             match start_agent(deps, run, path, &call, attempt).await {
                 Ok(SessionTurnOutcome::Started(started)) => {
                     // Admission's default endpoint (§8.2) when the step names none.
@@ -2253,8 +2276,8 @@ async fn start_step(
             complete_step(conn, run, &row, &execution.output).await?;
         }
         StepKind::Swarm(swarm_step) => {
-            let call =
-                swarm_call(&run.input, &indexed, path, swarm_step).map_err(StartError::Step)?;
+            let call = swarm_call(&run.id, &run.input, &indexed, path, swarm_step)
+                .map_err(StartError::Step)?;
             let (principal, req) = build_swarm_start_request(run, path, attempt, &call)?;
             match deps.tasks.start_swarm_step(&principal, req).await {
                 Ok(SwarmStepStartOutcome::Started(started)) => {
@@ -2335,6 +2358,22 @@ async fn start_step(
             // The row records the item list the next advance starts elements
             // from; it stays running until every element settles
             // (`graph::settled_containers`).
+        }
+        StepKind::Machine(m) => {
+            let visit = graph::initial_visit(m, &scope).map_err(StartError::Step)?;
+            insert_step(
+                conn,
+                run,
+                path,
+                &step.id,
+                "machine",
+                attempt,
+                Some(json!({"visits":[visit]})),
+                None,
+                None,
+                None,
+            )
+            .await?;
         }
         StepKind::Parallel(_) | StepKind::Loop(_) => {
             insert_step(
@@ -2587,12 +2626,13 @@ fn validate_swarm_step_result(last_owner_message: &Value, schema: &Value) -> Res
 }
 
 fn swarm_call(
+    run_id: &str,
     run_input: &Value,
     indexed: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
     step: &SwarmStep,
 ) -> Result<SwarmCall, String> {
-    let scope = graph::scope_at(run_input, indexed, path)?;
+    let scope = graph::scope_at(run_input, indexed, path)?.with_run(graph::run_metadata(run_id));
     let key = match &step.key {
         Some(source) => {
             let evaluated = graph::eval_string(source, &scope, &format!("{path}.swarm.key"))?;
@@ -3097,6 +3137,18 @@ pub async fn advance_until_idle(deps: &WorkflowDeps, id: &str) -> Result<(), Pro
 /// The state of every step, so a round that only completes a step is not idle.
 fn step_fingerprint(rows: &[WorkflowStepRow]) -> Vec<String> {
     rows.iter()
-        .map(|row| format!("{}:{}:{}", row.step_path, row.state, row.attempt))
+        .map(|row| {
+            format!(
+                "{}:{}:{}:{}",
+                row.step_path,
+                row.state,
+                row.attempt,
+                row.input
+                    .as_ref()
+                    .and_then(|v| v.get("visits"))
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+            )
+        })
         .collect()
 }

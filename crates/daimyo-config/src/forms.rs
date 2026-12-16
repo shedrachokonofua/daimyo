@@ -97,6 +97,11 @@ async fn resolve_kind_inner(
             }
         }
         StepKind::Map(step) => resolve_step_list(&mut step.steps, schemas, conditions).await,
+        StepKind::Machine(m) => {
+            for state in m.states.values_mut() {
+                resolve_step_list(&mut state.enter, schemas, conditions).await;
+            }
+        }
         StepKind::Loop(step) => resolve_step_list(&mut step.steps, schemas, conditions).await,
         StepKind::Condition { then, r#else, .. } => {
             resolve_step_list(then, schemas, conditions).await;

@@ -179,6 +179,16 @@ pub struct Scope {
     pub iteration: Option<Value>,
     /// The triggering event inside triggers and `waitEvent` filters (§11.1).
     pub event: Option<Value>,
+    /// The current machine state (`{"name", "input", "visit"}`).
+    pub state: Option<Value>,
+    /// Machine metadata (`{"transitions", "maxTransitions", "nextState"}`).
+    pub machine: Option<Value>,
+    /// Workflow run metadata (`{"id", "openHandles": {"children", "boardItems", "approvals"}}`).
+    pub run: Option<Value>,
+    /// Structured step failure bound inside `onFailure` (`{"code", "message", "path", ...}`).
+    pub error: Option<Value>,
+    /// Candidate signal bound inside `await.signal` `filter` and `orderBy`.
+    pub signal: Option<Value>,
     /// Variables a caller adds beyond the workflow set (§12.6).
     extra: Vec<(String, Value)>,
 }
@@ -225,6 +235,36 @@ impl Scope {
         self
     }
 
+    /// Sets the current machine state (`state.name`, `state.input`, `state.visit`).
+    pub fn with_state(mut self, state: Value) -> Self {
+        self.state = Some(state);
+        self
+    }
+
+    /// Sets the current machine metadata (`machine.transitions`, `machine.maxTransitions`, `machine.nextState`).
+    pub fn with_machine(mut self, machine: Value) -> Self {
+        self.machine = Some(machine);
+        self
+    }
+
+    /// Sets workflow run metadata (`run.id`, `run.openHandles`).
+    pub fn with_run(mut self, run: Value) -> Self {
+        self.run = Some(run);
+        self
+    }
+
+    /// Sets the structured failure object bound inside `onFailure`.
+    pub fn with_error(mut self, error: Value) -> Self {
+        self.error = Some(error);
+        self
+    }
+
+    /// Sets the candidate signal bound inside `await.signal` `filter` and `orderBy`.
+    pub fn with_signal(mut self, signal: Value) -> Self {
+        self.signal = Some(signal);
+        self
+    }
+
     /// Adds one variable, for an expression that names something outside the
     /// workflow set. A schedule input evaluates scheduledAt (section 12.6).
     pub fn add(&mut self, name: impl Into<String>, value: Value) {
@@ -252,6 +292,11 @@ impl Scope {
             ("index", &self.index),
             ("iteration", &self.iteration),
             ("event", &self.event),
+            ("state", &self.state),
+            ("machine", &self.machine),
+            ("run", &self.run),
+            ("error", &self.error),
+            ("signal", &self.signal),
         ] {
             if let Some(value) = value {
                 let cel = json_to_cel(value).map_err(|message| ExprError::Scope {

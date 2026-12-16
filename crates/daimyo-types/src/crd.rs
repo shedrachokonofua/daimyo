@@ -4137,6 +4137,7 @@ fn step_schema(generator: &mut schemars::SchemaGenerator, depth: usize) -> schem
                     "steps": described(steps.clone(), "The sub-graph run for each element."),
                 },
             },
+            "machine":{"type":"object","x-kubernetes-preserve-unknown-fields":true},
             "loop": {
                 "type": "object",
                 "description": "A `loop` step (§11.1).",
@@ -4198,6 +4199,16 @@ impl WorkflowStep {
                     child.collect_swarm_output_schemas(&format!("{path}.map.{}", child.id), out);
                 }
             }
+            StepKind::Machine(m) => {
+                for (name, state) in &m.states {
+                    for child in &state.enter {
+                        child.collect_swarm_output_schemas(
+                            &format!("{path}.machine.states.{name}.enter.{}", child.id),
+                            out,
+                        );
+                    }
+                }
+            }
             StepKind::Loop(step) => {
                 for child in &step.steps {
                     child.collect_swarm_output_schemas(&format!("{path}.loop.{}", child.id), out);
@@ -4230,6 +4241,49 @@ pub struct StepBackoff {
     pub max: Duration,
 }
 
+/// A state graph with a bounded number of transitions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineStep {
+    /// State name or CEL selector.
+    pub initial: String,
+    #[serde(default)]
+    /// CEL input for the first visit.
+    pub input: Option<String>,
+    /// Transition budget for this instance.
+    pub max_transitions: u32,
+    #[serde(default)]
+    /// Terminal diversion state.
+    pub on_limit: Option<String>,
+    /// States keyed by name.
+    pub states: BTreeMap<String, MachineState>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One machine state.
+pub struct MachineState {
+    #[serde(default)]
+    /// Steps repeated on each visit.
+    pub enter: Vec<WorkflowStep>,
+    #[serde(default)]
+    /// Ordered outgoing edges.
+    pub transitions: Vec<MachineTransition>,
+    #[serde(default)]
+    /// CEL output of a terminal state.
+    pub r#return: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// One machine transition.
+pub struct MachineTransition {
+    /// Target state.
+    pub to: String,
+    #[serde(default)]
+    /// Optional CEL guard.
+    pub when: Option<String>,
+    #[serde(default)]
+    /// CEL input for the next visit.
+    pub with: Option<String>,
+}
+
 /// The body of a step: exactly one variant (§11.1).
 ///
 /// `condition` is a CEL string sitting next to `then` and `else`, matching the
@@ -4253,6 +4307,8 @@ pub enum StepKind {
     Map(MapStep),
     /// Repeat a sub-graph while a CEL condition holds.
     Loop(LoopStep),
+    /// Run a bounded state graph.
+    Machine(MachineStep),
     /// Start another workflow and wait for it.
     Workflow(WorkflowCallStep),
     /// Execute a deterministic 0-LLM HTTP or MCP call using a workflow grant.
@@ -4326,6 +4382,29 @@ impl StepKind {
             Self::Map(step) => {
                 out.push((format!("{path}.map.items"), step.items.as_str()));
                 collect_steps(&format!("{path}.map.steps"), &step.steps, out);
+            }
+            Self::Machine(m) => {
+                if !m.states.contains_key(&m.initial) {
+                    out.push((format!("{path}.machine.initial"), &m.initial));
+                }
+                if let Some(v) = &m.input {
+                    out.push((format!("{path}.machine.input"), v));
+                }
+                for (name, state) in &m.states {
+                    let p = format!("{path}.machine.states.{name}");
+                    collect_steps(&format!("{p}.enter"), &state.enter, out);
+                    if let Some(v) = &state.r#return {
+                        out.push((format!("{p}.return"), v));
+                    }
+                    for (i, t) in state.transitions.iter().enumerate() {
+                        if let Some(v) = &t.when {
+                            out.push((format!("{p}.transitions[{i}].when"), v));
+                        }
+                        if let Some(v) = &t.with {
+                            out.push((format!("{p}.transitions[{i}].with"), v));
+                        }
+                    }
+                }
             }
             Self::Loop(step) => {
                 out.push((format!("{path}.loop.while"), step.r#while.as_str()));
@@ -4415,6 +4494,44 @@ fn validate_kind(
                 return Err(format!("{path}.map has no steps"));
             }
             validate_siblings(&format!("{path}.map.steps"), &step.steps, grants)
+        }
+        StepKind::Machine(m) => {
+            if m.max_transitions == 0 || m.states.is_empty() || m.initial.is_empty() {
+                return Err(format!(
+                    "{path}.machine requires initial, states and positive maxTransitions"
+                ));
+            }
+            if let Some(limit) = &m.on_limit
+                && !m
+                    .states
+                    .get(limit)
+                    .is_some_and(|s| s.r#return.is_some() && s.transitions.is_empty())
+            {
+                return Err(format!("{path}.machine.onLimit must name a terminal state"));
+            }
+            for (name, state) in &m.states {
+                if name.is_empty()
+                    || name.contains(['.', '[', ']'])
+                    || state.r#return.is_some() == !state.transitions.is_empty()
+                {
+                    return Err(format!(
+                        "{path}: invalid machine state {name}, expected return or transitions"
+                    ));
+                }
+                for (i, t) in state.transitions.iter().enumerate() {
+                    if !m.states.contains_key(&t.to)
+                        || (t.when.is_none() && i + 1 != state.transitions.len())
+                    {
+                        return Err(format!("{path}: invalid transition {name} to {}", t.to));
+                    }
+                }
+                validate_siblings(
+                    &format!("{path}.machine.states.{name}.enter"),
+                    &state.enter,
+                    grants,
+                )?;
+            }
+            Ok(())
         }
         StepKind::Loop(step) => {
             if step.max_iterations == 0 {

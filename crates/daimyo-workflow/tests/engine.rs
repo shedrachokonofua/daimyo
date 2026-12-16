@@ -4226,3 +4226,95 @@ async fn unrecoverable_legacy_null_hash_run_fails_cleanly_releases_swarm_and_adv
     );
     assert_eq!(world.drain(&run_b, 8).await, WorkflowRunState::Succeeded);
 }
+
+#[tokio::test]
+async fn machine_reentry_limit_and_container_compensation() {
+    let world = World::new(&[]).await;
+    let machine = json!({"initial":"input.start","input":"0","maxTransitions":1,"onLimit":"end","states":{
+    "again":{"enter":[{"id":"inner","machine":{"initial":"finish","input":"state.input","maxTransitions":1,"states":{"finish":{"return":"int(state.input) + 1"}}}}],"transitions":[{"to":"again","with":"steps.inner.output"}]},
+    "end":{"return":"[machine.nextState, state.input, run.id]"}
+    }});
+    let mut limited = machine.clone();
+    limited.as_object_mut().unwrap().remove("onLimit");
+    world.mirror("machine",spec(json!([
+ {"id":"repeat","machine":machine},
+ {"id":"limit","machine":limited,"onFailure":{"id":"recover","condition":"error.code == 'max_transitions' && error.state == 'again' && int(error.transitions) == 1","then":[{"id":"handled","timer":{"until":"'2000-01-01T00:00:00Z'"}}]}}
+ ]))).await;
+    let id = world.start("machine", json!({"start":"again"})).await;
+    assert_eq!(
+        world.drain(&id, 40).await,
+        WorkflowRunState::Succeeded,
+        "{:?}",
+        world.run_row(&id).await.failure
+    );
+    assert_eq!(
+        step_output(&world.store, &id, "steps.repeat").await,
+        Some(json!(["again", 2, id]))
+    );
+    assert_eq!(
+        step_state(
+            &world.store,
+            &id,
+            "steps.limit.onFailure.recover.then.handled"
+        )
+        .await,
+        Some(WorkflowStepState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn mapped_machines_record_independent_visits_and_keep_their_inputs() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "mapped",
+            spec(json!([{
+                "id":"many","map":{"items":"input.values","maxConcurrency":2,"steps":[{
+                    "id":"select","machine":{
+                        "initial":"choose","input":"item","maxTransitions":1,
+                        "states":{
+                            "choose":{"transitions":[
+                                {"when":"state.input == 'left'","to":"done","with":"state.input"},
+                                {"to":"done","with":"'right'"}
+                            ]},
+                            "done":{"return":"state.input"}
+                        }
+                    }
+                }]}
+            }])),
+        )
+        .await;
+    let id = world
+        .start("mapped", json!({"values":["left","other"]}))
+        .await;
+    assert_eq!(world.drain(&id, 20).await, WorkflowRunState::Succeeded);
+    for (i, value) in ["left", "right"].iter().enumerate() {
+        let path = format!("steps.many.map[{i}].select");
+        let row = step_row(&world.store, &id, &path).await;
+        assert_eq!(row.output, Some(json!(value)));
+        assert_eq!(row.input.unwrap()["visits"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn unmatched_machine_guard_fails_with_its_code() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "unmatched",
+            spec(json!([{
+                "id":"decide","machine":{"initial":"a","maxTransitions":1,
+                "states":{"a":{"transitions":[{"when":"false","to":"a"}]}}}
+            }])),
+        )
+        .await;
+    let id = world.start("unmatched", json!({})).await;
+    assert_eq!(world.drain(&id, 4).await, WorkflowRunState::Failed);
+    assert_eq!(
+        step_row(&world.store, &id, "steps.decide")
+            .await
+            .error
+            .as_deref(),
+        Some("no_matching_transition")
+    );
+}

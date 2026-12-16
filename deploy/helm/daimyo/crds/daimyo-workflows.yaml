@@ -1103,6 +1103,9 @@ spec:
                             - steps
                             - while
                             type: object
+                          machine:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
                           map:
                             description: A `map` step (§11.1).
                             properties:
@@ -1673,6 +1676,9 @@ spec:
                                 - steps
                                 - while
                                 type: object
+                              machine:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
                               map:
                                 description: A `map` step (§11.1).
                                 properties:
@@ -2007,6 +2013,9 @@ spec:
                       - steps
                       - while
                       type: object
+                    machine:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     map:
                       description: A `map` step (§11.1).
                       properties:
@@ -2251,6 +2260,9 @@ spec:
                                 - steps
                                 - while
                                 type: object
+                              machine:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
                               map:
                                 description: A `map` step (§11.1).
                                 properties:
@@ -2813,6 +2825,9 @@ spec:
                           - steps
                           - while
                           type: object
+                        machine:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
                         map:
                           description: A `map` step (§11.1).
                           properties:
@@ -3375,6 +3390,9 @@ spec:
                                   - steps
                                   - while
                                   type: object
+                                machine:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
                                 map:
                                   description: A `map` step (§11.1).
                                   properties:
@@ -4165,6 +4183,9 @@ spec:
                             - steps
                             - while
                             type: object
+                          machine:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
                           map:
                             description: A `map` step (§11.1).
                             properties:

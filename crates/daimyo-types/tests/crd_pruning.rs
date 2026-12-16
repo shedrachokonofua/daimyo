@@ -404,6 +404,7 @@ fn kind_name(kind: &StepKind) -> &'static str {
         StepKind::Timer(_) => "timer",
         StepKind::Parallel(_) => "parallel",
         StepKind::Map(_) => "map",
+        StepKind::Machine(_) => "machine",
         StepKind::Loop(_) => "loop",
         StepKind::Workflow(_) => "workflow",
         StepKind::Call(_) => "call",
@@ -510,6 +511,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
                 max_concurrency: 4,
                 steps: nested("map"),
             }),
+StepKind::Machine(serde_json::from_value(serde_json::json!({"initial":"a","maxTransitions":1,"input":"input","onLimit":"b","states":{"a":{"enter":nested("machine"),"transitions":[{"to":"b","when":"true","with":"state.input"}]},"b":{"return":"state.input"}}})).unwrap()),
             StepKind::Loop(LoopStep {
                 r#while: "true".to_owned(),
                 max_iterations: 5,
@@ -561,7 +563,7 @@ fn every_step_kind_survives_structural_pruning_at_every_depth() {
         .iter()
         .map(|step| kind_name(&step.kind))
         .collect();
-    assert_eq!(kinds.len(), 11, "every step kind is covered: {kinds:?}");
+    assert_eq!(kinds.len(), 12, "every step kind is covered: {kinds:?}");
     spec.validate().expect("the covering workflow is valid");
 
     let crd = serde_json::to_value(Workflow::crd()).expect("CRD serializes");

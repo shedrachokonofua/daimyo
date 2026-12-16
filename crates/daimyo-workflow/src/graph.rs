@@ -54,6 +54,7 @@ pub struct ReadyStep {
     pub step: WorkflowStep,
     /// Attempt number. Negative marks a condition's else branch.
     pub attempt: i32,
+    pub visit: Option<Value>,
 }
 
 fn ready(path: String, step: WorkflowStep, attempt: i32) -> Directive {
@@ -62,6 +63,7 @@ fn ready(path: String, step: WorkflowStep, attempt: i32) -> Directive {
             path,
             step,
             attempt,
+            visit: None,
         }],
     }
 }
@@ -84,12 +86,13 @@ pub fn index_steps(rows: &[WorkflowStepRow]) -> BTreeMap<String, WorkflowStepRow
 /// `now` decides whether a failed attempt's backoff has elapsed. `input` is
 /// the workflow run input, the root of every CEL scope.
 pub fn next(
+    run: Value,
     spec: &WorkflowSpec,
     input: &Value,
     steps: &BTreeMap<String, WorkflowStepRow>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Directive, String> {
-    let scope = Scope::new().with_input(input.clone());
+    let scope = Scope::new().with_input(input.clone()).with_run(run);
     match walk("steps", &spec.steps, scope, steps, now)? {
         Walk::Done(output) => Ok(Directive::Succeed { output }),
         Walk::Blocked(directive) => Ok(directive),
@@ -113,10 +116,31 @@ fn scope_for(
     path: &str,
 ) -> Result<Scope, String> {
     let mut scope = Scope::new().with_input(input.clone());
+    if let Some(row) = steps.values().next() {
+        scope.run = Some(run_metadata(&row.workflow_run_id));
+    }
+    let mut boundary = 0;
     let segments = segments_of(path);
     // Ancestor frames: every container step strictly above this one.
     let mut acc = String::new();
     for (index, segment) in segments.iter().enumerate() {
+        if *segment == "onFailure"
+            && let Some(row) = steps.get(&acc)
+        {
+            scope.error = Some(error_binding(
+                &acc,
+                row.error.as_deref().unwrap_or("failed"),
+                steps,
+            ));
+        }
+        if segment.starts_with("visit[")
+            && let Some(row) = steps.get(&acc)
+        {
+            let v = current_visit(row)?;
+            scope.state = Some(v["state"].clone());
+            scope.machine = Some(v["machine"].clone());
+            boundary = acc.len() + 1;
+        }
         let (id, _) = split_segment(segment);
         let is_last = index + 1 == segments.len();
         if !acc.is_empty() && is_structural(segment) {
@@ -197,6 +221,9 @@ fn scope_for(
     }
     let mut merged = serde_json::Map::new();
     for (level, skip) in &levels {
+        if level.len() < boundary {
+            continue;
+        }
         for (id, value) in sibling_map(level, skip, steps) {
             merged.entry(id).or_insert(value);
         }
@@ -362,15 +389,23 @@ fn walk(
             StepStatus::Failed { error } => {
                 return Ok(match &step.on_failure {
                     Some(compensation) => {
+                        let failure_scope = scope
+                            .clone()
+                            .with_error(error_binding(&path, &error, steps));
                         let comp_prefix = format!("{path}.onFailure");
                         let comp_path = format!("{comp_prefix}.{}", compensation.id);
-                        match compensation_status(&comp_path, compensation, &scope, steps, now)? {
+                        match compensation_status(
+                            &comp_path,
+                            compensation,
+                            &failure_scope,
+                            steps,
+                            now,
+                        )? {
                             StepStatus::Pending { attempt } => {
                                 Walk::Blocked(ready(comp_path, (**compensation).clone(), attempt))
                             }
-                            StepStatus::Running | StepStatus::Descend(_) => {
-                                Walk::Blocked(Directive::Wait)
-                            }
+                            StepStatus::Descend(child) => child,
+                            StepStatus::Running => Walk::Blocked(Directive::Wait),
                             StepStatus::Succeeded { .. } => {
                                 let failed = json!({"output": Value::Null, "state": "failed"});
                                 outputs.insert(step.id.clone(), failed.clone());
@@ -444,6 +479,14 @@ fn step_status(
             && row.state == WorkflowStepState::Failed
         {
             return retry_or_fail(path, step, row, now);
+        }
+        if let Some(row) = steps.get(path)
+            && row.state == WorkflowStepState::Succeeded
+        {
+            return Ok(StepStatus::Succeeded {
+                output: step_binding(row),
+                frame: None,
+            });
         }
         return container_status(path, step, scope, steps, now);
     }
@@ -522,7 +565,11 @@ pub fn backoff(step: &WorkflowStep, failed_attempt: i32) -> chrono::TimeDelta {
 fn is_container(kind: &StepKind) -> bool {
     matches!(
         kind,
-        StepKind::Condition { .. } | StepKind::Parallel(_) | StepKind::Map(_) | StepKind::Loop(_)
+        StepKind::Condition { .. }
+            | StepKind::Parallel(_)
+            | StepKind::Map(_)
+            | StepKind::Machine(_)
+            | StepKind::Loop(_)
     )
 }
 
@@ -543,6 +590,8 @@ fn container_status(
             parallel_status(path, step, &parallel.branches, scope, steps, now)
         }
         StepKind::Map(map) => map_status(path, step, map, scope, steps, now),
+        StepKind::Machine(m) => Ok(machine_status(path, step, m, scope, steps, now)
+            .unwrap_or_else(|error| StepStatus::Failed { error })),
         StepKind::Loop(body) => loop_status(path, step, body, scope, steps, now),
         _ => unreachable!("container_status is only called for container kinds"),
     }
@@ -769,6 +818,7 @@ pub fn step_type_name(kind: &StepKind) -> &'static str {
         StepKind::Timer(_) => "timer",
         StepKind::Parallel(_) => "parallel",
         StepKind::Map(_) => "map",
+        StepKind::Machine(_) => "machine",
         StepKind::Loop(_) => "loop",
         StepKind::Workflow(_) => "workflow",
         StepKind::Call(_) => "call",
@@ -824,6 +874,11 @@ fn children_after<'a>(step: &'a WorkflowStep, rest: &[&str]) -> &'a [WorkflowSte
                 .map(Vec::as_slice)
                 .unwrap_or(&[])
         }
+        StepKind::Machine(m) if next.starts_with("visit[") => next
+            .split_once(':')
+            .and_then(|(_, name)| m.states.get(name.trim_end_matches(']')))
+            .map(|state| state.enter.as_slice())
+            .unwrap_or_default(),
         StepKind::Map(map) if next == "map" || next.starts_with("map[") => &map.steps,
         StepKind::Loop(body) if next == "loop" || next.starts_with("loop[") => &body.steps,
         _ if next == "onFailure" => step
@@ -879,7 +934,8 @@ pub fn settled_containers(
             StepStatus::Descend(Walk::Failed { path: child, error }) => {
                 Err(format!("{child}: {error}"))
             }
-            StepStatus::Pending { .. } | StepStatus::Running | StepStatus::Descend(_) => continue,
+            StepStatus::Pending { .. } | StepStatus::Descend(_) => continue,
+            StepStatus::Running => continue,
         };
         settled.push(Settled {
             path: path.clone(),
@@ -922,4 +978,144 @@ pub fn retry_wakeups(
             })
         })
         .collect()
+}
+
+pub fn run_metadata(id: &str) -> Value {
+    json!({"id":id,"openHandles":{"children":[],"boardItems":[],"approvals":[]}})
+}
+
+fn current_visit(row: &WorkflowStepRow) -> Result<&Value, String> {
+    row.input
+        .as_ref()
+        .and_then(|v| v["visits"].as_array())
+        .and_then(|v| v.last())
+        .ok_or_else(|| format!("missing visit for {}", row.step_path))
+}
+
+fn error_binding(path: &str, message: &str, steps: &BTreeMap<String, WorkflowStepRow>) -> Value {
+    let code = match message {
+        "timeout"
+        | "expired"
+        | "canceled"
+        | "max_transitions"
+        | "no_matching_transition"
+        | "continuation_rejected" => message,
+        _ => "step_failed",
+    };
+    let mut error = json!({"code":code,"message":message,"path":path});
+    if let Some(row) = steps.get(path)
+        && row.step_type == "machine"
+        && let Ok(v) = current_visit(row)
+    {
+        error["state"] = v["state"]["name"].clone();
+        error["transitions"] = v["machine"]["transitions"].clone();
+    }
+    error
+}
+
+pub fn initial_visit(m: &daimyo_types::crd::MachineStep, scope: &Scope) -> Result<Value, String> {
+    let name = if m.states.contains_key(&m.initial) {
+        m.initial.clone()
+    } else {
+        eval_string(&m.initial, scope, "machine.initial")?
+    };
+    if !m.states.contains_key(&name) {
+        return Err(format!("unknown initial state {name}"));
+    }
+    let input = m
+        .input
+        .as_ref()
+        .map(|expr| eval_input(expr, scope, "machine.input"))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(
+        json!({"state":{"name":name,"input":input,"visit":0},"machine":{"maxTransitions":m.max_transitions,"transitions":0,"nextState":null}}),
+    )
+}
+
+fn machine_status(
+    path: &str,
+    step: &WorkflowStep,
+    m: &daimyo_types::crd::MachineStep,
+    scope: &Scope,
+    steps: &BTreeMap<String, WorkflowStepRow>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<StepStatus, String> {
+    let Some(row) = steps.get(path) else {
+        return Ok(StepStatus::Pending { attempt: 1 });
+    };
+    let v = current_visit(row)?;
+    let name = v["state"]["name"].as_str().ok_or("missing state")?;
+    let n = v["machine"]["transitions"]
+        .as_u64()
+        .ok_or("missing count")?;
+    let state = m.states.get(name).ok_or("unknown state")?;
+    let mut child = scope
+        .clone()
+        .with_state(v["state"].clone())
+        .with_machine(v["machine"].clone())
+        .with_steps(json!({}));
+    let prefix = format!("{path}.visit[{}-{n}:{name}]", row.attempt);
+    match walk(&prefix, &state.enter, child.clone(), steps, now)? {
+        Walk::Done(outputs) => child = child.with_steps(outputs),
+        Walk::Failed { error, .. } => return Err(error),
+        other => return Ok(StepStatus::Descend(other)),
+    }
+    if let Some(expr) = &state.r#return {
+        let output = eval_input(expr, &child, "machine.return")?;
+        return Ok(StepStatus::Succeeded {
+            output: json!({"output":output,"state":"succeeded"}),
+            frame: None,
+        });
+    }
+    for t in &state.transitions {
+        if let Some(expr) = &t.when
+            && !Expr::compile(expr)
+                .map_err(|e| e.to_string())?
+                .eval_bool(&child, "transition.when")
+                .map_err(|e| e.to_string())?
+        {
+            continue;
+        }
+        let input = t
+            .with
+            .as_ref()
+            .map(|expr| eval_input(expr, &child, "transition.with"))
+            .transpose()?
+            .unwrap_or_default();
+        let (target, next) = if n >= u64::from(m.max_transitions) {
+            (m.on_limit.as_ref().ok_or("max_transitions")?, Some(&t.to))
+        } else {
+            (&t.to, None)
+        };
+        let visit = json!({"state":{"name":target,"input":input,"visit":n+1},"machine":{"maxTransitions":m.max_transitions,"transitions":n+1,"nextState":next}});
+        return Ok(StepStatus::Descend(Walk::Blocked(Directive::Start {
+            steps: vec![ReadyStep {
+                step: step.clone(),
+                path: path.into(),
+                attempt: row.attempt,
+                visit: Some(visit),
+            }],
+        })));
+    }
+    Err("no_matching_transition".into())
+}
+
+#[cfg(test)]
+mod machine_tests {
+    use super::*;
+    #[test]
+    fn static_limit_and_dynamic_initial() {
+        for (limit, valid) in [("a", false), ("missing", false), ("end", true)] {
+            let spec:WorkflowSpec=serde_json::from_value(json!({"project":"siege","input":{"schema":{}},"steps":[{"id":"m","machine":{"initial":"input.start","onLimit":limit,"maxTransitions":1,"states":{"a":{"transitions":[{"to":"end"}]},"end":{"return":"run.id"}}}}]})).unwrap();
+            assert_eq!(spec.validate().is_ok(), valid);
+            let StepKind::Machine(m) = &spec.steps[0].kind else {
+                panic!()
+            };
+            for name in ["a", "end", "unknown"] {
+                let visit = initial_visit(m, &Scope::new().with_input(json!({"start":name})));
+                assert_eq!(visit.is_ok(), name != "unknown");
+            }
+        }
+    }
 }
