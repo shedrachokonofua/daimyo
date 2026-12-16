@@ -4611,7 +4611,8 @@ fn checkpoint(version: &str) -> Value {
     "initial":"input.start","input":"input","maxTransitions":1,"onLimit":"checkpoint",
     "states":{
     "first":{"transitions":[{"to":"second"}]},
-    "second":{"transitions":[{"to":"finish","with":"input.value"}]},
+    "second":{"transitions":[{"to":"resume","with":"input.value"}]},
+    "resume":{"transitions":[{"to":"finish"}]},
     "checkpoint":{"continue":{"version":version,"input":"{'start':machine.nextState,'value':state.input}"}},
     "finish":{"enter":[{"id":"ready","await":{"any":[{"signal":"ready"}]}}],"return":"{'version':'old','handles':run.openHandles,'value':state.input.value}"}
     }
@@ -4665,7 +4666,7 @@ async fn continuation_versions_pending_inbox_and_transparent_delivery() {
         );
         assert_eq!(
             w.run_row(&next).await.input,
-            json!({"start":"finish","value":42})
+            json!({"start":"resume","value":42})
         );
         assert_eq!(
             a.get(&user(), &next).await.unwrap().signals[0]["status"],
@@ -4804,4 +4805,75 @@ async fn continuation_parent_wait_and_delivery_race_follow_the_same_successor() 
         .unwrap();
     assert_eq!(observed["runId"], successor);
     assert_eq!(observed["outcome"], "succeeded");
+}
+
+#[tokio::test]
+async fn terminal_transitions_at_limit_keep_the_current_input() {
+    let w = World::new(&[]).await;
+    w.mirror("terminal",spec(json!([
+        {"id":"flow","machine":{"initial":"first","maxTransitions":1,"states":{
+            "first":{"transitions":[{"to":"second","with":"state.input.payload"}]},
+            "second":{"transitions":[{"to":"end"}]},
+            "end":{"return":"state.input"}
+        }}},
+        {"id":"roll","machine":{"initial":"first","maxTransitions":1,"onLimit":"limit","states":{
+            "first":{"transitions":[{"to":"second"}]},
+            "second":{"transitions":[{"to":"end"}]},
+            "limit":{"return":"false"},
+            "end":{"continue":{"version":"pin","input":"state.input"}}
+        }}}
+    ]))).await;
+    let input = json!({"payload":{"test":42}});
+    let run = w.start("terminal", input.clone()).await;
+    assert_eq!(
+        w.drain(&run, 6).await,
+        WorkflowRunState::Continued,
+        "{:?}",
+        w.run_row(&run).await.failure
+    );
+    assert_eq!(
+        step_output(&w.store, &run, "steps.flow").await,
+        Some(input["payload"].clone())
+    );
+    let next = w.run_row(&run).await.successor_run_id.unwrap();
+    assert_eq!(w.run_row(&next).await.input, input);
+}
+
+#[tokio::test]
+async fn unassigned_request_survives_sweep_and_wait_cancel_observes_completion() {
+    let w = World::new(&[]).await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    w.mirror("pool",spec(json!([
+        {"id":"pool","board":{"swarm":"input.s","request":{"title":"Review"}}},
+        {"id":"gate","await":{"any":[{"signal":"claimed"}]}},
+        {"id":"stop","board":{"swarm":"input.s","cancel":{"item":"steps.pool.output.id","mode":"wait"}}}
+    ]))).await;
+    let run = w.start("pool", json!({"s":swarm})).await;
+    assert_eq!(w.drain(&run, 3).await, WorkflowRunState::Running);
+    let item = step_output(&w.store, &run, "steps.pool").await.unwrap();
+    let id = item["id"].as_str().unwrap();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    daimyo_store::board::wake(&mut tx, id).await.unwrap();
+    daimyo_store::board::sweep(&mut tx).await.unwrap();
+    let claim=sqlx::query("UPDATE board_items SET status='in_progress',assignee='reviewer',lease_expires_at=now() WHERE id=$1 AND status='open' AND assignee IS NULL AND completion IS NULL").bind(id).execute(&mut *tx).await.unwrap();
+    assert_eq!(claim.rows_affected(), 1);
+    tx.commit().await.unwrap();
+    w.admission()
+        .signal(&user(), &run, "claimed", &Value::Null, None)
+        .await
+        .unwrap();
+    assert_eq!(w.drain(&run, 3).await, WorkflowRunState::Running);
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let done=sqlx::query("UPDATE board_items SET status='done',result='42' WHERE id=$1 AND status='cancel_requested' AND lease_expires_at IS NULL AND steer_pending AND completion IS NULL").bind(id).execute(&mut *tx).await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    tx.commit().await.unwrap();
+    assert!(w.run_row(&run).await.needs_advance);
+    assert_eq!(w.drain(&run, 3).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_output(&w.store, &run, "steps.stop").await.unwrap()["result"],
+        42
+    );
 }

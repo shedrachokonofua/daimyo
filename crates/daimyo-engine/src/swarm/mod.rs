@@ -1779,6 +1779,20 @@ impl Swarms {
         }
 
         let next_status = req.status.unwrap_or(existing.status);
+        if next_status == SwarmItemStatus::CancelRequested {
+            return Err(invalid("cancel_requested is reserved for board.cancel"));
+        }
+        if existing.status == SwarmItemStatus::CancelRequested
+            && (!matches!(
+                next_status,
+                SwarmItemStatus::Done | SwarmItemStatus::Canceled
+            ) || req.assignee.is_some()
+                || (!is_owner && existing.assignee.as_deref() != Some(actor.as_str())))
+        {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(
+                "pending cancellation requires done or canceled from the assignee or owner",
+            ));
+        }
         if existing.status.is_terminal() && (next_status != existing.status || req.result.is_some())
         {
             return Err(
@@ -3418,7 +3432,7 @@ pub(crate) async fn sweep_board(deps: &EngineDeps) -> Result<(), Problem> {
                 org: org.parse().map_err(unavailable)?,
                 id: owner,
             };
-            session::admit_steer_for_swarm(deps,&mut tx,&principal,&row,json!({"prompt":format!("Board item {item} canceled. Stop that item and release its resources.")}),&format!("board-cancel-{item}")).await?;
+            session::admit_steer_for_swarm(deps,&mut tx,&principal,&row,json!({"prompt":format!("Stop work on board item {item} and release its resources. If its status is cancel_requested, acknowledge by marking it canceled.")}),&format!("board-cancel-{item}")).await?;
         }
     }
     tx.commit().await.map_err(unavailable)

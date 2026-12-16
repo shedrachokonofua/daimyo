@@ -4273,8 +4273,9 @@ pub struct StepBackoff {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BoardRequest {
-    /// Member alias.
-    pub assignee: String,
+    /// Member alias. Omit to leave the item open for any member to claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
     /// Short task title.
     pub title: String,
     /// CEL request data.
@@ -4767,7 +4768,9 @@ fn validate_kind(
         StepKind::Board(b) => match &b.operation {
             BoardOperation::Request(r)
                 if r.title.is_empty()
-                    || r.assignee.is_empty()
+                    || r.assignee
+                        .as_deref()
+                        .is_some_and(|alias| alias.trim().is_empty())
                     || r.max_attempts.unwrap_or(1) < 1 =>
             {
                 Err(format!("{path}: invalid board request"))

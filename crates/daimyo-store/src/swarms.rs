@@ -929,6 +929,7 @@ pub async fn patch_item_cas(
     let row = sqlx::query("UPDATE board_items SET \
             title = COALESCE($4, title), \
             description = COALESCE($5, description), \
+            steer_pending = CASE WHEN status = 'cancel_requested' THEN false ELSE steer_pending END, \
             status = COALESCE($6, status), \
             assignee = CASE WHEN $7 THEN $8 ELSE assignee END, \
             lease_expires_at = CASE WHEN $9 THEN $10 ELSE lease_expires_at END, \

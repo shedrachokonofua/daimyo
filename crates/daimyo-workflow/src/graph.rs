@@ -1035,7 +1035,7 @@ pub fn initial_visit(m: &daimyo_types::crd::MachineStep, scope: &Scope) -> Resul
         .as_ref()
         .map(|expr| eval_input(expr, scope, "machine.input"))
         .transpose()?
-        .unwrap_or_default();
+        .unwrap_or_else(|| scope.input.clone().unwrap_or_default());
     Ok(
         json!({"state":{"name":name,"input":input,"visit":0},"machine":{"maxTransitions":m.max_transitions,"transitions":0,"nextState":null}}),
     )
@@ -1099,8 +1099,10 @@ fn machine_status(
             .as_ref()
             .map(|expr| eval_input(expr, &child, "transition.with"))
             .transpose()?
-            .unwrap_or_default();
-        let (target, next) = if n >= u64::from(m.max_transitions) {
+            .unwrap_or_else(|| v["state"]["input"].clone());
+        let target_state = m.states.get(&t.to).ok_or("unknown transition target")?;
+        let terminal = target_state.r#return.is_some() || target_state.r#continue.is_some();
+        let (target, next) = if !terminal && n >= u64::from(m.max_transitions) {
             (m.on_limit.as_ref().ok_or("max_transitions")?, Some(&t.to))
         } else {
             (&t.to, None)
@@ -1132,6 +1134,9 @@ mod machine_tests {
             for name in ["a", "end", "unknown"] {
                 let visit = initial_visit(m, &Scope::new().with_input(json!({"start":name})));
                 assert_eq!(visit.is_ok(), name != "unknown");
+                if let Ok(v) = visit {
+                    assert_eq!(v["state"]["input"], json!({"start":name}));
+                }
             }
         }
     }

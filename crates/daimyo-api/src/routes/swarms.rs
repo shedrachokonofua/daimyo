@@ -219,7 +219,7 @@ pub struct PatchSwarmItemRequest {
     /// Updated description.
     #[serde(default)]
     pub description: Option<String>,
-    /// Updated status (`open`, `in_progress`, `blocked`, `done`, `canceled`).
+    /// Updated status (`open`, `in_progress`, `blocked`, `done`, `failed`, `canceled`).
     #[serde(default)]
     #[schema(value_type = Option<String>)]
     pub status: Option<SwarmItemStatus>,
@@ -460,7 +460,7 @@ pub struct SwarmItemDoc {
     pub title: String,
     /// Detailed context.
     pub description: String,
-    /// Current status (`open`, `in_progress`, `blocked`, `done`, `canceled`).
+    /// Current status (`open`, `in_progress`, `cancel_requested`, `blocked`, `done`, `failed`, `canceled`).
     #[schema(value_type = String)]
     pub status: SwarmItemStatus,
     /// Assigned member alias, if any.

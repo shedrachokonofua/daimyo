@@ -145,6 +145,8 @@ pub enum SwarmItemStatus {
     Open,
     /// Actively being worked on by its assignee.
     InProgress,
+    /// Lease released, awaiting member acknowledgment or turn settlement.
+    CancelRequested,
     /// Explicitly paused or waiting on external/dependency resolution.
     Blocked,
     /// Completed; may unblock dependent items.
@@ -160,6 +162,7 @@ impl SwarmItemStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
+            Self::CancelRequested => "cancel_requested",
             Self::InProgress => "in_progress",
             Self::Blocked => "blocked",
             Self::Failed => "failed",
@@ -168,7 +171,7 @@ impl SwarmItemStatus {
         }
     }
 
-    /// Whether the item is in a terminal state (`done` or `canceled`).
+    /// Whether the item is in a terminal state (`done`, `failed` or `canceled`).
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Failed | Self::Canceled)
     }
@@ -186,6 +189,7 @@ impl FromStr for SwarmItemStatus {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "open" => Ok(Self::Open),
+            "cancel_requested" => Ok(Self::CancelRequested),
             "in_progress" => Ok(Self::InProgress),
             "blocked" => Ok(Self::Blocked),
             "failed" => Ok(Self::Failed),

@@ -2386,12 +2386,10 @@ async fn legacy_org_scoped_swarm_and_message_idempotency_and_null_digest_lookup(
     assert_eq!(replayed_msg.seq, posted.seq);
 }
 
-#[tokio::test]
-async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
-    let h = SwarmHarness::new().await;
+async fn board_swarm(h: &SwarmHarness, warm: bool) -> daimyo_engine::swarm::SwarmView {
     let swarms = h.swarms();
 
-    let created = swarms
+    swarms
         .create(
             &h.owner(),
             &CreateSwarm {
@@ -2405,10 +2403,7 @@ async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
                 max_concurrent_sessions: None,
                 approvers: Vec::new(),
                 metadata: None,
-                members: vec![
-                    h.member("recon", None, false),
-                    h.member("auth", None, false),
-                ],
+                members: vec![h.member("recon", None, warm), h.member("auth", None, false)],
                 idempotency_key: "k-leases".into(),
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
@@ -2416,8 +2411,13 @@ async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+}
 
+#[tokio::test]
+async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
+    let h = SwarmHarness::new().await;
+    let created = board_swarm(&h, false).await;
     let mut tx = h.deps.store.engine_tx().await.unwrap();
     let id = daimyo_types::ids::SwarmItemId::generate();
     sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,max_attempts,lease_expires_at) VALUES($1,$2,$3,'Review','in_progress','recon','owner',2,now())")
@@ -2449,4 +2449,113 @@ async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
         row.completion.unwrap()["failure"]["reason"],
         "lease_expired"
     );
+}
+
+#[tokio::test]
+async fn cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end() {
+    use daimyo_store::board::{self, CancelMode};
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+
+    let created = board_swarm(&h, true).await;
+    let sid = &created.members[0].session_id;
+    let member = h.member_principal(&created.id, "recon", sid, "recon");
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let items: Vec<_> = (0..4)
+        .map(|_| daimyo_types::ids::SwarmItemId::generate())
+        .collect();
+    let ids: Vec<_> = items.iter().map(ToString::to_string).collect();
+    for id in &ids {
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by) VALUES($1,$2,$3,'Review','open','recon','owner')")
+            .bind(id).bind(created.id.as_str()).bind(h.org.as_str()).execute(&mut *tx).await.unwrap();
+    }
+    board::wake(&mut tx, &ids[0]).await.unwrap();
+    let turn = daimyo_engine::session::jobs::queue_completion_batch(&h.deps, &mut tx, sid)
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("UPDATE tasks SET state='running' WHERE id=$1")
+        .bind(turn.id.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE board_items SET status='in_progress',lease_expires_at=now() WHERE id=ANY($1)",
+    )
+    .bind(&ids)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    board::cancel_with_mode(&mut tx, &ids[..3], "stop", CancelMode::Wait)
+        .await
+        .unwrap();
+    board::cancel_with_mode(&mut tx, &ids[..3], "repeat", CancelMode::Wait)
+        .await
+        .unwrap();
+    board::cancel_with_mode(&mut tx, &ids[3..], "stop", CancelMode::Try)
+        .await
+        .unwrap();
+    board::end_turn(&mut tx, "unrelated", "abandoned")
+        .await
+        .unwrap();
+    board::sweep(&mut tx).await.unwrap();
+    let versions: Vec<i64> = sqlx::query_scalar(
+        "SELECT version FROM board_items WHERE id=ANY($1)
+         AND status='cancel_requested' AND cancel_reason='stop' AND cancel_task_id=$2
+         AND completion IS NULL AND steer_pending AND lease_expires_at IS NULL",
+    )
+    .bind(&ids)
+    .bind(turn.id.as_str())
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(
+        daimyo_store::swarms::get_item(&mut tx, &created.id, &items[3])
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SwarmItemStatus::Canceled
+    );
+    tx.commit().await.unwrap();
+    for (item, status) in items
+        .iter()
+        .zip([SwarmItemStatus::Canceled, SwarmItemStatus::Done])
+    {
+        let settled = swarms
+            .patch_item(
+                &member,
+                &created.id,
+                item,
+                &PatchSwarmItemReq {
+                    version: versions[0],
+                    title: None,
+                    description: None,
+                    status: Some(status),
+                    assignee: None,
+                    lease_ttl: None,
+                    blocked_by: None,
+                    wake_on_unblock: None,
+                    result: None,
+                    metadata: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(settled.status, status);
+    }
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    board::end_turn(&mut tx, turn.id.as_str(), "abandoned")
+        .await
+        .unwrap();
+    for (id, outcome) in ids.iter().zip(["canceled", "done", "canceled", "canceled"]) {
+        let observed: String =
+            sqlx::query_scalar("SELECT completion->>'outcome' FROM board_items WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(observed, outcome);
+    }
 }

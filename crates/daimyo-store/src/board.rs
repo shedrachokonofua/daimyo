@@ -15,12 +15,22 @@ pub async fn set_actor(c: &mut PgConnection, actor: &str) -> Result<()> {
 
 /// Queue a session job including the request input, also for a cold session.
 pub async fn wake(c: &mut PgConnection, id: &str) -> Result<()> {
-    let row=sqlx::query("SELECT b.org_id,b.swarm_id,b.title,b.input,b.assignee,b.version,s.id sid FROM board_items b JOIN sessions s ON s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed' WHERE b.id=$1 AND b.status='open'").bind(id).fetch_optional(&mut *c).await?;
+    let row = sqlx::query(
+        "SELECT b.org_id,b.swarm_id,b.title,b.input,b.assignee,b.version,s.id sid
+         FROM board_items b LEFT JOIN sessions s
+           ON s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed'
+         WHERE b.id=$1 AND b.status='open' AND b.assignee IS NOT NULL FOR UPDATE OF b",
+    )
+    .bind(id)
+    .fetch_optional(&mut *c)
+    .await?;
     let Some(r) = row else {
-        fail(c, id, "member_unavailable").await?;
         return Ok(());
     };
-    let sid: SessionId = parse_id("session", r.try_get("sid")?)?;
+    let Some(sid) = r.try_get::<Option<String>, _>("sid")? else {
+        return fail(c, id, "member_unavailable").await;
+    };
+    let sid: SessionId = parse_id("session", sid)?;
     let title: &str = r.try_get("title")?;
     let version: i64 = r.try_get("version")?;
     let payload = json!({"itemId":id,"swarmId":r.try_get::<String,_>("swarm_id")?,"title":title,"input":r.try_get::<Option<Value>,_>("input")?,"to":r.try_get::<String,_>("assignee")?,"from":"owner","hop":0});
@@ -47,11 +57,42 @@ async fn fail(c: &mut PgConnection, id: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// CAS against completion, so a concurrent verdict wins unchanged.
+/// How to settle an item that already has a worker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CancelMode {
+    /// Record cancellation immediately.
+    Try,
+    /// Leave completion open until the worker acknowledges or its turn ends.
+    Wait,
+}
+
+/// Immediate cancellation for chain cleanup and existing callers.
 pub async fn cancel(c: &mut PgConnection, ids: &[String], reason: &str) -> Result<()> {
+    cancel_with_mode(c, ids, reason, CancelMode::Try).await
+}
+
+/// Register cancellation without replacing a concurrent verdict. Repeating a
+/// waiting request preserves the original turn, reason and version.
+pub async fn cancel_with_mode(
+    c: &mut PgConnection,
+    ids: &[String],
+    reason: &str,
+    mode: CancelMode,
+) -> Result<()> {
     set_actor(c, "owner").await?;
-    sqlx::query("UPDATE board_items SET status='canceled',steer_pending=status='in_progress',cancel_reason=$2,version=version+1 WHERE id=ANY($1) AND completion IS NULL")
- .bind(ids).bind(reason).execute(c).await?;
+    sqlx::query(
+        "UPDATE board_items b SET
+           status=CASE WHEN $3 AND b.status='in_progress' THEN 'cancel_requested' ELSE 'canceled' END,
+           cancel_task_id=CASE WHEN $3 AND b.status='in_progress' THEN (
+               SELECT t.id FROM tasks t JOIN sessions s ON s.id=t.session_id
+               WHERE s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed'
+                 AND t.state IN ('running','canceling') AND t.superseded_at IS NULL
+               ORDER BY t.turn DESC LIMIT 1
+           ) END,
+           lease_expires_at=NULL, steer_pending=b.steer_pending OR b.status='in_progress',
+           cancel_reason=$2, version=b.version+1, updated_at=now()
+         WHERE b.id=ANY($1) AND b.completion IS NULL AND NOT ($3 AND b.status='cancel_requested')"
+    ).bind(ids).bind(reason).bind(mode==CancelMode::Wait).execute(c).await?;
     Ok(())
 }
 
@@ -78,6 +119,9 @@ async fn settle(c: &mut PgConnection, ids: Vec<String>, reason: &str) -> Result<
 
 /// Only settle leases or deliveries belonging to the ending turn.
 pub async fn end_turn(c: &mut PgConnection, task: &str, reason: &str) -> Result<()> {
+    sqlx::query("UPDATE board_items SET status='canceled',steer_pending=false,version=version+1,updated_at=now()
+                 WHERE status='cancel_requested' AND cancel_task_id=$1")
+        .bind(task).execute(&mut *c).await?;
     let ids=sqlx::query_scalar::<_,String>("SELECT b.id FROM board_items b JOIN sessions s ON s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee JOIN tasks t ON t.session_id=s.id
  WHERE t.id=$1 AND b.status IN ('open','in_progress') AND (b.status='in_progress' OR EXISTS(SELECT FROM session_job_deliveries d JOIN session_jobs j ON j.id=d.job_id WHERE d.claimed_by=t.id AND j.result->>'itemId'=b.id))
  AND NOT EXISTS(SELECT FROM approvals a WHERE (a.session_id=s.id OR a.task_id=t.id) AND a.state='open') FOR UPDATE OF b")
@@ -87,11 +131,17 @@ pub async fn end_turn(c: &mut PgConnection, task: &str, reason: &str) -> Result<
 
 /// Renew active leases, park approvals and settle abandoned leases.
 pub async fn sweep(c: &mut PgConnection) -> Result<()> {
+    // A turn may have stopped just before registration or missed its end hook.
+    sqlx::query("UPDATE board_items b SET status='canceled',steer_pending=false,version=version+1,updated_at=now()
+                 WHERE b.status='cancel_requested' AND NOT EXISTS (
+                     SELECT FROM tasks t WHERE t.id=b.cancel_task_id AND t.state IN ('running','canceling')
+                     AND t.superseded_at IS NULL)")
+        .execute(&mut *c).await?;
     sqlx::query("UPDATE board_items b SET status='failed',version=version+1,failure=jsonb_build_object('reason','delivery_failed')
        WHERE b.status='open' AND EXISTS (SELECT FROM session_job_deliveries d JOIN session_jobs j ON j.id=d.job_id
          WHERE j.result->>'itemId'=b.id AND d.state='refused' AND d.created_at>=b.updated_at)").execute(&mut *c).await?;
     sqlx::query("UPDATE board_items b SET status='failed',version=version+1,failure=jsonb_build_object('reason','member_unavailable')
-       WHERE b.owner_run_id IS NOT NULL AND b.status IN ('open','in_progress') AND NOT EXISTS (SELECT FROM sessions s
+       WHERE b.owner_run_id IS NOT NULL AND b.assignee IS NOT NULL AND b.status IN ('open','in_progress') AND NOT EXISTS (SELECT FROM sessions s
          WHERE s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed')").execute(&mut *c).await?;
 
     sqlx::query("UPDATE board_items b SET lease_expires_at=now()+interval '15 minutes' FROM sessions s WHERE b.swarm_id=s.swarm_id AND b.assignee=s.swarm_alias AND b.status='in_progress' AND b.lease_expires_at<now()+interval '1 minute' AND (EXISTS(SELECT FROM tasks t WHERE t.session_id=s.id AND t.state='running') OR EXISTS(SELECT FROM approvals a WHERE a.session_id=s.id AND a.state='open'))").execute(&mut *c).await?;

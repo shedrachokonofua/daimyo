@@ -766,7 +766,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": {
                     "swarmId": { "type": "string" },
-                    "status": { "type": "string", "enum": ["open", "in_progress", "blocked", "done", "canceled"] },
+                    "status": { "type": "string", "enum": ["open", "in_progress", "cancel_requested", "blocked", "done", "failed", "canceled"] },
                     "assignee": { "type": "string" },
                 },
                 "required": ["swarmId"],

@@ -107,7 +107,9 @@ pub(crate) async fn start(
                     let id = SwarmItemId::generate();
                     sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,input,result_schema,max_attempts,owner_run_id,close_policy) VALUES($1,$2,$3,$4,'open',$5,'owner',$6,$7,$8,$9,$10)")
  .bind(id.as_str()).bind(swarm.as_str()).bind(&run.org_id).bind(&r.title).bind(&r.assignee).bind(input).bind(&r.result_schema).bind(r.max_attempts.unwrap_or(1)).bind(&run.id).bind(json!(r.on_run_close).as_str().unwrap_or("abandon")).execute(&mut *c).await.map_err(into_problem)?;
-                    board::wake(c, id.as_str()).await.map_err(into_problem)?;
+                    if r.assignee.is_some() {
+                        board::wake(c, id.as_str()).await.map_err(into_problem)?;
+                    }
                     return Ok(json!({"immediate":{"id":id,"swarm":swarm}}));
                 }
                 BoardOperation::Await(s)
@@ -117,9 +119,18 @@ pub(crate) async fn start(
                     if matches!(b.operation, BoardOperation::Cancel(_)) {
                         let items: Vec<String> =
                             serde_json::from_value(snap["ids"].clone()).map_err(into_problem)?;
-                        board::cancel(c, &items, s.reason.as_deref().unwrap_or("canceled"))
-                            .await
-                            .map_err(into_problem)?;
+                        board::cancel_with_mode(
+                            c,
+                            &items,
+                            s.reason.as_deref().unwrap_or("canceled"),
+                            if s.mode.as_deref() == Some("wait") {
+                                board::CancelMode::Wait
+                            } else {
+                                board::CancelMode::Try
+                            },
+                        )
+                        .await
+                        .map_err(into_problem)?;
                     }
                     snap["collect"] = json!(matches!(b.operation, BoardOperation::Collect(_)));
                     sources.push(snap);
@@ -289,9 +300,9 @@ mod tests {
     use super::*;
     #[test]
     fn empty_and_partial_sets() {
-        for mode in ["any", "all"] {
+        for mode in ["any", "all", "wait"] {
             let src = json!({"kind":"board","mode":mode});
-            assert_eq!(aggregate(&src, vec![], vec![]).is_some(), mode == "all");
+            assert_eq!(aggregate(&src, vec![], vec![]).is_some(), mode != "any");
             let result = aggregate(
                 &src,
                 vec![json!({"id":"a","outcome":"failed"})],
