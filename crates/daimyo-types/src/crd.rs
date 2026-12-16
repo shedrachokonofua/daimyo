@@ -3685,6 +3685,9 @@ spec:
 )]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowSpec {
+    /// Optional named signal schemas (direct schema or schema wrapper).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signals: BTreeMap<String, FreeformJson>,
     /// Project the workflow belongs to.
     pub project: ProjectName,
     /// Input schema the workflow run validates against (§11.1).
@@ -3760,6 +3763,14 @@ impl WorkflowSpec {
     /// Returns the first shape error, naming the step path it was found at.
     pub fn validate(&self) -> Result<(), String> {
         for (index, trigger) in self.triggers.iter().enumerate() {
+            if trigger.on_overlap == Some(TriggerOverlap::Signal)
+                && (trigger.key.is_none()
+                    || trigger.signal_name.as_deref().is_none_or(str::is_empty))
+            {
+                return Err(format!(
+                    "triggers[{index}] signal requires key and signalName"
+                ));
+            }
             if let Some(max_events) = trigger.batch_max_events
                 && !(1..=MAX_BATCH_MAX_EVENTS).contains(&max_events)
             {
@@ -3970,6 +3981,10 @@ pub const MAX_BATCH_MAX_EVENTS: u32 = 500;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum TriggerOverlap {
+    /// Deliver to the current key holder.
+    Signal,
+    /// Retry once the key becomes free.
+    Defer,
     /// Skip the event while a run for the same key is still active.
     #[default]
     Skip,
@@ -3981,6 +3996,9 @@ pub enum TriggerOverlap {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowTrigger {
+    /// Inbox name used on overlap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_name: Option<String>,
     /// NATS subject to listen on.
     pub subject: String,
     /// CEL filter deciding whether to start a workflow run.
@@ -4261,7 +4279,9 @@ pub struct BoardRequest {
     pub on_run_close: Option<ClosePolicy>,
 }
 /// Cleanup of outstanding work.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, schemars::JsonSchema, PartialEq, Serialize, Deserialize,
+)]
 #[serde(rename_all = "camelCase")]
 pub enum ClosePolicy {
     /// Leave the request running.
@@ -4314,6 +4334,16 @@ pub struct AwaitStep {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AwaitSource {
+    /// Oldest, latest or all matching signals.
+    Signal(SignalSource),
+    /// CEL approval ID.
+    Approval(String),
+    /// Child results.
+    Workflow(WorkflowTarget),
+    /// Relative duration, including zero.
+    After(String),
+    /// CEL timestamp.
+    Until(String),
     /// Board selection.
     Board {
         /// CEL swarm ID.
@@ -4322,6 +4352,31 @@ pub enum AwaitSource {
         #[serde(flatten)]
         selection: BoardSelection,
     },
+}
+
+/// Signal selector shorthand or detailed options.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SignalSource {
+    /// Oldest by name.
+    Name(String),
+    /// Explicit selector.
+    Options(SignalOptions),
+}
+/// How to consume matching signals.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalOptions {
+    /// Inbox name.
+    pub name: String,
+    /// one, all, latest.
+    pub mode: Option<String>,
+    /// CEL predicate.
+    pub filter: Option<String>,
+    /// CEL ordering key.
+    pub order_by: Option<String>,
+    /// Inclusive retirement cutoff.
+    pub supersede_through: Option<String>,
 }
 
 impl BoardSelection {
@@ -4510,6 +4565,23 @@ impl StepKind {
             Self::Await(a) => {
                 for src in &a.any {
                     match src {
+                        AwaitSource::After(_) | AwaitSource::Signal(SignalSource::Name(_)) => {}
+                        AwaitSource::Approval(v) | AwaitSource::Until(v) => {
+                            out.push((path.to_string(), v))
+                        }
+                        AwaitSource::Signal(SignalSource::Options(o)) => {
+                            for e in [&o.filter, &o.order_by, &o.supersede_through]
+                                .into_iter()
+                                .flatten()
+                            {
+                                out.push((path.to_string(), e));
+                            }
+                        }
+                        AwaitSource::Workflow(t) => {
+                            for e in [&t.run, &t.runs].into_iter().flatten() {
+                                out.push((path.to_string(), e));
+                            }
+                        }
                         AwaitSource::Board { swarm, selection } => {
                             out.push((format!("{path}.await.board.swarm"), swarm));
                             selection.cel(path, out);
@@ -4545,6 +4617,11 @@ impl StepKind {
                 collect_steps(&format!("{path}.loop.steps"), &step.steps, out);
             }
             Self::Workflow(step) => {
+                for t in [&step.signal, &step.cancel].into_iter().flatten() {
+                    for e in [&t.run, &t.runs, &t.key, &t.input].into_iter().flatten() {
+                        out.push((path.to_string(), e));
+                    }
+                }
                 if let Some(input) = &step.input {
                     out.push((format!("{path}.workflow.input"), input.as_str()));
                 }
@@ -4647,7 +4724,22 @@ fn validate_kind(
             }
             for src in &a.any {
                 match src {
+                    AwaitSource::Signal(SignalSource::Options(o)) => {
+                        if !matches!(o.mode.as_deref(), None | Some("one" | "all" | "latest"))
+                            || (o.order_by.is_some() && o.mode.as_deref() != Some("latest"))
+                            || (o.supersede_through.is_some() && o.order_by.is_none())
+                        {
+                            return Err(format!("{path}: invalid signal selector"));
+                        }
+                    }
+                    AwaitSource::Workflow(t)
+                        if t.run.is_some() == t.runs.is_some()
+                            || !matches!(t.mode.as_deref(), None | Some("all" | "any")) =>
+                    {
+                        return Err(format!("{path}: invalid workflow wait"));
+                    }
                     AwaitSource::Board { selection, .. } => selection.validate(false)?,
+                    _ => {}
                 }
             }
             Ok(())
@@ -4827,6 +4919,9 @@ pub struct AgentStep {
 /// created; `form` is a JSON Schema (inline or a `configmap://` reference).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ApprovalStep {
+    /// Default true. False returns an approval handle immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
     /// CEL expression producing the approval title.
     pub title: String,
     /// CEL expression producing the approval description.
@@ -4897,12 +4992,45 @@ pub struct LoopStep {
 
 /// A `workflow` step: start another workflow and wait (§11.1).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkflowCallStep {
+    /// Default true. False returns the child handle immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
+    /// Cleanup policy for a nonblocking child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_parent_close: Option<ClosePolicy>,
+    /// Send to a run or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<WorkflowTarget>,
+    /// Cancel one or more runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel: Option<WorkflowTarget>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     /// Name of the workflow to start.
     pub workflow: String,
     /// CEL expression building that workflow's input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+}
+
+/// Workflow handle or keyed address.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct WorkflowTarget {
+    /// CEL run ID.
+    pub run: Option<String>,
+    /// CEL list of run IDs.
+    pub runs: Option<String>,
+    /// Target workflow name.
+    pub workflow: Option<String>,
+    /// CEL trigger key.
+    pub key: Option<String>,
+    /// Signal name.
+    pub name: Option<String>,
+    /// CEL signal payload.
+    pub input: Option<String>,
+    /// any or all for waits.
+    pub mode: Option<String>,
 }
 
 /// A deterministic 0-LLM `call` step executing an HTTP or MCP request directly

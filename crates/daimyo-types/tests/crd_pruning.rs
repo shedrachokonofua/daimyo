@@ -383,6 +383,10 @@ fn step(id: String, kind: StepKind, compensate: bool) -> WorkflowStep {
             Box::new(step(
                 format!("{id}-undo"),
                 StepKind::Workflow(WorkflowCallStep {
+                    wait: Some(false),
+                    on_parent_close: Some(daimyo_types::crd::ClosePolicy::Cancel),
+                    signal: None,
+                    cancel: None,
                     workflow: "undo".to_owned(),
                     input: Some("input".to_owned()),
                 }),
@@ -437,7 +441,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
                 max_lifetime: Some(duration("7d")),
             }),
         }),
-        StepKind::Approval(ApprovalStep {
+        StepKind::Approval(ApprovalStep {wait:Some(false),
             title: "\"title\"".to_owned(),
             description: Some("\"description\"".to_owned()),
             assignees: vec!["group:devs".to_owned()],
@@ -455,7 +459,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             duration: Some(duration("1h")),
             until: Some("now".to_owned()),
         }),
-        StepKind::Workflow(WorkflowCallStep {
+        StepKind::Workflow(WorkflowCallStep {wait:Some(false),on_parent_close:Some(daimyo_types::crd::ClosePolicy::Cancel),signal:None,cancel:None,
             workflow: "child".to_owned(),
             input: Some("input".to_owned()),
         }),

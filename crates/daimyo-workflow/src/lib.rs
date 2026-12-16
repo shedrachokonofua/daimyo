@@ -17,6 +17,7 @@ mod graph;
 mod launcher;
 mod schedule;
 mod script;
+mod signals;
 mod triggers;
 mod view;
 mod wait;

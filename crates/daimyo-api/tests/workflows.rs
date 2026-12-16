@@ -1054,6 +1054,21 @@ async fn the_start_route_serves_workflow_runs() {
         Some(id.as_str()),
         "a repeated Idempotency-Key returns the first workflow run"
     );
+    let signal = |n: i32| {
+        let mut req = request(
+            "POST",
+            &format!("/v1/workflow-runs/{id}/signals"),
+            Some(&token),
+            Some(json!({"name":"update","input":n})),
+        );
+        req.headers_mut()
+            .insert("idempotency-key", "revision".parse().unwrap());
+        req
+    };
+    let receipt = json_body(fixture.call(signal(1)).await).await;
+    assert_eq!(receipt["runId"], id);
+    assert_eq!(json_body(fixture.call(signal(1)).await).await, receipt);
+    assert_eq!(fixture.call(signal(2)).await.status(), StatusCode::CONFLICT);
     let read = json_body(
         fixture
             .call(request(

@@ -66,6 +66,8 @@ pub struct RunScript {
 /// a triggered workflow run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TriggerKeyPolicy {
+    /// Signal to append before considering start cooldown.
+    pub signal_name: Option<String>,
     /// Evaluated non-empty trigger key.
     pub key: String,
     /// Minimum duration after start before another run for the same key may start.
@@ -176,10 +178,34 @@ impl WorkflowAdmission {
         spec.validate().map_err(|reason| {
             conflict(format!("workflow {} is not ready: {reason}", req.workflow))
         })?;
-        validate_input(&spec, &req.input)?;
+
         let id = ulid::Ulid::generate().to_string();
         let now = Utc::now();
         if let Some(policy) = trigger_key {
+            if let Some(name) = &policy.signal_name {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+                    .bind(format!("{}/{}/{}", req.org, req.workflow, policy.key))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(into_problem)?;
+                if let Some(key) = &req.idempotency_key
+                    && let Some(existing) =
+                        idempotency::get(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
+                            .await
+                            .map_err(into_problem)?
+                {
+                    return Ok(StartTriggeredOutcome::Started(Box::new(
+                        load_view(&mut tx, &existing).await?,
+                    )));
+                }
+                if let Some(active)=sqlx::query_scalar::<_,String>("SELECT active_run_id FROM workflow_trigger_keys WHERE org=$1 AND workflow=$2 AND trigger_key=$3 AND active_run_id IS NOT NULL FOR UPDATE").bind(req.org.as_str()).bind(&req.workflow).bind(&policy.key).fetch_optional(&mut *tx).await.map_err(into_problem)?{
+ crate::signals::deliver(&mut tx,&active,&principal.sub(),req.idempotency_key.as_deref(),name,&req.input,true).await?;
+ if let Some(key)=&req.idempotency_key{idempotency::insert(&mut tx,req.org.as_str(),IDEMPOTENCY_SCOPE,key,&active).await.map_err(into_problem)?;}
+ let view=load_view(&mut tx,&active).await?;
+ tx.commit().await.map_err(into_problem)?;
+ return Ok(StartTriggeredOutcome::Started(Box::new(view)));
+ }
+            }
             let cooldown_until = policy
                 .cooldown
                 .map(|cooldown| now + cooldown.to_time_delta());
@@ -204,6 +230,7 @@ impl WorkflowAdmission {
                 }
             }
         }
+        validate_input(&spec, &req.input)?;
         let deadline = spec
             .timeout
             .map(|timeout| now + timeout.to_time_delta())
@@ -371,6 +398,7 @@ impl WorkflowAdmission {
         let project = &script.project;
         let name = &script.name;
         let spec = WorkflowSpec {
+            signals: Default::default(),
             project: project.clone(),
             input: daimyo_types::crd::WorkflowInput {
                 schema: serde_json::json!({"type": "object"}).into(),
@@ -414,6 +442,57 @@ impl WorkflowAdmission {
         )
         .await?;
         Ok(view)
+    }
+
+    /// Authorize a message against the run using its existing mutation permission.
+    pub async fn signal(
+        &self,
+        principal: &Principal,
+        id: &str,
+        name: &str,
+        input: &serde_json::Value,
+        key: Option<&str>,
+    ) -> Result<serde_json::Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let row = workflow_runs::get(&mut tx, id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow run", id))?;
+        self.authorize(
+            principal,
+            Action::WorkflowCancel,
+            Resource::WorkflowRun {
+                org: row.org_id.parse().map_err(into_problem)?,
+                workflow: row.workflow,
+                id: id.into(),
+                owner: row.principal,
+            },
+        )
+        .await?;
+        let receipt =
+            crate::signals::deliver(&mut tx, id, &principal.sub(), key, name, input, false).await?;
+        tx.commit().await.map_err(into_problem)?;
+        Ok(receipt)
+    }
+
+    /// Resolve a keyed signal in the caller's org.
+    pub async fn signal_key(
+        &self,
+        principal: &Principal,
+        workflow: &str,
+        address: &str,
+        name: &str,
+        input: &serde_json::Value,
+        key: Option<&str>,
+    ) -> Result<serde_json::Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let id = workflow_trigger_keys::get(&mut tx, principal.org().as_str(), workflow, address)
+            .await
+            .map_err(into_problem)?
+            .and_then(|r| r.active_run_id)
+            .ok_or_else(|| not_found("workflow key", address))?;
+        drop(tx);
+        self.signal(principal, &id, name, input, key).await
     }
 
     /// Cancels a workflow run, authorizing `workflow::cancel`.
@@ -521,7 +600,10 @@ async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView,
     let step_tasks = workflow_steps::list_tasks_by_run(conn, id)
         .await
         .map_err(into_problem)?;
-    WorkflowRunView::from_row(&row, step_tasks)
+    let mut view = WorkflowRunView::from_row(&row, step_tasks)?;
+    view.signals=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'name',name,'sequence',seq,'input',input,'status',status,'detail',detail,'sender',sender) FROM workflow_signals WHERE run_id=$1 ORDER BY seq").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
+    view.steps=sqlx::query_scalar("SELECT jsonb_build_object('path',step_path,'state',state,'input',input,'output',output,'error',error) FROM workflow_steps WHERE workflow_run_id=$1 AND step_type IN ('machine','board','await') ORDER BY started_at").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
+    Ok(view)
 }
 
 /// Refuses a workflow name that is not a DNS label (§11.5), so the workflow can

@@ -4375,3 +4375,224 @@ async fn board_snapshots_share_immutable_outcomes_and_wake_on_settlement() {
         "member_unavailable"
     );
 }
+
+#[tokio::test]
+async fn signal_burst_filter_poison_cutoff_redelivery_and_timer() {
+    let w = World::new(&[]).await;
+    let mut definition = spec(json!([
+    {"id":"latest","await":{"any":[{"signal":{"name":"edit","mode":"latest","filter":"signal.input.doc == input.doc","orderBy":"signal.input.rev","supersedeThrough":"input.rev"}},{"after":"1h"}]}},
+    {"id":"others","await":{"any":[{"signal":{"name":"edit","mode":"all"}},{"after":"0s"}]}},
+    {"id":"poll","await":{"any":[{"signal":"edit"},{"until":"'2000-01-01T00:00:00Z'"}]}}
+    ]));
+    definition["signals"] = json!({"typed":{"schema":{"type":"integer"}}});
+    w.mirror("signals", definition).await;
+    let id = w.start("signals", json!({"doc":"guide","rev":7})).await;
+    let a = w.admission();
+    assert!(
+        a.signal(&user(), &id, "typed", &json!("bad"), None)
+            .await
+            .is_err()
+    );
+    let other = json!({"doc":"other","rev":2});
+    let first = a
+        .signal(&user(), &id, "edit", &other, Some("x"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        a.signal(&user(), &id, "edit", &other, Some("x"))
+            .await
+            .unwrap()
+    );
+    assert!(
+        a.signal(&user(), &id, "edit", &json!({}), Some("x"))
+            .await
+            .is_err()
+    );
+    for rev in [5, 6] {
+        a.signal(
+            &user(),
+            &id,
+            "edit",
+            &json!({"doc":"guide","rev":rev}),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    a.signal(&user(), &id, "edit", &json!({"doc":"guide"}), None)
+        .await
+        .unwrap();
+    assert_eq!(w.drain(&id, 2).await, WorkflowRunState::Running);
+    let history = a.get(&user(), &id).await.unwrap().signals;
+    assert_eq!(
+        history
+            .iter()
+            .map(|s| s["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["pending", "superseded", "superseded", "dead_letter"]
+    );
+    for rev in [8, 9, 12, 10, 11] {
+        a.signal(
+            &user(),
+            &id,
+            "edit",
+            &json!({"doc":"guide","rev":rev}),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(w.drain(&id, 5).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_output(&w.store, &id, "steps.latest").await.unwrap()["input"]["rev"],
+        12
+    );
+    assert_eq!(
+        step_output(&w.store, &id, "steps.others").await.unwrap()["signals"][0]["input"],
+        other
+    );
+    assert_eq!(
+        step_output(&w.store, &id, "steps.poll").await.unwrap()["kind"],
+        "timer"
+    );
+    assert!(a.signal(&user(), &id, "edit", &other, None).await.is_err());
+}
+
+#[tokio::test]
+async fn signal_child_deferred_approval_and_cancel() {
+    let w = World::new(&[]).await;
+    w.mirror(
+        "child",
+        spec(json!([{"id":"receive","await":{"any":[{"signal":"go"}]}}])),
+    )
+    .await;
+    w.mirror("parent",spec(json!([
+ {"id":"review","approval":{"wait":false,"title":"'review'","assignees":["user:shdrch"],"form":{"type":"object"},"decisions":["accept"]}},
+ {"id":"start","workflow":{"workflow":"child","wait":false}},
+ {"id":"send","workflow":{"signal":{"run":"steps.start.output.runId","name":"go","input":"input"}}},
+ {"id":"join","await":{"any":[{"workflow":{"run":"steps.start.output.runId"}}]}},
+ {"id":"human","await":{"any":[{"approval":"steps.review.output.approvalId"}]}},
+ {"id":"other","workflow":{"workflow":"child","wait":false}},
+ {"id":"stop","workflow":{"cancel":{"run":"steps.other.output.runId"}}},
+ {"id":"joined","await":{"any":[{"workflow":{"run":"steps.other.output.runId"}}]}}
+ ]))).await;
+    let id = w.start("parent", json!({})).await;
+    assert_eq!(
+        w.drain(&id, 3).await,
+        WorkflowRunState::Running,
+        "{:?}",
+        w.run_row(&id).await.failure
+    );
+    let child = step_output(&w.store, &id, "steps.start").await.unwrap();
+    assert_eq!(
+        w.drain(child["runId"].as_str().unwrap(), 3).await,
+        WorkflowRunState::Succeeded
+    );
+    assert_eq!(w.drain(&id, 3).await, WorkflowRunState::Running);
+    let approval = step_output(&w.store, &id, "steps.review").await.unwrap();
+    w.approvals()
+        .resolve_with_note(
+            &user(),
+            approval["approvalId"].as_str().unwrap(),
+            Resolution {
+                decision: "accept".into(),
+                values: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.drain(&id, 5).await,
+        WorkflowRunState::Succeeded,
+        "{:?}",
+        w.run_row(&id).await.failure
+    );
+    assert_eq!(
+        step_output(&w.store, &id, "steps.joined").await.unwrap()["outcome"],
+        "canceled"
+    );
+}
+
+#[tokio::test]
+async fn signal_key_lock_precedes_cooldown_and_deduplicates_both_paths() {
+    use daimyo_workflow::{StartTriggeredOutcome, TriggerKeyPolicy};
+    let w = World::new(&[]).await;
+    let mut definition = spec(json!([{"id":"wait","await":{"any":[{"signal":"edit"}]}}]));
+    definition["signals"] = json!({"edit":{"type":"integer"}});
+    w.mirror("keyed", definition).await;
+    let a = w.admission();
+    let mut id = String::new();
+    for (key, input) in [
+        ("first", json!({})),
+        ("again", json!(3)),
+        ("first", json!({})),
+        ("again", json!(3)),
+        ("bad", json!("bad")),
+    ] {
+        let outcome = a
+            .start_with_trigger_key(
+                &user(),
+                StartWorkflow {
+                    org: ORG.parse().unwrap(),
+                    project: PROJECT.parse().unwrap(),
+                    workflow: "keyed".into(),
+                    input,
+                    idempotency_key: Some(key.into()),
+                    trigger: TriggerInfo::new(TriggerKind::Api, user().sub()),
+                },
+                Some(TriggerKeyPolicy {
+                    key: "doc".into(),
+                    signal_name: Some("edit".into()),
+                    cooldown: Some(daimyo_types::crd::Duration::parse("1h").unwrap()),
+                }),
+            )
+            .await
+            .unwrap();
+        let StartTriggeredOutcome::Started(view) = outcome else {
+            panic!()
+        };
+        if id.is_empty() {
+            id = view.id.clone();
+        }
+        assert_eq!(id, view.id);
+    }
+    a.signal_key(&user(), "keyed", "doc", "edit", &json!(5), None)
+        .await
+        .unwrap();
+    let history = a.get(&user(), &id).await.unwrap().signals;
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[1]["status"], "dead_letter");
+    assert_eq!(w.drain(&id, 3).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_output(&w.store, &id, "steps.wait").await.unwrap()["input"],
+        3
+    );
+}
+
+#[tokio::test]
+async fn signal_parallel_waits_never_share_a_winner() {
+    let w = World::new(&[]).await;
+    let branch = json!([{"id":"next","await":{"any":[{"signal":"go"},{"after":"0s"}]}}]);
+    w.mirror(
+        "parallelism",
+        spec(json!([{"id":"race","parallel":{"branches":[branch,branch]}}])),
+    )
+    .await;
+    let id = w.start("parallelism", json!({})).await;
+    w.admission()
+        .signal(&user(), &id, "go", &json!(true), None)
+        .await
+        .unwrap();
+    assert_eq!(w.drain(&id, 4).await, WorkflowRunState::Succeeded);
+    let output = w.run_row(&id).await.output.unwrap()["race"]["output"].clone();
+    let mut kinds: Vec<_> = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["next"]["output"]["kind"].as_str().unwrap())
+        .collect();
+    kinds.sort();
+    assert_eq!(kinds, vec!["signal", "timer"]);
+}

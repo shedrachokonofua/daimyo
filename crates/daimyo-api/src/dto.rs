@@ -775,6 +775,12 @@ pub struct ListTasksQuery {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunDoc {
+    /// Signal inbox and settlement history.
+    #[serde(default)]
+    pub signals: Vec<Value>,
+    /// Recorded machine visits and wait snapshots.
+    #[serde(default)]
+    pub steps: Vec<Value>,
     /// Workflow run id.
     pub id: String,
     /// Owning organization.

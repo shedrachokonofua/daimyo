@@ -788,6 +788,7 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                     &ready.path,
                     &ready.step,
                     ready.attempt,
+                    &mut orphans,
                 )
                 .await
                 {
@@ -1521,7 +1522,7 @@ async fn wake_queued_swarms(conn: &mut PgConnection, swarm_id: &str) -> Result<(
     Ok(())
 }
 
-enum LoadSpecError {
+pub(crate) enum LoadSpecError {
     /// Unrecoverable snapshot error (missing pin/snapshot or unreadable JSON):
     /// the run must be failed cleanly and its active resources released.
     Permanent(String),
@@ -1529,7 +1530,7 @@ enum LoadSpecError {
     Transient(Problem),
 }
 
-async fn load_spec_checked(
+pub(crate) async fn load_spec_checked(
     conn: &mut PgConnection,
     run: &WorkflowRunRow,
 ) -> Result<WorkflowSpec, LoadSpecError> {
@@ -1654,7 +1655,17 @@ async fn reconcile(
         };
         match &step.kind {
             StepKind::Board(_) | StepKind::Await(_) => {
-                match crate::wait::check(conn, row.input.as_ref().unwrap_or(&Value::Null)).await {
+                let scope = graph::scope_at(&run.input, &graph::index_steps(rows), &row.step_path)
+                    .map_err(into_problem)?;
+                match crate::wait::check(
+                    run,
+                    &row.step_path,
+                    &scope,
+                    conn,
+                    row.input.as_ref().unwrap_or(&Value::Null),
+                )
+                .await
+                {
                     Ok(Some(output)) => {
                         complete_step(conn, run, row, &output).await?;
                         changed = true;
@@ -2022,6 +2033,7 @@ async fn start_step(
     path: &str,
     step: &WorkflowStep,
     attempt: i32,
+    orphans: &mut Vec<Orphan>,
 ) -> Result<(), StartError> {
     let rows = workflow_steps::list_by_run(conn, &run.id)
         .await
@@ -2150,6 +2162,12 @@ async fn start_step(
             )
             .await?;
             emit_approval_state(conn, run, &id, path, "open", None).await?;
+            if approval.wait == Some(false) {
+                if let Some(at) = expires_at {
+                    schedule_deadline(conn, run, path, at).await?;
+                }
+                return immediate(conn, run, path, attempt, json!({"approvalId":id})).await;
+            }
         }
         StepKind::WaitEvent(wait) => {
             let deadline = step
@@ -2227,6 +2245,40 @@ async fn start_step(
             }
         }
         StepKind::Workflow(call) => {
+            if let Some(t) = call.signal.as_ref().or(call.cancel.as_ref()) {
+                let ids = crate::wait::targets(conn, run, &scope, t).await?;
+                let output = if call.signal.is_some() {
+                    let [id] = ids.as_slice() else {
+                        return Err(StartError::Step("signal needs one target".into()));
+                    };
+                    let input = graph::eval_input(
+                        t.input.as_deref().unwrap_or("null"),
+                        &scope,
+                        "workflow.signal.input",
+                    )
+                    .map_err(StartError::Step)?;
+                    crate::signals::deliver(
+                        conn,
+                        id,
+                        &run.principal,
+                        Some(&format!("{}/{}", run.id, path)),
+                        t.name.as_deref().unwrap_or_default(),
+                        &input,
+                        false,
+                    )
+                    .await
+                    .map_err(admission_error)?
+                } else {
+                    cancel_runs(conn, ids.clone(), orphans).await?;
+                    json!({"runs":ids})
+                };
+                insert_step(
+                    conn, run, path, &step.id, "workflow", attempt, None, None, None, None,
+                )
+                .await?;
+                return immediate(conn, run, path, attempt, output).await;
+            }
+
             let input = match &call.input {
                 Some(source) => {
                     graph::eval_input(source, &scope, &format!("{path}.workflow.input"))
@@ -2248,6 +2300,23 @@ async fn start_step(
                 None,
             )
             .await?;
+            let policy = if call.wait == Some(false) {
+                call.on_parent_close.unwrap_or_default()
+            } else {
+                daimyo_types::crd::ClosePolicy::Cancel
+            };
+            sqlx::query(
+                "UPDATE workflow_runs SET parent_run_id=$2,parent_close_policy=$3 WHERE id=$1",
+            )
+            .bind(&child)
+            .bind(&run.id)
+            .bind(json!(policy).as_str())
+            .execute(&mut *conn)
+            .await
+            .map_err(into_problem)?;
+            if call.wait == Some(false) {
+                immediate(conn, run, path, attempt, json!({"runId":child})).await?;
+            }
             workflow_runs::flag_for_advance(conn, &child)
                 .await
                 .map_err(into_problem)?;
@@ -2994,6 +3063,7 @@ async fn finish_one(
         failure,
     )
     .await?;
+    sqlx::query("UPDATE workflow_runs r SET needs_advance=true WHERE r.state='running' AND r.org_id=$2 AND EXISTS(SELECT FROM workflow_steps s WHERE s.workflow_run_id=r.id AND s.state='running' AND s.step_type='await' AND s.input @> jsonb_build_object('any',jsonb_build_array(jsonb_build_object('ids',jsonb_build_array($1::text)))))").bind(&run.id).bind(&run.org_id).execute(&mut *conn).await.map_err(into_problem)?;
     // A child finishing must wake its parent workflow step.
     if let Some(parent) = workflow_steps::find_child_workflow(conn, &run.id)
         .await
@@ -3041,7 +3111,7 @@ async fn cancel_children(
     let canceled = workflow_steps::cancel_running(conn, &run.id, graph::CANCELED_ERROR)
         .await
         .map_err(into_problem)?;
-    let mut children = Vec::new();
+    let mut children=sqlx::query_scalar::<_,String>("SELECT id FROM workflow_runs WHERE parent_run_id=$1 AND parent_close_policy='cancel' AND state IN ('pending','running')").bind(&run.id).fetch_all(&mut *conn).await.map_err(into_problem)?;
     for row in &canceled {
         emit_step_state(
             conn,
@@ -3184,4 +3254,19 @@ fn step_fingerprint(rows: &[WorkflowStepRow]) -> Vec<String> {
             )
         })
         .collect()
+}
+
+async fn immediate(
+    c: &mut PgConnection,
+    run: &WorkflowRunRow,
+    path: &str,
+    attempt: i32,
+    output: Value,
+) -> Result<(), StartError> {
+    let row = workflow_steps::get(c, &run.id, path, attempt)
+        .await
+        .map_err(into_problem)?
+        .ok_or_else(|| into_problem("missing step"))?;
+    complete_step(c, run, &row, &output).await?;
+    Ok(())
 }

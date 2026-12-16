@@ -34,6 +34,12 @@ pub struct StartWorkflow {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowRunView {
+    /// Signal inbox and settlement history.
+    #[serde(default)]
+    pub signals: Vec<Value>,
+    /// Recorded machine visits and wait snapshots.
+    #[serde(default)]
+    pub steps: Vec<Value>,
     /// Workflow run id.
     pub id: String,
     /// Owning organization.
@@ -89,6 +95,8 @@ impl WorkflowRunView {
     /// Builds the view of a stored workflow run row and its step tasks.
     pub fn from_row(row: &WorkflowRunRow, step_tasks: Vec<StepTaskRow>) -> Result<Self, Problem> {
         Ok(Self {
+            signals: vec![],
+            steps: vec![],
             id: row.id.clone(),
             org: row.org_id.parse().map_err(into_problem)?,
             project: row.project.parse().map_err(into_problem)?,

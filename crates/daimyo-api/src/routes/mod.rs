@@ -245,6 +245,11 @@ fn authenticated_routes(
             get(workflows::get_workflow_run).post(workflows::cancel_workflow_run),
         )
         .route(
+            "/v1/workflow-runs/{id}/signals",
+            post(workflows::signal_run),
+        )
+        .route("/v1/workflow-runs/signals", post(workflows::signal_key))
+        .route(
             "/v1/workflow-runs/{id}/events",
             get(workflows::workflow_run_events),
         )

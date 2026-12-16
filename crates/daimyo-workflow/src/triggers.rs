@@ -315,6 +315,10 @@ impl TriggerConsumer {
             {
                 Some(TriggerKeyPolicy {
                     key: batch.trigger_key.clone(),
+                    signal_name: trigger
+                        .signal_name
+                        .clone()
+                        .filter(|_| trigger.on_overlap == Some(TriggerOverlap::Signal)),
                     cooldown: trigger.cooldown,
                 })
             } else {
@@ -359,7 +363,7 @@ impl TriggerConsumer {
                 }
                 Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id }) => {
                     match trigger.on_overlap.unwrap_or_default() {
-                        TriggerOverlap::Skip => {
+                        TriggerOverlap::Signal | TriggerOverlap::Skip => {
                             info!(
                                 org = %org,
                                 workflow = %batch.workflow,
@@ -369,7 +373,7 @@ impl TriggerConsumer {
                                 "batched workflow trigger skipped: active run overlaps trigger key"
                             );
                         }
-                        TriggerOverlap::Queue => {
+                        TriggerOverlap::Defer | TriggerOverlap::Queue => {
                             info!(
                                 org = %org,
                                 workflow = %batch.workflow,
@@ -681,7 +685,7 @@ impl TriggerConsumer {
                     }
                     Ok(StartTriggeredOutcome::ActiveOverlap { active_run_id }) => {
                         match trigger.on_overlap.unwrap_or_default() {
-                            TriggerOverlap::Skip => {
+                            TriggerOverlap::Signal | TriggerOverlap::Skip => {
                                 info!(
                                     org = %org,
                                     workflow = %name,
@@ -690,7 +694,7 @@ impl TriggerConsumer {
                                     "workflow trigger skipped: active run overlaps trigger key"
                                 );
                             }
-                            TriggerOverlap::Queue => {
+                            TriggerOverlap::Defer | TriggerOverlap::Queue => {
                                 info!(
                                     org = %org,
                                     workflow = %name,
@@ -1011,6 +1015,10 @@ fn trigger_key(
     match value {
         Value::String(key) if !key.trim().is_empty() => Ok(Some(TriggerKeyPolicy {
             key,
+            signal_name: trigger
+                .signal_name
+                .clone()
+                .filter(|_| trigger.on_overlap == Some(TriggerOverlap::Signal)),
             cooldown: trigger.cooldown,
         })),
         Value::String(_) => Err("trigger.key evaluated to an empty string".to_owned()),
@@ -1163,6 +1171,7 @@ mod tests {
             filter: None,
             input: None,
             key: key.map(str::to_owned),
+            signal_name: None,
             on_overlap: None,
             cooldown: Some(daimyo_types::crd::Duration::from_secs(600)),
             batch_window: None,
@@ -1204,6 +1213,7 @@ mod tests {
             filter: None,
             input: None,
             key: None,
+            signal_name: None,
             on_overlap: None,
             cooldown: None,
             batch_window: Some(daimyo_types::crd::Duration::from_secs(30)),

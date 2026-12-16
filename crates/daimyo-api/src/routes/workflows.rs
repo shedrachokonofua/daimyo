@@ -213,6 +213,8 @@ fn last_event_id(headers: &HeaderMap) -> Option<u64> {
 /// The workflow engine's view, re-shaped as the API's document.
 pub(crate) fn workflow_doc(view: &daimyo_workflow::WorkflowRunView) -> WorkflowRunDoc {
     WorkflowRunDoc {
+        signals: view.signals.clone(),
+        steps: view.steps.clone(),
         id: view.id.clone(),
         org: view.org.to_string(),
         project: view.project.to_string(),
@@ -258,3 +260,81 @@ pub fn sse_frame(sequence: u64, event: &daimyo_types::events::CloudEvent) -> Str
 }
 
 use crate::sse_comment;
+
+/// A durable workflow signal.
+#[derive(serde::Deserialize, utoipa::ToSchema)]
+pub struct SignalBody {
+    /// Signal name.
+    name: String,
+    /// Payload validated against the pinned definition.
+    input: serde_json::Value,
+    /// Workflow for keyed routing.
+    workflow: Option<String>,
+    /// Stable trigger key.
+    key: Option<String>,
+}
+fn signal_response(result: Result<serde_json::Value, Problem>) -> Response {
+    match result {
+        Ok(receipt) => Json(receipt).into_response(),
+        Err(problem) if problem.kind == ProblemKind::InvalidInput => {
+            let mut response = crate::problem_response(problem);
+            *response.status_mut() = axum::http::StatusCode::BAD_REQUEST;
+            response
+        }
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+/// Append to a specific run inbox.
+#[utoipa::path(post,path="/v1/workflow-runs/{id}/signals",tag="workflows",params(("id"=String,Path)),request_body=SignalBody,responses((status=200,description="Signal receipt"),
+ (status=400,description="Invalid signal",body=crate::dto::ProblemDoc),
+ (status=401,description="No valid bearer token",body=crate::dto::ProblemDoc),
+ (status=403,description="Policy denied",body=crate::dto::ProblemDoc),
+ (status=404,description="Unknown run",body=crate::dto::ProblemDoc),
+ (status=409,description="Terminal run, full inbox or conflicting receipt",body=crate::dto::ProblemDoc)),security(("bearer"=[])))]
+pub async fn signal_run(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SignalBody>,
+) -> Response {
+    signal_response(
+        state
+            .workflows
+            .signal(
+                &principal,
+                &id,
+                &body.name,
+                &body.input,
+                idempotency_key(&headers).as_deref(),
+            )
+            .await,
+    )
+}
+/// Route by workflow and trigger key.
+#[utoipa::path(post,path="/v1/workflow-runs/signals",tag="workflows",request_body=SignalBody,responses((status=200,description="Signal receipt"),
+ (status=400,description="Invalid signal",body=crate::dto::ProblemDoc),
+ (status=401,description="No valid bearer token",body=crate::dto::ProblemDoc),
+ (status=403,description="Policy denied",body=crate::dto::ProblemDoc),
+ (status=404,description="Unknown run",body=crate::dto::ProblemDoc),
+ (status=409,description="Terminal run, full inbox or conflicting receipt",body=crate::dto::ProblemDoc)),security(("bearer"=[])))]
+pub async fn signal_key(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    headers: HeaderMap,
+    Json(body): Json<SignalBody>,
+) -> Response {
+    signal_response(
+        state
+            .workflows
+            .signal_key(
+                &principal,
+                body.workflow.as_deref().unwrap_or_default(),
+                body.key.as_deref().unwrap_or_default(),
+                &body.name,
+                &body.input,
+                idempotency_key(&headers).as_deref(),
+            )
+            .await,
+    )
+}

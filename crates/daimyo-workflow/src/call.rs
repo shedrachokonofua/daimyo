@@ -981,6 +981,7 @@ mod tests {
             .await;
 
         let spec = WorkflowSpec {
+            signals: Default::default(),
             project: "inquest".parse().unwrap(),
             input: daimyo_types::crd::WorkflowInput {
                 schema: json!({"type": "object"}).into(),

@@ -666,6 +666,12 @@ spec:
                 required:
                 - source
                 type: object
+              signals:
+                additionalProperties:
+                  type: object
+                  x-kubernetes-preserve-unknown-fields: true
+                description: Optional named signal schemas (direct schema or schema wrapper).
+                type: object
               steps:
                 description: |-
                   The step graph, executed in order (§11.1).
@@ -818,6 +824,10 @@ spec:
                         title:
                           description: CEL expression producing the approval title.
                           type: string
+                        wait:
+                          description: Default true. False returns an approval handle immediately.
+                          nullable: true
+                          type: boolean
                       required:
                       - assignees
                       - decisions
@@ -1024,6 +1034,10 @@ spec:
                               title:
                                 description: CEL expression producing the approval title.
                                 type: string
+                              wait:
+                                description: Default true. False returns an approval handle immediately.
+                                nullable: true
+                                type: boolean
                             required:
                             - assignees
                             - decisions
@@ -1430,15 +1444,90 @@ spec:
                           workflow:
                             description: 'A `workflow` step: start another workflow and wait (§11.1).'
                             properties:
+                              cancel:
+                                description: Cancel one or more runs.
+                                nullable: true
+                                properties:
+                                  input:
+                                    description: CEL signal payload.
+                                    nullable: true
+                                    type: string
+                                  key:
+                                    description: CEL trigger key.
+                                    nullable: true
+                                    type: string
+                                  mode:
+                                    description: any or all for waits.
+                                    nullable: true
+                                    type: string
+                                  name:
+                                    description: Signal name.
+                                    nullable: true
+                                    type: string
+                                  run:
+                                    description: CEL run ID.
+                                    nullable: true
+                                    type: string
+                                  runs:
+                                    description: CEL list of run IDs.
+                                    nullable: true
+                                    type: string
+                                  workflow:
+                                    description: Target workflow name.
+                                    nullable: true
+                                    type: string
+                                type: object
                               input:
                                 description: CEL expression building that workflow's input.
                                 nullable: true
                                 type: string
+                              onParentClose:
+                                description: Cleanup of outstanding work.
+                                enum:
+                                - abandon
+                                - cancel
+                                nullable: true
+                                type: string
+                              signal:
+                                description: Send to a run or key.
+                                nullable: true
+                                properties:
+                                  input:
+                                    description: CEL signal payload.
+                                    nullable: true
+                                    type: string
+                                  key:
+                                    description: CEL trigger key.
+                                    nullable: true
+                                    type: string
+                                  mode:
+                                    description: any or all for waits.
+                                    nullable: true
+                                    type: string
+                                  name:
+                                    description: Signal name.
+                                    nullable: true
+                                    type: string
+                                  run:
+                                    description: CEL run ID.
+                                    nullable: true
+                                    type: string
+                                  runs:
+                                    description: CEL list of run IDs.
+                                    nullable: true
+                                    type: string
+                                  workflow:
+                                    description: Target workflow name.
+                                    nullable: true
+                                    type: string
+                                type: object
+                              wait:
+                                description: Default true. False returns the child handle immediately.
+                                nullable: true
+                                type: boolean
                               workflow:
                                 description: Name of the workflow to start.
                                 type: string
-                            required:
-                            - workflow
                             type: object
                         required:
                         - id
@@ -1603,6 +1692,10 @@ spec:
                                   title:
                                     description: CEL expression producing the approval title.
                                     type: string
+                                  wait:
+                                    description: Default true. False returns an approval handle immediately.
+                                    nullable: true
+                                    type: boolean
                                 required:
                                 - assignees
                                 - decisions
@@ -2009,15 +2102,90 @@ spec:
                               workflow:
                                 description: 'A `workflow` step: start another workflow and wait (§11.1).'
                                 properties:
+                                  cancel:
+                                    description: Cancel one or more runs.
+                                    nullable: true
+                                    properties:
+                                      input:
+                                        description: CEL signal payload.
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: CEL trigger key.
+                                        nullable: true
+                                        type: string
+                                      mode:
+                                        description: any or all for waits.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        nullable: true
+                                        type: string
+                                      run:
+                                        description: CEL run ID.
+                                        nullable: true
+                                        type: string
+                                      runs:
+                                        description: CEL list of run IDs.
+                                        nullable: true
+                                        type: string
+                                      workflow:
+                                        description: Target workflow name.
+                                        nullable: true
+                                        type: string
+                                    type: object
                                   input:
                                     description: CEL expression building that workflow's input.
                                     nullable: true
                                     type: string
+                                  onParentClose:
+                                    description: Cleanup of outstanding work.
+                                    enum:
+                                    - abandon
+                                    - cancel
+                                    nullable: true
+                                    type: string
+                                  signal:
+                                    description: Send to a run or key.
+                                    nullable: true
+                                    properties:
+                                      input:
+                                        description: CEL signal payload.
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: CEL trigger key.
+                                        nullable: true
+                                        type: string
+                                      mode:
+                                        description: any or all for waits.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        nullable: true
+                                        type: string
+                                      run:
+                                        description: CEL run ID.
+                                        nullable: true
+                                        type: string
+                                      runs:
+                                        description: CEL list of run IDs.
+                                        nullable: true
+                                        type: string
+                                      workflow:
+                                        description: Target workflow name.
+                                        nullable: true
+                                        type: string
+                                    type: object
+                                  wait:
+                                    description: Default true. False returns the child handle immediately.
+                                    nullable: true
+                                    type: boolean
                                   workflow:
                                     description: Name of the workflow to start.
                                     type: string
-                                required:
-                                - workflow
                                 type: object
                             required:
                             - id
@@ -2193,6 +2361,10 @@ spec:
                                   title:
                                     description: CEL expression producing the approval title.
                                     type: string
+                                  wait:
+                                    description: Default true. False returns an approval handle immediately.
+                                    nullable: true
+                                    type: boolean
                                 required:
                                 - assignees
                                 - decisions
@@ -2599,15 +2771,90 @@ spec:
                               workflow:
                                 description: 'A `workflow` step: start another workflow and wait (§11.1).'
                                 properties:
+                                  cancel:
+                                    description: Cancel one or more runs.
+                                    nullable: true
+                                    properties:
+                                      input:
+                                        description: CEL signal payload.
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: CEL trigger key.
+                                        nullable: true
+                                        type: string
+                                      mode:
+                                        description: any or all for waits.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        nullable: true
+                                        type: string
+                                      run:
+                                        description: CEL run ID.
+                                        nullable: true
+                                        type: string
+                                      runs:
+                                        description: CEL list of run IDs.
+                                        nullable: true
+                                        type: string
+                                      workflow:
+                                        description: Target workflow name.
+                                        nullable: true
+                                        type: string
+                                    type: object
                                   input:
                                     description: CEL expression building that workflow's input.
                                     nullable: true
                                     type: string
+                                  onParentClose:
+                                    description: Cleanup of outstanding work.
+                                    enum:
+                                    - abandon
+                                    - cancel
+                                    nullable: true
+                                    type: string
+                                  signal:
+                                    description: Send to a run or key.
+                                    nullable: true
+                                    properties:
+                                      input:
+                                        description: CEL signal payload.
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: CEL trigger key.
+                                        nullable: true
+                                        type: string
+                                      mode:
+                                        description: any or all for waits.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        nullable: true
+                                        type: string
+                                      run:
+                                        description: CEL run ID.
+                                        nullable: true
+                                        type: string
+                                      runs:
+                                        description: CEL list of run IDs.
+                                        nullable: true
+                                        type: string
+                                      workflow:
+                                        description: Target workflow name.
+                                        nullable: true
+                                        type: string
+                                    type: object
+                                  wait:
+                                    description: Default true. False returns the child handle immediately.
+                                    nullable: true
+                                    type: boolean
                                   workflow:
                                     description: Name of the workflow to start.
                                     type: string
-                                required:
-                                - workflow
                                 type: object
                             required:
                             - id
@@ -2764,6 +3011,10 @@ spec:
                             title:
                               description: CEL expression producing the approval title.
                               type: string
+                            wait:
+                              description: Default true. False returns an approval handle immediately.
+                              nullable: true
+                              type: boolean
                           required:
                           - assignees
                           - decisions
@@ -3170,15 +3421,90 @@ spec:
                         workflow:
                           description: 'A `workflow` step: start another workflow and wait (§11.1).'
                           properties:
+                            cancel:
+                              description: Cancel one or more runs.
+                              nullable: true
+                              properties:
+                                input:
+                                  description: CEL signal payload.
+                                  nullable: true
+                                  type: string
+                                key:
+                                  description: CEL trigger key.
+                                  nullable: true
+                                  type: string
+                                mode:
+                                  description: any or all for waits.
+                                  nullable: true
+                                  type: string
+                                name:
+                                  description: Signal name.
+                                  nullable: true
+                                  type: string
+                                run:
+                                  description: CEL run ID.
+                                  nullable: true
+                                  type: string
+                                runs:
+                                  description: CEL list of run IDs.
+                                  nullable: true
+                                  type: string
+                                workflow:
+                                  description: Target workflow name.
+                                  nullable: true
+                                  type: string
+                              type: object
                             input:
                               description: CEL expression building that workflow's input.
                               nullable: true
                               type: string
+                            onParentClose:
+                              description: Cleanup of outstanding work.
+                              enum:
+                              - abandon
+                              - cancel
+                              nullable: true
+                              type: string
+                            signal:
+                              description: Send to a run or key.
+                              nullable: true
+                              properties:
+                                input:
+                                  description: CEL signal payload.
+                                  nullable: true
+                                  type: string
+                                key:
+                                  description: CEL trigger key.
+                                  nullable: true
+                                  type: string
+                                mode:
+                                  description: any or all for waits.
+                                  nullable: true
+                                  type: string
+                                name:
+                                  description: Signal name.
+                                  nullable: true
+                                  type: string
+                                run:
+                                  description: CEL run ID.
+                                  nullable: true
+                                  type: string
+                                runs:
+                                  description: CEL list of run IDs.
+                                  nullable: true
+                                  type: string
+                                workflow:
+                                  description: Target workflow name.
+                                  nullable: true
+                                  type: string
+                              type: object
+                            wait:
+                              description: Default true. False returns the child handle immediately.
+                              nullable: true
+                              type: boolean
                             workflow:
                               description: Name of the workflow to start.
                               type: string
-                          required:
-                          - workflow
                           type: object
                       required:
                       - id
@@ -3335,6 +3661,10 @@ spec:
                                     title:
                                       description: CEL expression producing the approval title.
                                       type: string
+                                    wait:
+                                      description: Default true. False returns an approval handle immediately.
+                                      nullable: true
+                                      type: boolean
                                   required:
                                   - assignees
                                   - decisions
@@ -3741,15 +4071,90 @@ spec:
                                 workflow:
                                   description: 'A `workflow` step: start another workflow and wait (§11.1).'
                                   properties:
+                                    cancel:
+                                      description: Cancel one or more runs.
+                                      nullable: true
+                                      properties:
+                                        input:
+                                          description: CEL signal payload.
+                                          nullable: true
+                                          type: string
+                                        key:
+                                          description: CEL trigger key.
+                                          nullable: true
+                                          type: string
+                                        mode:
+                                          description: any or all for waits.
+                                          nullable: true
+                                          type: string
+                                        name:
+                                          description: Signal name.
+                                          nullable: true
+                                          type: string
+                                        run:
+                                          description: CEL run ID.
+                                          nullable: true
+                                          type: string
+                                        runs:
+                                          description: CEL list of run IDs.
+                                          nullable: true
+                                          type: string
+                                        workflow:
+                                          description: Target workflow name.
+                                          nullable: true
+                                          type: string
+                                      type: object
                                     input:
                                       description: CEL expression building that workflow's input.
                                       nullable: true
                                       type: string
+                                    onParentClose:
+                                      description: Cleanup of outstanding work.
+                                      enum:
+                                      - abandon
+                                      - cancel
+                                      nullable: true
+                                      type: string
+                                    signal:
+                                      description: Send to a run or key.
+                                      nullable: true
+                                      properties:
+                                        input:
+                                          description: CEL signal payload.
+                                          nullable: true
+                                          type: string
+                                        key:
+                                          description: CEL trigger key.
+                                          nullable: true
+                                          type: string
+                                        mode:
+                                          description: any or all for waits.
+                                          nullable: true
+                                          type: string
+                                        name:
+                                          description: Signal name.
+                                          nullable: true
+                                          type: string
+                                        run:
+                                          description: CEL run ID.
+                                          nullable: true
+                                          type: string
+                                        runs:
+                                          description: CEL list of run IDs.
+                                          nullable: true
+                                          type: string
+                                        workflow:
+                                          description: Target workflow name.
+                                          nullable: true
+                                          type: string
+                                      type: object
+                                    wait:
+                                      description: Default true. False returns the child handle immediately.
+                                      nullable: true
+                                      type: boolean
                                     workflow:
                                       description: Name of the workflow to start.
                                       type: string
-                                  required:
-                                  - workflow
                                   type: object
                               required:
                               - id
@@ -4134,6 +4539,10 @@ spec:
                               title:
                                 description: CEL expression producing the approval title.
                                 type: string
+                              wait:
+                                description: Default true. False returns an approval handle immediately.
+                                nullable: true
+                                type: boolean
                             required:
                             - assignees
                             - decisions
@@ -4540,15 +4949,90 @@ spec:
                           workflow:
                             description: 'A `workflow` step: start another workflow and wait (§11.1).'
                             properties:
+                              cancel:
+                                description: Cancel one or more runs.
+                                nullable: true
+                                properties:
+                                  input:
+                                    description: CEL signal payload.
+                                    nullable: true
+                                    type: string
+                                  key:
+                                    description: CEL trigger key.
+                                    nullable: true
+                                    type: string
+                                  mode:
+                                    description: any or all for waits.
+                                    nullable: true
+                                    type: string
+                                  name:
+                                    description: Signal name.
+                                    nullable: true
+                                    type: string
+                                  run:
+                                    description: CEL run ID.
+                                    nullable: true
+                                    type: string
+                                  runs:
+                                    description: CEL list of run IDs.
+                                    nullable: true
+                                    type: string
+                                  workflow:
+                                    description: Target workflow name.
+                                    nullable: true
+                                    type: string
+                                type: object
                               input:
                                 description: CEL expression building that workflow's input.
                                 nullable: true
                                 type: string
+                              onParentClose:
+                                description: Cleanup of outstanding work.
+                                enum:
+                                - abandon
+                                - cancel
+                                nullable: true
+                                type: string
+                              signal:
+                                description: Send to a run or key.
+                                nullable: true
+                                properties:
+                                  input:
+                                    description: CEL signal payload.
+                                    nullable: true
+                                    type: string
+                                  key:
+                                    description: CEL trigger key.
+                                    nullable: true
+                                    type: string
+                                  mode:
+                                    description: any or all for waits.
+                                    nullable: true
+                                    type: string
+                                  name:
+                                    description: Signal name.
+                                    nullable: true
+                                    type: string
+                                  run:
+                                    description: CEL run ID.
+                                    nullable: true
+                                    type: string
+                                  runs:
+                                    description: CEL list of run IDs.
+                                    nullable: true
+                                    type: string
+                                  workflow:
+                                    description: Target workflow name.
+                                    nullable: true
+                                    type: string
+                                type: object
+                              wait:
+                                description: Default true. False returns the child handle immediately.
+                                nullable: true
+                                type: boolean
                               workflow:
                                 description: Name of the workflow to start.
                                 type: string
-                            required:
-                            - workflow
                             type: object
                         required:
                         - id
@@ -4590,15 +5074,90 @@ spec:
                     workflow:
                       description: 'A `workflow` step: start another workflow and wait (§11.1).'
                       properties:
+                        cancel:
+                          description: Cancel one or more runs.
+                          nullable: true
+                          properties:
+                            input:
+                              description: CEL signal payload.
+                              nullable: true
+                              type: string
+                            key:
+                              description: CEL trigger key.
+                              nullable: true
+                              type: string
+                            mode:
+                              description: any or all for waits.
+                              nullable: true
+                              type: string
+                            name:
+                              description: Signal name.
+                              nullable: true
+                              type: string
+                            run:
+                              description: CEL run ID.
+                              nullable: true
+                              type: string
+                            runs:
+                              description: CEL list of run IDs.
+                              nullable: true
+                              type: string
+                            workflow:
+                              description: Target workflow name.
+                              nullable: true
+                              type: string
+                          type: object
                         input:
                           description: CEL expression building that workflow's input.
                           nullable: true
                           type: string
+                        onParentClose:
+                          description: Cleanup of outstanding work.
+                          enum:
+                          - abandon
+                          - cancel
+                          nullable: true
+                          type: string
+                        signal:
+                          description: Send to a run or key.
+                          nullable: true
+                          properties:
+                            input:
+                              description: CEL signal payload.
+                              nullable: true
+                              type: string
+                            key:
+                              description: CEL trigger key.
+                              nullable: true
+                              type: string
+                            mode:
+                              description: any or all for waits.
+                              nullable: true
+                              type: string
+                            name:
+                              description: Signal name.
+                              nullable: true
+                              type: string
+                            run:
+                              description: CEL run ID.
+                              nullable: true
+                              type: string
+                            runs:
+                              description: CEL list of run IDs.
+                              nullable: true
+                              type: string
+                            workflow:
+                              description: Target workflow name.
+                              nullable: true
+                              type: string
+                          type: object
+                        wait:
+                          description: Default true. False returns the child handle immediately.
+                          nullable: true
+                          type: boolean
                         workflow:
                           description: Name of the workflow to start.
                           type: string
-                      required:
-                      - workflow
                       type: object
                   required:
                   - id
@@ -4649,8 +5208,14 @@ spec:
                     onOverlap:
                       description: What a keyed workflow trigger does when a run for the same key is still active.
                       enum:
+                      - signal
+                      - defer
                       - skip
                       - queue
+                      nullable: true
+                      type: string
+                    signalName:
+                      description: Inbox name used on overlap.
                       nullable: true
                       type: string
                     subject:
