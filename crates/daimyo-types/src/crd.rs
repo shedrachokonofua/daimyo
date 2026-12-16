@@ -4751,17 +4751,16 @@ fn validate_kind(
                     "{path}: expected a child workflow, signal or cancel"
                 ));
             }
-            if let Some(t) = call.signal.as_ref().or(call.cancel.as_ref()) {
-                if t.key.is_some() != t.workflow.is_some()
+            if let Some(t) = call.signal.as_ref().or(call.cancel.as_ref())
+                && (t.key.is_some() != t.workflow.is_some()
                     || usize::from(t.key.is_some())
                         + usize::from(t.run.is_some())
                         + usize::from(t.runs.is_some())
                         != 1
                     || (call.signal.is_some()
-                        && (t.runs.is_some() || t.name.as_deref().is_none_or(str::is_empty)))
-                {
-                    return Err(format!("{path}: invalid workflow target"));
-                }
+                        && (t.runs.is_some() || t.name.as_deref().is_none_or(str::is_empty))))
+            {
+                return Err(format!("{path}: invalid workflow target"));
             }
             Ok(())
         }
