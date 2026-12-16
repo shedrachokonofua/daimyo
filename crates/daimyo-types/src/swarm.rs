@@ -149,6 +149,8 @@ pub enum SwarmItemStatus {
     Blocked,
     /// Completed; may unblock dependent items.
     Done,
+    /// Permanently unsuccessful.
+    Failed,
     /// Abandoned without completion.
     Canceled,
 }
@@ -160,6 +162,7 @@ impl SwarmItemStatus {
             Self::Open => "open",
             Self::InProgress => "in_progress",
             Self::Blocked => "blocked",
+            Self::Failed => "failed",
             Self::Done => "done",
             Self::Canceled => "canceled",
         }
@@ -167,7 +170,7 @@ impl SwarmItemStatus {
 
     /// Whether the item is in a terminal state (`done` or `canceled`).
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Canceled)
+        matches!(self, Self::Done | Self::Failed | Self::Canceled)
     }
 }
 
@@ -185,6 +188,7 @@ impl FromStr for SwarmItemStatus {
             "open" => Ok(Self::Open),
             "in_progress" => Ok(Self::InProgress),
             "blocked" => Ok(Self::Blocked),
+            "failed" => Ok(Self::Failed),
             "done" => Ok(Self::Done),
             "canceled" => Ok(Self::Canceled),
             other => Err(format!("unknown swarm item status {other:?}")),

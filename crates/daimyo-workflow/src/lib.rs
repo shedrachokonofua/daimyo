@@ -19,6 +19,7 @@ mod schedule;
 mod script;
 mod triggers;
 mod view;
+mod wait;
 
 pub use admission::{
     AuthzSource, RunScript, StartTriggeredOutcome, TriggerKeyPolicy, WorkflowAdmission,

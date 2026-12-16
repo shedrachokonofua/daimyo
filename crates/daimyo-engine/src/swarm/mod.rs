@@ -400,6 +400,18 @@ pub struct SwarmMessageResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmItemView {
+    /// Board input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    /// Board result schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<Value>,
+    /// Board failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Value>,
+    /// Board completion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<Value>,
     /// Item id.
     pub id: SwarmItemId,
     /// Owning swarm id.
@@ -1746,6 +1758,30 @@ impl Swarms {
         }
 
         let next_status = req.status.unwrap_or(existing.status);
+        if existing.status.is_terminal() && (next_status != existing.status || req.result.is_some())
+        {
+            return Err(
+                Problem::new(ProblemKind::Conflict).with_detail("board completion is immutable")
+            );
+        }
+        if next_status == SwarmItemStatus::Done
+            && let Some(schema) = &existing.result_schema
+        {
+            let validator =
+                jsonschema::validator_for(schema).map_err(|e| invalid(e.to_string()))?;
+            let result = req
+                .result
+                .as_ref()
+                .unwrap_or(&existing.result)
+                .as_ref()
+                .unwrap_or(&Value::Null);
+            validator
+                .validate(result)
+                .map_err(|e| invalid(format!("resultSchema at {}: {e}", e.instance_path())))?;
+        }
+        daimyo_store::board::set_actor(&mut tx, &actor)
+            .await
+            .map_err(unavailable)?;
         let lease_expired = existing.status == SwarmItemStatus::InProgress
             && existing.lease_expires_at.is_some_and(|exp| exp <= now);
         // When a member moves an unassigned or expired-lease item to `in_progress`
@@ -2349,6 +2385,15 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &tasks::TaskRow, se
         warn!(swarm = %swarm_id, error = %err, "failed to add swarm settled spend");
     }
 
+    let reason = match task.failure_reason {
+        Some(daimyo_types::task::FailureReason::Budget) => "budget_exhausted",
+        Some(daimyo_types::task::FailureReason::Limits) => "max_turns",
+        Some(daimyo_types::task::FailureReason::Start) => "delivery_failed",
+        _ => "abandoned",
+    };
+    if let Err(e) = daimyo_store::board::end_turn(&mut tx, task_id.as_str(), reason).await {
+        warn!(error=%e,"board turn settlement failed");
+    }
     // External member auto-post to `replyTo` (default `"owner"`).
     if swarm.state == SwarmState::Open
         && task.state == TaskState::Succeeded
@@ -3123,6 +3168,10 @@ fn item_view_of(row: &swarms::SwarmItemRow) -> Result<SwarmItemView, Problem> {
         .map(|s| parse::<SwarmItemId>("swarm item", s))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(SwarmItemView {
+        input: row.input.clone(),
+        result_schema: row.result_schema.clone(),
+        failure: row.failure.clone(),
+        completion: row.completion.clone(),
         id: parse("swarm item", &row.id)?,
         swarm_id: parse("swarm", &row.swarm_id)?,
         title: row.title.clone(),
@@ -3326,4 +3375,30 @@ mod tests {
         // Valid DAG edge D -> A
         assert!(validate_blockers("D", &["A".into()], &edges).is_ok());
     }
+}
+
+/// Service leases and deliver cooperative item cancellation to hot members.
+pub(crate) async fn sweep_board(deps: &EngineDeps) -> Result<(), Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    daimyo_store::board::sweep(&mut tx)
+        .await
+        .map_err(unavailable)?;
+    for (item, id, alias, owner, org) in daimyo_store::board::steers(&mut tx)
+        .await
+        .map_err(unavailable)?
+    {
+        let swarm = SwarmId::new(id).map_err(unavailable)?;
+        if let Some(row) = swarms::find_member_by_alias(&mut tx, &swarm, &alias)
+            .await
+            .map_err(unavailable)?
+            && row.state == SessionState::Hot
+        {
+            let principal = Principal::Service {
+                org: org.parse().map_err(unavailable)?,
+                id: owner,
+            };
+            session::admit_steer_for_swarm(deps,&mut tx,&principal,&row,json!({"prompt":format!("Board item {item} canceled. Stop that item and release its resources.")}),&format!("board-cancel-{item}")).await?;
+        }
+    }
+    tx.commit().await.map_err(unavailable)
 }

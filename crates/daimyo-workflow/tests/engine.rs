@@ -4318,3 +4318,60 @@ async fn unmatched_machine_guard_fails_with_its_code() {
         Some("no_matching_transition")
     );
 }
+
+#[tokio::test]
+async fn board_snapshots_share_immutable_outcomes_and_wake_on_settlement() {
+    let w = World::new(&[]).await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let ids: Vec<_> = (0..3).map(|_| ulid::Ulid::generate().to_string()).collect();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    for id in &ids {
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by) VALUES($1,$2,$3,'review','open','owner')").bind(id).bind(&swarm).bind(ORG).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query("UPDATE board_items SET status='done',result='42' WHERE id=$1")
+        .bind(&ids[0])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    w.mirror("review",spec(json!([
+ {"id":"early","board":{"swarm":"input.s","collect":{"items":"input.ids"}}},
+ {"id":"stop","board":{"swarm":"input.s","cancel":{"items":"[input.ids[0],input.ids[1]]","mode":"wait"}}},
+ {"id":"next","await":{"any":[{"board":{"swarm":"input.s","items":"input.ids","mode":"all"}}]}},
+ {"id":"again","board":{"swarm":"input.s","await":{"item":"input.ids[0]"}}},
+ {"id":"missing","board":{"swarm":"input.s","request":{"title":"Review","assignee":"missing","input":"input"}}},
+ {"id":"failure","board":{"swarm":"input.s","await":{"item":"steps.missing.output.id"}}}
+ ]))).await;
+    let run = w.start("review", json!({"s":swarm,"ids":ids})).await;
+    assert_eq!(
+        w.drain(&run, 3).await,
+        WorkflowRunState::Running,
+        "{:?}",
+        w.run_row(&run).await.failure
+    );
+    assert_eq!(
+        step_output(&w.store, &run, "steps.early").await.unwrap()["pendingIds"],
+        json!([ids[1], ids[2]])
+    );
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE board_items SET result='99',status='done' WHERE swarm_id=$1")
+        .bind(&swarm)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert!(w.run_row(&run).await.needs_advance);
+    assert_eq!(w.drain(&run, 5).await, WorkflowRunState::Succeeded);
+    let results = step_output(&w.store, &run, "steps.next").await.unwrap();
+    assert_eq!(results["results"][0]["result"], 42);
+    assert_eq!(results["results"][1]["outcome"], "canceled");
+    assert_eq!(
+        step_output(&w.store, &run, "steps.again").await.unwrap()["result"],
+        42
+    );
+    assert_eq!(
+        step_output(&w.store, &run, "steps.failure").await.unwrap()["failure"]["reason"],
+        "member_unavailable"
+    );
+}

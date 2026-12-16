@@ -404,6 +404,8 @@ fn kind_name(kind: &StepKind) -> &'static str {
         StepKind::Timer(_) => "timer",
         StepKind::Parallel(_) => "parallel",
         StepKind::Map(_) => "map",
+        StepKind::Board(_) => "board",
+        StepKind::Await(_) => "await",
         StepKind::Machine(_) => "machine",
         StepKind::Loop(_) => "loop",
         StepKind::Workflow(_) => "workflow",
@@ -417,6 +419,8 @@ fn kind_name(kind: &StepKind) -> &'static str {
 /// `every_kind` one level shallower (leaf kinds only at depth 0).
 fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
     let mut kinds = vec![
+ serde_json::from_value(serde_json::json!({"board":{"swarm":"input.id","request":{"assignee":"a","title":"t","input":"input","resultSchema":{},"onRunClose":"cancel","maxAttempts":1}}})).unwrap(),
+ serde_json::from_value(serde_json::json!({"await":{"any":[{"board":{"swarm":"input.id","items":"input.items","mode":"any"}}]}})).unwrap(),
         StepKind::Agent(AgentStep {
             memory: Vec::new(),
             agent: "siege".to_owned(),
@@ -563,7 +567,7 @@ fn every_step_kind_survives_structural_pruning_at_every_depth() {
         .iter()
         .map(|step| kind_name(&step.kind))
         .collect();
-    assert_eq!(kinds.len(), 12, "every step kind is covered: {kinds:?}");
+    assert_eq!(kinds.len(), 14, "every step kind is covered: {kinds:?}");
     spec.validate().expect("the covering workflow is valid");
 
     let crd = serde_json::to_value(Workflow::crd()).expect("CRD serializes");

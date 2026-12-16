@@ -818,6 +818,8 @@ pub fn step_type_name(kind: &StepKind) -> &'static str {
         StepKind::Timer(_) => "timer",
         StepKind::Parallel(_) => "parallel",
         StepKind::Map(_) => "map",
+        StepKind::Board(_) => "board",
+        StepKind::Await(_) => "await",
         StepKind::Machine(_) => "machine",
         StepKind::Loop(_) => "loop",
         StepKind::Workflow(_) => "workflow",

@@ -858,6 +858,36 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
         .unwrap_err();
     assert_eq!(stale_err.kind, ProblemKind::Conflict);
 
+    // Invalid completion must leave the CAS version available for correction.
+    let mut c = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE board_items SET result_schema=$2 WHERE id=$1")
+        .bind(item_a.id.as_str())
+        .bind(json!({"type":"object","required":["endpoints"]}))
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    drop(c);
+    let invalid_verdict = swarms
+        .patch_item(
+            &h.owner(),
+            &created.id,
+            &item_a.id,
+            &PatchSwarmItemReq {
+                version: item_a.version,
+                title: None,
+                description: None,
+                status: Some(SwarmItemStatus::Done),
+                assignee: None,
+                lease_ttl: None,
+                blocked_by: None,
+                wake_on_unblock: None,
+                result: Some(Some(json!({}))),
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(invalid_verdict.detail.unwrap().contains("resultSchema"));
     // Completing item A unblocks item B and wakes verifier!
     let done_a = swarms
         .patch_item(
@@ -2354,4 +2384,69 @@ async fn legacy_org_scoped_swarm_and_message_idempotency_and_null_digest_lookup(
         .await
         .expect("legacy swarm-message replay succeeds");
     assert_eq!(replayed_msg.seq, posted.seq);
+}
+
+#[tokio::test]
+async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+
+    let created = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(5.0),
+                member_turn_budget_usd: Some(1.0),
+                max_hops: Some(6),
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![
+                    h.member("recon", None, false),
+                    h.member("auth", None, false),
+                ],
+                idempotency_key: "k-leases".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let id = daimyo_types::ids::SwarmItemId::generate();
+    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,max_attempts,lease_expires_at) VALUES($1,$2,$3,'Review','in_progress','recon','owner',2,now())")
+ .bind(id.as_str()).bind(created.id.as_str()).bind(h.org.as_str()).execute(&mut *tx).await.unwrap();
+    daimyo_store::board::sweep(&mut tx).await.unwrap();
+    let row = daimyo_store::swarms::get_item(&mut tx, &created.id, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, SwarmItemStatus::Open);
+    assert!(row.lease_expires_at.is_none());
+    let wakes:i64=sqlx::query_scalar("SELECT count(*) FROM session_job_deliveries d JOIN session_jobs j ON j.id=d.job_id WHERE j.result->>'itemId'=$1 AND d.state='pending'").bind(id.as_str()).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(wakes, 1);
+    sqlx::query("UPDATE board_items SET status='in_progress',lease_expires_at=now() WHERE id=$1")
+        .bind(id.as_str())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    daimyo_store::board::sweep(&mut tx).await.unwrap();
+    daimyo_store::board::cancel(&mut tx, &[id.to_string()], "late")
+        .await
+        .unwrap();
+    let row = daimyo_store::swarms::get_item(&mut tx, &created.id, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, SwarmItemStatus::Failed);
+    assert_eq!(
+        row.completion.unwrap()["failure"]["reason"],
+        "lease_expired"
+    );
 }

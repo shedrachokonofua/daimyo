@@ -4137,6 +4137,8 @@ fn step_schema(generator: &mut schemars::SchemaGenerator, depth: usize) -> schem
                     "steps": described(steps.clone(), "The sub-graph run for each element."),
                 },
             },
+            "board":{"type":"object","x-kubernetes-preserve-unknown-fields":true},
+            "await":{"type":"object","x-kubernetes-preserve-unknown-fields":true},
             "machine":{"type":"object","x-kubernetes-preserve-unknown-fields":true},
             "loop": {
                 "type": "object",
@@ -4241,6 +4243,111 @@ pub struct StepBackoff {
     pub max: Duration,
 }
 
+/// A typed request to a swarm member.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardRequest {
+    /// Member alias.
+    pub assignee: String,
+    /// Short task title.
+    pub title: String,
+    /// CEL request data.
+    pub input: Option<String>,
+    /// JSON Schema for the verdict.
+    pub result_schema: Option<Value>,
+    /// Maximum number of attempts.
+    pub max_attempts: Option<i32>,
+    /// Chain cleanup policy.
+    pub on_run_close: Option<ClosePolicy>,
+}
+/// Cleanup of outstanding work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClosePolicy {
+    /// Leave the request running.
+    #[default]
+    Abandon,
+    /// Cancel with the owning chain.
+    Cancel,
+}
+/// Board source or operation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoardStep {
+    /// Swarm ID expression.
+    pub swarm: String,
+    /// Operation on that swarm.
+    #[serde(flatten)]
+    pub operation: BoardOperation,
+}
+/// Board operations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BoardOperation {
+    /// Start work.
+    Request(BoardRequest),
+    /// Non-blocking read.
+    Collect(BoardSelection),
+    /// Cooperative cancellation.
+    Cancel(BoardSelection),
+    /// Wait for selected results.
+    Await(BoardSelection),
+}
+/// A single item or a snapshot of a list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoardSelection {
+    /// CEL item ID.
+    pub item: Option<String>,
+    /// CEL list of IDs.
+    pub items: Option<String>,
+    /// any/all for waits, try/wait for cancellations.
+    pub mode: Option<String>,
+    /// Optional cancellation reason.
+    pub reason: Option<String>,
+}
+/// Ordered race of persistent sources.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AwaitStep {
+    /// First ready source wins.
+    pub any: Vec<AwaitSource>,
+}
+/// One wait candidate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AwaitSource {
+    /// Board selection.
+    Board {
+        /// CEL swarm ID.
+        swarm: String,
+        /// Selected items.
+        #[serde(flatten)]
+        selection: BoardSelection,
+    },
+}
+
+impl BoardSelection {
+    fn validate(&self, cancel: bool) -> Result<(), String> {
+        if self.item.is_some() == self.items.is_some() {
+            return Err("expected item or items".into());
+        }
+        if let Some(mode) = self.mode.as_deref()
+            && !(if cancel {
+                ["try", "wait"]
+            } else {
+                ["any", "all"]
+            })
+            .contains(&mode)
+        {
+            return Err(format!("invalid board mode {mode}"));
+        }
+        Ok(())
+    }
+    fn cel<'a>(&'a self, path: &str, out: &mut Vec<(String, &'a str)>) {
+        if let Some(v) = self.item.as_ref().or(self.items.as_ref()) {
+            out.push((format!("{path}.items"), v));
+        }
+    }
+}
+
 /// A state graph with a bounded number of transitions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -4309,6 +4416,10 @@ pub enum StepKind {
     Loop(LoopStep),
     /// Run a bounded state graph.
     Machine(MachineStep),
+    /// Operate on a shared swarm board.
+    Board(BoardStep),
+    /// Wait for the first ready source.
+    Await(AwaitStep),
     /// Start another workflow and wait for it.
     Workflow(WorkflowCallStep),
     /// Execute a deterministic 0-LLM HTTP or MCP call using a workflow grant.
@@ -4382,6 +4493,29 @@ impl StepKind {
             Self::Map(step) => {
                 out.push((format!("{path}.map.items"), step.items.as_str()));
                 collect_steps(&format!("{path}.map.steps"), &step.steps, out);
+            }
+            Self::Board(b) => {
+                out.push((format!("{path}.board.swarm"), &b.swarm));
+                match &b.operation {
+                    BoardOperation::Request(r) => {
+                        if let Some(v) = &r.input {
+                            out.push((format!("{path}.board.request.input"), v));
+                        }
+                    }
+                    BoardOperation::Cancel(s)
+                    | BoardOperation::Collect(s)
+                    | BoardOperation::Await(s) => s.cel(path, out),
+                }
+            }
+            Self::Await(a) => {
+                for src in &a.any {
+                    match src {
+                        AwaitSource::Board { swarm, selection } => {
+                            out.push((format!("{path}.await.board.swarm"), swarm));
+                            selection.cel(path, out);
+                        }
+                    }
+                }
             }
             Self::Machine(m) => {
                 if !m.states.contains_key(&m.initial) {
@@ -4494,6 +4628,29 @@ fn validate_kind(
                 return Err(format!("{path}.map has no steps"));
             }
             validate_siblings(&format!("{path}.map.steps"), &step.steps, grants)
+        }
+        StepKind::Board(b) => match &b.operation {
+            BoardOperation::Request(r)
+                if r.title.is_empty()
+                    || r.assignee.is_empty()
+                    || r.max_attempts.unwrap_or(1) < 1 =>
+            {
+                Err(format!("{path}: invalid board request"))
+            }
+            BoardOperation::Request(_) => Ok(()),
+            BoardOperation::Cancel(s) => s.validate(true),
+            BoardOperation::Collect(s) | BoardOperation::Await(s) => s.validate(false),
+        },
+        StepKind::Await(a) => {
+            if a.any.is_empty() {
+                return Err(format!("{path}.await.any must not be empty"));
+            }
+            for src in &a.any {
+                match src {
+                    AwaitSource::Board { selection, .. } => selection.validate(false)?,
+                }
+            }
+            Ok(())
         }
         StepKind::Machine(m) => {
             if m.max_transitions == 0 || m.states.is_empty() || m.initial.is_empty() {

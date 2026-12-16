@@ -1653,6 +1653,20 @@ async fn reconcile(
             continue;
         };
         match &step.kind {
+            StepKind::Board(_) | StepKind::Await(_) => {
+                match crate::wait::check(conn, row.input.as_ref().unwrap_or(&Value::Null)).await {
+                    Ok(Some(output)) => {
+                        complete_step(conn, run, row, &output).await?;
+                        changed = true;
+                    }
+                    Ok(None) => {}
+                    Err(StartError::Step(error)) => {
+                        fail_step(conn, run, row, &error).await?;
+                        changed = true;
+                    }
+                    Err(StartError::Unavailable(e)) => return Err(e),
+                }
+            }
             StepKind::Agent(_) => {
                 if let Some(task_id) = &row.task_id {
                     let id = task_id.parse().map_err(into_problem)?;
@@ -1975,7 +1989,7 @@ async fn cancel_runs(
 }
 
 /// Why a step could not start.
-enum StartError {
+pub(crate) enum StartError {
     /// The step itself cannot start: its CEL did not evaluate, or task
     /// admission refused it. The step attempt fails with this message, so
     /// retry, `onFailure` or the run's failure apply (§11.1).
@@ -2358,6 +2372,22 @@ async fn start_step(
             // The row records the item list the next advance starts elements
             // from; it stays running until every element settles
             // (`graph::settled_containers`).
+        }
+        StepKind::Board(_) | StepKind::Await(_) => {
+            let snapshot = crate::wait::start(conn, run, &scope, &step.kind).await?;
+            insert_step(
+                conn,
+                run,
+                path,
+                &step.id,
+                graph::step_type_name(&step.kind),
+                attempt,
+                Some(snapshot),
+                None,
+                None,
+                None,
+            )
+            .await?;
         }
         StepKind::Machine(m) => {
             let visit = graph::initial_visit(m, &scope).map_err(StartError::Step)?;
@@ -2945,6 +2975,9 @@ async fn finish_one(
     {
         return Ok(Vec::new());
     }
+    daimyo_store::board::close(conn, &run.id)
+        .await
+        .map_err(into_problem)?;
     workflow_trigger_keys::release_trigger_key_for_run(conn, &run.id)
         .await
         .map_err(into_problem)?;

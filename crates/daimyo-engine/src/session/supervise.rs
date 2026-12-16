@@ -413,6 +413,9 @@ impl SessionEngine {
 
     /// Closes open runtime swarms whose TTL deadline has passed (SPEC-0005).
     async fn sweep_expired_swarms(&self) {
+        if let Err(err) = crate::swarm::sweep_board(&self.deps).await {
+            warn!(?err, "board lease sweep failed");
+        }
         let expired = match self.deps.store.engine_tx().await {
             Ok(mut tx) => {
                 let rows = daimyo_store::swarms::expired_open(&mut tx, Utc::now())

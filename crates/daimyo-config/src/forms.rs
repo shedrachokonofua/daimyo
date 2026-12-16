@@ -107,7 +107,9 @@ async fn resolve_kind_inner(
             resolve_step_list(then, schemas, conditions).await;
             resolve_step_list(r#else, schemas, conditions).await;
         }
-        StepKind::Agent(_)
+        StepKind::Board(_)
+        | StepKind::Await(_)
+        | StepKind::Agent(_)
         | StepKind::WaitEvent(_)
         | StepKind::Timer(_)
         | StepKind::Workflow(_)

@@ -824,6 +824,12 @@ spec:
                       - form
                       - title
                       type: object
+                    await:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    board:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
                     call:
                       description: |-
                         A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
@@ -1024,6 +1030,12 @@ spec:
                             - form
                             - title
                             type: object
+                          await:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          board:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
                           call:
                             description: |-
                               A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
@@ -1597,6 +1609,12 @@ spec:
                                 - form
                                 - title
                                 type: object
+                              await:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              board:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
                               call:
                                 description: |-
                                   A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
@@ -2181,6 +2199,12 @@ spec:
                                 - form
                                 - title
                                 type: object
+                              await:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
+                              board:
+                                type: object
+                                x-kubernetes-preserve-unknown-fields: true
                               call:
                                 description: |-
                                   A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
@@ -2746,6 +2770,12 @@ spec:
                           - form
                           - title
                           type: object
+                        await:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        board:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
                         call:
                           description: |-
                             A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
@@ -3311,6 +3341,12 @@ spec:
                                   - form
                                   - title
                                   type: object
+                                await:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
+                                board:
+                                  type: object
+                                  x-kubernetes-preserve-unknown-fields: true
                                 call:
                                   description: |-
                                     A deterministic 0-LLM `call` step executing an HTTP or MCP request directly
@@ -4104,6 +4140,12 @@ spec:
                             - form
                             - title
                             type: object
+                          await:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          board:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
                           call:
                             description: |-
                               A deterministic 0-LLM `call` step executing an HTTP or MCP request directly

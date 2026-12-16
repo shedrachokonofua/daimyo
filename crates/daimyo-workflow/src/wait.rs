@@ -1,0 +1,204 @@
+//! Resolve selectors once at start. Reconciliation only consults persisted snapshots.
+use crate::{engine::StartError, error::into_problem, graph};
+use StartError::Step;
+use daimyo_expr::Scope;
+use daimyo_store::{board, swarms, workflow_runs::WorkflowRunRow};
+use daimyo_types::{
+    crd::{AwaitSource, BoardOperation, BoardSelection, StepKind},
+    ids::{SwarmId, SwarmItemId},
+    swarm::SwarmState,
+};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+
+pub(crate) fn ids(
+    scope: &Scope,
+    one: &Option<String>,
+    many: &Option<String>,
+) -> Result<Vec<String>, String> {
+    let mut values = match (one, many) {
+        (Some(expr), None) => vec![graph::eval_string(expr, scope, "item")?],
+        (None, Some(expr)) => serde_json::from_value(graph::eval_input(expr, scope, "items")?)
+            .map_err(|e| format!("expected ID list: {e}"))?,
+        _ => return Err("expected one ID or a list".into()),
+    };
+    let mut seen = std::collections::HashSet::new();
+    values.retain(|v| seen.insert(v.clone()));
+    Ok(values)
+}
+
+async fn swarm(
+    c: &mut PgConnection,
+    run: &WorkflowRunRow,
+    scope: &Scope,
+    expr: &str,
+) -> Result<SwarmId, StartError> {
+    let id = SwarmId::new(graph::eval_string(expr, scope, "board.swarm").map_err(Step)?)
+        .map_err(|e| Step(e.to_string()))?;
+    let row = swarms::get(c, &id)
+        .await
+        .map_err(into_problem)?
+        .filter(|s| s.org_id == run.org_id && s.project == run.project && s.owner == run.principal)
+        .ok_or_else(|| Step("board unavailable".into()))?;
+    if row.state != SwarmState::Open {
+        return Err(Step("swarm closed".into()));
+    }
+    Ok(id)
+}
+
+async fn selection(
+    c: &mut PgConnection,
+    scope: &Scope,
+    swarm: &SwarmId,
+    s: &BoardSelection,
+) -> Result<Value, StartError> {
+    let items = ids(scope, &s.item, &s.items).map_err(Step)?;
+    for item in &items {
+        let id = SwarmItemId::new(item.clone()).map_err(|e| Step(e.to_string()))?;
+        swarms::get_item(c, swarm, &id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| Step(format!("unknown board item {item}")))?;
+    }
+    Ok(json!({"kind":"board","swarm":swarm,"ids":items,"single":s.item.is_some(),"mode":s.mode}))
+}
+
+pub(crate) async fn start(
+    c: &mut PgConnection,
+    run: &WorkflowRunRow,
+    scope: &Scope,
+    kind: &StepKind,
+) -> Result<Value, StartError> {
+    let mut sources = vec![];
+    match kind {
+        StepKind::Board(b) => {
+            let swarm = swarm(c, run, scope, &b.swarm).await?;
+            match &b.operation {
+                BoardOperation::Request(r) => {
+                    if let Some(schema) = &r.result_schema {
+                        jsonschema::validator_for(schema).map_err(|e| Step(e.to_string()))?;
+                    }
+                    let input = r
+                        .input
+                        .as_ref()
+                        .map(|v| graph::eval_input(v, scope, "board.request.input"))
+                        .transpose()
+                        .map_err(Step)?;
+                    let id = SwarmItemId::generate();
+                    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,input,result_schema,max_attempts,owner_run_id,close_policy) VALUES($1,$2,$3,$4,'open',$5,'owner',$6,$7,$8,$9,$10)")
+ .bind(id.as_str()).bind(swarm.as_str()).bind(&run.org_id).bind(&r.title).bind(&r.assignee).bind(input).bind(&r.result_schema).bind(r.max_attempts.unwrap_or(1)).bind(&run.id).bind(json!(r.on_run_close).as_str().unwrap_or("abandon")).execute(&mut *c).await.map_err(into_problem)?;
+                    board::wake(c, id.as_str()).await.map_err(into_problem)?;
+                    return Ok(json!({"immediate":{"id":id,"swarm":swarm}}));
+                }
+                BoardOperation::Await(s)
+                | BoardOperation::Collect(s)
+                | BoardOperation::Cancel(s) => {
+                    let mut snap = selection(c, scope, &swarm, s).await?;
+                    if matches!(b.operation, BoardOperation::Cancel(_)) {
+                        let items: Vec<String> =
+                            serde_json::from_value(snap["ids"].clone()).map_err(into_problem)?;
+                        board::cancel(c, &items, s.reason.as_deref().unwrap_or("canceled"))
+                            .await
+                            .map_err(into_problem)?;
+                    }
+                    snap["collect"] = json!(matches!(b.operation, BoardOperation::Collect(_)));
+                    sources.push(snap);
+                }
+            }
+        }
+        StepKind::Await(a) => {
+            for src in &a.any {
+                match src {
+                    AwaitSource::Board {
+                        swarm: expr,
+                        selection: s,
+                    } => {
+                        let id = swarm(c, run, scope, expr).await?;
+                        sources.push(selection(c, scope, &id, s).await?);
+                    }
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(json!({"any":sources}))
+}
+
+fn aggregate(src: &Value, results: Vec<Value>, pending: Vec<String>) -> Option<Value> {
+    let ready = src["collect"] == true
+        || if src["mode"] == "any" {
+            !results.is_empty()
+        } else {
+            pending.is_empty()
+        };
+    if !ready {
+        return None;
+    }
+    if src["single"] == true
+        && let Some(mut result) = results.first().cloned()
+    {
+        result["kind"] = src["kind"].clone();
+        return Some(result);
+    }
+    Some(json!({"kind":src["kind"],"results":results,"pendingIds":pending}))
+}
+
+pub(crate) async fn check(
+    c: &mut PgConnection,
+    input: &Value,
+) -> Result<Option<Value>, StartError> {
+    if let Some(output) = input.get("immediate") {
+        return Ok(Some(output.clone()));
+    }
+    for src in input["any"]
+        .as_array()
+        .ok_or_else(|| Step("missing sources".into()))?
+    {
+        let mut results = vec![];
+        let mut pending = vec![];
+        for id in src["ids"]
+            .as_array()
+            .ok_or_else(|| Step("missing ids".into()))?
+        {
+            let id = id.as_str().ok_or_else(|| Step("invalid id".into()))?;
+            let completion = sqlx::query_scalar::<_, Option<Value>>(
+                "SELECT completion FROM board_items WHERE id=$1 AND swarm_id=$2",
+            )
+            .bind(id)
+            .bind(src["swarm"].as_str())
+            .fetch_one(&mut *c)
+            .await
+            .map_err(into_problem)?;
+            if let Some(result) = completion {
+                results.push(result);
+            } else {
+                pending.push(id.to_owned());
+            }
+        }
+        if let Some(result) = aggregate(src, results, pending) {
+            return Ok(Some(result));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn empty_and_partial_sets() {
+        for mode in ["any", "all"] {
+            let src = json!({"kind":"board","mode":mode});
+            assert_eq!(aggregate(&src, vec![], vec![]).is_some(), mode == "all");
+            let result = aggregate(
+                &src,
+                vec![json!({"id":"a","outcome":"failed"})],
+                vec!["b".into()],
+            );
+            assert_eq!(result.is_some(), mode == "any");
+            if let Some(r) = result {
+                assert_eq!(r["pendingIds"], json!(["b"]));
+            }
+        }
+    }
+}
