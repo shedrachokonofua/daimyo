@@ -31,6 +31,7 @@ daimyo-supervise = { path = "crates/daimyo-supervise", version = "0.1.0" }
 daimyo-identity = { path = "crates/daimyo-identity", version = "0.1.0" }
 daimyo-authz = { path = "crates/daimyo-authz", version = "0.1.0" }
 daimyo-expr = { path = "crates/daimyo-expr", version = "0.1.0" }
+daimyo-machine = { path = "crates/daimyo-machine", version = "0.1.0" }
 daimyo-cron = { path = "crates/daimyo-cron", version = "0.1.0" }
 daimyo-config = { path = "crates/daimyo-config", version = "0.1.0" }
 daimyo-engine = { path = "crates/daimyo-engine", version = "0.1.0" }

@@ -1,0 +1,1302 @@
+//! Zero-LLM machine evaluation (roadmap #2, #4, #5, #8).
+//!
+//! [`evaluate`] takes a machine definition, the instance's snapshot and its
+//! pending inbox, and returns one [`Decision`]: which items were consumed,
+//! superseded, rejected or dead-lettered, the new snapshot, the effects the
+//! host must apply, and a bounded trace of every match and rejection. It
+//! performs no I/O; the host commits the decision atomically (#6) and loops
+//! while it makes progress.
+
+use std::cmp::Ordering;
+
+use chrono::{DateTime, Utc};
+use daimyo_expr::{Expr, Scope};
+use daimyo_types::crd::AgentTrust;
+use daimyo_types::machine::{
+    Action, AuthorKind, BusyMode, Capabilities, ConsumeMode, ContextPolicy, EventKind, EventMatch,
+    Handler, MachineDef, MessagePolicy, SenderMatch, StateDef,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+
+use crate::caps;
+
+/// Trace entries kept per decision; the rest are counted, not stored.
+pub const TRACE_LIMIT: usize = 64;
+
+/// The persisted state of one instance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    /// The active state.
+    pub state: String,
+    /// Typed machine data.
+    pub data: Value,
+    /// The instance's creation input.
+    pub input: Value,
+    /// Entries into any state so far (a state visit's identity).
+    pub visit: u64,
+    /// Committed transitions.
+    pub transitions: u64,
+    /// Whether the host has a turn in flight.
+    pub turn_in_flight: bool,
+    /// A context policy the next turn must apply (set on entering a state
+    /// whose policy is not `carry`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_context: Option<ContextPolicy>,
+    /// The instance reached a terminal state (or failed).
+    pub completed: bool,
+    /// Why it failed, when it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+/// One inbox item with its verified provenance (#5, D9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItem {
+    /// Item id.
+    pub id: String,
+    /// Inbox order.
+    pub seq: i64,
+    /// What kind of wake this is.
+    pub kind: EventKind,
+    /// Its name (signal name, alarm name, board item status, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Its payload.
+    pub payload: Value,
+    /// Who caused it, as the host authenticated it.
+    pub author_kind: AuthorKind,
+    /// The sender's trust.
+    pub trust: AgentTrust,
+    /// The sender's id or alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+    /// Causal hops since a non-machine origin.
+    pub hop: u32,
+    /// When it arrived.
+    pub at: DateTime<Utc>,
+}
+
+impl InboxItem {
+    /// The item as CEL sees it (`event`).
+    pub fn as_event(&self) -> Value {
+        json!({
+            "id": self.id, "seq": self.seq, "kind": self.kind.as_str(), "name": self.name,
+            "payload": self.payload, "authorKind": self.author_kind.as_str(),
+            "trust": self.trust, "sender": self.sender, "hop": self.hop, "at": self.at,
+        })
+    }
+}
+
+/// What happened to an inbox item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Settlement {
+    /// A handler (or the message policy) took it.
+    Consumed,
+    /// A newer or greater item replaced it, or a cutoff retired it.
+    Superseded,
+    /// It could not be evaluated (filter error, hop cap, invalid data).
+    DeadLetter,
+    /// The state refused it.
+    Rejected,
+    /// Nothing in this state wanted it and it does not wait.
+    Ignored,
+}
+
+impl Settlement {
+    /// The stored spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Consumed => "consumed",
+            Self::Superseded => "superseded",
+            Self::DeadLetter => "dead_letter",
+            Self::Rejected => "rejected",
+            Self::Ignored => "ignored",
+        }
+    }
+}
+
+/// One settled inbox item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settled {
+    /// The item.
+    pub id: String,
+    /// What happened.
+    pub status: Settlement,
+    /// Why, for anything but a plain consume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// How a turn request arrives while a turn may be running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Arrival {
+    /// Start now, or queue behind the running turn.
+    Queue,
+    /// Deliver into the running turn.
+    Steer,
+    /// Cancel the running turn and run this next.
+    Interrupt,
+}
+
+/// A resolved effect for the host to apply, in order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "effect")]
+pub enum Effect {
+    /// Run a turn.
+    RunTurn {
+        /// Operation; `None` keeps the session's.
+        operation: Option<String>,
+        /// Turn input.
+        input: Value,
+        /// Model override.
+        model: Option<String>,
+        /// Reasoning-effort override.
+        reasoning_effort: Option<String>,
+        /// Queue, steer or interrupt.
+        arrival: Arrival,
+        /// Context to apply before the turn.
+        context: ContextPolicy,
+        /// The capabilities the turn runs with.
+        capabilities: Capabilities,
+    },
+    /// Deliver into the running turn.
+    Steer {
+        /// Input.
+        input: Value,
+    },
+    /// Cancel the running turn and run this next.
+    Interrupt {
+        /// Input.
+        input: Value,
+    },
+    /// Send a typed signal.
+    Signal {
+        /// Target.
+        to: String,
+        /// Name.
+        name: String,
+        /// Input.
+        input: Value,
+        /// The causal hop the delivered item carries.
+        hop: u32,
+    },
+    /// Publish an observer event.
+    Emit {
+        /// Name.
+        name: String,
+        /// Input.
+        input: Value,
+    },
+    /// Schedule (or replace) a named alarm.
+    Alarm {
+        /// Name.
+        name: String,
+        /// When.
+        at: DateTime<Utc>,
+    },
+    /// Cancel a named alarm.
+    CancelAlarm {
+        /// Name.
+        name: String,
+    },
+    /// Settle a board item.
+    SettleBoard {
+        /// Item id.
+        item: String,
+        /// `done` or `failed`.
+        outcome: String,
+        /// Result.
+        result: Value,
+    },
+    /// Request a board item.
+    RequestBoard {
+        /// Title.
+        title: String,
+        /// Assignee alias or role.
+        assignee: Option<String>,
+        /// Input.
+        input: Value,
+        /// Data key receiving the id.
+        bind: Option<String>,
+    },
+    /// Acquire a lease.
+    AcquireLease {
+        /// Local name.
+        name: String,
+        /// Resource key.
+        resource: String,
+        /// `exclusive`, `shared` or `capacity`.
+        mode: String,
+        /// Capacity for `capacity`.
+        capacity: Option<u32>,
+        /// Scope kind.
+        scope: String,
+        /// `turn`, `state` or `run`.
+        release_on: String,
+        /// TTL in seconds.
+        ttl_secs: Option<u64>,
+    },
+    /// Release a lease.
+    ReleaseLease {
+        /// Local name.
+        name: String,
+    },
+    /// Recruit a member.
+    Recruit {
+        /// Role.
+        role: String,
+        /// Alias.
+        alias: Option<String>,
+    },
+    /// Retire a member.
+    Retire {
+        /// Alias.
+        name: String,
+    },
+    /// Write to an attached store.
+    StoreWrite {
+        /// Store.
+        store: String,
+        /// Collection.
+        collection: String,
+        /// Key.
+        key: String,
+        /// Value.
+        value: Value,
+        /// `put`, `patch` or `delete`.
+        op: String,
+    },
+    /// The instance left a state visit: release state-bound leases and
+    /// cancel its timeout.
+    ExitState {
+        /// State.
+        state: String,
+        /// Visit.
+        visit: u64,
+    },
+    /// The instance entered a state visit.
+    EnterState {
+        /// State.
+        state: String,
+        /// Visit.
+        visit: u64,
+        /// Effective capabilities in the new state.
+        capabilities: Capabilities,
+        /// When its timeout fires, if it has one.
+        timeout_at: Option<DateTime<Utc>>,
+    },
+    /// The instance completed in a terminal state.
+    Completed {
+        /// The terminal state.
+        state: String,
+    },
+    /// The instance failed.
+    Failed {
+        /// Why.
+        reason: String,
+    },
+}
+
+/// One entry of the bounded evaluation trace (#5, #10).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TraceEntry {
+    /// The item considered.
+    pub item: String,
+    /// The handler index, when one was involved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<usize>,
+    /// `matched`, `won`, `kind`, `name`, `from`, `filter`, `when`, `cutoff`,
+    /// `hop`, `policy`, `error` ...
+    pub outcome: String,
+    /// Detail.
+    pub detail: String,
+}
+
+/// The result of one evaluation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Decision {
+    /// The snapshot to commit.
+    pub snapshot: Snapshot,
+    /// Settled inbox items.
+    pub settled: Vec<Settled>,
+    /// Effects to apply, in order.
+    pub effects: Vec<Effect>,
+    /// `(from, to)` when a transition was committed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<(String, String)>,
+    /// The winning handler, when one won.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler: Option<usize>,
+    /// Bounded trace.
+    pub trace: Vec<TraceEntry>,
+    /// Trace entries dropped past [`TRACE_LIMIT`].
+    pub trace_dropped: usize,
+}
+
+impl Decision {
+    /// Whether committing this decision changes anything: the host loops
+    /// while this holds.
+    pub fn progressed(&self) -> bool {
+        !self.settled.is_empty() || !self.effects.is_empty() || self.transition.is_some()
+    }
+
+    fn trace(
+        &mut self,
+        item: &str,
+        handler: Option<usize>,
+        outcome: &str,
+        detail: impl Into<String>,
+    ) {
+        if self.trace.len() < TRACE_LIMIT {
+            self.trace.push(TraceEntry {
+                item: item.to_owned(),
+                handler,
+                outcome: outcome.to_owned(),
+                detail: detail.into(),
+            });
+        } else {
+            self.trace_dropped += 1;
+        }
+    }
+
+    fn settle(&mut self, id: &str, status: Settlement, reason: Option<String>) {
+        if !self.settled.iter().any(|s| s.id == id) {
+            self.settled.push(Settled {
+                id: id.to_owned(),
+                status,
+                reason,
+            });
+        }
+    }
+}
+
+/// Inputs from the host that are not part of the definition.
+#[derive(Clone, Debug, Default)]
+pub struct HostContext {
+    /// The evaluation instant (simulated in tests).
+    pub now: DateTime<Utc>,
+    /// The host's own capability ceiling (the session's effective grants,
+    /// tools and operations).
+    pub ceiling: Capabilities,
+}
+
+/// The effective capabilities of `state` under the host ceiling.
+pub fn state_capabilities(
+    def: &MachineDef,
+    state: &StateDef,
+    host: &HostContext,
+) -> Result<Capabilities, String> {
+    let machine = caps::narrow(&host.ceiling, &def.capabilities.clone().unwrap_or_default())?;
+    caps::narrow(&machine, &state.capabilities.clone().unwrap_or_default())
+}
+
+/// Evaluates `source` as CEL when it starts with `=`, else as a literal.
+fn text(source: &str, scope: &Scope, role: &str) -> Result<String, String> {
+    match source.strip_prefix('=') {
+        Some(expr) => match eval(expr, scope, role)? {
+            Value::String(s) => Ok(s),
+            other => Ok(other.to_string()),
+        },
+        None => Ok(source.to_owned()),
+    }
+}
+
+fn eval(source: &str, scope: &Scope, role: &str) -> Result<Value, String> {
+    Expr::compile(source)
+        .map_err(|e| e.to_string())?
+        .eval(scope, role)
+        .map_err(|e| e.to_string())
+}
+
+fn eval_bool(source: &str, scope: &Scope, role: &str) -> Result<bool, String> {
+    Expr::compile(source)
+        .map_err(|e| e.to_string())?
+        .eval_bool(scope, role)
+        .map_err(|e| e.to_string())
+}
+
+/// The CEL scope of a snapshot.
+pub fn scope_of(def: &MachineDef, snap: &Snapshot) -> Scope {
+    let mut scope = Scope::new()
+        .with_input(snap.input.clone())
+        .with_state(json!({"name": snap.state, "visit": snap.visit}))
+        .with_machine(json!({
+            "transitions": snap.transitions,
+            "maxTransitions": def.max_transitions,
+            "turnInFlight": snap.turn_in_flight,
+        }));
+    scope.add("data", snap.data.clone());
+    scope
+}
+
+/// Sets `data.<path>` (dotted) to `value`, creating objects on the way.
+pub fn assign_path(data: &mut Value, path: &str, value: Value) -> Result<(), String> {
+    let mut cursor = data;
+    let parts: Vec<&str> = path.split('.').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            return Err(format!("empty segment in assign path `{path}`"));
+        }
+        if !cursor.is_object() {
+            if cursor.is_null() {
+                *cursor = Value::Object(Map::new());
+            } else {
+                return Err(format!("`{path}` crosses a non-object value"));
+            }
+        }
+        let map = cursor.as_object_mut().expect("object");
+        if i + 1 == parts.len() {
+            map.insert((*part).to_owned(), value);
+            return Ok(());
+        }
+        cursor = map.entry((*part).to_owned()).or_insert(Value::Null);
+    }
+    Ok(())
+}
+
+/// Validates `data` against the declared schema.
+pub fn check_data(def: &MachineDef, data: &Value) -> Result<(), String> {
+    let Some(schema) = def.data.as_ref().and_then(|d| d.schema.as_ref()) else {
+        return Ok(());
+    };
+    let validator = jsonschema::validator_for(&schema.0).map_err(|e| e.to_string())?;
+    validator
+        .validate(data)
+        .map_err(|e| format!("data{}: {e}", e.instance_path()))
+}
+
+/// Evaluates `data.initial` with `input` bound.
+pub fn initial_data(def: &MachineDef, input: &Value) -> Result<Value, String> {
+    let mut data = Value::Object(Map::new());
+    if let Some(decl) = &def.data {
+        let scope = Scope::new().with_input(input.clone());
+        for (key, expr) in &decl.initial {
+            let value = eval(expr, &scope, "data.initial")?;
+            assign_path(&mut data, key, value)?;
+        }
+    }
+    Ok(data)
+}
+
+/// Starts an instance: evaluates `data.initial`, enters `initial` and
+/// returns its entry effects.
+pub fn start(def: &MachineDef, input: Value, host: &HostContext) -> Result<Decision, String> {
+    let data = initial_data(def, &input)?;
+    check_data(def, &data)?;
+    let state = def
+        .states
+        .get(&def.initial)
+        .ok_or_else(|| format!("unknown initial state `{}`", def.initial))?;
+    let mut decision = Decision {
+        snapshot: Snapshot {
+            state: def.initial.clone(),
+            data,
+            input,
+            visit: 0,
+            transitions: 0,
+            turn_in_flight: false,
+            pending_context: None,
+            completed: false,
+            failure: None,
+        },
+        settled: vec![],
+        effects: vec![],
+        transition: None,
+        handler: None,
+        trace: vec![],
+        trace_dropped: 0,
+    };
+    enter(def, &def.initial, state, &mut decision, host, None)?;
+    Ok(decision)
+}
+
+fn sender_matches(m: &SenderMatch, item: &InboxItem) -> bool {
+    m.author_kind.is_none_or(|k| k == item.author_kind)
+        && m.trust.is_none_or(|t| t == item.trust)
+        && m.sender
+            .as_ref()
+            .is_none_or(|s| item.sender.as_deref() == Some(s.as_str()))
+}
+
+fn name_matches(pattern: &str, name: Option<&str>) -> bool {
+    let Some(name) = name else { return false };
+    caps::covers(pattern, name)
+}
+
+/// Why `item` does not match `m`, or `None` when it does. A filter that
+/// cannot be evaluated is `Err`: the item is dead-lettered (#5).
+fn match_item(m: &EventMatch, item: &InboxItem) -> Result<Option<(String, String)>, String> {
+    if m.kind != item.kind {
+        return Ok(Some((
+            "kind".into(),
+            format!("wants {}, item is {}", m.kind.as_str(), item.kind.as_str()),
+        )));
+    }
+    if let Some(pattern) = &m.name
+        && !name_matches(pattern, item.name.as_deref())
+    {
+        return Ok(Some((
+            "name".into(),
+            format!(
+                "wants `{pattern}`, item is `{}`",
+                item.name.as_deref().unwrap_or("")
+            ),
+        )));
+    }
+    if let Some(from) = &m.from
+        && !sender_matches(from, item)
+    {
+        return Ok(Some((
+            "from".into(),
+            format!(
+                "sender {} {:?} {} does not match",
+                item.author_kind.as_str(),
+                item.trust,
+                item.sender.as_deref().unwrap_or("-")
+            ),
+        )));
+    }
+    if let Some(filter) = &m.filter {
+        let scope = Scope::new().with_event(item.as_event());
+        if !eval_bool(filter, &scope, "event.filter")? {
+            return Ok(Some(("filter".into(), format!("`{filter}` is false"))));
+        }
+    }
+    Ok(None)
+}
+
+fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+        (Value::Number(a), Value::Number(b)) => match (a.as_i64(), b.as_i64()) {
+            (Some(x), Some(y)) => Some(x.cmp(&y)),
+            _ => a.as_f64()?.partial_cmp(&b.as_f64()?),
+        },
+        _ => None,
+    }
+}
+
+/// Evaluates one step of the machine against its pending inbox.
+pub fn evaluate(
+    def: &MachineDef,
+    snap: &Snapshot,
+    pending: &[InboxItem],
+    host: &HostContext,
+) -> Result<Decision, String> {
+    let mut decision = Decision {
+        snapshot: snap.clone(),
+        settled: vec![],
+        effects: vec![],
+        transition: None,
+        handler: None,
+        trace: vec![],
+        trace_dropped: 0,
+    };
+    let mut items: Vec<&InboxItem> = pending.iter().collect();
+    items.sort_by_key(|i| i.seq);
+    if snap.completed {
+        for item in items {
+            decision.settle(
+                &item.id,
+                Settlement::Rejected,
+                Some("machine completed".into()),
+            );
+            decision.trace(&item.id, None, "completed", "the machine has completed");
+        }
+        return Ok(decision);
+    }
+    // Hop caps hold across every wake vector (D9).
+    let cap = def.hop_limit();
+    items.retain(|item| {
+        if item.hop > cap {
+            decision.settle(
+                &item.id,
+                Settlement::DeadLetter,
+                Some(format!("causal hop {} exceeds the cap {cap}", item.hop)),
+            );
+            decision.trace(&item.id, None, "hop", format!("hop {} > {cap}", item.hop));
+            false
+        } else {
+            true
+        }
+    });
+    // A turn end clears the in-flight flag before anything else looks at it.
+    if items.iter().any(|i| i.kind == EventKind::TurnEnded) {
+        decision.snapshot.turn_in_flight = false;
+    }
+    let state = def
+        .states
+        .get(&snap.state)
+        .ok_or_else(|| format!("unknown state `{}`", snap.state))?;
+
+    // A state timeout for this visit transitions; a stale one is dropped.
+    if let Some(item) = items.iter().find(|i| i.kind == EventKind::Timeout) {
+        let current = item.payload["state"] == json!(snap.state)
+            && item.payload["visit"] == json!(snap.visit);
+        match (&state.timeout, current) {
+            (Some(timeout), true) => {
+                decision.settle(&item.id, Settlement::Consumed, None);
+                decision.trace(&item.id, None, "timeout", format!("to {}", timeout.to));
+                let to = timeout.to.clone();
+                transition(def, &mut decision, &to, host, Some(item))?;
+                return Ok(decision);
+            }
+            _ => {
+                decision.settle(&item.id, Settlement::Ignored, Some("stale timeout".into()));
+                decision.trace(&item.id, None, "timeout", "stale visit");
+            }
+        }
+    }
+    let items: Vec<&InboxItem> = items
+        .into_iter()
+        .filter(|i| !decision.settled.iter().any(|s| s.id == i.id))
+        .collect();
+
+    for (index, handler) in state.on.iter().enumerate() {
+        let mut candidates = vec![];
+        for item in &items {
+            if decision.settled.iter().any(|s| s.id == item.id) {
+                continue;
+            }
+            match match_item(&handler.event, item) {
+                Ok(None) => candidates.push(*item),
+                Ok(Some((outcome, detail))) => {
+                    if outcome != "kind" {
+                        decision.trace(&item.id, Some(index), &outcome, detail);
+                    }
+                }
+                Err(error) => {
+                    decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                    decision.trace(&item.id, Some(index), "error", error);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            continue;
+        }
+        let Some(selected) = select(def, snap, handler, index, candidates, &mut decision)? else {
+            continue;
+        };
+        let scope = event_scope(def, &decision.snapshot, handler, &selected);
+        if let Some(guard) = &handler.when {
+            match eval_bool(guard, &scope, "handler.when") {
+                Ok(true) => {}
+                Ok(false) => {
+                    for item in &selected {
+                        decision.trace(
+                            &item.id,
+                            Some(index),
+                            "when",
+                            format!("`{guard}` is false"),
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    for item in &selected {
+                        decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                        decision.trace(&item.id, Some(index), "error", error.clone());
+                    }
+                    continue;
+                }
+            }
+        }
+        match fire(def, &mut decision, handler, index, &selected, scope, host) {
+            Ok(()) => return Ok(decision),
+            Err(error) => {
+                // The win is void: nothing it assigned or emitted is kept.
+                let mut voided = Decision {
+                    snapshot: snap.clone(),
+                    settled: decision
+                        .settled
+                        .iter()
+                        .filter(|s| s.status != Settlement::Consumed)
+                        .cloned()
+                        .collect(),
+                    effects: vec![],
+                    transition: None,
+                    handler: None,
+                    trace: decision.trace.clone(),
+                    trace_dropped: decision.trace_dropped,
+                };
+                voided.snapshot.turn_in_flight = decision.snapshot.turn_in_flight;
+                for item in &selected {
+                    voided.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                    voided.trace(&item.id, Some(index), "error", error.clone());
+                }
+                return Ok(voided);
+            }
+        }
+    }
+
+    // Nothing won: apply the message policy and drop notifications nobody
+    // in this state handles. Signals and external events wait.
+    let leftovers: Vec<&InboxItem> = items
+        .into_iter()
+        .filter(|i| !decision.settled.iter().any(|s| s.id == i.id))
+        .collect();
+    for item in &leftovers {
+        match item.kind {
+            EventKind::Message => match state.messages {
+                MessagePolicy::Run => {
+                    let action = daimyo_types::machine::RunTurnAction::default();
+                    let scope = event_scope(def, &decision.snapshot, &noop_handler(), &[item]);
+                    match run_turn(
+                        def,
+                        &mut decision,
+                        &action,
+                        &scope,
+                        host,
+                        Some(item),
+                        &snap.state,
+                    ) {
+                        Ok(effect) => {
+                            decision.effects.push(effect);
+                            decision.settle(&item.id, Settlement::Consumed, None);
+                            decision.trace(&item.id, None, "policy", "message runs as a turn");
+                        }
+                        Err(error) => {
+                            decision.settle(&item.id, Settlement::Rejected, Some(error.clone()));
+                            decision.trace(&item.id, None, "policy", error);
+                        }
+                    }
+                    // One message turn per evaluation keeps arrivals ordered.
+                    return Ok(decision);
+                }
+                MessagePolicy::Reject => {
+                    let reason = format!("state `{}` rejects messages", snap.state);
+                    decision.settle(&item.id, Settlement::Rejected, Some(reason.clone()));
+                    decision.trace(&item.id, None, "policy", reason);
+                }
+                MessagePolicy::Defer => {
+                    decision.trace(&item.id, None, "policy", "deferred until a later state");
+                }
+            },
+            EventKind::Signal | EventKind::External => {
+                decision.trace(&item.id, None, "pending", "no handler in this state; waits");
+            }
+            _ => {
+                decision.settle(&item.id, Settlement::Ignored, Some("no handler".into()));
+                decision.trace(&item.id, None, "ignored", "no handler in this state");
+            }
+        }
+    }
+    Ok(decision)
+}
+
+fn noop_handler() -> Handler {
+    Handler {
+        event: EventMatch {
+            kind: EventKind::Message,
+            name: None,
+            from: None,
+            filter: None,
+        },
+        consume: ConsumeMode::One,
+        order_by: None,
+        supersede_through: None,
+        when: None,
+        assign: Default::default(),
+        actions: vec![],
+        to: None,
+    }
+}
+
+/// Applies supersession and the consume mode. Returns the selected items.
+fn select<'a>(
+    def: &MachineDef,
+    snap: &Snapshot,
+    handler: &Handler,
+    index: usize,
+    candidates: Vec<&'a InboxItem>,
+    decision: &mut Decision,
+) -> Result<Option<Vec<&'a InboxItem>>, String> {
+    let order_of = |item: &InboxItem| -> Result<Value, String> {
+        match &handler.order_by {
+            Some(expr) => eval(expr, &Scope::new().with_event(item.as_event()), "orderBy"),
+            None => Ok(json!(item.seq)),
+        }
+    };
+    let cutoff = match &handler.supersede_through {
+        Some(expr) => Some(eval(expr, &scope_of(def, snap), "supersedeThrough")?),
+        None => None,
+    };
+    let mut live = vec![];
+    for item in candidates {
+        let order = match order_of(item) {
+            Ok(order) => order,
+            Err(error) => {
+                decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                decision.trace(&item.id, Some(index), "error", error);
+                continue;
+            }
+        };
+        if let Some(cutoff) = &cutoff {
+            match compare(&order, cutoff) {
+                Some(Ordering::Greater) => {}
+                Some(_) => {
+                    decision.settle(
+                        &item.id,
+                        Settlement::Superseded,
+                        Some(format!("{order} at or below cutoff {cutoff}")),
+                    );
+                    decision.trace(
+                        &item.id,
+                        Some(index),
+                        "cutoff",
+                        format!("{order} <= {cutoff}"),
+                    );
+                    continue;
+                }
+                None => {
+                    let reason = format!("{order} cannot be compared with cutoff {cutoff}");
+                    decision.settle(&item.id, Settlement::DeadLetter, Some(reason.clone()));
+                    decision.trace(&item.id, Some(index), "error", reason);
+                    continue;
+                }
+            }
+        }
+        live.push((item, order));
+    }
+    if live.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(match handler.consume {
+        ConsumeMode::One => vec![live[0].0],
+        ConsumeMode::All => live.into_iter().map(|(i, _)| i).collect(),
+        ConsumeMode::Latest => {
+            let mut best = 0;
+            for i in 1..live.len() {
+                match compare(&live[i].1, &live[best].1) {
+                    Some(Ordering::Less) => {}
+                    Some(_) => best = i,
+                    None => {
+                        let reason = "incomparable orderBy".to_owned();
+                        decision.settle(
+                            &live[i].0.id,
+                            Settlement::DeadLetter,
+                            Some(reason.clone()),
+                        );
+                        decision.trace(&live[i].0.id, Some(index), "error", reason);
+                    }
+                }
+            }
+            let winner = live[best].0;
+            for (item, _) in &live {
+                if item.id != winner.id && !decision.settled.iter().any(|s| s.id == item.id) {
+                    decision.settle(
+                        &item.id,
+                        Settlement::Superseded,
+                        Some(format!("superseded by {}", winner.id)),
+                    );
+                    decision.trace(
+                        &item.id,
+                        Some(index),
+                        "latest",
+                        format!("lost to {}", winner.id),
+                    );
+                }
+            }
+            vec![winner]
+        }
+    }))
+}
+
+fn event_scope(
+    def: &MachineDef,
+    snap: &Snapshot,
+    handler: &Handler,
+    selected: &[&InboxItem],
+) -> Scope {
+    let mut scope = scope_of(def, snap);
+    if handler.consume == ConsumeMode::All {
+        scope.add(
+            "events",
+            Value::Array(selected.iter().map(|i| i.as_event()).collect()),
+        );
+        if let Some(first) = selected.first() {
+            scope = scope.with_event(first.as_event());
+        }
+    } else if let Some(item) = selected.first() {
+        scope = scope.with_event(item.as_event());
+    }
+    scope
+}
+
+/// Commits a winning handler: assignments, actions, transition.
+fn fire(
+    def: &MachineDef,
+    decision: &mut Decision,
+    handler: &Handler,
+    index: usize,
+    selected: &[&InboxItem],
+    mut scope: Scope,
+    host: &HostContext,
+) -> Result<(), String> {
+    let mut data = decision.snapshot.data.clone();
+    for (path, expr) in &handler.assign {
+        let value = eval(expr, &scope, "assign")?;
+        assign_path(&mut data, path, value)?;
+        // Later assignments see earlier ones.
+        scope.add("data", data.clone());
+    }
+    check_data(def, &data)?;
+    decision.snapshot.data = data;
+    for item in selected {
+        decision.settle(&item.id, Settlement::Consumed, None);
+        decision.trace(&item.id, Some(index), "won", format!("handler {index}"));
+    }
+    decision.handler = Some(index);
+    let trigger = selected.first().copied();
+    // Actions run in the state the machine is in after the transition: its
+    // operation, capabilities and entry context apply to a turn they start.
+    if let Some(to) = &handler.to {
+        transition(def, decision, to, host, trigger)?;
+        if decision.snapshot.failure.is_some() {
+            return Ok(());
+        }
+    }
+    let after = decision.snapshot.state.clone();
+    for action in &handler.actions {
+        let effect = resolve(def, decision, action, &scope, host, trigger, &after)?;
+        if let Some(effect) = effect {
+            decision.effects.push(effect);
+        }
+    }
+    Ok(())
+}
+
+/// Moves to `to`, honoring the transition budget and `onLimit`.
+fn transition(
+    def: &MachineDef,
+    decision: &mut Decision,
+    to: &str,
+    host: &HostContext,
+    trigger: Option<&InboxItem>,
+) -> Result<(), String> {
+    let from = decision.snapshot.state.clone();
+    let target_def = def
+        .states
+        .get(to)
+        .ok_or_else(|| format!("unknown target state `{to}`"))?;
+    let target = if !target_def.terminal
+        && decision.snapshot.transitions >= u64::from(def.max_transitions)
+    {
+        match &def.on_limit {
+            Some(limit) if *limit != from => limit.clone(),
+            _ => {
+                decision.snapshot.completed = true;
+                decision.snapshot.failure = Some("max_transitions".into());
+                decision.effects.push(Effect::ExitState {
+                    state: from,
+                    visit: decision.snapshot.visit,
+                });
+                decision.effects.push(Effect::Failed {
+                    reason: "max_transitions".into(),
+                });
+                return Ok(());
+            }
+        }
+    } else {
+        to.to_owned()
+    };
+    decision.effects.push(Effect::ExitState {
+        state: from.clone(),
+        visit: decision.snapshot.visit,
+    });
+    decision.snapshot.transitions += 1;
+    decision.transition = Some((from, target.clone()));
+    let state = def
+        .states
+        .get(&target)
+        .ok_or_else(|| format!("unknown target state `{target}`"))?;
+    enter(def, &target, state, decision, host, trigger)
+}
+
+fn enter(
+    def: &MachineDef,
+    name: &str,
+    state: &StateDef,
+    decision: &mut Decision,
+    host: &HostContext,
+    trigger: Option<&InboxItem>,
+) -> Result<(), String> {
+    decision.snapshot.state = name.to_owned();
+    decision.snapshot.visit += 1;
+    decision.snapshot.pending_context =
+        (state.context != ContextPolicy::Carry).then_some(state.context);
+    let capabilities = state_capabilities(def, state, host)?;
+    decision.effects.push(Effect::EnterState {
+        state: name.to_owned(),
+        visit: decision.snapshot.visit,
+        capabilities,
+        timeout_at: state
+            .timeout
+            .as_ref()
+            .map(|t| host.now + chrono::TimeDelta::seconds(t.after.as_secs() as i64)),
+    });
+    let mut scope = scope_of(def, &decision.snapshot);
+    if let Some(item) = trigger {
+        scope = scope.with_event(item.as_event());
+    }
+    for action in &state.enter {
+        if let Some(effect) = resolve(def, decision, action, &scope, host, trigger, name)? {
+            decision.effects.push(effect);
+        }
+    }
+    if state.terminal {
+        decision.snapshot.completed = true;
+        decision.effects.push(Effect::Completed {
+            state: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn arrival(state: &StateDef, in_flight: bool, trigger: Option<&InboxItem>) -> Arrival {
+    if !in_flight {
+        return Arrival::Queue;
+    }
+    if let Some(item) = trigger {
+        if state
+            .busy
+            .interrupt_from
+            .iter()
+            .any(|m| sender_matches(m, item))
+        {
+            return Arrival::Interrupt;
+        }
+        if state
+            .busy
+            .steer_from
+            .iter()
+            .any(|m| sender_matches(m, item))
+        {
+            return Arrival::Steer;
+        }
+    }
+    match state.busy.mode {
+        BusyMode::Queue => Arrival::Queue,
+        BusyMode::Steer => Arrival::Steer,
+        BusyMode::Interrupt => Arrival::Interrupt,
+    }
+}
+
+fn run_turn(
+    def: &MachineDef,
+    decision: &mut Decision,
+    action: &daimyo_types::machine::RunTurnAction,
+    scope: &Scope,
+    host: &HostContext,
+    trigger: Option<&InboxItem>,
+    state_name: &str,
+) -> Result<Effect, String> {
+    let state = def
+        .states
+        .get(state_name)
+        .ok_or_else(|| format!("unknown state `{state_name}`"))?;
+    let capabilities = state_capabilities(def, state, host)?;
+    let operation = action.operation.clone().or_else(|| state.operation.clone());
+    if let Some(op) = &operation
+        && !caps::allows(&capabilities.operations, op)
+    {
+        return Err(format!(
+            "operation `{op}` is not allowed in state `{state_name}`"
+        ));
+    }
+    let input = match &action.input {
+        Some(expr) => eval(expr, scope, "runTurn.input")?,
+        None => trigger.map(|t| t.payload.clone()).unwrap_or(Value::Null),
+    };
+    let arrival = arrival(state, decision.snapshot.turn_in_flight, trigger);
+    let context = decision.snapshot.pending_context.take().unwrap_or_default();
+    decision.snapshot.turn_in_flight = true;
+    Ok(Effect::RunTurn {
+        operation,
+        input,
+        model: state.model.clone(),
+        reasoning_effort: state.reasoning_effort.clone(),
+        arrival,
+        context,
+        capabilities,
+    })
+}
+
+fn resolve(
+    def: &MachineDef,
+    decision: &mut Decision,
+    action: &Action,
+    scope: &Scope,
+    host: &HostContext,
+    trigger: Option<&InboxItem>,
+    state_name: &str,
+) -> Result<Option<Effect>, String> {
+    let opt = |expr: &Option<String>, role: &str| -> Result<Value, String> {
+        expr.as_ref()
+            .map(|e| eval(e, scope, role))
+            .transpose()
+            .map(|v| v.unwrap_or(Value::Null))
+    };
+    let hop = trigger.map(|t| t.hop + 1).unwrap_or(1);
+    Ok(Some(match action {
+        Action::RunTurn(a) => run_turn(def, decision, a, scope, host, trigger, state_name)?,
+        Action::Steer(a) => Effect::Steer {
+            input: eval(&a.input, scope, "steer.input")?,
+        },
+        Action::Interrupt(a) => Effect::Interrupt {
+            input: eval(&a.input, scope, "interrupt.input")?,
+        },
+        Action::Signal(a) => {
+            let to = text(a.to.as_deref().unwrap_or("self"), scope, "signal.to")?;
+            let state = def.states.get(state_name).ok_or("unknown state")?;
+            let capabilities = state_capabilities(def, state, host)?;
+            if to != "self" && !caps::allows(&capabilities.message_targets, &to) {
+                return Err(format!(
+                    "message target `{to}` is not allowed in state `{state_name}`"
+                ));
+            }
+            Effect::Signal {
+                to,
+                name: text(&a.name, scope, "signal.name")?,
+                input: opt(&a.input, "signal.input")?,
+                hop,
+            }
+        }
+        Action::Emit(a) => Effect::Emit {
+            name: text(&a.name, scope, "emit.name")?,
+            input: opt(&a.input, "emit.input")?,
+        },
+        Action::Alarm(a) => {
+            let at = match (&a.after, &a.at) {
+                (Some(after), _) => host.now + chrono::TimeDelta::seconds(after.as_secs() as i64),
+                (None, Some(expr)) => match eval(expr, scope, "alarm.at")? {
+                    Value::String(s) => s
+                        .parse::<DateTime<Utc>>()
+                        .map_err(|e| format!("alarm.at: {e}"))?,
+                    other => return Err(format!("alarm.at evaluated to {other}")),
+                },
+                (None, None) => return Err("alarm needs `after` or `at`".into()),
+            };
+            Effect::Alarm {
+                name: text(&a.name, scope, "alarm.name")?,
+                at,
+            }
+        }
+        Action::CancelAlarm(a) => Effect::CancelAlarm {
+            name: text(&a.name, scope, "alarm.name")?,
+        },
+        Action::SettleBoard(a) => {
+            if a.outcome != "done" && a.outcome != "failed" {
+                return Err(format!(
+                    "settleBoard outcome `{}` is not done or failed",
+                    a.outcome
+                ));
+            }
+            Effect::SettleBoard {
+                item: match eval(&a.item, scope, "settleBoard.item")? {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                },
+                outcome: a.outcome.clone(),
+                result: opt(&a.result, "settleBoard.result")?,
+            }
+        }
+        Action::RequestBoard(a) => Effect::RequestBoard {
+            title: text(&a.title, scope, "requestBoard.title")?,
+            assignee: a
+                .assignee
+                .as_ref()
+                .map(|s| text(s, scope, "requestBoard.assignee"))
+                .transpose()?,
+            input: opt(&a.input, "requestBoard.input")?,
+            bind: a.bind.clone(),
+        },
+        Action::AcquireLease(a) => {
+            let mode = a.mode.clone().unwrap_or_else(|| "exclusive".into());
+            if !["exclusive", "shared", "capacity"].contains(&mode.as_str()) {
+                return Err(format!(
+                    "lease mode `{mode}` is not exclusive, shared or capacity"
+                ));
+            }
+            Effect::AcquireLease {
+                name: a.name.clone(),
+                resource: text(&a.resource, scope, "lease.resource")?,
+                mode,
+                capacity: a.capacity,
+                scope: a.scope.clone().unwrap_or_else(|| "project".into()),
+                release_on: a.release_on.clone().unwrap_or_else(|| "state".into()),
+                ttl_secs: a.ttl.as_ref().map(|t| t.as_secs()),
+            }
+        }
+        Action::ReleaseLease(a) => Effect::ReleaseLease {
+            name: text(&a.name, scope, "lease.name")?,
+        },
+        Action::Recruit(a) => Effect::Recruit {
+            role: a.role.clone(),
+            alias: a
+                .alias
+                .as_ref()
+                .map(|s| text(s, scope, "recruit.alias"))
+                .transpose()?,
+        },
+        Action::Retire(a) => Effect::Retire {
+            name: text(&a.name, scope, "retire.name")?,
+        },
+        Action::StoreWrite(a) => {
+            let op = a.op.clone().unwrap_or_else(|| "put".into());
+            if !["put", "patch", "delete"].contains(&op.as_str()) {
+                return Err(format!("storeWrite op `{op}` is not put, patch or delete"));
+            }
+            Effect::StoreWrite {
+                store: a.store.clone(),
+                collection: a.collection.clone(),
+                key: match eval(&a.key, scope, "storeWrite.key")? {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                },
+                value: if op == "delete" {
+                    Value::Null
+                } else {
+                    eval(&a.value, scope, "storeWrite.value")?
+                },
+                op,
+            }
+        }
+    }))
+}
+
+/// Evaluates until the machine stops making progress (bounded), feeding each
+/// decision's snapshot into the next. Items settled by an earlier decision
+/// are not offered again. Returns every decision, in order.
+pub fn settle(
+    def: &MachineDef,
+    snap: &Snapshot,
+    pending: &[InboxItem],
+    host: &HostContext,
+    max_steps: usize,
+) -> Result<Vec<Decision>, String> {
+    let mut snap = snap.clone();
+    let mut remaining: Vec<InboxItem> = pending.to_vec();
+    let mut out = vec![];
+    for _ in 0..max_steps {
+        let decision = evaluate(def, &snap, &remaining, host)?;
+        if !decision.progressed() {
+            break;
+        }
+        remaining.retain(|i| !decision.settled.iter().any(|s| s.id == i.id));
+        snap = decision.snapshot.clone();
+        out.push(decision);
+        if snap.completed && remaining.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
+}

@@ -1745,6 +1745,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimyo-machine"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "daimyo-expr",
+ "daimyo-types",
+ "jsonschema",
+ "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "daimyo-molecule"
 version = "0.1.0"
 dependencies = [
@@ -1988,6 +2001,7 @@ dependencies = [
  "daimyo-cron",
  "daimyo-events",
  "daimyo-expr",
+ "daimyo-machine",
  "daimyo-store",
  "daimyo-supervise",
  "daimyo-types",
