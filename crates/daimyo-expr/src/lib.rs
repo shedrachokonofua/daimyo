@@ -378,10 +378,52 @@ fn cel_to_json(value: &CelValue) -> Result<Value, String> {
     }
 }
 
-/// Converts JSON to a CEL value; `f64` values that are not finite have no CEL
-/// form and are rejected.
+/// Converts JSON to a CEL value.
+///
+/// JSON integers that fit in `i64` map to `CelValue::Int` (matching CEL integer
+/// literals like `1` so `state.input.round + 1` works without explicit `int()`
+/// casts); only integers above `i64::MAX` use `CelValue::UInt`. Non-finite
+/// floats have no CEL form and are rejected.
 fn json_to_cel(value: &Value) -> Result<CelValue, String> {
-    cel::to_value(value.clone()).map_err(|err| err.to_string())
+    match value {
+        Value::Null => Ok(CelValue::Null),
+        Value::Bool(flag) => Ok(CelValue::Bool(*flag)),
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                Ok(CelValue::Int(i))
+            } else if let Some(u) = num.as_u64() {
+                Ok(CelValue::UInt(u))
+            } else if let Some(f) = num.as_f64() {
+                if f.is_finite() {
+                    Ok(CelValue::Float(f))
+                } else {
+                    Err("non-finite float has no CEL form".to_owned())
+                }
+            } else {
+                Err(format!("JSON number {num} has no CEL form"))
+            }
+        }
+        Value::String(s) => Ok(CelValue::String(std::sync::Arc::new(s.clone()))),
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(json_to_cel(item)?);
+            }
+            Ok(CelValue::List(std::sync::Arc::new(out)))
+        }
+        Value::Object(map) => {
+            let mut out = std::collections::HashMap::with_capacity(map.len());
+            for (key, item) in map {
+                out.insert(
+                    cel::objects::Key::String(std::sync::Arc::new(key.clone())),
+                    json_to_cel(item)?,
+                );
+            }
+            Ok(CelValue::Map(cel::objects::Map {
+                map: std::sync::Arc::new(out),
+            }))
+        }
+    }
 }
 
 /// Serialized bytes of `value`, used for the W1 result cap.
@@ -970,5 +1012,32 @@ mod tests {
         let long = "a".repeat(95) + "-bbb";
         assert_eq!(slug(&long), "a".repeat(95));
         assert_eq!(slug("!!!"), "");
+    }
+
+    #[test]
+    fn json_non_negative_integers_decode_as_cel_int_for_arithmetic() {
+        let scope = Scope::new()
+            .with_state(json!({"input": {"round": 1, "limit": 4}}))
+            .with_input(json!({"big": u64::MAX}));
+        assert_eq!(
+            Expr::compile("state.input.round + 1")
+                .unwrap()
+                .eval(&scope, "next.round")
+                .unwrap(),
+            json!(2)
+        );
+        assert!(
+            Expr::compile("state.input.round < state.input.limit && state.input.round + 1 == 2")
+                .unwrap()
+                .eval_bool(&scope, "guard")
+                .unwrap()
+        );
+        assert_eq!(
+            Expr::compile("input.big")
+                .unwrap()
+                .eval(&scope, "big")
+                .unwrap(),
+            json!(u64::MAX)
+        );
     }
 }
