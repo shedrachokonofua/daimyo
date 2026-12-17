@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use std::cmp::Ordering;
 
+/// Pending signals a run's inbox holds before refusing deliveries.
+pub(crate) const INBOX_CAPACITY: i64 = 1024;
+
 pub fn validate(spec: &WorkflowSpec, name: &str, input: &Value) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err("missing signal name".into());
@@ -63,7 +66,7 @@ pub async fn deliver(
         .fetch_one(&mut *c)
         .await
         .map_err(into_problem)?
-            >= 1024
+            >= INBOX_CAPACITY
     {
         return Err(conflict("signal inbox full"));
     }
@@ -88,7 +91,7 @@ pub async fn deliver(
     Ok(json!({"id":sid,"sequence":seq,"runId":id}))
 }
 
-fn compare(a: &Value, b: &Value) -> Option<Ordering> {
+pub(crate) fn compare(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
         (Value::Number(a), Value::Number(b)) => match (a.as_i64(), b.as_i64()) {
@@ -116,7 +119,7 @@ async fn mark(
     crate::events::signal_event(c, run, s["id"].as_str().unwrap_or_default(), status, detail).await
 }
 
-fn candidate(src: &Value, scope: &Scope, s: &Value) -> Result<Option<Value>, String> {
+pub(crate) fn candidate(src: &Value, scope: &Scope, s: &Value) -> Result<Option<Value>, String> {
     let scope = scope.clone().with_signal(s.clone());
     if let Some(expr) = src["filter"].as_str() {
         let yes = daimyo_expr::Expr::compile(expr)

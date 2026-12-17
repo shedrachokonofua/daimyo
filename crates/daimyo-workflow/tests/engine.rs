@@ -5307,3 +5307,153 @@ async fn approval_resolved_before_continue_remains_awaitable_by_successor() {
     assert_eq!(out["results"][0]["outcome"], "resolved");
     assert_eq!(out["results"][0]["decision"], "approved");
 }
+
+#[tokio::test]
+async fn explain_event_says_which_check_fails_and_changes_nothing() {
+    use daimyo_workflow::{ExplainProbe, ExplainVerdict};
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "waiting",
+            spec(json!([{
+                "id": "deployed",
+                "waitEvent": {"subject": "daimyo.seven30.ext.ci", "filter": "event.data.status == \"ok\""}
+            }])),
+        )
+        .await;
+    let id = world.start("waiting", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("waiting");
+    let a = world.admission();
+    let probe = |subject: &str, status: &str| ExplainProbe::Event {
+        subject: subject.into(),
+        event: serde_json::to_value(CloudEvent::new(
+            "/orgs/seven30/projects/siege",
+            "daimyo.seven30.ext.ci",
+            "daimyo.ext.v1",
+            1,
+            json!({"status": status}),
+        ))
+        .unwrap(),
+    };
+
+    let wrong = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.deploy", "ok"))
+        .await
+        .unwrap();
+    assert!(!wrong.wakes);
+    assert_eq!(wrong.waiters[0].verdict, ExplainVerdict::NoMatch);
+    assert_eq!(wrong.waiters[0].checks.last().unwrap().check, "subject");
+
+    let failed = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "failed"))
+        .await
+        .unwrap();
+    assert_eq!(failed.waiters[0].checks.last().unwrap().check, "filter");
+    assert_eq!(failed.blocked_on[0].step_path, "steps.deployed");
+
+    let ok = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "ok"))
+        .await
+        .unwrap();
+    assert!(ok.wakes, "{}", ok.summary);
+    // A dry run: the wait is still open and the step still running.
+    assert_eq!(w_state(&world, &id).await, WorkflowRunState::Running);
+    let again = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "ok"))
+        .await
+        .unwrap();
+    assert!(again.wakes);
+}
+
+async fn w_state(world: &World, id: &str) -> WorkflowRunState {
+    world.run_row(id).await.state
+}
+
+#[tokio::test]
+async fn explain_signal_matches_the_engine_without_consuming() {
+    use daimyo_workflow::{ExplainProbe, ExplainVerdict};
+    let w = World::new(&[]).await;
+    let mut definition = spec(json!([
+    {"id":"latest","await":{"any":[{"signal":{"name":"edit","mode":"latest","filter":"signal.input.doc == input.doc","orderBy":"signal.input.rev","supersedeThrough":"input.rev"}},{"after":"1h"}]}}
+    ]));
+    definition["signals"] = json!({"edit":{"schema":{"type":"object"}}});
+    w.mirror("explain-signals", definition).await;
+    let id = w
+        .start("explain-signals", json!({"doc":"guide","rev":7}))
+        .await;
+    assert_eq!(w.drain(&id, 2).await, WorkflowRunState::Running);
+    let a = w.admission();
+    let send = |input: Value| ExplainProbe::Signal {
+        name: "edit".into(),
+        input,
+    };
+
+    let other_doc = a
+        .explain(&user(), &id, send(json!({"doc":"other","rev":9})))
+        .await
+        .unwrap();
+    assert_eq!(other_doc.waiters[0].verdict, ExplainVerdict::NoMatch);
+    assert_eq!(other_doc.waiters[0].checks.last().unwrap().check, "filter");
+
+    let stale = a
+        .explain(&user(), &id, send(json!({"doc":"guide","rev":6})))
+        .await
+        .unwrap();
+    assert_eq!(stale.waiters[0].verdict, ExplainVerdict::Superseded);
+
+    let bad = a.explain(&user(), &id, send(json!("nope"))).await.unwrap();
+    assert!(bad.waiters.is_empty());
+    assert!(
+        bad.summary.starts_with("not delivered: schema"),
+        "{}",
+        bad.summary
+    );
+
+    let fresh = a
+        .explain(&user(), &id, send(json!({"doc":"guide","rev":12})))
+        .await
+        .unwrap();
+    assert!(fresh.wakes, "{}", fresh.summary);
+
+    // A pending rev 13 outranks a probe of rev 12 under `latest`.
+    let receipt = a
+        .signal(&user(), &id, "edit", &json!({"doc":"guide","rev":13}), None)
+        .await
+        .unwrap();
+    let outranked = a
+        .explain(&user(), &id, send(json!({"doc":"guide","rev":12})))
+        .await
+        .unwrap();
+    assert_eq!(outranked.waiters[0].verdict, ExplainVerdict::Outranked);
+
+    // Nothing the probes did was kept: only the real signal is in the inbox,
+    // still pending, and it is the one that wins.
+    let history = a.get(&user(), &id).await.unwrap().signals;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["status"], "pending");
+    let live = a
+        .explain(
+            &user(),
+            &id,
+            ExplainProbe::SignalId {
+                id: receipt["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(live.wakes, "{}", live.summary);
+    assert_eq!(w.drain(&id, 2).await, WorkflowRunState::Succeeded);
+    let consumed = a
+        .explain(
+            &user(),
+            &id,
+            ExplainProbe::SignalId {
+                id: receipt["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(consumed.recorded.unwrap()["status"], "consumed");
+}

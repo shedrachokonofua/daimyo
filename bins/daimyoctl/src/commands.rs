@@ -1433,6 +1433,24 @@ pub async fn workflows(
                 println!("workflow run {} is {}", run.id, run.state);
             }
         }
+        WorkflowsAction::Explain {
+            id,
+            signal_id,
+            signal,
+            event,
+            subject,
+            input,
+        } => {
+            let probe = explain_probe(signal_id, signal, event, subject, &input)?;
+            let report: Value = client
+                .post(&format!("/v1/workflow-runs/{id}/explain"), Some(&probe))
+                .await?;
+            if format == Format::Json {
+                print_json(&report, format);
+            } else {
+                print!("{}", render_explain(&report));
+            }
+        }
         WorkflowsAction::Apply {
             org: action,
             workflow,
@@ -3633,4 +3651,130 @@ pub async fn swarms(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The `workflows explain` request body from its flags.
+fn explain_probe(
+    signal_id: Option<String>,
+    signal: Option<String>,
+    event: Option<std::path::PathBuf>,
+    subject: Option<String>,
+    input: &str,
+) -> anyhow::Result<Value> {
+    if let Some(id) = signal_id {
+        return Ok(json!({"kind": "signalId", "id": id}));
+    }
+    if let Some(name) = signal {
+        let input: Value = serde_json::from_str(input).context("--input is not valid JSON")?;
+        return Ok(json!({"kind": "signal", "name": name, "input": input}));
+    }
+    if let (Some(file), Some(subject)) = (event, subject) {
+        let event: Value = serde_json::from_str(
+            &std::fs::read_to_string(&file)
+                .with_context(|| format!("the event file {} could not be read", file.display()))?,
+        )
+        .context("the event file is not valid JSON")?;
+        return Ok(json!({"kind": "event", "subject": subject, "event": event}));
+    }
+    anyhow::bail!("give one of --signal-id, --signal or --event with --subject")
+}
+
+/// A human reading of an explain report: the summary, then each waiter's
+/// verdict with its checks.
+fn render_explain(report: &Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "run {} ({})\n{}",
+        report["runId"].as_str().unwrap_or_default(),
+        report["runState"].as_str().unwrap_or_default(),
+        report["summary"].as_str().unwrap_or_default(),
+    );
+    for check in report["delivery"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "  {}", check_line(check));
+    }
+    for waiter in report["waiters"].as_array().into_iter().flatten() {
+        let source = waiter["source"]
+            .as_u64()
+            .map(|s| format!(" source {s}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "\n{} {}{source}: {}",
+            waiter["kind"].as_str().unwrap_or_default(),
+            waiter["stepPath"].as_str().unwrap_or_default(),
+            waiter["verdict"].as_str().unwrap_or_default(),
+        );
+        for check in waiter["checks"].as_array().into_iter().flatten() {
+            let _ = writeln!(out, "  {}", check_line(check));
+        }
+        if let Some(r) = waiter.get("wouldReturn").filter(|r| !r.is_null()) {
+            let _ = writeln!(out, "  next check returns {r}");
+        }
+    }
+    let blocked: Vec<String> = report["blockedOn"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            format!(
+                "{} {}",
+                b["stepType"].as_str().unwrap_or_default(),
+                b["stepPath"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    if !blocked.is_empty() {
+        let _ = writeln!(out, "\nblocked on: {}", blocked.join(", "));
+    }
+    out
+}
+
+fn check_line(check: &Value) -> String {
+    format!(
+        "{} {:<8} {}",
+        if check["passed"] == true {
+            "✓"
+        } else {
+            "✗"
+        },
+        check["check"].as_str().unwrap_or_default(),
+        check["detail"].as_str().unwrap_or_default()
+    )
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+
+    #[test]
+    fn probe_from_flags() {
+        assert_eq!(
+            explain_probe(Some("01S".into()), None, None, None, "null").unwrap(),
+            json!({"kind":"signalId","id":"01S"})
+        );
+        assert_eq!(
+            explain_probe(None, Some("go".into()), None, None, r#"{"rev":2}"#).unwrap(),
+            json!({"kind":"signal","name":"go","input":{"rev":2}})
+        );
+        assert!(explain_probe(None, None, None, None, "null").is_err());
+        assert!(explain_probe(None, Some("go".into()), None, None, "{bad").is_err());
+    }
+
+    #[test]
+    fn render_lists_verdicts_and_failed_checks() {
+        let report = json!({
+            "runId":"r1","runState":"running","summary":"does not wake await `steps.wait`",
+            "delivery":[{"check":"schema","passed":true,"detail":"valid"}],
+            "waiters":[{"stepPath":"steps.wait","kind":"await","source":1,"verdict":"no_match",
+                "checks":[{"check":"name","passed":true,"detail":"`go`"},
+                          {"check":"filter","passed":false,"detail":"`x` is false"}]}],
+            "blockedOn":[{"stepPath":"steps.wait","stepType":"await","startedAt":"2026-12-17T00:00:00Z"}]
+        });
+        let text = render_explain(&report);
+        assert!(text.contains("await steps.wait source 1: no_match"));
+        assert!(text.contains("✗ filter   `x` is false"));
+        assert!(text.contains("blocked on: await steps.wait"));
+    }
 }

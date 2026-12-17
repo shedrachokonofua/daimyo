@@ -149,6 +149,7 @@ use crate::state::ApiState;
         crate::routes::workflows::get_workflow_run,
         crate::routes::workflows::signal_run,
         crate::routes::workflows::signal_key,
+        crate::routes::workflows::explain_run,
         crate::routes::workflows::cancel_workflow_run,
         crate::routes::workflows::workflow_run_events,
         crate::routes::scripts::run_script,

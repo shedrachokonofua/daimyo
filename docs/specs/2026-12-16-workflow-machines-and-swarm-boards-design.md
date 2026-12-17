@@ -320,6 +320,14 @@ Current approval   None for revision 12
 
 The publisher derives the last line. It can change as the document changes, even if the recorded answers stay the same.
 
+### Why didn't this wake my run?
+
+`POST /v1/workflow-runs/{id}/explain` (`daimyoctl workflows explain`) answers the opposite question for one probe, with `workflow::read`: a CloudEvent on a subject (`{"kind":"event","subject","event"}`), a signal not yet sent (`{"kind":"signal","name","input"}`) or a signal already in the inbox (`{"kind":"signalId","id"}`). It is a dry run: the evaluation transaction is always rolled back, so nothing is delivered, consumed, superseded or advanced.
+
+- **`waitEvent` waiters** list the trigger consumer's checks in its order (`subject`, `org`, `open`, `deadline`, `step`, `filter`), stopping at the first failure. A filter that fails to evaluate is reported as `error`, because the consumer logs it and treats it as no match.
+- **`await` signal sources** run the engine's own wait check in a savepoint with the probe in the inbox, so the verdict accounts for older pending signals, `latest` ordering, `supersedeThrough` and earlier sources. The per-source checks (`name`, `filter`, `orderBy`, `cutoff`) say why. Delivery checks (`run`, `schema`, `inbox`) come first.
+- Verdicts are `wakes`, `no_match`, `outranked`, `superseded`, `dead_letter` and `error`. `blockedOn` lists the running steps, so an empty waiter list still shows what the run is waiting on.
+
 ## State, side effects and recovery
 
 - **Guards are pure.** Daimyo evaluates recorded inputs and results, then persists the chosen transition. Rechecking a condition never reruns entry actions.

@@ -45,6 +45,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "swarm_close",
     "workflow_start",
     "workflow_run_get",
+    "workflow_run_explain",
     "workflow_run_script",
     "workflow_save",
     "approvals_list",
@@ -277,6 +278,7 @@ fn handler_for(name: &str) -> Handler {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
         }
         "workflow_run_get" => wrap_complete(|ctx| Box::pin(workflow_run_get(ctx))),
+        "workflow_run_explain" => wrap_complete(|ctx| Box::pin(workflow_run_explain(ctx))),
         "workflow_run_script" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(workflow_run_script(ctx)) as _
         }),
@@ -866,6 +868,22 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": { "workflowRunId": { "type": "string" } },
                 "required": ["workflowRunId"],
+            }),
+        ),
+        "workflow_run_explain" => (
+            "Explains whether an event or signal would wake a workflow run's waits, and which check fails if not. A dry run: nothing is delivered or consumed. kind=event needs subject and event (a CloudEvent); kind=signal needs name (input optional) for a signal not yet sent; kind=signalId needs signalId for one already in the inbox.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workflowRunId": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["event", "signal", "signalId"] },
+                    "subject": { "type": "string", "description": "kind=event: the NATS subject the event arrives on" },
+                    "event": { "type": "object", "description": "kind=event: the CloudEvent" },
+                    "name": { "type": "string", "description": "kind=signal: the signal name" },
+                    "input": { "description": "kind=signal: the signal input" },
+                    "signalId": { "type": "string", "description": "kind=signalId: a signal id from its receipt" },
+                },
+                "required": ["workflowRunId", "kind"],
             }),
         ),
         "approvals_list" => (
@@ -2490,6 +2508,65 @@ async fn workflow_run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
     }
 }
 
+/// Arguments of `workflow_run_explain` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRunExplainArgs {
+    workflow_run_id: String,
+    kind: String,
+    subject: Option<String>,
+    event: Option<serde_json::Map<String, Value>>,
+    name: Option<String>,
+    input: Option<Value>,
+    signal_id: Option<String>,
+}
+
+impl WorkflowRunExplainArgs {
+    fn probe(self) -> Result<daimyo_workflow::ExplainProbe, Problem> {
+        use daimyo_workflow::ExplainProbe;
+        let missing = |field: &str| {
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("kind={} needs {field}", self.kind))
+        };
+        Ok(match self.kind.as_str() {
+            "event" => ExplainProbe::Event {
+                subject: self.subject.clone().ok_or_else(|| missing("subject"))?,
+                event: Value::Object(self.event.clone().ok_or_else(|| missing("event"))?),
+            },
+            "signal" => ExplainProbe::Signal {
+                name: self.name.clone().ok_or_else(|| missing("name"))?,
+                input: self.input.clone().unwrap_or(Value::Null),
+            },
+            "signalId" => ExplainProbe::SignalId {
+                id: self.signal_id.clone().ok_or_else(|| missing("signalId"))?,
+            },
+            other => {
+                return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                    "kind must be event, signal or signalId, not {other}"
+                )));
+            }
+        })
+    }
+}
+
+/// `workflow_run_explain {workflow_run_id, kind, ...}`.
+async fn workflow_run_explain(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: WorkflowRunExplainArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    match state.workflow_admission() {
+        Some(admission) => {
+            let id = args.workflow_run_id.clone();
+            let report = admission.explain(principal, &id, args.probe()?).await?;
+            Ok(serde_json::to_value(&report).unwrap_or(Value::Null))
+        }
+        None => Err(unavailable_tool(
+            "workflow_run_explain",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
 /// Arguments of `approvals_list` (advertised by [`tool_shape`]).
 #[derive(serde::Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -2926,6 +3003,7 @@ mod tests {
             "swarm_close" => SwarmCloseArgs,
             "workflow_start" => WorkflowStartArgs,
             "workflow_run_get" => WorkflowRunGetArgs,
+            "workflow_run_explain" => WorkflowRunExplainArgs,
             "workflow_run_script" => WorkflowRunScriptArgs,
             "workflow_save" => WorkflowSaveArgs,
             "approvals_list" => ApprovalsListArgs,

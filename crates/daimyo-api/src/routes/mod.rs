@@ -251,6 +251,10 @@ fn authenticated_routes(
         )
         .route("/v1/workflow-runs/signals", post(workflows::signal_key))
         .route(
+            "/v1/workflow-runs/{id}/explain",
+            post(workflows::explain_run),
+        )
+        .route(
             "/v1/workflow-runs/{id}/events",
             get(workflows::workflow_run_events),
         )

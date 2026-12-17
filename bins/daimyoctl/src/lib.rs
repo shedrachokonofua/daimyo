@@ -869,6 +869,27 @@ pub enum WorkflowsAction {
         /// The workflow run id.
         id: String,
     },
+    /// Explain whether an event or signal would wake a run's waits, and why
+    /// not. A dry run: nothing is delivered or consumed.
+    Explain {
+        /// The workflow run id.
+        id: String,
+        /// Explain a signal already in the run's inbox, by id.
+        #[arg(long, conflicts_with_all = ["signal", "event"])]
+        signal_id: Option<String>,
+        /// Explain a signal not yet sent, by name (input from `--input`).
+        #[arg(long, conflicts_with = "event")]
+        signal: Option<String>,
+        /// A CloudEvent JSON file to explain against `waitEvent` steps.
+        #[arg(long, requires = "subject")]
+        event: Option<std::path::PathBuf>,
+        /// The NATS subject the event arrives on.
+        #[arg(long)]
+        subject: Option<String>,
+        /// The signal input, as JSON.
+        #[arg(long, default_value = "null")]
+        input: String,
+    },
     /// Follow a workflow run until it ends (§11.5).
     Watch {
         /// The workflow run id.

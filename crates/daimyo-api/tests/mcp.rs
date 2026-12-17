@@ -82,6 +82,7 @@ const EXPECTED_TOOLS: &[&str] = &[
     "swarm_close",
     "workflow_start",
     "workflow_run_get",
+    "workflow_run_explain",
     "workflow_run_script",
     "workflow_save",
     "approvals_list",
