@@ -1,0 +1,182 @@
+---
+status: active
+created: 2026-12-17
+updated: 2026-12-17
+---
+
+# Daimyo — Feature Roadmap & Architectural Decisions
+
+High-level roadmap for evolving Daimyo from a task/session/workflow control plane into a **durable, programmable runtime for stateful agents and Session Machine Swarms**, integrated with **Aether Postgres PG-19** (`pg_cedar`, `pg_lattice`, `pg_loro`).
+
+## Baseline (Already Shipped)
+
+- **Daimyo (`origin/main`):** Kata microVMs + Molecule Wasm (~0.39 MiB idle, bundling WASI P2 `everystate.wasm` TLA+ checker), zero-credential sidecar (`install-grants --expected-sha256 --wait-drain`), Cedar authz + hash-chained audit, keyed hibernating sessions with live steering/fork/rewind/alarms, runtime swarms + `board_items`, workflow machines (`onFailure`, `await`, durable signals, `supersedeThrough`, continuation), attachable Markdown `MemoryStore`s with observer + daily dreamer, SQL execution recall, REST/SSE + MCP `2026-07-28` + A2A `0.3.0`.
+- **Live validation:** Metatron (`camp-3pqrkq`) and Cicada v3 (`so/daimyo!79`) running end-to-end on Daimyo workflow machines and swarm boards.
+- **Aether Postgres (`aether-postgres:19.0`):** 56 extensions qualified together on PG-19, including **`pg_cedar`** (RFC 8725 JWS binding, `FORCE RLS`, cell-level disclosure, rollback-safe shmem audit/shadow flusher), **`pg_lattice`** (schemaless JSONB → typed writable `security_invoker` views, autonomous concurrent B-tree/GIN indexes, online L3 promotion/demotion), **`pg_trickle`** (incrementally maintained views), and **`pg_loro`** (native Loro 1.21.1 CRDT with per-key/per-node `40001` stale-read protection, transactional JSONB projection ordered ahead of `pg_lattice`, and RLS-mirrored `loro.journal`).
+
+---
+
+## Locked Architectural Decisions
+
+| # | Decision | Rationale |
+|---|---|---|
+| **D1** | **Session is the durable actor identity; one shared machine kernel (`daimyo-machine`) drives `Session`, `Swarm`, and `Workflow`.** | Keyed sessions already provide durable identity, hibernation, and alarms. No new `MachineInstance` or user-facing `Effect` resource—keep Daimyo's vocabulary (`Operation`, `Task`, `Turn`, `Step`, `Signal`, `Board`, `Grant`) and put a shared control-plane execution journal underneath. |
+| **D2** | **Session Machine Swarms are the primary multi-agent paradigm.** | Every swarm member runs its own declarative state machine (with an optional 0-LLM Swarm Machine on top for collective phases, quorum, and membership), enabling pipelined parallelism and mid-flight steering instead of waterfall kill-and-restart. |
+| **D3** | **Keep the name `Swarm Board` (`board_items`) as a built-in Swarm primitive—not a 4th store type.** | The board is a work-dispatch and liveness engine (`blocked → open → in_progress → done \| failed \| canceled`, auto-heartbeated leases, DAG cycle checks, turn-end settlement, cooperative cancel, immutable schema-validated verdicts). |
+| **D4** | **Polymorphic Swarm members (`Session \| Workflow`) + workflow-backed Board items.** | Allows heterogeneous swarms (e.g., Cicada mixing Session Machines and multi-step `Workflow`s) on one Board, spend ceiling, event stream, and atomic `:close`. Board items can launch, cancel, and auto-settle bound Workflows as well as Sessions. |
+| **D5** | **Three distinct, first-class Store types (`MemoryStore`, `StateStore`, `DocStore`), uniformly scoped `org \| project \| swarm \| session`.** | Avoids tagged-union bloat while sharing one PG-19 database, one attachment/non-inheritance contract (`"spawned tasks and forks inherit nothing"`), and one `pg_cedar` authorization plane. `MemoryStore` = Markdown + observer/dreamer; `StateStore` = `pg_lattice` + `pg_cedar` structured records; `DocStore` = `pg_loro` + `pg_lattice` projection + `pg_cedar` collaborative CRDT docs. |
+| **D6** | **Multi-store memory hygiene & opt-in Swarm dreaming.** | Every attached store is addressed explicitly by name. Only `MemoryStore`s dream; `access: read` mounts never feed observation/dreaming. Each attachment carries an explicit `upkeep: true \| false` switch (default `false` on reads and swarms unless opted in); Swarm dreaming distills verified outcomes (settled Board verdicts / opted-in docs) and always excludes `trust: external` turns. |
+| **D7** | **Capability-bound fenced `Lease`s as a general Daimyo primitive (`org \| project \| swarm` scope), built in plain Postgres SQL + `daimyo-engine` (not a custom PG extension).** | Lock-free by default for data and code (`StateStore` MVCC/CAS, `DocStore` CRDTs, `git worktree`s). Leases omit `session` scope intentionally because leases coordinate *multiple* contenders—single-session exclusivity is already turn/state serialization (and a single session can still hold an `org`/`project`/`swarm` lease bound to its turn or state). Supports `exclusive \| shared \| capacity: K`, prefix conflict, monotonic `fencing_token`, turn/state/run auto-release, auto-heartbeat, optional proxy/grant gating, 0-LLM `await`, and wait-graph deadlock detection. |
+| **D8** | **Swarm-attached shared `Sandbox`es (`org \| project \| swarm \| session` scope).** | Extends existing `daimyo-sandbox` so a Swarm can own a shared integration environment VM or a per-builder `git worktree` + `sccache` build VM (paired with Molecule Wasm Session Machines) with scoped member `exec`. |
+| **D9** | **Inbox-first 0-LLM evaluation + explicit busy-state (`queue \| steer \| interrupt`) and context (`carry \| compact \| isolated`) policies.** | Every message, typed signal, board event, alarm, approval, and store wake enters one durable inbox with verified `authorKind` / `trust` provenance and unified cross-vector causal hop caps. States declare which senders/signals may `steer` or `interrupt` mid-turn and whether entering a state carries, compacts, or isolates LLM context. |
+| **D10** | **Strict monotonic state-dependent capability narrowing across both sandbox grants and `pg_cedar` JWS claims.** | States can only restrict declared grants, tools, operations, messaging targets, and DB disclosure profiles—never escalate. Never widen grants inside a tainted session context without an `isolated` context or approval boundary. Never grant agents raw underlying JSONB access behind `pg_cedar`/`pg_lattice` views. |
+| **D11** | **Declarative scaled role pools (`min`, `max`, `scaleOn`, `idleRetire`) decide live worker count `N` deterministically.** | Callers post Board items to a `role` (not hardcoded member aliases). Daimyo grows up to `N = min(unblocked non-colliding Board items, role.max, swarm.maxConcurrentSessions, budget headroom, org runtime quota, optional sandbox capacity lease)` and shrinks in two stages: hibernate (`idleTtl`) → close excess (`idleRetire`). |
+| **D12** | **Flat introspection, `"why didn't this event wake my machine?"` diagnostics, static validation, and deterministic testing are P0—not P2.** | Avoids UI endpoint stitching and NATS/inbox guesswork from day one. Visual UIs live in Pop/apps on top of these flat APIs. |
+| **D13** | **Git stays the source of truth for code, specs, schemas, and fixtures; SDKs compile to declarative machine IR.** | Never transcribe code specs into ad-hoc `StateStore` JSON blobs—store operational records and `{ repo, branch, sha, paths }` pointers. Keep TS/Python SDKs compiling to the declarative machine IR to preserve 0-LLM Rust execution, static validation, and TLA+ formal checks. |
+
+---
+
+## System Architecture Overview
+
+```mermaid
+flowchart TB
+  subgraph Machines["Unified Machine Engine (daimyo-machine · 0-LLM transitions · Unified Inbox)"]
+    SM["Session Machine<br/>multi-op · context & busy policies · narrowed grants"]
+    SW["Swarm Machine<br/>collective phases · quorum · role pools · Board"]
+    WF["Workflow Machine<br/>deterministic process orchestration · continuation"]
+  end
+
+  subgraph Coord["Built-in Coordination Primitives (daimyo-engine + Postgres)"]
+    BD["Swarm Board (board_items)<br/>DAG · leases · retries · auto-settlement (Session | Workflow)"]
+    LS["Fenced Leases (org | project | swarm)<br/>exclusive | shared | capacity:K · fencing_token · capability-bound"]
+    SB["Shared Sandboxes (SandboxClass)<br/>integration envs · worktree build VMs"]
+  end
+
+  subgraph Stores["Scoped Attachable Stores (org | project | swarm | session · PG-19)"]
+    ST["StateStore<br/>pg_lattice + pg_cedar (structured records)"]
+    DC["DocStore<br/>pg_loro + pg_cedar (CRDT docs · 40001 stale-read)"]
+    MM["MemoryStore<br/>Markdown + observer/dreamer (institutional prose)"]
+  end
+
+  SM & SW & WF --> BD & LS & SB
+  SM & SW & WF --> ST & DC & MM
+  BD & LS & ST & DC -. "durable events / reactive wakes" .-> Machines
+```
+
+---
+
+## P0 — Core Runtime & Session Machines
+*Self-contained on current Postgres; unblocks Session Machines immediately.*
+
+| # | Feature | Purpose |
+|---|---|---|
+| 1 | **Shared machine kernel** | Extract a pure, host-agnostic transition, guard, and typed-data kernel (`daimyo-machine`) reusable across Session, Swarm, and Workflow hosts. |
+| 2 | **Session state machines** | Give keyed sessions persistent behavioral states enforcing D9's context and busy policies, plus turn-to-transition and board auto-settlement (including for tool-less `trust: external` agents). |
+| 3 | **Multi-operation sessions** | Allow a single session to invoke different declared `Agent` operations per turn/state (different schemas, models, reasoning effort, skills) while preserving `/workspace`, caches, and session continuity. |
+| 4 | **Typed machine `data`** | Persistent local control-plane variables, counters, schemas, and deterministic CEL assignments mutated atomically inside transitions. |
+| 5 | **Unified durable event inbox** | Route messages, typed signals, board events, alarms, approvals, store wakes, and external JetStream bridges through one interface—with verified provenance (`authorKind`, `trust`) in guards, `one \| all \| latest` / `supersedeThrough`, dead-lettering, and **bounded match/rejection evaluation traces**. |
+| 6 | **Atomic transitions & control-plane journal** | Commit state changes, `data` updates, inbox consumption, and scheduled work in one Postgres transaction with consistent tracking, retries, deduplication, and recovery across existing primitives. |
+| 7 | **State-dependent capabilities** | Monotonically narrow sidecar (`install-grants --wait-drain`) / Molecule grants, tools, messaging targets, and operations according to machine state. |
+| 8 | **Zero-LLM machine execution** | Evaluate guards, coalesce bursts, and execute deterministic steps/gates without launching agent compute. |
+| 9 | **Static validation & deterministic machine tests** | Reject unreachable states, bad CEL/schemas, and invalid grant subsets at admission; test pure machines headlessly with mock operations, simulated clocks, and concurrent event races. |
+| 10 | **Flat introspection, event diagnostics & continuation** *(splittable)* | Single-query read model (`state`, `blockedOn`, pending inbox, folded loops/retries, active work), **`explain-event` ("why didn't event X wake waiter Y?")** live/dry-run diagnostics (shippable early on existing `waitEvent`/`await`), and revision pinning / continuation rollover. |
+
+**P0 delivery order:** `#10a` (`explain-event` on existing waits) can ship immediately; then `#1` kernel → `#6` atomic transitions/journal → `#4` typed `data` + `#5` unified inbox → `#2` session machines → `#3` multi-op + `#7` narrowed grants + `#8` zero-LLM execution, with `#9` static validation/tests and `#10b` flat introspection landing alongside each slice.
+
+**P0 exit criteria:** A keyed multi-op Session Machine (e.g., Cicada `builder`) runs end-to-end across `studying` (read-only) → `implementing` (narrowed branch write, live-steerable) → `waiting_ci` (0-LLM dormant) → `diagnosing_ci` (same warm `/workspace`), survives pod/server restarts and concurrent inbox bursts cleanly, passes `explain-event` and static validation checks, and keeps all existing Metatron/Cicada workflow specs and REST/MCP `2026-07-28`/A2A `0.3.0` contracts backward-compatible.
+
+---
+
+## P1a — Session Machine Swarms, Boards & Leases
+*Ships independently of PG-19 cutover; unlocks native Metatron swarm lifecycle and full-stack concurrent building in Cicada.*
+
+| # | Feature | Purpose |
+|---|---|---|
+| 11 | **Swarm state machines** | Give swarms a 0-LLM collective controller and first-class `members.<alias>.state` projections (eliminating workflow↔swarm lifecycle races). |
+| 12 | **Polymorphic Swarm members & Board bindings** | Let Swarm `members` and the **Swarm Board** dispatch, heartbeat, cancel, and auto-settle both `Session`s and `Workflow`s uniformly. |
+| 13 | **Reactive Swarm Boards & typed Swarm signals** | Trigger member machines from board transitions and alias/role/topic signals under unified cross-vector causal hop caps. |
+| 14 | **Collective coordination primitives** | Support barriers, quorum, voting, collective guards, and completion conditions over member states, board items, and stores. |
+| 15 | **Dynamic swarm composition & scaled role pools** | Board-by-role dispatch with declarative role pools (`min`/`max`, `scaleOn: board`, `idleTtl` hibernate → `idleRetire` close) plus programmatic recruit, replace, and retire. |
+| 16 | **Capability-bound fenced `Lease`s** | General `org \| project \| swarm` leases (`exclusive \| shared \| capacity: K`, prefix conflict, monotonic `fencing_token`, turn/state/run auto-release, auto-heartbeat, optional proxy/grant enforcement, 0-LLM `await`). |
+| 17 | **Swarm-attached shared `Sandbox`es** | Attach `SandboxClass` VMs to a Swarm (shared live integration env or per-builder `git worktree` + `sccache` build VM) with scoped member `exec`. |
+| 18 | **Hierarchical & rolling resource governance** | Allocate and enforce nested budgets, rolling/epoch caps, concurrency, and permissions across Swarm → Session / Workflow trees. |
+| 19 | **Persistent swarms** | Support indefinitely addressable teams with independently sleeping Molecule/cold members. |
+| 20 | **Coordinated cancellation, deadlock detection & flat Swarm view** | Safe recursive `:close` and compensating transitions, wait-graph circular-wait detection across boards/leases/approvals/members, and a single-screen Swarm read API. |
+
+---
+
+## P1b — Aether Postgres PG-19 Stores & Reactivity
+*Wires Daimyo to the already-qualified `aether-postgres:19.0` stack (`pg_cedar`, `pg_lattice`, `pg_loro`).*
+
+| # | Feature | Purpose |
+|---|---|---|
+| 21 | **PG-19 cutover & single-source `pg_cedar` integration** | Move Daimyo CNPG to `aether-postgres:19.0`, compile/sync org Cedar policies from `daimyo-authz` into `pg_cedar`, and mint state-attenuated RFC 8725 JWS tokens (`challenge() → bind($1)`). |
+| 22 | **`StateStore` (`pg_lattice` + `pg_cedar`)** | First-class structured operational records (`org \| project \| swarm \| session` scope) with adaptive typed views/indexes and cell-level disclosure (no raw-JSONB bypass). |
+| 23 | **`DocStore` (`pg_loro` + `pg_cedar`)** | First-class concurrent collaborative docs, plans, trees, and canvases (`org \| project \| swarm \| session` scope) with per-key/per-node `40001` stale-read protection, `fork`/`diff`/`propose_merge`, and `pg_lattice` projections. |
+| 24 | **Unified store attachments & opt-in Swarm memory upkeep** | Shared attachment and non-inheritance contract across `MemoryStore`, `StateStore`, and `DocStore`; per-attachment `upkeep: true \| false` (`read` mounts never dream) and opt-in Swarm dreaming over verified outcomes. |
+| 25 | **Reactive store subscriptions** | Route `pg_trickle`/outbox/`loro.journal` changes into the Unified Inbox, waking 0-LLM transitions that re-check authoritative state inside the transition TX. |
+| 26 | **Same-TX 0-LLM store writes** | Allow deterministic 0-LLM machine transitions to execute bounded `StateStore`/`DocStore` mutations in the **exact same Postgres transaction** as `#6`'s state/inbox commit (strictly never holding DB transactions open across LLM inference or external tool loops). |
+
+---
+
+## P1c — Deep Reliability & Lifecycle
+
+| # | Feature | Purpose |
+|---|---|---|
+| 27 | **Fine-grained reasoning recovery** | Resume interrupted turns at recorded model/tool execution boundaries (full on Molecule/Strands; checkpoint + replay-guard on external CLI harnesses). |
+| 28 | **In-place machine versioning & migration** | Upgrade long-lived sleeping sessions and persistent swarms safely across state-graph and schema changes. |
+| 29 | **Recovery & fault-injection testing** | Continuous chaos suite verifying correctness across crashes, retries, concurrent inbox races, lease expiry, and rolling deployments. |
+
+---
+
+## P2 — Developer & Operator Experience
+
+| # | Feature | Purpose |
+|---|---|---|
+| 30 | **Typed machine SDKs (TS & Python)** | Author machines, events, operations, leases, and store bindings in TypeScript and Python compiling down to Daimyo's declarative machine IR. |
+| 31 | **Lightweight local dev runtime (`daimyo dev`)** | Single-process local execution with Molecule, mock LLMs, and simulated clocks without a full K8s deployment. |
+| 32 | **Visual statechart, Swarm & Store inspectors (Pop UI)** | Live statechart viewer, Swarm board/member inspector, unified execution timeline, and live `StateStore` / collaborative `DocStore` explorer built on P0/P1's flat APIs. |
+
+---
+
+## P3 — Advanced Differentiation
+
+| # | Feature | Purpose |
+|---|---|---|
+| 33 | **Deterministic historical replay** | Reconstruct and regression-test machine execution from recorded inputs, signals, and tool/model outcomes. |
+| 34 | **Machine-aware fork & rewind** | Extend session branching to behavioral machine state and attached `StateStore`/`DocStore` state together. |
+| 35 | **Gnomon-backed simulation** | Explore isolated counterfactual execution histories and application data once `so/gnomon` adds PG-19 support (currently PG 16/18). |
+| 36 | **Multi-agent swarm simulation** | Test emergent interactions and convergence across multiple autonomous Session Machines before deploying. |
+| 37 | **Formal machine verification** | Compile declarative machines + grant-narrowing rules to bounded TLA+ (via Molecule's bundled `everystate.wasm`) to verify safety and deadlock invariants. |
+| 38 | **Behavioral revision evaluation** | Compare machine revisions, models, prompts, and swarm configurations against equivalent scenarios. |
+| 39 | **Runtime performance optimization** | Benchmark and hill-climb toward concrete targets: zero server RAM per dormant machine, sub-50 ms 0-LLM wake/transition p99, high Molecule dormant density, and bounded storage per sleeping session. |
+
+---
+
+## Non-Goals
+
+- **No user-facing `Effect` resource or separate `MachineInstance` identity:** `Session`, `Swarm`, and `Workflow` remain the only actor/process identities (D1).
+- **No 4th store type for work dispatch:** `Swarm Board` stays a built-in Swarm primitive (D3).
+- **No custom native Postgres extension for Leases:** Fenced leases stay in plain Postgres SQL + `daimyo-engine` (D7).
+- **No arbitrary TS/Python execution inside the transition engine:** SDKs compile to declarative machine IR (D13).
+- **No bespoke full web console inside `daimyo-server`:** Daimyo ships flat introspection APIs + `daimyoctl`/MCP; interactive visual UIs live in Pop/consumer apps (D12).
+
+---
+
+## Key Risks & Open Questions
+
+1. **Backward compatibility during `daimyo-machine` extraction (D1):** Extracting the shared kernel from `daimyo-workflow` touches live code running Metatron and Cicada today. Gate the cutover behind golden regression tests covering existing workflow YAML specs, REST `/v1/*` OpenAPI routes, MCP `2026-07-28`, and A2A `0.3.0` before switching workflow execution onto `daimyo-machine`.
+2. **Hot-pod MCP tool-list refresh under `#7` (State-dependent capabilities):** `daimyo-sidecar install-grants --wait-drain` already swaps grants atomically on Kata pods, but external CLI harnesses (`claude-code`, `omp`) may cache `tools/list` across turns—verify whether state-induced tool narrowing requires an explicit MCP `tools/list_changed` notification or harness reconnect.
+3. **Single-source Cedar policy sync (`daimyo-authz` ↔ `pg_cedar`, `#21`):** Define the exact compilation/reconciliation loop and schema versioning so org `Policy` CRDs never drift between Rust app-layer checks and Postgres RLS/cell disclosure.
+4. **External `so/gnomon` PG-19 dependency (`#35`):** `so/gnomon` currently ships PG 16/18 CNPG images while `aether-postgres` is on PG-19; keep `#35` isolated in P3 until `so/gnomon` supports PG-19.
+
+---
+
+## Incremental Adoption Path (Metatron & Cicada)
+
+Avoid a big-bang rewrite while shipping P0 → P1:
+
+1. **Immediate quick win (before P0 finishes):** Ship `explain-event` diagnostics (`#10`) on existing `waitEvent` / `await` paths to eliminate NATS/bridge debugging guesswork.
+2. **After P0 lands:** Upgrade Cicada `builder` to a multi-op Session Machine (warm `/workspace` + `target/` cache across CI/review/rebase + live `steer` + state-narrowed grants) and Metatron `triage` to auto-settle Board items cleanly.
+3. **After P1a lands:** Move Metatron campaigns and Cicada intents onto native Swarm Machines + polymorphic Board + scaled `builder` pools + fenced `Lease`s (replacing Metatron's custom `acquire_target_lock` and Cicada's `activeChildRunIds` bookkeeping).
+4. **After P1b lands:** Move Cicada's operational tables (`intents`, `mrs`, `verdicts`, `deploys`) to `StateStore` and `intent-plan` / `review-notebook` to `DocStore` (`pg_loro`), making the Cicada console a thin Pop UI over Daimyo + PG-19.
