@@ -72,6 +72,8 @@ pub enum Resource {
     WorkflowRun {
         /// The owning organization.
         org: OrgName,
+        /// The owning project.
+        project: ProjectName,
         /// The workflow this task executes.
         workflow: String,
         /// The workflow run id.

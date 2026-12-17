@@ -294,6 +294,7 @@ impl TaskLauncher for FakeLauncher {
         &self,
         principal: &Principal,
         org: &OrgName,
+        project: &daimyo_types::ids::ProjectName,
         workflow: &str,
         run_id: &str,
         owner: &str,
@@ -303,6 +304,7 @@ impl TaskLauncher for FakeLauncher {
             action: daimyo_authz::Action::WorkflowSignal,
             resource: daimyo_authz::Resource::WorkflowRun {
                 org: org.clone(),
+                project: project.clone(),
                 workflow: workflow.into(),
                 id: run_id.into(),
                 owner: owner.into(),

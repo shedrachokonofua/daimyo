@@ -318,12 +318,26 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
         ],
         Resource::WorkflowRun {
             org,
+            project,
             workflow,
             id,
             owner,
         } => vec![
             org_entity(org.as_str()),
-            child("Workflow", workflow, org.as_str(), "Project", ""),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+            child(
+                "Workflow",
+                workflow,
+                org.as_str(),
+                "Project",
+                project.as_str(),
+            ),
             with_attrs(
                 "WorkflowRun",
                 id,

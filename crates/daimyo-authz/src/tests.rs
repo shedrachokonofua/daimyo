@@ -1394,6 +1394,7 @@ fn schedule_workflow_resource(workflow: &str) -> Resource {
 fn schedule_run_resource(owner: &str) -> Resource {
     Resource::WorkflowRun {
         org: org("seven30"),
+        project: project("marrow"),
         workflow: "every-min".to_owned(),
         id: "01J00000000000000000000001".to_owned(),
         owner: owner.to_owned(),
@@ -1576,6 +1577,7 @@ fn user_workflow_resource(workflow: &str) -> Resource {
 fn user_run_resource(owner: &str) -> Resource {
     Resource::WorkflowRun {
         org: org("seven30"),
+        project: project("marrow"),
         workflow: "nightly".to_owned(),
         id: "01J00000000000000000000002".to_owned(),
         owner: owner.to_owned(),
@@ -2495,6 +2497,7 @@ fn a_trigger_can_be_granted_signal_only_on_runs_of_one_workflow() {
     let allowed = |tenant, sub, action, name: &str| {
         let run = Resource::WorkflowRun {
             org: org("seven30"),
+            project: project("cicada"),
             workflow: name.to_owned(),
             id: "run1".into(),
             owner: "user:alice".into(),
@@ -2529,4 +2532,53 @@ fn a_trigger_can_be_granted_signal_only_on_runs_of_one_workflow() {
         Action::WorkflowSignal,
         "cicada-intent"
     ));
+}
+
+#[test]
+fn workflow_run_inherits_project_membership_in_cedar() {
+    let authz = authorizer(&[(
+        "project-runs",
+        r#"
+        permit(
+            principal == Service::"svc:cicada",
+            action in [Action::"workflow::read", Action::"workflow::signal", Action::"workflow::cancel"],
+            resource is WorkflowRun
+        )
+        when {
+            resource.org == "seven30" &&
+            resource in Project::"cicada"
+        };"#,
+    )]);
+    let in_project = Resource::WorkflowRun {
+        org: org("seven30"),
+        project: project("cicada"),
+        workflow: "cicada-triage".into(),
+        id: "run1".into(),
+        owner: "user:alice".into(),
+    };
+    let other_project = Resource::WorkflowRun {
+        org: org("seven30"),
+        project: project("marrow"),
+        workflow: "other".into(),
+        id: "run2".into(),
+        owner: "user:alice".into(),
+    };
+    assert!(
+        authz
+            .evaluate(&request(
+                service("seven30", "svc:cicada"),
+                Action::WorkflowRead,
+                in_project
+            ))
+            .allowed
+    );
+    assert!(
+        !authz
+            .evaluate(&request(
+                service("seven30", "svc:cicada"),
+                Action::WorkflowRead,
+                other_project
+            ))
+            .allowed
+    );
 }

@@ -11,7 +11,9 @@ use daimyo_types::task::{TriggerInfo, TriggerKind};
 use futures::StreamExt;
 use serde_json::json;
 
-use crate::dto::{StartWorkflowRunRequest, StepTaskDoc, WorkflowRunDoc};
+use crate::dto::{
+    ListWorkflowRunsQuery, Page, StartWorkflowRunRequest, StepTaskDoc, WorkflowRunDoc,
+};
 use crate::extract::{Json, Path, Query};
 use crate::routes::tasks::AfterQuery;
 use crate::state::{ApiState, not_found};
@@ -65,6 +67,58 @@ pub async fn start_workflow_run(
     };
     match state.workflows.start(&principal, request).await {
         Ok(view) => Json(workflow_doc(&view)).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/workflow-runs`.
+#[utoipa::path(
+    get,
+    path = "/v1/workflow-runs",
+    tag = "workflows",
+    params(ListWorkflowRunsQuery),
+    responses(
+        (status = 200, description = "A page of workflow runs, newest first.", body = Page<WorkflowRunDoc>),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid query parameter.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn list_workflow_runs(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Query(query): Query<ListWorkflowRunsQuery>,
+) -> Response {
+    let run_state = match query.state.as_deref() {
+        Some(raw) => match raw.parse::<daimyo_store::workflow_runs::WorkflowRunState>() {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                return crate::problem_response(
+                    Problem::new(ProblemKind::InvalidInput).with_detail(err),
+                );
+            }
+        },
+        None => None,
+    };
+    let cursor = match crate::dto::decode_cursor(query.cursor) {
+        Ok(cursor) => cursor,
+        Err(problem) => return crate::problem_response(problem),
+    };
+    let request = daimyo_workflow::WorkflowRunQuery {
+        org: query.org,
+        project: query.project,
+        workflow: query.workflow,
+        state: run_state,
+        limit: query.limit.unwrap_or(50),
+        cursor,
+    };
+    match state.workflows.list(&principal, request).await {
+        Ok(page) => Json(Page {
+            items: page.items.iter().map(workflow_doc).collect(),
+            next_cursor: crate::dto::encode_cursor(page.next_cursor),
+        })
+        .into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

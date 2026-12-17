@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use daimyo_authz::{Action, Authorizer, AuthzRequest, Resource};
+use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, ListDecision, Resource};
 use daimyo_store::idempotency;
-use daimyo_store::workflow_runs::{self, NewWorkflowRun};
+use daimyo_store::workflow_runs::{self, NewWorkflowRun, WorkflowRunFilter, WorkflowRunRow};
 use daimyo_store::workflow_steps;
 use daimyo_store::workflow_trigger_keys::{self, TriggerKeyAcquire};
 use daimyo_store::workflows;
@@ -24,7 +24,7 @@ use sqlx::PgConnection;
 use crate::engine::{self, WorkflowDeps};
 use crate::error::{conflict, denied, into_problem, invalid_input, not_found};
 use crate::events::emit_run;
-use crate::view::{StartWorkflow, WorkflowRunView};
+use crate::view::{Page, StartWorkflow, WorkflowRunQuery, WorkflowRunView};
 
 /// Scope of the idempotency keys workflow admission records.
 const IDEMPOTENCY_SCOPE: &str = "workflow_runs";
@@ -425,6 +425,96 @@ impl WorkflowAdmission {
         Ok(())
     }
 
+    /// Lists workflow runs `principal` may read, newest first.
+    pub async fn list(
+        &self,
+        principal: &Principal,
+        query: WorkflowRunQuery,
+    ) -> Result<Page<WorkflowRunView>, Problem> {
+        let org = query.org.unwrap_or_else(|| principal.org().clone());
+        let authorizer = self.authz.authorizer(principal.org()).await?;
+        daimyo_authz::admit_list(
+            &authorizer,
+            &self.deps.store,
+            principal,
+            Action::WorkflowRead,
+            &org,
+        )
+        .await?;
+        let limit = query.limit.clamp(1, 200) as usize;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let mut items = Vec::with_capacity(limit);
+        let mut cursor = query.cursor;
+        let mut next_cursor = None;
+        let mut withheld = 0usize;
+        'pages: loop {
+            let filter = WorkflowRunFilter {
+                org: Some(org.as_str()),
+                project: query.project.as_ref().map(ProjectName::as_str),
+                workflow: query.workflow.as_deref(),
+                state: query.state,
+                cursor: cursor.as_deref(),
+                limit: (limit + 1) as i64,
+            };
+            let rows = workflow_runs::list(&mut tx, &filter)
+                .await
+                .map_err(into_problem)?;
+            let has_more = rows.len() > limit;
+            let page_rows = if has_more { &rows[..limit] } else { &rows[..] };
+            let mut last_seen_id = None;
+            for (idx, row) in page_rows.iter().enumerate() {
+                last_seen_id = Some(row.id.clone());
+                let project: ProjectName = row.project.parse().map_err(into_problem)?;
+                let readable = authorizer
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: Action::WorkflowRead,
+                        resource: Resource::WorkflowRun {
+                            org: org.clone(),
+                            project,
+                            workflow: row.workflow.clone(),
+                            id: row.id.clone(),
+                            owner: row.principal.clone(),
+                        },
+                        context: AuthzContext::default(),
+                    })
+                    .allowed;
+                if !readable {
+                    withheld += 1;
+                    continue;
+                }
+                items.push(load_view_from_row(&mut tx, row).await?);
+                if items.len() == limit {
+                    if has_more || idx + 1 < page_rows.len() {
+                        next_cursor = Some(row.id.clone());
+                    }
+                    break 'pages;
+                }
+            }
+            if !has_more {
+                break;
+            }
+            cursor = last_seen_id;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        drop(tx);
+        let _ = daimyo_authz::audit_list(
+            &self.deps.store,
+            principal,
+            &ListDecision {
+                action: Action::WorkflowRead,
+                collection: &format!("orgs/{org}/workflow-runs"),
+                shown: items.len(),
+                withheld,
+            },
+            None,
+        )
+        .await;
+        Ok(Page { items, next_cursor })
+    }
+
     /// Reads one workflow run, authorizing `workflow::read` on its org.
     pub async fn get(&self, principal: &Principal, id: &str) -> Result<WorkflowRunView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
@@ -435,6 +525,7 @@ impl WorkflowAdmission {
             Action::WorkflowRead,
             Resource::WorkflowRun {
                 org: view.org.clone(),
+                project: view.project.clone(),
                 workflow: view.workflow.clone(),
                 id: view.id.clone(),
                 owner,
@@ -463,6 +554,7 @@ impl WorkflowAdmission {
             Action::WorkflowSignal,
             Resource::WorkflowRun {
                 org: row.org_id.parse().map_err(into_problem)?,
+                project: row.project.parse().map_err(into_problem)?,
                 workflow: row.workflow,
                 id: id.into(),
                 owner: row.principal,
@@ -510,6 +602,7 @@ impl WorkflowAdmission {
             Action::WorkflowCancel,
             Resource::WorkflowRun {
                 org: view.org.clone(),
+                project: view.project.clone(),
                 workflow: view.workflow.clone(),
                 id: view.id.clone(),
                 owner,
@@ -592,18 +685,26 @@ async fn run_owner(conn: &mut PgConnection, id: &str) -> Result<String, Problem>
         .ok_or_else(|| not_found("workflow run", id))
 }
 
+async fn load_view_from_row(
+    conn: &mut PgConnection,
+    row: &WorkflowRunRow,
+) -> Result<WorkflowRunView, Problem> {
+    let id = row.id.as_str();
+    let step_tasks = workflow_steps::list_tasks_by_run(conn, id)
+        .await
+        .map_err(into_problem)?;
+    let mut view = WorkflowRunView::from_row(row, step_tasks)?;
+    view.signals=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'name',name,'sequence',seq,'input',input,'status',status,'detail',detail,'sender',sender) FROM workflow_signals WHERE run_id=$1 ORDER BY seq").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
+    view.steps=sqlx::query_scalar("SELECT jsonb_build_object('path',step_path,'state',state,'input',input,'output',output,'error',error) FROM workflow_steps WHERE workflow_run_id=$1 AND step_type IN ('machine','board','await') ORDER BY started_at").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
+    Ok(view)
+}
+
 async fn load_view(conn: &mut PgConnection, id: &str) -> Result<WorkflowRunView, Problem> {
     let row = workflow_runs::get(conn, id)
         .await
         .map_err(into_problem)?
         .ok_or_else(|| not_found("workflow run", id))?;
-    let step_tasks = workflow_steps::list_tasks_by_run(conn, id)
-        .await
-        .map_err(into_problem)?;
-    let mut view = WorkflowRunView::from_row(&row, step_tasks)?;
-    view.signals=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'name',name,'sequence',seq,'input',input,'status',status,'detail',detail,'sender',sender) FROM workflow_signals WHERE run_id=$1 ORDER BY seq").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
-    view.steps=sqlx::query_scalar("SELECT jsonb_build_object('path',step_path,'state',state,'input',input,'output',output,'error',error) FROM workflow_steps WHERE workflow_run_id=$1 AND step_type IN ('machine','board','await') ORDER BY started_at").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
-    Ok(view)
+    load_view_from_row(conn, &row).await
 }
 
 /// Refuses a workflow name that is not a DNS label (§11.5), so the workflow can

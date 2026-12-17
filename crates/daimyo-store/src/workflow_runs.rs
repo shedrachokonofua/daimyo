@@ -275,6 +275,56 @@ pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<WorkflowRun
     row.map(read_run).transpose()
 }
 
+/// Filter for [`list`].
+#[derive(Clone, Debug, Default)]
+pub struct WorkflowRunFilter<'a> {
+    /// Restrict to runs in this org.
+    pub org: Option<&'a str>,
+    /// Restrict to runs in this project.
+    pub project: Option<&'a str>,
+    /// Restrict to runs of this workflow.
+    pub workflow: Option<&'a str>,
+    /// Restrict to runs in this state.
+    pub state: Option<WorkflowRunState>,
+    /// Keyset cursor: only runs with `id < cursor` (newest first).
+    pub cursor: Option<&'a str>,
+    /// Maximum number of rows to return.
+    pub limit: i64,
+}
+
+/// Lists workflow runs matching `filter`, newest first by ULID id.
+pub async fn list(
+    conn: &mut PgConnection,
+    filter: &WorkflowRunFilter<'_>,
+) -> Result<Vec<WorkflowRunRow>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, org_id, project, workflow, generation, input, state, failure,
+               output, deadline, trigger, principal, act, needs_advance,
+               lease_owner, lease_expires_at, created_at, updated_at, ended_at,
+               successor_run_id, continuation_depth, continuation_history,
+               workflow_handles(id) AS open_handles
+        FROM workflow_runs
+        WHERE ($1::text IS NULL OR org_id = $1)
+          AND ($2::text IS NULL OR project = $2)
+          AND ($3::text IS NULL OR workflow = $3)
+          AND ($4::text IS NULL OR state = $4)
+          AND ($5::text IS NULL OR id < $5)
+        ORDER BY id DESC
+        LIMIT $6
+        "#,
+    )
+    .bind(filter.org)
+    .bind(filter.project)
+    .bind(filter.workflow)
+    .bind(filter.state.map(WorkflowRunState::as_str))
+    .bind(filter.cursor)
+    .bind(filter.limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter().map(read_run).collect()
+}
+
 /// Marks a run as needing advance (W3).
 ///
 /// Step completion sources — run terminal transitions, approval

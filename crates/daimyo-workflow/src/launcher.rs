@@ -250,6 +250,7 @@ pub trait TaskLauncher: Send + Sync {
         &self,
         principal: &Principal,
         org: &OrgName,
+        _project: &ProjectName,
         _workflow: &str,
         _run_id: &str,
         owner: &str,

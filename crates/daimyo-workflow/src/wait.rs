@@ -411,10 +411,13 @@ async fn target(
         TargetAccess::SamePrincipal => {}
         TargetAccess::Signal(tasks) => {
             let principal = crate::engine::workflow_principal(parent)?;
+            let project: daimyo_types::ids::ProjectName =
+                row.project.parse().map_err(|_| unavailable())?;
             tasks
                 .authorize_workflow_signal(
                     &principal,
                     principal.org(),
+                    &project,
                     &row.workflow,
                     &row.id,
                     &row.principal,

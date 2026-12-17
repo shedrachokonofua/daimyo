@@ -284,6 +284,23 @@ impl ToolApprovalView {
     }
 }
 
+/// Filter for [`crate::WorkflowAdmission::list`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowRunQuery {
+    /// Organization to list runs in; defaults to the caller's org.
+    pub org: Option<OrgName>,
+    /// Restrict to runs in this project.
+    pub project: Option<ProjectName>,
+    /// Restrict to runs of this workflow.
+    pub workflow: Option<String>,
+    /// Restrict to runs in this state.
+    pub state: Option<daimyo_store::workflow_runs::WorkflowRunState>,
+    /// Maximum number of rows (clamped to 1..=200).
+    pub limit: u32,
+    /// Keyset cursor from a previous page.
+    pub cursor: Option<String>,
+}
+
 /// One page of a keyset listing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

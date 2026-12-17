@@ -936,6 +936,35 @@ pub struct ApprovalDoc {
     pub created_at: DateTime<Utc>,
 }
 
+/// Query parameters of `GET /v1/workflow-runs`.
+#[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct ListWorkflowRunsQuery {
+    /// The organization to list workflow runs in (defaults to the caller's org).
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    #[schema(value_type = Option<String>)]
+    pub org: Option<OrgName>,
+    /// Restrict to workflow runs in this project.
+    #[serde(default)]
+    #[param(value_type = Option<String>)]
+    #[schema(value_type = Option<String>)]
+    pub project: Option<ProjectName>,
+    /// Restrict to runs of this workflow name.
+    #[serde(default)]
+    pub workflow: Option<String>,
+    /// Restrict to runs in this state (`pending`, `running`, `succeeded`, `failed`, `canceled`, `timed_out`, `continued`).
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Maximum number of rows (default 50, max 200).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Keyset cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
 /// Query parameters of `GET /v1/approvals`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]

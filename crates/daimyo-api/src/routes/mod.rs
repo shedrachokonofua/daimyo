@@ -238,6 +238,7 @@ fn authenticated_routes(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
             post(workflows::start_workflow_run),
         )
+        .route("/v1/workflow-runs", get(workflows::list_workflow_runs))
         // The `:cancel` and `:resolve` suffixes arrive inside the `{id}`
         // segment; the handlers strip them (same as `/v1/tasks/{id}:cancel`).
         .route(

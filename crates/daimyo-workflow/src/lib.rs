@@ -46,5 +46,5 @@ pub use script::{ScriptCall, ScriptCallOutcome, ScriptCallSite, poll_call, repor
 pub use triggers::TriggerConsumer;
 pub use view::{
     ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, StepTaskView, ToolApprovalView,
-    WorkflowRunView,
+    WorkflowRunQuery, WorkflowRunView,
 };

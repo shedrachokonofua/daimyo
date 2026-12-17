@@ -1026,6 +1026,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
         &self,
         principal: &daimyo_types::principal::Principal,
         org: &OrgName,
+        project: &daimyo_types::ids::ProjectName,
         workflow: &str,
         run_id: &str,
         owner: &str,
@@ -1039,6 +1040,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             action: Action::WorkflowSignal,
             resource: Resource::WorkflowRun {
                 org: org.clone(),
+                project: project.clone(),
                 workflow: workflow.to_owned(),
                 id: run_id.to_owned(),
                 owner: owner.to_owned(),
