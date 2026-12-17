@@ -135,8 +135,12 @@ pub struct BlockedStep {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExplainReport {
-    /// The run explained.
+    /// The run explained: for a signal, the active run of the chain the
+    /// requested run continued into, as delivery routes it.
     pub run_id: String,
+    /// The run asked about, when delivery would follow continuations past it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed_from: Option<String>,
     /// Its state.
     pub run_state: String,
     /// What was explained.
@@ -164,10 +168,22 @@ pub(crate) async fn explain(
     id: &str,
     probe: ExplainProbe,
 ) -> Result<ExplainReport, Problem> {
-    let run = workflow_runs::get(c, id)
+    let requested = workflow_runs::get(c, id)
         .await
         .map_err(into_problem)?
         .ok_or_else(|| not_found("workflow run", id))?;
+    // Signals follow `successorRunId` to the active run, as `signals::deliver`
+    // routes them; an event wait belongs to the run that registered it.
+    let run = match &probe {
+        ExplainProbe::Event { .. } => requested.clone(),
+        ExplainProbe::Signal { .. } | ExplainProbe::SignalId { .. } => {
+            workflow_runs::follow(c, &requested.id, false)
+                .await
+                .map_err(into_problem)?
+                .unwrap_or_else(|| requested.clone())
+        }
+    };
+    let followed_from = (run.id != requested.id).then(|| requested.id.clone());
     let rows = workflow_steps::list_by_run(c, &run.id)
         .await
         .map_err(into_problem)?;
@@ -186,6 +202,7 @@ pub(crate) async fn explain(
         .collect();
     let mut report = ExplainReport {
         run_id: run.id.clone(),
+        followed_from,
         run_state: run.state.as_str().to_owned(),
         probe: probe.clone(),
         wakes: false,
@@ -196,7 +213,21 @@ pub(crate) async fn explain(
         recorded: None,
     };
     match &probe {
+        ExplainProbe::Event { .. } if run.state.is_terminal() => {
+            // `complete_wait` ignores a match for a run that has ended.
+            report.delivery.push(Check::new(
+                "run",
+                false,
+                format!(
+                    "run is {}; a matching event completes nothing",
+                    run.state.as_str()
+                ),
+            ));
+        }
         ExplainProbe::Event { subject, event } => {
+            report
+                .delivery
+                .push(Check::new("run", true, run.state.as_str()));
             let waits = event_waits_for_run(c, &run.id).await?;
             let now = Utc::now();
             for wait in &waits {
@@ -413,10 +444,17 @@ async fn explain_signal(
         let scope = graph::scope_at(&run.input, &latest, &row.step_path)
             .map_err(|e| invalid_input(e, vec![]))?
             .with_run(crate::continuation::metadata(run));
-        let outcome = dry_check(c, run, &row.step_path, &scope, &input, signal).await?;
+        let mut outcome = dry_check(c, run, &row.step_path, &scope, &input, signal).await?;
+        let winner = outcome
+            .output
+            .as_ref()
+            .and_then(|output| winning_signal_source(&sources, &scope, output));
+        if let (Some(i), Some(returned)) = (winner, outcome.returned.as_mut()) {
+            returned["source"] = json!(i);
+        }
         for (index, src) in sources {
             let checks = source_checks(&src, &scope, signal, name);
-            let verdict = source_verdict(&checks, &outcome, index);
+            let verdict = source_verdict(&checks, &outcome, index, winner);
             report.waiters.push(WaiterExplanation {
                 step_path: row.step_path.clone(),
                 kind: kind.to_owned(),
@@ -435,6 +473,8 @@ async fn explain_signal(
 struct DryOutcome {
     /// The step output, reduced to its kind, winning id and source index.
     returned: Option<Value>,
+    /// The step output in full.
+    output: Option<Value>,
     /// The step would fail with this error.
     error: Option<String>,
     /// The signal's status after the check (`pending`, `consumed`, ...).
@@ -458,6 +498,7 @@ async fn dry_check(
     match result {
         Ok(Some(output)) => {
             outcome.returned = Some(reduce_output(&output, input));
+            outcome.output = Some(output);
         }
         Ok(None) => {}
         Err(StartError::Step(e)) => outcome.error = Some(e),
@@ -480,19 +521,18 @@ async fn dry_check(
     Ok(outcome)
 }
 
-/// Keeps what identifies the winner, not the whole output.
+/// Keeps what identifies the winner, not the whole output. For a signal
+/// output the source is set by [`winning_signal_source`], which can tell two
+/// sources of the same name apart.
 fn reduce_output(output: &Value, input: &Value) -> Value {
     let kind = output["kind"].clone();
-    // A signal output names its signal (or, for `mode: all`, its first).
-    let name = if output["name"].is_null() {
-        &output["signals"][0]["name"]
-    } else {
-        &output["name"]
-    };
-    let source = input["any"].as_array().and_then(|srcs| {
-        srcs.iter()
-            .position(|s| s["kind"] == kind && (kind != "signal" || &s["name"] == name))
-    });
+    let source = (kind != "signal")
+        .then(|| {
+            input["any"]
+                .as_array()
+                .and_then(|srcs| srcs.iter().position(|s| s["kind"] == kind))
+        })
+        .flatten();
     let mut out = json!({"kind": kind});
     if let Some(i) = source {
         out["source"] = json!(i);
@@ -508,8 +548,38 @@ fn reduce_output(output: &Value, input: &Value) -> Value {
     out
 }
 
+/// The `await` source a signal output came from. [`crate::wait::check`]
+/// returns from the first source, in declaration order, that selects
+/// anything; a signal source selects the winner only if the winner passes its
+/// name, filter, `orderBy` and cutoff. So the first signal source whose checks
+/// the winner (the first of a `mode: all` list) passes is the one that won.
+fn winning_signal_source(
+    sources: &[(usize, Value)],
+    scope: &Scope,
+    output: &Value,
+) -> Option<usize> {
+    if output["kind"] != "signal" {
+        return None;
+    }
+    let winner = if output["signals"].is_array() {
+        &output["signals"][0]
+    } else {
+        output
+    };
+    let name = winner["name"].as_str().unwrap_or_default();
+    sources
+        .iter()
+        .find(|(_, src)| {
+            source_checks(src, scope, winner, name)
+                .iter()
+                .all(|c| c.passed)
+        })
+        .map(|(i, _)| *i)
+}
+
 /// The per-source checks for one signal, in the order
-/// [`crate::signals::select`] applies them.
+/// [`crate::signals::select`] applies them (filter, then `orderBy`, then the
+/// cutoff), each evaluated on its own so a failure names the right check.
 pub(crate) fn source_checks(src: &Value, scope: &Scope, signal: &Value, name: &str) -> Vec<Check> {
     let mut checks = vec![];
     let wanted = src["name"].as_str().unwrap_or_default();
@@ -522,89 +592,111 @@ pub(crate) fn source_checks(src: &Value, scope: &Scope, signal: &Value, name: &s
         return checks;
     }
     checks.push(Check::new("name", true, format!("`{name}`")));
-    let candidate = crate::signals::candidate(src, scope, signal);
-    match candidate {
-        Err(e) => {
-            checks.push(Check::new(
-                if src["orderBy"].is_string() && src["filter"].is_null() {
-                    "orderBy"
-                } else {
-                    "filter"
-                },
-                false,
-                format!("error: {e}"),
-            ));
-        }
-        Ok(None) => checks.push(Check::new(
-            "filter",
-            false,
-            format!(
-                "`{}` is false; the signal stays pending for other waits",
-                src["filter"].as_str().unwrap_or_default()
-            ),
-        )),
-        Ok(Some(order)) => {
-            if let Some(f) = src["filter"].as_str() {
-                checks.push(Check::new("filter", true, format!("`{f}` is true")));
-            }
-            if src["orderBy"].is_string() {
-                checks.push(Check::new("orderBy", true, format!("orders as {order}")));
-            }
-            if !src["cutoff"].is_null() {
-                let cmp = crate::signals::compare(&order, &src["cutoff"]);
+    let scope = scope.clone().with_signal(signal.clone());
+    if let Some(filter) = src["filter"].as_str() {
+        let result = daimyo_expr::Expr::compile(filter)
+            .map_err(|e| e.to_string())
+            .and_then(|expr| {
+                expr.eval_bool(&scope, "signal.filter")
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(true) => checks.push(Check::new("filter", true, format!("`{filter}` is true"))),
+            Ok(false) => {
                 checks.push(Check::new(
-                    "cutoff",
-                    cmp == Some(std::cmp::Ordering::Greater),
-                    match cmp {
-                        Some(std::cmp::Ordering::Greater) => {
-                            format!("{order} is above cutoff {}", src["cutoff"])
-                        }
-                        Some(_) => format!(
-                            "{order} is at or below cutoff {}; superseded",
-                            src["cutoff"]
-                        ),
-                        None => format!(
-                            "{order} cannot be compared with cutoff {}; dead-lettered",
-                            src["cutoff"]
-                        ),
-                    },
+                    "filter",
+                    false,
+                    format!("`{filter}` is false; the signal stays pending for other waits"),
                 ));
+                return checks;
+            }
+            Err(e) => {
+                checks.push(Check::new(
+                    "filter",
+                    false,
+                    format!("error: `{filter}`: {e}"),
+                ));
+                return checks;
             }
         }
+    }
+    let order = match src["orderBy"].as_str() {
+        Some(expr) => match graph::eval_input(expr, &scope, "signal.orderBy") {
+            Ok(order) => {
+                checks.push(Check::new("orderBy", true, format!("orders as {order}")));
+                order
+            }
+            Err(e) => {
+                checks.push(Check::new(
+                    "orderBy",
+                    false,
+                    format!("error: `{expr}`: {e}"),
+                ));
+                return checks;
+            }
+        },
+        None => signal["sequence"].clone(),
+    };
+    if !src["cutoff"].is_null() {
+        let cmp = crate::signals::compare(&order, &src["cutoff"]);
+        checks.push(Check::new(
+            "cutoff",
+            cmp == Some(std::cmp::Ordering::Greater),
+            match cmp {
+                Some(std::cmp::Ordering::Greater) => {
+                    format!("{order} is above cutoff {}", src["cutoff"])
+                }
+                Some(_) => format!(
+                    "{order} is at or below cutoff {}; superseded",
+                    src["cutoff"]
+                ),
+                None => format!(
+                    "{order} cannot be compared with cutoff {}; dead-lettered",
+                    src["cutoff"]
+                ),
+            },
+        ));
     }
     checks
 }
 
-/// Combines the pure checks with what the engine's dry run did.
-fn source_verdict(checks: &[Check], outcome: &DryOutcome, index: usize) -> Verdict {
-    let mine = outcome.detail["path"].is_string();
-    match outcome.status.as_str() {
-        "consumed" if mine => {
-            let source = outcome.returned.as_ref().and_then(|r| r["source"].as_u64());
-            return if source.is_none_or(|s| s as usize == index) {
-                Verdict::Wakes
-            } else {
-                Verdict::Outranked
-            };
-        }
-        "superseded" if !outcome.detail["cutoff"].is_null() => return Verdict::Superseded,
-        "superseded" => return Verdict::Outranked,
-        "dead_letter" => return Verdict::DeadLetter,
-        _ => {}
+/// Combines this source's own checks with what the engine's dry run did.
+///
+/// A source is judged by its own checks first: the signal's global status
+/// after the dry run (consumed, superseded, dead-lettered) may have been
+/// caused by another source, and only says something about this one once
+/// this source would have taken the signal. `winner` is the source the step
+/// returned from.
+fn source_verdict(
+    checks: &[Check],
+    outcome: &DryOutcome,
+    index: usize,
+    winner: Option<usize>,
+) -> Verdict {
+    if let Some(failed) = checks.iter().find(|c| !c.passed) {
+        return match failed.check.as_str() {
+            "cutoff" if failed.detail.ends_with("dead-lettered") => Verdict::DeadLetter,
+            "cutoff" => Verdict::Superseded,
+            // An expression over the signal dead-letters it; one over the
+            // step's own inputs fails the step.
+            _ if failed.detail.starts_with("error:") && outcome.status == "dead_letter" => {
+                Verdict::DeadLetter
+            }
+            _ if failed.detail.starts_with("error:") => Verdict::Error,
+            _ => Verdict::NoMatch,
+        };
     }
     if outcome.error.is_some() {
         return Verdict::Error;
     }
-    if checks.iter().any(|c| !c.passed) {
-        return if checks.iter().any(|c| c.detail.starts_with("error:")) {
-            Verdict::Error
-        } else {
-            Verdict::NoMatch
-        };
+    match outcome.status.as_str() {
+        "consumed" if winner == Some(index) => Verdict::Wakes,
+        "superseded" if !outcome.detail["cutoff"].is_null() => Verdict::Superseded,
+        "dead_letter" => Verdict::DeadLetter,
+        // Consumed by another source, superseded by a `latest` winner, or
+        // still pending behind an older signal or an earlier source.
+        _ => Verdict::Outranked,
     }
-    // Passed every check of this source, but still pending: something else
-    // returned first, or an older signal took the single slot.
-    Verdict::Outranked
 }
 
 fn summarize(report: &ExplainReport) -> String {
@@ -750,16 +842,20 @@ async fn insert_probe(
     Ok(json!({"id":id,"input":input,"name":name,"sequence":seq}))
 }
 
+/// A signal of the chain ending at `head`, by id: continuation carries
+/// pending signals forward, and history stays on the run that settled them.
 async fn load_signal(
     c: &mut PgConnection,
-    run: &str,
+    head: &str,
     id: &str,
 ) -> Result<Option<(Value, String, Value)>, Problem> {
     let row = sqlx::query_as::<_, (Value, String, Option<Value>)>(
-        "SELECT jsonb_build_object('id',id,'input',input,'name',name,'sequence',seq),status,detail \
-         FROM workflow_signals WHERE run_id=$1 AND id=$2",
+        "WITH RECURSIVE chain AS (SELECT id FROM workflow_runs WHERE id=$1 \
+           UNION ALL SELECT r.id FROM workflow_runs r JOIN chain c ON r.successor_run_id=c.id) \
+         SELECT jsonb_build_object('id',id,'input',input,'name',name,'sequence',seq),status,detail \
+         FROM workflow_signals WHERE run_id IN (SELECT id FROM chain) AND id=$2",
     )
-    .bind(run)
+    .bind(head)
     .bind(id)
     .fetch_optional(c)
     .await
@@ -921,55 +1017,161 @@ mod tests {
     fn verdict_prefers_what_the_engine_did() {
         let checks = vec![Check::new("name", true, "")];
         let consumed = DryOutcome {
-            returned: Some(json!({"kind":"signal","source":1,"id":"s1"})),
             status: "consumed".into(),
             detail: json!({"path":"steps.w"}),
             ..Default::default()
         };
-        assert_eq!(source_verdict(&checks, &consumed, 1), Verdict::Wakes);
+        assert_eq!(
+            source_verdict(&checks, &consumed, 1, Some(1)),
+            Verdict::Wakes
+        );
         let timer_won = DryOutcome {
             returned: Some(json!({"kind":"timer","source":0})),
             status: "pending".into(),
             ..Default::default()
         };
-        assert_eq!(source_verdict(&checks, &timer_won, 1), Verdict::Outranked);
+        assert_eq!(
+            source_verdict(&checks, &timer_won, 1, None),
+            Verdict::Outranked
+        );
         let cut = DryOutcome {
             status: "superseded".into(),
             detail: json!({"path":"steps.w","cutoff":7}),
             ..Default::default()
         };
-        assert_eq!(source_verdict(&checks, &cut, 1), Verdict::Superseded);
+        assert_eq!(source_verdict(&checks, &cut, 1, None), Verdict::Superseded);
         let lost_latest = DryOutcome {
             status: "superseded".into(),
             detail: json!({"path":"steps.w","winner":"s2"}),
             ..Default::default()
         };
-        assert_eq!(source_verdict(&checks, &lost_latest, 1), Verdict::Outranked);
+        assert_eq!(
+            source_verdict(&checks, &lost_latest, 1, None),
+            Verdict::Outranked
+        );
         let failed = vec![Check::new("filter", false, "`x` is false")];
         let idle = DryOutcome {
             status: "pending".into(),
             ..Default::default()
         };
-        assert_eq!(source_verdict(&failed, &idle, 1), Verdict::NoMatch);
+        assert_eq!(source_verdict(&failed, &idle, 1, None), Verdict::NoMatch);
+    }
+
+    /// Review finding 2: two sources share a name; the earlier one's filter
+    /// rejects the signal, the later one takes it.
+    #[test]
+    fn same_name_sources_credit_the_source_whose_filter_passed() {
+        let scope = Scope::new();
+        let sources = vec![
+            (
+                0,
+                json!({"kind":"signal","name":"edit","filter":"signal.input.doc == 'a'"}),
+            ),
+            (1, json!({"kind":"signal","name":"edit"})),
+        ];
+        let probe =
+            json!({"id":"p","name":"edit","sequence":4,"input":{"doc":"b"},"kind":"signal"});
+        assert_eq!(winning_signal_source(&sources, &scope, &probe), Some(1));
+        let consumed = DryOutcome {
+            status: "consumed".into(),
+            detail: json!({"path":"steps.w","winner":"p"}),
+            ..Default::default()
+        };
+        let first = source_checks(&sources[0].1, &scope, &probe, "edit");
+        let second = source_checks(&sources[1].1, &scope, &probe, "edit");
+        assert_eq!(
+            source_verdict(&first, &consumed, 0, Some(1)),
+            Verdict::NoMatch
+        );
+        assert_eq!(
+            source_verdict(&second, &consumed, 1, Some(1)),
+            Verdict::Wakes
+        );
+
+        // `mode: all` outputs are attributed by their first signal.
+        let all = json!({"kind":"signal","signals":[probe.clone()]});
+        assert_eq!(winning_signal_source(&sources, &scope, &all), Some(1));
+        assert_eq!(
+            winning_signal_source(&sources, &scope, &json!({"kind":"timer"})),
+            None
+        );
+    }
+
+    /// Review finding 3: an unrelated source is judged by its own name check,
+    /// whatever another source did with the signal.
+    #[test]
+    fn an_unrelated_source_is_no_match_whatever_happened_to_the_signal() {
+        let checks = source_checks(
+            &json!({"kind":"signal","name":"other"}),
+            &Scope::new(),
+            &signal(12),
+            "draft.revised",
+        );
+        for (status, detail) in [
+            ("consumed", json!({"path":"steps.w"})),
+            ("superseded", json!({"path":"steps.w","cutoff":7})),
+            ("dead_letter", json!({"path":"steps.w","error":"x"})),
+        ] {
+            let outcome = DryOutcome {
+                status: status.into(),
+                detail,
+                ..Default::default()
+            };
+            assert_eq!(
+                source_verdict(&checks, &outcome, 0, Some(1)),
+                Verdict::NoMatch,
+                "{status}"
+            );
+        }
+    }
+
+    /// Review finding 4: a passing filter and a failing `orderBy` name the
+    /// `orderBy`; a signal-dependent error is a dead letter.
+    #[test]
+    fn an_order_by_error_is_labelled_order_by() {
+        let src = json!({"kind":"signal","name":"draft.revised","mode":"latest",
+            "filter":"signal.input.draft.id == 'd1'","orderBy":"signal.input.draft.missing.deeper"});
+        let checks = source_checks(&src, &Scope::new(), &signal(12), "draft.revised");
+        let names: Vec<_> = checks
+            .iter()
+            .map(|c| (c.check.as_str(), c.passed))
+            .collect();
+        assert_eq!(
+            names,
+            [("name", true), ("filter", true), ("orderBy", false)]
+        );
+        assert!(checks[2].detail.starts_with("error:"));
+        let lettered = DryOutcome {
+            status: "dead_letter".into(),
+            detail: json!({"path":"steps.w","error":"x"}),
+            ..Default::default()
+        };
+        assert_eq!(
+            source_verdict(&checks, &lettered, 0, None),
+            Verdict::DeadLetter
+        );
+        let step_failed = DryOutcome {
+            status: "pending".into(),
+            error: Some("bad".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            source_verdict(&checks, &step_failed, 0, None),
+            Verdict::Error
+        );
     }
 
     #[test]
-    fn reduced_output_points_at_the_source_that_returned() {
-        let input = json!({"any":[
-            {"kind":"signal","name":"a"},{"kind":"signal","name":"b","mode":"all"},{"kind":"timer"}]});
-        let all =
-            json!({"kind":"signal","signals":[{"id":"s1","name":"b"},{"id":"s2","name":"b"}]});
+    fn reduced_output_finds_non_signal_sources_by_kind() {
+        let input = json!({"any":[{"kind":"signal","name":"a"},{"kind":"timer"}]});
+        let timer = json!({"kind":"timer","outcome":"timed_out","deadline":"2000-01-01T00:00:00Z"});
+        assert_eq!(reduce_output(&timer, &input)["source"], 1);
+        // Signal sources are attributed by `winning_signal_source` instead.
+        let all = json!({"kind":"signal","signals":[{"id":"s1","name":"a"}]});
         assert_eq!(
             reduce_output(&all, &input),
-            json!({"kind":"signal","source":1,"ids":["s1","s2"]})
+            json!({"kind":"signal","ids":["s1"]})
         );
-        let one = json!({"kind":"signal","id":"s3","name":"a","input":{}});
-        assert_eq!(
-            reduce_output(&one, &input),
-            json!({"kind":"signal","source":0,"id":"s3"})
-        );
-        let timer = json!({"kind":"timer","outcome":"timed_out","deadline":"2000-01-01T00:00:00Z"});
-        assert_eq!(reduce_output(&timer, &input)["source"], 2);
     }
 
     #[test]

@@ -3691,6 +3691,9 @@ fn render_explain(report: &Value) -> String {
         report["runState"].as_str().unwrap_or_default(),
         report["summary"].as_str().unwrap_or_default(),
     );
+    if let Some(from) = report["followedFrom"].as_str() {
+        let _ = writeln!(out, "(followed continuation from run {from})");
+    }
     for check in report["delivery"].as_array().into_iter().flatten() {
         let _ = writeln!(out, "  {}", check_line(check));
     }

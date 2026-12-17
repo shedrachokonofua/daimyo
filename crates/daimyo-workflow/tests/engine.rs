@@ -5365,6 +5365,77 @@ async fn explain_event_says_which_check_fails_and_changes_nothing() {
         .await
         .unwrap();
     assert!(again.wakes);
+
+    // A run that has ended completes nothing, whatever its waits say.
+    a.cancel(&user(), &id).await.unwrap();
+    let ended = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "ok"))
+        .await
+        .unwrap();
+    assert!(!ended.wakes);
+    assert!(ended.waiters.is_empty());
+    assert!(
+        ended.summary.starts_with("not delivered: run"),
+        "{}",
+        ended.summary
+    );
+}
+
+/// Review finding 1: a signal probe addressed to a continued run follows
+/// `successorRunId` to the active run, as delivery does.
+#[tokio::test]
+async fn explain_signal_follows_a_continued_run_to_its_successor() {
+    use daimyo_workflow::ExplainProbe;
+    let w = World::new(&[]).await;
+    w.mirror(
+        "chain",
+        spec(json!([{"id":"wait","await":{"any":[{"signal":"go"},{"after":"1h"}]}}])),
+    )
+    .await;
+    let first = w.start("chain", json!({})).await;
+    let second = w.start("chain", json!({})).await;
+    assert_eq!(w.drain(&second, 2).await, WorkflowRunState::Running);
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET state='continued', successor_run_id=$2 WHERE id=$1")
+        .bind(&first)
+        .bind(&second)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let a = w.admission();
+    let report = a
+        .explain(
+            &user(),
+            &first,
+            ExplainProbe::Signal {
+                name: "go".into(),
+                input: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.run_id, second);
+    assert_eq!(report.followed_from.as_deref(), Some(first.as_str()));
+    assert!(report.wakes, "{}", report.summary);
+
+    // A signal delivered through the old id is found through it too.
+    let receipt = a
+        .signal(&user(), &first, "go", &Value::Null, None)
+        .await
+        .unwrap();
+    let live = a
+        .explain(
+            &user(),
+            &first,
+            ExplainProbe::SignalId {
+                id: receipt["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.run_id, second);
+    assert!(live.wakes, "{}", live.summary);
 }
 
 async fn w_state(world: &World, id: &str) -> WorkflowRunState {
