@@ -159,6 +159,48 @@ pub fn session_subject(
     )
 }
 
+/// The NATS subject carrying a session's whole durable log, in log order
+/// (§12.2): `daimyo.<org>.sessionlog.<session>`.
+///
+/// Every `session_events` row is published here once, the session's own
+/// `daimyo.session.v1` events and each turn's task events alike, with the
+/// CloudEvent `sequence` set to the row's log sequence: gap-free from 1, the
+/// same number the session SSE uses as its id. One subject filter therefore
+/// replays or follows a session across all its turns. The `SESSIONLOG-<org>`
+/// stream retains it; the per-task and `sessions.` subjects are unchanged.
+pub fn session_log_subject(org: &OrgName, session: &SessionId) -> String {
+    format!(
+        "daimyo.{}.{SESSION_LOG_TOKEN}.{}",
+        subject_token(org),
+        subject_token(session)
+    )
+}
+
+/// The third subject token of [`session_log_subject`].
+pub const SESSION_LOG_TOKEN: &str = "sessionlog";
+
+/// Whether `subject` is a [`session_log_subject`]: one whose messages must
+/// reach JetStream in outbox order (§12.2).
+pub fn is_session_log_subject(subject: &str) -> bool {
+    let mut tokens = subject.split('.');
+    matches!(
+        (
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next(),
+            tokens.next()
+        ),
+        (
+            Some("daimyo"),
+            Some(_),
+            Some(SESSION_LOG_TOKEN),
+            Some(_),
+            None
+        )
+    )
+}
+
 /// Core NATS subject for ephemeral session deltas, outside durable streams.
 pub fn session_live_subject(org: &OrgName, session: &SessionId) -> String {
     format!(
@@ -351,6 +393,28 @@ mod tests {
             session_resource(&agent, &session),
             "agents/marrow/sessions/01JA0EXK2CHVARG90P8QW3S7D5"
         );
+    }
+
+    #[test]
+    fn session_log_subject_is_one_subject_per_session() {
+        let (org, _, _, _) = ids();
+        let session = SessionId::new("01JA0EXK2CHVARG90P8QW3S7D5").unwrap();
+        let subject = session_log_subject(&org, &session);
+        assert_eq!(
+            subject,
+            "daimyo.seven30.sessionlog.01JA0EXK2CHVARG90P8QW3S7D5"
+        );
+        assert!(is_valid_subject(&subject));
+        assert!(is_session_log_subject(&subject));
+        for other in [
+            "daimyo.seven30.sessions.marrow.marrow.01JA0EXK2CHVARG90P8QW3S7D5",
+            "daimyo.seven30.live.sessions.01JA0EXK2CHVARG90P8QW3S7D5",
+            "daimyo.seven30.sessionlog",
+            "daimyo.seven30.sessionlog.a.b",
+            "other.seven30.sessionlog.a",
+        ] {
+            assert!(!is_session_log_subject(other), "{other}");
+        }
     }
 
     #[test]

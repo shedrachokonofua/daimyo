@@ -25,8 +25,8 @@ use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{LockKey, Store};
 use daimyo_types::events::{
     AUDIT_V1, CloudEvent, SANDBOX_V1, SESSION_V1, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind,
-    WORKFLOW_RUN_V1, WORKFLOW_STEP_V1, audit_subject, sandbox_subject, session_subject, source,
-    task_subject,
+    WORKFLOW_RUN_V1, WORKFLOW_STEP_V1, audit_subject, sandbox_subject, session_log_subject,
+    session_subject, source, task_subject,
 };
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
@@ -210,6 +210,22 @@ async fn ensure_streams_creates_the_spec_retention() {
     assert!(tasks.config.duplicate_window >= DUPLICATE_WINDOW);
     assert_eq!(
         tasks.config.retention,
+        async_nats::jetstream::stream::RetentionPolicy::Limits
+    );
+
+    let session_log = js
+        .get_stream(format!("SESSIONLOG-{org}"))
+        .await
+        .expect("session log");
+    let session_log = session_log.cached_info();
+    assert_eq!(
+        session_log.config.subjects,
+        vec![format!("daimyo.{org}.sessionlog.>")]
+    );
+    assert_eq!(session_log.config.max_age, LIMITS_MAX_AGE);
+    assert!(session_log.config.duplicate_window >= DUPLICATE_WINDOW);
+    assert_eq!(
+        session_log.config.retention,
         async_nats::jetstream::stream::RetentionPolicy::Limits
     );
 
@@ -1266,4 +1282,269 @@ async fn outbox_standby_ignores_work_wakes_until_backstop() {
     .expect("standby must still take over at the backstop");
     shutdown.cancel();
     handle.await.unwrap();
+}
+
+/// A hot session of `org` with one running turn; returns both ids.
+async fn session_with_turn(store: &Store, org: &OrgName) -> (SessionId, TaskId) {
+    let session = SessionId::generate();
+    let mut turn = new_task(org, TaskState::Running);
+    turn.session_id = Some(session.to_string());
+    turn.turn = Some(1);
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::sessions::insert(
+        &mut tx,
+        &daimyo_store::sessions::NewSession {
+            id: session.clone(),
+            org: org.clone(),
+            project: ProjectName::new("marrow").unwrap(),
+            agent: AgentName::new("marrow").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            turn_operation: OperationName::new("shape").unwrap(),
+            owner: "user:shdrch".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 600,
+            max_lifetime_s: 86_400,
+            expires_at: Utc::now() + ChronoDuration::days(1),
+        },
+    )
+    .await
+    .expect("insert session");
+    tasks::insert(&mut tx, &turn).await.expect("insert turn");
+    tx.commit().await.expect("commit");
+    (session, turn.id)
+}
+
+/// Appends a `daimyo.session.v1` event to the session's log.
+async fn append_session_event(store: &Store, org: &OrgName, session: &SessionId, state: &str) {
+    let project = ProjectName::new("marrow").unwrap();
+    let agent = AgentName::new("marrow").unwrap();
+    let event = CloudEvent::new(
+        source(org, &project),
+        format!("agents/marrow/sessions/{session}"),
+        SESSION_V1,
+        0,
+        json!({"state": state}),
+    );
+    let mut tx = store.engine_tx().await.expect("tx");
+    daimyo_store::sessions::append_event(
+        &mut tx,
+        session,
+        event,
+        Some(&session_subject(org, &project, &agent, session)),
+    )
+    .await
+    .expect("append session event");
+    tx.commit().await.expect("commit");
+}
+
+/// Every message on `subject` in `SESSIONLOG-<org>`, in stream order, as
+/// (stream sequence, event).
+async fn session_log_messages(
+    nats: &NatsRouter,
+    org: &OrgName,
+    subject: &str,
+) -> Vec<(u64, CloudEvent)> {
+    let stream = nats
+        .for_org(org)
+        .get_stream(format!("SESSIONLOG-{org}"))
+        .await
+        .expect("stream");
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            filter_subject: subject.to_owned(),
+            deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::All,
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::None,
+            ..Default::default()
+        })
+        .await
+        .expect("consumer");
+    let pending = consumer.cached_info().num_pending as usize;
+    let mut messages = consumer.messages().await.expect("messages");
+    let mut out = Vec::with_capacity(pending);
+    while out.len() < pending {
+        let message = tokio::time::timeout(Duration::from_secs(5), messages.next())
+            .await
+            .expect("message arrives")
+            .expect("open")
+            .expect("message");
+        let sequence = message.info().expect("info").stream_sequence;
+        out.push((sequence, serde_json::from_slice(&message.payload).unwrap()));
+    }
+    out
+}
+
+async fn publish_all(store: &Store, nats: &NatsRouter) {
+    while publish_batch(store, nats, None).await.expect("publish") > 0 {}
+}
+
+#[tokio::test]
+async fn session_log_subject_carries_the_whole_log_in_log_order() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let (session, turn) = session_with_turn(&store, &org).await;
+    let other_turn = {
+        let mut task = new_task(&org, TaskState::Running);
+        task.session_id = Some(session.to_string());
+        task.turn = Some(2);
+        let mut tx = store.engine_tx().await.expect("tx");
+        tasks::insert(&mut tx, &task).await.expect("insert");
+        tx.commit().await.expect("commit");
+        task.id
+    };
+
+    append_session_event(&store, &org, &session, "hot").await;
+    let first = progress_event(&org, &turn, "one");
+    append_progress(&store, &org, &turn, &first).await;
+    append_progress(
+        &store,
+        &org,
+        &other_turn,
+        &progress_event(&org, &other_turn, "a"),
+    )
+    .await;
+    append_progress(&store, &org, &turn, &progress_event(&org, &turn, "two")).await;
+    // The next session event copies the turns' events in ahead of itself.
+    append_session_event(&store, &org, &session, "cold").await;
+    publish_all(&store, &nats).await;
+
+    let log = session_log_messages(&nats, &org, &session_log_subject(&org, &session)).await;
+    let sequences: Vec<i64> = log.iter().map(|(_, event)| event.sequence).collect();
+    assert_eq!(sequences, [1, 2, 3, 4, 5], "gap-free log sequence from 1");
+    let stream_order: Vec<u64> = log.iter().map(|(seq, _)| *seq).collect();
+    assert!(
+        stream_order.windows(2).all(|w| w[0] < w[1]),
+        "stream order is log order"
+    );
+    assert_eq!(log[0].1.r#type, SESSION_V1);
+    assert_eq!(log[1].1.id, first.id, "a copied turn event keeps its id");
+    assert_eq!(log[4].1.r#type, SESSION_V1);
+
+    // The log matches what the session SSE replays from PostgreSQL.
+    let mut tx = store.engine_tx().await.expect("tx");
+    let stored = daimyo_store::sessions::log_after(&mut tx, &session, 0, 100)
+        .await
+        .expect("log");
+    drop(tx);
+    let stored: Vec<(String, i64)> = stored.into_iter().map(|e| (e.id, e.sequence)).collect();
+    let published: Vec<(String, i64)> = log.into_iter().map(|(_, e)| (e.id, e.sequence)).collect();
+    assert_eq!(published, stored);
+
+    // The originals still reach TASKS: the copies reuse their ids, but in a
+    // stream of their own, so neither side is deduplicated away.
+    assert_eq!(stream_messages(&nats, &org, "TASKS").await, 3 + 2);
+    assert_eq!(stream_messages(&nats, &org, "SESSIONLOG").await, 5);
+}
+
+#[tokio::test]
+async fn a_backing_off_session_log_row_holds_back_its_subject_only() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let log = session_log_subject(&org, &SessionId::generate());
+    let event = |n: i64| {
+        let mut event = CloudEvent::new(
+            source(&org, &ProjectName::new("marrow").unwrap()),
+            "x",
+            SESSION_V1,
+            n,
+            json!({}),
+        );
+        event.sequence = n;
+        event
+    };
+    let other = session_log_subject(&org, &SessionId::generate());
+    let task = TaskId::generate();
+    let ids = insert_rows(
+        &store,
+        &org,
+        &[
+            (log.clone(), event(1)),
+            (log.clone(), event(2)),
+            (other.clone(), event(1)),
+            (subject(&org, &task, TaskSubjectKind::Event), event(9)),
+            (log.clone(), event(3)),
+        ],
+    )
+    .await;
+    // The first row failed once and is backing off.
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        outbox::record_failure(&mut tx, ids[0], "boom", Duration::from_secs(60))
+            .await
+            .expect("fail");
+        tx.commit().await.expect("commit");
+    }
+
+    assert_eq!(
+        publish_batch(&store, &nats, None).await.expect("publish"),
+        2
+    );
+    assert!(session_log_messages(&nats, &org, &log).await.is_empty());
+    assert_eq!(session_log_messages(&nats, &org, &other).await.len(), 1);
+    assert_eq!(stream_messages(&nats, &org, "TASKS").await, 1);
+    // Held rows are deferred to the head's retry, not failed, and not due.
+    for id in [ids[1], ids[4]] {
+        let row = outbox_row(&store, id).await;
+        assert_eq!(row.attempts, 0);
+        assert_eq!(
+            row.next_attempt_at,
+            outbox_row(&store, ids[0]).await.next_attempt_at
+        );
+    }
+    assert!(unpublished(&store).await.is_empty(), "nothing else is due");
+
+    {
+        let mut tx = store.engine_tx().await.expect("tx");
+        outbox::make_due_all(&mut tx).await.expect("due");
+        tx.commit().await.expect("commit");
+    }
+    publish_all(&store, &nats).await;
+    let sequences: Vec<i64> = session_log_messages(&nats, &org, &log)
+        .await
+        .into_iter()
+        .map(|(_, e)| e.sequence)
+        .collect();
+    assert_eq!(sequences, [1, 2, 3], "the retry keeps the log in order");
+}
+
+#[tokio::test]
+async fn the_pump_publishes_turn_events_with_no_reader() {
+    let org = unique_org();
+    let store = migrated_store().await;
+    let nats = router().await;
+    let (session, turn) = session_with_turn(&store, &org).await;
+    let shutdown = CancellationToken::new();
+    let pump = tokio::spawn(
+        daimyo_events::SessionLogPump::new(store.share())
+            .with_backstop(Duration::from_secs(600))
+            .run(shutdown.clone()),
+    );
+    let publisher = tokio::spawn(
+        OutboxPublisher::new(store.share(), nats.clone())
+            .with_backstop(Duration::from_millis(200))
+            .run(shutdown.clone()),
+    );
+    // Let the pump subscribe (it sweeps hot sessions first, finding nothing).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let event = progress_event(&org, &turn, "live");
+    append_progress(&store, &org, &turn, &event).await;
+
+    let subject = session_log_subject(&org, &session);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let log = loop {
+        nats.ensure_streams(&org).await.expect("streams");
+        let log = session_log_messages(&nats, &org, &subject).await;
+        if !log.is_empty() || tokio::time::Instant::now() > deadline {
+            break log;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    shutdown.cancel();
+    let _ = pump.await;
+    let _ = publisher.await;
+    assert_eq!(log.len(), 1, "the turn event reached the log subject");
+    assert_eq!(log[0].1.id, event.id);
+    assert_eq!(log[0].1.sequence, 1);
 }

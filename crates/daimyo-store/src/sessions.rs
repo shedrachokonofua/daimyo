@@ -24,7 +24,7 @@ use rust_decimal::Decimal;
 use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
-use daimyo_types::events::CloudEvent;
+use daimyo_types::events::{CloudEvent, session_log_subject};
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId,
 };
@@ -1314,7 +1314,9 @@ pub async fn active_turns(conn: &mut PgConnection, session: &SessionId) -> Resul
 /// are copied in, so the event lands after everything its transaction can
 /// see. The event takes the log's next sequence, which is also its CloudEvent
 /// `sequence`: a `daimyo.session.v1` event published on `subject` carries the
-/// same id and sequence the session SSE replays. Returns the event as stored.
+/// same id and sequence the session SSE replays. Every appended row, copied
+/// or not, is also queued on the session's log subject
+/// ([`session_log_subject`]). Returns the event as stored.
 pub async fn append_event(
     conn: &mut PgConnection,
     session: &SessionId,
@@ -1334,6 +1336,7 @@ pub async fn append_event(
     )
     .execute(&mut *conn)
     .await?;
+    queue_log_row(conn, session, &org, &payload).await?;
     set_next_sequence(conn, session, next + 1).await?;
     // The same transaction, so a listener sees the row the moment it commits.
     crate::log_wake::notify_session(conn, session.as_str()).await?;
@@ -1381,6 +1384,20 @@ pub async fn sync_log(conn: &mut PgConnection, session: &SessionId) -> Result<()
         crate::log_wake::notify_session(conn, session.as_str()).await?;
     }
     Ok(())
+}
+
+/// The sessions whose turns may still be adding events: every `hot` one.
+///
+/// A turn only runs while its session holds a pod, and a session leaving
+/// `hot` appends its state event, which copies the turns' events first, so
+/// these are the only logs [`sync_log`] can find behind.
+pub async fn hot_ids(conn: &mut PgConnection) -> Result<Vec<SessionId>> {
+    let ids: Vec<String> = sqlx::query_scalar("SELECT id FROM sessions WHERE state = 'hot'")
+        .fetch_all(conn)
+        .await?;
+    ids.into_iter()
+        .map(|id| parse_id::<SessionId>("session", id))
+        .collect()
 }
 
 /// The session log after `after`, oldest first, at most `limit` events.
@@ -1582,11 +1599,42 @@ async fn copy_turn_events(
         )
         .execute(&mut *conn)
         .await?;
+        // The copy keeps the task event's id and body; only `sequence` moves
+        // to the log's numbering, as `log_after` reports it.
+        let mut payload = row.event;
+        if let Some(fields) = payload.as_object_mut() {
+            fields.insert("sequence".to_owned(), Value::from(next));
+        }
+        queue_log_row(conn, session, org, &payload).await?;
         next += 1;
     }
     // Once, for the whole copy: a listener re-reads and finds every row.
     crate::log_wake::notify_session(conn, session.as_str()).await?;
     Ok(next)
+}
+
+/// Queues one `session_events` row on the session's log subject (§12.2).
+///
+/// Called with the session row locked, right after the row is inserted, so
+/// the outbox ids of one session rise with its log sequence and the publisher,
+/// which keeps a log subject in outbox order, delivers the log in order.
+async fn queue_log_row(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    payload: &Value,
+) -> Result<()> {
+    let org_name = OrgName::new(org.to_owned())
+        .map_err(|err| StoreError::invalid_id("org", org.to_owned(), err))?;
+    sqlx::query!(
+        "INSERT INTO outbox (org_id, subject, event) VALUES ($1, $2, $3)",
+        org,
+        session_log_subject(&org_name, session),
+        payload
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
 }
 
 async fn set_next_sequence(conn: &mut PgConnection, session: &SessionId, next: i64) -> Result<()> {

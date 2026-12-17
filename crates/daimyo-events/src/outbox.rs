@@ -1,6 +1,6 @@
 //! The outbox publisher: one replica moves committed events to JetStream (D17).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +8,7 @@ use async_nats::jetstream::context::PublishErrorKind;
 use daimyo_store::log_wake::LogWake;
 use daimyo_store::outbox::{self, OutboxRow};
 use daimyo_store::{LockKey, Store};
-use daimyo_types::events::{CloudEvent, is_valid_subject};
+use daimyo_types::events::{CloudEvent, is_session_log_subject, is_valid_subject};
 use daimyo_types::ids::OrgName;
 use serde::Deserialize;
 use tokio::time::sleep;
@@ -193,12 +193,21 @@ pub async fn publish_batch(
 
     // Each org's `ensure_streams` outcome for this batch, `Some(error)` on failure.
     let mut ensured: HashMap<String, Option<String>> = HashMap::new();
+    let pending = outbox::pending_on_subjects(&mut tx, &OrderedSubjects::in_batch(&rows)).await?;
+    let mut ordered = OrderedSubjects::new(pending);
     let mut published = Vec::with_capacity(rows.len());
     let mut acknowledged = Vec::with_capacity(rows.len());
     let mut dead = Vec::new();
     for row in &rows {
+        if let Some(head) = ordered.waiting_on(row) {
+            // An older row on this session log subject has not reached
+            // JetStream yet; publishing this one now would reorder the log.
+            outbox::defer_behind(&mut tx, row.id, head).await?;
+            continue;
+        }
         match publish_row(nats, row, &mut ensured).await {
             Ok(event) => {
+                ordered.sent(row);
                 published.push(row.id);
                 let lag = (chrono::Utc::now() - row.created_at)
                     .to_std()
@@ -214,6 +223,9 @@ pub async fn publish_batch(
                     "outbox row can never publish; dead-lettering"
                 );
                 outbox::mark_dead(&mut tx, row.id, &failure.error).await?;
+                // A dead row never publishes: the rows behind it go ahead and
+                // the log subject has a gap readers fill from the session log.
+                ordered.sent(row);
                 dead.push(row.org_id.clone());
             }
             Err(failure) => {
@@ -245,6 +257,62 @@ pub async fn publish_batch(
         }
     }
     Ok(published.len())
+}
+
+/// The session log subjects in a batch, which must reach JetStream in outbox
+/// order (§12.2).
+///
+/// A session's log rows are queued under its row lock, so their outbox ids
+/// rise with the log sequence. Rows otherwise publish independently: a row
+/// that fails is retried later while the rows behind it go ahead. On a log
+/// subject that would reorder the log in the stream, so a row there waits
+/// until every older live row on its subject has been acknowledged: when an
+/// older one is backing off, missing from the batch, or failed just now, the
+/// row is deferred to that row's next attempt (see
+/// [`outbox::defer_behind`]) instead of published. A dead-lettered row does not
+/// hold its subject; it leaves a gap.
+struct OrderedSubjects {
+    /// Per log subject in the batch: its live unpublished row ids, oldest
+    /// first, as of the start of the batch, minus those settled since.
+    pending: HashMap<String, VecDeque<i64>>,
+}
+
+impl OrderedSubjects {
+    /// The session log subjects among `rows`, each once.
+    fn in_batch(rows: &[OutboxRow]) -> Vec<String> {
+        let mut subjects: Vec<String> = rows
+            .iter()
+            .filter(|row| is_session_log_subject(&row.subject))
+            .map(|row| row.subject.clone())
+            .collect();
+        subjects.sort_unstable();
+        subjects.dedup();
+        subjects
+    }
+
+    /// From [`outbox::pending_on_subjects`] for [`Self::in_batch`].
+    fn new(rows: Vec<(String, i64)>) -> Self {
+        let mut pending: HashMap<String, VecDeque<i64>> = HashMap::new();
+        for (subject, id) in rows {
+            pending.entry(subject).or_default().push_back(id);
+        }
+        Self { pending }
+    }
+
+    /// The older row `row` must wait for, or `None` when it may publish.
+    fn waiting_on(&self, row: &OutboxRow) -> Option<i64> {
+        let head = *self.pending.get(&row.subject)?.front()?;
+        (head < row.id).then_some(head)
+    }
+
+    /// `row` was acknowledged or dead-lettered: the next row may go.
+    fn sent(&mut self, row: &OutboxRow) {
+        if let Some(queue) = self.pending.get_mut(&row.subject)
+            && queue.front() == Some(&row.id)
+        {
+            queue.pop_front();
+        }
+    }
 }
 
 /// Why a row failed to publish: a permanent failure dead-letters the row, a
@@ -361,6 +429,49 @@ async fn wait_for_work(shutdown: &CancellationToken, wake: &mut LogWake, duratio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row(id: i64, subject: &str) -> OutboxRow {
+        OutboxRow {
+            id,
+            org_id: "alpha".to_owned(),
+            subject: subject.to_owned(),
+            event: serde_json::Value::Null,
+            created_at: chrono::Utc::now(),
+            attempts: 0,
+            last_error: None,
+            next_attempt_at: None,
+            dead_at: None,
+        }
+    }
+
+    #[test]
+    fn a_session_log_row_waits_for_every_older_row_on_its_subject() {
+        let log = "daimyo.alpha.sessionlog.s1";
+        let other = "daimyo.alpha.sessionlog.s2";
+        let task = "daimyo.alpha.tasks.p.a.t.event";
+        let batch = [row(3, log), row(4, task), row(5, log), row(6, other)];
+        assert_eq!(OrderedSubjects::in_batch(&batch), [log, other]);
+        // Row 1 on `log` is backing off, so it is not in the batch.
+        let mut ordered = OrderedSubjects::new(vec![
+            (log.to_owned(), 1),
+            (log.to_owned(), 3),
+            (log.to_owned(), 5),
+            (other.to_owned(), 6),
+        ]);
+        assert_eq!(ordered.waiting_on(&batch[0]), Some(1));
+        assert_eq!(
+            ordered.waiting_on(&batch[1]),
+            None,
+            "task subjects never wait"
+        );
+        assert_eq!(ordered.waiting_on(&batch[3]), None);
+        // Once row 1 settles, rows 3 and then 5 go in order.
+        ordered.sent(&row(1, log));
+        assert_eq!(ordered.waiting_on(&batch[0]), None);
+        assert_eq!(ordered.waiting_on(&batch[2]), Some(3));
+        ordered.sent(&batch[0]);
+        assert_eq!(ordered.waiting_on(&batch[2]), None);
+    }
 
     #[test]
     fn retry_delay_doubles_up_to_five_minutes() {

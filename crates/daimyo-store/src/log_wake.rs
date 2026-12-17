@@ -182,6 +182,8 @@ struct Hub {
     tasks: HashMap<String, broadcast::Sender<String>>,
     work: HashMap<String, broadcast::Sender<String>>,
     gates: HashMap<String, broadcast::Sender<String>>,
+    /// Subscribers to every session's wakes, under [`GATE_KEY`].
+    all_sessions: HashMap<String, broadcast::Sender<String>>,
     /// Wake subscriptions this process currently holds. One while any
     /// stream is open; a listener whose subscription ended is replaced by
     /// the next subscriber, never stacked on top of a live one.
@@ -205,6 +207,7 @@ impl Hub {
             tasks: HashMap::new(),
             work: HashMap::new(),
             gates: HashMap::new(),
+            all_sessions: HashMap::new(),
             listeners: 0,
             listener: None,
             attached: tokio::sync::watch::channel(0).0,
@@ -218,6 +221,7 @@ impl Hub {
             || !self.tasks.is_empty()
             || !self.work.is_empty()
             || !self.gates.is_empty()
+            || !self.all_sessions.is_empty()
     }
 
     fn map(&mut self, kind: &Kind) -> &mut HashMap<String, broadcast::Sender<String>> {
@@ -226,6 +230,7 @@ impl Hub {
             Kind::Task => &mut self.tasks,
             Kind::Work => &mut self.work,
             Kind::Gate => &mut self.gates,
+            Kind::AllSessions => &mut self.all_sessions,
         }
     }
 
@@ -344,6 +349,7 @@ enum Kind {
     Task,
     Work,
     Gate,
+    AllSessions,
 }
 
 impl LogWake {
@@ -370,6 +376,13 @@ impl LogWake {
     /// [`Self::next_gate`].
     pub fn gate(store: &Store) -> Self {
         Self::open(store, Kind::Gate, GATE_KEY)
+    }
+
+    /// Subscribes to every session's log wakes; read them with
+    /// [`Self::next_session`]. For a loop that acts on whichever session's
+    /// log grew, such as the session log publisher.
+    pub fn all_sessions(store: &Store) -> Self {
+        Self::open(store, Kind::AllSessions, GATE_KEY)
     }
 
     fn open(store: &Store, kind: Kind, id: &str) -> Self {
@@ -456,6 +469,14 @@ impl LogWake {
                 }
             }
         }
+    }
+
+    /// Resolves with the id of the next session whose log grew, or `None`
+    /// when this subscriber fell behind and lost some: the caller then
+    /// rechecks every session it cares about. For [`Self::all_sessions`].
+    pub async fn next_session(&mut self) -> Option<String> {
+        // Same payload shape as a gate wake: `<kind>:<id>`.
+        self.next_gate().await
     }
 
     /// Drops queued wakes, returning whether any hint was consumed.
@@ -661,6 +682,11 @@ fn dispatch(hub: &SharedHub, payload: &str) {
         // `send` fails only when nobody is waiting, which is the same as the
         // id not being in the map: a stream that ended between the lookup and
         // the send. Nothing is owed to it.
+        let _ = tx.send(payload.to_owned());
+    }
+    if prefix == "s"
+        && let Some(tx) = hub.all_sessions.get(GATE_KEY)
+    {
         let _ = tx.send(payload.to_owned());
     }
 }

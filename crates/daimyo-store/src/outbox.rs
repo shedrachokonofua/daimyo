@@ -160,6 +160,45 @@ pub async fn count_failing_by_org(conn: &mut PgConnection) -> Result<Vec<(String
         .collect())
 }
 
+/// The ids of every unpublished, live (not dead) row on each of `subjects`,
+/// oldest first, due or not: what an ordered subject still owes JetStream.
+pub async fn pending_on_subjects(
+    conn: &mut PgConnection,
+    subjects: &[String],
+) -> Result<Vec<(String, i64)>> {
+    if subjects.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT subject, id FROM outbox \
+         WHERE published_at IS NULL AND dead_at IS NULL AND subject = ANY($1) \
+         ORDER BY id",
+    )
+    .bind(subjects)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows)
+}
+
+/// Holds row `id` back until row `head` (an older row on the same ordered
+/// subject) is due, so the publisher retries `head` first.
+///
+/// Only `next_attempt_at` moves: the row has not failed, so its attempts and
+/// error stay as they are. A `head` that is already due (or gone) makes the
+/// row due now.
+pub async fn defer_behind(conn: &mut PgConnection, id: i64, head: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE outbox SET next_attempt_at = \
+             COALESCE((SELECT next_attempt_at FROM outbox WHERE id = $2), now()) \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(head)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Inserts one unpublished outbox row, as a committed event awaiting publication.
 pub async fn insert(
     conn: &mut PgConnection,

@@ -68,6 +68,9 @@ pub enum LockKey {
     McpWebhooks,
     /// The asynchronous audit-chain linker (§15.2, Q6).
     AuditLinker,
+    /// The session log publisher, which copies turn events into session logs
+    /// as they happen (§12.2).
+    SessionLog,
 }
 
 impl LockKey {
@@ -87,6 +90,7 @@ impl LockKey {
             LockKey::MemoryUpkeep => 11,
             LockKey::McpWebhooks => 12,
             LockKey::AuditLinker => 13,
+            LockKey::SessionLog => 14,
         }
     }
 }

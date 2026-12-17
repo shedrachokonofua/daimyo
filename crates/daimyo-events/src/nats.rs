@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use async_nats::jetstream::Context;
 use async_nats::jetstream::stream::{Config, RetentionPolicy};
+use daimyo_types::events::SESSION_LOG_TOKEN;
 use daimyo_types::ids::OrgName;
 
 use crate::error::{Error, Result};
 
-/// How long `TASKS`, `WORKFLOWS` and `AUDIT` keep messages (§12.2).
+/// How long `TASKS`, `SESSIONLOG`, `WORKFLOWS` and `AUDIT` keep messages (§12.2).
 pub const LIMITS_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How long `TRIGGERS` keeps an unacknowledged message (§12.2).
 pub const TRIGGERS_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -83,7 +84,8 @@ impl NatsTls {
 pub struct StreamPolicy {
     /// Replication factor (`num_replicas`) for every per-org stream.
     pub replicas: usize,
-    /// Maximum age for `TASKS-<org>` messages.
+    /// Maximum age for `TASKS-<org>` and `SESSIONLOG-<org>` messages: a
+    /// session's log is the same execution history, regrouped.
     pub tasks_max_age: Duration,
     /// Maximum age for `WORKFLOWS-<org>` messages.
     pub workflows_max_age: Duration,
@@ -233,12 +235,18 @@ async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context
     Ok((client, context))
 }
 
-/// Creates or reconciles the org's `TASKS`, `WORKFLOWS`, `TRIGGERS` and
-/// `AUDIT` streams (§12.2), so every durable subject Daimyo publishes lands in
-/// one. Live deltas use core NATS and must never overlap these streams.
+/// Creates or reconciles the org's `TASKS`, `SESSIONLOG`, `WORKFLOWS`,
+/// `TRIGGERS` and `AUDIT` streams (§12.2), so every durable subject Daimyo
+/// publishes lands in one. Live deltas use core NATS and must never overlap
+/// these streams.
 ///
 /// `TASKS` retains `daimyo.<org>.tasks.>`, `daimyo.<org>.sessions.>`,
-/// `daimyo.<org>.sandboxes.>` and `daimyo.<org>.swarms.>` (execution events). `WORKFLOWS`
+/// `daimyo.<org>.sandboxes.>` and `daimyo.<org>.swarms.>` (execution events).
+/// `SESSIONLOG` retains `daimyo.<org>.sessionlog.>`, one subject per session
+/// carrying its whole log in log order. It is a stream of its own because its
+/// messages reuse the CloudEvent ids of the task and session events they
+/// copy, and JetStream deduplicates `Nats-Msg-Id` stream-wide: in `TASKS`
+/// the copy would be dropped as a duplicate of the original. `WORKFLOWS`
 /// retains `daimyo.<org>.workflows.>` and `daimyo.<org>.approvals.>`. `TRIGGERS`
 /// is a work queue over `daimyo.<org>.ext.>`. `AUDIT` retains `daimyo.<org>.audit`;
 /// the PostgreSQL hash chain stays the audit source of truth (§15.2). Every stream
@@ -261,7 +269,7 @@ pub async fn ensure_streams_with(js: &Context, org: &OrgName, policy: &StreamPol
 }
 
 /// The §12.2 stream configs for `org` under `policy`.
-fn stream_configs(org: &OrgName, policy: &StreamPolicy) -> [Config; 4] {
+fn stream_configs(org: &OrgName, policy: &StreamPolicy) -> [Config; 5] {
     let replicas = policy.replicas.max(1);
     [
         Config {
@@ -273,6 +281,14 @@ fn stream_configs(org: &OrgName, policy: &StreamPolicy) -> [Config; 4] {
                 format!("daimyo.{org}.swarms.>"),
                 format!("daimyo.{org}.costs.>"),
             ],
+            num_replicas: replicas,
+            max_age: policy.tasks_max_age,
+            duplicate_window: DUPLICATE_WINDOW,
+            ..Default::default()
+        },
+        Config {
+            name: stream_name(org, "SESSIONLOG"),
+            subjects: vec![format!("daimyo.{org}.{SESSION_LOG_TOKEN}.>")],
             num_replicas: replicas,
             max_age: policy.tasks_max_age,
             duplicate_window: DUPLICATE_WINDOW,
@@ -309,7 +325,8 @@ fn stream_configs(org: &OrgName, policy: &StreamPolicy) -> [Config; 4] {
     ]
 }
 
-/// `TASKS-<org>`, `WORKFLOWS-<org>`, `TRIGGERS-<org>` or `AUDIT-<org>`.
+/// `TASKS-<org>`, `SESSIONLOG-<org>`, `WORKFLOWS-<org>`, `TRIGGERS-<org>` or
+/// `AUDIT-<org>`.
 pub(crate) fn stream_name(org: &OrgName, kind: &str) -> String {
     format!("{kind}-{org}")
 }
@@ -425,6 +442,43 @@ mod tests {
         ] {
             assert!(!subjects_overlap(safe, live), "must accept {safe}");
         }
+    }
+
+    #[test]
+    fn stream_configs_never_share_a_subject() {
+        // JetStream refuses a stream whose subjects overlap another's, and
+        // a published message must land in exactly one stream.
+        let org = OrgName::new("alpha").expect("org");
+        let configs = stream_configs(&org, &StreamPolicy::default());
+        for (i, left) in configs.iter().enumerate() {
+            for right in &configs[i + 1..] {
+                for a in &left.subjects {
+                    for b in &right.subjects {
+                        assert!(
+                            !subjects_overlap(a, b),
+                            "{} {a} overlaps {} {b}",
+                            left.name,
+                            right.name
+                        );
+                    }
+                }
+            }
+        }
+        let session_log = daimyo_types::events::session_log_subject(
+            &org,
+            &daimyo_types::ids::SessionId::generate(),
+        );
+        let owners: Vec<_> = configs
+            .iter()
+            .filter(|config| {
+                config
+                    .subjects
+                    .iter()
+                    .any(|s| subjects_overlap(s, &session_log))
+            })
+            .map(|config| config.name.as_str())
+            .collect();
+        assert_eq!(owners, ["SESSIONLOG-alpha"]);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use daimyo_broker::{
 };
 use daimyo_config::Controller;
 use daimyo_engine::{Engine, EngineConfig, EngineDeps};
-use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher};
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter, OutboxPublisher, SessionLogPump};
 use daimyo_identity::{
     LocalSigner, OpenBao, OpenBaoAuthMethod, Signer, TaskTokenIssuer, TransitSigner,
 };
@@ -634,6 +634,19 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 .with_observer(Arc::new(outbox_metrics.clone()));
             async move {
                 publisher.run(shutdown).await;
+                Ok(())
+            }
+        });
+    }
+
+    if roles.outbox {
+        // Feeds the outbox: copies turn events into session logs as they
+        // commit, queuing each on its session log subject (§12.2).
+        let pump_store = store.share();
+        spawn_supervised(&mut tasks, "session log pump", &shutdown, move |shutdown| {
+            let pump = SessionLogPump::new(pump_store.share());
+            async move {
+                pump.run(shutdown).await;
                 Ok(())
             }
         });
