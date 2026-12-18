@@ -75,6 +75,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-3 | S+L | An `in_progress` item whose lease expires returns to `open` with `attempts + 1` while attempts remain, else fails; a live holder's lease is renewed before it lapses. | `daimyo-kernel/src/board.rs` `retryable`, `next`; `daimyo-store/src/board.rs` `settle`, `sweep` |
 | INV-BOARD-4 | S+L | Cancelling an `in_progress` item is cooperative: `cancel_requested`, then `canceled` when the cancel turn ends; an item not in progress is `canceled` at once. | `daimyo-kernel/src/board.rs` `next`; `daimyo-store/src/board.rs` `cancel_with_mode`, `end_turn` |
 | INV-BOARD-5 | S | Task states follow exactly the §8.1 edges; terminal states (`succeeded`, `needs_review`, `failed`, `canceled`, `timed_out`, `lost`, `rejected`) have no outgoing edge. | `daimyo-kernel/src/task.rs` `next` (via `daimyo-engine/src/machine.rs` `next_state`); `daimyo-store/src/tasks.rs` `transition` (CAS on `from`) |
+| INV-BOARD-6 | S+L | A `scaleOn: board` pool recruits exactly the role items that no free (idle or booting) member takes, up to `max`; busy members are not capacity, and a later pass over the same queue recruits nothing. | `daimyo-kernel/src/pool.rs` `growth`; `daimyo-engine/src/swarm/machine.rs` `reconcile_pools` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
@@ -83,6 +84,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-3 | `settlement.rs` `engine_settlements_follow_the_rules` | `board` "attempts stay below the cap", "an expired lease is retried" | `swarms.rs` `board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal` | — | — | `test` |
 | INV-BOARD-4 | `settlement.rs` `engine_settlements_follow_the_rules` | `board` "quiescence leaves no pending cancel", "a cooperative cancel completes" | `swarms.rs` `cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end` | — | — | `test` |
 | INV-BOARD-5 | `settlement.rs` `task_runs_follow_the_diagram` | — | `daimyo-engine` task-machine proptests | — | — | `test` |
+| INV-BOARD-6 | `pool.rs` `growth_fills_the_queue_within_max`, `a_second_pass_recruits_nothing`, `busy_members_never_block_growth` | — | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` | — | — | `test` |
 
 ## Capabilities (`INV-CAPS-*`)
 
@@ -189,6 +191,17 @@ regression test that failed on the old code.
 | D5 | `leases` | `wait_edges` matched resources with `LIKE`, so `_` and `%` in names made phantom wait edges and reported false deadlocks. | same-scope pairs filtered by the kernel's `conflicts` | `machines_test.rs` `wait_edges_follow_the_kernel_not_like_patterns` |
 | D6 | `grants` | A call read its authority unlocked: a detach or close could commit between its check and its write, and the call then issued a fresh database grant under revoked authority. | a per-store authority lock, shared for calls and exclusive for revocations | `swarms.rs` `a_revocation_waits_for_the_calls_holding_the_store` |
 | D7 | `grants` | Closing a swarm or session (`close_scope`) bumped its stores' epoch but never revoked their pg_cedar grants, which stayed live in the database. | `close_host` revokes the closed stores' grants; `close_scope` drops their attachments | `swarms.rs` `closing_a_host_revokes_its_stores_database_grants` (PG-19 live) |
+
+### Defects found by review
+
+Reported by an external review of the swarm runtime (December 2026), each
+confirmed against the code, fixed and pinned by a regression test that
+failed on the old code.
+
+| # | Defect | Fix | Regression test |
+|---|---|---|---|
+| R1 | `requestBoard` put its input in `metadata.input` and `insert_item` never wrote the `input` column, so a workflow member's run started with `input: null`; API-created items lost it too. | items carry a structured `input` to the column the member dispatcher reads | `swarms.rs` `board_input_reaches_a_workflow_member_from_a_machine_and_the_api` |
+| R2 | `scaleOn: board` subtracted every member, busy ones included, from the queue: one builder busy on a long item stranded the next build. | kernel `pool::growth` counts only free members (INV-BOARD-6) | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` |
 
 ## Assumptions
 

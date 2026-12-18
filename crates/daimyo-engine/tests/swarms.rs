@@ -2795,6 +2795,108 @@ async fn board_input_reaches_a_workflow_member_from_a_machine_and_the_api() {
     );
 }
 
+/// Posts an unassigned `role:<role>` item through the API.
+async fn post_role_item(
+    h: &SwarmHarness,
+    swarm: &daimyo_types::ids::SwarmId,
+    title: &str,
+    role: &str,
+) -> String {
+    h.swarms()
+        .create_item(
+            &h.owner(),
+            swarm,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: title.into(),
+                description: String::new(),
+                assignee: None,
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: Some(json!({"role": role})),
+                input: None,
+            },
+        )
+        .await
+        .expect("item")
+        .id
+        .to_string()
+}
+
+fn builders(v: &daimyo_engine::swarm::machine::SwarmFlatView) -> usize {
+    v.members
+        .iter()
+        .filter(|m| m.alias.starts_with("builder-"))
+        .count()
+}
+
+fn assignee_of(v: &daimyo_engine::swarm::machine::SwarmFlatView, item: &str) -> Option<String> {
+    v.board
+        .iter()
+        .find(|i| i.id == item)
+        .and_then(|i| i.assignee.clone())
+}
+
+// Regression: the pool subtracted every member, busy ones included, from
+// the queue, so one builder busy on a long item kept a second build waiting
+// forever. It now subtracts only free (idle or booting) members, recruits
+// all that wait up to `max`, and later passes recruit nothing more.
+#[tokio::test]
+async fn scale_on_board_recruits_past_a_busy_member_without_double_recruiting() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "roles": {"builder": {"agent": "recon", "operation": "say",
+                              "min": 1, "max": 4, "scaleOn": "board"}},
+        "machine": {"initial": "running", "states": {"running": {"on": []}}}
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    until_swarm(&h, &swarm.id, "the minimum pool", |v| builders(v) == 1).await;
+
+    // builder-1 takes the first build and stays busy with it.
+    let first = post_role_item(&h, &swarm.id, "build a", "builder").await;
+    until_swarm(&h, &swarm.id, "the first build assigned", |v| {
+        assignee_of(v, &first).as_deref() == Some("builder-1")
+    })
+    .await;
+
+    // A second build: builder-1 is busy, so a second builder is recruited.
+    let second = post_role_item(&h, &swarm.id, "build b", "builder").await;
+    let v = until_swarm(
+        &h,
+        &swarm.id,
+        "a second builder for the second build",
+        |v| assignee_of(v, &second).is_some(),
+    )
+    .await;
+    assert_eq!(builders(&v), 2, "{:?}", v.members);
+    assert_ne!(assignee_of(&v, &second).as_deref(), Some("builder-1"));
+
+    // Two more at once: both wait, room is 2, both are recruited in one pass.
+    let third = post_role_item(&h, &swarm.id, "build c", "builder").await;
+    let fourth = post_role_item(&h, &swarm.id, "build d", "builder").await;
+    let v = until_swarm(&h, &swarm.id, "the last two builds assigned", |v| {
+        assignee_of(v, &third).is_some() && assignee_of(v, &fourth).is_some()
+    })
+    .await;
+    assert_eq!(builders(&v), 4);
+
+    // Further passes, with every builder busy and nothing queued, recruit
+    // nothing, and a fifth item waits at `max`.
+    let fifth = post_role_item(&h, &swarm.id, "build e", "builder").await;
+    for _ in 0..5 {
+        daimyo_engine::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+    }
+    let v = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(builders(&v), 4, "capped at max");
+    assert_eq!(assignee_of(&v, &fifth), None);
+}
+
 #[tokio::test]
 async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
     let h = SwarmHarness::new().await;

@@ -540,12 +540,16 @@ async fn reconcile_pools(
             size += 1;
             changed = true;
         }
-        // Board-by-role dispatch to idle members.
+        // Board-by-role dispatch to idle members. A member still booting
+        // (recruited on an earlier pass, its session not yet hot) holds no
+        // item, so it is idle here: it takes a queued item and counts as
+        // capacity, and a slow boot never triggers a second recruit.
         let mut idle: Vec<&str> = pool
             .iter()
             .map(|m| m.alias.as_str())
             .filter(|a| !busy.contains(a))
             .collect();
+        let capacity = idle.len();
         let queued: Vec<_> = board
             .iter()
             .filter(|i| {
@@ -576,13 +580,22 @@ async fn reconcile_pools(
                 Err(p) => return Err(p),
             }
         }
-        let waiting = queued.len().saturating_sub(pool.len());
-        // `scaleOn: board`: grow while items wait and room remains.
-        if spec.scale_on.as_deref() == Some("board") && waiting > 0 && size < spec.max() {
-            let alias = next_alias(role, &taken);
-            let key = format!("pool:{}:{alias}", instance.id);
-            recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
-            taken.insert(alias);
+        // Busy members are not capacity: one builder waiting on CI must not
+        // stop a second from being recruited (it did when this subtracted
+        // the whole pool). INV-BOARD-6.
+        let grow = if spec.scale_on.as_deref() == Some("board") {
+            daimyo_kernel::pool::growth(queued.len(), capacity, size, spec.max())
+        } else {
+            0
+        };
+        // `scaleOn: board`: grow by what waits, up to `max`.
+        if grow > 0 {
+            for _ in 0..grow {
+                let alias = next_alias(role, &taken);
+                let key = format!("pool:{}:{alias}", instance.id);
+                recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
+                taken.insert(alias);
+            }
             changed = true;
         } else if let Some(after) = spec.idle_retire {
             // Idle retirement past `min`, longest idle first.
