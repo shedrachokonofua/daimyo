@@ -237,7 +237,7 @@ secrets:
 initContainer:
   image:
     repository: busybox
-    tag: "1.38"
+    tag: "1.38@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5"
     pullPolicy: IfNotPresent
 
 # -- Files the server reads credentials from. Each entry mounts one key of
@@ -654,7 +654,7 @@ devPostgres:
   enabled: false
   image:
     repository: pgvector/pgvector
-    tag: "pg17-trixie"
+    tag: "pg17-trixie@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061"
   storageSize: 5Gi
   # -- Password for the `daimyo`, `daimyo_api`, `daimyo_engine` roles.
   password: daimyo
