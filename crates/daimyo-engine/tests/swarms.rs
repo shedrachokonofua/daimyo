@@ -790,6 +790,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 blocked_by: Vec::new(),
                 wake_on_unblock: Some(true),
                 metadata: None,
+                input: None,
             },
         )
         .await
@@ -807,6 +808,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 blocked_by: vec![item_a.id.clone()],
                 wake_on_unblock: Some(true),
                 metadata: None,
+                input: None,
             },
         )
         .await
@@ -1145,6 +1147,7 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                 blocked_by: Vec::new(),
                 wake_on_unblock: Some(true),
                 metadata: None,
+                input: None,
             },
         )
         .await
@@ -2693,6 +2696,105 @@ async fn a_swarm_machine_staffs_its_pool_dispatches_by_role_and_completes_on_the
     assert!(done.leases.is_empty(), "the run-bound lease was released");
 }
 
+/// Adds workflow member `alias` (running `workflow`) to `swarm`.
+async fn add_workflow_member(h: &SwarmHarness, swarm: &str, alias: &str, workflow: &str) {
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let principal = serde_json::to_value(h.owner()).unwrap();
+    assert!(
+        daimyo_store::board_members::add(
+            &mut tx,
+            swarm,
+            h.org.as_str(),
+            h.project.as_str(),
+            alias,
+            workflow,
+            &principal
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+/// The input a workflow member's dispatch would start its run with.
+async fn dispatched_input(h: &SwarmHarness, item: &str) -> Option<serde_json::Value> {
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let rows = daimyo_store::board_members::dispatchable(&mut tx, 100)
+        .await
+        .unwrap();
+    rows.into_iter()
+        .find(|d| d.item_id == item)
+        .unwrap_or_else(|| panic!("item {item} is not dispatchable"))
+        .input
+}
+
+// Regression: `requestBoard` wrote its input into `metadata.input` and the
+// item insert never wrote the `input` column, so a workflow member's run
+// started with `input: null`. Items created through the API lost it too.
+#[tokio::test]
+async fn board_input_reaches_a_workflow_member_from_a_machine_and_the_api() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    add_workflow_member(&h, swarm.id.as_str(), "ci", "ci-flow").await;
+
+    let direct = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "lint".into(),
+                description: String::new(),
+                assignee: Some("ci".into()),
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+                input: Some(json!({"sha": "abc", "checks": ["fmt"]})),
+            },
+        )
+        .await
+        .expect("created");
+    assert_eq!(direct.input, Some(json!({"sha": "abc", "checks": ["fmt"]})));
+    assert_eq!(
+        dispatched_input(&h, direct.id.as_str()).await,
+        Some(json!({"sha": "abc", "checks": ["fmt"]}))
+    );
+
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "input": {"sha": "def"},
+        "machine": {
+            "initial": "building",
+            "data": {"initial": {"sha": "input.sha"}},
+            "states": {
+                "building": {
+                    "enter": [{"requestBoard": {"title": "build", "assignee": "ci",
+                                                "input": "{'sha': data.sha}", "bind": "task"}}],
+                    "on": []
+                }
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    let view = until_swarm(&h, &swarm.id, "a requested build item", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("task").is_some())
+    })
+    .await;
+    let task = view.machine.unwrap().data["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        dispatched_input(&h, &task).await,
+        Some(json!({"sha": "def"}))
+    );
+}
+
 #[tokio::test]
 async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
     let h = SwarmHarness::new().await;
@@ -3258,6 +3360,7 @@ async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
                 blocked_by: Vec::new(),
                 wake_on_unblock: None,
                 metadata: None,
+                input: None,
             },
         )
         .await

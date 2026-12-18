@@ -205,6 +205,11 @@ pub struct CreateSwarmItemRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub metadata: Option<Value>,
+    /// Structured input for the assignee (<= 64 KiB); a workflow member's run
+    /// receives it as `input.input`.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub input: Option<Value>,
 }
 
 /// Request body of `PATCH /v1/swarms/{id}/items/{item_id}`.
@@ -882,6 +887,7 @@ pub async fn create_item(
         blocked_by: body.blocked_by,
         wake_on_unblock: body.wake_on_unblock,
         metadata: body.metadata,
+        input: body.input,
     };
     match state.swarms().create_item(&principal, &id, &req).await {
         Ok(item) => (StatusCode::CREATED, Json(item_doc(&item))).into_response(),

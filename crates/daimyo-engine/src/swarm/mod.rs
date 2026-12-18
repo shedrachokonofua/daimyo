@@ -218,6 +218,9 @@ pub struct CreateSwarmItem {
     pub wake_on_unblock: Option<bool>,
     /// Optional opaque JSON metadata object (<= 8 KiB).
     pub metadata: Option<Value>,
+    /// Structured input for the assignee (<= 64 KiB): a workflow member's
+    /// run receives it as `input.input`.
+    pub input: Option<Value>,
 }
 
 /// Request to optimistically update one work item in `swarm_items`.
@@ -1567,6 +1570,10 @@ impl Swarms {
         }
         let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
         validate_metadata(&metadata).map_err(invalid)?;
+        let input = req.input.clone().filter(|input| !input.is_null());
+        if let Some(input) = &input {
+            daimyo_types::swarm::validate_item_input(input).map_err(invalid)?;
+        }
 
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -1611,6 +1618,7 @@ impl Swarms {
                 blocked_by,
                 wake_on_unblock,
                 metadata,
+                input,
             },
         )
         .await

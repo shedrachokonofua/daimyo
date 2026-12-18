@@ -308,8 +308,8 @@ pub(crate) async fn apply_effect(
                                 assignee: assignee.filter(|_| role.is_none()).map(str::to_owned),
                                 blocked_by: Vec::new(),
                                 wake_on_unblock: None,
-                                metadata: Some(json!({"machineEffect": key, "role": role,
-                                                      "input": body["input"]})),
+                                metadata: Some(json!({"machineEffect": key, "role": role})),
+                                input: Some(body["input"].clone()),
                             },
                         )
                         .await
