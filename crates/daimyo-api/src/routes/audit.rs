@@ -17,7 +17,7 @@ use daimyo_store::audit::{self, ChainBreak};
 use daimyo_types::ids::OrgName;
 use serde::{Deserialize, Serialize};
 
-use crate::state::{ApiState, not_found, unavailable_store};
+use crate::state::{ApiState, unavailable_store};
 
 /// Path parameters of the audit routes.
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -94,8 +94,13 @@ pub async fn verify_audit(
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(path): Path<AuditPath>,
 ) -> Response {
-    if state.org_spec(&path.org).await.is_err() {
-        return crate::problem_response(not_found("organization", &path.org));
+    // authenticate_in already resolved the principal's org for this request.
+    // A workload token may name a different org from the path. Check that
+    // target explicitly and preserve unavailable vs missing organization.
+    if principal.org() != &path.org
+        && let Err(problem) = state.org_spec(&path.org).await
+    {
+        return crate::problem_response(problem);
     }
     let authorizer = match state.engine.authz.authorizer(&path.org).await {
         Ok(authorizer) => authorizer,

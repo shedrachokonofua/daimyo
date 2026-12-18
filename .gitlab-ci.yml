@@ -179,7 +179,7 @@ default:
       fi
       DOCKERFILE_DIR="$(dirname "$DOCKERFILE")"
       DOCKERFILE_NAME="$(basename "$DOCKERFILE")"
-      buildctl --addr "$BUILDKIT_HOST" \
+      sh scripts/buildctl-publish.sh --addr "$BUILDKIT_HOST" \
         --tlscacert "$BUILDKIT_TLS_CA_CERT" \
         --tlscert "$BUILDKIT_TLS_CLIENT_CERT" \
         --tlskey "$BUILDKIT_TLS_CLIENT_KEY" \
@@ -406,6 +406,7 @@ scripts-test:
     - bash scripts/tests/e2e-aether-test.sh
     - bash scripts/tests/memory-eval-test.sh
     - sh scripts/tests/build-native-images-test.sh
+    - sh scripts/tests/buildctl-publish-test.sh
     - bash scripts/check-ci-image.sh
 
 # Split by package so Cargo discovers new tests without a CI allowlist.
