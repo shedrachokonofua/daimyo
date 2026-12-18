@@ -4776,6 +4776,32 @@ impl daimyo_engine::AuthzSource for AuditAdmins {
 }
 
 #[tokio::test]
+async fn audit_verify_distinguishes_missing_and_unreadable_target_orgs() {
+    let fixture = Fixture::new().await;
+    // A task token authenticates against its issuing org, so the handler
+    // independently resolves the target org in the URL.
+    let token = fixture.task_token(OTHER, &TaskId::generate()).await;
+    let verify = |org: &str| {
+        fixture.call(request(
+            "GET",
+            &format!("/v1/orgs/{org}/audit:verify"),
+            Some(&token),
+            None,
+        ))
+    };
+    assert_eq!(verify("missing").await.status(), StatusCode::NOT_FOUND);
+    assert_eq!(verify(ORG).await.status(), StatusCode::FORBIDDEN);
+
+    let org = OrgName::new(ORG).unwrap();
+    let mut tx = fixture.store.org_tx(&org).await.unwrap();
+    daimyo_store::orgs::upsert(&mut tx, ORG, &json!("invalid org spec"), 2)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(verify(ORG).await.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
 async fn audit_verify_reports_the_chain_to_admins_only() {
     let fixture = Fixture::with_authz(Arc::new(AuditAdmins)).await;
     // A task creation appends an `agent::invoke` row whose detail carries
