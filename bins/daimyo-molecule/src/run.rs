@@ -857,8 +857,11 @@ fn job_output_snapshot(
     }
 }
 
-/// Default model turns per run when the harness sets no `maxTurns`.
-const DEFAULT_MAX_TURNS: u32 = 100;
+/// Resolves the model turn limit for a run. Unset `maxTurns` maps to `u32::MAX`,
+/// which Molecule treats as unbounded (governed by deadline and budget instead).
+fn resolve_max_turns(configured: Option<u32>) -> u32 {
+    configured.unwrap_or(u32::MAX)
+}
 
 /// Terminal A2A tasks a run keeps for `tasks/get` and `tasks/resubscribe`.
 const KEPT_TASKS: usize = 8;
@@ -2874,7 +2877,7 @@ impl Turn {
                 },
                 shell_enabled: run.doc.tools.bash.enabled(),
                 limits: AgentLimits {
-                    max_turns: effective.max_turns.unwrap_or(DEFAULT_MAX_TURNS),
+                    max_turns: resolve_max_turns(effective.max_turns),
                     deadline_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
                     child_max_turns: effective.child_max_turns,
                     context_window,
@@ -4406,6 +4409,12 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&pod2);
+    }
+
+    #[test]
+    fn unset_max_turns_is_unbounded_for_molecule() {
+        assert_eq!(resolve_max_turns(None), u32::MAX);
+        assert_eq!(resolve_max_turns(Some(25)), 25);
     }
 
     #[test]

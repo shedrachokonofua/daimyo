@@ -160,7 +160,7 @@ sequenceDiagram
   - `config.system-prompt`: `systemPrompt`, then a note naming the git remotes the grants allow;
   - `action-space`: `tools` when `harness.tools.files` is on, `bash` when it is off;
   - `answer-schema`: the operation's output schema when the operation declares one;
-  - `limits.max-turns`: `maxTurns` (default 100); `deadline-ms`: the time left to the task deadline; `context-window`: runner config; spawn depth and concurrency: runner config (default 2 and 4, molecule's defaults);
+  - `limits.max-turns`: `maxTurns` (default `u32::MAX`, unbounded — governed by deadline and budget); `deadline-ms`: the time left to the task deadline; `context-window`: runner config; spawn depth and concurrency: runner config (default 2 and 4, molecule's defaults);
   - `input`: the prompt rendered exactly as the TypeScript harness does: `promptTemplate` (CEL over `input`), else `input.prompt`, else the input as JSON, plus the `files` list and grader `feedback`. A cold-resumed turn with no state file replays `history` the same way.
 - **Result.** `completed` → `{"result": {"text": answer}}`, or the parsed JSON answer for a structured operation (the engine's schema check decides). `canceled` → A2A `canceled`. `failed` and host errors → A2A `failed` with the message. `stuck` → `{"blocked": {"reason": "stuck", "details": {"answer": …}}}`, which ends `needs_review`.
 - **Instance.** A fresh store per turn (molecule §5). The host's epoch deadline is the task deadline; the memory cap is the agent's `resources.memory`. Commands run as components from the runner's precompiled registry, each in its own store (molecule §4).
