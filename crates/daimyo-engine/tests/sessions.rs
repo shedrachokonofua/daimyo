@@ -13830,6 +13830,69 @@ async fn a_machine_state_timeout_fires_with_no_model_call() {
     }
 }
 
+/// Model counterexample (`daimyo-models` `inbox`, "no lost wakeup"): a
+/// message delivered after the machine completed stayed `pending` forever,
+/// because the pump only cleared the flag of a non-active instance.
+#[tokio::test]
+async fn a_message_to_a_completed_machine_is_settled_rejected() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "waiting",
+            "states": {
+                "waiting": {"messages": "defer", "timeout": {"after": "1s", "to": "late"}},
+                "late": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+    let (tasks, shutdown) = start_with_machines(harness.deps.clone());
+    until_machine(&harness, &created.id, "completed", |v| {
+        v.status == "completed"
+    })
+    .await;
+    let delivered = sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "message".into(),
+                name: None,
+                input: json!({"text": "anyone there?"}),
+                idempotency_key: String::new(),
+            },
+        )
+        .await
+        .expect("the session still accepts deliveries");
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let (status, reason) = loop {
+        let row: (String, Option<String>) =
+            sqlx::query_as("SELECT status, reason FROM machine_inbox WHERE id = $1")
+                .bind(&delivered.item.id)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        if row.0 != "pending" || tokio::time::Instant::now() > deadline {
+            break row;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(status, "rejected", "the sender sees an outcome");
+    assert_eq!(reason.as_deref(), Some("machine completed"));
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn machine_to_machine_signals_carry_machine_provenance() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;

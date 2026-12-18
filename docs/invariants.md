@@ -35,12 +35,12 @@ good eventually happens, under the fairness stated in *Assumptions*).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-INBOX-1 | — | planned (P3) `inbox` | planned (P4) | — | — | planned (P4) |
-| INV-INBOX-2 | — | planned (P3) | `swarms.rs` `swarm_messaging_hop_cap_and_owner_reset` | — | — | `test` |
-| INV-INBOX-3 | — | planned (P3) | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` (regression for the stranded item) | — | — | `test` |
-| INV-INBOX-4 | — | planned (P3) | `kernel.rs` `a_turn_end_beaten_by_a_timeout_cannot_clear_the_next_states_turn` | — | — | `test` |
+| INV-INBOX-1 | — | `inbox` (one decision commits as one step), "quiescence settles everything" | planned (P4) | — | — | planned (P4) |
+| INV-INBOX-2 | — | `inbox` "a duplicate delivery gets a receipt" (**D1**) | `machines_test.rs` `a_concurrent_duplicate_delivery_returns_the_first_receipt`; `swarms.rs` `swarm_messaging_hop_cap_and_owner_reset` | — | — | `test` |
+| INV-INBOX-3 | — | `inbox` "no lost wakeup", "quiescence settles everything", "no lock cycle" (**D2**, **D3**) | `machines_test.rs` `the_timer_sweep_skips_a_timer_whose_instance_a_pump_holds`, `pending_items_of_a_stopped_instance_are_rejected_once`; `sessions.rs` `a_message_to_a_completed_machine_is_settled_rejected`; `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` (the stranded item) | — | — | `test` |
+| INV-INBOX-4 | — | `inbox` "a stale turn end never ends a later turn" | `kernel.rs` `a_turn_end_beaten_by_a_timeout_cannot_clear_the_next_states_turn` | — | — | `test` |
 | INV-INBOX-5 | — | — | `kernel.rs` `causal_hops_are_capped_across_machine_signals` | — | — | `test` |
-| INV-INBOX-6 | — | planned (P3) | planned (P4) crash-after-commit replay | — | — | planned (P4) |
+| INV-INBOX-6 | — | `inbox` "an effect applies" (with a crash between commit and dispatch) | planned (P4) crash-after-commit replay | — | — | planned (P4) |
 | INV-INBOX-7 | `settlement.rs` `the_first_passing_guard_wins` | — | `edges.rs` unit tests | — | — | `test` |
 | INV-INBOX-8 | `settlement.rs` `the_transition_budget_holds` | — | `kernel.rs` `the_transition_budget_diverts_to_on_limit` | — | — | `test` |
 
@@ -50,7 +50,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 |---|---|---|---|
 | INV-LEASE-1 | S | Mutual exclusion: two held leases in one scope whose resources conflict are both `shared`, or both `capacity` on the identical resource. | `daimyo-kernel/src/lease.rs` `grantable`, `promotion`; applied by `daimyo-store/src/leases.rs` `acquire`, `promote` |
 | INV-LEASE-2 | S | Capacity: the held `capacity` leases on one resource never outnumber the smallest capacity any of them declared (a later, larger request cannot widen a pool). | `daimyo-kernel/src/lease.rs` `grantable` |
-| INV-LEASE-3 | S | Resources conflict iff equal or one is a `/`-segment prefix of the other (`repo` vs `repo/main`, never `repo/main` vs `repo/mainline`). | `daimyo-kernel/src/lease.rs` `conflicts`; `daimyo-store/src/leases.rs` `wait_edges` (SQL) |
+| INV-LEASE-3 | S | Resources conflict iff equal or one is a `/`-segment prefix of the other (`repo` vs `repo/main`, never `repo/main` vs `repo/mainline`). | `daimyo-kernel/src/lease.rs` `conflicts` (also filtering `daimyo-store/src/leases.rs` `wait_edges`) |
 | INV-LEASE-4 | S | FIFO without overtaking: a waiter is never granted while an earlier waiter in its scope whose resource conflicts with it is still waiting. | `daimyo-kernel/src/lease.rs` `promotion` |
 | INV-LEASE-5 | S | Fencing: tokens strictly increase across grants (one database sequence); a fenced write commits only while a lease with that resource and token is `held`, so a zombie holder's write is refused. | `leases.rs` `grant`; `daimyo-engine/src/stores/mod.rs` `check_fence` |
 | INV-LEASE-6 | L | No stranded waiter: every release, expiry and acquire promotes its scope under the scope's advisory lock, so a waiter that fits is granted in the same transaction. | `leases.rs` `acquire`, `release`, `heartbeat_and_expire`, `lock_scope(s)` |
@@ -58,13 +58,13 @@ good eventually happens, under the fairness stated in *Assumptions*).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-LEASE-1 | `lease.rs` `grants_keep_exclusion_and_capacity`, `promotion_is_fifo_and_consistent` | planned (P3) `leases` | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | `swarms.rs` (live) | planned (P5) | `test` |
-| INV-LEASE-2 | `lease.rs` `capacity_is_the_smallest_declared` | planned (P3) | `leases.rs` `a_larger_capacity_request_cannot_widen_a_smaller_pool` | — | planned (P5) | `test` |
-| INV-LEASE-3 | `lease.rs` `conflicts_on_segment_prefixes_only` | planned (P3) | `leases.rs` `prefixes_conflict_on_segment_boundaries_only` | — | planned (P5) | `test` |
-| INV-LEASE-4 | `lease.rs` `promotion_is_fifo_and_consistent` | planned (P3) | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
-| INV-LEASE-5 | — | planned (P3) | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | `swarms.rs` (live) | — | `test` |
-| INV-LEASE-6 | `lease.rs` `promotion_strands_no_waiter_that_fits` (decision side) | planned (P3) | `swarms.rs` `concurrent_lease_release_and_acquire_never_strand_a_waiter` | — | — | `test` |
-| INV-LEASE-7 | `lease.rs` `cycles_are_real`, `a_closed_walk_is_reported` | planned (P3) | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
+| INV-LEASE-1 | `lease.rs` `grants_keep_exclusion_and_capacity`, `promotion_is_fifo_and_consistent` | `leases` "held leases are consistent" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | `swarms.rs` (live) | planned (P5) | `test` |
+| INV-LEASE-2 | `lease.rs` `capacity_is_the_smallest_declared` | — (one capacity pool: kernel only) | `leases.rs` `a_larger_capacity_request_cannot_widen_a_smaller_pool` | — | planned (P5) | `test` |
+| INV-LEASE-3 | `lease.rs` `conflicts_on_segment_prefixes_only` | `leases` (`r` vs `r/x`) | `leases.rs` `prefixes_conflict_on_segment_boundaries_only`; `machines_test.rs` `wait_edges_follow_the_kernel_not_like_patterns` (**D5**) | — | planned (P5) | `test` |
+| INV-LEASE-4 | `lease.rs` `promotion_is_fifo_and_consistent` | `leases` "no waiter overtakes a conflicting one" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
+| INV-LEASE-5 | — | `leases` "tokens increase", "fenced writes are ordered", "a zombie token is refused after expiry" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | `swarms.rs` (live) | — | `test` |
+| INV-LEASE-6 | `lease.rs` `promotion_strands_no_waiter_that_fits` (decision side) | `leases` "no waiter that fits is stranded", "no lock cycle" (**D4**) | `swarms.rs` `concurrent_lease_release_and_acquire_never_strand_a_waiter`, `the_lease_sweep_never_waits_on_a_busy_instance` | — | — | `test` |
+| INV-LEASE-7 | `lease.rs` `cycles_are_real`, `a_closed_walk_is_reported` | `leases` "no machine waits forever" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
 
 ## Board and task settlement (`INV-BOARD-*`)
 
@@ -78,10 +78,10 @@ good eventually happens, under the fairness stated in *Assumptions*).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-BOARD-1 | `settlement.rs` `settled_items_are_immutable` | planned (P3) `board` | `swarms.rs` `swarm_items_cas_cycles_unblock_and_spend_tail_safety` | — | — | `test` |
-| INV-BOARD-2 | `settlement.rs` `leases_and_reserved_status_hold` | planned (P3) | `swarms.rs` `swarm_item_leases_expiry_release_and_verified_authors` | — | — | `test` |
-| INV-BOARD-3 | `settlement.rs` `engine_settlements_follow_the_rules` | planned (P3) | `swarms.rs` `board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal` | — | — | `test` |
-| INV-BOARD-4 | `settlement.rs` `engine_settlements_follow_the_rules` | planned (P3) | `swarms.rs` `cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end` | — | — | `test` |
+| INV-BOARD-1 | `settlement.rs` `settled_items_are_immutable` | `board` "a completion is written once and frozen", "every status change is legal" | `swarms.rs` `swarm_items_cas_cycles_unblock_and_spend_tail_safety` | — | — | `test` |
+| INV-BOARD-2 | `settlement.rs` `leases_and_reserved_status_hold` | `board` "in progress means assigned" | `swarms.rs` `swarm_item_leases_expiry_release_and_verified_authors` | — | — | `test` |
+| INV-BOARD-3 | `settlement.rs` `engine_settlements_follow_the_rules` | `board` "attempts stay below the cap", "an expired lease is retried" | `swarms.rs` `board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal` | — | — | `test` |
+| INV-BOARD-4 | `settlement.rs` `engine_settlements_follow_the_rules` | `board` "quiescence leaves no pending cancel", "a cooperative cancel completes" | `swarms.rs` `cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end` | — | — | `test` |
 | INV-BOARD-5 | `settlement.rs` `task_runs_follow_the_diagram` | — | `daimyo-engine` task-machine proptests | — | — | `test` |
 
 ## Capabilities (`INV-CAPS-*`)
@@ -98,7 +98,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-CAPS-1 | `caps.rs` `narrowing_never_widens` | — | `caps.rs` unit tests | — | planned (P5) | `test` |
 | INV-CAPS-2 | `caps.rs` `within_preserves_coverage`, `within_is_a_preorder`, `star_is_the_top` | — | `caps.rs` unit tests | — | planned (P5) | `test` |
 | INV-CAPS-3 | `caps.rs` `narrowing_composes`, `bounded_stays_bounded` | — | — | — | planned (P5) | — |
-| INV-CAPS-4 | — (grant shaping stays in `daimyo-machine`; it calls `caps::allows`) | planned (P3) `grants` | `sessions.rs` `a_machine_states_capabilities_narrow_the_grants_of_the_turns_it_runs`, `a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held` | — | — | `test` |
+| INV-CAPS-4 | — (grant shaping stays in `daimyo-machine`; it calls `caps::allows`) | — | `sessions.rs` `a_machine_states_capabilities_narrow_the_grants_of_the_turns_it_runs`, `a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held` | — | — | `test` |
 
 ## Budgets (`INV-BUDGET-*`)
 
@@ -114,29 +114,29 @@ All amounts are integer micro-USD (`i64`).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-BUDGET-1 | `budget.rs` `reservations_fit_every_ancestor` | planned (P3) `budget` | `budgets.rs` `parent_and_child_budgets_enforce_hierarchy_disable_and_fund`, `concurrent_session_turns_across_sessions_enforce_shared_budget_limit` | — | — | `test` |
+| INV-BUDGET-1 | `budget.rs` `reservations_fit_every_ancestor` | `budget` "no reservation overcommits" | `budgets.rs` `parent_and_child_budgets_enforce_hierarchy_disable_and_fund`, `concurrent_session_turns_across_sessions_enforce_shared_budget_limit` | — | — | `test` |
 | INV-BUDGET-2 | every `budget.rs` property, over amounts including `i64::MIN`/`MAX` | — | — | — | — | — |
-| INV-BUDGET-3 | `budget.rs` `cost_settlement_is_exactly_once` | planned (P3) | `budgets.rs` `provisional_cost_reconciles_releases_reservation_and_avoids_double_counting`, `concurrent_identical_turn_sends_do_not_leak_reservation_legs` | — | — | `test` |
-| INV-BUDGET-4 | `budget.rs` `reports_are_one_sided` | — | `budgets.rs` | — | — | `test` |
-| INV-BUDGET-5 | `budget.rs` `turn_caps_are_bounded` | — | — | — | — | — |
+| INV-BUDGET-3 | `budget.rs` `cost_settlement_is_exactly_once` | `budget` "settled spend equals recorded cost", "closed tasks hold no reservation" | `budgets.rs` `provisional_cost_reconciles_releases_reservation_and_avoids_double_counting`, `concurrent_identical_turn_sends_do_not_leak_reservation_legs` | — | — | `test` |
+| INV-BUDGET-4 | `budget.rs` `reports_are_one_sided` | `budget` "reports are one-sided" | `budgets.rs` | — | — | `test` |
+| INV-BUDGET-5 | `budget.rs` `turn_caps_are_bounded` | `budget` "turn caps are bounded" | — | — | — | — |
 
 ## Authorization (`INV-AUTH-*`)
 
 | ID | Kind | Statement | Implementation |
 |---|---|---|---|
 | INV-AUTH-1 | S | Fail closed: with pg_cedar installed, a data-store call without a usable issuer, an active bundle, a registered principal or a grant is refused, never decided by the engine alone. | `daimyo-engine/src/stores/mod.rs` `db_gate`, `db_gate_all`; `stores/cedar.rs` |
-| INV-AUTH-2 | S | The database grant never widens the attachment: `read ⊂ write ⊂ admin` action sets, and pg_cedar refuses any action outside the bound grant. | `cedar.rs` `actions_for`, `ensure_grant`, `require_all` |
-| INV-AUTH-3 | S | A held grant is reused only for exactly the same access, at the store's current authority epoch, with more than a day of life left; anything else revokes it and issues anew. | `cedar.rs` `reusable`, `ensure_grant` |
+| INV-AUTH-2 | S | The database grant never widens the attachment: `read ⊂ write ⊂ admin` action sets, and pg_cedar refuses any action outside the bound grant. | `daimyo-kernel/src/grant.rs` `actions` (via `cedar.rs` `actions_for`); `cedar.rs` `ensure_grant`, `require_all` |
+| INV-AUTH-3 | S | A held grant is reused only for exactly the same access, at the store's current authority epoch, with more than a day of life left; anything else revokes it and issues anew. | `daimyo-kernel/src/grant.rs` `reusable` (via `cedar.rs` `reusable`); `cedar.rs` `ensure_grant` |
 | INV-AUTH-4 | S | An assertion lives at most 30 s (pg_cedar caps 60 s), is bound to a single-use transaction challenge, names the live `session_user` as broker and the principal's current `subject_epoch`. | `cedar.rs` `claims_for`, `bind_and_require` |
-| INV-AUTH-5 | S | Revoking an attachment or bumping a store's authority epoch retires every grant on it before the next call is decided. | `stores/mod.rs` detach / delete; `cedar.rs` `revoke_store` |
+| INV-AUTH-5 | S | Revoking an attachment or bumping a store's authority epoch retires every grant on it before the next call is decided, and no call authorized before the revocation commits after it. | `daimyo-store/src/data_stores.rs` `lock_authority` (shared per call, exclusive for detach / close / `close_scope`); `stores/mod.rs` detach / close; `machine_host/attach.rs` `close_host`; `cedar.rs` `revoke_store` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
 | INV-AUTH-1 | — | — | planned (P4) | planned (P4) | — | planned (P4) |
-| INV-AUTH-2 | — | — | `cedar.rs` `write_attachments_map_to_write_actions_only` | `swarms.rs` `the_database_refuses_an_action_the_grant_does_not_carry` | — | `test` |
-| INV-AUTH-3 | — | planned (P3) `grants` | `cedar.rs` `a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime` | — | — | `test` |
+| INV-AUTH-2 | `grant.rs` `actions_nest_strictly` | — | `cedar.rs` `write_attachments_map_to_write_actions_only` | `swarms.rs` `the_database_refuses_an_action_the_grant_does_not_carry` | — | `test` |
+| INV-AUTH-3 | `grant.rs` `reuse_is_exact`, `a_write_grant_never_serves_a_read` | `grants` "no orphaned database grant" | `cedar.rs` `a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime` | — | — | `test` |
 | INV-AUTH-4 | — | — | `cedar.rs` `an_assertion_is_a_pinned_short_lived_es256_jws_bound_to_the_challenge` | `swarms.rs` (live) | — | `test` |
-| INV-AUTH-5 | — | planned (P3) | `swarms.rs` `data_store_attachments_are_the_only_grant_and_disclose_only_named_fields` | — | — | `test` |
+| INV-AUTH-5 | — | `grants` "no write outlives its revocation", "no live grant without authority" (**D6**, **D7**) | `swarms.rs` `data_store_attachments_are_the_only_grant_and_disclose_only_named_fields`, `a_revocation_waits_for_the_calls_holding_the_store` | `swarms.rs` `closing_a_host_revokes_its_stores_database_grants` | — | `test` |
 
 ## Stores (`INV-STORE-*`)
 
@@ -154,7 +154,22 @@ All amounts are integer micro-USD (`i64`).
 | INV-STORE-2 | — | — | same | same (live) | — | `test` |
 | INV-STORE-3 | — (decided in one SQL statement under the row lock) | — | `swarms.rs` `a_machine_counts_with_bounded_inc_and_dec_and_hears_the_floor` | same (live) | — | `test` |
 | INV-STORE-4 | — | — | `swarms.rs` `a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges` | same (live; see *Unverified boundaries*) | — | `test` |
-| INV-STORE-5 | — | planned (P3) `leases` | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | same (live) | — | `test` |
+| INV-STORE-5 | — | `leases` "fenced writes are ordered" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | same (live) | — | `test` |
+
+## Defects found by verification
+
+Each is fixed, kept as a failing `*-head` model run and pinned by a
+regression test that failed on the old code.
+
+| # | Found by | Defect | Fix | Regression test |
+|---|---|---|---|---|
+| D1 | `inbox` | `deliver` probed `dedupe_key` before locking the instance: a concurrent duplicate hit the unique index and errored instead of returning the first receipt. | lock the instance row, then probe | `machines_test.rs` `a_concurrent_duplicate_delivery_returns_the_first_receipt` |
+| D2 | `inbox` | The timer sweep locked timer rows then the instance; a pump holds the instance then rewrites timer rows — a lock cycle Postgres broke by aborting one side. | `take_due_timers` locks `machine_timers` and the instance together, `SKIP LOCKED` | `machines_test.rs` `the_timer_sweep_skips_a_timer_whose_instance_a_pump_holds` |
+| D3 | `inbox` | A message to a completed or stopped instance stayed `pending` forever: the pump cleared the flag without settling it. | the pump settles every pending item of a non-active instance `rejected` | `sessions.rs` `a_message_to_a_completed_machine_is_settled_rejected`; `machines_test.rs` `pending_items_of_a_stopped_instance_are_rejected_once` |
+| D4 | `leases` | The lease expiry sweep held the scope and waited for each holder's instance row; a pump holds its instance and then waits for the scope. | `sweep_leases` try-locks holders (`machines::try_lock`) and rolls back when one is busy | `swarms.rs` `the_lease_sweep_never_waits_on_a_busy_instance` |
+| D5 | `leases` | `wait_edges` matched resources with `LIKE`, so `_` and `%` in names made phantom wait edges and reported false deadlocks. | same-scope pairs filtered by the kernel's `conflicts` | `machines_test.rs` `wait_edges_follow_the_kernel_not_like_patterns` |
+| D6 | `grants` | A call read its authority unlocked: a detach or close could commit between its check and its write, and the call then issued a fresh database grant under revoked authority. | a per-store authority lock, shared for calls and exclusive for revocations | `swarms.rs` `a_revocation_waits_for_the_calls_holding_the_store` |
+| D7 | `grants` | Closing a swarm or session (`close_scope`) bumped its stores' epoch but never revoked their pg_cedar grants, which stayed live in the database. | `close_host` revokes the closed stores' grants; `close_scope` drops their attachments | `swarms.rs` `closing_a_host_revokes_its_stores_database_grants` (PG-19 live) |
 
 ## Assumptions
 
@@ -179,9 +194,22 @@ breaks one is outside what is verified.
 
 ## Exploration bounds
 
-Stateright models are checked exhaustively (breadth-first, every
-reachable state) within small constants, filled in by P3 with the exact
-constants and unique states explored per model.
+Stateright models (`cargo test -p daimyo-models`) are checked
+exhaustively, breadth-first over every reachable state, within the
+constants below. Each model also runs as HEAD was before P3 (`*-head`): the
+check asserts that exactly the listed properties fail there, so every
+defect stays a counterexample the model must keep finding.
+`DAIMYO_MODEL_REPORT=<dir>` writes `states.tsv` and one `<model>--<property>.trace`
+per counterexample.
+
+| Model | Bounds | Unique states | Generated | Depth | `*-head` |
+|---|---|---|---|---|---|
+| `inbox` | one instance (`working → retrying → done`, turn + timeout), two clients delivering the same `dedupe_key`, one timer, one pump crash between commit and dispatch, a stop | 5,422 | 21,412 | 16 | 14,318 states; fails "a duplicate delivery gets a receipt", "no lost wakeup", "no lock cycle", "quiescence settles everything" |
+| `leases` | two machines, one scope (`a`: `r` then `q`; `b`: `q` then shared `r/x`), one close, one back-off each, one extra pump each, the expiry sweep with rollback, outbox dispatch, fenced writes with every remembered token | 23,047 | 57,992 | 24 | 23,127 states; fails "no lock cycle" |
+| `board` | one item, two members, two attempts, lease expiry, cooperative cancel, CAS against stale reads, the `board_settle` trigger | 494,801 | 3,315,432 | 27 | — (no defect) |
+| `budget` | parent `p` (10) over leaves `a` (8) and `b` (6), asks of 5, cost readings {0, 3, 7}, a provider reading of 9 | 8,178 | 36,738 | 14 | — (no defect) |
+| `grants` | one store, one attached recipient, a read and a write call, one detach, one close (direct or by host scope) | 43 | 81 | 9 | 160 states; fails "no write outlives its revocation", "no live grant without authority" |
+
 Proptest suites run 256 cases per property by default, `PROPTEST_CASES`
 deeper in the nightly job. A bound that a property needs (list lengths,
 amount ranges) is stated next to it in the suite.

@@ -174,6 +174,7 @@ pub async fn list(conn: &mut PgConnection, org: &str, project: &str) -> Result<V
 
 /// Closes a store and revokes every grant to it (new authority epoch).
 pub async fn close(conn: &mut PgConnection, org: &str, name: &str) -> Result<bool> {
+    lock_authority(conn, org, name, true).await?;
     let done = sqlx::query(
         "UPDATE data_stores SET state = 'closed', authority_epoch = authority_epoch + 1, \
          updated_at = now() WHERE org_id = $1 AND name = $2 AND state = 'active'",
@@ -190,17 +191,66 @@ pub async fn close(conn: &mut PgConnection, org: &str, name: &str) -> Result<boo
     Ok(done.rows_affected() == 1)
 }
 
-/// Closes the stores scoped to a closing swarm or session.
-pub async fn close_scope(conn: &mut PgConnection, scope_kind: &str, scope_id: &str) -> Result<u64> {
-    Ok(sqlx::query(
+/// Closes the stores scoped to a closing swarm or session: bumps their
+/// authority epoch and drops their attachments, under each store's
+/// exclusive authority lock. Returns `(org, name)` of each store closed, so
+/// the caller revokes their database grants.
+pub async fn close_scope(
+    conn: &mut PgConnection,
+    scope_kind: &str,
+    scope_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let stores: Vec<(String, String)> = sqlx::query_as(
+        "SELECT org_id, name FROM data_stores WHERE scope_kind = $1 AND scope_id = $2 \
+         AND state = 'active' ORDER BY org_id, name",
+    )
+    .bind(scope_kind)
+    .bind(scope_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (org, name) in &stores {
+        lock_authority(conn, org, name, true).await?;
+    }
+    sqlx::query(
         "UPDATE data_stores SET state = 'closed', authority_epoch = authority_epoch + 1, \
          updated_at = now() WHERE scope_kind = $1 AND scope_id = $2 AND state = 'active'",
     )
     .bind(scope_kind)
     .bind(scope_id)
-    .execute(conn)
-    .await?
-    .rows_affected())
+    .execute(&mut *conn)
+    .await?;
+    for (org, name) in &stores {
+        sqlx::query("DELETE FROM data_attachments WHERE org_id = $1 AND store = $2")
+            .bind(org)
+            .bind(name)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(stores)
+}
+
+/// Takes a store's authority lock for the rest of the transaction: shared
+/// for a call (from before it reads its authority until it commits),
+/// exclusive for a revocation (detach, close). A revocation therefore
+/// waits for the calls already authorized, and a call after it reads the
+/// revoked authority: no write commits after its revocation (INV-AUTH-5;
+/// found by the `grants` model).
+pub async fn lock_authority(
+    conn: &mut PgConnection,
+    org: &str,
+    store: &str,
+    exclusive: bool,
+) -> Result<()> {
+    let sql = if exclusive {
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 24))"
+    } else {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 24))"
+    };
+    sqlx::query(sql)
+        .bind(format!("data-store:{org}/{store}"))
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

@@ -32,6 +32,10 @@ pub(crate) async fn pump(
         return Ok(Pumped::default());
     };
     if instance.status != "active" {
+        // Nothing evaluates here again: settle what is pending, then rest.
+        machines::reject_pending(conn, &instance.id, &format!("machine {}", instance.status))
+            .await
+            .map_err(unavailable)?;
         machines::clear_pump(conn, &instance.id)
             .await
             .map_err(unavailable)?;

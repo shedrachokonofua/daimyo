@@ -56,7 +56,7 @@ impl Status {
 }
 
 /// A caller's update to an item (`PATCH` of a swarm item).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Update {
     /// Current status.
     pub from: Status,
@@ -75,7 +75,7 @@ pub struct Update {
 }
 
 /// Why an update is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
     /// Another member holds the lease.
     Leased,
@@ -115,7 +115,7 @@ pub fn update(u: &Update) -> Result<(), Refusal> {
 }
 
 /// How a member workflow run ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RunEnd {
     /// Succeeded.
     Succeeded,
@@ -128,7 +128,7 @@ pub enum RunEnd {
 }
 
 /// A settlement the engine makes on its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Event {
     /// `board.cancel`; `wait` asks for a cooperative cancel.
     Cancel {

@@ -1,0 +1,18 @@
+[package]
+name = "daimyo-models"
+description = "Bounded Stateright models of the Daimyo runtime protocols (inbox, leases, board, budgets, grants), deciding through daimyo-kernel and daimyo-machine. Test-only: nothing links it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+stateright = "0.31.0"
+daimyo-kernel.workspace = true
+daimyo-machine.workspace = true
+daimyo-types.workspace = true
+serde_json.workspace = true
+chrono.workspace = true

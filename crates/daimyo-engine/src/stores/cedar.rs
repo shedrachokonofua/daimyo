@@ -436,9 +436,15 @@ pub fn reusable(
     epoch: i64,
     now: chrono::DateTime<Utc>,
 ) -> bool {
-    held_access == access
-        && held_epoch == epoch
-        && expires_at - chrono::TimeDelta::days(GRANT_REFRESH_DAYS) > now
+    daimyo_kernel::grant::reusable(
+        held_access,
+        held_epoch,
+        expires_at.timestamp(),
+        access,
+        epoch,
+        now.timestamp(),
+        chrono::TimeDelta::days(GRANT_REFRESH_DAYS).num_seconds(),
+    )
 }
 
 /// The pg_cedar principal behind `recipient` (`<org>:<sub>`): registered
@@ -678,19 +684,10 @@ pub fn db_action(action: daimyo_authz::Action) -> &'static str {
 /// (an attachment that may write), `admin` (a user or service, which also
 /// attaches the store: `state::delegate`).
 pub fn actions_for(access: &str) -> Vec<&'static str> {
-    let mut actions = vec!["state::read", "state::list", "state::history"];
-    if access == "write" || access == "admin" {
-        actions.extend([
-            "state::create",
-            "state::update",
-            "state::delete",
-            "state::restore",
-        ]);
-    }
-    if access == "admin" {
-        actions.push("state::delegate");
-    }
-    actions
+    // An unknown access carries the least: read.
+    daimyo_kernel::grant::actions(
+        daimyo_kernel::grant::Access::parse(access).unwrap_or(daimyo_kernel::grant::Access::Read),
+    )
 }
 
 /// Daimyo's data-plane policy: every state action the verified grant

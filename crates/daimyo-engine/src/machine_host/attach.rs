@@ -238,10 +238,17 @@ pub(crate) async fn close_host(
     host_kind: &str,
     host_id: &str,
 ) -> Result<(), Problem> {
-    // Stores scoped to the host close with it and lose every grant (#22).
-    daimyo_store::data_stores::close_scope(conn, host_kind, host_id)
+    // Stores scoped to the host close with it and lose every grant (#22):
+    // the epoch bump retires the engine's, and the database's are revoked
+    // here (they outlived the store before; found by the `grants` model).
+    let closed = daimyo_store::data_stores::close_scope(conn, host_kind, host_id)
         .await
         .map_err(unavailable)?;
+    if !closed.is_empty() && crate::stores::cedar::detect(conn).await.cedar {
+        for (org, store) in &closed {
+            crate::stores::cedar::revoke_store(conn, org, store, None).await?;
+        }
+    }
     let Some(instance) = machines::get_by_host(conn, host_kind, host_id)
         .await
         .map_err(unavailable)?

@@ -27,7 +27,7 @@ pub fn first_passing<G, E>(
 }
 
 /// The transition budget is spent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OverBudget;
 
 /// Where a transition to `to` lands under the budget: `(target, diverted)`,

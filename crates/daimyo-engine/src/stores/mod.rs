@@ -338,6 +338,10 @@ impl DataStores {
         store: &str,
         action: Action,
     ) -> Result<(StoreRow, Authority), Problem> {
+        // Hold the store's authority until this call commits (INV-AUTH-5).
+        rows::lock_authority(conn, principal.org().as_str(), store, false)
+            .await
+            .map_err(unavailable)?;
         let row = rows::get(conn, principal.org().as_str(), store)
             .await
             .map_err(unavailable)?
@@ -621,6 +625,11 @@ impl DataStores {
     /// `DELETE /v1/data-stores/{name}`: closes it and revokes every grant.
     pub async fn close(&self, principal: &Principal, store: &str) -> Result<(), Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        // Exclusive before the shared one `authorized` takes: a revocation
+        // waits for the calls in flight and is never one of two upgrades.
+        rows::lock_authority(&mut tx, principal.org().as_str(), store, true)
+            .await
+            .map_err(unavailable)?;
         let (row, _) = self
             .authorized(&mut tx, principal, store, Action::StoreDelete)
             .await?;
@@ -734,6 +743,9 @@ impl DataStores {
         workload_id: &str,
     ) -> Result<(), Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        rows::lock_authority(&mut tx, principal.org().as_str(), store, true)
+            .await
+            .map_err(unavailable)?;
         let (row, _) = self
             .authorized(&mut tx, principal, store, Action::StoreAttach)
             .await?;

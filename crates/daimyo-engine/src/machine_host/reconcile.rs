@@ -96,66 +96,7 @@ pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
         worked = true;
     }
     // Lease auto-heartbeat for live holders; expiry for the rest (#16).
-    {
-        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        let expired = daimyo_store::leases::heartbeat_and_expire(&mut tx, Utc::now())
-            .await
-            .map_err(unavailable)?;
-        for lease in &expired {
-            if let Some(holder) = machines::get(&mut tx, &lease.holder_instance)
-                .await
-                .map_err(unavailable)?
-            {
-                deliver(
-                    &mut tx,
-                    &holder,
-                    EventKind::Lease,
-                    Some("expired".to_owned()),
-                    lease_item(lease, "expired"),
-                    AuthorKind::Engine,
-                    AgentTrust::Private,
-                    None,
-                    0,
-                    Some(format!("lease-expired:{}", lease.id)),
-                )
-                .await?;
-            }
-            let grants = daimyo_store::leases::promote(
-                &mut tx,
-                &lease.org_id,
-                &lease.scope_kind,
-                &lease.scope_id,
-            )
-            .await
-            .map_err(unavailable)?;
-            for grant in &grants {
-                if let Some(holder) = machines::get(&mut tx, &grant.holder_instance)
-                    .await
-                    .map_err(unavailable)?
-                {
-                    deliver(
-                        &mut tx,
-                        &holder,
-                        EventKind::Lease,
-                        Some("granted".to_owned()),
-                        lease_item(grant, "granted"),
-                        AuthorKind::Engine,
-                        AgentTrust::Private,
-                        None,
-                        0,
-                        Some(format!(
-                            "lease:{}:{}",
-                            grant.id,
-                            grant.fencing_token.unwrap_or(0)
-                        )),
-                    )
-                    .await?;
-                }
-            }
-        }
-        worked |= !expired.is_empty();
-        tx.commit().await.map_err(unavailable)?;
-    }
+    worked |= sweep_leases(deps).await?;
     // Swarm role pools and deadlock detection (#15, #20).
     worked |= crate::swarm::machine::reconcile(deps).await?;
     // Outboxed effects.
@@ -225,6 +166,86 @@ pub(super) async fn apply_outboxed(
         }
         _ => crate::swarm::machine::apply_effect(deps, conn, &instance, effect).await,
     }
+}
+
+/// Renews live holders' leases, expires the rest, promotes their scopes and
+/// tells the holders, in one transaction. That transaction holds scope
+/// locks and lease rows a pump may wait on, so it only try-locks each
+/// holder's instance: when one is busy it gives up whole and the next tick
+/// retries. Waiting there closed a lock cycle with a pump that held the
+/// instance and waited for the scope (found by the `leases` model).
+async fn sweep_leases(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let expired = daimyo_store::leases::heartbeat_and_expire(&mut tx, Utc::now())
+        .await
+        .map_err(unavailable)?;
+    if expired.is_empty() {
+        tx.commit().await.map_err(unavailable)?;
+        return Ok(false);
+    }
+    for lease in &expired {
+        match machines::try_lock(&mut tx, &lease.holder_instance)
+            .await
+            .map_err(unavailable)?
+        {
+            machines::TryLock::Locked(holder) => {
+                deliver(
+                    &mut tx,
+                    &holder,
+                    EventKind::Lease,
+                    Some("expired".to_owned()),
+                    lease_item(lease, "expired"),
+                    AuthorKind::Engine,
+                    AgentTrust::Private,
+                    None,
+                    0,
+                    Some(format!("lease-expired:{}", lease.id)),
+                )
+                .await?;
+            }
+            machines::TryLock::Busy => return Ok(false),
+            machines::TryLock::Missing => {}
+        }
+        let grants = daimyo_store::leases::promote(
+            &mut tx,
+            &lease.org_id,
+            &lease.scope_kind,
+            &lease.scope_id,
+        )
+        .await
+        .map_err(unavailable)?;
+        for grant in &grants {
+            match machines::try_lock(&mut tx, &grant.holder_instance)
+                .await
+                .map_err(unavailable)?
+            {
+                machines::TryLock::Locked(holder) => {
+                    deliver(
+                        &mut tx,
+                        &holder,
+                        EventKind::Lease,
+                        Some("granted".to_owned()),
+                        lease_item(grant, "granted"),
+                        AuthorKind::Engine,
+                        AgentTrust::Private,
+                        None,
+                        0,
+                        Some(format!(
+                            "lease:{}:{}",
+                            grant.id,
+                            grant.fencing_token.unwrap_or(0)
+                        )),
+                    )
+                    .await?;
+                }
+                // Dropping `tx` rolls the expiry back too.
+                machines::TryLock::Busy => return Ok(false),
+                machines::TryLock::Missing => {}
+            }
+        }
+    }
+    tx.commit().await.map_err(unavailable)?;
+    Ok(true)
 }
 
 /// Runs [`tick`] until `shutdown`, backing off while idle.

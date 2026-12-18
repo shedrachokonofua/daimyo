@@ -6,7 +6,7 @@
 //! order and writing reservation legs stay in `daimyo-engine/src/budgets.rs`.
 
 /// One budget on a chain, as the decisions see it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Account {
     /// Enabled by its owner.
     pub enabled: bool,
@@ -36,7 +36,7 @@ impl Account {
 }
 
 /// Why a chain cannot fund a call, naming the budget (index on the chain).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Refusal {
     /// The budget is disabled.
     Disabled(usize),
@@ -113,7 +113,7 @@ pub fn turn_cap(chain: &[Account], reservation: Option<i64>) -> Result<i64, Refu
 }
 
 /// A budget's reported position (`INV-BUDGET-4`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Report {
     /// Reported spend.
     pub reported: i64,
@@ -140,7 +140,7 @@ pub fn report(limit: i64, settled: i64, provider: i64) -> Report {
 }
 
 /// The latest cost entry of a task on a budget.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CostEntry {
     /// Version (1, 2, …).
     pub version: i64,
@@ -151,7 +151,7 @@ pub struct CostEntry {
 }
 
 /// What recording a cumulative cost reading does (`INV-BUDGET-3`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CostStep {
     /// The task's cost is already final: nothing changes (a final reading
     /// still settles any reservation leg left over).

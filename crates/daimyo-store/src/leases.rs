@@ -404,23 +404,31 @@ pub async fn heartbeat_and_expire(
 }
 
 /// Every waiting lease with the holders it waits behind: edges of the
-/// wait-for graph `(waiting instance, holding instance, resource)`.
+/// wait-for graph `(waiting instance, holding instance, resource)`. The
+/// conflict is the kernel's: SQL `LIKE` would read `_`, `%` and `\` in a
+/// resource as patterns and report a waiter behind an unrelated holder.
 pub async fn wait_edges(
     conn: &mut PgConnection,
     org: Option<&str>,
 ) -> Result<Vec<(String, String, String)>> {
-    Ok(sqlx::query_as(
-        "SELECT DISTINCT w.holder_instance, h.holder_instance, w.resource FROM leases w \
+    let pairs: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT w.holder_instance, h.holder_instance, w.resource, h.resource FROM leases w \
          JOIN leases h ON h.org_id = w.org_id AND h.scope_kind = w.scope_kind \
          AND h.scope_id = w.scope_id AND h.status = 'held' \
-         AND (h.resource = w.resource OR h.resource LIKE w.resource || '/%' \
-              OR w.resource LIKE h.resource || '/%') \
          WHERE w.status = 'waiting' AND w.holder_instance <> h.holder_instance \
          AND ($1::text IS NULL OR w.org_id = $1)",
     )
     .bind(org)
     .fetch_all(conn)
-    .await?)
+    .await?;
+    let mut edges: Vec<(String, String, String)> = pairs
+        .into_iter()
+        .filter(|(_, _, want, held)| conflicts(want, held))
+        .map(|(waiter, holder, want, _)| (waiter, holder, want))
+        .collect();
+    edges.sort();
+    edges.dedup();
+    Ok(edges)
 }
 
 #[cfg(test)]

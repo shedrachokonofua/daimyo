@@ -66,7 +66,7 @@ impl State {
 }
 
 /// Why a task ended unsuccessfully, as the machine assigns it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Reason {
     /// The reason the `Reject` input carried.
     Given,
@@ -89,7 +89,7 @@ pub enum Reason {
 }
 
 /// What happened to a task.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Input {
     /// Admission passed.
     Admit,
@@ -129,7 +129,7 @@ pub enum Input {
 }
 
 /// A `(state, input)` pair the diagram does not draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Illegal {
     /// The state.
     pub from: State,

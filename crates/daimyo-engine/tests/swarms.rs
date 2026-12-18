@@ -4211,6 +4211,227 @@ async fn concurrent_lease_release_and_acquire_never_strand_a_waiter() {
     assert_eq!(left, 0);
 }
 
+/// Model counterexample (`daimyo-models` `leases`, "no lock cycle"): the
+/// expiry sweep held the scope while it waited to deliver `granted` to an
+/// instance whose pump held the instance and waited for the scope. The
+/// sweep now gives up while a holder is busy and retries.
+#[tokio::test]
+async fn the_lease_sweep_never_waits_on_a_busy_instance() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "idle", "states": {"idle": {}}}
+    }))
+    .unwrap();
+    let waiter = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attach")
+        .instance_id;
+    let org = h.org.to_string();
+    let mut owner = PgConnection::connect(&h.owner_url).await.expect("connect");
+    // A closed holder whose lease has lapsed (closed holders are not renewed).
+    sqlx::query(
+        "INSERT INTO machine_instances (id, org_id, project, host_kind, host_id, def, def_hash, \
+         snapshot, state, status, principal) SELECT 'zombie', org_id, project, 'session', 'gone', \
+         def, def_hash, snapshot, state, 'closed', principal FROM machine_instances WHERE id = $1",
+    )
+    .bind(&waiter)
+    .execute(&mut owner)
+    .await
+    .expect("holder");
+    let request = |id: &str, holder: &str| daimyo_store::leases::Request {
+        id: id.into(),
+        org_id: org.clone(),
+        scope_kind: "org".into(),
+        scope_id: org.clone(),
+        resource: "env/prod".into(),
+        mode: "exclusive".into(),
+        capacity: None,
+        holder_instance: holder.into(),
+        holder_name: "deploy".into(),
+        release_on: "run".into(),
+        ttl_secs: Some(1),
+    };
+    let mut tx = h.deps.store.engine_tx().await.expect("tx");
+    let held = daimyo_store::leases::acquire(&mut tx, &request("held", "zombie"))
+        .await
+        .expect("acquire");
+    assert_eq!(held.status, "held");
+    let waiting = daimyo_store::leases::acquire(&mut tx, &request("waiting", &waiter))
+        .await
+        .expect("acquire");
+    assert_eq!(waiting.status, "waiting");
+    tx.commit().await.expect("commit");
+    sqlx::query("UPDATE leases SET expires_at = now() - interval '1 minute' WHERE id = 'held'")
+        .execute(&mut owner)
+        .await
+        .expect("lapse");
+
+    // The waiter's pump holds its instance.
+    let mut pump = h.deps.store.engine_tx().await.expect("tx");
+    daimyo_store::machines::lock(&mut pump, &waiter)
+        .await
+        .expect("lock")
+        .expect("instance");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        daimyo_engine::machine_host::tick(&h.deps),
+    )
+    .await
+    .expect("the sweep does not wait on the busy instance")
+    .expect("tick");
+    let status: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, status FROM leases WHERE resource = 'env/prod' ORDER BY id")
+            .fetch_all(&mut owner)
+            .await
+            .expect("leases");
+    assert_eq!(
+        status,
+        [
+            ("held".into(), "held".into()),
+            ("waiting".into(), "waiting".into())
+        ],
+        "the sweep gave up whole"
+    );
+    pump.rollback().await.expect("rollback");
+
+    // Once the instance is free, the next sweep expires, grants and tells.
+    daimyo_engine::machine_host::tick(&h.deps)
+        .await
+        .expect("tick");
+    let status: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, status FROM leases WHERE resource = 'env/prod' ORDER BY id")
+            .fetch_all(&mut owner)
+            .await
+            .expect("leases");
+    assert_eq!(status, [("waiting".into(), "held".into())]);
+    let told: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machine_inbox WHERE instance_id = $1 AND kind = 'lease' AND name = 'granted'",
+    )
+    .bind(&waiter)
+    .fetch_one(&mut owner)
+    .await
+    .expect("inbox");
+    assert_eq!(told, 1);
+}
+
+/// Model counterexample (`daimyo-models` `grants`, "no write outlives its
+/// revocation"): a call read its authority unlocked, so a detach or close
+/// could commit between its check and its write, and the call then issued
+/// a fresh database grant under the revoked authority. A revocation now
+/// waits for the calls holding the store's authority.
+#[tokio::test]
+async fn a_revocation_waits_for_the_calls_holding_the_store() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    ds.create(&h.owner(), &new_store(&h, "ledger", "state", json!({})))
+        .await
+        .expect("store");
+    // A call in flight holds the store's authority.
+    let mut call = h.deps.store.engine_tx().await.expect("tx");
+    daimyo_store::data_stores::lock_authority(&mut call, h.org.as_str(), "ledger", false)
+        .await
+        .expect("shared");
+    let closing = {
+        let ds = data_stores(&h);
+        let owner = h.owner();
+        tokio::spawn(async move { ds.close(&owner, "ledger").await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!closing.is_finished(), "the close waits for the call");
+    call.commit().await.expect("commit");
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .expect("then closes")
+        .expect("join")
+        .expect("close");
+    // A call after it reads the revoked authority.
+    let refused = ds
+        .get(&h.owner(), "ledger")
+        .await
+        .expect_err("a closed store answers as missing");
+    assert_eq!(refused.kind, ProblemKind::NotFound);
+}
+
+/// Model counterexample (`daimyo-models` `grants`, "no live grant without
+/// authority"): closing a swarm or session bumped its stores' epoch but
+/// revoked none of their database grants, which stayed live in pg_cedar.
+/// Needs the live PG-19 setup (`deploy/dev/pg19-live.sh`).
+#[tokio::test]
+async fn closing_a_host_revokes_its_stores_database_grants() {
+    use daimyo_engine::stores::cedar;
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        return;
+    };
+    if !cedar::detect(&mut conn).await.cedar {
+        return;
+    }
+    let org = h.org.as_str();
+    let swarm = board_swarm(&h, false).await;
+    data_stores(&h)
+        .create(
+            &h.owner(),
+            &new_store(
+                &h,
+                "scratch",
+                "state",
+                json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+            ),
+        )
+        .await
+        .expect("store");
+    let reader = Principal::Service {
+        org: h.org.clone(),
+        id: "service:auditor".into(),
+    };
+    let recipient = format!("{org}:{}", reader.sub());
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    cedar::sync_policies(&mut tx, issuer, org)
+        .await
+        .expect("bundle");
+    let grant = cedar::ensure_grant(
+        &mut tx, issuer, org, "scratch", &recipient, "service", "read", 1,
+    )
+    .await
+    .expect("grant");
+    tx.commit().await.unwrap();
+
+    h.swarms()
+        .close(&h.owner(), &swarm.id)
+        .await
+        .expect("close");
+
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM cedar_grants WHERE store = 'scratch'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(recorded, 0, "the engine forgot the grant");
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    let refused = cedar::bind_and_require(
+        &mut tx,
+        issuer,
+        &reader,
+        &grant,
+        "state::read",
+        org,
+        "scratch",
+    )
+    .await
+    .expect_err("the database no longer honours it");
+    assert!(
+        matches!(
+            refused.kind,
+            ProblemKind::PolicyDenied | ProblemKind::NotFound
+        ),
+        "{refused:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_machine_counts_with_bounded_inc_and_dec_and_hears_the_floor() {
     let h = SwarmHarness::new().await;

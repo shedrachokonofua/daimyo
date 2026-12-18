@@ -9,6 +9,7 @@
 //! | [`task`] | the task state machine (§8.1) | `INV-BOARD-5` |
 //! | [`board`] | board item updates and settlements | `INV-BOARD-1..4` |
 //! | [`edges`] | edge selection and the transition budget | `INV-INBOX-7, 8` |
+//! | [`grant`] | data-store grant actions and reuse | `INV-AUTH-2, 3` |
 //!
 //! Rules every module keeps, so Verus can check the same source rustc
 //! builds: no dependencies, no clocks, randomness, I/O or globals; inputs
@@ -23,5 +24,6 @@ pub mod board;
 pub mod budget;
 pub mod caps;
 pub mod edges;
+pub mod grant;
 pub mod lease;
 pub mod task;

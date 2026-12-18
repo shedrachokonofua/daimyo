@@ -38,7 +38,7 @@ impl Mode {
 }
 
 /// A lease held or requested, as the decisions see it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Claim<'a> {
     /// Sharing mode.
     pub mode: Mode,

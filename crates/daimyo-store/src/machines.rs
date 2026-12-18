@@ -191,6 +191,36 @@ pub async fn lock(conn: &mut PgConnection, id: &str) -> Result<Option<InstanceRo
     .transpose()
 }
 
+/// The outcome of [`try_lock`].
+#[derive(Debug)]
+pub enum TryLock {
+    /// Locked for the rest of the transaction.
+    Locked(Box<InstanceRow>),
+    /// Another transaction holds it.
+    Busy,
+    /// No such instance.
+    Missing,
+}
+
+/// Locks an instance without waiting. A transaction that already holds
+/// other locks a pump wants (a lease scope, lease rows) must not wait for
+/// an instance row: the pump holding it may wait on them.
+pub async fn try_lock(conn: &mut PgConnection, id: &str) -> Result<TryLock> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances WHERE id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        Some(row) => TryLock::Locked(Box::new(instance(row)?)),
+        None if get(conn, id).await?.is_some() => TryLock::Busy,
+        None => TryLock::Missing,
+    })
+}
+
 /// Instances with pending work, oldest first, skipping ones another worker holds.
 pub async fn needing_pump(conn: &mut PgConnection, limit: i64) -> Result<Vec<String>> {
     Ok(sqlx::query_scalar(
@@ -330,6 +360,18 @@ pub async fn deliver(
     org_id: &str,
     item: &NewItem,
 ) -> Result<Receipt> {
+    // The instance row lock comes first: a dedupe probe made before it lets
+    // two deliveries of one key both miss, and the second then fails on the
+    // unique constraint instead of returning the first receipt
+    // (INV-INBOX-2; found by the `inbox` model).
+    sqlx::query("SELECT 1 FROM machine_instances WHERE id = $1 FOR UPDATE")
+        .bind(instance_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "machine instance",
+            id: instance_id.to_owned(),
+        })?;
     if let Some(key) = &item.dedupe_key
         && let Some((id, seq)) = sqlx::query_as::<_, (String, i64)>(
             "SELECT id, seq FROM machine_inbox WHERE instance_id = $1 AND dedupe_key = $2",
@@ -629,6 +671,22 @@ pub async fn clear_pump(conn: &mut PgConnection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Settles everything pending on an instance that no longer evaluates
+/// (`rejected`, with `reason`), so its senders see an outcome instead of a
+/// receipt that stays pending forever (INV-INBOX-3; found by the `inbox`
+/// model). Returns how many it settled.
+pub async fn reject_pending(conn: &mut PgConnection, id: &str, reason: &str) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE machine_inbox SET status = 'rejected', reason = $2, settled_at = now() \
+         WHERE instance_id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
 /// Flags an instance for evaluation.
 pub async fn flag(conn: &mut PgConnection, id: &str) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET needs_pump = true, updated_at = now() WHERE id = $1")
@@ -702,7 +760,10 @@ pub struct DueTimer {
 }
 
 /// Claims and deletes due timers (bounded); the caller delivers them in the
-/// same transaction.
+/// same transaction. Each timer is taken together with its instance row,
+/// or skipped while either is locked: a pump holds the instance and then
+/// rewrites the timer, so taking the timer alone and waiting for the
+/// instance closed a lock cycle (found by the `inbox` model).
 pub async fn take_due_timers(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
@@ -710,8 +771,10 @@ pub async fn take_due_timers(
 ) -> Result<Vec<DueTimer>> {
     let rows = sqlx::query(
         "DELETE FROM machine_timers WHERE (instance_id, name) IN \
-         (SELECT instance_id, name FROM machine_timers WHERE due_at <= $1 ORDER BY due_at \
-          LIMIT $2 FOR UPDATE SKIP LOCKED) \
+         (SELECT t.instance_id, t.name FROM machine_timers t \
+          JOIN machine_instances i ON i.id = t.instance_id \
+          WHERE t.due_at <= $1 ORDER BY t.due_at \
+          LIMIT $2 FOR UPDATE OF t, i SKIP LOCKED) \
          RETURNING instance_id, org_id, name, kind, payload, due_at",
     )
     .bind(now)
