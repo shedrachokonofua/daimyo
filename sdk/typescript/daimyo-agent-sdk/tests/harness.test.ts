@@ -192,22 +192,36 @@ function agentFor(
 
 type Recorded = { boot?: boolean; argv: string[]; stdin: string; pid: number; cwd: string; env: Record<string, string>; at: number };
 
-/** The prompt records: one per turn, in order. */
-function recorded(): Recorded[] {
+test("CLI record readers wait for complete lines and reject malformed records", async () => {
+  writeFileSync(record, "");
+  expect(boots()).toEqual([]);
+  const boot = '{"boot":true,"pid":42}\n';
+  writeFileSync(record, boot + '{"stdin":');
+  expect(boots()).toHaveLength(1);
+  expect(recorded()).toEqual([]);
+  const prompt = waitForPrompt();
+  writeFileSync(record, boot + '{"stdin":"ready"}\n');
+  expect((await prompt).stdin).toBe("ready");
+  writeFileSync(record, "invalid\n");
+  expect(recorded).toThrow(SyntaxError);
+});
+
+// File creation and partial appends can wake the watcher. The fake CLI
+// terminates each record with a newline, including its last one.
+function completeRecords(): Recorded[] {
+  if (!existsSync(record)) return [];
   return readFileSync(record, "utf-8")
-    .trim()
     .split("\n")
-    .map((line) => JSON.parse(line) as Recorded)
-    .filter((entry) => entry.boot !== true);
+    .slice(0, -1)
+    .map((line) => JSON.parse(line) as Recorded);
 }
 
-/** The process starts so far, prewarmed or a turn's own spawn. */
+function recorded(): Recorded[] {
+  return completeRecords().filter((entry) => entry.boot !== true);
+}
+
 function boots(): Recorded[] {
-  return readFileSync(record, "utf-8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as Recorded)
-    .filter((entry) => entry.boot === true);
+  return completeRecords().filter((entry) => entry.boot === true);
 }
 
 function nextTranscript(transcript: string, holdMs = 0): void {
@@ -230,21 +244,26 @@ async function waitForFile(path: string): Promise<void> {
   });
 }
 
-/** The `count`th prompt record, once the CLI has written it (boot records come first). */
-async function waitForPrompt(count = 1): Promise<Recorded> {
-  const prompt = () => (existsSync(record) ? recorded() : [])[count - 1];
-  const written = prompt();
-  if (written !== undefined) return written;
-  return new Promise<Recorded>((resolve) => {
+function waitForRecord(read: () => Recorded[], count = 1): Promise<Recorded> {
+  return new Promise<Recorded>((resolve, reject) => {
     const settle = () => {
-      const entry = prompt();
-      if (entry === undefined) return;
-      watcher.close();
-      resolve(entry);
+      try {
+        const entry = read()[count - 1];
+        if (entry === undefined) return;
+        watcher.close();
+        resolve(entry);
+      } catch (error) {
+        watcher.close();
+        reject(error);
+      }
     };
     const watcher = watch(dirname(record), settle);
     settle();
   });
+}
+
+function waitForPrompt(count = 1): Promise<Recorded> {
+  return waitForRecord(recorded, count);
 }
 
 function flag(argv: string[], name: string): string | undefined {
@@ -462,7 +481,7 @@ describe("prewarmed session startup", () => {
   test.each(fixtures)("%s: the first turn after warm reuses the process pre-spawned at startup", async (kind, fixture) => {
     const session = { id: `warm-${kind}`, turn: 1, resumed: false };
     const agent = agentFor(`${FIXTURES}/${fixture}`, { kind, prewarmSession: session.id });
-    await waitForFile(record);
+    await waitForRecord(boots);
     expect(boots()).toHaveLength(1);
     expect(recorded()).toHaveLength(0); // the prewarm sends no prompt
     // omp's handshake names its native session before any message, so a pod
@@ -521,7 +540,7 @@ describe("prewarmed session startup", () => {
     writeFileSync(native, "");
     writeFileSync(join(dir, "workspace", ".daimyo", "harness", "sessions.json"), JSON.stringify({ [session.id]: native }));
     const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: session.id });
-    await waitForFile(record);
+    await waitForRecord(boots);
     expect(flag(boots()[0]?.argv ?? [], "--resume")).toBe(native);
     await run(agent, { prompt: "continue" }, { session });
     expect(recorded()[0]?.pid).toBe(boots()[0]?.pid); // adopted, not respawned
@@ -531,7 +550,7 @@ describe("prewarmed session startup", () => {
     const url = decisionEndpoint(1); // 503 for the prewarm's probe, ready after
     const session = { id: "01JA0WARMHOOK0000000000000A", turn: 1, resumed: false };
     const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: session.id, permission: { url } });
-    await waitForFile(record);
+    await waitForRecord(boots);
     const [prewarmed] = boots();
     const outcome = await run(agent, { prompt: "hi" }, { session });
     expect(outcome.state).toBe("completed");
@@ -551,7 +570,7 @@ describe("prewarmed session startup", () => {
 
   test("the prewarm launches the configured model", async () => {
     const agent = agentFor(`${FIXTURES}/pi-omp.jsonl`, { kind: "omp", prewarmSession: "01JA0WARMMODEL00000000000A" });
-    await waitForFile(record);
+    await waitForRecord(boots);
     expect(flag(boots()[0]?.argv ?? [], "--model")).toBe("daimyo/moira/strong");
     await agent.shutdown();
   });
