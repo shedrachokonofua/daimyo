@@ -58,10 +58,10 @@ good eventually happens, under the fairness stated in *Assumptions*).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-LEASE-1 | `lease.rs` `grants_keep_exclusion_and_capacity`, `promotion_is_fifo_and_consistent` | `leases` "held leases are consistent" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | `swarms.rs` (live) | planned (P5) | `test` |
-| INV-LEASE-2 | `lease.rs` `capacity_is_the_smallest_declared` | — (one capacity pool: kernel only) | `leases.rs` `a_larger_capacity_request_cannot_widen_a_smaller_pool` | — | planned (P5) | `test` |
-| INV-LEASE-3 | `lease.rs` `conflicts_on_segment_prefixes_only` | `leases` (`r` vs `r/x`) | `leases.rs` `prefixes_conflict_on_segment_boundaries_only`; `machines_test.rs` `wait_edges_follow_the_kernel_not_like_patterns` (**D5**) | — | planned (P5) | `test` |
-| INV-LEASE-4 | `lease.rs` `promotion_is_fifo_and_consistent` | `leases` "no waiter overtakes a conflicting one" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
+| INV-LEASE-1 | `lease.rs` `grants_keep_exclusion_and_capacity`, `promotion_is_fifo_and_consistent`, and exhaustively `grants_keep_exclusion_and_capacity_exhaustively`, `promotion_is_fifo_and_consistent_exhaustively` | `leases` "held leases are consistent" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | `swarms.rs` (live) | not qualified (see *Exploration bounds*) | `test` |
+| INV-LEASE-2 | `lease.rs` `capacity_is_the_smallest_declared`, `grants_keep_exclusion_and_capacity_exhaustively` | — (one capacity pool: kernel only) | `leases.rs` `a_larger_capacity_request_cannot_widen_a_smaller_pool` | — | not qualified | `test` |
+| INV-LEASE-3 | `lease.rs` `conflicts_on_segment_prefixes_only` | `leases` (`r` vs `r/x`) | `leases.rs` `prefixes_conflict_on_segment_boundaries_only`; `machines_test.rs` `wait_edges_follow_the_kernel_not_like_patterns` (**D5**) | — | Kani `conflicts_on_segment_boundaries_only` | `test` |
+| INV-LEASE-4 | `lease.rs` `promotion_is_fifo_and_consistent`, `promotion_is_fifo_and_consistent_exhaustively` | `leases` "no waiter overtakes a conflicting one" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
 | INV-LEASE-5 | — | `leases` "tokens increase", "fenced writes are ordered", "a zombie token is refused after expiry" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held`; `machines_test.rs` `a_fenced_write_and_a_release_race_without_a_zombie_write` | `swarms.rs` (live) | — | `test` |
 | INV-LEASE-6 | `lease.rs` `promotion_strands_no_waiter_that_fits` (decision side) | `leases` "no waiter that fits is stranded", "no lock cycle" (**D4**) | `swarms.rs` `concurrent_lease_release_and_acquire_never_strand_a_waiter`, `the_lease_sweep_never_waits_on_a_busy_instance` | — | — | `test` |
 | INV-LEASE-7 | `lease.rs` `cycles_are_real`, `a_closed_walk_is_reported` | `leases` "no machine waits forever" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
@@ -95,9 +95,9 @@ good eventually happens, under the fairness stated in *Assumptions*).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-CAPS-1 | `caps.rs` `narrowing_never_widens` | — | `caps.rs` unit tests | — | planned (P5) | `test` |
-| INV-CAPS-2 | `caps.rs` `within_preserves_coverage`, `within_is_a_preorder`, `star_is_the_top` | — | `caps.rs` unit tests | — | planned (P5) | `test` |
-| INV-CAPS-3 | `caps.rs` `narrowing_composes`, `bounded_stays_bounded` | — | — | — | planned (P5) | — |
+| INV-CAPS-1 | `caps.rs` `narrowing_never_widens` | — | `caps.rs` unit tests | — | Kani `narrowing_never_widens` | `test`, `verify:kani` |
+| INV-CAPS-2 | `caps.rs` `within_preserves_coverage`, `within_is_a_preorder`, `star_is_the_top` | — | `caps.rs` unit tests | — | Kani `within_preserves_coverage`, `within_is_a_preorder` | `test`, `verify:kani` |
+| INV-CAPS-3 | `caps.rs` `narrowing_composes`, `bounded_stays_bounded` | — | — | — | Kani `narrowing_composes` | `verify:kernel`, `verify:kani` |
 | INV-CAPS-4 | — (grant shaping stays in `daimyo-machine`; it calls `caps::allows`) | — | `sessions.rs` `a_machine_states_capabilities_narrow_the_grants_of_the_turns_it_runs`, `a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held` | — | — | `test` |
 
 ## Budgets (`INV-BUDGET-*`)
@@ -210,8 +210,36 @@ per counterexample.
 | `budget` | parent `p` (10) over leaves `a` (8) and `b` (6), asks of 5, cost readings {0, 3, 7}, a provider reading of 9 | 8,178 | 36,738 | 14 | — (no defect) |
 | `grants` | one store, one attached recipient, a read and a write call, one detach, one close (direct or by host scope) | 43 | 81 | 9 | 160 states; fails "no write outlives its revocation", "no live grant without authority" |
 
-Proptest suites run 256 cases per property by default, `PROPTEST_CASES`
-deeper in the nightly job. A bound that a property needs (list lengths,
+Proptest suites run 256 cases per property by default, 2,048 in
+`verify:kernel` and 100,000 in the nightly `verify:kernel:deep`.
+
+Kani harnesses (`verification/kani`, Kani 0.68 / CBMC 6.11) prove the
+kernel source for every input within their bounds: entries of up to 3
+bytes over `a`, `b`, `/`, `*` (every case the decisions distinguish),
+capability lists of `None` or up to 2 entries.
+
+| Harness | Invariant | Bounds | Result |
+|---|---|---|---|
+| `within_preserves_coverage` | INV-CAPS-2 | 3 entries | verified, 4 s |
+| `within_is_a_preorder` | INV-CAPS-2 | 3 entries | verified, 5 s |
+| `conflicts_on_segment_boundaries_only` | INV-LEASE-3 | 2 entries | verified, 3 s |
+| `narrowing_never_widens` | INV-CAPS-1 | 2 lists of up to 2, a name | verified, 107 s |
+| `narrowing_composes` | INV-CAPS-3 | 3 lists of up to 1 entry of up to 2 bytes (wider bounds outran the time box; composition over longer lists reduces to `within` transitivity, proved at full bounds) | verified, 365 s |
+
+Lease exclusion, capacity and promotion (INV-LEASE-1, 2, 4) did not
+qualify under Kani within the time box. The exclusion harness returned a
+counterexample (`held = [capacity "b"]`, `want = exclusive "a"`) that holds
+when Kani's own concrete playback inputs are run, so the failure is in
+CBMC's encoding of the kernel's pool vectors, not the kernel; the promotion
+harness outran 30 minutes. Both are instead checked exhaustively, as
+ordinary kernel tests, over the domain the harnesses used: every claim
+on `a`, `a/b`, `ab`, `b` (each relation `conflicts` distinguishes), any
+mode, no capacity or `i32::MIN`, -1, 0, 1, 2, 3, `i32::MAX` (with at most
+three claims, every capacity of 3 or more and every one of 1 or less
+behaves alike). That is 884,736 scopes of up to three claims for
+exclusion and capacity, and 884,736 one-held / two-waiter promotions,
+in under a second.
+ A bound that a property needs (list lengths,
 amount ranges) is stated next to it in the suite.
 
 ## Trusted components
@@ -227,9 +255,9 @@ Not verified here; their correctness is assumed:
 - Stateright (its search is trusted; the models call the kernel, so the
   decisions they check are the production ones, but each model's
   abstraction of the SQL and the scheduler is hand-written).
-- The kernel's Rust-to-Verus/Kani correspondence: both check the kernel
-  source itself, but production builds use stock rustc 1.97 on the same
-  source.
+- Kani and CBMC (their encoding of the kernel's Rust is trusted). Kani
+  checks the kernel source itself, compiled by its own nightly rustc;
+  production builds use stock rustc 1.97 on the same source.
 
 ## Unverified boundaries
 

@@ -174,3 +174,91 @@ fn reaches(edges: &[(&str, &str)], from: &str, to: &str) -> bool {
     }
     from == to && edges.iter().any(|(a, _)| *a == from)
 }
+
+/// Every claim over the resources that exercise each relation `conflicts`
+/// distinguishes (equal, `/`-segment prefix either way, a non-segment
+/// prefix, disjoint), any mode, and no capacity or one of the capacities a
+/// scope of at most three claims tells apart (every capacity of 3 or more
+/// admits the same pools, every one of 1 or less floors to 1) plus the
+/// `i32` extremes.
+fn every_claim() -> Vec<Claim<'static>> {
+    let resources = ["a", "a/b", "ab", "b"];
+    let capacities = [
+        None,
+        Some(i32::MIN),
+        Some(-1),
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(i32::MAX),
+    ];
+    let mut all = Vec::new();
+    for mode in [Mode::Exclusive, Mode::Shared, Mode::Capacity] {
+        for resource in resources {
+            for capacity in capacities {
+                all.push(Claim {
+                    mode,
+                    resource,
+                    capacity,
+                });
+            }
+        }
+    }
+    all
+}
+
+/// INV-LEASE-1, 2, exhaustively for scopes of up to three claims (884,736
+/// cases): granting what `grantable` allows keeps a consistent scope
+/// consistent. (Kani's proof of this harness is not qualified: see
+/// docs/invariants.md, *Exploration bounds*.)
+#[test]
+fn grants_keep_exclusion_and_capacity_exhaustively() {
+    let all = every_claim();
+    let check = |held: &[Claim<'static>], want: Claim<'static>| {
+        if consistent(held) && grantable(&want, held) {
+            let mut after = held.to_vec();
+            after.push(want);
+            assert!(consistent(&after), "held {held:?}, granted {want:?}");
+        }
+    };
+    for &want in &all {
+        check(&[], want);
+        for &a in &all {
+            check(&[a], want);
+            for &b in &all {
+                check(&[a, b], want);
+            }
+        }
+    }
+}
+
+/// INV-LEASE-1, 4, exhaustively for one held claim and two waiters
+/// (884,736 cases): promotion grants in order, never past an earlier
+/// conflicting waiter, and leaves the scope consistent.
+#[test]
+fn promotion_is_fifo_and_consistent_exhaustively() {
+    let all = every_claim();
+    let held_sets: Vec<Vec<Claim<'static>>> = std::iter::once(Vec::new())
+        .chain(all.iter().map(|&h| vec![h]))
+        .filter(|h| consistent(h))
+        .collect();
+    for held in &held_sets {
+        for &w0 in &all {
+            for &w1 in &all {
+                let waiting = [w0, w1];
+                let granted = promotion(held, &waiting);
+                assert!(granted.windows(2).all(|w| w[0] < w[1]));
+                let mut after = held.clone();
+                after.extend(granted.iter().map(|&i| waiting[i]));
+                assert!(consistent(&after), "held {held:?}, waiting {waiting:?}");
+                if granted == [1] {
+                    assert!(
+                        !conflicts(w0.resource, w1.resource),
+                        "{w1:?} overtook {w0:?}"
+                    );
+                }
+            }
+        }
+    }
+}

@@ -897,3 +897,25 @@ verify:pg19:
     - cargo test --locked -p daimyo-engine --lib -- stores::
     - cargo test --locked -p daimyo-engine --test swarms
 
+
+# Layer V: Kani bounded proofs of daimyo-kernel (verification/kani, its own
+# workspace and Kani's own toolchain). Qualification only: it never blocks
+# a pipeline, and production builds stay on the pinned Rust 1.97.
+verify:kani:
+  extends: [.verify, .verify-nightly]
+  allow_failure: true
+  timeout: 3h
+  variables:
+    KANI_HOME: $CI_PROJECT_DIR/.kani-home
+    KUBERNETES_CPU_REQUEST: "4"
+    KUBERNETES_MEMORY_REQUEST: "8Gi"
+    KUBERNETES_MEMORY_LIMIT: "16Gi"
+  cache:
+    key: kani-v1
+    paths:
+      - .kani-home/
+      - .cargo-home/bin/
+  script:
+    - command -v cargo-kani || cargo install --locked kani-verifier
+    - cargo kani setup
+    - cd verification/kani && cargo kani -j --output-format terse
