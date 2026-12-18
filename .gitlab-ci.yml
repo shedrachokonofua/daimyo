@@ -902,7 +902,7 @@ verify:pg19:
   script:
     - for i in $(seq 1 60); do pg_isready -h pg19 -U postgres && break || sleep 2; done
     - eval "$(bash deploy/dev/pg19-live.sh)"
-    - cargo test --locked -p daimyo-engine --lib -- stores::
+    - cargo test --locked -p daimyo-engine --lib -- "stores::"
     - cargo test --locked -p daimyo-engine --test swarms
 
 
