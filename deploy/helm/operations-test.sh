@@ -261,6 +261,17 @@ e2e_cnpg="$(render -f "$values_e2e" --set cnpg.enabled=true --set secrets.postgr
 printf '%s\n' "$e2e_cnpg" | grep -Fqx '    storageClass: ceph-rbd' \
   || fail "values-e2e.yaml: CNPG Cluster does not name storageClass ceph-rbd"
 
+# WAL archiving and base backups must use the same Barman implementation.
+native=$(render --show-only templates/cnpg.yaml)
+echo "$native" | grep -q 'method: barmanObjectStore' || fail "missing native backup"
+plugin=$(render --set cnpg.backup.objectStore=archive --set cnpg.backup.serverName=next --show-only templates/cnpg.yaml)
+for field in 'method: plugin' 'isWALArchiver: true' 'barmanObjectName: "archive"' 'serverName: "next"'; do
+  echo "$plugin" | grep -Fq "$field" || fail "missing plugin field $field"
+done
+if echo "$plugin" | grep -q 'barmanObjectStore'; then
+  fail "native archive configuration leaked into plugin mode"
+fi
+
 if [ "$failures" -ne 0 ]; then
   printf '%s assertion(s) failed\n' "$failures" >&2
   exit 1

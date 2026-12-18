@@ -625,6 +625,11 @@ cnpg:
   # -- Continuous backup to S3 (spec §18.4).
   backup:
     enabled: true
+    # -- Set to a pre-existing Barman Cloud plugin ObjectStore in this
+    # namespace. Its configuration supplies credentials, retention and path.
+    objectStore: ""
+    # -- Optional plugin archive name. Defaults to the cluster name.
+    serverName: ""
     # -- Existing Secret with `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` keys.
     credentialsSecret: daimyo-s3
     endpointURL: https://s3.home.shdr.ch

@@ -62,6 +62,16 @@ spec:
         passwordSecret:
           name: {{ .Values.secrets.postgresEngine }}
   {{- if .Values.cnpg.backup.enabled }}
+  {{- if .Values.cnpg.backup.objectStore }}
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: {{ .Values.cnpg.backup.objectStore | quote }}
+        {{- with .Values.cnpg.backup.serverName }}
+        serverName: {{ . | quote }}
+        {{- end }}
+  {{- else }}
   backup:
     retentionPolicy: {{ .Values.cnpg.backup.retentionPolicy | quote }}
     barmanObjectStore:
@@ -78,6 +88,7 @@ spec:
         compression: gzip
       data:
         compression: gzip
+  {{- end }}
   {{- end }}
   {{- with .Values.cnpg.extraSpec }}
   {{- toYaml . | nindent 2 }}
@@ -124,7 +135,13 @@ metadata:
 spec:
   schedule: {{ .Values.cnpg.backup.schedule | quote }}
   backupOwnerReference: self
+  {{- if .Values.cnpg.backup.objectStore }}
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+  {{- else }}
   method: barmanObjectStore
+  {{- end }}
   cluster:
     name: {{ .Values.cnpg.clusterName }}
 {{- end }}
