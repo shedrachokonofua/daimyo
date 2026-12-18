@@ -387,6 +387,10 @@ pub(crate) async fn close_host(
     host_kind: &str,
     host_id: &str,
 ) -> Result<(), Problem> {
+    // Stores scoped to the host close with it and lose every grant (#22).
+    daimyo_store::data_stores::close_scope(conn, host_kind, host_id)
+        .await
+        .map_err(unavailable)?;
     let Some(instance) = machines::get_by_host(conn, host_kind, host_id)
         .await
         .map_err(unavailable)?
@@ -660,6 +664,7 @@ fn in_transaction_always(effect: &Effect) -> bool {
             | Effect::EnterState { .. }
             | Effect::Completed { .. }
             | Effect::Failed { .. }
+            | Effect::StoreWrite { .. }
     )
 }
 
@@ -880,6 +885,19 @@ async fn apply_decision(
             Effect::Emit { name, input } => {
                 emit(conn, instance, name, input).await?;
             }
+            Effect::StoreWrite {
+                store,
+                collection,
+                key: record,
+                value,
+                op,
+            } => {
+                let Some(deps) = deps else { continue };
+                store_write(
+                    deps, conn, instance, store, collection, record, value, op, &key,
+                )
+                .await?;
+            }
             _ => {}
         }
     }
@@ -990,6 +1008,62 @@ async fn settle_turn(
             turn_refused(conn, instance, key, &detail).await
         }
     }
+}
+
+/// Applies a `storeWrite` in the commit transaction (#26), in a savepoint:
+/// the record, its version, receipt, outbox event and subscriber inbox items
+/// commit with the transition, or the write rolls back alone and the
+/// machine hears `store/refused`.
+#[allow(clippy::too_many_arguments)]
+async fn store_write(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    store: &str,
+    collection: &str,
+    record: &str,
+    value: &Value,
+    op: &str,
+    key: &str,
+) -> Result<(), Problem> {
+    let mut sp = conn.begin().await.map_err(unavailable)?;
+    let result = crate::stores::machine_write(
+        deps, &mut sp, instance, store, collection, record, value, op, key,
+    )
+    .await;
+    let (name, payload) = match result {
+        Ok(committed) => {
+            sp.commit().await.map_err(unavailable)?;
+            (
+                "written",
+                json!({"store": store, "collection": collection, "id": record,
+                               "version": committed.version}),
+            )
+        }
+        Err(problem) => {
+            sp.rollback().await.map_err(unavailable)?;
+            warn!(instance = %instance.id, store, detail = ?problem.detail, "machine store write refused");
+            (
+                "refused",
+                json!({"store": store, "collection": collection, "id": record,
+                               "error": problem.detail.clone().unwrap_or_default()}),
+            )
+        }
+    };
+    deliver(
+        conn,
+        instance,
+        EventKind::Store,
+        Some(name.to_owned()),
+        payload,
+        AuthorKind::Engine,
+        AgentTrust::Private,
+        None,
+        0,
+        Some(format!("store-{name}:{key}")),
+    )
+    .await?;
+    Ok(())
 }
 
 /// A turn the session refused (budget, admission, a bad operation) ends at

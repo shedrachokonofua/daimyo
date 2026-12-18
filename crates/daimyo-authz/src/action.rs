@@ -127,6 +127,36 @@ pub enum Action {
     SwarmManage,
     /// `swarm::close` — close a runtime swarm and its member sessions.
     SwarmClose,
+    /// `store::create` — create a StateStore or DocStore in a project (P1b).
+    StoreCreate,
+    /// `store::delete` — close a data store.
+    StoreDelete,
+    /// `store::attach` — give a data store to a task or session being created (#24).
+    StoreAttach,
+    /// `state::read` — read one record of a StateStore (#22).
+    StateRead,
+    /// `state::list` — query a StateStore projection.
+    StateList,
+    /// `state::create` — create a record.
+    StateCreate,
+    /// `state::update` — replace or patch a record.
+    StateUpdate,
+    /// `state::delete` — tombstone a record.
+    StateDelete,
+    /// `state::history` — read a record's versions.
+    StateHistory,
+    /// `state::restore` — restore a record version as a new version.
+    StateRestore,
+    /// `state::delegate` — pass a store grant on to a delegated workload.
+    StateDelegate,
+    /// `doc::read` — read a DocStore document (#23).
+    DocRead,
+    /// `doc::write` — change a document under stale-read protection.
+    DocWrite,
+    /// `doc::fork` — fork a document.
+    DocFork,
+    /// `doc::merge` — propose or accept a merge between documents.
+    DocMerge,
 }
 
 impl Action {
@@ -189,6 +219,21 @@ impl Action {
             Self::SwarmPost => "swarm::post",
             Self::SwarmManage => "swarm::manage",
             Self::SwarmClose => "swarm::close",
+            Self::StoreCreate => "store::create",
+            Self::StoreDelete => "store::delete",
+            Self::StoreAttach => "store::attach",
+            Self::StateRead => "state::read",
+            Self::StateList => "state::list",
+            Self::StateCreate => "state::create",
+            Self::StateUpdate => "state::update",
+            Self::StateDelete => "state::delete",
+            Self::StateHistory => "state::history",
+            Self::StateRestore => "state::restore",
+            Self::StateDelegate => "state::delegate",
+            Self::DocRead => "doc::read",
+            Self::DocWrite => "doc::write",
+            Self::DocFork => "doc::fork",
+            Self::DocMerge => "doc::merge",
         }
     }
 }

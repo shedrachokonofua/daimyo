@@ -472,6 +472,20 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // Data store upkeep (#22): expired records become tombstones.
+        let stores_deps = deps.clone();
+        spawn_supervised(
+            &mut tasks,
+            "data store upkeep",
+            &shutdown,
+            move |shutdown| {
+                let stores_deps = stores_deps.clone();
+                async move {
+                    daimyo_engine::stores::run(stores_deps, shutdown).await;
+                    Ok(())
+                }
+            },
+        );
         // The trigger consumer (§12.3, W6): durable per-org consumers over the
         // trigger and state streams, starting tasks idempotently.
         let trigger_deps = workflow_deps.clone();

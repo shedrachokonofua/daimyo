@@ -394,7 +394,6 @@ pub(crate) async fn apply_effect(
                 Err(p) => Err(problem(p)),
             }
         }
-        "storeWrite" => Err("storeWrite needs an attached StateStore".to_owned()),
         other => Err(format!("{other} is not a swarm effect")),
     }
 }

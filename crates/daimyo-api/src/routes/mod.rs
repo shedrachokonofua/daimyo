@@ -8,6 +8,7 @@ pub mod attestations;
 pub mod audit;
 pub mod budgets;
 pub mod command_tasks;
+pub mod data_stores;
 pub mod datasets;
 pub mod file_sets;
 pub mod files;
@@ -249,6 +250,66 @@ fn authenticated_routes(
         .route(
             "/v1/swarms/{id}/persistence",
             axum::routing::put(swarms::put_swarm_persistence),
+        )
+        .route(
+            "/v1/swarms/{id}/memory-upkeep/{store}",
+            axum::routing::put(data_stores::put_swarm_memory_upkeep),
+        )
+        .route(
+            "/v1/data-stores",
+            get(data_stores::list_data_stores).post(data_stores::create_data_store),
+        )
+        .route(
+            "/v1/data-stores/{name}",
+            get(data_stores::get_data_store).delete(data_stores::close_data_store),
+        )
+        .route(
+            "/v1/data-stores/{name}/attachments",
+            axum::routing::put(data_stores::attach_data_store),
+        )
+        .route(
+            "/v1/data-stores/{name}/attachments/{kind}/{id}",
+            axum::routing::delete(data_stores::detach_data_store),
+        )
+        .route(
+            "/v1/data-stores/{name}/subscriptions",
+            axum::routing::put(data_stores::subscribe_data_store),
+        )
+        .route(
+            "/v1/data-stores/{name}/records/{collection}/{id}",
+            get(data_stores::get_record).put(data_stores::put_record),
+        )
+        .route(
+            "/v1/data-stores/{name}/records/{collection}/{id}/history",
+            get(data_stores::record_history),
+        )
+        .route(
+            "/v1/data-stores/{name}/projections/{projection}/query",
+            post(data_stores::query_projection),
+        )
+        .route(
+            "/v1/data-stores/{name}/docs/{doc}",
+            get(data_stores::get_doc),
+        )
+        .route(
+            "/v1/data-stores/{name}/docs/{doc}/patch",
+            post(data_stores::patch_doc),
+        )
+        .route(
+            "/v1/data-stores/{name}/docs/{doc}/changes",
+            get(data_stores::doc_changes),
+        )
+        .route(
+            "/v1/data-stores/{name}/fork",
+            post(data_stores::fork_doc_store),
+        )
+        .route(
+            "/v1/data-stores/{name}/diff",
+            get(data_stores::diff_doc_store),
+        )
+        .route(
+            "/v1/data-stores/{name}/merge",
+            post(data_stores::merge_doc_store),
         )
         .route(
             "/v1/swarms/{id}/governance",

@@ -375,6 +375,87 @@ pub async fn conversation_ends(
     Ok(rows.into_iter().map(|row| (row.who, row.last)).collect())
 }
 
+/// Which finished turns feed a store's upkeep (`t` is the task; `$3` the
+/// store, `$4` the agents whose spec lists it) — the attachment contract
+/// (#24):
+///
+/// * a solo turn whose agent lists the store, or whose task or session holds
+///   it through a **write** attachment with upkeep on: read mounts never
+///   dream;
+/// * a swarm member's turn only when the swarm opted the store into
+///   upkeep, and only over verified outcomes: the turn succeeded and the
+///   member settled a board item `done` (with a completion) after it began.
+macro_rules! dream_eligible {
+    () => {
+        "(( t.swarm_id IS NULL \
+            AND (t.session_id IS NULL OR NOT EXISTS ( \
+                 SELECT 1 FROM sessions s WHERE s.id = t.session_id AND s.swarm_id IS NOT NULL)) \
+            AND (t.agent = ANY($4) OR EXISTS ( \
+                 SELECT 1 FROM memory_attachments a \
+                 WHERE a.org_id = t.org_id AND a.store = $3 AND a.access = 'write' AND a.upkeep \
+                   AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id) \
+                     OR (a.workload_kind = 'task' AND a.workload_id = t.id))))) \
+          OR ( t.state = 'succeeded' AND EXISTS ( \
+                 SELECT 1 FROM sessions s \
+                 JOIN swarm_memory_upkeep u ON u.org_id = s.org_id AND u.swarm_id = s.swarm_id \
+                   AND u.store = $3 \
+                 WHERE s.id = t.session_id AND EXISTS ( \
+                   SELECT 1 FROM board_items b WHERE b.swarm_id = s.swarm_id \
+                     AND b.assignee = s.swarm_alias AND b.status = 'done' \
+                     AND b.completion IS NOT NULL AND b.updated_at >= t.created_at))))"
+    };
+}
+
+/// Opts a swarm's member turns into a memory store's upkeep (#24).
+pub async fn set_swarm_upkeep(
+    conn: &mut PgConnection,
+    org_id: &str,
+    swarm_id: &str,
+    store: &str,
+    on: bool,
+) -> Result<()> {
+    if on {
+        sqlx::query(
+            "INSERT INTO swarm_memory_upkeep (org_id, swarm_id, store) VALUES ($1, $2, $3) \
+             ON CONFLICT DO NOTHING",
+        )
+    } else {
+        sqlx::query(
+            "DELETE FROM swarm_memory_upkeep WHERE org_id = $1 AND swarm_id = $2 AND store = $3",
+        )
+    }
+    .bind(org_id)
+    .bind(swarm_id)
+    .bind(store)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Turns a memory attachment's upkeep on or off (#24).
+pub async fn set_attachment_upkeep(
+    conn: &mut PgConnection,
+    org_id: &str,
+    workload_kind: &str,
+    workload_id: &str,
+    store: &str,
+    upkeep: bool,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE memory_attachments SET upkeep = $5 WHERE org_id = $1 AND workload_kind = $2 \
+         AND workload_id = $3 AND store = $4",
+    )
+    .bind(org_id)
+    .bind(workload_kind)
+    .bind(workload_id)
+    .bind(store)
+    .bind(upkeep)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
 /// When the last finished turn of a store's conversations ended, since
 /// `since` (SPEC-0004). A turn belongs to a store when its task or its
 /// session attached the store, or when its agent is one of `agents`, those
@@ -387,28 +468,16 @@ pub async fn store_conversation_end(
     agents: &[String],
     since: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>> {
-    let last = sqlx::query_scalar!(
-        r#"
-        SELECT MAX(t.ended_at)
-        FROM tasks t
-        WHERE t.org_id = $1 AND t.project = $2
-          AND t.ended_at > $5
-          AND (
-            t.agent = ANY($4)
-            OR EXISTS (
-              SELECT 1 FROM memory_attachments a
-              WHERE a.org_id = t.org_id AND a.store = $3
-                AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id)
-                  OR (a.workload_kind = 'task' AND a.workload_id = t.id))
-            )
-          )
-        "#,
-        org_id,
-        project,
-        store,
-        agents,
-        since,
-    )
+    let last: Option<DateTime<Utc>> = sqlx::query_scalar(concat!(
+        "SELECT MAX(t.ended_at) FROM tasks t WHERE t.org_id = $1 AND t.project = $2 \
+         AND t.ended_at > $5 AND ",
+        dream_eligible!()
+    ))
+    .bind(org_id)
+    .bind(project)
+    .bind(store)
+    .bind(agents)
+    .bind(since)
     .fetch_one(conn)
     .await?;
     Ok(last)
@@ -424,49 +493,34 @@ pub async fn store_turns(
     agents: &[String],
     since: Option<DateTime<Utc>>,
 ) -> Result<Vec<DreamTurn>> {
-    let rows = sqlx::query!(
-        r#"
-        SELECT t.id, t.agent, t.session_id, t.input,
-               COALESCE(t.trigger->>'by', '') AS "by!",
-               t.created_at, t.ended_at AS "ended_at!"
-        FROM tasks t
-        WHERE t.org_id = $1 AND t.project = $2
-          AND t.ended_at IS NOT NULL
-          AND t.swarm_id IS NULL
-          AND (t.session_id IS NULL OR NOT EXISTS (
-              SELECT 1 FROM sessions s WHERE s.id = t.session_id AND s.swarm_id IS NOT NULL
-          ))
-          AND ($5::timestamptz IS NULL OR t.ended_at >= $5)
-          AND (
-            t.agent = ANY($4)
-            OR EXISTS (
-              SELECT 1 FROM memory_attachments a
-              WHERE a.org_id = t.org_id AND a.store = $3
-                AND ((a.workload_kind = 'session' AND a.workload_id = t.session_id)
-                  OR (a.workload_kind = 'task' AND a.workload_id = t.id))
-            )
-          )
-        "#,
-        org_id,
-        project,
-        store,
-        agents,
-        since,
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT t.id, t.agent, t.session_id, t.input, COALESCE(t.trigger->>'by', '') AS by, \
+                t.created_at, t.ended_at \
+         FROM tasks t WHERE t.org_id = $1 AND t.project = $2 AND t.ended_at IS NOT NULL \
+         AND ($5::timestamptz IS NULL OR t.ended_at >= $5) AND ",
+        dream_eligible!()
+    ))
+    .bind(org_id)
+    .bind(project)
+    .bind(store)
+    .bind(agents)
+    .bind(since)
     .fetch_all(conn)
     .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| DreamTurn {
-            task_id: row.id,
-            agent: row.agent,
-            session_id: row.session_id,
-            by: row.by,
-            input: row.input,
-            created_at: row.created_at,
-            ended_at: row.ended_at,
+    rows.into_iter()
+        .map(|row| {
+            use sqlx::Row;
+            Ok(DreamTurn {
+                task_id: row.try_get("id")?,
+                agent: row.try_get("agent")?,
+                session_id: row.try_get("session_id")?,
+                by: row.try_get("by")?,
+                input: row.try_get("input")?,
+                created_at: row.try_get("created_at")?,
+                ended_at: row.try_get("ended_at")?,
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// The agents of a project with a task or a session that attached one of

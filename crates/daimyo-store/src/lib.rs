@@ -14,6 +14,7 @@ pub mod board_members;
 pub mod budgets;
 pub mod command_tasks;
 pub mod config_bundles;
+pub mod data_stores;
 pub mod deskplane_cleanup;
 pub mod endpoints;
 pub mod event_waits;

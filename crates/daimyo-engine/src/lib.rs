@@ -37,6 +37,7 @@ pub mod search;
 pub mod search_delphi;
 pub mod session;
 mod store_rows;
+pub mod stores;
 pub mod supervisor;
 pub mod swarm;
 mod trace;

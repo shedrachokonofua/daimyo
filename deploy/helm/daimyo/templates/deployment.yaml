@@ -111,6 +111,21 @@ spec:
               value: {{ . | toString | quote }}
             {{- end }}
             {{- end }}
+            {{- $aether := ((.Values.cnpg).aether) | default dict }}
+            {{- if and $aether.enabled (($aether.cedar).issuerSecret) }}
+            # pg_cedar assertion issuer (#21): the server mints ES256 JWS
+            # assertions the database verifies against the pinned key.
+            - name: DAIMYO_PG_CEDAR_KEY_FILE
+              value: /var/run/secrets/pg-cedar/key.pem
+            - name: DAIMYO_PG_CEDAR_KID
+              value: {{ $aether.cedar.kid | quote }}
+            - name: DAIMYO_PG_CEDAR_ISSUER
+              value: {{ $aether.cedar.issuer | quote }}
+            - name: DAIMYO_PG_CEDAR_AUDIENCE
+              value: {{ $aether.cedar.audience | quote }}
+            - name: DAIMYO_PG_CEDAR_BROKER
+              value: {{ $aether.cedar.broker | quote }}
+            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -118,6 +133,11 @@ spec:
             - name: config
               mountPath: /etc/daimyo
               readOnly: true
+            {{- if and ((.Values.cnpg).aether).enabled ((((.Values.cnpg).aether).cedar).issuerSecret) }}
+            - name: pg-cedar-key
+              mountPath: /var/run/secrets/pg-cedar
+              readOnly: true
+            {{- end }}
             {{- if include "daimyo.openbaoUsed" . }}
             # OpenBao credential (spec §18.3), mounted directly so a rotated
             # projected token or Secret reaches the server without a restart.
@@ -170,6 +190,14 @@ spec:
               type: RuntimeDefault
       volumes:
         {{- include "daimyo.configVolumes" . | nindent 8 }}
+        {{- if and ((.Values.cnpg).aether).enabled ((((.Values.cnpg).aether).cedar).issuerSecret) }}
+        - name: pg-cedar-key
+          secret:
+            secretName: {{ .Values.cnpg.aether.cedar.issuerSecret }}
+            items:
+              - key: key.pem
+                path: key.pem
+        {{- end }}
         {{- if include "daimyo.openbaoUsed" . }}
         {{- include "daimyo.openbaoVolume" . | nindent 8 }}
         {{- end }}

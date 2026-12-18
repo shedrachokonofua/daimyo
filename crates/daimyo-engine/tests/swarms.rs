@@ -3303,3 +3303,814 @@ async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
     );
     assert!(heard.contains(&"news".to_owned()), "{heard:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Data stores (P1b #22-#26)
+// ---------------------------------------------------------------------------
+
+fn data_stores(h: &SwarmHarness) -> daimyo_engine::stores::DataStores {
+    daimyo_engine::stores::DataStores::new(h.deps.clone())
+}
+
+fn new_store(
+    h: &SwarmHarness,
+    name: &str,
+    kind: &str,
+    extra: serde_json::Value,
+) -> daimyo_engine::stores::CreateDataStore {
+    let mut body =
+        json!({"org": h.org.as_str(), "project": h.project.as_str(), "name": name, "kind": kind});
+    if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+        b.extend(e.clone());
+    }
+    serde_json::from_value(body).expect("create body")
+}
+
+fn state_write(body: serde_json::Value) -> daimyo_engine::stores::StateWrite {
+    serde_json::from_value(body).expect("write body")
+}
+
+#[tokio::test]
+async fn a_state_store_is_versioned_idempotent_bounded_and_queried_through_projections() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let spec = json!({"spec": {"projections": {"quotes": {
+        "collection": "quotes",
+        "fields": {"price": "terms.price", "vendor": "vendor"},
+        "filter": ["price"], "sort": ["price"]
+    }}}});
+    ds.create(&owner, &new_store(&h, "sourcing", "state", spec.clone()))
+        .await
+        .expect("created");
+    let dup = ds
+        .create(&owner, &new_store(&h, "sourcing", "state", json!({})))
+        .await
+        .expect_err("a name is unique in the org");
+    assert_eq!(dup.kind, ProblemKind::Conflict);
+
+    // expectedVersion 0 creates; a second create conflicts.
+    for (i, price) in [(1, 129), (2, 115), (3, 99), (4, 140)] {
+        let c = ds
+            .write(
+                &owner,
+                "sourcing",
+                "quotes",
+                &format!("v{i}"),
+                &state_write(
+                    json!({"data": {"vendor": format!("v{i}"), "terms": {"price": price}},
+                                    "expectedVersion": 0}),
+                ),
+            )
+            .await
+            .expect("create");
+        assert_eq!(c.version, 1);
+    }
+    let again = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"data": {"vendor": "x"}, "expectedVersion": 0})),
+        )
+        .await
+        .expect_err("exists");
+    assert_eq!(again.kind, ProblemKind::Conflict);
+
+    // A stale CAS loses; a current one wins.
+    let ok = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "patch", "data": {"terms": {"price": 120}},
+                                   "expectedVersion": 1, "requestId": "r-1"})),
+        )
+        .await
+        .expect("patch");
+    assert_eq!(ok.version, 2);
+    let stale = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(
+                json!({"op": "patch", "data": {"terms": {"price": 1}}, "expectedVersion": 1}),
+            ),
+        )
+        .await
+        .expect_err("stale");
+    assert_eq!(stale.kind, ProblemKind::Conflict);
+
+    // A retry with the same requestId returns the receipt; a different
+    // operation under it is refused.
+    let retry = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "patch", "data": {"terms": {"price": 120}},
+                                   "expectedVersion": 1, "requestId": "r-1"})),
+        )
+        .await
+        .expect("retry");
+    assert!(retry.duplicate);
+    assert_eq!(retry.version, 2);
+    let reuse = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "patch", "data": {"terms": {"price": 5}},
+                                   "expectedVersion": 2, "requestId": "r-1"})),
+        )
+        .await
+        .expect_err("reuse");
+    assert_eq!(reuse.kind, ProblemKind::IdempotencyKeyReused);
+
+    // Bounded counters: concurrent decrements never go below the floor.
+    ds.write(
+        &owner,
+        "sourcing",
+        "stock",
+        "widgets",
+        &state_write(json!({"data": {"left": 5}, "expectedVersion": 0})),
+    )
+    .await
+    .expect("stock");
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let ds = ds.clone();
+        let owner = owner.clone();
+        handles.push(tokio::spawn(async move {
+            ds.write(
+                &owner,
+                "sourcing",
+                "stock",
+                "widgets",
+                &state_write(json!({"op": "dec", "field": "left", "min": 0})),
+            )
+            .await
+        }));
+    }
+    let mut won = 0;
+    for handle in handles {
+        match handle.await.expect("join") {
+            Ok(_) => won += 1,
+            Err(p) => assert_eq!(p.kind, ProblemKind::Conflict, "{p:?}"),
+        }
+    }
+    assert_eq!(won, 5, "exactly the stock on hand was taken");
+    let widgets = ds
+        .read(&owner, "sourcing", "stock", "widgets")
+        .await
+        .expect("read");
+    assert_eq!(widgets["data"]["left"], json!(0));
+
+    // Projection queries: declared aliases only, filtered, sorted, paged.
+    let page = ds
+        .query(
+            &owner,
+            "sourcing",
+            "quotes",
+            &serde_json::from_value(
+                json!({"filter": [{"field": "price", "op": "lt", "value": 130}],
+                                              "sort": "price", "limit": 2}),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("query");
+    let prices: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fields"]["price"].clone())
+        .collect();
+    assert_eq!(prices, vec![json!(99), json!(115)]);
+    let next = page["nextCursor"].as_str().expect("more").to_owned();
+    let page2 = ds
+        .query(
+            &owner,
+            "sourcing",
+            "quotes",
+            &serde_json::from_value(
+                json!({"filter": [{"field": "price", "op": "lt", "value": 130}],
+                                              "sort": "price", "limit": 2, "cursor": next}),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("page 2");
+    let prices: Vec<_> = page2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fields"]["price"].clone())
+        .collect();
+    assert_eq!(prices, vec![json!(120)]);
+    assert!(page2["nextCursor"].is_null());
+    let raw = ds
+        .query(
+            &owner,
+            "sourcing",
+            "quotes",
+            &serde_json::from_value(json!({"filter": [{"field": "vendor", "value": "v1"}]}))
+                .unwrap(),
+        )
+        .await
+        .expect_err("vendor is not a filter alias");
+    assert_eq!(raw.kind, ProblemKind::InvalidInput);
+
+    // Delete is a versioned tombstone: invisible, and old creates cannot revive it.
+    ds.write(
+        &owner,
+        "sourcing",
+        "quotes",
+        "v4",
+        &state_write(json!({"op": "delete", "expectedVersion": 1})),
+    )
+    .await
+    .expect("delete");
+    let gone = ds
+        .read(&owner, "sourcing", "quotes", "v4")
+        .await
+        .expect_err("gone");
+    assert_eq!(gone.kind, ProblemKind::NotFound);
+    let revive = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v4",
+            &state_write(json!({"data": {"vendor": "v4"}, "expectedVersion": 0})),
+        )
+        .await
+        .expect_err("no resurrection");
+    assert_eq!(revive.kind, ProblemKind::Conflict);
+    let history = ds
+        .history(&owner, "sourcing", "quotes", "v1")
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["op"], "patch");
+    let restored = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "restore", "restoreVersion": 1})),
+        )
+        .await
+        .expect("restore");
+    assert_eq!(restored.version, 3);
+    let v1 = ds
+        .read(&owner, "sourcing", "quotes", "v1")
+        .await
+        .expect("read");
+    assert_eq!(v1["data"]["terms"]["price"], json!(129));
+
+    // Every committed change left an outbox event without the document.
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let events: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT event FROM outbox WHERE subject LIKE '%.stores.%' ORDER BY id")
+            .fetch_all(&mut conn)
+            .await
+            .expect("outbox");
+    assert!(events.len() >= 10, "{}", events.len());
+    assert!(
+        events.iter().all(|e| e["data"].get("data").is_none()),
+        "no document in the event"
+    );
+}
+
+#[tokio::test]
+async fn data_store_attachments_are_the_only_grant_and_disclose_only_named_fields() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    let view = h.swarms().flat_view(&owner, &swarm.id).await.expect("view");
+    let recon = view
+        .members
+        .iter()
+        .find(|m| m.alias == "recon")
+        .expect("recon");
+    let session: SessionId = recon.session_id.parse().unwrap();
+    let member = h.member_principal(&swarm.id, "recon", &session, "recon");
+
+    ds.create(&owner, &new_store(&h, "deals", "state", json!({})))
+        .await
+        .expect("store");
+    ds.write(
+        &owner,
+        "deals",
+        "d",
+        "1",
+        &state_write(json!({"data": {"price": 10, "notes": "secret"}, "expectedVersion": 0})),
+    )
+    .await
+    .expect("seed");
+
+    // Unattached: invisible.
+    let hidden = ds
+        .read(&member, "deals", "d", "1")
+        .await
+        .expect_err("not attached");
+    assert_eq!(hidden.kind, ProblemKind::NotFound);
+
+    // A read attachment of one field: that field only, no writes.
+    ds.attach(
+        &owner,
+        "deals",
+        &serde_json::from_value(json!({
+            "workloadKind": "session", "workloadId": session.to_string(), "fields": ["price"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("attach");
+    let seen = ds.read(&member, "deals", "d", "1").await.expect("read");
+    assert_eq!(seen["data"], json!({"price": 10}));
+    let denied = ds
+        .write(
+            &member,
+            "deals",
+            "d",
+            "1",
+            &state_write(json!({"op": "patch", "data": {"price": 1}})),
+        )
+        .await
+        .expect_err("read only");
+    assert_eq!(denied.kind, ProblemKind::PolicyDenied);
+
+    // A swarm attachment reaches member sessions; hidden fields survive writes.
+    ds.detach(&owner, "deals", "session", session.as_ref())
+        .await
+        .expect("detach");
+    ds.attach(
+        &owner,
+        "deals",
+        &serde_json::from_value(json!({
+            "workloadKind": "swarm", "workloadId": swarm.id.to_string(), "access": "write",
+            "fields": ["price"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("swarm attach");
+    ds.write(
+        &member,
+        "deals",
+        "d",
+        "1",
+        &state_write(json!({"op": "patch", "data": {"price": 12}})),
+    )
+    .await
+    .expect("member writes");
+    let leak = ds
+        .write(
+            &member,
+            "deals",
+            "d",
+            "1",
+            &state_write(json!({"op": "patch", "data": {"notes": "x"}})),
+        )
+        .await
+        .expect_err("notes is not disclosed");
+    assert_eq!(leak.kind, ProblemKind::InvalidInput);
+    let full = ds
+        .read(&owner, "deals", "d", "1")
+        .await
+        .expect("owner reads");
+    assert_eq!(full["data"], json!({"price": 12, "notes": "secret"}));
+
+    // Closing the store revokes everything.
+    ds.close(&owner, "deals").await.expect("close");
+    let after = ds
+        .read(&member, "deals", "d", "1")
+        .await
+        .expect_err("closed");
+    assert_eq!(after.kind, ProblemKind::NotFound);
+}
+
+#[tokio::test]
+async fn a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let store = ds
+        .create(&owner, &new_store(&h, "plan", "doc", json!({})))
+        .await
+        .expect("doc store");
+    assert_eq!(
+        store.spec["backend"], "keys",
+        "plain PostgreSQL keeps per-key versions"
+    );
+    let patch =
+        |ops: serde_json::Value, read: Option<&str>| -> daimyo_engine::stores::doc::DocPatch {
+            serde_json::from_value(json!({"ops": ops, "readVersion": read})).unwrap()
+        };
+    ds.doc_patch(
+        &owner,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "decision", "value": "Ship Monday"},
+                               {"op": "set", "path": "owners/release", "value": "ada"},
+                               {"op": "inc", "path": "votes/yes"}]),
+            None,
+        ),
+    )
+    .await
+    .expect("seed");
+    let read = ds.doc_get(&owner, "plan", "release").await.expect("get");
+    let version = read["version"].as_str().unwrap().to_owned();
+    assert_eq!(read["value"]["votes"]["yes"], json!(1));
+
+    // Agent 1 edits the decision from the read version.
+    ds.doc_patch(
+        &owner,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "decision", "value": "Ship Tuesday"}]),
+            Some(&version),
+        ),
+    )
+    .await
+    .expect("first writer");
+    // Agent 2 edits the same key from the same, now stale, read: refused.
+    let stale = ds
+        .doc_patch(
+            &owner,
+            "plan",
+            "release",
+            &patch(
+                json!([{"op": "set", "path": "decision", "value": "Ship Friday"}]),
+                Some(&version),
+            ),
+        )
+        .await
+        .expect_err("stale read");
+    assert_eq!(stale.kind, ProblemKind::Conflict);
+    assert_eq!(stale.extra.get("code"), Some(&json!("stale_read")));
+    // An independent key from the same read is fine.
+    ds.doc_patch(
+        &owner,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "owners/qa", "value": "bob"}]),
+            Some(&version),
+        ),
+    )
+    .await
+    .expect("independent key");
+
+    // Bounded counter.
+    let capped = ds
+        .doc_patch(
+            &owner,
+            "plan",
+            "release",
+            &patch(json!([{"op": "inc", "path": "votes/yes", "max": 1}]), None),
+        )
+        .await
+        .expect_err("over the cap");
+    assert_eq!(capped.kind, ProblemKind::Conflict);
+
+    // Fork, edit both sides, diff, and merge.
+    let fork = ds
+        .doc_fork(
+            &owner,
+            "plan",
+            &serde_json::from_value(json!({"name": "plan-b"})).unwrap(),
+        )
+        .await
+        .expect("fork");
+    assert_eq!(fork.kind, "doc");
+    ds.doc_patch(
+        &owner,
+        "plan-b",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "notes", "value": "from the fork"},
+                               {"op": "set", "path": "decision", "value": "Ship Thursday"}]),
+            None,
+        ),
+    )
+    .await
+    .expect("fork edit");
+    ds.doc_patch(
+        &owner,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "decision", "value": "Ship Wednesday"}]),
+            None,
+        ),
+    )
+    .await
+    .expect("parent edit");
+    let diff = ds.doc_diff(&owner, "plan-b").await.expect("diff");
+    let changes = diff["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{diff:#}");
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["key"] == "decision" && c["conflict"] == true)
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["key"] == "notes" && c["conflict"] == false)
+    );
+    let refused = ds
+        .doc_merge(&owner, "plan-b", &Default::default())
+        .await
+        .expect_err("conflicting merge");
+    assert_eq!(refused.extra.get("code"), Some(&json!("stale_read")));
+    let proposal = ds
+        .doc_merge(
+            &owner,
+            "plan-b",
+            &serde_json::from_value(json!({"dryRun": true})).unwrap(),
+        )
+        .await
+        .expect("dry run");
+    assert_eq!(proposal["conflicts"], json!(["release/decision"]));
+
+    // Resolve on the fork by taking the parent's decision, then merge.
+    ds.doc_patch(
+        &owner,
+        "plan-b",
+        "release",
+        &patch(json!([{"op": "delete", "path": "decision"}]), None),
+    )
+    .await
+    .expect("drop fork decision");
+    let still = ds.doc_merge(&owner, "plan-b", &Default::default()).await;
+    assert!(
+        still.is_err(),
+        "a fork delete of a moved key still conflicts"
+    );
+    // A fork with only new keys merges cleanly.
+    let fork2 = ds
+        .doc_fork(
+            &owner,
+            "plan",
+            &serde_json::from_value(json!({"name": "plan-c"})).unwrap(),
+        )
+        .await
+        .expect("fork 2");
+    assert_eq!(fork2.name, "plan-c");
+    ds.doc_patch(
+        &owner,
+        "plan-c",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "risks", "value": ["db"]}]),
+            None,
+        ),
+    )
+    .await
+    .expect("fork 2 edit");
+    let merged = ds
+        .doc_merge(&owner, "plan-c", &Default::default())
+        .await
+        .expect("merge");
+    assert_eq!(merged["merged"], json!(1));
+    let parent = ds.doc_get(&owner, "plan", "release").await.expect("parent");
+    assert_eq!(parent["value"]["risks"], json!(["db"]));
+    assert_eq!(parent["value"]["decision"], json!("Ship Wednesday"));
+
+    let changes = ds
+        .doc_observe(&owner, "plan", "release", None)
+        .await
+        .expect("observe");
+    assert!(changes["changes"].as_array().unwrap().len() >= 5);
+    let next = changes["next"].as_str().unwrap().to_owned();
+    let none = ds
+        .doc_observe(&owner, "plan", "release", Some(&next))
+        .await
+        .expect("observe");
+    assert!(none["changes"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_writes_its_store_in_its_transition_and_subscribers_hear_it() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(
+        &owner,
+        &new_store(
+            &h,
+            "tally",
+            "state",
+            json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+        ),
+    )
+    .await
+    .expect("swarm store");
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "counting",
+            "states": {
+                "counting": {
+                    "enter": [{"storeWrite": {"store": "tally", "collection": "runs", "key": "'r1'",
+                                              "value": "{'n': 1}"}}],
+                    "on": [
+                        {"event": {"kind": "store", "name": "written"}, "to": "listening"},
+                        {"event": {"kind": "store", "name": "refused"}, "to": "failed"}
+                    ]
+                },
+                "listening": {
+                    "on": [{"event": {"kind": "store", "name": "tally"}, "when": "event.payload.id == 'r2'",
+                            "to": "heard"}]
+                },
+                "heard": {"terminal": true},
+                "failed": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach");
+    // The write committed with the transition that made it.
+    let r1 = ds
+        .read(&owner, "tally", "runs", "r1")
+        .await
+        .expect("machine wrote");
+    assert_eq!(r1["data"], json!({"n": 1}));
+    assert!(r1["version"].as_i64() == Some(1));
+    until_swarm(&h, &swarm.id, "listening", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "listening")
+    })
+    .await;
+
+    // Subscribed, it hears a change another writer commits.
+    ds.subscribe(
+        &owner,
+        "tally",
+        &serde_json::from_value(json!({"swarm": swarm.id.to_string()})).unwrap(),
+    )
+    .await
+    .expect("subscribe");
+    let committed = ds
+        .write(
+            &owner,
+            "tally",
+            "runs",
+            "r2",
+            &state_write(json!({"data": {"n": 2}, "expectedVersion": 0})),
+        )
+        .await
+        .expect("write");
+    assert_eq!(
+        committed.notified, 1,
+        "delivered in the writing transaction"
+    );
+    until_swarm(&h, &swarm.id, "heard", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "heard")
+    })
+    .await;
+
+    // Closing the swarm closes its scoped store.
+    h.swarms().close(&owner, &swarm.id).await.expect("close");
+    let closed = ds
+        .get(&owner, "tally")
+        .await
+        .expect_err("closed with its swarm");
+    assert_eq!(closed.kind, ProblemKind::NotFound);
+}
+
+#[tokio::test]
+async fn only_write_mounts_with_upkeep_and_opted_in_verified_swarm_turns_feed_dreams() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let view = h
+        .swarms()
+        .flat_view(&h.owner(), &swarm.id)
+        .await
+        .expect("view");
+    let recon = view
+        .members
+        .iter()
+        .find(|m| m.alias == "recon")
+        .expect("recon")
+        .session_id
+        .clone();
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    sqlx::query("INSERT INTO memory_stores (org_id, name, project, created_by) VALUES ($1, 'notes', $2, 'test')")
+        .bind(h.org.as_str())
+        .bind(h.project.as_str())
+        .execute(&mut conn)
+        .await
+        .expect("store");
+    insert_task(&h, "t-write", None).await;
+    insert_task(&h, "t-read", None).await;
+    insert_task(&h, "t-off", None).await;
+    insert_task(&h, "t-member", Some(recon.clone())).await;
+    for (id, access, upkeep) in [
+        ("t-write", "write", true),
+        ("t-read", "read", true),
+        ("t-off", "write", false),
+    ] {
+        sqlx::query(
+            "INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, upkeep) \
+             VALUES ($1, 'task', $2, 'notes', $3, $4)",
+        )
+        .bind(h.org.as_str())
+        .bind(id)
+        .bind(access)
+        .bind(upkeep)
+        .execute(&mut conn)
+        .await
+        .expect("attach");
+    }
+    assert_eq!(
+        dream_turns(&h, &mut conn).await,
+        vec!["t-write".to_owned()],
+        "read mounts and upkeep-off never dream"
+    );
+    // Opted in, a member turn still needs a verified outcome.
+    daimyo_store::memory::set_swarm_upkeep(
+        &mut conn,
+        h.org.as_str(),
+        swarm.id.as_ref(),
+        "notes",
+        true,
+    )
+    .await
+    .expect("opt in");
+    assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+    sqlx::query(
+        "INSERT INTO board_items (id, swarm_id, org_id, title, status, assignee, created_by, completion) \
+         VALUES ('item-1', $1, $2, 'ship', 'done', 'recon', 'service:test', '{\"outcome\": \"done\"}')",
+    )
+    .bind(swarm.id.to_string())
+    .bind(h.org.as_str())
+    .execute(&mut conn)
+    .await
+    .expect("verified item");
+    assert_eq!(
+        dream_turns(&h, &mut conn).await,
+        vec!["t-member".to_owned(), "t-write".to_owned()]
+    );
+    daimyo_store::memory::set_swarm_upkeep(
+        &mut conn,
+        h.org.as_str(),
+        swarm.id.as_ref(),
+        "notes",
+        false,
+    )
+    .await
+    .expect("opt out");
+    assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+}
+
+async fn insert_task(h: &SwarmHarness, id: &str, session: Option<String>) {
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, trigger, \
+         principal, deadline, session_id, created_at, ended_at) VALUES ($1, $2, $3, 'recon', 'say', 'r-1', \
+         'succeeded', '{}', '{}', 'service:test', now() + interval '1 hour', $4, \
+         now() - interval '1 minute', now())",
+    )
+    .bind(id)
+    .bind(h.org.as_str())
+    .bind(h.project.as_str())
+    .bind(session)
+    .execute(&mut conn)
+    .await
+    .expect("task");
+}
+
+async fn dream_turns(h: &SwarmHarness, conn: &mut PgConnection) -> Vec<String> {
+    let mut ids: Vec<String> = daimyo_store::memory::store_turns(
+        conn,
+        h.org.as_str(),
+        h.project.as_str(),
+        "notes",
+        &[],
+        None,
+    )
+    .await
+    .expect("turns")
+    .into_iter()
+    .map(|t| t.task_id)
+    .collect();
+    ids.sort();
+    ids
+}

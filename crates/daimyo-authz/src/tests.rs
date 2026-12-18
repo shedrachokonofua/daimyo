@@ -2659,3 +2659,102 @@ fn swarm_members_may_use_but_not_delete_a_sandbox_attached_to_their_swarm() {
         shared(&["*"])
     ));
 }
+
+#[test]
+fn data_stores_follow_attachments_for_tasks_and_refuse_external_tasks() {
+    let authz = authorizer(&[]);
+    let store = Resource::DataStore {
+        org: org("seven30"),
+        project: project("marrow"),
+        name: "sourcing".to_owned(),
+        kind: "state".to_owned(),
+        owner: "user:shdrch".to_owned(),
+        scope_kind: "project".to_owned(),
+        scope_id: "marrow".to_owned(),
+    };
+    let decide = |p: Principal, action: Action, ctx: AuthzContext| {
+        let mut req = request(p, action, store.clone());
+        req.context = ctx;
+        authz.evaluate(&req).allowed
+    };
+    assert!(decide(
+        user("seven30", "shdrch", &[]),
+        Action::StateUpdate,
+        AuthzContext::default()
+    ));
+    // Unattached: nothing.
+    assert!(!decide(
+        task_principal("seven30"),
+        Action::StateRead,
+        AuthzContext::default()
+    ));
+    let read = AuthzContext {
+        stores: vec!["sourcing".to_owned()],
+        ..AuthzContext::default()
+    };
+    assert!(decide(
+        task_principal("seven30"),
+        Action::StateRead,
+        read.clone()
+    ));
+    assert!(decide(
+        task_principal("seven30"),
+        Action::DocRead,
+        read.clone()
+    ));
+    assert!(!decide(
+        task_principal("seven30"),
+        Action::StateUpdate,
+        read.clone()
+    ));
+    assert!(!decide(
+        task_principal("seven30"),
+        Action::StoreAttach,
+        read
+    ));
+    let write = AuthzContext {
+        stores: vec!["sourcing".to_owned()],
+        stores_write: vec!["sourcing".to_owned()],
+        ..AuthzContext::default()
+    };
+    assert!(decide(
+        task_principal("seven30"),
+        Action::StateUpdate,
+        write.clone()
+    ));
+    assert!(decide(
+        task_principal("seven30"),
+        Action::StoreAttach,
+        write.clone()
+    ));
+    // Another org's user never reaches it.
+    assert!(!decide(
+        user("other", "eve", &[]),
+        Action::StateRead,
+        AuthzContext::default()
+    ));
+    // External tasks are refused even when attached.
+    if let Principal::Workload {
+        org,
+        project,
+        agent,
+        workload,
+        revision,
+        act,
+        swarm,
+        ..
+    } = task_principal("seven30")
+    {
+        let external = Principal::Workload {
+            trust: daimyo_types::crd::AgentTrust::External,
+            org,
+            project,
+            agent,
+            workload,
+            revision,
+            act,
+            swarm,
+        };
+        assert!(!decide(external, Action::StateRead, write));
+    }
+}

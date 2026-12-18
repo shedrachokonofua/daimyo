@@ -1621,6 +1621,18 @@ pub(crate) async fn caller_context(conn: &mut PgConnection, principal: &Principa
         }
         context.memory.push(mount.store);
     }
+    // Data stores attached to this workload (#24): the attachment is the
+    // grant; a task inherits nothing from its parent.
+    let (kind, id) = crate::memory::workload_key(workload);
+    for attachment in daimyo_store::data_stores::grants(conn, org.as_str(), kind, id)
+        .await
+        .unwrap_or_default()
+    {
+        if attachment.access == "write" {
+            context.stores_write.push(attachment.store.clone());
+        }
+        context.stores.push(attachment.store);
+    }
     context
 }
 

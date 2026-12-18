@@ -31,6 +31,10 @@ pub struct AuthzContext {
     pub memory: Vec<String>,
     /// The mounted stores the task may write; a `read` mount is absent.
     pub memory_write: Vec<String>,
+    /// Data stores (StateStore, DocStore) attached to the workload (#24).
+    pub stores: Vec<String>,
+    /// The attached data stores it may write.
+    pub stores_write: Vec<String>,
     /// Server-resolved running turn of an external session; never client input.
     pub external_own_task: Option<daimyo_types::ids::TaskId>,
 }
@@ -90,6 +94,8 @@ fn context_json(req: &AuthzRequest) -> Value {
         "sandboxes": context.sandboxes,
         "memory": context.memory,
         "memory_write": context.memory_write,
+        "stores": context.stores,
+        "stores_write": context.stores_write,
         "external_own_task": own_task.unwrap_or_default(),
     })
 }
@@ -427,6 +433,36 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
                 &[("Org", org.as_str())],
             ),
         ],
+        Resource::DataStore {
+            org,
+            project,
+            name,
+            kind,
+            owner,
+            scope_kind,
+            scope_id,
+        } => vec![
+            org_entity(org.as_str()),
+            child(
+                "Project",
+                project.as_str(),
+                org.as_str(),
+                "Org",
+                org.as_str(),
+            ),
+            with_attrs(
+                "DataStore",
+                name,
+                &[
+                    ("project", str_expr(project.as_str())),
+                    ("kind", str_expr(kind)),
+                    ("owner", str_expr(owner)),
+                    ("scope_kind", str_expr(scope_kind)),
+                    ("scope_id", str_expr(scope_id)),
+                ],
+                &[("Org", org.as_str()), ("Project", project.as_str())],
+            ),
+        ],
         Resource::MemoryStore {
             org,
             project,
@@ -571,6 +607,7 @@ fn resource_uid(resource: &Resource) -> EntityUid {
         Resource::Dataset { name, .. } => uid("Dataset", name),
         Resource::File { key, .. } => uid("File", key),
         Resource::MemoryStore { name, .. } => uid("MemoryStore", name),
+        Resource::DataStore { name, .. } => uid("DataStore", name),
         Resource::Session { session, .. } => uid("Session", session.as_str()),
         Resource::Schedule {
             org,
