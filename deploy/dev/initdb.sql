@@ -4,6 +4,8 @@
 --   daimyo         schema owner, runs migrations
 --   daimyo_api     RLS-enforced role used by API request handlers
 --   daimyo_engine  BYPASSRLS role used by cross-org loops; every query filters org_id
+--   daimyo_bindings  NOLOGIN owner of state_records and doc_crdt, so the engine
+--                  (a member) can attach pg_lattice / pg_loro (PG-19 aether image)
 
 DO $$
 BEGIN
@@ -12,6 +14,9 @@ BEGIN
   END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'daimyo_engine') THEN
     CREATE ROLE daimyo_engine LOGIN PASSWORD 'daimyo' BYPASSRLS;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'daimyo_bindings') THEN
+    CREATE ROLE daimyo_bindings NOLOGIN;
   END IF;
 END
 $$;

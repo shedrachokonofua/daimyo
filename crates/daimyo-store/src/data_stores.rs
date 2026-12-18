@@ -951,7 +951,8 @@ pub async fn write(
     };
     sqlx::query(
         "INSERT INTO state_records (org_id, store, collection, id, version, owner, data, expires_at, \
-         deleted_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $7::jsonb IS NULL THEN now() END) \
+         deleted_at) VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7::jsonb, 'null'::jsonb), $8, \
+         CASE WHEN $7::jsonb IS NULL THEN now() END) \
          ON CONFLICT (org_id, store, collection, id) DO UPDATE SET version = EXCLUDED.version, \
          data = EXCLUDED.data, expires_at = EXCLUDED.expires_at, deleted_at = EXCLUDED.deleted_at, \
          updated_at = now()",

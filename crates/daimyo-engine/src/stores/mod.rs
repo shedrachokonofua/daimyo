@@ -312,9 +312,26 @@ impl DataStores {
         authorize(&self.deps, principal, action, resource, context).await
     }
 
-    /// Resolves the caller's authority over `store` and authorizes `action`.
-    /// An invisible store answers like a missing one.
+    /// Resolves the caller's authority over `store` and authorizes `action`,
+    /// in the engine and then in the database ([`db_gate`]). An invisible
+    /// store answers like a missing one.
     async fn authorized(
+        &self,
+        conn: &mut PgConnection,
+        principal: &Principal,
+        store: &str,
+        action: Action,
+    ) -> Result<(StoreRow, Authority), Problem> {
+        let (row, authority) = self
+            .authorized_in_engine(conn, principal, store, action)
+            .await?;
+        db_gate(conn, principal, &row, &authority.context, action).await?;
+        Ok((row, authority))
+    }
+
+    /// [`Self::authorized`] without the database's decision, for a call
+    /// that gates several stores at once ([`db_gate_all`]).
+    async fn authorized_in_engine(
         &self,
         conn: &mut PgConnection,
         principal: &Principal,
@@ -357,7 +374,6 @@ impl DataStores {
                     p
                 }
             })?;
-        db_gate(conn, principal, &row, &context, action).await?;
         Ok((row, Authority { context, fields }))
     }
 
@@ -1177,7 +1193,9 @@ pub(crate) async fn db_gate(
             .with_detail("database authorization is installed but not configured"));
     };
     cedar::sync_policies(conn, issuer, &row.org_id).await?;
-    let access = if principal.workload().is_none() || context.stores_write.contains(&row.name) {
+    let access = if principal.workload().is_none() {
+        "admin"
+    } else if context.stores_write.contains(&row.name) {
         "write"
     } else {
         "read"
@@ -1185,9 +1203,11 @@ pub(crate) async fn db_gate(
     let recipient = format!("{}:{}", row.org_id, principal.sub());
     let grant = cedar::ensure_grant(
         conn,
+        issuer,
         &row.org_id,
         &row.name,
         &recipient,
+        cedar::actor_kind(principal),
         access,
         row.authority_epoch,
     )
@@ -1202,6 +1222,32 @@ pub(crate) async fn db_gate(
         &row.name,
     )
     .await
+}
+
+/// [`db_gate`] for one call over several stores of one org: one bind, a
+/// `cedar.require` per store (pg_cedar binds once per transaction).
+pub(crate) async fn db_gate_all(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    checks: &[(&StoreRow, Action)],
+) -> Result<(), Problem> {
+    if !cedar::detect(conn).await.cedar {
+        return Ok(());
+    }
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        tracing::error!(
+            "pg_cedar is installed but DAIMYO_PG_CEDAR_KEY_FILE is missing or unusable; refusing"
+        );
+        return Err(Problem::new(ProblemKind::Unavailable)
+            .with_detail("database authorization is installed but not configured"));
+    };
+    let org = &checks[0].0.org_id;
+    cedar::sync_policies(conn, issuer, org).await?;
+    let pairs: Vec<(&str, &str)> = checks
+        .iter()
+        .map(|(row, action)| (row.name.as_str(), cedar::db_action(*action)))
+        .collect();
+    cedar::require_all(conn, issuer, principal, org, &pairs).await
 }
 
 pub(crate) fn resource_of(row: &StoreRow) -> Result<Resource, Problem> {

@@ -279,6 +279,32 @@ fn loro_counters(current: &Value, ops: &[Value]) -> Result<Vec<Value>, Problem> 
         .collect()
 }
 
+/// The one root map a daimyo document lives under in its Loro envelope:
+/// Loro's top level holds only containers, while a document's top-level
+/// keys may be scalars (`decision: "Ship Monday"`).
+const LORO_ROOT: &str = "doc";
+
+/// A daimyo op with its path moved under [`LORO_ROOT`].
+fn to_loro_op(mut op: Value) -> Value {
+    if let Some(path) = op.get("path").and_then(Value::as_str) {
+        let rooted = if path.is_empty() {
+            LORO_ROOT.to_owned()
+        } else {
+            format!("{LORO_ROOT}/{path}")
+        };
+        op["path"] = Value::String(rooted);
+    }
+    op
+}
+
+/// A pg_loro path back in daimyo's terms.
+fn from_loro_path(path: &str) -> &str {
+    path.strip_prefix(LORO_ROOT)
+        .map(|rest| rest.strip_prefix('/').unwrap_or(rest))
+        .filter(|_| path == LORO_ROOT || path.starts_with("doc/"))
+        .unwrap_or(path)
+}
+
 fn loro_error(err: sqlx::Error) -> Problem {
     if let Some(db) = err.as_database_error()
         && db.code().as_deref() == Some("40001")
@@ -289,7 +315,11 @@ fn loro_error(err: sqlx::Error) -> Problem {
             .unwrap_or_default();
         let paths = detail
             .strip_prefix("stale paths: ")
-            .map(|p| p.split(", ").map(str::to_owned).collect())
+            .map(|p| {
+                p.split(", ")
+                    .map(|p| from_loro_path(p).to_owned())
+                    .collect()
+            })
             .unwrap_or_default();
         return stale(paths);
     }
@@ -333,7 +363,7 @@ impl DataStores {
             .await?;
         let out = if backend(&row) == "loro" {
             let found: Option<(Value, Vec<u8>, i64)> = sqlx::query_as(
-                "SELECT loro.to_jsonb(body), loro.version(body), seq FROM doc_crdt \
+                "SELECT COALESCE(loro.to_jsonb(body)->'doc', '{}'::jsonb), loro.version(body), seq FROM doc_crdt \
                  WHERE org_id = $1 AND store = $2 AND doc = $3",
             )
             .bind(&row.org_id)
@@ -420,7 +450,7 @@ impl DataStores {
             .transpose()?;
         // Lock (or start) the document: counters read and write under it.
         let current: Option<(Value, i64)> = sqlx::query_as(
-            "SELECT loro.to_jsonb(body), seq FROM doc_crdt WHERE org_id = $1 AND store = $2 \
+            "SELECT COALESCE(loro.to_jsonb(body)->'doc', '{}'::jsonb), seq FROM doc_crdt WHERE org_id = $1 AND store = $2 \
              AND doc = $3 FOR UPDATE",
         )
         .bind(&row.org_id)
@@ -453,11 +483,14 @@ impl DataStores {
         let ops = loro_counters(
             &current.as_ref().map_or(json!({}), |c| c.0.clone()),
             &req.ops,
-        )?;
+        )?
+        .into_iter()
+        .map(to_loro_op)
+        .collect();
         let (version, seq, bytes, value): (Vec<u8>, i64, i64, Value) = sqlx::query_as(
             "UPDATE doc_crdt SET body = loro.patch(body, $4, $5, $6, $7, $8), seq = seq + 1, \
              updated_at = now() WHERE org_id = $1 AND store = $2 AND doc = $3 \
-             RETURNING loro.version(body), seq, length(body)::bigint, loro.to_jsonb(body)",
+             RETURNING loro.version(body), seq, length(body)::bigint, COALESCE(loro.to_jsonb(body)->'doc', '{}'::jsonb)",
         )
         .bind(&row.org_id)
         .bind(&row.name)
@@ -667,9 +700,14 @@ impl DataStores {
         fork: &str,
         parent_action: Action,
     ) -> Result<(StoreRow, StoreRow), Problem> {
-        let child = self
-            .doc_store(conn, principal, fork, Action::DocRead)
+        // Both stores are decided in the engine first, then together in the
+        // database (one pg_cedar bind per transaction).
+        let (child, _) = self
+            .authorized_in_engine(conn, principal, fork, Action::DocRead)
             .await?;
+        if child.kind != "doc" {
+            return Err(invalid(format!("{fork} is not a DocStore")));
+        }
         let parent_name: Option<String> =
             sqlx::query_scalar("SELECT fork_of FROM data_stores WHERE org_id = $1 AND name = $2")
                 .bind(&child.org_id)
@@ -678,9 +716,15 @@ impl DataStores {
                 .await
                 .map_err(unavailable)?;
         let parent_name = parent_name.ok_or_else(|| invalid(format!("{fork} is not a fork")))?;
-        let parent = self
-            .doc_store(conn, principal, &parent_name, parent_action)
+        let (parent, _) = self
+            .authorized_in_engine(conn, principal, &parent_name, parent_action)
             .await?;
+        super::db_gate_all(
+            conn,
+            principal,
+            &[(&child, Action::DocRead), (&parent, parent_action)],
+        )
+        .await?;
         Ok((child, parent))
     }
 
@@ -904,9 +948,9 @@ async fn diff(
     if backend(parent) == "loro" {
         let changes: Vec<Value> = sqlx::query_scalar(
             "SELECT jsonb_build_object('doc', f.doc, \
-               'paths', COALESCE((SELECT jsonb_agg(x) FROM loro.branch_paths(COALESCE(p.body, loro.new()), f.body) x), '[]'), \
+               'paths', COALESCE((SELECT jsonb_agg(regexp_replace(x::text, '^doc(/|$)', '')) FROM loro.branch_paths(COALESCE(p.body, loro.new()), f.body) x), '[]'), \
                'conflictPaths', CASE WHEN p.body IS NULL OR f.base_version IS NULL THEN '[]'::jsonb ELSE \
-                 COALESCE((SELECT jsonb_agg(x) FROM loro.stale_paths(p.body, f.base_version, \
+                 COALESCE((SELECT jsonb_agg(regexp_replace(x::text, '^doc(/|$)', '')) FROM loro.stale_paths(p.body, f.base_version, \
                    loro.branch_diff(p.body, f.body)) x), '[]') END, \
                'conflict', p.body IS NOT NULL AND f.base_version IS NOT NULL AND EXISTS ( \
                  SELECT FROM loro.stale_paths(p.body, f.base_version, loro.branch_diff(p.body, f.body))), \
@@ -975,6 +1019,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.detail.unwrap_or_default().contains("pg_loro"));
+    }
+
+    #[test]
+    fn loro_paths_live_under_one_root_map() {
+        assert_eq!(
+            to_loro_op(json!({"op": "set", "path": "decision", "value": 1})),
+            json!({"op": "set", "path": "doc/decision", "value": 1})
+        );
+        assert_eq!(
+            to_loro_op(json!({"op": "merge", "path": ""}))["path"],
+            "doc"
+        );
+        assert_eq!(from_loro_path("doc/votes/yes"), "votes/yes");
+        assert_eq!(from_loro_path("doc"), "");
+        assert_eq!(from_loro_path("docs/x"), "docs/x");
     }
 
     #[test]

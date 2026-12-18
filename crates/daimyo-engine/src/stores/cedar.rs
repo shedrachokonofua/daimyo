@@ -14,13 +14,25 @@
 //! 3. `SELECT cedar.bind($1)` as its own parameterized statement;
 //! 4. `SELECT cedar.require(action, org, store)`, which raises 42501.
 //!
-//! Policies: the baseline plus the org's policies form one bundle, signed
-//! by the publisher key, staged with `cedar.stage` and activated with
-//! `cedar.activate` at the next epoch whenever its digest changes.
+//! Identity: each caller is registered once as a pg_cedar principal
+//! (`cedar.register_principal`, keyed by the assertion's opaque `sub`), and
+//! each grant is a root grant to that principal (`cedar.issue`).
+//!
+//! Policies: the database decides data-plane actions only (pg_cedar's
+//! canonical `Data::*` schema), so the bundle is daimyo's fixed data-plane
+//! policy ([`DATA_POLICIES`]): every `state::*` action the verified grant
+//! carries, under pg_cedar's unoverridable baseline. The engine's own
+//! control-plane policies stay in the engine. The bundle is a signed
+//! `PolicyBundleArtifact`, staged with `cedar.stage` and activated per org
+//! with `cedar.activate` whenever its digest changes.
+//!
+//! Operator setup (once per database): `cedar.register_instance(<audience>,
+//! ARRAY['<broker role>'])` and `cedar.register_issuer(<iss>, <kid>,
+//! 'ES256', <public key>, <valid until>, true)`: the issuer key also
+//! publishes the bundle.
 
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -86,7 +98,9 @@ pub struct Issuer {
     pub iss: String,
     /// The one database audience.
     pub audience: String,
-    /// The broker role name (`broker` claim).
+    /// The broker role the deployment expects to connect as; empty when
+    /// unpinned. The `broker` claim is always the live `session_user`
+    /// (pg_cedar compares the two); a pin that disagrees fails closed.
     pub broker: String,
 }
 
@@ -129,7 +143,7 @@ impl Issuer {
                     &var("DAIMYO_PG_CEDAR_KID", "daimyo-1"),
                     &var("DAIMYO_PG_CEDAR_ISSUER", "daimyo"),
                     &var("DAIMYO_PG_CEDAR_AUDIENCE", "daimyo-db"),
-                    &var("DAIMYO_PG_CEDAR_BROKER", "daimyo_engine"),
+                    &var("DAIMYO_PG_CEDAR_BROKER", ""),
                 )
                 .map_err(|err| tracing::warn!(error = %err, "pg_cedar issuer key unusable"))
                 .ok()
@@ -149,10 +163,11 @@ impl Issuer {
         Ok(token)
     }
 
-    /// A detached ES256 signature (DER) over a policy bundle.
+    /// A detached ES256 signature over a policy bundle, raw `r || s`
+    /// (64 bytes), as `cedar.stage` verifies it.
     pub fn sign(&self, bytes: &[u8]) -> Vec<u8> {
         let sig: p256::ecdsa::Signature = self.signer.sign(bytes);
-        sig.to_der().as_bytes().to_vec()
+        sig.to_bytes().to_vec()
     }
 }
 
@@ -225,14 +240,26 @@ pub struct Grant {
     pub id: String,
     /// Revision.
     pub revision: i64,
-    /// The store's authority epoch.
+    /// The store's authority epoch the grant was issued at.
     pub epoch: i64,
+    /// The recipient principal's pg_cedar `subject_epoch`.
+    pub subject_epoch: i64,
+}
+
+/// The pg_cedar actor kind of `principal`.
+pub fn actor_kind(principal: &Principal) -> &'static str {
+    match principal {
+        Principal::Workload { .. } => "task",
+        Principal::User { .. } => "user",
+        _ => "service",
+    }
 }
 
 /// The claims for `principal` under `grant`, bound to `challenge`.
 pub fn claims_for(
     issuer: &Issuer,
     principal: &Principal,
+    broker: &str,
     challenge: &[u8],
     grant: &Grant,
 ) -> Claims {
@@ -265,11 +292,11 @@ pub fn claims_for(
         jti: ulid::Ulid::generate().to_string(),
         org: principal.org().to_string(),
         actor_kind: actor_kind.to_owned(),
-        broker: issuer.broker.clone(),
+        broker: broker.to_owned(),
         challenge: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge),
         grant_id: grant.id.clone(),
         grant_revision: grant.revision,
-        subject_epoch: grant.epoch,
+        subject_epoch: grant.subject_epoch,
         task_id,
         agent_revision,
         workload_kind,
@@ -299,12 +326,21 @@ pub async fn bind_and_require(
     org: &str,
     store: &str,
 ) -> Result<(), Problem> {
-    let challenge: Vec<u8> = sqlx::query_scalar("SELECT cedar.challenge()")
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(|err| logged("challenge", err))?;
+    let (challenge, broker): (Vec<u8>, String) =
+        sqlx::query_as("SELECT cedar.challenge(), session_user::text")
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|err| logged("challenge", err))?;
+    if !issuer.broker.is_empty() && issuer.broker != broker {
+        tracing::error!(
+            expected = %issuer.broker,
+            actual = %broker,
+            "pg_cedar: the engine connects as a role other than DAIMYO_PG_CEDAR_BROKER; refusing"
+        );
+        return Err(denied());
+    }
     let token = issuer
-        .mint(&claims_for(issuer, principal, &challenge, grant))
+        .mint(&claims_for(issuer, principal, &broker, &challenge, grant))
         .map_err(|err| {
             tracing::warn!(error = %err, "pg_cedar assertion");
             denied()
@@ -315,6 +351,16 @@ pub async fn bind_and_require(
         .execute(&mut *conn)
         .await
         .map_err(|err| logged("bind", err))?;
+    require(conn, action, org, store).await
+}
+
+/// `cedar.require` under the transaction's bound assertion.
+async fn require(
+    conn: &mut PgConnection,
+    action: &str,
+    org: &str,
+    store: &str,
+) -> Result<(), Problem> {
     sqlx::query("SELECT cedar.require($1, $2, $3)")
         .bind(action)
         .bind(org)
@@ -332,28 +378,38 @@ pub async fn bind_and_require(
     Ok(())
 }
 
-/// Issues the pg_cedar grant behind one attachment and returns
-/// `(grant id, revision)`.
+/// The closed pg_cedar grant scope for `actions` on `stores`.
+pub fn grant_scope(
+    org: &str,
+    stores: &[&str],
+    actions: &[&str],
+    can_delegate: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "org": org, "stores": stores, "actions": actions, "purpose": GRANT_PURPOSE,
+        "allowed_recipient_kinds": ["task", "user", "service"], "can_delegate": can_delegate,
+    })
+}
+
+/// The one purpose daimyo's grants carry (pg_cedar requires one).
+pub const GRANT_PURPOSE: &str = "daimyo-data-store";
+
+/// Issues a root pg_cedar grant to the registered principal `principal_id`
+/// and returns `(grant id, revision)`.
 pub async fn issue_grant(
     conn: &mut PgConnection,
     org: &str,
-    recipient: &str,
-    store: &str,
+    principal_id: &str,
+    stores: &[&str],
     actions: &[&str],
-    can_delegate: bool,
-    epoch: i64,
+    ttl: chrono::TimeDelta,
 ) -> Result<(String, i64), Problem> {
-    let scope = serde_json::json!({
-        "org": org, "stores": [store], "actions": actions, "purpose": "daimyo-attachment",
-        "recipient_kinds": ["task", "user", "service"], "can_delegate": can_delegate,
-    });
     let id: String = sqlx::query_scalar(
-        "SELECT cedar.issue(NULL, $1::uuid, $2, now() + make_interval(days => $4::int), NULL, $3)::text",
+        "SELECT cedar.issue(NULL, $1::uuid, $2, now() + make_interval(secs => $3::double precision), NULL, NULL)::text",
     )
-    .bind(opaque_uuid(recipient))
-    .bind(&scope)
-    .bind(epoch)
-    .bind(GRANT_TTL_DAYS as i32)
+    .bind(principal_id)
+    .bind(grant_scope(org, stores, actions, false))
+    .bind(ttl.num_seconds() as f64)
     .fetch_one(conn)
     .await
     .map_err(|err| {
@@ -385,17 +441,75 @@ pub fn reusable(
         && expires_at - chrono::TimeDelta::days(GRANT_REFRESH_DAYS) > now
 }
 
+/// The pg_cedar principal behind `recipient` (`<org>:<sub>`): registered
+/// on first use under the assertion's opaque subject, and remembered with
+/// its `subject_epoch` in `cedar_principals` (the same database, so the two
+/// never drift). Returns `(principal id, subject epoch)`.
+pub async fn ensure_principal(
+    conn: &mut PgConnection,
+    issuer: &Issuer,
+    org: &str,
+    recipient: &str,
+    actor_kind: &str,
+) -> Result<(String, i64), Problem> {
+    let held: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT principal_id::text, actor_kind, subject_epoch FROM cedar_principals \
+         WHERE org_id = $1 AND recipient = $2 FOR UPDATE",
+    )
+    .bind(org)
+    .bind(recipient)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|err| logged("read principal", err))?;
+    if let Some((id, kind, epoch)) = &held
+        && kind == actor_kind
+    {
+        return Ok((id.clone(), *epoch));
+    }
+    // Registering again bumps the principal's subject_epoch, which retires
+    // assertions minted for its earlier record.
+    let id: String = sqlx::query_scalar("SELECT cedar.register_principal($1, $2, $3, $4)::text")
+        .bind(&issuer.iss)
+        .bind(opaque_uuid(recipient))
+        .bind(org)
+        .bind(actor_kind)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|err| logged("register principal", err))?;
+    let epoch = held.map_or(1, |(_, _, epoch)| epoch + 1);
+    sqlx::query(
+        "INSERT INTO cedar_principals (org_id, recipient, actor_kind, principal_id, subject_epoch) \
+         VALUES ($1, $2, $3, $4::uuid, $5) ON CONFLICT (org_id, recipient) DO UPDATE SET \
+         actor_kind = EXCLUDED.actor_kind, principal_id = EXCLUDED.principal_id, \
+         subject_epoch = EXCLUDED.subject_epoch",
+    )
+    .bind(org)
+    .bind(recipient)
+    .bind(actor_kind)
+    .bind(&id)
+    .bind(epoch)
+    .execute(&mut *conn)
+    .await
+    .map_err(|err| logged("record principal", err))?;
+    Ok((id, epoch))
+}
+
 /// The grant `recipient` holds on `store` for exactly `access`, issued on
 /// first use and reissued when the access, the authority epoch or the
 /// expiry no longer fit.
+#[allow(clippy::too_many_arguments)]
 pub async fn ensure_grant(
     conn: &mut PgConnection,
+    issuer: &Issuer,
     org: &str,
     store: &str,
     recipient: &str,
+    actor_kind: &str,
     access: &str,
     epoch: i64,
 ) -> Result<Grant, Problem> {
+    let (principal_id, subject_epoch) =
+        ensure_principal(conn, issuer, org, recipient, actor_kind).await?;
     let held: Option<(String, i64, String, i64, chrono::DateTime<Utc>)> = sqlx::query_as(
         "SELECT grant_id, revision, access, epoch, expires_at FROM cedar_grants \
          WHERE org_id = $1 AND store = $2 AND recipient = $3 FOR UPDATE",
@@ -419,6 +533,7 @@ pub async fn ensure_grant(
                 id: id.clone(),
                 revision: *revision,
                 epoch,
+                subject_epoch,
             });
         }
         revoke_grant(conn, id, *revision).await?;
@@ -426,11 +541,10 @@ pub async fn ensure_grant(
     let (id, revision) = issue_grant(
         conn,
         org,
-        recipient,
-        store,
+        &principal_id,
+        &[store],
         &actions_for(access),
-        false,
-        epoch,
+        chrono::TimeDelta::days(GRANT_TTL_DAYS),
     )
     .await?;
     sqlx::query(
@@ -455,7 +569,56 @@ pub async fn ensure_grant(
         id,
         revision,
         epoch,
+        subject_epoch,
     })
+}
+
+/// How long a one-call grant over several stores lives; it is revoked as
+/// soon as the call's checks pass.
+pub const CALL_GRANT_SECS: i64 = 300;
+
+/// The database's second decision for one call over several stores of one
+/// org (a fork and its parent): pg_cedar binds once per transaction, so
+/// one short-lived grant covers exactly these stores and the actions
+/// required, every `(store, action)` is required under it, and it is
+/// revoked before the call goes on.
+pub async fn require_all(
+    conn: &mut PgConnection,
+    issuer: &Issuer,
+    principal: &Principal,
+    org: &str,
+    checks: &[(&str, &str)],
+) -> Result<(), Problem> {
+    let mut stores: Vec<&str> = checks.iter().map(|(s, _)| *s).collect();
+    stores.sort_unstable();
+    stores.dedup();
+    let mut actions: Vec<&str> = checks.iter().map(|(_, a)| *a).collect();
+    actions.sort_unstable();
+    actions.dedup();
+    let recipient = format!("{org}:{}", principal.sub());
+    let (principal_id, subject_epoch) =
+        ensure_principal(conn, issuer, org, &recipient, actor_kind(principal)).await?;
+    let (id, revision) = issue_grant(
+        conn,
+        org,
+        &principal_id,
+        &stores,
+        &actions,
+        chrono::TimeDelta::seconds(CALL_GRANT_SECS),
+    )
+    .await?;
+    let grant = Grant {
+        id: id.clone(),
+        revision,
+        epoch: 0,
+        subject_epoch,
+    };
+    let (first, rest) = checks.split_first().expect("at least one check");
+    bind_and_require(conn, issuer, principal, &grant, first.1, org, first.0).await?;
+    for (store, action) in rest {
+        require(conn, action, org, store).await?;
+    }
+    revoke_grant(conn, &id, revision).await
 }
 
 /// Revokes one grant.
@@ -511,10 +674,12 @@ pub fn db_action(action: daimyo_authz::Action) -> &'static str {
     }
 }
 
-/// The fixed pg_cedar actions an attachment's access maps to.
+/// The fixed pg_cedar actions an access level maps to: `read`, `write`
+/// (an attachment that may write), `admin` (a user or service, which also
+/// attaches the store: `state::delegate`).
 pub fn actions_for(access: &str) -> Vec<&'static str> {
     let mut actions = vec!["state::read", "state::list", "state::history"];
-    if access == "write" {
+    if access == "write" || access == "admin" {
         actions.extend([
             "state::create",
             "state::update",
@@ -522,34 +687,67 @@ pub fn actions_for(access: &str) -> Vec<&'static str> {
             "state::restore",
         ]);
     }
+    if access == "admin" {
+        actions.push("state::delegate");
+    }
     actions
 }
 
-/// One canonical policy bundle: the baseline, then the org's policies by
-/// name, then the schema, each length-prefixed so no two inputs collide.
-pub fn bundle(org_policies: &[(String, String)]) -> (Vec<u8>, Vec<u8>, String) {
-    let (baseline, schema) = daimyo_authz::sources();
-    let mut sorted: Vec<&(String, String)> = org_policies.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut policies = Vec::new();
-    let mut push = |label: &str, body: &str| {
-        policies.extend_from_slice(format!("{}:{label}\n", body.len()).as_bytes());
-        policies.extend_from_slice(body.as_bytes());
-        policies.push(b'\n');
-    };
-    push("baseline", baseline);
-    for (name, text) in sorted {
-        push(name, text);
-    }
-    let digest = hex::encode(Sha256::digest(&policies));
-    (policies, schema.as_bytes().to_vec(), digest)
+/// Daimyo's data-plane policy: every state action the verified grant
+/// carries (pg_cedar intersects the grant chain's actions before policy,
+/// and its baseline forbids anything outside the org or the grant's
+/// stores). Field disclosure is not delegated to the database.
+pub const DATA_POLICIES: &str = r#"@id("daimyo-grant-state")
+permit (
+  principal,
+  action in [
+    Action::"state::read",
+    Action::"state::list",
+    Action::"state::create",
+    Action::"state::update",
+    Action::"state::delete",
+    Action::"state::history",
+    Action::"state::restore",
+    Action::"state::delegate"
+  ],
+  resource
+);
+"#;
+
+/// pg_cedar's bundle contract (`pg_cedar_core::bundle`).
+const ENGINE_VERSION: &str = "cedar-4.16.0";
+const ADAPTER_VERSION: &str = "pg-cedar-v1";
+
+/// The `PolicyBundleArtifact` for `org`, as staged: JSON with per-file
+/// SHA-256 hashes. Returns `(artifact, digest of what it decides)`; the
+/// digest leaves out the creation time, so an unchanged policy is never
+/// restaged.
+pub fn bundle(org: &str, publisher_kid: &str) -> (Vec<u8>, String) {
+    let sha = |b: &str| hex::encode(Sha256::digest(b.as_bytes()));
+    let artifact = serde_json::json!({
+        "manifest": {
+            "org_id": org,
+            "publisher_kid": publisher_kid,
+            "engine_version": ENGINE_VERSION,
+            "adapter_version": ADAPTER_VERSION,
+            "created_at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "description": "daimyo data-plane policy",
+            "hashes": {"extra_schema": sha(""), "policies": sha(DATA_POLICIES)},
+        },
+        "extra_schema": "",
+        "policies": DATA_POLICIES,
+    });
+    let digest = sha(&format!(
+        "{ENGINE_VERSION}\n{ADAPTER_VERSION}\n{publisher_kid}\n{DATA_POLICIES}"
+    ));
+    (serde_json::to_vec(&artifact).expect("bundle json"), digest)
 }
 
-static SYNCED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-
-/// Activates the org's current bundle in pg_cedar when its digest changed
-/// (each process remembers what it activated; the table remembers across
-/// processes). A stale epoch (40001) means another process won: re-read.
+/// Activates daimyo's bundle for `org` in pg_cedar when the database's
+/// active digest differs (read without a lock first; locked to stage). The
+/// database itself remembers what is active, so a restore or another
+/// database never inherits a process's memory. A stale epoch (40001) means
+/// another process won: re-read.
 pub async fn sync_policies(
     conn: &mut PgConnection,
     issuer: &Issuer,
@@ -559,23 +757,14 @@ pub async fn sync_policies(
         tracing::warn!(error = %err, org, "pg_cedar policy sync");
         Problem::new(ProblemKind::Unavailable).with_detail("the policy bundle did not activate")
     };
-    let policies: Vec<(String, String)> = daimyo_store::policies::list_by_org(conn, org)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "policies");
-            Problem::new(ProblemKind::Unavailable)
-        })?
-        .into_iter()
-        .map(|p| (p.name, p.text))
-        .collect();
-    let (artifact, schema, digest) = bundle(&policies);
-    if SYNCED
-        .lock()
-        .expect("sync lock")
-        .get_or_insert_with(HashMap::new)
-        .get(org)
-        == Some(&digest)
-    {
+    let (artifact, digest) = bundle(org, &issuer.kid);
+    let active: Option<String> =
+        sqlx::query_scalar("SELECT digest FROM cedar_policy_sync WHERE org_id = $1")
+            .bind(org)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+    if active.as_deref() == Some(digest.as_str()) {
         return Ok(false);
     }
     let current: Option<(i64, String)> =
@@ -585,14 +774,9 @@ pub async fn sync_policies(
             .await
             .map_err(unavailable)?;
     if current.as_ref().is_none_or(|(_, d)| *d != digest) {
-        let mut signed = artifact.clone();
-        signed.extend_from_slice(&schema);
-        let signature = issuer.sign(&signed);
-        let mut payload = artifact;
-        payload.extend_from_slice(b"\x00schema\x00");
-        payload.extend_from_slice(&schema);
+        let signature = issuer.sign(&artifact);
         let staged: String = sqlx::query_scalar("SELECT cedar.stage($1, $2)")
-            .bind(&payload)
+            .bind(&artifact)
             .bind(&signature)
             .fetch_one(&mut *conn)
             .await
@@ -617,11 +801,6 @@ pub async fn sync_policies(
         .await
         .map_err(unavailable)?;
     }
-    SYNCED
-        .lock()
-        .expect("sync lock")
-        .get_or_insert_with(HashMap::new)
-        .insert(org.to_owned(), digest);
     Ok(true)
 }
 
@@ -644,7 +823,8 @@ sczfYardUpvoA+Fow+3pqJptPhjN1jrj3dCtrNDeC5Buw2YezPfJTOgL
         Grant {
             id: opaque_uuid("g"),
             revision: 3,
-            epoch: 7,
+            epoch: 4,
+            subject_epoch: 7,
         }
     }
 
@@ -655,7 +835,7 @@ sczfYardUpvoA+Fow+3pqJptPhjN1jrj3dCtrNDeC5Buw2YezPfJTOgL
             org: daimyo_types::ids::OrgName::new("acme").expect("org"),
             id: "ci:ops".to_owned(),
         };
-        let claims = claims_for(&issuer, &principal, &[1, 2, 3], &grant());
+        let claims = claims_for(&issuer, &principal, "daimyo_engine", &[1, 2, 3], &grant());
         assert_eq!(claims.exp - claims.iat, ASSERTION_TTL_SECS);
         assert!(claims.exp - claims.iat <= 60);
         assert_eq!(claims.challenge, "AQID");
@@ -705,25 +885,63 @@ sczfYardUpvoA+Fow+3pqJptPhjN1jrj3dCtrNDeC5Buw2YezPfJTOgL
     }
 
     #[test]
-    fn a_bundle_digest_is_canonical_and_changes_with_any_policy() {
-        let a = bundle(&[
-            ("b".into(), "permit(principal, action, resource);".into()),
-            ("a".into(), "x".into()),
-        ]);
-        let b = bundle(&[
-            ("a".into(), "x".into()),
-            ("b".into(), "permit(principal, action, resource);".into()),
-        ]);
-        assert_eq!(a.2, b.2, "order of input does not matter");
-        let c = bundle(&[("a".into(), "y".into())]);
-        assert_ne!(a.2, c.2);
-        // Length prefixes keep a name/body split from colliding.
-        assert_ne!(
-            bundle(&[("ab".into(), "c".into())]).2,
-            bundle(&[("a".into(), "bc".into())]).2
+    fn a_bundle_is_pg_cedars_signed_artifact_with_matching_hashes() {
+        use p256::ecdsa::signature::Verifier;
+        let (artifact, digest) = bundle("acme", "k1");
+        let parsed: serde_json::Value = serde_json::from_slice(&artifact).expect("json");
+        let keys: Vec<&str> = parsed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys.len(), 3, "the closed PolicyBundleArtifact: {keys:?}");
+        let manifest = &parsed["manifest"];
+        assert_eq!(manifest["org_id"], "acme");
+        assert_eq!(manifest["publisher_kid"], "k1");
+        assert_eq!(manifest["engine_version"], ENGINE_VERSION);
+        assert_eq!(manifest["adapter_version"], ADAPTER_VERSION);
+        let sha = |v: &serde_json::Value| hex::encode(Sha256::digest(v.as_str().unwrap()));
+        assert_eq!(manifest["hashes"]["policies"], sha(&parsed["policies"]));
+        assert_eq!(
+            manifest["hashes"]["extra_schema"],
+            sha(&parsed["extra_schema"])
         );
-        let sig = issuer().sign(&a.0);
-        assert!(!sig.is_empty());
+        // The digest names what the bundle decides, not when it was built.
+        assert_eq!(bundle("acme", "k1").1, digest);
+        assert_ne!(bundle("acme", "k2").1, digest);
+        // Raw r || s, verifiable by the issuer's public key.
+        let issuer = issuer();
+        let sig = issuer.sign(&artifact);
+        assert_eq!(sig.len(), 64);
+        let sig = p256::ecdsa::Signature::from_slice(&sig).expect("raw signature");
+        p256::ecdsa::VerifyingKey::from(&issuer.signer)
+            .verify(&artifact, &sig)
+            .expect("verifies");
+    }
+
+    #[test]
+    fn a_grant_scope_is_pg_cedars_closed_contract() {
+        let scope = grant_scope("acme", &["notes"], &actions_for("read"), false);
+        let mut keys: Vec<&str> = scope
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "actions",
+                "allowed_recipient_kinds",
+                "can_delegate",
+                "org",
+                "purpose",
+                "stores"
+            ]
+        );
+        assert_eq!(scope["stores"], serde_json::json!(["notes"]));
     }
 
     #[test]
@@ -768,5 +986,6 @@ sczfYardUpvoA+Fow+3pqJptPhjN1jrj3dCtrNDeC5Buw2YezPfJTOgL
         assert!(!actions_for("read").contains(&"state::update"));
         assert!(actions_for("write").contains(&"state::update"));
         assert!(!actions_for("write").contains(&"state::delegate"));
+        assert!(actions_for("admin").contains(&"state::delegate"));
     }
 }

@@ -670,12 +670,18 @@ cnpg:
       - pg_loro
     cedar:
       # -- Existing Secret holding the ES256 (P-256, PKCS#8) issuer key as
-      # `key.pem`. Its public key must be registered in pg_cedar as the pinned
-      # issuer. Empty: the server never binds assertions (app-level Cedar only).
+      # `key.pem`. Register it once in the database (an operator step):
+      #   SELECT cedar.register_instance('<audience>', ARRAY['<broker>']);
+      #   SELECT cedar.register_issuer('<issuer>', '<kid>', 'ES256',
+      #            '<public key PEM>', now() + interval '1 year', true);
+      # The same key signs assertions and publishes the policy bundle.
+      # Empty while pg_cedar is installed: data-store calls fail closed.
       issuerSecret: ""
       kid: daimyo-1
       issuer: daimyo
       audience: daimyo-db
+      # -- The role the engine must connect as (assertions carry the live
+      # session_user); a mismatch fails closed. Empty: unpinned.
       broker: daimyo_engine
   # -- Full Cluster spec override (merged over the fields above).
   extraSpec: {}

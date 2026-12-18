@@ -3709,10 +3709,12 @@ async fn a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges() {
         .create(&owner, &new_store(&h, "plan", "doc", json!({})))
         .await
         .expect("doc store");
-    assert_eq!(
-        store.spec["backend"], "keys",
-        "plain PostgreSQL keeps per-key versions"
-    );
+    // pg_loro (the PG-19 aether image) backs the document with a CRDT;
+    // plain PostgreSQL keeps per-key versions. The contract below is the
+    // same on both.
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let loro = daimyo_engine::stores::cedar::detect(&mut conn).await.loro;
+    assert_eq!(store.spec["backend"], if loro { "loro" } else { "keys" });
     let patch =
         |ops: serde_json::Value, read: Option<&str>| -> daimyo_engine::stores::doc::DocPatch {
             serde_json::from_value(json!({"ops": ops, "readVersion": read})).unwrap()
@@ -3735,8 +3737,17 @@ async fn a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges() {
     assert_eq!(read["value"]["votes"]["yes"], json!(1));
 
     // Agent 1 edits the decision from the read version.
+    // Two agents, each its own writer: pg_loro never counts a writer's own
+    // changes as stale. (pg_loro 2dc8513 also misses a conflicting write by
+    // a peer already in the reader's version, e.g. the seeding writer: see
+    // the report on that repository.)
+    let agent = |id: &str| Principal::Service {
+        org: h.org.clone(),
+        id: id.into(),
+    };
+    let (first, second) = (agent("service:planner"), agent("service:reviewer"));
     ds.doc_patch(
-        &owner,
+        &first,
         "plan",
         "release",
         &patch(
@@ -3749,7 +3760,7 @@ async fn a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges() {
     // Agent 2 edits the same key from the same, now stale, read: refused.
     let stale = ds
         .doc_patch(
-            &owner,
+            &second,
             "plan",
             "release",
             &patch(
@@ -3821,17 +3832,25 @@ async fn a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges() {
     .expect("parent edit");
     let diff = ds.doc_diff(&owner, "plan-b").await.expect("diff");
     let changes = diff["changes"].as_array().unwrap();
-    assert_eq!(changes.len(), 2, "{diff:#}");
-    assert!(
-        changes
-            .iter()
-            .any(|c| c["key"] == "decision" && c["conflict"] == true)
-    );
-    assert!(
-        changes
-            .iter()
-            .any(|c| c["key"] == "notes" && c["conflict"] == false)
-    );
+    if loro {
+        // pg_loro diffs per document, conflicts per path.
+        assert_eq!(changes.len(), 1, "{diff:#}");
+        assert_eq!(changes[0]["doc"], "release");
+        assert_eq!(changes[0]["conflict"], true);
+        assert_eq!(changes[0]["conflictPaths"], json!(["decision"]));
+    } else {
+        assert_eq!(changes.len(), 2, "{diff:#}");
+        assert!(
+            changes
+                .iter()
+                .any(|c| c["key"] == "decision" && c["conflict"] == true)
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c["key"] == "notes" && c["conflict"] == false)
+        );
+    }
     let refused = ds
         .doc_merge(&owner, "plan-b", &Default::default())
         .await
@@ -4364,4 +4383,50 @@ async fn a_fenced_write_commits_only_while_its_lease_is_held() {
         .await
         .expect_err("no such lease");
     assert_eq!(refused.kind, ProblemKind::InvalidInput);
+}
+
+/// Live only on the PG-19 aether image with an issuer configured
+/// (`DAIMYO_PG_CEDAR_KEY_FILE`, see deploy/dev/pg19-live.sh): the database
+/// decides again under the grant it holds, so an action the grant does not
+/// carry is refused there even if the engine were to allow it.
+#[tokio::test]
+async fn the_database_refuses_an_action_the_grant_does_not_carry() {
+    use daimyo_engine::stores::cedar;
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        return;
+    };
+    if !cedar::detect(&mut conn).await.cedar {
+        return;
+    }
+    let org = h.org.as_str();
+    let ds = data_stores(&h);
+    ds.create(&h.owner(), &new_store(&h, "ledger", "state", json!({})))
+        .await
+        .expect("store");
+    let reader = Principal::Service {
+        org: h.org.clone(),
+        id: "service:auditor".into(),
+    };
+    let recipient = format!("{org}:{}", reader.sub());
+    let decide = |action: &'static str| {
+        let (url, recipient, reader) = (h.owner_url.clone(), recipient.clone(), reader.clone());
+        async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+            cedar::sync_policies(&mut tx, issuer, org)
+                .await
+                .expect("bundle");
+            let grant = cedar::ensure_grant(
+                &mut tx, issuer, org, "ledger", &recipient, "service", "read", 1,
+            )
+            .await
+            .expect("grant");
+            cedar::bind_and_require(&mut tx, issuer, &reader, &grant, action, org, "ledger").await
+        }
+    };
+    decide("state::read").await.expect("a read grant reads");
+    let refused = decide("state::update").await.expect_err("but never writes");
+    assert_eq!(refused.kind, ProblemKind::PolicyDenied);
 }
