@@ -31,7 +31,27 @@ pub async fn dispatch_once(admission: &WorkflowAdmission) -> Result<usize, Strin
         .await
         .map_err(|e| e.to_string())?;
     let mut moved = 0;
+    // Governance `maxConcurrentRuns` per swarm (#18): (cap, active).
+    let mut caps: std::collections::HashMap<String, (Option<i64>, i64)> = Default::default();
     for item in waiting {
+        if !caps.contains_key(&item.swarm_id) {
+            let cap = daimyo_store::swarm_governance::get(&mut tx, &item.swarm_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|spec| {
+                    spec.get("maxConcurrentRuns")
+                        .and_then(serde_json::Value::as_i64)
+                });
+            let active = daimyo_store::swarm_governance::active_runs(&mut tx, &item.swarm_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            caps.insert(item.swarm_id.clone(), (cap, active));
+        }
+        let slot = caps.get_mut(&item.swarm_id).expect("inserted above");
+        if slot.0.is_some_and(|cap| slot.1 >= cap) {
+            continue;
+        }
+        slot.1 += 1;
         let started = start(admission, &item).await;
         match started {
             Ok(run) => {

@@ -2994,3 +2994,112 @@ async fn a_sandbox_the_owner_attaches_is_listed_scoped_and_detached_on_close() {
         "closing the swarm detaches its sandboxes"
     );
 }
+
+#[tokio::test]
+async fn governance_nests_member_allocations_caps_rolling_spend_and_limits_agents() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let swarms = h.swarms();
+    let gov = |v: serde_json::Value| -> daimyo_engine::swarm::governance::Governance {
+        serde_json::from_value(v).unwrap()
+    };
+    let invalid = swarms
+        .put_governance(
+            &h.owner(),
+            &swarm.id,
+            &gov(json!({"members": {"recon": {"budgetUsd": 3.0}, "auth": {"budgetUsd": 3.0}}})),
+        )
+        .await
+        .expect_err("allocations past the swarm budget");
+    assert_eq!(invalid.kind, ProblemKind::InvalidInput);
+    swarms
+        .put_governance(
+            &h.owner(),
+            &swarm.id,
+            &gov(json!({
+                "members": {"recon": {"budgetUsd": 1.5}},
+                "rolling": [{"window": "1h", "usd": 3.0}],
+                "agents": ["recon", "auth"]
+            })),
+        )
+        .await
+        .expect("governed");
+    let sid = |alias: &str| {
+        swarm
+            .members
+            .iter()
+            .find(|m| m.alias == alias)
+            .unwrap()
+            .session_id
+            .clone()
+    };
+    let send = |sid: daimyo_types::ids::SessionId, key: &'static str| {
+        let sessions = h.sessions();
+        let owner = h.owner();
+        async move {
+            sessions
+                .send(
+                    &owner,
+                    &sid,
+                    &SendMessage {
+                        input: json!({"prompt": key}),
+                        interrupt: false,
+                        steer: Some(false),
+                        idempotency_key: key.into(),
+                        trigger: daimyo_types::task::TriggerKind::Api,
+                        files: Vec::new(),
+                        outcome: None,
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+    };
+    // recon's allocation (1.5) clamps its second turn to what is left.
+    let t1 = send(sid("recon"), "g1").await.expect("first turn");
+    let t2 = send(sid("recon"), "g2").await.expect("second turn");
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let reserved = |task: daimyo_types::ids::TaskId| {
+        let url = h.owner_url.clone();
+        async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            daimyo_store::tasks::swarm_turn_info(&mut conn, &task)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .unwrap()
+        }
+    };
+    assert!((reserved(t1.task.id.clone()).await - 1.0).abs() < 1e-6);
+    assert!((reserved(t2.task.id.clone()).await - 0.5).abs() < 1e-6);
+    let exhausted = send(sid("recon"), "g3").await.unwrap_err();
+    assert_eq!(exhausted.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        exhausted.extra["code"],
+        json!("member_allocation_exhausted")
+    );
+
+    // Settled spend in the trailing hour counts against the rolling cap.
+    daimyo_store::swarm_governance::record_spend(
+        &mut conn,
+        swarm.id.as_str(),
+        sid("auth").as_str(),
+        1.6,
+    )
+    .await
+    .unwrap();
+    let capped = send(sid("auth"), "g4").await.unwrap_err();
+    assert_eq!(capped.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(capped.extra["code"], json!("swarm_rolling_cap"));
+    let view = swarms.governance(&h.owner(), &swarm.id).await.unwrap();
+    assert!((view.usage["spentUsd"].as_f64().unwrap() - 1.6).abs() < 1e-6);
+    assert!((view.usage["reservedUsd"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+
+    // Only allowed agents may join.
+    let refused = swarms
+        .add_member(&h.owner(), &swarm.id, &h.member("verifier", None, false))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::PolicyDenied);
+}

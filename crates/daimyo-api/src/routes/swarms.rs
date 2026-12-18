@@ -1708,3 +1708,69 @@ pub async fn delete_swarm_sandbox(
         Err(problem) => crate::problem_response(problem),
     }
 }
+
+/// `PUT /v1/swarms/{id}/governance`: hierarchical and rolling governance.
+///
+/// `{rolling: [{window, usd}], members: {<alias>|role:<name>|*: {budgetUsd,
+/// rolling}}, maxConcurrentTurns, maxConcurrentRuns, agents}`. Explicit
+/// alias allocations may not sum past the swarm budget. Member turns are
+/// refused (`402`/`429`) or clamped to the least headroom.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/governance",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = Object,
+    responses(
+        (status = 200, description = "The governance and its usage now.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid governance.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_governance(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(spec): Json<daimyo_engine::swarm::governance::Governance>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().put_governance(&principal, &id, &spec).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/governance`: the governance and its usage.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/governance",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "The governance and its usage now.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_swarm_governance(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().governance(&principal, &id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

@@ -8,6 +8,7 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod governance;
 pub mod machine;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -2235,6 +2236,24 @@ pub(crate) async fn reserve_turn_budget(
         .swarm_turn_budget_usd
         .or(swarm.member_turn_budget_usd)
         .or(swarm.budget_usd);
+    // Governance (#18): rolling caps, member allocations and concurrency
+    // bound the turn further; the swarm row lock serializes the check.
+    let governed =
+        governance::turn_headroom(conn, swarm_id.as_str(), row.swarm_alias.as_deref()).await?;
+    if let Some(left) = governed
+        && left < MIN_SWARM_TURN_USD
+    {
+        return Err(Problem::new(ProblemKind::BudgetExceeded)
+            .with_detail(format!(
+                "swarm {swarm_id} governance leaves {left:.4} USD for this turn"
+            ))
+            .with_extra("code", json!("swarm_governance_exhausted"))
+            .with_extra("remainingUsd", json!(left.max(0.0))));
+    }
+    let turn_cap = match (turn_cap, governed) {
+        (Some(cap), Some(left)) => Some(cap.min(left)),
+        (cap, left) => cap.or(left),
+    };
 
     // Prefer the swarm's backing `Budget` resource (which enforces both the
     // swarm's ceiling and its parent hierarchy under sorted row locks).
@@ -2628,6 +2647,7 @@ async fn insert_member_in_tx(
         validate_swarm_alias(reply_to).map_err(invalid)?;
     }
 
+    governance::check_member_agent(conn, swarm_id.as_str(), &req.agent).await?;
     let agent_row = agents::get(conn, org.as_str(), req.agent.as_str())
         .await
         .map_err(unavailable)?

@@ -101,6 +101,8 @@ use crate::state::ApiState;
         crate::routes::swarms::get_swarm_machine,
         crate::routes::swarms::post_swarm_inbox,
         crate::routes::swarms::get_swarm_view,
+        crate::routes::swarms::put_swarm_governance,
+        crate::routes::swarms::get_swarm_governance,
         crate::routes::swarms::put_swarm_sandbox,
         crate::routes::swarms::delete_swarm_sandbox,
         crate::routes::swarms::put_workflow_member,

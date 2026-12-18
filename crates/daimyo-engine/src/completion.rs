@@ -692,7 +692,8 @@ async fn record_turn_spend(
                 warn!(task_id = %task, error = %err, "ledger record skipped");
                 return None;
             }
-            if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await {
+            if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), session, delta).await
+            {
                 warn!(task_id = %task, error = %err, "ledger record skipped: swarm spend rollup failed");
                 return None;
             }
@@ -980,7 +981,7 @@ async fn settle_session_turn(
         warn!(task_id = %task, error = %err, "provisional reconciliation skipped a row");
         return;
     }
-    if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await {
+    if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), session, delta).await {
         warn!(task_id = %task, error = %err, "provisional swarm spend rollup failed");
         return;
     }
@@ -1090,7 +1091,7 @@ pub(crate) async fn settle_session_spend(deps: &EngineDeps, session: &SessionId,
         warn!(%session, error = %err, "session spend settle skipped");
         return;
     }
-    if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await {
+    if let Err(err) = add_swarm_spend(&mut tx, locked_swarm.as_ref(), session, delta).await {
         warn!(%session, error = %err, "session swarm spend rollup failed");
         return;
     }
@@ -1145,6 +1146,7 @@ pub(super) async fn lock_swarm_id(
 pub(super) async fn add_swarm_spend(
     conn: &mut PgConnection,
     swarm_id: Option<&SwarmId>,
+    session: &SessionId,
     delta: Decimal,
 ) -> Result<(), String> {
     let Some(swarm_id) = swarm_id else {
@@ -1156,6 +1158,10 @@ pub(super) async fn add_swarm_spend(
     if !usd.is_finite() || usd <= 0.0 {
         return Ok(());
     }
+    // The member ledger behind rolling caps and member allocations (#18).
+    daimyo_store::swarm_governance::record_spend(conn, swarm_id.as_str(), session.as_str(), usd)
+        .await
+        .map_err(|err| err.to_string())?;
     if let Some(swarm_row) = swarms::get(conn, swarm_id)
         .await
         .map_err(|err| err.to_string())?
