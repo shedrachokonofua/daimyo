@@ -5931,3 +5931,188 @@ async fn swarm_machines_subscribe_to_external_triggers_and_explain_them() {
     .await;
     assert_eq!(v.machine.unwrap().data["repo"], "daimyo");
 }
+
+/// The machine's inbox items of one kind/name, by dedupe key.
+async fn inbox_items(
+    h: &SwarmHarness,
+    instance: &str,
+    name: &str,
+) -> Vec<(Option<String>, serde_json::Value)> {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query_as(
+        "SELECT dedupe_key, payload FROM machine_inbox WHERE instance_id = $1 AND name = $2 ORDER BY seq",
+    )
+    .bind(instance)
+    .bind(name)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap()
+}
+
+// INV-BOARD-10/11: `requestBoardMany` creates a keyed DAG in one go and a
+// repeat creates nothing twice; a group's barrier is announced once, as
+// `board/group_settled`, when every item is done (or at its first failure),
+// and `board.groups` shows the same in scope.
+#[tokio::test]
+async fn request_board_many_fans_out_a_dag_and_announces_each_group_once() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let fanout = "data.repos.map(r, {'key': 'scan:' + r, 'title': 'scan ' + r, 'assignee': 'recon'}) \
+                  + [{'key': 'report', 'title': 'report', 'assignee': 'recon', 'group': 'report', \
+                      'blockedBy': data.repos.map(r, 'scan:' + r)}]";
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "planning", "data": {"initial": {"repos": "['a', 'b', 'c']"}},
+        "states": {
+            "planning": {
+                "enter": [{"requestBoardMany": {"items": fanout, "group": "scans", "bind": "ids"}}],
+                "on": [{"event": {"kind": "board", "name": "group_settled"},
+                        "when": "event.payload.group == 'scans'",
+                        "to": "scanned",
+                        "assign": {"outcome": "event.payload.outcome", "doneCount": "event.payload.done",
+                                   "inScope": "board.groups.scans.settled"}}]},
+            "scanned": {
+                // The same fan-out again: every key exists, nothing is created.
+                "enter": [{"requestBoardMany": {"items": fanout, "group": "scans", "bind": "again"}}],
+                "on": []}}}
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    let v = until_swarm(&h, &swarm.id, "fanned out", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("ids").is_some())
+    })
+    .await;
+    let ids = v.machine.unwrap().data["ids"].clone();
+    assert_eq!(ids.as_object().unwrap().len(), 4, "{ids}");
+    let items = h
+        .swarms()
+        .list_items(&h.owner(), &swarm.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 4);
+    let by_key = |k: &str| {
+        items
+            .iter()
+            .find(|i| i.key.as_deref() == Some(k))
+            .unwrap()
+            .clone()
+    };
+    let report = by_key("report");
+    assert_eq!(report.status, SwarmItemStatus::Blocked);
+    assert_eq!(report.group.as_deref(), Some("report"));
+    let mut waits: Vec<String> = report.blocked_by.iter().map(ToString::to_string).collect();
+    waits.sort();
+    let mut scans: Vec<String> = ["scan:a", "scan:b", "scan:c"]
+        .iter()
+        .map(|k| ids[*k].as_str().unwrap().to_owned())
+        .collect();
+    scans.sort();
+    assert_eq!(waits, scans, "report waits on the scans by key");
+    assert_eq!(by_key("scan:a").group.as_deref(), Some("scans"));
+
+    // A second item under a taken key is refused.
+    let dup = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &CreateSwarmItem {
+                title: "again".into(),
+                key: Some("scan:a".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dup.kind, ProblemKind::Conflict, "{dup:?}");
+
+    let settle = |key: &'static str, status: SwarmItemStatus| {
+        let h = &h;
+        let swarm = &swarm;
+        let by_key = &by_key;
+        async move {
+            let id = by_key(key).id;
+            let current = h
+                .swarms()
+                .get_item(&h.owner(), &swarm.id, &id)
+                .await
+                .unwrap();
+            h.swarms()
+                .patch_item(
+                    &h.owner(),
+                    &swarm.id,
+                    &id,
+                    &PatchSwarmItemReq {
+                        version: current.version,
+                        status: Some(status),
+                        result: Some(Some(json!({"ok": key}))),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let instance = h
+        .swarms()
+        .machine(&h.owner(), &swarm.id)
+        .await
+        .unwrap()
+        .instance_id;
+    settle("scan:a", SwarmItemStatus::Done).await;
+    settle("scan:b", SwarmItemStatus::Done).await;
+    assert!(
+        inbox_items(&h, &instance, "group_settled").await.is_empty(),
+        "two of three"
+    );
+    settle("scan:c", SwarmItemStatus::Done).await;
+    let v = until_swarm(&h, &swarm.id, "the scans settle", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("again").is_some())
+    })
+    .await;
+    let m = v.machine.unwrap();
+    assert_eq!(m.state, "scanned");
+    assert_eq!(m.data["outcome"], "done");
+    assert_eq!(m.data["doneCount"], 3);
+    assert_eq!(
+        m.data["inScope"], true,
+        "board.groups agrees with the barrier"
+    );
+    assert_eq!(
+        m.data["again"], ids,
+        "a repeated fan-out returns the same items"
+    );
+    assert_eq!(
+        h.swarms()
+            .list_items(&h.owner(), &swarm.id, None, None)
+            .await
+            .unwrap()
+            .len(),
+        4,
+        "and creates none"
+    );
+    assert_eq!(
+        h.swarms()
+            .get_item(&h.owner(), &swarm.id, &report.id)
+            .await
+            .unwrap()
+            .status,
+        SwarmItemStatus::Open,
+        "the scans unblock the report"
+    );
+
+    // A failure settles its group at once; each group is announced once.
+    settle("report", SwarmItemStatus::Failed).await;
+    let announced = inbox_items(&h, &instance, "group_settled").await;
+    assert_eq!(announced.len(), 2, "{announced:?}");
+    assert_eq!(announced[0].0.as_deref(), Some("board-group:scans"));
+    assert_eq!(announced[0].1["total"], 3);
+    assert_eq!(announced[1].0.as_deref(), Some("board-group:report"));
+    assert_eq!(announced[1].1["outcome"], "failed");
+}

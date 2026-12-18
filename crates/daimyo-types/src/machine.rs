@@ -447,6 +447,9 @@ pub enum Action {
     SettleBoard(SettleAction),
     /// Request a board item.
     RequestBoard(RequestBoardAction),
+    /// Request a batch of keyed board items, a DAG, in one transaction
+    /// (INV-BOARD-10).
+    RequestBoardMany(RequestBoardManyAction),
     /// Acquire a lease (#16).
     AcquireLease(LeaseAction),
     /// Release a lease (#16).
@@ -555,6 +558,30 @@ pub struct RequestBoardAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_schema: Option<crate::crd::FreeformJson>,
     /// Name under `data` that receives the new item id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+/// `requestBoardMany`: a dynamic fan-out. `items` is CEL for a list of
+/// objects `{key, title, assignee?, input?, blockedBy?, group?}`; each
+/// `blockedBy` entry is a key in this batch, the key of an item that exists,
+/// or an item id. The whole batch is created at once or not at all; keys
+/// that already exist in the swarm are skipped, so a retried or repeated
+/// fan-out creates nothing twice.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestBoardManyAction {
+    /// CEL for the list of items, e.g.
+    /// `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+    pub items: String,
+    /// Group of items that name none: `board/group_settled` reaches the
+    /// swarm's machine once the group settles (INV-BOARD-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// JSON Schema every item's `done` result must satisfy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<crate::crd::FreeformJson>,
+    /// Name under `data` that receives `{key: item id}` for the batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
 }

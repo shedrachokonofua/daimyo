@@ -311,6 +311,12 @@ pub struct CreateSwarmItem {
     pub input: Option<Value>,
     /// JSON Schema the item's `done` result must satisfy.
     pub result_schema: Option<Value>,
+    /// Key, unique in the swarm (INV-BOARD-10): a second item with the
+    /// same key is refused.
+    pub key: Option<String>,
+    /// Group behind one barrier (INV-BOARD-11): the swarm's machine hears
+    /// `board/group_settled` once the group settles.
+    pub group: Option<String>,
 }
 
 /// Request to optimistically update one work item in `swarm_items`.
@@ -520,6 +526,12 @@ pub struct SwarmItemView {
     /// When it was accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_at: Option<DateTime<Utc>>,
+    /// Key, unique in the swarm (INV-BOARD-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Group (INV-BOARD-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// Item id.
     pub id: SwarmItemId,
     /// Owning swarm id.
@@ -1771,108 +1783,234 @@ impl Swarms {
         id: &SwarmId,
         req: &CreateSwarmItem,
     ) -> Result<SwarmItemView, Problem> {
-        validate_item_text(&req.title, &req.description)?;
-        if req.blocked_by.len() > MAX_ITEM_BLOCKERS {
-            return Err(invalid(format!(
-                "blockedBy carries at most {MAX_ITEM_BLOCKERS} dependencies"
-            )));
-        }
-        let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
-        validate_metadata(&metadata).map_err(invalid)?;
-        let input = req.input.clone().filter(|input| !input.is_null());
-        let result_schema = req.result_schema.clone().filter(|s| !s.is_null());
-        if let Some(schema) = &result_schema {
-            jsonschema::validator_for(schema)
-                .map_err(|e| invalid(format!("resultSchema does not compile: {e}")))?;
-        }
-        if let Some(input) = &input {
-            daimyo_types::swarm::validate_item_input(input).map_err(invalid)?;
-        }
-
+        validate_item_request(req)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
         let swarm = lock_swarm(&mut tx, id).await?;
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
         ensure_open(&swarm)?;
-
-        let org = swarm.org().map_err(row_unreadable)?;
-        let project = swarm.project_name().map_err(row_unreadable)?;
-        let (actor, next_hop, _) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
-
-        let assignee_row = match &req.assignee {
-            Some(alias) => session_assignee(&mut tx, id, alias).await?,
-            None => None,
-        };
-
-        let edges = swarms::all_item_edges(&mut tx, id)
+        let mut edges = swarms::all_item_edges(&mut tx, id)
             .await
             .map_err(unavailable)?;
-        let item_id = SwarmItemId::generate();
-        let blocked_by = dedup_ids(&req.blocked_by);
-        validate_blockers(item_id.as_str(), &blocked_by, &edges)?;
-        let all_blockers_done = blockers_all_done(&blocked_by, &edges);
-
-        let status = if all_blockers_done {
-            SwarmItemStatus::Open
-        } else {
-            SwarmItemStatus::Blocked
-        };
-        let wake_on_unblock = req.wake_on_unblock.unwrap_or(true);
-        let stored = swarms::insert_item(
-            &mut tx,
-            &swarms::NewSwarmItem {
-                id: item_id.clone(),
-                swarm_id: id.clone(),
-                org: org.clone(),
-                title: req.title.clone(),
-                description: req.description.clone(),
-                status,
-                assignee: req.assignee.clone(),
-                created_by: actor.clone(),
-                blocked_by,
-                wake_on_unblock,
-                metadata,
-                input,
-                result_schema,
-            },
-        )
-        .await
-        .map_err(unavailable)?;
-
-        let view = item_view_of(&stored)?;
-        let (author_kind, author_principal) = author_of(principal);
-        swarms::append_event(
-            &mut tx,
-            id,
-            &org,
-            &project,
-            SwarmEventKind::Item,
-            &actor,
-            author_kind,
-            &author_principal,
-            json!({
-                "action": "created",
-                "item": view,
-            }),
-            true,
-        )
-        .await
-        .map_err(unavailable)?;
-
-        if let Some(member) = assignee_row
-            && all_blockers_done
-            && req.assignee.as_deref() != Some(actor.as_str())
+        if let Some(key) = &req.key
+            && !swarms::items_by_key(&mut tx, id, std::slice::from_ref(key))
+                .await
+                .map_err(unavailable)?
+                .is_empty()
         {
-            enqueue_item_wake(
-                &mut tx, &swarm, &org, &project, &member, &stored, "assigned", &actor, next_hop,
-            )
-            .await?;
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} already has an item keyed {key}")));
         }
-
+        let view = insert_item_locked(&mut tx, principal, &swarm, req, &mut edges).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
     }
 
+    /// Creates a keyed batch of items, a DAG, in one transaction on `conn`
+    /// (INV-BOARD-10): `blockedBy` entries name batch keys, existing keys or
+    /// item ids; keys the swarm already holds are skipped. Returns every
+    /// batch key's item id. `items` come planned (dependencies first) by
+    /// `daimyo_kernel::fanout::plan`, which this checks again; each comes
+    /// with the keys or ids it waits on.
+    pub(crate) async fn create_items_in(
+        &self,
+        conn: &mut PgConnection,
+        principal: &Principal,
+        id: &SwarmId,
+        items: &[(CreateSwarmItem, Vec<String>)],
+    ) -> Result<BTreeMap<String, String>, Problem> {
+        let specs: Vec<daimyo_kernel::fanout::Spec> = items
+            .iter()
+            .map(|(i, waits_on)| {
+                Ok(daimyo_kernel::fanout::Spec {
+                    key: i
+                        .key
+                        .clone()
+                        .ok_or_else(|| invalid("every fanned-out item has a key"))?,
+                    blocked_by: waits_on.clone(),
+                })
+            })
+            .collect::<Result<_, Problem>>()?;
+        let order = daimyo_kernel::fanout::plan(&specs, daimyo_kernel::fanout::MAX_FANOUT)
+            .map_err(invalid)?;
+        if order.iter().enumerate().any(|(n, i)| n != *i) {
+            return Err(invalid("fanned-out items come dependencies first"));
+        }
+        for (item, waits_on) in items {
+            validate_item_request(item)?;
+            if waits_on.len() > MAX_ITEM_BLOCKERS {
+                return Err(invalid(format!(
+                    "blockedBy carries at most {MAX_ITEM_BLOCKERS} dependencies"
+                )));
+            }
+        }
+        let mut tx = sqlx::Acquire::begin(conn).await.map_err(unavailable)?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
+        ensure_open(&swarm)?;
+        let mut edges = swarms::all_item_edges(&mut tx, id)
+            .await
+            .map_err(unavailable)?;
+        // Keys this batch holds or references that already exist.
+        let mut wanted: Vec<String> = specs.iter().map(|s| s.key.clone()).collect();
+        wanted.extend(specs.iter().flat_map(|s| s.blocked_by.iter().cloned()));
+        let mut ids = swarms::items_by_key(&mut tx, id, &wanted)
+            .await
+            .map_err(unavailable)?;
+        let mut out = BTreeMap::new();
+        for (spec, (item, _)) in specs.iter().zip(items) {
+            if let Some(existing) = ids.get(&spec.key) {
+                out.insert(spec.key.clone(), existing.clone());
+                continue;
+            }
+            let blocked_by = spec
+                .blocked_by
+                .iter()
+                .map(|b| match ids.get(b) {
+                    Some(id) => parse::<SwarmItemId>("swarm item", id),
+                    None => b.parse::<SwarmItemId>().map_err(|_| {
+                        invalid(format!(
+                            "item {} waits on {b}, which is neither a key nor an item id",
+                            spec.key
+                        ))
+                    }),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let req = CreateSwarmItem {
+                blocked_by,
+                ..item.clone()
+            };
+            let view = insert_item_locked(&mut tx, principal, &swarm, &req, &mut edges).await?;
+            ids.insert(spec.key.clone(), view.id.to_string());
+            out.insert(spec.key.clone(), view.id.to_string());
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(out)
+    }
+}
+
+/// The request-only checks of a new item.
+fn validate_item_request(req: &CreateSwarmItem) -> Result<(), Problem> {
+    validate_item_text(&req.title, &req.description)?;
+    if req.blocked_by.len() > MAX_ITEM_BLOCKERS {
+        return Err(invalid(format!(
+            "blockedBy carries at most {MAX_ITEM_BLOCKERS} dependencies"
+        )));
+    }
+    let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
+    validate_metadata(&metadata).map_err(invalid)?;
+    let input = req.input.clone().filter(|input| !input.is_null());
+    let result_schema = req.result_schema.clone().filter(|s| !s.is_null());
+    if let Some(schema) = &result_schema {
+        jsonschema::validator_for(schema)
+            .map_err(|e| invalid(format!("resultSchema does not compile: {e}")))?;
+    }
+    if let Some(input) = &input {
+        daimyo_types::swarm::validate_item_input(input).map_err(invalid)?;
+    }
+    for (what, name) in [("key", &req.key), ("group", &req.group)] {
+        if let Some(name) = name
+            && !daimyo_kernel::fanout::valid_key(name)
+        {
+            return Err(invalid(format!(
+                "item {what} {name:?} is not 1-128 of A-Z a-z 0-9 _ . : -"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Inserts one validated item into a locked, open, authorized swarm,
+/// checking its blockers against `edges` (which gains its own).
+async fn insert_item_locked(
+    tx: &mut PgConnection,
+    principal: &Principal,
+    swarm: &swarms::SwarmRow,
+    req: &CreateSwarmItem,
+    edges: &mut Vec<(String, Vec<String>, SwarmItemStatus)>,
+) -> Result<SwarmItemView, Problem> {
+    let id: &SwarmId = &parse("swarm", &swarm.id)?;
+    let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
+    let input = req.input.clone().filter(|input| !input.is_null());
+    let result_schema = req.result_schema.clone().filter(|s| !s.is_null());
+    let org = swarm.org().map_err(row_unreadable)?;
+    let project = swarm.project_name().map_err(row_unreadable)?;
+    let (actor, next_hop, _) = resolve_actor_and_hop(&mut *tx, principal, swarm).await?;
+
+    let assignee_row = match &req.assignee {
+        Some(alias) => session_assignee(&mut *tx, id, alias).await?,
+        None => None,
+    };
+
+    let item_id = SwarmItemId::generate();
+    let blocked_by = dedup_ids(&req.blocked_by);
+    validate_blockers(item_id.as_str(), &blocked_by, edges)?;
+    let all_blockers_done = blockers_all_done(&blocked_by, edges);
+
+    let status = if all_blockers_done {
+        SwarmItemStatus::Open
+    } else {
+        SwarmItemStatus::Blocked
+    };
+    let wake_on_unblock = req.wake_on_unblock.unwrap_or(true);
+    let stored = swarms::insert_item(
+        &mut *tx,
+        &swarms::NewSwarmItem {
+            id: item_id.clone(),
+            swarm_id: id.clone(),
+            org: org.clone(),
+            title: req.title.clone(),
+            description: req.description.clone(),
+            status,
+            assignee: req.assignee.clone(),
+            created_by: actor.clone(),
+            blocked_by,
+            wake_on_unblock,
+            metadata,
+            input,
+            result_schema,
+            item_key: req.key.clone(),
+            item_group: req.group.clone(),
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    edges.push((stored.id.clone(), stored.blocked_by.clone(), stored.status));
+
+    let view = item_view_of(&stored)?;
+    let (author_kind, author_principal) = author_of(principal);
+    swarms::append_event(
+        &mut *tx,
+        id,
+        &org,
+        &project,
+        SwarmEventKind::Item,
+        &actor,
+        author_kind,
+        &author_principal,
+        json!({
+            "action": "created",
+            "item": view,
+        }),
+        true,
+    )
+    .await
+    .map_err(unavailable)?;
+
+    if let Some(member) = assignee_row
+        && all_blockers_done
+        && req.assignee.as_deref() != Some(actor.as_str())
+    {
+        enqueue_item_wake(
+            &mut *tx, swarm, &org, &project, &member, &stored, "assigned", &actor, next_hop,
+        )
+        .await?;
+    }
+    Ok(view)
+}
+
+impl Swarms {
     /// Apply the same swarm policy for workflow and interactive board operations.
     pub async fn authorize_board(
         &self,
@@ -3610,6 +3748,8 @@ fn item_view_of(row: &swarms::SwarmItemRow) -> Result<SwarmItemView, Problem> {
         completion: row.completion.clone(),
         accepted_by: row.accepted_by.clone(),
         accepted_at: row.accepted_at,
+        key: row.item_key.clone(),
+        group: row.item_group.clone(),
         id: parse("swarm item", &row.id)?,
         swarm_id: parse("swarm", &row.swarm_id)?,
         title: row.title.clone(),

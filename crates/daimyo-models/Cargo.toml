@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-models"
-description = "Bounded Stateright models of the Daimyo runtime protocols (inbox, leases, board, budgets, grants, workflow members, swarm ownership), deciding through daimyo-kernel and daimyo-machine. Test-only: nothing links it."
+description = "Bounded Stateright models of the Daimyo runtime protocols (inbox, leases, board, budgets, grants, workflow members, swarm ownership, board group barriers), deciding through daimyo-kernel and daimyo-machine. Test-only: nothing links it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

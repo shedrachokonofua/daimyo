@@ -240,6 +240,20 @@ pub enum Effect {
         /// Data key receiving the id.
         bind: Option<String>,
     },
+    /// Request a batch of keyed board items (INV-BOARD-10).
+    RequestBoardMany {
+        /// The items, in creation order (dependencies first).
+        items: Vec<FanoutItem>,
+        /// JSON Schema of every item's `done` result.
+        #[serde(
+            default,
+            rename = "resultSchema",
+            skip_serializing_if = "Option::is_none"
+        )]
+        result_schema: Option<Value>,
+        /// Data key receiving `{key: id}`.
+        bind: Option<String>,
+    },
     /// Acquire a lease.
     AcquireLease {
         /// Local name.
@@ -1305,6 +1319,14 @@ fn resolve(
             result_schema: a.result_schema.as_ref().map(|s| s.0.clone()),
             bind: a.bind.clone(),
         },
+        Action::RequestBoardMany(a) => Effect::RequestBoardMany {
+            items: fanout_items(
+                eval(&a.items, scope, "requestBoardMany.items")?,
+                a.group.as_deref(),
+            )?,
+            result_schema: a.result_schema.as_ref().map(|s| s.0.clone()),
+            bind: a.bind.clone(),
+        },
         Action::AcquireLease(a) => {
             let mode = a.mode.clone().unwrap_or_else(|| "exclusive".into());
             if !["exclusive", "shared", "capacity"].contains(&mode.as_str()) {
@@ -1402,4 +1424,71 @@ pub fn settle(
         }
     }
     Ok(out)
+}
+
+/// One item of a `requestBoardMany` fan-out, as evaluated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FanoutItem {
+    /// Key, unique in the swarm.
+    pub key: String,
+    /// Title.
+    pub title: String,
+    /// Member alias or `role:<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Input.
+    #[serde(default)]
+    pub input: Value,
+    /// Keys (in the batch or existing) or item ids it waits on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+    /// Group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Reads a fan-out list and plans it (INV-BOARD-10): every element is an
+/// object with a string `key` and `title`; the batch is within the cap,
+/// keys and groups are well-formed and unique, and in-batch dependencies
+/// form no cycle. The items come back in creation order.
+fn fanout_items(list: Value, group: Option<&str>) -> Result<Vec<FanoutItem>, String> {
+    use daimyo_kernel::fanout;
+    let Value::Array(list) = list else {
+        return Err(format!(
+            "requestBoardMany.items evaluated to {list}, not a list"
+        ));
+    };
+    let mut items = Vec::with_capacity(list.len());
+    for (i, v) in list.into_iter().enumerate() {
+        let mut item: FanoutItem =
+            serde_json::from_value(v).map_err(|e| format!("requestBoardMany.items[{i}]: {e}"))?;
+        if item.group.is_none() {
+            item.group = group.map(str::to_owned);
+        }
+        if let Some(g) = &item.group
+            && !fanout::valid_key(g)
+        {
+            return Err(format!(
+                "requestBoardMany.items[{i}].group {g:?} is malformed"
+            ));
+        }
+        if item.blocked_by.len() > 32 {
+            return Err(format!(
+                "requestBoardMany.items[{i}] waits on more than 32 items"
+            ));
+        }
+        items.push(item);
+    }
+    let specs: Vec<fanout::Spec> = items
+        .iter()
+        .map(|i| fanout::Spec {
+            key: i.key.clone(),
+            blocked_by: i.blocked_by.clone(),
+        })
+        .collect();
+    let order =
+        fanout::plan(&specs, fanout::MAX_FANOUT).map_err(|e| format!("requestBoardMany: {e}"))?;
+    let mut slots: Vec<Option<FanoutItem>> = items.into_iter().map(Some).collect();
+    Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
 }

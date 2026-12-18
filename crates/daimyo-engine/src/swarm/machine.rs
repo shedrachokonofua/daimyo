@@ -205,9 +205,35 @@ pub(crate) async fn project(
             })
             .collect();
     world.insert("sandboxes".to_owned(), Value::Object(sandboxes));
+    // Group barriers (INV-BOARD-11): `board.groups.<g>.settled` is the same
+    // rule `board/group_settled` is announced by.
+    let groups: serde_json::Map<String, Value> = machines::board_groups(conn, swarm)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .map(|(group, statuses)| {
+            let statuses: Vec<daimyo_kernel::board::Status> = statuses
+                .iter()
+                .filter_map(|s| daimyo_kernel::board::Status::parse(s))
+                .collect();
+            let count = |s| statuses.iter().filter(|x| **x == s).count();
+            let outcome = daimyo_kernel::fanout::group_outcome(statuses.iter().copied());
+            use daimyo_kernel::board::Status as S;
+            let (done, failed, canceled) = (count(S::Done), count(S::Failed), count(S::Canceled));
+            (
+                group,
+                json!({"total": statuses.len(), "done": done, "failed": failed,
+                       "canceled": canceled,
+                       "pending": statuses.len() - done - failed - canceled,
+                       "settled": outcome.is_some(),
+                       "outcome": outcome.map(|o| o.as_str())}),
+            )
+        })
+        .collect();
     world.insert(
         "board".to_owned(),
         json!({
+            "groups": groups,
             "total": board.len(),
             "counts": counts,
             "open": counts.get("open").copied().unwrap_or(0),
@@ -357,6 +383,7 @@ pub(crate) async fn apply_effect(
                                     .get("resultSchema")
                                     .filter(|s| !s.is_null())
                                     .cloned(),
+                                ..Default::default()
                             },
                         )
                         .await
@@ -373,6 +400,47 @@ pub(crate) async fn apply_effect(
                     .map_err(|e| e.to_string())?;
             }
             Ok(json!({"item": id}))
+        }
+        "requestBoardMany" => {
+            let swarm = host_swarm(conn, instance).await?;
+            let fanout: Vec<daimyo_machine::eval::FanoutItem> =
+                serde_json::from_value(body["items"].clone())
+                    .map_err(|e| format!("requestBoardMany.items: {e}"))?;
+            let result_schema = body.get("resultSchema").filter(|s| !s.is_null()).cloned();
+            let items: Vec<(CreateSwarmItem, Vec<String>)> = fanout
+                .into_iter()
+                .map(|i| {
+                    let role = i.assignee.as_deref().and_then(|a| a.strip_prefix("role:"));
+                    let item = CreateSwarmItem {
+                        title: i.title,
+                        description: text(&i.input),
+                        assignee: i.assignee.clone().filter(|_| role.is_none()),
+                        metadata: Some(json!({"machineEffect": key, "role": role})),
+                        input: Some(i.input),
+                        result_schema: result_schema.clone(),
+                        key: Some(i.key),
+                        group: i.group,
+                        ..Default::default()
+                    };
+                    (item, i.blocked_by)
+                })
+                .collect();
+            // One transaction (a savepoint of the effect's): all or none;
+            // keys the swarm already holds are skipped, so a retry or a
+            // repeated fan-out creates nothing twice (INV-BOARD-10).
+            let ids = swarms_api
+                .create_items_in(conn, &principal, &swarm, &items)
+                .await
+                .map_err(problem)?;
+            if let Some(bind) = body["bind"].as_str() {
+                machines::bind_data(conn, &instance.id, bind, &json!(ids))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                machines::flag(conn, &instance.id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(json!({"items": ids}))
         }
         "settleBoard" => {
             let swarm = host_swarm(conn, instance).await?;

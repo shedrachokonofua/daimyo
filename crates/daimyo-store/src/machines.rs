@@ -1294,6 +1294,28 @@ pub struct BoardBrief {
     pub version: i64,
     /// Blockers.
     pub blocked_by: Vec<String>,
+    /// Key, unique in the swarm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Every group of `swarm`'s board and its items' statuses (not bounded by
+/// [`board_brief`]'s window: a barrier counts every item).
+pub async fn board_groups(
+    conn: &mut PgConnection,
+    swarm: &str,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
+        "SELECT item_group, array_agg(status ORDER BY created_at) FROM board_items \
+         WHERE swarm_id = $1 AND item_group IS NOT NULL GROUP BY item_group",
+    )
+    .bind(swarm)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// A swarm's board items, newest last (bounded).
@@ -1303,7 +1325,8 @@ pub async fn board_brief(
     limit: i64,
 ) -> Result<Vec<BoardBrief>> {
     let rows = sqlx::query(
-        "SELECT id, title, status, assignee, version, blocked_by, metadata->>'role' AS role \
+        "SELECT id, title, status, assignee, version, blocked_by, metadata->>'role' AS role, \
+                item_key, item_group \
          FROM board_items \
          WHERE swarm_id = $1 ORDER BY created_at LIMIT $2",
     )
@@ -1321,6 +1344,8 @@ pub async fn board_brief(
                 role: row.try_get("role")?,
                 version: row.try_get("version")?,
                 blocked_by: row.try_get("blocked_by")?,
+                key: row.try_get("item_key")?,
+                group: row.try_get("item_group")?,
             })
         })
         .collect()

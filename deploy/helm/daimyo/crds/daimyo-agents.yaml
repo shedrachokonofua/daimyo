@@ -2326,6 +2326,8 @@ spec:
                                 - required:
                                   - requestBoard
                                 - required:
+                                  - requestBoardMany
+                                - required:
                                   - acquireLease
                                 - required:
                                   - releaseLease
@@ -2493,6 +2495,34 @@ spec:
                                     required:
                                     - title
                                     type: object
+                                  requestBoardMany:
+                                    description: |-
+                                      Request a batch of keyed board items, a DAG, in one transaction
+                                      (INV-BOARD-10).
+                                    properties:
+                                      bind:
+                                        description: 'Name under `data` that receives `{key: item id}` for the batch.'
+                                        nullable: true
+                                        type: string
+                                      group:
+                                        description: |-
+                                          Group of items that name none: `board/group_settled` reaches the
+                                          swarm's machine once the group settles (INV-BOARD-11).
+                                        nullable: true
+                                        type: string
+                                      items:
+                                        description: |-
+                                          CEL for the list of items, e.g.
+                                          `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+                                        type: string
+                                      resultSchema:
+                                        description: JSON Schema every item's `done` result must satisfy.
+                                        nullable: true
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                    required:
+                                    - items
+                                    type: object
                                   retire:
                                     description: Retire a swarm member (#15).
                                     properties:
@@ -2656,6 +2686,8 @@ spec:
                                         - settleBoard
                                       - required:
                                         - requestBoard
+                                      - required:
+                                        - requestBoardMany
                                       - required:
                                         - acquireLease
                                       - required:
@@ -2823,6 +2855,34 @@ spec:
                                               type: string
                                           required:
                                           - title
+                                          type: object
+                                        requestBoardMany:
+                                          description: |-
+                                            Request a batch of keyed board items, a DAG, in one transaction
+                                            (INV-BOARD-10).
+                                          properties:
+                                            bind:
+                                              description: 'Name under `data` that receives `{key: item id}` for the batch.'
+                                              nullable: true
+                                              type: string
+                                            group:
+                                              description: |-
+                                                Group of items that name none: `board/group_settled` reaches the
+                                                swarm's machine once the group settles (INV-BOARD-11).
+                                              nullable: true
+                                              type: string
+                                            items:
+                                              description: |-
+                                                CEL for the list of items, e.g.
+                                                `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+                                              type: string
+                                            resultSchema:
+                                              description: JSON Schema every item's `done` result must satisfy.
+                                              nullable: true
+                                              type: object
+                                              x-kubernetes-preserve-unknown-fields: true
+                                          required:
+                                          - items
                                           type: object
                                         retire:
                                           description: Retire a swarm member (#15).

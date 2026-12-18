@@ -264,6 +264,14 @@ pub struct CreateSwarmItemRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub result_schema: Option<Value>,
+    /// Key, unique in the swarm (`[A-Za-z0-9_.:-]{1,128}`); a second
+    /// item with the same key is refused with 409.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Group: once every item of the group is `done`, or one fails or is
+    /// canceled, the swarm's machine hears `board/group_settled`.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// Request body of `PATCH /v1/swarms/{id}/items/{item_id}`.
@@ -567,6 +575,12 @@ pub struct SwarmItemDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub accepted_at: Option<DateTime<Utc>>,
+    /// Key, unique in the swarm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Group behind one barrier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// `POST /v1/orgs/{org}/projects/{project}/swarms`.
@@ -983,6 +997,8 @@ pub async fn create_item(
         metadata: body.metadata,
         input: body.input,
         result_schema: body.result_schema,
+        key: body.key,
+        group: body.group,
     };
     match state.swarms().create_item(&principal, &id, &req).await {
         Ok(item) => (StatusCode::CREATED, Json(item_doc(&item))).into_response(),
@@ -1511,6 +1527,8 @@ pub fn item_doc(view: &SwarmItemView) -> SwarmItemDoc {
         updated_at: view.updated_at,
         accepted_by: view.accepted_by.clone(),
         accepted_at: view.accepted_at,
+        key: view.key.clone(),
+        group: view.group.clone(),
     }
 }
 

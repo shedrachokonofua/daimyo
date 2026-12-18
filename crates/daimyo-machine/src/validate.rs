@@ -403,6 +403,25 @@ fn check_action(
                 );
             }
         }
+        Action::RequestBoardMany(a) => {
+            f.cel(&format!("{at}.requestBoardMany.items"), &a.items);
+            if let Some(g) = &a.group
+                && !daimyo_kernel::fanout::valid_key(g)
+            {
+                f.error(
+                    format!("{at}.requestBoardMany.group"),
+                    "must be 1-128 of A-Z a-z 0-9 _ . : -",
+                );
+            }
+            if let Some(schema) = &a.result_schema
+                && let Err(e) = jsonschema::validator_for(&schema.0)
+            {
+                f.error(
+                    format!("{at}.requestBoardMany.resultSchema"),
+                    format!("schema does not compile: {e}"),
+                );
+            }
+        }
         Action::AcquireLease(a) => {
             f.text(&format!("{at}.acquireLease.resource"), &a.resource);
             let mode = a.mode.as_deref().unwrap_or("exclusive");
