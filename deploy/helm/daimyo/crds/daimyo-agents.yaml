@@ -2607,7 +2607,7 @@ spec:
                               description: Model override for turns in this state.
                               nullable: true
                               type: string
-                            on:
+                            "on":
                               description: Ordered event handlers. The first whose matcher and guard pass wins.
                               items:
                                 description: An event handler.
