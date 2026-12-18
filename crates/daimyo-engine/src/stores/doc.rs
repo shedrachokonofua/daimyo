@@ -487,10 +487,10 @@ impl DataStores {
         .into_iter()
         .map(to_loro_op)
         .collect();
-        let (version, seq, bytes, value): (Vec<u8>, i64, i64, Value) = sqlx::query_as(
+        let (version, seq, bytes): (Vec<u8>, i64, i64) = sqlx::query_as(
             "UPDATE doc_crdt SET body = loro.patch(body, $4, $5, $6, $7, $8), seq = seq + 1, \
              updated_at = now() WHERE org_id = $1 AND store = $2 AND doc = $3 \
-             RETURNING loro.version(body), seq, length(body)::bigint, COALESCE(loro.to_jsonb(body)->'doc', '{}'::jsonb)",
+             RETURNING loro.version(body), seq, length(body)::bigint",
         )
         .bind(&row.org_id)
         .bind(&row.name)
@@ -530,7 +530,6 @@ impl DataStores {
                 op: "patch",
                 actor,
                 hop: 0,
-                data: Some(&value),
             },
             ulid::Ulid::generate().to_string(),
         )

@@ -131,6 +131,7 @@ All amounts are integer micro-USD (`i64`).
 | INV-AUTH-3 | S | A held grant is reused only for exactly the same access, at the store's current authority epoch, with more than a day of life left; anything else revokes it and issues anew. | `daimyo-kernel/src/grant.rs` `reusable` (via `cedar.rs` `reusable`); `cedar.rs` `ensure_grant` |
 | INV-AUTH-4 | S | An assertion lives at most 30 s (pg_cedar caps 60 s), is bound to a single-use transaction challenge, names the live `session_user` as broker and the principal's current `subject_epoch`. | `cedar.rs` `claims_for`, `bind_and_require` |
 | INV-AUTH-5 | S | Revoking an attachment or bumping a store's authority epoch retires every grant on it before the next call is decided, and no call authorized before the revocation commits after it. | `daimyo-store/src/data_stores.rs` `lock_authority` (shared per call, exclusive for detach / close / `close_scope`); `stores/mod.rs` detach / close; `machine_host/attach.rs` `close_host`; `cedar.rs` `revoke_store` |
+| INV-AUTH-6 | S | A store wake carries no data (`{store, collection, key, version, op}`); a machine sees a changed record only as the host reads it when the machine decides, under the machine's authority and its attachment's field filter at that moment (`event.payload.record`). | `daimyo-store/src/data_stores.rs` `Wake`, `notify_subscribers`; `daimyo-engine/src/machine_host/pump.rs` `resolve_wakes`; `stores/mod.rs` `machine_read` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
@@ -139,6 +140,7 @@ All amounts are integer micro-USD (`i64`).
 | INV-AUTH-3 | `grant.rs` `reuse_is_exact`, `a_write_grant_never_serves_a_read` | `grants` "no orphaned database grant" | `cedar.rs` `a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime` | — | — | `test` |
 | INV-AUTH-4 | — | — | `cedar.rs` `an_assertion_is_a_pinned_short_lived_es256_jws_bound_to_the_challenge` | `swarms.rs` (live) | — | `test` |
 | INV-AUTH-5 | — | `grants` "no write outlives its revocation", "no live grant without authority" (**D6**, **D7**) | `swarms.rs` `data_store_attachments_are_the_only_grant_and_disclose_only_named_fields`, `a_revocation_waits_for_the_calls_holding_the_store` | `swarms.rs` `closing_a_host_revokes_its_stores_database_grants` | — | `test` |
+| INV-AUTH-6 | — | — | `swarms.rs` `store_wakes_carry_no_data_and_guards_read_only_disclosed_fields` | — | — | `test` |
 
 ## Stores (`INV-STORE-*`)
 
@@ -202,6 +204,7 @@ failed on the old code.
 |---|---|---|---|
 | R1 | `requestBoard` put its input in `metadata.input` and `insert_item` never wrote the `input` column, so a workflow member's run started with `input: null`; API-created items lost it too. | items carry a structured `input` to the column the member dispatcher reads | `swarms.rs` `board_input_reaches_a_workflow_member_from_a_machine_and_the_api` |
 | R2 | `scaleOn: board` subtracted every member, busy ones included, from the queue: one builder busy on a long item stranded the next build. | kernel `pool::growth` counts only free members (INV-BOARD-6) | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` |
+| R3 | A store wake copied the whole record into each subscriber's inbox, past its attachment's field filter, and kept it after the attachment narrowed. | wakes name the record only; the host reads it at decision time, gated and filtered (INV-AUTH-6) | `swarms.rs` `store_wakes_carry_no_data_and_guards_read_only_disclosed_fields` |
 
 ## Assumptions
 

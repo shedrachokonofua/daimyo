@@ -4154,7 +4154,7 @@ async fn a_machine_writes_its_store_in_its_transition_and_subscribers_hear_it() 
                     ]
                 },
                 "listening": {
-                    "on": [{"event": {"kind": "store", "name": "tally"}, "when": "event.payload.id == 'r2'",
+                    "on": [{"event": {"kind": "store", "name": "tally"}, "when": "event.payload.key == 'r2'",
                             "to": "heard"}]
                 },
                 "heard": {"terminal": true},
@@ -4213,6 +4213,129 @@ async fn a_machine_writes_its_store_in_its_transition_and_subscribers_hear_it() 
         .await
         .expect_err("closed with its swarm");
     assert_eq!(closed.kind, ProblemKind::NotFound);
+}
+
+// Regression: a store wake copied the whole record into the subscriber's
+// inbox, past the field filter of the machine's attachment, and kept it
+// there even after the attachment narrowed. A wake now names the record
+// only; the host reads it when the machine decides, with the machine's
+// authority and field filter at that moment (#25).
+#[tokio::test]
+async fn store_wakes_carry_no_data_and_guards_read_only_disclosed_fields() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(&owner, &new_store(&h, "deals", "state", json!({})))
+        .await
+        .expect("store");
+    let attach = |fields: serde_json::Value| {
+        serde_json::from_value::<daimyo_engine::stores::AttachDataStore>(json!({
+            "workloadKind": "swarm", "workloadId": swarm.id.to_string(), "fields": fields
+        }))
+        .unwrap()
+    };
+    ds.attach(&owner, "deals", &attach(json!(["price"])))
+        .await
+        .expect("attach price only");
+    // A 0-LLM guard branches on a disclosed field through
+    // `event.payload.record`, the record as the machine may read it now.
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "watching",
+            "states": {
+                "watching": {"on": [
+                    {"event": {"kind": "store", "name": "deals"},
+                     "when": "event.payload.record != null && event.payload.record.data.price > 100",
+                     "assign": {"last": "event.payload.record"}, "to": "expensive"},
+                    {"event": {"kind": "store", "name": "deals"},
+                     "assign": {"last": "event.payload.record"}}
+                ]},
+                "expensive": {"on": [
+                    {"event": {"kind": "store", "name": "deals"},
+                     "assign": {"last": "event.payload.record"}}
+                ]}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach machine");
+    ds.subscribe(
+        &owner,
+        "deals",
+        &serde_json::from_value(json!({"swarm": swarm.id.to_string()})).unwrap(),
+    )
+    .await
+    .expect("subscribe");
+
+    let write = |data: serde_json::Value, expected: i64| {
+        let ds = &ds;
+        let owner = &owner;
+        async move {
+            let body = json!({"data": data, "expectedVersion": expected});
+            ds.write(owner, "deals", "d", "1", &state_write(body))
+                .await
+                .expect("write")
+        }
+    };
+    assert_eq!(
+        write(json!({"price": 10, "notes": "secret"}), 0)
+            .await
+            .notified,
+        1
+    );
+    let v = until_swarm(&h, &swarm.id, "the first wake decided", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("last").is_some())
+    })
+    .await;
+    let machine = v.machine.unwrap();
+    assert_eq!(machine.state, "watching");
+    assert_eq!(
+        machine.data["last"],
+        json!({"version": 1, "data": {"price": 10}}),
+        "the guard saw the disclosed field only"
+    );
+
+    // The inbox row names the record and carries no value.
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let wakes: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT payload FROM machine_inbox WHERE kind = 'store' ORDER BY seq")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        wakes,
+        vec![json!({"store": "deals", "collection": "d", "key": "1", "version": 1, "op": "put"})]
+    );
+
+    // The guard branches on the value.
+    write(json!({"price": 150, "notes": "secret"}), 1).await;
+    until_swarm(&h, &swarm.id, "expensive", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "expensive")
+    })
+    .await;
+
+    // Narrowed after the wake was queued: the decision reads under the new
+    // filter, so the price the wake would have carried is not disclosed.
+    write(json!({"price": 200, "notes": "secret"}), 2).await;
+    ds.attach(&owner, "deals", &attach(json!(["sku"])))
+        .await
+        .expect("narrow");
+    let v = until_swarm(&h, &swarm.id, "the narrowed wake decided", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data["last"]["version"] == json!(3))
+    })
+    .await;
+    assert_eq!(
+        v.machine.unwrap().data["last"],
+        json!({"version": 3, "data": {}})
+    );
 }
 
 #[tokio::test]
