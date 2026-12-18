@@ -297,6 +297,20 @@ pub(crate) async fn apply_effect(
                 None => {
                     // `role:<name>` waits unassigned for the pool to dispatch it.
                     let assignee = body["assignee"].as_str();
+                    // Dependencies go through the board's own checks: they
+                    // exist in this swarm, stay within the cap and form no
+                    // cycle (`create_item`).
+                    let blocked_by = body["blockedBy"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|id| {
+                            id.as_str()
+                                .ok_or("requestBoard.blockedBy holds a non-string")?
+                                .parse::<SwarmItemId>()
+                                .map_err(|e| format!("requestBoard.blockedBy: {e}"))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
                     let role = assignee.and_then(|a| a.strip_prefix("role:"));
                     let item = swarms_api
                         .create_item(
@@ -306,10 +320,10 @@ pub(crate) async fn apply_effect(
                                 title: text(&body["title"]),
                                 description: text(&body["input"]),
                                 assignee: assignee.filter(|_| role.is_none()).map(str::to_owned),
-                                blocked_by: Vec::new(),
+                                blocked_by,
                                 wake_on_unblock: None,
-                                metadata: Some(json!({"machineEffect": key, "role": role,
-                                                      "input": body["input"]})),
+                                metadata: Some(json!({"machineEffect": key, "role": role})),
+                                input: Some(body["input"].clone()),
                             },
                         )
                         .await
@@ -334,6 +348,19 @@ pub(crate) async fn apply_effect(
                 .ok_or("settleBoard without item")?
                 .parse()
                 .map_err(|e| format!("{e}"))?;
+            if body["outcome"].as_str() == Some("accepted") {
+                // Only the swarm's own machine rules on members' work; a
+                // member's machine accepting would be self-acceptance.
+                if instance.host_kind != HOST {
+                    return Err("only the swarm's machine accepts board items".to_owned());
+                }
+                let acceptor = format!("machine:{}", instance.id);
+                let view = swarms_api
+                    .accept_as(&principal, &swarm, &item, &acceptor)
+                    .await
+                    .map_err(problem)?;
+                return Ok(json!({"item": item.to_string(), "acceptedBy": view.accepted_by}));
+            }
             let current = swarms_api
                 .get_item(&principal, &swarm, &item)
                 .await
@@ -540,12 +567,16 @@ async fn reconcile_pools(
             size += 1;
             changed = true;
         }
-        // Board-by-role dispatch to idle members.
+        // Board-by-role dispatch to idle members. A member still booting
+        // (recruited on an earlier pass, its session not yet hot) holds no
+        // item, so it is idle here: it takes a queued item and counts as
+        // capacity, and a slow boot never triggers a second recruit.
         let mut idle: Vec<&str> = pool
             .iter()
             .map(|m| m.alias.as_str())
             .filter(|a| !busy.contains(a))
             .collect();
+        let capacity = idle.len();
         let queued: Vec<_> = board
             .iter()
             .filter(|i| {
@@ -576,13 +607,22 @@ async fn reconcile_pools(
                 Err(p) => return Err(p),
             }
         }
-        let waiting = queued.len().saturating_sub(pool.len());
-        // `scaleOn: board`: grow while items wait and room remains.
-        if spec.scale_on.as_deref() == Some("board") && waiting > 0 && size < spec.max() {
-            let alias = next_alias(role, &taken);
-            let key = format!("pool:{}:{alias}", instance.id);
-            recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
-            taken.insert(alias);
+        // Busy members are not capacity: one builder waiting on CI must not
+        // stop a second from being recruited (it did when this subtracted
+        // the whole pool). INV-BOARD-6.
+        let grow = if spec.scale_on.as_deref() == Some("board") {
+            daimyo_kernel::pool::growth(queued.len(), capacity, size, spec.max())
+        } else {
+            0
+        };
+        // `scaleOn: board`: grow by what waits, up to `max`.
+        if grow > 0 {
+            for _ in 0..grow {
+                let alias = next_alias(role, &taken);
+                let key = format!("pool:{}:{alias}", instance.id);
+                recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
+                taken.insert(alias);
+            }
             changed = true;
         } else if let Some(after) = spec.idle_retire {
             // Idle retirement past `min`, longest idle first.
@@ -748,12 +788,15 @@ impl Swarms {
     /// `PUT /v1/swarms/{id}/workflow-members/{alias}`: makes a workflow of
     /// the swarm's project a member (#12). Board items assigned to `alias`
     /// start runs of it, as `principal`; each run's end settles its item.
+    /// `on_parent_close` says what the swarm closing does to its running
+    /// runs (INV-BOARD-8).
     pub async fn add_workflow_member(
         &self,
         principal: &Principal,
         id: &SwarmId,
         alias: &str,
         workflow: &str,
+        on_parent_close: daimyo_types::crd::ClosePolicy,
     ) -> Result<daimyo_store::board_members::WorkflowMember, Problem> {
         super::validate_swarm_alias(alias).map_err(super::invalid)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
@@ -782,6 +825,14 @@ impl Swarms {
             alias,
             workflow,
             &serde_json::to_value(principal).unwrap_or_default(),
+            match on_parent_close {
+                daimyo_types::crd::ClosePolicy::Abandon => {
+                    daimyo_kernel::member::ClosePolicy::Abandon
+                }
+                daimyo_types::crd::ClosePolicy::Cancel => {
+                    daimyo_kernel::member::ClosePolicy::Cancel
+                }
+            },
         )
         .await
         .map_err(unavailable)?;

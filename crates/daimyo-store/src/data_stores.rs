@@ -438,15 +438,40 @@ pub async fn unsubscribe(
         == 1)
 }
 
-/// Delivers a store change to every active subscribed machine, in the
-/// writing transaction. The machine re-checks authoritative state in its
-/// own transition; the item carries the committed version.
+/// What a subscribed machine is woken with: which record changed, never
+/// its value (#25). The host reads the record when the machine decides,
+/// under the machine's authority and field filter at that moment.
+#[derive(Clone, Copy, Debug)]
+pub struct Wake<'a> {
+    /// Store.
+    pub store: &'a str,
+    /// Collection (StateStore) or document (DocStore).
+    pub collection: &'a str,
+    /// Key (`*` for a whole CRDT document).
+    pub key: &'a str,
+    /// The committed version or document sequence.
+    pub version: i64,
+    /// Operation.
+    pub op: &'a str,
+    /// Causal hop.
+    pub hop: i32,
+}
+
+impl Wake<'_> {
+    /// The inbox payload: `{store, collection, key, version, op}`.
+    pub fn payload(&self) -> Value {
+        json!({"store": self.store, "collection": self.collection, "key": self.key,
+               "version": self.version, "op": self.op})
+    }
+}
+
+/// Wakes every active subscribed machine, in the writing transaction. The
+/// machine re-checks authoritative state when it decides; the wake names
+/// the committed version and carries no data.
 pub async fn notify_subscribers(
     conn: &mut PgConnection,
     org: &str,
-    store: &str,
-    collection: &str,
-    change: &Value,
+    wake: &Wake<'_>,
     event_id: &str,
 ) -> Result<usize> {
     let instances: Vec<String> = sqlx::query_scalar(
@@ -455,8 +480,8 @@ pub async fn notify_subscribers(
          WHERE s.org_id = $1 AND s.store = $2 AND s.collection IN ('*', $3)",
     )
     .bind(org)
-    .bind(store)
-    .bind(collection)
+    .bind(wake.store)
+    .bind(wake.collection)
     .fetch_all(&mut *conn)
     .await?;
     for instance in &instances {
@@ -467,12 +492,12 @@ pub async fn notify_subscribers(
             &NewItem {
                 id: ulid::Ulid::generate().to_string(),
                 kind: "store".to_owned(),
-                name: Some(store.to_owned()),
-                payload: change.clone(),
+                name: Some(wake.store.to_owned()),
+                payload: wake.payload(),
                 author_kind: "engine".to_owned(),
                 trust: "private".to_owned(),
-                sender: Some(format!("store:{store}")),
-                hop: change.get("hop").and_then(Value::as_i64).unwrap_or(0) as i32,
+                sender: Some(format!("store:{}", wake.store)),
+                hop: wake.hop,
                 dedupe_key: Some(format!("store:{event_id}")),
             },
         )
@@ -1074,7 +1099,6 @@ pub async fn write(
             op: w.op.name(),
             actor: w.actor,
             hop: w.hop,
-            data: data.as_ref(),
         },
         event_id,
     )
@@ -1164,13 +1188,12 @@ pub struct Change<'a> {
     pub actor: &'a str,
     /// Causal hop.
     pub hop: i32,
-    /// The new value, for subscribed machines only (never the outbox).
-    pub data: Option<&'a Value>,
 }
 
 /// Records a committed change in the writing transaction: an outbox event
-/// without the document (agent-state contract) and an inbox item for each
-/// subscribed machine (#25). Returns the event id and machines notified.
+/// without the document (agent-state contract) and a wake for each
+/// subscribed machine (#25), which carries no document either. Returns the
+/// event id and machines notified.
 pub async fn emit_change(
     conn: &mut PgConnection,
     c: &Change<'_>,
@@ -1199,10 +1222,15 @@ pub async fn emit_change(
         &serde_json::to_value(event).map_err(|e| WriteError::Invalid(e.to_string()))?,
     )
     .await?;
-    let mut inbox_change = change;
-    inbox_change["data"] = c.data.cloned().unwrap_or(Value::Null);
-    let notified =
-        notify_subscribers(conn, c.org, c.store, c.collection, &inbox_change, &event_id).await?;
+    let wake = Wake {
+        store: c.store,
+        collection: c.collection,
+        key: c.id,
+        version: c.version,
+        op: c.op,
+        hop: c.hop,
+    };
+    let notified = notify_subscribers(conn, c.org, &wake, &event_id).await?;
     Ok((event_id, notified))
 }
 
@@ -1388,7 +1416,6 @@ pub async fn expire(conn: &mut PgConnection, limit: i64) -> Result<usize> {
                 op: "expire",
                 actor: "system:expiry",
                 hop: 0,
-                data: None,
             },
             ulid::Ulid::generate().to_string(),
         )

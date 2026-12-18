@@ -75,6 +75,10 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-3 | S+L | An `in_progress` item whose lease expires returns to `open` with `attempts + 1` while attempts remain, else fails; a live holder's lease is renewed before it lapses. | `daimyo-kernel/src/board.rs` `retryable`, `next`; `daimyo-store/src/board.rs` `settle`, `sweep` |
 | INV-BOARD-4 | S+L | Cancelling an `in_progress` item is cooperative: `cancel_requested`, then `canceled` when the cancel turn ends; an item not in progress is `canceled` at once. | `daimyo-kernel/src/board.rs` `next`; `daimyo-store/src/board.rs` `cancel_with_mode`, `end_turn` |
 | INV-BOARD-5 | S | Task states follow exactly the §8.1 edges; terminal states (`succeeded`, `needs_review`, `failed`, `canceled`, `timed_out`, `lost`, `rejected`) have no outgoing edge. | `daimyo-kernel/src/task.rs` `next` (via `daimyo-engine/src/machine.rs` `next_state`); `daimyo-store/src/tasks.rs` `transition` (CAS on `from`) |
+| INV-BOARD-6 | S+L | A `scaleOn: board` pool recruits exactly the role items that no free (idle or booting) member takes, up to `max`; busy members are not capacity, and a later pass over the same queue recruits nothing. | `daimyo-kernel/src/pool.rs` `growth`; `daimyo-engine/src/swarm/machine.rs` `reconcile_pools` |
+| INV-BOARD-7 | S | An item a machine requests passes the same board checks as any create: its `blockedBy` ids exist in the swarm, number at most 32 and form no cycle, or nothing is created; it opens only when every blocker is `done`. | `daimyo-machine/src/eval.rs` (`requestBoard.blockedBy`); `daimyo-engine/src/swarm/machine.rs` `requestBoard` → `swarm/mod.rs` `create_item`, `validate_blockers` |
+| INV-BOARD-8 | S+L | Workflow member runs follow ownership: an explicit item cancel cancels the item's run whatever the policy; a swarm closing cancels a member's active runs only when it declared `onParentClose: cancel` (`abandon`, the default, lets them finish and settle their items); a swarm no longer open starts no run. | `daimyo-kernel/src/member.rs` `starts_run`, `cancels_run`; `daimyo-store/src/board_members.rs` `dispatchable`, `canceled_runs`; `daimyo-workflow/src/board_members.rs` `dispatch_once` |
+| INV-BOARD-9 | S | Acceptance is a ruling on finished work by someone other than the worker: only a `done` item is accepted, never by its assignee or its completion's author, once. Memory upkeep learns from a swarm member's turn only through an item accepted after it began. Acceptors: the owner or a reviewer member (`POST …/items/{id}/accept`), the swarm's machine (`settleBoard` outcome `accepted`), a workflow (`board.accept`, e.g. after an approval). | `daimyo-kernel/src/board.rs` `acceptable`; `daimyo-store/src/board.rs` `accept` and the `board_acceptance` trigger; `daimyo-engine/src/swarm/mod.rs` `accept_in`; `daimyo-store/src/memory.rs` `dream_eligible` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
@@ -83,6 +87,10 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-3 | `settlement.rs` `engine_settlements_follow_the_rules` | `board` "attempts stay below the cap", "an expired lease is retried" | `swarms.rs` `board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal` | — | — | `test` |
 | INV-BOARD-4 | `settlement.rs` `engine_settlements_follow_the_rules` | `board` "quiescence leaves no pending cancel", "a cooperative cancel completes" | `swarms.rs` `cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end` | — | — | `test` |
 | INV-BOARD-5 | `settlement.rs` `task_runs_follow_the_diagram` | — | `daimyo-engine` task-machine proptests | — | — | `test` |
+| INV-BOARD-6 | `pool.rs` `growth_fills_the_queue_within_max`, `a_second_pass_recruits_nothing`, `busy_members_never_block_growth` | — | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` | — | — | `test` |
+| INV-BOARD-7 | — | — | `swarms.rs` `request_board_lays_out_a_dag_through_the_board_checks`, `swarm_items_cas_cycles_unblock_and_spend_tail_safety` | — | — | `test` |
+| INV-BOARD-8 | `member.rs` `a_closed_swarm_starts_nothing`, `cancels_follow_ownership` | `members` "a closed swarm starts no run", "a close never cancels an abandoned run", "no cancel member's run outlives its swarm", "an explicit cancel reaches the run" | `daimyo-workflow` `engine.rs` `a_closing_swarm_cancels_or_abandons_member_runs_by_policy_and_starts_none` | — | — | `test` |
+| INV-BOARD-9 | `accept.rs` `acceptance_is_a_ruling_by_another` | — | `swarms.rs` `reviewers_and_the_swarm_machine_accept_work_the_worker_cannot`, `only_write_mounts_with_upkeep_and_opted_in_verified_swarm_turns_feed_dreams`; `daimyo-workflow` `engine.rs` `a_workflow_accepts_board_work_after_an_approval` | — | — | `test` |
 
 ## Capabilities (`INV-CAPS-*`)
 
@@ -129,6 +137,7 @@ All amounts are integer micro-USD (`i64`).
 | INV-AUTH-3 | S | A held grant is reused only for exactly the same access, at the store's current authority epoch, with more than a day of life left; anything else revokes it and issues anew. | `daimyo-kernel/src/grant.rs` `reusable` (via `cedar.rs` `reusable`); `cedar.rs` `ensure_grant` |
 | INV-AUTH-4 | S | An assertion lives at most 30 s (pg_cedar caps 60 s), is bound to a single-use transaction challenge, names the live `session_user` as broker and the principal's current `subject_epoch`. | `cedar.rs` `claims_for`, `bind_and_require` |
 | INV-AUTH-5 | S | Revoking an attachment or bumping a store's authority epoch retires every grant on it before the next call is decided, and no call authorized before the revocation commits after it. | `daimyo-store/src/data_stores.rs` `lock_authority` (shared per call, exclusive for detach / close / `close_scope`); `stores/mod.rs` detach / close; `machine_host/attach.rs` `close_host`; `cedar.rs` `revoke_store` |
+| INV-AUTH-6 | S | A store wake carries no data (`{store, collection, key, version, op}`); a machine sees a changed record only as the host reads it when the machine decides, under the machine's authority and its attachment's field filter at that moment (`event.payload.record`). | `daimyo-store/src/data_stores.rs` `Wake`, `notify_subscribers`; `daimyo-engine/src/machine_host/pump.rs` `resolve_wakes`; `stores/mod.rs` `machine_read` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
@@ -137,6 +146,7 @@ All amounts are integer micro-USD (`i64`).
 | INV-AUTH-3 | `grant.rs` `reuse_is_exact`, `a_write_grant_never_serves_a_read` | `grants` "no orphaned database grant" | `cedar.rs` `a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime` | — | — | `test` |
 | INV-AUTH-4 | — | — | `cedar.rs` `an_assertion_is_a_pinned_short_lived_es256_jws_bound_to_the_challenge` | `swarms.rs` (live) | — | `test` |
 | INV-AUTH-5 | — | `grants` "no write outlives its revocation", "no live grant without authority" (**D6**, **D7**) | `swarms.rs` `data_store_attachments_are_the_only_grant_and_disclose_only_named_fields`, `a_revocation_waits_for_the_calls_holding_the_store` | `swarms.rs` `closing_a_host_revokes_its_stores_database_grants` | — | `test` |
+| INV-AUTH-6 | — | — | `swarms.rs` `store_wakes_carry_no_data_and_guards_read_only_disclosed_fields` | — | — | `test` |
 
 ## Stores (`INV-STORE-*`)
 
@@ -190,6 +200,20 @@ regression test that failed on the old code.
 | D6 | `grants` | A call read its authority unlocked: a detach or close could commit between its check and its write, and the call then issued a fresh database grant under revoked authority. | a per-store authority lock, shared for calls and exclusive for revocations | `swarms.rs` `a_revocation_waits_for_the_calls_holding_the_store` |
 | D7 | `grants` | Closing a swarm or session (`close_scope`) bumped its stores' epoch but never revoked their pg_cedar grants, which stayed live in the database. | `close_host` revokes the closed stores' grants; `close_scope` drops their attachments | `swarms.rs` `closing_a_host_revokes_its_stores_database_grants` (PG-19 live) |
 
+### Defects found by review
+
+Reported by an external review of the swarm runtime (December 2026), each
+confirmed against the code, fixed and pinned by a regression test that
+failed on the old code.
+
+| # | Defect | Fix | Regression test |
+|---|---|---|---|
+| R1 | `requestBoard` put its input in `metadata.input` and `insert_item` never wrote the `input` column, so a workflow member's run started with `input: null`; API-created items lost it too. | items carry a structured `input` to the column the member dispatcher reads | `swarms.rs` `board_input_reaches_a_workflow_member_from_a_machine_and_the_api` |
+| R2 | `scaleOn: board` subtracted every member, busy ones included, from the queue: one builder busy on a long item stranded the next build. | kernel `pool::growth` counts only free members (INV-BOARD-6) | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` |
+| R3 | A store wake copied the whole record into each subscriber's inbox, past its attachment's field filter, and kept it after the attachment narrowed. | wakes name the record only; the host reads it at decision time, gated and filtered (INV-AUTH-6) | `swarms.rs` `store_wakes_carry_no_data_and_guards_read_only_disclosed_fields` |
+| R4 | The workflow member dispatcher never looked at the swarm: it started runs for items of a closed swarm, and a member could not tie its runs to the swarm's lifetime (a close never cancelled them). Found modelling the close path. | `onParentClose` on workflow members; dispatch and cancel decided by kernel `member::starts_run` / `cancels_run` (INV-BOARD-8) | `engine.rs` (`daimyo-workflow`) `a_closing_swarm_cancels_or_abandons_member_runs_by_policy_and_starts_none`; model `members-head` |
+| R5 | Swarm memory upkeep learned from any turn whose member settled its own item `done`, so a draft the owner later rejected was dreamed into memory. | upkeep keys on acceptance by someone other than the worker (INV-BOARD-9), reachable autonomously through a reviewer member, the swarm's machine or a workflow approval | `swarms.rs` `only_write_mounts_with_upkeep_and_opted_in_verified_swarm_turns_feed_dreams` |
+
 ## Assumptions
 
 Proofs and model checks hold under these assumptions; a deployment that
@@ -228,6 +252,7 @@ per counterexample.
 | `board` | one item, two members, two attempts, lease expiry, cooperative cancel, CAS against stale reads, the `board_settle` trigger | 494,801 | 3,315,432 | 27 | — (no defect) |
 | `budget` | parent `p` (10) over leaves `a` (8) and `b` (6), asks of 5, cost readings {0, 3, 7}, a provider reading of 9 | 8,178 | 36,738 | 14 | — (no defect) |
 | `grants` | one store, one attached recipient, a read and a write call, one detach, one close (direct or by host scope) | 43 | 81 | 9 | 160 states; fails "no write outlives its revocation", "no live grant without authority" |
+| `members` | one `abandon` member with two items, one `cancel` member with one item, owner cancels while open, one close, runs that finish or are cancelled | 735 | 1,758 | 11 | 904 states; fails "a closed swarm starts no run", "no cancel member's run outlives its swarm" |
 
 Proptest suites run 256 cases per property by default, 2,048 in
 `verify:kernel` and 100,000 in the nightly `verify:kernel:deep`.

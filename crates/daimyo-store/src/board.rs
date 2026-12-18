@@ -165,3 +165,58 @@ pub async fn sweep(c: &mut PgConnection) -> Result<()> {
 pub async fn steers(c: &mut PgConnection) -> Result<Vec<(String, String, String, String, String)>> {
     Ok(sqlx::query_as("UPDATE board_items b SET steer_pending=false FROM swarms s WHERE b.steer_pending AND b.assignee IS NOT NULL AND b.swarm_id=s.id RETURNING b.id,b.swarm_id,b.assignee,s.owner,b.org_id").fetch_all(c).await?)
 }
+
+/// The result of [`accept`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Acceptance {
+    /// Accepted now.
+    Accepted,
+    /// Already accepted, by this acceptor.
+    Already(String),
+    /// Not acceptable (`board::acceptable`): not `done`, or the acceptor did
+    /// the work.
+    Refused,
+}
+
+/// Accepts item `id` of `swarm` as `acceptor` (INV-BOARD-9), under the row
+/// lock. `None` when the swarm has no such item.
+pub async fn accept(
+    c: &mut PgConnection,
+    swarm: &str,
+    id: &str,
+    acceptor: &str,
+) -> Result<Option<Acceptance>> {
+    let Some(row) = sqlx::query(
+        "SELECT status, assignee, completion->>'author' AS author, accepted_by FROM board_items \
+         WHERE swarm_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(swarm)
+    .bind(id)
+    .fetch_optional(&mut *c)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if let Some(by) = row.try_get::<Option<String>, _>("accepted_by")? {
+        return Ok(Some(Acceptance::Already(by)));
+    }
+    let status: String = row.try_get("status")?;
+    let assignee: Option<String> = row.try_get("assignee")?;
+    let author: Option<String> = row.try_get("author")?;
+    let status = daimyo_kernel::board::Status::parse(&status);
+    if !status.is_some_and(|s| {
+        daimyo_kernel::board::acceptable(s, assignee.as_deref(), author.as_deref(), acceptor)
+    }) {
+        return Ok(Some(Acceptance::Refused));
+    }
+    sqlx::query(
+        "UPDATE board_items SET accepted_by = $3, accepted_at = now(), version = version + 1, \
+         updated_at = now() WHERE swarm_id = $1 AND id = $2",
+    )
+    .bind(swarm)
+    .bind(id)
+    .bind(acceptor)
+    .execute(c)
+    .await?;
+    Ok(Some(Acceptance::Accepted))
+}

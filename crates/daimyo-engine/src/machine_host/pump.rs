@@ -64,6 +64,31 @@ pub(crate) fn to_item(row: &machines::InboxRow) -> Option<InboxItem> {
     })
 }
 
+/// Resolves each store wake to the record it names (#25): read now, in the
+/// deciding transaction, under the machine's authority and its attachment's
+/// field filter, and set as `event.payload.record` (`{version, data}`, or
+/// `null` when the machine may no longer read it or the record is gone).
+/// The inbox row itself never carries the value.
+pub(crate) async fn resolve_wakes(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    items: &mut [InboxItem],
+) -> Result<(), Problem> {
+    for item in items.iter_mut().filter(|i| i.kind == EventKind::Store) {
+        let named = |field: &str| item.payload[field].as_str().map(str::to_owned);
+        let (Some(store), Some(collection), Some(key)) =
+            (named("store"), named("collection"), named("key"))
+        else {
+            continue;
+        };
+        let record =
+            crate::stores::machine_read(deps, conn, instance, &store, &collection, &key).await?;
+        item.payload["record"] = record.unwrap_or(Value::Null);
+    }
+    Ok(())
+}
+
 pub(super) async fn pump_locked(
     deps: &EngineDeps,
     conn: &mut PgConnection,
@@ -82,7 +107,8 @@ pub(super) async fn pump_locked(
         .await
         .map_err(unavailable)?;
     let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PENDING_LIMIT;
-    let items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
+    let mut items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
+    resolve_wakes(deps, conn, &instance, &mut items).await?;
     let host = HostContext {
         now: Utc::now(),
         ceiling,

@@ -223,6 +223,10 @@ fn authenticated_routes(
             get(swarms::get_item).patch(swarms::patch_item),
         )
         .route(
+            "/v1/swarms/{id}/items/{item_id}/accept",
+            post(swarms::accept_item),
+        )
+        .route(
             "/v1/swarms/{id}/events",
             get(move |state, principal, id, headers, query| async move {
                 swarms::swarm_events_with_ping(

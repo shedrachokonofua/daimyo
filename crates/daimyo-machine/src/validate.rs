@@ -376,10 +376,10 @@ fn check_action(
         }
         Action::SettleBoard(a) => {
             f.cel(&format!("{at}.settleBoard.item"), &a.item);
-            if a.outcome != "done" && a.outcome != "failed" {
+            if !["done", "failed", "accepted"].contains(&a.outcome.as_str()) {
                 f.error(
                     format!("{at}.settleBoard.outcome"),
-                    "must be done or failed",
+                    "must be done, failed or accepted",
                 );
             }
             if let Some(r) = &a.result {
@@ -390,6 +390,9 @@ fn check_action(
             f.text(&format!("{at}.requestBoard.title"), &a.title);
             if let Some(i) = &a.input {
                 f.cel(&format!("{at}.requestBoard.input"), i);
+            }
+            if let Some(b) = &a.blocked_by {
+                f.cel(&format!("{at}.requestBoard.blockedBy"), b);
             }
         }
         Action::AcquireLease(a) => {

@@ -6,6 +6,8 @@
 //! its run ends, in the run's own transaction.
 
 use chrono::{DateTime, Utc};
+use daimyo_kernel::board::Status;
+use daimyo_kernel::member::{self, ClosePolicy};
 use serde_json::Value;
 use sqlx::{PgConnection, Row};
 
@@ -21,6 +23,9 @@ pub struct WorkflowMember {
     pub alias: String,
     /// The workflow it runs.
     pub workflow: String,
+    /// What the swarm closing does to its running runs: `abandon` or
+    /// `cancel`.
+    pub on_parent_close: String,
     /// Added.
     pub created_at: DateTime<Utc>,
     /// Its active runs.
@@ -28,6 +33,7 @@ pub struct WorkflowMember {
 }
 
 /// Adds a workflow member; `false` when the alias is taken.
+#[allow(clippy::too_many_arguments)]
 pub async fn add(
     conn: &mut PgConnection,
     swarm: &str,
@@ -36,6 +42,7 @@ pub async fn add(
     alias: &str,
     workflow: &str,
     principal: &Value,
+    on_parent_close: ClosePolicy,
 ) -> Result<bool> {
     let taken: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM sessions WHERE swarm_id = $1 AND swarm_alias = $2 \
@@ -49,8 +56,8 @@ pub async fn add(
         return Ok(false);
     }
     let inserted = sqlx::query(
-        "INSERT INTO swarm_workflow_members (swarm_id, org_id, project, alias, workflow, principal) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+        "INSERT INTO swarm_workflow_members (swarm_id, org_id, project, alias, workflow, principal, \
+         on_parent_close) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
     )
     .bind(swarm)
     .bind(org)
@@ -58,6 +65,7 @@ pub async fn add(
     .bind(alias)
     .bind(workflow)
     .bind(principal)
+    .bind(on_parent_close.as_str())
     .execute(conn)
     .await?;
     Ok(inserted.rows_affected() == 1)
@@ -89,7 +97,7 @@ pub async fn remove(conn: &mut PgConnection, swarm: &str, alias: &str) -> Result
 /// A swarm's workflow members.
 pub async fn list(conn: &mut PgConnection, swarm: &str) -> Result<Vec<WorkflowMember>> {
     let rows = sqlx::query(
-        "SELECT m.swarm_id, m.alias, m.workflow, m.created_at, \
+        "SELECT m.swarm_id, m.alias, m.workflow, m.on_parent_close, m.created_at, \
          (SELECT count(*) FROM board_items b JOIN workflow_runs r ON r.id = b.member_run_id \
           WHERE b.swarm_id = m.swarm_id AND b.assignee = m.alias \
           AND r.state IN ('pending', 'running')) AS active_runs \
@@ -104,6 +112,7 @@ pub async fn list(conn: &mut PgConnection, swarm: &str) -> Result<Vec<WorkflowMe
                 swarm_id: row.try_get("swarm_id")?,
                 alias: row.try_get("alias")?,
                 workflow: row.try_get("workflow")?,
+                on_parent_close: row.try_get("on_parent_close")?,
                 created_at: row.try_get("created_at")?,
                 active_runs: row.try_get("active_runs")?,
             })
@@ -147,35 +156,47 @@ pub struct Dispatch {
     pub principal: Value,
 }
 
-/// Open items assigned to workflow members and not yet dispatched,
+/// Open items assigned to workflow members and not yet dispatched, in
+/// open swarms (`member::starts_run`: a closed swarm starts no run),
 /// locked for this transaction.
 pub async fn dispatchable(conn: &mut PgConnection, limit: i64) -> Result<Vec<Dispatch>> {
     let rows = sqlx::query(
         "SELECT b.id, b.org_id, m.project, b.swarm_id, m.alias, m.workflow, b.title, b.input, \
-         b.version, m.principal FROM board_items b \
+         b.version, m.principal, b.status, s.state AS swarm_state FROM board_items b \
          JOIN swarm_workflow_members m ON m.swarm_id = b.swarm_id AND m.alias = b.assignee \
+         JOIN swarms s ON s.id = b.swarm_id \
          WHERE b.status = 'open' AND b.member_run_id IS NULL AND b.completion IS NULL \
+         AND s.state = 'open' \
          ORDER BY b.created_at LIMIT $1 FOR UPDATE OF b SKIP LOCKED",
     )
     .bind(limit)
     .fetch_all(conn)
     .await?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(Dispatch {
-                item_id: row.try_get("id")?,
-                org_id: row.try_get("org_id")?,
-                project: row.try_get("project")?,
-                swarm_id: row.try_get("swarm_id")?,
-                alias: row.try_get("alias")?,
-                workflow: row.try_get("workflow")?,
-                title: row.try_get("title")?,
-                input: row.try_get("input")?,
-                version: row.try_get("version")?,
-                principal: row.try_get("principal")?,
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let status: String = row.try_get("status")?;
+        let swarm_state: String = row.try_get("swarm_state")?;
+        if !member::starts_run(
+            Status::parse(&status).unwrap_or(Status::Blocked),
+            false,
+            swarm_state == "open",
+        ) {
+            continue;
+        }
+        out.push(Dispatch {
+            item_id: row.try_get("id")?,
+            org_id: row.try_get("org_id")?,
+            project: row.try_get("project")?,
+            swarm_id: row.try_get("swarm_id")?,
+            alias: row.try_get("alias")?,
+            workflow: row.try_get("workflow")?,
+            title: row.try_get("title")?,
+            input: row.try_get("input")?,
+            version: row.try_get("version")?,
+            principal: row.try_get("principal")?,
+        });
+    }
+    Ok(out)
 }
 
 /// Binds a dispatched item to its run: in progress with no lease (the run
@@ -207,20 +228,44 @@ pub async fn refuse(conn: &mut PgConnection, item: &str, detail: &str) -> Result
     Ok(())
 }
 
-/// Runs whose item was canceled while the run is still active, with the
-/// principal to cancel them as.
+/// Active member runs the dispatcher cancels (`member::cancels_run`):
+/// those whose item was cancelled, whatever the member's policy, and those
+/// of a swarm no longer open whose member declared `onParentClose: cancel`.
+/// Returns `(run, item, principal)`.
 pub async fn canceled_runs(
     conn: &mut PgConnection,
     limit: i64,
 ) -> Result<Vec<(String, String, Value)>> {
-    Ok(sqlx::query_as(
-        "SELECT r.id, b.id, m.principal FROM board_items b \
+    let rows = sqlx::query(
+        "SELECT r.id AS run, b.id AS item, m.principal, b.status, s.state AS swarm_state, \
+         m.on_parent_close FROM board_items b \
          JOIN workflow_runs r ON r.id = b.member_run_id \
          JOIN swarm_workflow_members m ON m.swarm_id = b.swarm_id AND m.alias = b.assignee \
-         WHERE b.status IN ('cancel_requested', 'canceled') \
-         AND r.state IN ('pending', 'running') ORDER BY b.updated_at LIMIT $1",
+         JOIN swarms s ON s.id = b.swarm_id \
+         WHERE r.state IN ('pending', 'running') \
+         AND (b.status IN ('cancel_requested', 'canceled') \
+              OR (s.state <> 'open' AND m.on_parent_close = 'cancel')) \
+         ORDER BY b.updated_at LIMIT $1",
     )
     .bind(limit)
     .fetch_all(conn)
-    .await?)
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let status: String = row.try_get("status")?;
+        let swarm_state: String = row.try_get("swarm_state")?;
+        let policy: String = row.try_get("on_parent_close")?;
+        if member::cancels_run(
+            Status::parse(&status).unwrap_or(Status::Open),
+            swarm_state == "open",
+            ClosePolicy::parse(&policy).unwrap_or_default(),
+        ) {
+            out.push((
+                row.try_get("run")?,
+                row.try_get("item")?,
+                row.try_get("principal")?,
+            ));
+        }
+    }
+    Ok(out)
 }

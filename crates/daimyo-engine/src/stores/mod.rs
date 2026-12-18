@@ -1399,6 +1399,101 @@ fn decode_cursor(cursor: &str) -> Result<Value, Problem> {
     serde_json::from_slice(&bytes).map_err(|_| invalid("invalid cursor"))
 }
 
+/// The authority a machine holds over `store`: that of the principal that
+/// started it, with the attachments of its host and the stores scoped to
+/// its host. Returns the principal, the active store, the authorization
+/// context and the top-level fields the host's attachment discloses.
+async fn machine_authority(
+    conn: &mut PgConnection,
+    instance: &daimyo_store::machines::InstanceRow,
+    store: &str,
+) -> Result<(Principal, StoreRow, AuthzContext, Option<Vec<String>>), Problem> {
+    let principal: Principal =
+        serde_json::from_value(instance.principal.clone()).map_err(unavailable)?;
+    let row = rows::get(conn, &instance.org_id, store)
+        .await
+        .map_err(unavailable)?
+        .filter(|s| s.state == "active")
+        .ok_or_else(|| not_found(&format!("data store {store}")))?;
+    let mut context = crate::admission::caller_context(conn, &principal).await;
+    let mut fields = None;
+    for a in rows::grants(
+        conn,
+        &instance.org_id,
+        &instance.host_kind,
+        &instance.host_id,
+    )
+    .await
+    .map_err(unavailable)?
+    {
+        if a.store == store {
+            fields = a.fields.clone();
+        }
+        if a.access == "write" {
+            context.stores_write.push(a.store.clone());
+        }
+        context.stores.push(a.store);
+    }
+    // A swarm's machine holds its swarm-scoped stores; a session's machine,
+    // the stores scoped to its session.
+    if row.scope_kind == instance.host_kind && row.scope_id == instance.host_id {
+        context.stores_write.push(row.name.clone());
+        context.stores.push(row.name.clone());
+    }
+    Ok((principal, row, context, fields))
+}
+
+/// Reads the record a store wake names, for the machine it wakes (#25).
+///
+/// A wake carries no data (`{store, collection, key, version, op}`): the
+/// host re-checks authoritative state when the machine decides, with the
+/// machine's authority at that moment and its attachment's field filter.
+/// An attachment narrowed or revoked after the wake was queued therefore
+/// discloses nothing it no longer allows. Returns `{version, data}`, or
+/// `None` when the machine may not read the store or the record is gone.
+pub(crate) async fn machine_read(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    instance: &daimyo_store::machines::InstanceRow,
+    store: &str,
+    collection: &str,
+    key: &str,
+) -> Result<Option<Value>, Problem> {
+    let (principal, row, context, fields) = match machine_authority(conn, instance, store).await {
+        Ok(authority) => authority,
+        Err(p) if p.kind == ProblemKind::NotFound => return Ok(None),
+        Err(p) => return Err(p),
+    };
+    if row.kind == "doc" {
+        return Ok(None);
+    }
+    match authorize(
+        deps,
+        &principal,
+        Action::StateRead,
+        resource_of(&row)?,
+        &context,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(p) if matches!(p.kind, ProblemKind::PolicyDenied | ProblemKind::NotFound) => {
+            return Ok(None);
+        }
+        Err(p) => return Err(p),
+    }
+    let record = rows::record(conn, &row.org_id, store, collection, key)
+        .await
+        .map_err(unavailable)?
+        .filter(|r| r.is_live(Utc::now()));
+    Ok(record.map(|r| {
+        json!({
+            "version": r.version,
+            "data": rows::disclose(r.data.as_ref().unwrap_or(&Value::Null), fields.as_deref()),
+        })
+    }))
+}
+
 /// Applies a machine's `storeWrite` in the machine's commit transaction
 /// (#26), with the authority of the principal that started the machine and
 /// the attachments of its host session. A refusal is returned, never a
@@ -1416,40 +1511,7 @@ pub(crate) async fn machine_write(
     fence: Option<&str>,
     request: &str,
 ) -> Result<Committed, Problem> {
-    let principal: Principal =
-        serde_json::from_value(instance.principal.clone()).map_err(unavailable)?;
-    let row = rows::get(conn, &instance.org_id, store)
-        .await
-        .map_err(unavailable)?
-        .filter(|s| s.state == "active")
-        .ok_or_else(|| not_found(&format!("data store {store}")))?;
-    let mut context = crate::admission::caller_context(conn, &principal).await;
-    let mut fields = None;
-    {
-        for a in rows::grants(
-            conn,
-            &instance.org_id,
-            &instance.host_kind,
-            &instance.host_id,
-        )
-        .await
-        .map_err(unavailable)?
-        {
-            if a.store == store {
-                fields = a.fields.clone();
-            }
-            if a.access == "write" {
-                context.stores_write.push(a.store.clone());
-            }
-            context.stores.push(a.store);
-        }
-    }
-    // A swarm's machine holds its swarm-scoped stores; a session's machine,
-    // the stores scoped to its session.
-    if row.scope_kind == instance.host_kind && row.scope_id == instance.host_id {
-        context.stores_write.push(row.name.clone());
-        context.stores.push(row.name.clone());
-    }
+    let (principal, row, context, fields) = machine_authority(conn, instance, store).await?;
     if row.kind == "doc" {
         // A DocStore changes through patch ops (pg_loro CRDT or keyed
         // stale-read checks); a raw record write would bypass both.

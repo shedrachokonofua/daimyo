@@ -24,6 +24,9 @@ pub const OWNER_ALIAS: &str = "owner";
 /// message, or work item (8 KiB).
 pub const MAX_SWARM_METADATA_BYTES: usize = 8 * 1024;
 
+/// Maximum serialized size of a board item's structured `input`.
+pub const MAX_ITEM_INPUT_BYTES: usize = 64 * 1024;
+
 /// Default maximum causal hop count for agent-originated wakes in a swarm.
 pub const DEFAULT_SWARM_MAX_HOPS: u32 = 6;
 
@@ -322,6 +325,20 @@ pub fn validate_swarm_alias(alias: &str) -> Result<(), &'static str> {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
     {
         return Err("swarm alias may contain only lowercase letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
+/// Validates a board item's structured `input`: any JSON value within
+/// [`MAX_ITEM_INPUT_BYTES`].
+pub fn validate_item_input(input: &Value) -> Result<(), String> {
+    let bytes =
+        serde_json::to_vec(input).map_err(|err| format!("input could not be serialized: {err}"))?;
+    if bytes.len() > MAX_ITEM_INPUT_BYTES {
+        return Err(format!(
+            "input is {} bytes; maximum is {MAX_ITEM_INPUT_BYTES} bytes",
+            bytes.len()
+        ));
     }
     Ok(())
 }

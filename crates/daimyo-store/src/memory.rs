@@ -383,8 +383,11 @@ pub async fn conversation_ends(
 ///   it through a **write** attachment with upkeep on: read mounts never
 ///   dream;
 /// * a swarm member's turn only when the swarm opted the store into
-///   upkeep, and only over verified outcomes: the turn succeeded and the
-///   member settled a board item `done` (with a completion) after it began.
+///   upkeep, and only over accepted outcomes: the turn succeeded and a
+///   board item the member did was accepted after the turn began — by the
+///   owner, a reviewer member, the swarm's machine or a workflow, never by
+///   the member itself (INV-BOARD-9). A member settling its own item
+///   `done` is a claim, not a ruling, and feeds nothing.
 macro_rules! dream_eligible {
     () => {
         "(( t.swarm_id IS NULL \
@@ -401,8 +404,8 @@ macro_rules! dream_eligible {
                    AND u.store = $3 \
                  WHERE s.id = t.session_id AND EXISTS ( \
                    SELECT 1 FROM board_items b WHERE b.swarm_id = s.swarm_id \
-                     AND b.assignee = s.swarm_alias AND b.status = 'done' \
-                     AND b.completion IS NOT NULL AND b.updated_at >= t.created_at))))"
+                     AND b.assignee = s.swarm_alias AND b.accepted_by IS NOT NULL \
+                     AND b.accepted_at >= t.created_at))))"
     };
 }
 

@@ -92,6 +92,8 @@ impl super::Sessions {
             .await
             .map_err(unavailable)?;
         let mut items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
+        crate::machine_host::pump::resolve_wakes(&self.deps, &mut conn, &instance, &mut items)
+            .await?;
         let probe_id = "probe".to_owned();
         if let Some(probe) = probe {
             let (author_kind, trust, sender) = provenance(principal);

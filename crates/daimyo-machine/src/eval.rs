@@ -227,6 +227,9 @@ pub enum Effect {
         assignee: Option<String>,
         /// Input.
         input: Value,
+        /// Item ids the new item waits on.
+        #[serde(default, rename = "blockedBy", skip_serializing_if = "Vec::is_empty")]
+        blocked_by: Vec<String>,
         /// Data key receiving the id.
         bind: Option<String>,
     },
@@ -1258,9 +1261,9 @@ fn resolve(
             name: text(&a.name, scope, "alarm.name")?,
         },
         Action::SettleBoard(a) => {
-            if a.outcome != "done" && a.outcome != "failed" {
+            if !["done", "failed", "accepted"].contains(&a.outcome.as_str()) {
                 return Err(format!(
-                    "settleBoard outcome `{}` is not done or failed",
+                    "settleBoard outcome `{}` is not done, failed or accepted",
                     a.outcome
                 ));
             }
@@ -1281,6 +1284,17 @@ fn resolve(
                 .map(|s| text(s, scope, "requestBoard.assignee"))
                 .transpose()?,
             input: opt(&a.input, "requestBoard.input")?,
+            blocked_by: match opt(&a.blocked_by, "requestBoard.blockedBy")? {
+                Value::Null => Vec::new(),
+                Value::Array(ids) => ids
+                    .into_iter()
+                    .map(|id| match id {
+                        Value::String(id) => Ok(id),
+                        other => Err(format!("requestBoard.blockedBy holds {other}, not an id")),
+                    })
+                    .collect::<Result<_, _>>()?,
+                other => return Err(format!("requestBoard.blockedBy evaluated to {other}")),
+            },
             bind: a.bind.clone(),
         },
         Action::AcquireLease(a) => {

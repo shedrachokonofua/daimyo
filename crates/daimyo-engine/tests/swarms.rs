@@ -790,6 +790,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 blocked_by: Vec::new(),
                 wake_on_unblock: Some(true),
                 metadata: None,
+                input: None,
             },
         )
         .await
@@ -807,6 +808,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 blocked_by: vec![item_a.id.clone()],
                 wake_on_unblock: Some(true),
                 metadata: None,
+                input: None,
             },
         )
         .await
@@ -1145,6 +1147,7 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                 blocked_by: Vec::new(),
                 wake_on_unblock: Some(true),
                 metadata: None,
+                input: None,
             },
         )
         .await
@@ -2693,6 +2696,330 @@ async fn a_swarm_machine_staffs_its_pool_dispatches_by_role_and_completes_on_the
     assert!(done.leases.is_empty(), "the run-bound lease was released");
 }
 
+/// Adds workflow member `alias` (running `workflow`) to `swarm`.
+async fn add_workflow_member(h: &SwarmHarness, swarm: &str, alias: &str, workflow: &str) {
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let principal = serde_json::to_value(h.owner()).unwrap();
+    assert!(
+        daimyo_store::board_members::add(
+            &mut tx,
+            swarm,
+            h.org.as_str(),
+            h.project.as_str(),
+            alias,
+            workflow,
+            &principal,
+            daimyo_kernel::member::ClosePolicy::Abandon,
+        )
+        .await
+        .unwrap()
+    );
+    tx.commit().await.unwrap();
+}
+
+/// The input a workflow member's dispatch would start its run with.
+async fn dispatched_input(h: &SwarmHarness, item: &str) -> Option<serde_json::Value> {
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let rows = daimyo_store::board_members::dispatchable(&mut tx, 100)
+        .await
+        .unwrap();
+    rows.into_iter()
+        .find(|d| d.item_id == item)
+        .unwrap_or_else(|| panic!("item {item} is not dispatchable"))
+        .input
+}
+
+// Regression: `requestBoard` wrote its input into `metadata.input` and the
+// item insert never wrote the `input` column, so a workflow member's run
+// started with `input: null`. Items created through the API lost it too.
+#[tokio::test]
+async fn board_input_reaches_a_workflow_member_from_a_machine_and_the_api() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    add_workflow_member(&h, swarm.id.as_str(), "ci", "ci-flow").await;
+
+    let direct = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "lint".into(),
+                description: String::new(),
+                assignee: Some("ci".into()),
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+                input: Some(json!({"sha": "abc", "checks": ["fmt"]})),
+            },
+        )
+        .await
+        .expect("created");
+    assert_eq!(direct.input, Some(json!({"sha": "abc", "checks": ["fmt"]})));
+    assert_eq!(
+        dispatched_input(&h, direct.id.as_str()).await,
+        Some(json!({"sha": "abc", "checks": ["fmt"]}))
+    );
+
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "input": {"sha": "def"},
+        "machine": {
+            "initial": "building",
+            "data": {"initial": {"sha": "input.sha"}},
+            "states": {
+                "building": {
+                    "enter": [{"requestBoard": {"title": "build", "assignee": "ci",
+                                                "input": "{'sha': data.sha}", "bind": "task"}}],
+                    "on": []
+                }
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    let view = until_swarm(&h, &swarm.id, "a requested build item", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("task").is_some())
+    })
+    .await;
+    let task = view.machine.unwrap().data["task"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        dispatched_input(&h, &task).await,
+        Some(json!({"sha": "def"}))
+    );
+}
+
+/// Posts an unassigned `role:<role>` item through the API.
+async fn post_role_item(
+    h: &SwarmHarness,
+    swarm: &daimyo_types::ids::SwarmId,
+    title: &str,
+    role: &str,
+) -> String {
+    h.swarms()
+        .create_item(
+            &h.owner(),
+            swarm,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: title.into(),
+                description: String::new(),
+                assignee: None,
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: Some(json!({"role": role})),
+                input: None,
+            },
+        )
+        .await
+        .expect("item")
+        .id
+        .to_string()
+}
+
+fn builders(v: &daimyo_engine::swarm::machine::SwarmFlatView) -> usize {
+    v.members
+        .iter()
+        .filter(|m| m.alias.starts_with("builder-"))
+        .count()
+}
+
+fn assignee_of(v: &daimyo_engine::swarm::machine::SwarmFlatView, item: &str) -> Option<String> {
+    v.board
+        .iter()
+        .find(|i| i.id == item)
+        .and_then(|i| i.assignee.clone())
+}
+
+// Regression: the pool subtracted every member, busy ones included, from
+// the queue, so one builder busy on a long item kept a second build waiting
+// forever. It now subtracts only free (idle or booting) members, recruits
+// all that wait up to `max`, and later passes recruit nothing more.
+#[tokio::test]
+async fn scale_on_board_recruits_past_a_busy_member_without_double_recruiting() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "roles": {"builder": {"agent": "recon", "operation": "say",
+                              "min": 1, "max": 4, "scaleOn": "board"}},
+        "machine": {"initial": "running", "states": {"running": {"on": []}}}
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    until_swarm(&h, &swarm.id, "the minimum pool", |v| builders(v) == 1).await;
+
+    // builder-1 takes the first build and stays busy with it.
+    let first = post_role_item(&h, &swarm.id, "build a", "builder").await;
+    until_swarm(&h, &swarm.id, "the first build assigned", |v| {
+        assignee_of(v, &first).as_deref() == Some("builder-1")
+    })
+    .await;
+
+    // A second build: builder-1 is busy, so a second builder is recruited.
+    let second = post_role_item(&h, &swarm.id, "build b", "builder").await;
+    let v = until_swarm(
+        &h,
+        &swarm.id,
+        "a second builder for the second build",
+        |v| assignee_of(v, &second).is_some(),
+    )
+    .await;
+    assert_eq!(builders(&v), 2, "{:?}", v.members);
+    assert_ne!(assignee_of(&v, &second).as_deref(), Some("builder-1"));
+
+    // Two more at once: both wait, room is 2, both are recruited in one pass.
+    let third = post_role_item(&h, &swarm.id, "build c", "builder").await;
+    let fourth = post_role_item(&h, &swarm.id, "build d", "builder").await;
+    let v = until_swarm(&h, &swarm.id, "the last two builds assigned", |v| {
+        assignee_of(v, &third).is_some() && assignee_of(v, &fourth).is_some()
+    })
+    .await;
+    assert_eq!(builders(&v), 4);
+
+    // Further passes, with every builder busy and nothing queued, recruit
+    // nothing, and a fifth item waits at `max`.
+    let fifth = post_role_item(&h, &swarm.id, "build e", "builder").await;
+    for _ in 0..5 {
+        daimyo_engine::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+    }
+    let v = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(builders(&v), 4, "capped at max");
+    assert_eq!(assignee_of(&v, &fifth), None);
+}
+
+async fn signal_swarm(h: &SwarmHarness, swarm: &daimyo_types::ids::SwarmId, name: &str) {
+    h.swarms()
+        .deliver(
+            &h.owner(),
+            swarm,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some(name.into()),
+                input: json!({}),
+                idempotency_key: format!("signal-{name}"),
+            },
+        )
+        .await
+        .expect("signal");
+}
+
+// `requestBoard` could not say what an item waits on (blockedBy was
+// hard-coded empty), so a machine could not lay out a DAG. It now takes a
+// CEL list of item ids, checked by the board like any other create.
+#[tokio::test]
+async fn request_board_lays_out_a_dag_through_the_board_checks() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "planning",
+            "states": {
+                "planning": {
+                    "enter": [{"requestBoard": {"title": "lint", "bind": "lint"}}],
+                    "on": [
+                        {"event": {"kind": "signal", "name": "deploy"}, "actions": [
+                            {"requestBoard": {"title": "deploy", "blockedBy": "[data.lint]",
+                                              "bind": "deploy"}}]},
+                        {"event": {"kind": "signal", "name": "dangling"}, "actions": [
+                            {"requestBoard": {"title": "dangling",
+                                              "blockedBy": "['01JBADBADBADBADBADBADBADBA']",
+                                              "bind": "dangling"}}]}
+                    ]
+                }
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    let v = until_swarm(&h, &swarm.id, "lint requested", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("lint").is_some())
+    })
+    .await;
+    let lint = v.machine.unwrap().data["lint"].as_str().unwrap().to_owned();
+
+    signal_swarm(&h, &swarm.id, "deploy").await;
+    let v = until_swarm(&h, &swarm.id, "deploy requested", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("deploy").is_some())
+    })
+    .await;
+    let deploy_id: daimyo_types::ids::SwarmItemId = v.machine.unwrap().data["deploy"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deploy = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &deploy_id)
+        .await
+        .unwrap();
+    assert_eq!(deploy.status, daimyo_types::swarm::SwarmItemStatus::Blocked);
+    assert_eq!(
+        deploy
+            .blocked_by
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![lint.clone()]
+    );
+
+    // Lint done: deploy opens.
+    let lint_id: daimyo_types::ids::SwarmItemId = lint.parse().unwrap();
+    let item = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &lint_id)
+        .await
+        .unwrap();
+    h.swarms()
+        .patch_item(
+            &h.owner(),
+            &swarm.id,
+            &lint_id,
+            &daimyo_engine::swarm::PatchSwarmItemReq {
+                version: item.version,
+                status: Some(daimyo_types::swarm::SwarmItemStatus::Done),
+                result: Some(Some(json!({"ok": true}))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("lint done");
+    let deploy = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &deploy_id)
+        .await
+        .unwrap();
+    assert_eq!(deploy.status, daimyo_types::swarm::SwarmItemStatus::Open);
+
+    // A blocker outside the swarm is refused by the board: nothing created.
+    signal_swarm(&h, &swarm.id, "dangling").await;
+    for _ in 0..10 {
+        daimyo_engine::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+    }
+    let v = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert!(v.board.iter().all(|i| i.title != "dangling"));
+    assert!(v.machine.unwrap().data.get("dangling").is_none());
+}
+
 #[tokio::test]
 async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
     let h = SwarmHarness::new().await;
@@ -3258,6 +3585,7 @@ async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
                 blocked_by: Vec::new(),
                 wake_on_unblock: None,
                 metadata: None,
+                input: None,
             },
         )
         .await
@@ -3949,7 +4277,7 @@ async fn a_machine_writes_its_store_in_its_transition_and_subscribers_hear_it() 
                     ]
                 },
                 "listening": {
-                    "on": [{"event": {"kind": "store", "name": "tally"}, "when": "event.payload.id == 'r2'",
+                    "on": [{"event": {"kind": "store", "name": "tally"}, "when": "event.payload.key == 'r2'",
                             "to": "heard"}]
                 },
                 "heard": {"terminal": true},
@@ -4008,6 +4336,290 @@ async fn a_machine_writes_its_store_in_its_transition_and_subscribers_hear_it() 
         .await
         .expect_err("closed with its swarm");
     assert_eq!(closed.kind, ProblemKind::NotFound);
+}
+
+// Regression: a store wake copied the whole record into the subscriber's
+// inbox, past the field filter of the machine's attachment, and kept it
+// there even after the attachment narrowed. A wake now names the record
+// only; the host reads it when the machine decides, with the machine's
+// authority and field filter at that moment (#25).
+#[tokio::test]
+async fn store_wakes_carry_no_data_and_guards_read_only_disclosed_fields() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(&owner, &new_store(&h, "deals", "state", json!({})))
+        .await
+        .expect("store");
+    let attach = |fields: serde_json::Value| {
+        serde_json::from_value::<daimyo_engine::stores::AttachDataStore>(json!({
+            "workloadKind": "swarm", "workloadId": swarm.id.to_string(), "fields": fields
+        }))
+        .unwrap()
+    };
+    ds.attach(&owner, "deals", &attach(json!(["price"])))
+        .await
+        .expect("attach price only");
+    // A 0-LLM guard branches on a disclosed field through
+    // `event.payload.record`, the record as the machine may read it now.
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "watching",
+            "states": {
+                "watching": {"on": [
+                    {"event": {"kind": "store", "name": "deals"},
+                     "when": "event.payload.record != null && event.payload.record.data.price > 100",
+                     "assign": {"last": "event.payload.record"}, "to": "expensive"},
+                    {"event": {"kind": "store", "name": "deals"},
+                     "assign": {"last": "event.payload.record"}}
+                ]},
+                "expensive": {"on": [
+                    {"event": {"kind": "store", "name": "deals"},
+                     "assign": {"last": "event.payload.record"}}
+                ]}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach machine");
+    ds.subscribe(
+        &owner,
+        "deals",
+        &serde_json::from_value(json!({"swarm": swarm.id.to_string()})).unwrap(),
+    )
+    .await
+    .expect("subscribe");
+
+    let write = |data: serde_json::Value, expected: i64| {
+        let ds = &ds;
+        let owner = &owner;
+        async move {
+            let body = json!({"data": data, "expectedVersion": expected});
+            ds.write(owner, "deals", "d", "1", &state_write(body))
+                .await
+                .expect("write")
+        }
+    };
+    assert_eq!(
+        write(json!({"price": 10, "notes": "secret"}), 0)
+            .await
+            .notified,
+        1
+    );
+    let v = until_swarm(&h, &swarm.id, "the first wake decided", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("last").is_some())
+    })
+    .await;
+    let machine = v.machine.unwrap();
+    assert_eq!(machine.state, "watching");
+    assert_eq!(
+        machine.data["last"],
+        json!({"version": 1, "data": {"price": 10}}),
+        "the guard saw the disclosed field only"
+    );
+
+    // The inbox row names the record and carries no value.
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let wakes: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT payload FROM machine_inbox WHERE kind = 'store' ORDER BY seq")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        wakes,
+        vec![json!({"store": "deals", "collection": "d", "key": "1", "version": 1, "op": "put"})]
+    );
+
+    // The guard branches on the value.
+    write(json!({"price": 150, "notes": "secret"}), 1).await;
+    until_swarm(&h, &swarm.id, "expensive", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "expensive")
+    })
+    .await;
+
+    // Narrowed after the wake was queued: the decision reads under the new
+    // filter, so the price the wake would have carried is not disclosed.
+    write(json!({"price": 200, "notes": "secret"}), 2).await;
+    ds.attach(&owner, "deals", &attach(json!(["sku"])))
+        .await
+        .expect("narrow");
+    let v = until_swarm(&h, &swarm.id, "the narrowed wake decided", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data["last"]["version"] == json!(3))
+    })
+    .await;
+    assert_eq!(
+        v.machine.unwrap().data["last"],
+        json!({"version": 3, "data": {}})
+    );
+}
+
+// Acceptance is a ruling on finished work by someone other than the worker
+// (INV-BOARD-9), and it must be reachable without a human: a reviewer
+// member accepts through the board API, and the swarm's machine accepts
+// with `settleBoard` outcome `accepted`. The worker can never accept its
+// own item.
+#[tokio::test]
+async fn reviewers_and_the_swarm_machine_accept_work_the_worker_cannot() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let view = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    let session_of = |alias: &str| -> SessionId {
+        view.members
+            .iter()
+            .find(|m| m.alias == alias)
+            .unwrap()
+            .session_id
+            .parse()
+            .unwrap()
+    };
+    let recon = h.member_principal(&swarm.id, "recon", &session_of("recon"), "recon");
+    let auth = h.member_principal(&swarm.id, "auth", &session_of("auth"), "auth");
+    let done_by_recon = |title: &'static str| {
+        let h = &h;
+        let swarm = &swarm;
+        let recon = &recon;
+        async move {
+            let item = h
+                .swarms()
+                .create_item(
+                    &h.owner(),
+                    &swarm.id,
+                    &daimyo_engine::swarm::CreateSwarmItem {
+                        title: title.into(),
+                        description: String::new(),
+                        assignee: Some("recon".into()),
+                        blocked_by: Vec::new(),
+                        wake_on_unblock: Some(false),
+                        metadata: None,
+                        input: None,
+                    },
+                )
+                .await
+                .expect("item");
+            h.swarms()
+                .patch_item(
+                    recon,
+                    &swarm.id,
+                    &item.id,
+                    &daimyo_engine::swarm::PatchSwarmItemReq {
+                        version: item.version,
+                        status: Some(daimyo_types::swarm::SwarmItemStatus::Done),
+                        result: Some(Some(json!({"draft": title}))),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("recon settles its own item")
+                .id
+        }
+    };
+
+    // Not done yet: nobody accepts.
+    let open = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "pending".into(),
+                description: String::new(),
+                assignee: None,
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+                input: None,
+            },
+        )
+        .await
+        .unwrap();
+    let early = h
+        .swarms()
+        .accept_item(&h.owner(), &swarm.id, &open.id)
+        .await
+        .expect_err("not done");
+    assert_eq!(early.extra["code"], json!("not_acceptable"));
+
+    // The worker cannot accept its own draft; a reviewer member can.
+    let draft = done_by_recon("draft").await;
+    let own = h
+        .swarms()
+        .accept_item(&recon, &swarm.id, &draft)
+        .await
+        .expect_err("self-acceptance");
+    assert_eq!(own.kind, ProblemKind::Conflict);
+    assert_eq!(own.extra["code"], json!("not_acceptable"));
+    let reviewed = h
+        .swarms()
+        .accept_item(&auth, &swarm.id, &draft)
+        .await
+        .expect("a reviewer accepts");
+    assert_eq!(reviewed.accepted_by.as_deref(), Some("auth"));
+    assert!(reviewed.accepted_at.is_some());
+    // Idempotent for the same acceptor, refused for another.
+    h.swarms()
+        .accept_item(&auth, &swarm.id, &draft)
+        .await
+        .expect("again");
+    let other = h
+        .swarms()
+        .accept_item(&h.owner(), &swarm.id, &draft)
+        .await
+        .expect_err("written once");
+    assert_eq!(other.extra["code"], json!("already_accepted"));
+
+    // The database refuses self-acceptance even past the engine.
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let bypass = sqlx::query("UPDATE board_items SET accepted_by = 'recon' WHERE id = $1")
+        .bind(open.id.as_str())
+        .execute(&mut conn)
+        .await;
+    assert!(bypass.is_err(), "not done: the check constraint refuses");
+
+    // The swarm's machine verifies and accepts each item a member finishes.
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "reviewing",
+            "states": {"reviewing": {"on": [
+                {"event": {"kind": "board", "name": "done"},
+                 "when": "event.payload.item.assignee != null",
+                 "actions": [{"settleBoard": {"item": "event.payload.item.id",
+                                              "outcome": "accepted"}}]}
+            ]}}
+        }
+    }))
+    .unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("machine");
+    let shipped = done_by_recon("ship").await;
+    let acceptor = format!("machine:{}", machine.instance_id);
+    let mut accepted = None;
+    for _ in 0..80 {
+        daimyo_engine::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+        let item = h
+            .swarms()
+            .get_item(&h.owner(), &swarm.id, &shipped)
+            .await
+            .unwrap();
+        if item.accepted_by.is_some() {
+            accepted = item.accepted_by;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(accepted.as_deref(), Some(acceptor.as_str()));
 }
 
 #[tokio::test]
@@ -4070,15 +4682,28 @@ async fn only_write_mounts_with_upkeep_and_opted_in_verified_swarm_turns_feed_dr
     .await
     .expect("opt in");
     assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+    // The member settling its own item `done` is a claim, not a ruling: it
+    // feeds nothing (a Designer's draft the owner later rejects).
+    let item = daimyo_types::ids::SwarmItemId::generate();
     sqlx::query(
         "INSERT INTO board_items (id, swarm_id, org_id, title, status, assignee, created_by, completion) \
-         VALUES ('item-1', $1, $2, 'ship', 'done', 'recon', 'service:test', '{\"outcome\": \"done\"}')",
+         VALUES ($3, $1, $2, 'ship', 'done', 'recon', 'service:test', \
+                 '{\"outcome\": \"done\", \"author\": \"recon\"}')",
     )
     .bind(swarm.id.to_string())
     .bind(h.org.as_str())
+    .bind(item.as_str())
     .execute(&mut conn)
     .await
-    .expect("verified item");
+    .expect("done item");
+    assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+    // The owner's acceptance is the ruling upkeep learns from.
+    let accepted = h
+        .swarms()
+        .accept_item(&h.owner(), &swarm.id, &item)
+        .await
+        .expect("owner accepts");
+    assert_eq!(accepted.accepted_by.as_deref(), Some("owner"));
     assert_eq!(
         dream_turns(&h, &mut conn).await,
         vec!["t-member".to_owned(), "t-write".to_owned()]

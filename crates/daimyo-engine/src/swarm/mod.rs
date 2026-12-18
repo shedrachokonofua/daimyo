@@ -218,6 +218,9 @@ pub struct CreateSwarmItem {
     pub wake_on_unblock: Option<bool>,
     /// Optional opaque JSON metadata object (<= 8 KiB).
     pub metadata: Option<Value>,
+    /// Structured input for the assignee (<= 64 KiB): a workflow member's
+    /// run receives it as `input.input`.
+    pub input: Option<Value>,
 }
 
 /// Request to optimistically update one work item in `swarm_items`.
@@ -414,6 +417,12 @@ pub struct SwarmItemView {
     /// Board completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion: Option<Value>,
+    /// Who accepted the finished item (INV-BOARD-9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<String>,
+    /// When it was accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<DateTime<Utc>>,
     /// Item id.
     pub id: SwarmItemId,
     /// Owning swarm id.
@@ -1567,6 +1576,10 @@ impl Swarms {
         }
         let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
         validate_metadata(&metadata).map_err(invalid)?;
+        let input = req.input.clone().filter(|input| !input.is_null());
+        if let Some(input) = &input {
+            daimyo_types::swarm::validate_item_input(input).map_err(invalid)?;
+        }
 
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
@@ -1611,6 +1624,7 @@ impl Swarms {
                 blocked_by,
                 wake_on_unblock,
                 metadata,
+                input,
             },
         )
         .await
@@ -1691,6 +1705,44 @@ impl Swarms {
             .map_err(unavailable)?
             .ok_or_else(|| not_found_item(item_id))?;
         item_view_of(&item)
+    }
+
+    /// `POST /v1/swarms/{id}/items/{item_id}/accept`: accepts a finished
+    /// item as the caller (INV-BOARD-9): the owner, or a member other than
+    /// the one that did the work (a reviewer). Accepting again as the same
+    /// acceptor is a no-op; memory upkeep learns only from accepted items.
+    pub async fn accept_item(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        item_id: &SwarmItemId,
+    ) -> Result<SwarmItemView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
+        let (actor, _, _) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
+        let view = accept_in(&mut tx, &swarm, item_id, &actor, principal).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    /// Accepts as a named engine acceptor (`machine:<instance>`), with
+    /// `principal`'s authority over the swarm.
+    pub(crate) async fn accept_as(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        item_id: &SwarmItemId,
+        acceptor: &str,
+    ) -> Result<SwarmItemView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
+        let view = accept_in(&mut tx, &swarm, item_id, acceptor, principal).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
     }
 
     /// Lists work items of `id`, optionally filtered by `status` and/or `assignee`.
@@ -3330,6 +3382,8 @@ fn item_view_of(row: &swarms::SwarmItemRow) -> Result<SwarmItemView, Problem> {
         result_schema: row.result_schema.clone(),
         failure: row.failure.clone(),
         completion: row.completion.clone(),
+        accepted_by: row.accepted_by.clone(),
+        accepted_at: row.accepted_at,
         id: parse("swarm item", &row.id)?,
         swarm_id: parse("swarm", &row.swarm_id)?,
         title: row.title.clone(),
@@ -3491,6 +3545,66 @@ fn not_found_swarm(id: &SwarmId) -> Problem {
 
 fn not_found_member(alias: &str) -> Problem {
     Problem::new(ProblemKind::NotFound).with_detail(format!("swarm member {alias:?} not found"))
+}
+
+/// Accepts `item_id` as `acceptor` in the caller's transaction and records
+/// a swarm `item` event (which the swarm's machine hears). Shared by the
+/// API, the swarm machine (`settleBoard` outcome `accepted`) and workflows
+/// (`board.accept`).
+pub(crate) async fn accept_in(
+    conn: &mut PgConnection,
+    swarm: &swarms::SwarmRow,
+    item_id: &SwarmItemId,
+    acceptor: &str,
+    principal: &Principal,
+) -> Result<SwarmItemView, Problem> {
+    let id = swarm.swarm_id().map_err(row_unreadable)?;
+    let accepted = match daimyo_store::board::accept(conn, id.as_str(), item_id.as_str(), acceptor)
+        .await
+        .map_err(unavailable)?
+    {
+        None => return Err(not_found_item(item_id)),
+        Some(daimyo_store::board::Acceptance::Refused) => {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!(
+                    "item {item_id} is not done, or {acceptor} did the work: \
+                     acceptance is a ruling by someone else"
+                ))
+                .with_extra("code", json!("not_acceptable")));
+        }
+        Some(daimyo_store::board::Acceptance::Already(by)) if by != acceptor => {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("item {item_id} was already accepted by {by}"))
+                .with_extra("code", json!("already_accepted")));
+        }
+        Some(daimyo_store::board::Acceptance::Already(_)) => false,
+        Some(daimyo_store::board::Acceptance::Accepted) => true,
+    };
+    let row = swarms::get_item(conn, &id, item_id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found_item(item_id))?;
+    let view = item_view_of(&row)?;
+    if accepted {
+        // A board `accepted` event: the swarm's machine hears it, and so
+        // does the member whose work it was.
+        let (author_kind, author_principal) = author_of(principal);
+        swarms::append_event(
+            conn,
+            &id,
+            &swarm.org().map_err(row_unreadable)?,
+            &swarm.project_name().map_err(row_unreadable)?,
+            SwarmEventKind::Item,
+            acceptor,
+            author_kind,
+            &author_principal,
+            json!({"action": "accepted", "item": view}),
+            true,
+        )
+        .await
+        .map_err(unavailable)?;
+    }
+    Ok(view)
 }
 
 fn not_found_item(id: &SwarmItemId) -> Problem {

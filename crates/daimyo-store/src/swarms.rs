@@ -222,6 +222,10 @@ pub struct SwarmItemRow {
     pub failure: Option<Value>,
     /// Board completion.
     pub completion: Option<Value>,
+    /// Who accepted the finished item (INV-BOARD-9), if anyone has.
+    pub accepted_by: Option<String>,
+    /// When it was accepted.
+    pub accepted_at: Option<DateTime<Utc>>,
     /// Work-item id (ULID).
     pub id: String,
     /// Owning swarm id.
@@ -281,6 +285,8 @@ pub struct NewSwarmItem {
     pub wake_on_unblock: bool,
     /// Opaque metadata object.
     pub metadata: Value,
+    /// Structured input for the assignee.
+    pub input: Option<Value>,
 }
 
 /// Fields updated in one CAS [`patch_item_cas`] call.
@@ -875,15 +881,17 @@ fn board_row(row: &PgRow) -> Result<SwarmItemRow> {
         result_schema: row.try_get("result_schema")?,
         failure: row.try_get("failure")?,
         completion: row.try_get("completion")?,
+        accepted_by: row.try_get("accepted_by")?,
+        accepted_at: row.try_get("accepted_at")?,
     })
 }
 /// Inserts a new work item into `swarm_items`.
 pub async fn insert_item(conn: &mut PgConnection, item: &NewSwarmItem) -> Result<SwarmItemRow> {
     let row = sqlx::query("INSERT INTO board_items (id, swarm_id, org_id, title, description, status, assignee, \
-         created_by, blocked_by, wake_on_unblock, metadata) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+         created_by, blocked_by, wake_on_unblock, metadata, input) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, result, metadata, version, created_at, updated_at").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(&item.title).bind(&item.description).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(&item.metadata)
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(&item.title).bind(&item.description).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(&item.metadata).bind(&item.input)
     .fetch_one(conn)
     .await?;
     board_row(&row)
@@ -896,7 +904,7 @@ pub async fn get_item(
     id: &SwarmItemId,
 ) -> Result<Option<SwarmItemRow>> {
     let row = sqlx::query("SELECT id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, result, metadata, version, created_at, updated_at \
+                created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at \
          FROM board_items WHERE swarm_id = $1 AND id = $2").bind(swarm.as_str()).bind(id.as_str())
     .fetch_optional(conn)
     .await?;
@@ -911,7 +919,7 @@ pub async fn list_items(
     assignee: Option<&str>,
 ) -> Result<Vec<SwarmItemRow>> {
     let rows = sqlx::query("SELECT id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, result, metadata, version, created_at, updated_at \
+                created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at \
          FROM board_items \
          WHERE swarm_id = $1 \
            AND ($2::text IS NULL OR status = $2) \
@@ -952,7 +960,7 @@ pub async fn patch_item_cas(
             updated_at = now() \
          WHERE swarm_id = $1 AND id = $2 AND version = $3 \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, result, metadata, version, created_at, updated_at").bind(swarm.as_str()).bind(id.as_str()).bind(expected_version).bind(patch.title.as_deref()).bind(patch.description.as_deref()).bind(patch.status.map(|s| s.as_str())).bind(set_assignee).bind(assignee_val).bind(set_lease).bind(lease_val).bind(patch.blocked_by.as_deref()).bind(patch.wake_on_unblock).bind(set_result).bind(result_val).bind(patch.metadata.as_ref())
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at").bind(swarm.as_str()).bind(id.as_str()).bind(expected_version).bind(patch.title.as_deref()).bind(patch.description.as_deref()).bind(patch.status.map(|s| s.as_str())).bind(set_assignee).bind(assignee_val).bind(set_lease).bind(lease_val).bind(patch.blocked_by.as_deref()).bind(patch.wake_on_unblock).bind(set_result).bind(result_val).bind(patch.metadata.as_ref())
     .fetch_optional(conn)
     .await?;
     row.map(|row| board_row(&row)).transpose()
@@ -973,7 +981,7 @@ pub async fn release_member_leases(
             updated_at = now() \
          WHERE swarm_id = $1 AND status = 'in_progress' AND assignee = $2 \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, result, metadata, version, created_at, updated_at").bind(swarm.as_str()).bind(alias)
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at").bind(swarm.as_str()).bind(alias)
     .fetch_all(conn)
     .await?;
     rows.into_iter().map(|row| board_row(&row)).collect()
@@ -986,7 +994,7 @@ pub async fn dependents_of(
     blocker_id: &str,
 ) -> Result<Vec<SwarmItemRow>> {
     let rows = sqlx::query("SELECT id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, result, metadata, version, created_at, updated_at \
+                created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at \
          FROM board_items \
          WHERE swarm_id = $1 AND $2::text = ANY(blocked_by) \
            AND status NOT IN ('done','failed','canceled') \

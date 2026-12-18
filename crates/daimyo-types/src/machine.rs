@@ -523,7 +523,9 @@ pub struct AlarmAction {
 pub struct SettleAction {
     /// CEL for the item id.
     pub item: String,
-    /// `done` or `failed`.
+    /// `done` or `failed` settle the item; `accepted` accepts an item a
+    /// member already settled `done` (INV-BOARD-9: the swarm's machine as
+    /// verifier, never the worker).
     pub outcome: String,
     /// CEL for the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -542,6 +544,11 @@ pub struct RequestBoardAction {
     /// CEL input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// CEL list of item ids the new item waits on (usually ids bound by
+    /// earlier `requestBoard`s). The board checks they exist in the swarm
+    /// and form no cycle; the item opens when they are all `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
     /// Name under `data` that receives the new item id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
