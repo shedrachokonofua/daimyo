@@ -11,25 +11,13 @@
 //! (bins/daimyo-server/src/wiring.rs: `crds_yaml`) prints. Keep both lists in
 //! sync when a resource is added.
 
-use daimyo_types::crd::{
-    Agent, ConfigBundle, Org, Policy, Project, SandboxClass, Schedule, Workflow,
-};
-use kube::CustomResourceExt;
+use daimyo_types::crd_yaml::{all, quote_yaml11_keys};
 
 fn main() {
-    for crd in [
-        Org::crd(),
-        Project::crd(),
-        Agent::crd(),
-        ConfigBundle::crd(),
-        SandboxClass::crd(),
-        Workflow::crd(),
-        Policy::crd(),
-        Schedule::crd(),
-    ] {
+    for crd in all() {
         println!(
             "{}---",
-            serde_yaml::to_string(&crd).expect("CRD serializes")
+            quote_yaml11_keys(&serde_yaml::to_string(&crd).expect("CRD serializes"))
         );
     }
 }
