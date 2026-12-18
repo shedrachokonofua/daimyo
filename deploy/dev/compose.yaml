@@ -63,7 +63,7 @@ services:
       retries: 24
 
   minio-init:
-    image: amazon/aws-cli:latest@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959
+    image: amazon/aws-cli:latest@sha256:d65adaae3d922167c7e726bc66049180e199db21b69fe73677d4a1c134064ee6
     container_name: daimyo-minio-init
     depends_on:
       minio:
