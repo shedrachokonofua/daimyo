@@ -2344,6 +2344,14 @@ spec:
                                         minimum: 0.0
                                         nullable: true
                                         type: integer
+                                      grants:
+                                        description: |-
+                                          Grants bound to this lease (capability-bound, D7): a turn the machine
+                                          runs holds them only while this lease is held.
+                                        items:
+                                          type: string
+                                        nullable: true
+                                        type: array
                                       mode:
                                         description: '`exclusive`, `shared` or `capacity`.'
                                         nullable: true
@@ -2536,27 +2544,55 @@ spec:
                                   storeWrite:
                                     description: Write a record in an attached store (#26).
                                     properties:
+                                      by:
+                                        description: '`inc` / `dec`: CEL for the positive amount (default 1).'
+                                        nullable: true
+                                        type: string
                                       collection:
-                                        description: Collection (StateStore) or doc path (DocStore).
+                                        description: Collection.
+                                        type: string
+                                      fence:
+                                        description: |-
+                                          A lease the machine holds, by name: the write carries its fencing
+                                          token and is refused once the lease is no longer held (D7).
+                                        nullable: true
+                                        type: string
+                                      field:
+                                        description: '`inc` / `dec`: the dotted counter field.'
+                                        nullable: true
                                         type: string
                                       key:
                                         description: CEL for the record key.
                                         type: string
+                                      max:
+                                        description: '`inc` / `dec`: the ceiling the counter may not pass.'
+                                        format: int64
+                                        nullable: true
+                                        type: integer
+                                      min:
+                                        description: '`inc` / `dec`: the floor the counter may not pass.'
+                                        format: int64
+                                        nullable: true
+                                        type: integer
                                       op:
-                                        description: '`put` (default), `patch` or `delete`.'
+                                        description: '`put` (default), `patch`, `delete`, `inc` or `dec`.'
                                         nullable: true
                                         type: string
                                       store:
-                                        description: Attached store name.
+                                        description: |-
+                                          Attached StateStore name (a DocStore changes through patch ops, not
+                                          machine writes).
                                         type: string
                                       value:
-                                        description: CEL for the record value (or patch).
+                                        default: ''
+                                        description: |-
+                                          CEL for the record value (put) or merge patch (patch); unused by
+                                          `delete`, `inc` and `dec`.
                                         type: string
                                     required:
                                     - collection
                                     - key
                                     - store
-                                    - value
                                     type: object
                                 type: object
                               type: array
@@ -2621,6 +2657,14 @@ spec:
                                               minimum: 0.0
                                               nullable: true
                                               type: integer
+                                            grants:
+                                              description: |-
+                                                Grants bound to this lease (capability-bound, D7): a turn the machine
+                                                runs holds them only while this lease is held.
+                                              items:
+                                                type: string
+                                              nullable: true
+                                              type: array
                                             mode:
                                               description: '`exclusive`, `shared` or `capacity`.'
                                               nullable: true
@@ -2813,27 +2857,55 @@ spec:
                                         storeWrite:
                                           description: Write a record in an attached store (#26).
                                           properties:
+                                            by:
+                                              description: '`inc` / `dec`: CEL for the positive amount (default 1).'
+                                              nullable: true
+                                              type: string
                                             collection:
-                                              description: Collection (StateStore) or doc path (DocStore).
+                                              description: Collection.
+                                              type: string
+                                            fence:
+                                              description: |-
+                                                A lease the machine holds, by name: the write carries its fencing
+                                                token and is refused once the lease is no longer held (D7).
+                                              nullable: true
+                                              type: string
+                                            field:
+                                              description: '`inc` / `dec`: the dotted counter field.'
+                                              nullable: true
                                               type: string
                                             key:
                                               description: CEL for the record key.
                                               type: string
+                                            max:
+                                              description: '`inc` / `dec`: the ceiling the counter may not pass.'
+                                              format: int64
+                                              nullable: true
+                                              type: integer
+                                            min:
+                                              description: '`inc` / `dec`: the floor the counter may not pass.'
+                                              format: int64
+                                              nullable: true
+                                              type: integer
                                             op:
-                                              description: '`put` (default), `patch` or `delete`.'
+                                              description: '`put` (default), `patch`, `delete`, `inc` or `dec`.'
                                               nullable: true
                                               type: string
                                             store:
-                                              description: Attached store name.
+                                              description: |-
+                                                Attached StateStore name (a DocStore changes through patch ops, not
+                                                machine writes).
                                               type: string
                                             value:
-                                              description: CEL for the record value (or patch).
+                                              default: ''
+                                              description: |-
+                                                CEL for the record value (put) or merge patch (patch); unused by
+                                                `delete`, `inc` and `dec`.
                                               type: string
                                           required:
                                           - collection
                                           - key
                                           - store
-                                          - value
                                           type: object
                                       type: object
                                     type: array
