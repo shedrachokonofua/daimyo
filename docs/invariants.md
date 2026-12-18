@@ -156,6 +156,25 @@ All amounts are integer micro-USD (`i64`).
 | INV-STORE-4 | — | — | `swarms.rs` `a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges` | same (live; see *Unverified boundaries*) | — | `test` |
 | INV-STORE-5 | — | `leases` "fenced writes are ordered" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | same (live) | — | `test` |
 
+## Restoration & Timeline Safety (`INV-REWIND-*`, planned P1c `#40–#41`)
+
+Permanent invariants specified ahead of P1c implementation (Execution History, Effect Ledger, Checkpoints, Epochs, and Unified Restoration). All 12 are safety (`S`) properties to be enforced in `daimyo-kernel`, Stateright models, and PG integration tests as `#40–#41` land.
+
+| ID | Kind | Statement | Target layer |
+|---|---|---|---|
+| INV-REWIND-1 | S | Rewind never refunds spent budget. | `daimyo-kernel` + `daimyo-engine` |
+| INV-REWIND-2 | S | Rewind never restores revoked grants. | `daimyo-kernel` + `daimyo-authz` / `pg_cedar` |
+| INV-REWIND-3 | S | Rewind never resurrects historical lease ownership. | `daimyo-kernel` + `daimyo-store/src/leases.rs` |
+| INV-REWIND-4 | S | Rewind never decreases fencing tokens (or execution epochs). | `daimyo-kernel` + Postgres sequences |
+| INV-REWIND-5 | S | Rewind never erases audit or journal history (append-only). | `daimyo-store` (`audit`, `machine_journal`) |
+| INV-REWIND-6 | S | Rewind never invalidates existing idempotency receipts. | `daimyo-store` (`idempotency`, `state_receipts`) |
+| INV-REWIND-7 | S | Rewind never silently reverses shared (`org`, `project`, `swarm`) state. | `daimyo-engine` restoration preflight |
+| INV-REWIND-8 | S | Fork never implicitly inherits authority or store attachments. | `daimyo-engine` (`session/fork.rs`, `stores`) |
+| INV-REWIND-9 | S | Prior-epoch completions, timers, or callbacks cannot mutate a restored timeline. | `daimyo-kernel` + `daimyo-models` |
+| INV-REWIND-10 | S | Restoration never silently repeats an `uncertain` external operation without explicit reconciliation or policy. | `daimyo-engine` restoration preflight + effect ledger |
+| INV-REWIND-11 | S | A checkpoint represents a consistent execution boundary across all participating resources (machine snapshot, workspace mount manifest, session stores, watermarks). | `daimyo-engine` + `daimyo-vfs` |
+| INV-REWIND-12 | S | Interrupted restoration cannot expose a partially restored session as runnable (restoration transitions through a recoverable `restoring` lifecycle). | `daimyo-kernel` + `daimyo-models` + `daimyo-engine` |
+
 ## Defects found by verification
 
 Each is fixed, kept as a failing `*-head` model run and pinned by a
@@ -269,9 +288,11 @@ Not verified here; their correctness is assumed:
   `bins/daimyo-sidecar` `grants.rs` `a_rewritten_file_is_picked_up`,
   `mcp_tests.rs` `denied_tools_call_is_refused_without_any_upstream_contact`;
   the outbox's crash windows: `machines_test.rs`, at the transaction level).
-- pg_loro 2dc8513 misses a conflicting write by a peer already present in
-  the reader's version vector (found running INV-STORE-4 live; reported
-  upstream). Until fixed, INV-STORE-4 on the pg_loro backend holds only for
-  writers absent from the reader's version vector.
+- `pg_loro` `2dc8513` missed a conflicting write by a peer already present in
+  the reader's version vector (found running INV-STORE-4 live). Fixed upstream
+  in `pg-loro` `cf9d448` (`decode_version` strictly decodes version vectors
+  without frontier ambiguity); until `aether-postgres:19.0` is rebuilt with
+  `cf9d448`, INV-STORE-4 on the `pg_loro` backend holds only for writers absent
+  from the reader's version vector.
 - Field disclosure (cell-level masking) is decided by the engine; pg_cedar
   field actions are not delegated to the database.

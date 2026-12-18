@@ -1,7 +1,7 @@
 ---
 status: active
 created: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 ---
 
 # Daimyo — Feature Roadmap & Architectural Decisions
@@ -18,14 +18,15 @@ High-level roadmap for evolving Daimyo from a task/session/workflow control plan
 
 ## Implementation status
 
-The 39 features below describe the target behavior. This snapshot covers the local `feat/p0-explain-event` branch at `c7f1a47d` plus work in progress. The main branch was at `8ed6e932`. See the [implementation plan](plans/2026-12-17-p0-p1-build.md) for individual changes.
+The 42 features below describe the target architecture. **P0 (`#1–#10`), P1a (`#11–#20`), P1b (`#21–#26`), and Layered Verification (`V1–V5`)** are merged on `main` (`5e6875d9`). See the [implementation plan](plans/2026-12-17-p0-p1-build.md) and [invariant registry](invariants.md) for details.
 
-| Phase | Implemented on the branch | What remains to verify or finish |
+| Phase | Landed on `main` | What remains to verify or finish |
 | --- | --- | --- |
-| P0 · #1–10 | [Machine kernel](../crates/daimyo-machine/src/eval.rs), [session and swarm host](../crates/daimyo-engine/src/session/machine_host.rs), durable inbox, turn dispatch, grant narrowing and event diagnostics. Workflows reuse guard selection and transition limits. | Verify compatibility with existing workflows. The kernel records `compact` and `isolated` requests. Enforce them in the harness and test what the next turn can see before relying on them for isolation. |
-| P1a · #11–20 | Swarm controllers, workflow members, reactive boards, pools, fenced leases, sandbox attachment, rolling budgets and persistent membership have implementation paths. See [swarm scenarios](../crates/daimyo-engine/tests/swarms.rs). | Exercise a complete Cicada build and Metatron campaign under member replacement, cancellation and lease loss. Check that late results cannot settle reassigned work. |
-| P1b · #21–26 | [Store APIs](../crates/daimyo-engine/src/stores/mod.rs), attachments, subscriptions, transactional writes and extension integration are present. | Verify the actual Daimyo cluster cutover separately. Test disclosure, revocation, concurrent updates and restart recovery with the target extensions enabled. |
-| P1c–P3 · #27–39 | Existing checkpoints, replay guards, forks and pooled Molecule execution provide a starting point. | Qualify each harness, then extend recovery, migrations, local development, simulation and performance testing. |
+| P0 · #1–10 | [Machine kernel](../crates/daimyo-machine/src/eval.rs), [shared machine host](../crates/daimyo-engine/src/machine_host/), durable inbox, multi-op turn dispatch, compact/isolated context policies, grant narrowing, and `explain-event` diagnostics. | Live verification with real Cicada/Metatron workloads (including Risk #2: whether external CLI harnesses refresh `tools/list` on mid-session grant narrowing). |
+| P1a · #11–20 | Swarm machines, polymorphic workflow/session members, reactive boards, scaled role pools, fenced leases, sandbox attachment, rolling budgets, persistent swarms, and deadlock detection ([swarms.rs](../crates/daimyo-engine/tests/swarms.rs)). | Exercise a full Cicada build and Metatron campaign under member replacement, cancellation, and lease loss; decouple compute-only `#17` sandboxes from durable workspaces in `#42`. |
+| P1b · #21–26 | [Store APIs](../crates/daimyo-engine/src/stores/mod.rs), attachments, subscriptions, same-TX writes, Helm `cnpg.aether`, and live `aether-postgres:19.0` (`pg_cedar`, `pg_lattice`, `pg_loro`) tests. | Cluster PG-19 cutover on rebuilt `aether-postgres:19.0` (picking up verified `pg-cedar`, `pg-lattice`, and `pg-loro` `cf9d448` fixing the returning-peer `stale_paths` bug); enable `PG19_IMAGE` and nightly `DAIMYO_NIGHTLY=1` in GitLab CI. |
+| V1–V5 | [docs/invariants.md](invariants.md), zero-dep [daimyo-kernel](../crates/daimyo-kernel), 5 Stateright models in [daimyo-models](../crates/daimyo-models) (531k states, 7 defects fixed & pinned), PG17/PG-19 fault injection, and 5/5 Kani proofs in [verification/kani](../verification/kani). | Run first GitLab CI MR + nightly verification pipelines. |
+| P1c–P3 · #27–42 | Existing session checkpoints, S3/PVC workspace rewinds, interrupted-tool replay guards, and pooled Molecule execution provide the base. | Build P1c Execution History (`#40–#41`), recovery/migration/chaos (`#27–#29`), P2 `daimyo-vfs` workspaces + SDKs + `daimyo dev` + Pop UI (`#42`, `#30–#32`), and P3 (`#33–#39`). |
 
 ## Locked Architectural Decisions
 
@@ -44,6 +45,21 @@ The 39 features below describe the target behavior. This snapshot covers the loc
 | **D11** | **Declarative scaled role pools (`min`, `max`, `scaleOn`, `idleRetire`) decide live worker count `N` deterministically.** | Callers post Board items to a `role` (not hardcoded member aliases). Daimyo grows up to `N = min(unblocked non-colliding Board items, role.max, swarm.maxConcurrentSessions, budget headroom, org runtime quota, optional sandbox capacity lease)` and shrinks in two stages: hibernate (`idleTtl`) → close excess (`idleRetire`). |
 | **D12** | **Flat introspection, `"why didn't this event wake my machine?"` diagnostics, static validation, and deterministic testing are P0—not P2.** | Avoids UI endpoint stitching and NATS/inbox guesswork from day one. Visual UIs live in Pop/apps on top of these flat APIs. |
 | **D13** | **Git stays the source of truth for code, specs, schemas, and fixtures; SDKs compile to declarative machine IR.** | Never transcribe code specs into ad-hoc `StateStore` JSON blobs—store operational records and `{ repo, branch, sha, paths }` pointers. Keep TS/Python SDKs compiling to the declarative machine IR to preserve 0-LLM Rust execution, static validation, and TLA+ formal checks. |
+| **D14** | **Unified internal Execution History (`Machine Journal` + `Turn Journal` + `Effect Ledger` → `Checkpoints` & `Epochs` → one `Restoration` engine).** | Keeps physical storage separated by transactional boundary (no monolithic GateLog service, no user-facing `Effect` CRUD resource) while powering `recover`, `rewind`, `fork`, `upgrade`, `simulate`, and `replay` through one restoration mechanism. Uses event-tiered persistence (buffer streaming deltas, durable boundaries for model results and external writes, compressed turn segments + blob offload, bounded O(1) recovery cost), three independent effect dimensions (`scope × retry × reversal`), four undo verbs (`restore` / `cancel` / `compensate` / `acknowledge`), and 12 timeline/authority invariants (`INV-REWIND-1..12`). |
+| **D15** | **Storage-agnostic dynamic `Workspace` via internal `crates/daimyo-vfs`; agents own durable workspaces and borrow compute.** | Separates durable files (`Workspace`, dynamic authorized mount table) from replaceable execution (`Molecule` Wasm or on-demand `Kata` Sandbox). Agents decide *what* to mount within grants/machine-state ceilings; Daimyo decides *how* to materialize it through capability-aware `WorkspaceBackend` implementations (`journal`, `pvc`, `ephemeral`, and `layerfs` pending K8s/Kata/compile qualification). Git stays the repository publication protocol (D13); build caches stay disposable; no separate VFS daemon or user-facing CRD. |
+
+### Target Session Anatomy
+
+```text
+Session
+├── Machine       How I behave        (daimyo-machine + daimyo-kernel)
+├── Grants        What I'm allowed    (daimyo-authz + daimyo-broker + sidecar)
+├── Stores        What I know         (MemoryStore, StateStore, DocStore)
+├── Workspace     What I'm working on (daimyo-vfs dynamic mount table)
+├── Compute       What I execute with (Molecule Wasm / on-demand Kata Sandbox)
+├── Budget        What I can spend    (hierarchical/rolling micro-USD limits)
+└── History       What I've done      (Journal + Turn Log + Effect Ledger + Checkpoints)
+```
 
 ---
 
@@ -116,7 +132,7 @@ flowchart TB
 | 14 | **Collective coordination primitives** | Support barriers, quorum, voting, collective guards, and completion conditions over member states, board items, and stores. |
 | 15 | **Dynamic swarm composition & scaled role pools** | Board-by-role dispatch with declarative role pools (`min`/`max`, `scaleOn: board`, `idleTtl` hibernate → `idleRetire` close) plus programmatic recruit, replace, and retire. |
 | 16 | **Capability-bound fenced `Lease`s** | General `org \| project \| swarm` leases (`exclusive \| shared \| capacity: K`, prefix conflict, monotonic `fencing_token`, turn/state/run auto-release, auto-heartbeat, optional proxy/grant enforcement, 0-LLM `await`). |
-| 17 | **Swarm-attached shared `Sandbox`es** | Attach `SandboxClass` VMs to a Swarm (shared live integration env or per-builder `git worktree` + `sccache` build VM) with scoped member `exec`. Declare which files survive VM replacement and how to restore them independently of the conversation. |
+| 17 | **Swarm-attached shared `Sandbox`es** | Attach `SandboxClass` compute environments to a Swarm (shared live integration env or native build VM) with scoped member `exec`. As `#42` lands, `Sandbox` narrows to compute + isolation + lifecycle attached to a `Workspace` (independent sandbox storage remains optional only for long-running stateful services). |
 | 18 | **Hierarchical & rolling resource governance** | Allocate and enforce nested budgets, rolling/epoch caps, concurrency, and permissions across Swarm → Session / Workflow trees. |
 | 19 | **Persistent swarms** | Support indefinitely addressable teams with independently sleeping Molecule/cold members. |
 | 20 | **Coordinated cancellation, deadlock detection & flat Swarm view** | Safe recursive `:close` and compensating transitions, wait-graph circular-wait detection across boards/leases/approvals/members, and a single-screen Swarm read API. |
@@ -137,13 +153,15 @@ flowchart TB
 
 ---
 
-## P1c — Deep Reliability & Lifecycle
+## P1c — Deep Reliability, Execution History & Lifecycle
 
 | # | Feature | Purpose |
 |---|---|---|
-| 27 | **Fine-grained reasoning recovery** | Resume interrupted turns at recorded model/tool execution boundaries (full on Molecule/Strands; checkpoint + replay-guard on external CLI harnesses). |
-| 28 | **In-place machine versioning & migration** | Upgrade long-lived sleeping sessions and persistent swarms safely across state-graph and schema changes. |
-| 29 | **Recovery & fault-injection testing** | Continuous chaos suite verifying correctness across crashes, retries, concurrent inbox races, lease expiry, and rolling deployments. |
+| 40 | **Internal effect ledger** | Append-only history of executed operations and consequences (logically distinct from the `machine_effects` dispatch outbox; no user-facing `Effect` CRUD resource). Derived from runtime primitives and explicit tool/grant contracts along three orthogonal dimensions: `scope` (`private \| shared \| external`), `retry` (`safe \| idempotent \| reconcile \| unsafe`), and `reversal` (`none \| restore \| compensate \| irreversible`), plus lifecycle `scheduled → running → completed \| failed \| uncertain \| compensated`. MCP annotations are advisory hints only; unmediated open-egress sandbox turns are tagged `unmediated_egress`. |
+| 41 | **Execution checkpoints, epochs & unified restoration** | Consistent checkpoints capturing `(epoch, turn, machineJournalSeq, machineRevision, machineSnapshot, workspaceMountManifest, inboxWatermark, effectWatermark, stateStoreVersions, docStoreVersions)` plus monotonic timeline `epoch` fencing tokens. One internal **Checkpoint Restoration Engine** drives `recover`, `rewind`, `fork`, `upgrade`, `simulate`, and `replay` with explicit verbs (`restore` owned state, `cancel` in-flight work, `compensate` supported completed ops, `acknowledge` permanent external effects) and mandatory preflight (`--dry-run`) blocking on unresolved `uncertain` effects. Adds historical `StateStore` fork/restore by watermark, compressed turn segments + blob offload for bounded O(1) recovery cost, and `INV-REWIND-1..12` (including recoverable `restoring` lifecycle `INV-REWIND-12`). |
+| 27 | **Fine-grained reasoning recovery** | Resume interrupted turns at recorded model/tool execution boundaries consuming `#40` Effect Ledger and `#41` Checkpoints (full on Molecule/Strands; checkpoint + replay-guard on external CLI harnesses). Apply event-tiered persistence: buffer streaming deltas, commit durable boundaries for completed model responses and external mutation intent/outcome, and compact completed turns into compressed segments. |
+| 28 | **In-place machine versioning & migration** | Upgrade long-lived sleeping sessions and persistent swarms safely across state-graph and schema changes, built on `#41`'s Restoration Engine — enabling the primary real workflow of **restarting or forking from checkpoint X on a new compatible revision**. |
+| 29 | **Recovery & fault-injection testing** | Continuous chaos suite verifying correctness across crashes, retries, concurrent inbox races, lease expiry, interrupted restoration (`INV-REWIND-12`), and rolling deployments. |
 
 ### Recovery acceptance tests (#27–29)
 
@@ -159,13 +177,14 @@ Run these tests together on a Cicada build with concurrent builders and reviewer
 
 ---
 
-## P2 — Developer & Operator Experience
+## P2 — Workspace Unification, Developer & Operator Experience
 
 | # | Feature | Purpose |
 |---|---|---|
+| 42 | **Dynamic versioned workspaces & lazy compute (`crates/daimyo-vfs`)** | Internal shared workspace crate (filesystem counterpart to `daimyo-machine`; no separate daemon or user-facing CRD) with a capability-aware `WorkspaceBackend` trait (`snapshots`, `branching`, `incremental_sync`, `lazy_reads`, `native_mounting`) over `backends/{journal, pvc, ephemeral, layerfs}` and pure mount-narrowing/fencing rules in `daimyo-kernel`. Agents dynamically compose authorized mounts (`workspace_mount/unmount/list/fork/diff/checkpoint`, `shell(..., { compute })`), edit in Molecule Wasm, and attach on-demand Kata compute to the same logical workspace while keeping build caches disposable and Git as repository publication protocol (D13, D15). Qualify LayerFS (including Postgres-backed multi-machine mode) against zero-copy S3 journals and PVCs on K8s + Kata + concurrent Rust/TS builds before adoption. **Legacy consolidation & retirement:** unify session and sandbox filesystem access behind `daimyo-vfs`, replace manual tar-sync, agent-managed `git clone`, worktree bookkeeping, and compute-bound persistence with compatibility adapters during Cicada/Metatron migration, then retire superseded implementations. |
 | 30 | **Typed machine SDKs (TS & Python)** | Author machines, events, operations, leases, and store bindings in TypeScript and Python compiling down to Daimyo's declarative machine IR. |
 | 31 | **Lightweight local dev runtime (`daimyo dev`)** | Single-process local execution with Molecule, mock LLMs, and simulated clocks without a full K8s deployment. |
-| 32 | **Visual statechart, Swarm & Store inspectors (Pop UI)** | Live statechart viewer, Swarm board/member inspector, unified execution timeline, and live `StateStore` / collaborative `DocStore` explorer built on P0/P1's flat APIs. |
+| 32 | **Visual statechart, Swarm, Store & History inspectors (Pop UI)** | Live statechart viewer, Swarm board/member/lease inspector, unified Execution History (`#40` Effect Ledger + `#41` Checkpoints), and live `StateStore` / collaborative `DocStore` explorer built on P0/P1's flat APIs. |
 
 ---
 
@@ -173,13 +192,13 @@ Run these tests together on a Cicada build with concurrent builders and reviewer
 
 | # | Feature | Purpose |
 |---|---|---|
-| 33 | **Deterministic historical replay** | Reconstruct and regression-test machine execution from recorded inputs, signals, and tool/model outcomes. |
-| 34 | **Machine-aware fork & rewind** | Extend session branching to behavioral machine state and attached `StateStore`/`DocStore` state together. |
+| 33 | **Deterministic historical replay** | Reconstruct and regression-test machine execution from `#40` recorded outcomes and `#41` checkpoints without re-executing external effects. |
+| 34 | **Machine-aware fork & rewind** | Full public `:fork` and `:rewind` policies across behavioral machine state, `#42` dynamic workspace mounts, and attached `StateStore`/`DocStore` watermarks over `#41`'s Restoration Engine, plus optional opt-in declarative `compensate:` hooks (freshly authorized and independently journaled). |
 | 35 | **Gnomon-backed simulation** | Explore isolated counterfactual execution histories and application data once `so/gnomon` adds PG-19 support (currently PG 16/18). |
-| 36 | **Multi-agent swarm simulation** | Test emergent interactions and convergence across multiple autonomous Session Machines before deploying. |
+| 36 | **Multi-agent swarm simulation** | Test emergent interactions and convergence across multiple autonomous Session Machines over `#41` checkpoints before deploying. |
 | 37 | **Formal machine verification** | Compile declarative machines + grant-narrowing rules to bounded TLA+ (via Molecule's bundled `everystate.wasm`) to verify safety and deadlock invariants. |
-| 38 | **Behavioral revision evaluation** | Compare machine revisions, models, prompts, and swarm configurations against equivalent scenarios. |
-| 39 | **Runtime performance optimization** | Compare engine-only transitions, the existing shared Molecule pool, dedicated Kata pods and attached sandboxes on equivalent eligible work. Measure cold and warm latency, throughput, cost, memory and storage. Target sub-50 ms p99 for zero-LLM wake and transition, no resident worker per dormant machine and bounded storage per sleeping session. |
+| 38 | **Behavioral revision evaluation** | Compare machine revisions, models, prompts, and swarm configurations from the same `#41` checkpoint against equivalent scenarios. |
+| 39 | **Runtime performance optimization** | Benchmark engine-only transitions, shared Molecule pool, dedicated Kata pods, attached sandboxes, and `daimyo-vfs` backends (`S3 journal` vs `PVC` vs `LayerFS`), plus GateLog-style long-session scaling at **100 / 1k / 10k / 100k turns** (storage amplification, bytes written per turn, WAL volume, cold/warm resume latency). Target sub-50 ms p99 zero-LLM wake, O(1) bounded resume cost independent of total turn count, no resident worker per dormant machine, and stateless Molecule worker correctness (warm affinity as optimization only). |
 
 ---
 
@@ -201,7 +220,9 @@ Non-goal: proving the SQL. Statements are covered by integration tests against t
 
 ## Non-Goals
 
-- **No user-facing `Effect` resource or separate `MachineInstance` identity:** `Session`, `Swarm`, and `Workflow` remain the only actor/process identities (D1).
+- **No user-facing `Effect` resource, VFS CRD, or separate `MachineInstance` identity:** `Session`, `Swarm`, and `Workflow` remain the only actor/process identities (D1); Effect Ledger (`#40`) and `daimyo-vfs` (`#42`) are internal runtime subsystems exposed via existing `Session`/`Workspace` APIs (D14, D15).
+- **No separate GateLog or VFS daemon:** Execution history and workspace management live inside Daimyo's runtime over existing Postgres/S3/PVC (and evaluated embedded/PG-backed LayerFS) rather than introducing new cluster control-plane services (D14, D15).
+- **No automatic external compensation saga engine in P1c:** P1c implements `restore` (owned state), `cancel` (in-flight Daimyo work), `acknowledge` (completed external effects), and reconciliation for `uncertain` effects; optional external `compensate:` hooks stay opt-in and freshly authorized (`#34`).
 - **No 4th store type for work dispatch:** `Swarm Board` stays a built-in Swarm primitive (D3).
 - **No custom native Postgres extension for Leases:** Fenced leases stay in plain Postgres SQL + `daimyo-engine` (D7).
 - **No arbitrary TS/Python execution inside the transition engine:** SDKs compile to declarative machine IR (D13).
