@@ -77,6 +77,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-5 | S | Task states follow exactly the §8.1 edges; terminal states (`succeeded`, `needs_review`, `failed`, `canceled`, `timed_out`, `lost`, `rejected`) have no outgoing edge. | `daimyo-kernel/src/task.rs` `next` (via `daimyo-engine/src/machine.rs` `next_state`); `daimyo-store/src/tasks.rs` `transition` (CAS on `from`) |
 | INV-BOARD-6 | S+L | A `scaleOn: board` pool recruits exactly the role items that no free (idle or booting) member takes, up to `max`; busy members are not capacity, and a later pass over the same queue recruits nothing. | `daimyo-kernel/src/pool.rs` `growth`; `daimyo-engine/src/swarm/machine.rs` `reconcile_pools` |
 | INV-BOARD-7 | S | An item a machine requests passes the same board checks as any create: its `blockedBy` ids exist in the swarm, number at most 32 and form no cycle, or nothing is created; it opens only when every blocker is `done`. | `daimyo-machine/src/eval.rs` (`requestBoard.blockedBy`); `daimyo-engine/src/swarm/machine.rs` `requestBoard` → `swarm/mod.rs` `create_item`, `validate_blockers` |
+| INV-BOARD-8 | S+L | Workflow member runs follow ownership: an explicit item cancel cancels the item's run whatever the policy; a swarm closing cancels a member's active runs only when it declared `onParentClose: cancel` (`abandon`, the default, lets them finish and settle their items); a swarm no longer open starts no run. | `daimyo-kernel/src/member.rs` `starts_run`, `cancels_run`; `daimyo-store/src/board_members.rs` `dispatchable`, `canceled_runs`; `daimyo-workflow/src/board_members.rs` `dispatch_once` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
@@ -87,6 +88,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-5 | `settlement.rs` `task_runs_follow_the_diagram` | — | `daimyo-engine` task-machine proptests | — | — | `test` |
 | INV-BOARD-6 | `pool.rs` `growth_fills_the_queue_within_max`, `a_second_pass_recruits_nothing`, `busy_members_never_block_growth` | — | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` | — | — | `test` |
 | INV-BOARD-7 | — | — | `swarms.rs` `request_board_lays_out_a_dag_through_the_board_checks`, `swarm_items_cas_cycles_unblock_and_spend_tail_safety` | — | — | `test` |
+| INV-BOARD-8 | `member.rs` `a_closed_swarm_starts_nothing`, `cancels_follow_ownership` | `members` "a closed swarm starts no run", "a close never cancels an abandoned run", "no cancel member's run outlives its swarm", "an explicit cancel reaches the run" | `daimyo-workflow` `engine.rs` `a_closing_swarm_cancels_or_abandons_member_runs_by_policy_and_starts_none` | — | — | `test` |
 
 ## Capabilities (`INV-CAPS-*`)
 
@@ -207,6 +209,7 @@ failed on the old code.
 | R1 | `requestBoard` put its input in `metadata.input` and `insert_item` never wrote the `input` column, so a workflow member's run started with `input: null`; API-created items lost it too. | items carry a structured `input` to the column the member dispatcher reads | `swarms.rs` `board_input_reaches_a_workflow_member_from_a_machine_and_the_api` |
 | R2 | `scaleOn: board` subtracted every member, busy ones included, from the queue: one builder busy on a long item stranded the next build. | kernel `pool::growth` counts only free members (INV-BOARD-6) | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` |
 | R3 | A store wake copied the whole record into each subscriber's inbox, past its attachment's field filter, and kept it after the attachment narrowed. | wakes name the record only; the host reads it at decision time, gated and filtered (INV-AUTH-6) | `swarms.rs` `store_wakes_carry_no_data_and_guards_read_only_disclosed_fields` |
+| R4 | The workflow member dispatcher never looked at the swarm: it started runs for items of a closed swarm, and a member could not tie its runs to the swarm's lifetime (a close never cancelled them). Found modelling the close path. | `onParentClose` on workflow members; dispatch and cancel decided by kernel `member::starts_run` / `cancels_run` (INV-BOARD-8) | `engine.rs` (`daimyo-workflow`) `a_closing_swarm_cancels_or_abandons_member_runs_by_policy_and_starts_none`; model `members-head` |
 
 ## Assumptions
 
@@ -246,6 +249,7 @@ per counterexample.
 | `board` | one item, two members, two attempts, lease expiry, cooperative cancel, CAS against stale reads, the `board_settle` trigger | 494,801 | 3,315,432 | 27 | — (no defect) |
 | `budget` | parent `p` (10) over leaves `a` (8) and `b` (6), asks of 5, cost readings {0, 3, 7}, a provider reading of 9 | 8,178 | 36,738 | 14 | — (no defect) |
 | `grants` | one store, one attached recipient, a read and a write call, one detach, one close (direct or by host scope) | 43 | 81 | 9 | 160 states; fails "no write outlives its revocation", "no live grant without authority" |
+| `members` | one `abandon` member with two items, one `cancel` member with one item, owner cancels while open, one close, runs that finish or are cancelled | 735 | 1,758 | 11 | 904 states; fails "a closed swarm starts no run", "no cancel member's run outlives its swarm" |
 
 Proptest suites run 256 cases per property by default, 2,048 in
 `verify:kernel` and 100,000 in the nightly `verify:kernel:deep`.

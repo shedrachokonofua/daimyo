@@ -1556,6 +1556,12 @@ pub async fn get_swarm_view(
 pub struct WorkflowMemberRequest {
     /// A workflow in the swarm's project.
     pub workflow: String,
+    /// What the swarm closing does to the member's running runs: `abandon`
+    /// (default: they finish and settle their items) or `cancel`. An
+    /// explicit item cancel cancels its run either way.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
 }
 
 /// `PUT /v1/swarms/{id}/workflow-members/{alias}`: a workflow member.
@@ -1592,7 +1598,13 @@ pub async fn put_workflow_member(
     };
     match state
         .swarms()
-        .add_workflow_member(&principal, &id, &alias, &body.workflow)
+        .add_workflow_member(
+            &principal,
+            &id,
+            &alias,
+            &body.workflow,
+            body.on_parent_close.unwrap_or_default(),
+        )
         .await
     {
         Ok(member) => Json(member).into_response(),

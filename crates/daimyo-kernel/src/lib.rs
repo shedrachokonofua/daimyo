@@ -10,6 +10,7 @@
 //! | [`board`] | board item updates and settlements | `INV-BOARD-1..4` |
 //! | [`edges`] | edge selection and the transition budget | `INV-INBOX-7, 8` |
 //! | [`grant`] | data-store grant actions and reuse | `INV-AUTH-2, 3` |
+//! | [`member`] | workflow member runs across a swarm's close | `INV-BOARD-8` |
 //! | [`pool`] | role pool growth for `scaleOn: board` | `INV-BOARD-6` |
 //!
 //! Rules every module keeps, so Verus can check the same source rustc
@@ -29,5 +30,6 @@ pub mod caps;
 pub mod edges;
 pub mod grant;
 pub mod lease;
+pub mod member;
 pub mod pool;
 pub mod task;

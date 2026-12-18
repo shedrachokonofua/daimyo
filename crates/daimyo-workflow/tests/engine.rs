@@ -5557,7 +5557,14 @@ async fn a_workflow_swarm_member_runs_its_board_items_and_its_runs_settle_them()
     for (alias, workflow) in [("builder", "builder"), ("sleeper", "slow")] {
         assert!(
             daimyo_store::board_members::add(
-                &mut tx, &swarm, ORG, PROJECT, alias, workflow, &principal
+                &mut tx,
+                &swarm,
+                ORG,
+                PROJECT,
+                alias,
+                workflow,
+                &principal,
+                daimyo_kernel::member::ClosePolicy::Abandon,
             )
             .await
             .unwrap()
@@ -5565,7 +5572,14 @@ async fn a_workflow_swarm_member_runs_its_board_items_and_its_runs_settle_them()
     }
     assert!(
         !daimyo_store::board_members::add(
-            &mut tx, &swarm, ORG, PROJECT, "builder", "slow", &principal
+            &mut tx,
+            &swarm,
+            ORG,
+            PROJECT,
+            "builder",
+            "slow",
+            &principal,
+            daimyo_kernel::member::ClosePolicy::Abandon,
         )
         .await
         .unwrap(),
@@ -5642,4 +5656,98 @@ async fn a_workflow_swarm_member_runs_its_board_items_and_its_runs_settle_them()
         .await
         .unwrap();
     assert_eq!(status, "canceled");
+}
+
+// A swarm closing is a cascade, not an explicit cancel: each workflow
+// member's running runs follow its declared `onParentClose` (INV-BOARD-8).
+// Before, a member could not choose (closing never touched its runs), and
+// the dispatcher still started runs for items of a closed swarm.
+#[tokio::test]
+async fn a_closing_swarm_cancels_or_abandons_member_runs_by_policy_and_starts_none() {
+    use daimyo_kernel::member::ClosePolicy;
+    let w = World::new(&[]).await;
+    w.mirror(
+        "slow",
+        spec(json!([{"id": "pause", "timer": {"until": "\"2999-01-01T00:00:00Z\""}}])),
+    )
+    .await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let [kept, stopped, late] = [(); 3].map(|()| ulid::Ulid::generate().to_string());
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    let principal = serde_json::to_value(user()).unwrap();
+    for (alias, policy) in [
+        ("keeper", ClosePolicy::Abandon),
+        ("stopper", ClosePolicy::Cancel),
+    ] {
+        assert!(
+            daimyo_store::board_members::add(
+                &mut tx, &swarm, ORG, PROJECT, alias, "slow", &principal, policy
+            )
+            .await
+            .unwrap()
+        );
+    }
+    for (id, alias) in [(&kept, "keeper"), (&stopped, "stopper")] {
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by,assignee) VALUES($1,$2,$3,'rollout','open','owner',$4)").bind(id).bind(&swarm).bind(ORG).bind(alias).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let admission = w.admission();
+    assert_eq!(
+        daimyo_workflow::board_members::dispatch_once(&admission)
+            .await
+            .unwrap(),
+        2
+    );
+    let run_of = |item: String| {
+        let store = w.store.share();
+        async move {
+            let mut tx = store.engine_tx().await.unwrap();
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT member_run_id FROM board_items WHERE id=$1",
+            )
+            .bind(&item)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+        }
+    };
+    let kept_run = run_of(kept.clone()).await.expect("kept run");
+    let stopped_run = run_of(stopped.clone()).await.expect("stopped run");
+
+    // An item queued just before the close, then the swarm closes.
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by,assignee) VALUES($1,$2,$3,'late','open','owner','keeper')").bind(&late).bind(&swarm).bind(ORG).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE swarms SET state='closed' WHERE id=$1")
+        .bind(&swarm)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    daimyo_workflow::board_members::dispatch_once(&admission)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.settle(&stopped_run, Duration::from_secs(5)).await,
+        WorkflowRunState::Canceled,
+        "a cancel member's run ends with its swarm"
+    );
+    assert!(
+        !w.run_row(&kept_run).await.state.is_terminal(),
+        "an abandon member's run outlives its swarm"
+    );
+    assert_eq!(
+        run_of(late.clone()).await,
+        None,
+        "a closed swarm starts no run"
+    );
+    // The abandoned run still records its outcome on its item.
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM board_items WHERE id=$1")
+        .bind(&kept)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(status, "in_progress");
 }

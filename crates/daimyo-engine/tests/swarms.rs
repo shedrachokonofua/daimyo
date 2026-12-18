@@ -2708,7 +2708,8 @@ async fn add_workflow_member(h: &SwarmHarness, swarm: &str, alias: &str, workflo
             h.project.as_str(),
             alias,
             workflow,
-            &principal
+            &principal,
+            daimyo_kernel::member::ClosePolicy::Abandon,
         )
         .await
         .unwrap()

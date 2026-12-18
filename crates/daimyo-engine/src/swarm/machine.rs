@@ -775,12 +775,15 @@ impl Swarms {
     /// `PUT /v1/swarms/{id}/workflow-members/{alias}`: makes a workflow of
     /// the swarm's project a member (#12). Board items assigned to `alias`
     /// start runs of it, as `principal`; each run's end settles its item.
+    /// `on_parent_close` says what the swarm closing does to its running
+    /// runs (INV-BOARD-8).
     pub async fn add_workflow_member(
         &self,
         principal: &Principal,
         id: &SwarmId,
         alias: &str,
         workflow: &str,
+        on_parent_close: daimyo_types::crd::ClosePolicy,
     ) -> Result<daimyo_store::board_members::WorkflowMember, Problem> {
         super::validate_swarm_alias(alias).map_err(super::invalid)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
@@ -809,6 +812,14 @@ impl Swarms {
             alias,
             workflow,
             &serde_json::to_value(principal).unwrap_or_default(),
+            match on_parent_close {
+                daimyo_types::crd::ClosePolicy::Abandon => {
+                    daimyo_kernel::member::ClosePolicy::Abandon
+                }
+                daimyo_types::crd::ClosePolicy::Cancel => {
+                    daimyo_kernel::member::ClosePolicy::Cancel
+                }
+            },
         )
         .await
         .map_err(unavailable)?;

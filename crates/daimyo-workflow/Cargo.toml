@@ -36,6 +36,7 @@ http.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+daimyo-kernel.workspace = true
 proptest.workspace = true
 sqlx.workspace = true
 serde_yaml.workspace = true
