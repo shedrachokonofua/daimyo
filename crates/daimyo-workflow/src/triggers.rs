@@ -501,8 +501,14 @@ impl TriggerConsumer {
         let workflow_rows = workflows::list_by_org(&mut tx, org.as_str())
             .await
             .unwrap_or_default();
+        let machine_rows = daimyo_store::machine_triggers::active(&mut tx, org.as_str())
+            .await
+            .unwrap_or_default();
         drop(tx);
-        let mut loaded = LoadedTriggers::default();
+        let mut loaded = LoadedTriggers {
+            machines: machine_rows,
+            ..LoadedTriggers::default()
+        };
         for row in agent_rows {
             let Ok(spec) = serde_json::from_value::<AgentSpec>(row.spec) else {
                 continue;
@@ -714,6 +720,14 @@ impl TriggerConsumer {
         if flush_now && let Err(err) = self.flush_due_batches_with(org, triggers).await {
             warn!(org = %org, error = %err, "early trigger batch flush failed");
         }
+        // Machine subscriptions: an `external` inbox item per match, once per
+        // (subscription, event id), committed before the ack.
+        if !self
+            .deliver_to_machines(org, subject, &event, triggers)
+            .await
+        {
+            return false;
+        }
         // Event waits and running `swarm` steps last: matches flag their
         // workflow runs idempotently, so redelivery is safe.
         let engine = WorkflowEngine::new(self.deps.clone());
@@ -744,6 +758,74 @@ impl TriggerConsumer {
             }
         }
         true
+    }
+
+    /// Delivers `event` into every subscribed machine whose subject matches
+    /// and whose filter passes (INV-TRIG-1). Returns `false` to retry (the
+    /// database failed); a filter error skips that subscription only.
+    async fn deliver_to_machines(
+        &self,
+        org: &OrgName,
+        subject: &str,
+        event: &CloudEvent,
+        triggers: &LoadedTriggers,
+    ) -> bool {
+        let candidates: Vec<_> = triggers
+            .machines
+            .iter()
+            .filter(|s| subject_matches(&s.subject, subject))
+            .collect();
+        if candidates.is_empty() {
+            return true;
+        }
+        let event_json = serde_json::to_value(event).unwrap_or(Value::Null);
+        let Ok(mut tx) = self.deps.store.engine_tx().await else {
+            return false;
+        };
+        for sub in candidates {
+            let (data, input) =
+                match daimyo_store::machine_triggers::scope_of(&mut tx, &sub.instance_id).await {
+                    Ok(Some(scope)) => scope,
+                    Ok(None) => continue,
+                    Err(_) => return false,
+                };
+            match daimyo_machine::triggers::matches(
+                sub.filter.as_deref(),
+                &event_json,
+                &data,
+                &input,
+            ) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(err) => {
+                    warn!(org = %org, instance = %sub.instance_id, subscription = %sub.name,
+                          error = %err, "machine trigger filter failed; not delivered");
+                    continue;
+                }
+            }
+            let item = daimyo_store::machines::NewItem {
+                id: ulid::Ulid::generate().to_string(),
+                kind: daimyo_types::machine::EventKind::External
+                    .as_str()
+                    .to_owned(),
+                name: Some(sub.name.clone()),
+                payload: daimyo_machine::triggers::payload(&sub.name, subject, &event_json),
+                author_kind: daimyo_types::machine::AuthorKind::Service
+                    .as_str()
+                    .to_owned(),
+                trust: "external".to_owned(),
+                sender: Some(format!("trigger:{subject}")),
+                hop: 0,
+                dedupe_key: Some(daimyo_machine::triggers::dedupe_key(&sub.name, &event.id)),
+            };
+            if daimyo_store::machines::deliver(&mut tx, &sub.instance_id, org.as_str(), &item)
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        tx.commit().await.is_ok()
     }
 
     /// Evaluates one agent trigger whose subject matched against `event`,
@@ -921,6 +1003,8 @@ struct LoadedTriggers {
     agents: Vec<(AgentName, ProjectName, Vec<daimyo_types::crd::TriggerSpec>)>,
     /// `(workflow, project, triggers)` for every workflow with triggers.
     workflows: Vec<(String, ProjectName, Vec<daimyo_types::crd::WorkflowTrigger>)>,
+    /// External trigger subscriptions of active swarm and session machines.
+    machines: Vec<daimyo_store::machine_triggers::Subscription>,
 }
 
 /// Why one trigger could not start its task.
@@ -941,21 +1025,7 @@ fn retryable(problem: &Problem) -> bool {
 
 /// Whether `pattern` (a NATS subject with `*`/`>` wildcards) matches `subject`.
 fn subject_matches(pattern: &str, subject: &str) -> bool {
-    let mut pattern = pattern.split('.').peekable();
-    let mut subject = subject.split('.').peekable();
-    loop {
-        match (pattern.next(), subject.next()) {
-            (Some(">"), _) => return true,
-            (Some("*"), Some(_)) => {}
-            (Some(want), Some(got)) if want == got => {}
-            (None, None) => return true,
-            (None, Some(_)) | (Some(_), None) => return false,
-            (Some(_), Some(_)) => return false,
-        }
-        if pattern.peek().is_none() && subject.peek().is_some() {
-            return false;
-        }
-    }
+    daimyo_machine::triggers::subject_matches(pattern, subject)
 }
 
 /// Evaluates a trigger's CEL filter (absent filters always match).

@@ -1,9 +1,7 @@
 //! The `Sessions` API over a session's machine: view, inbox delivery,
 //! explain (the host itself is [`crate::machine_host`]).
 
-use chrono::Utc;
-use daimyo_machine::eval::InboxItem;
-use daimyo_store::machines::{self, InstanceRow};
+use daimyo_store::machines::InstanceRow;
 use daimyo_store::sessions;
 use daimyo_types::ids::SessionId;
 use daimyo_types::machine::EventKind;
@@ -13,7 +11,6 @@ use serde_json::Value;
 
 use crate::session::{load_row, unavailable};
 
-use crate::machine_host::pump::to_item;
 use crate::machine_host::views::*;
 use crate::machine_host::*;
 
@@ -88,28 +85,43 @@ impl super::Sessions {
             .machine_row(principal, id, daimyo_authz::Action::SessionRead)
             .await?;
         let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        let rows = machines::pending(&mut conn, &instance.id, PENDING_LIMIT)
-            .await
-            .map_err(unavailable)?;
-        let mut items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
-        crate::machine_host::pump::resolve_wakes(&self.deps, &mut conn, &instance, &mut items)
+        crate::machine_host::triggers::explain_probe(
+            &self.deps, &mut conn, &instance, principal, probe,
+        )
+        .await
+    }
+
+    /// `PUT /v1/sessions/{id}/machine/triggers/{name}`: the session's
+    /// machine hears matching external events (INV-TRIG-1).
+    pub async fn put_trigger(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        name: &str,
+        req: &crate::machine_host::triggers::TriggerSubscription,
+    ) -> Result<daimyo_store::machine_triggers::Subscription, Problem> {
+        let (_, instance) = self
+            .machine_row(principal, id, daimyo_authz::Action::SessionUse)
             .await?;
-        let probe_id = "probe".to_owned();
-        if let Some(probe) = probe {
-            let (author_kind, trust, sender) = provenance(principal);
-            items.push(InboxItem {
-                id: probe_id.clone(),
-                seq: items.last().map_or(0, |i| i.seq) + 1,
-                kind: deliverable(&probe.kind)?,
-                name: probe.name.clone(),
-                payload: probe.input.clone(),
-                author_kind,
-                trust,
-                sender: Some(sender),
-                hop: 0,
-                at: Utc::now(),
-            });
-        }
-        explain(&instance, &items, probe.map(|_| probe_id.as_str()))
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let sub =
+            crate::machine_host::triggers::put_trigger_in(&mut tx, &instance, principal, name, req)
+                .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(sub)
+    }
+
+    /// `DELETE /v1/sessions/{id}/machine/triggers/{name}`.
+    pub async fn delete_trigger(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        name: &str,
+    ) -> Result<(), Problem> {
+        let (_, instance) = self
+            .machine_row(principal, id, daimyo_authz::Action::SessionUse)
+            .await?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        crate::machine_host::triggers::delete_trigger(&mut conn, &instance, name).await
     }
 }

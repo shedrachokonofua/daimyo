@@ -12,6 +12,7 @@ pub mod caps;
 pub mod edges;
 pub mod eval;
 pub mod testing;
+pub mod triggers;
 pub mod validate;
 
 pub use eval::{

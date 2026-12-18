@@ -5793,3 +5793,141 @@ async fn request_board_result_schema_gates_the_items_done_result() {
         .expect("a conforming result settles");
     assert_eq!(settled.status, SwarmItemStatus::Done);
 }
+
+// INV-TRIG-1 on the host side: a swarm's machine subscribes to external
+// triggers (endpoint or bootstrap), subscriptions are validated, explain
+// reports whether a subscription takes an event, and an `external` item
+// the trigger consumer delivered drives the machine.
+#[tokio::test]
+async fn swarm_machines_subscribe_to_external_triggers_and_explain_them() {
+    let h = SwarmHarness::new().await;
+    let swarm = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                idempotency_key: "k-trig".into(),
+                bootstrap: serde_json::from_value(json!({
+                    "machine": {
+                        "machine": {"initial": "idle", "data": {"initial": {"repos": "['daimyo']"}},
+                            "states": {
+                            "idle": {"on": [{"event": {"kind": "external", "name": "pushes"},
+                                             "to": "heard",
+                                             "assign": {"repo": "event.payload.event.data.repo"}}]},
+                            "heard": {"on": []}}}
+                    },
+                    "triggers": {"pushes": {
+                        "subject": format!("daimyo.{}.ext.github.>", h.org),
+                        "filter": "event.data.repo in data.repos"}}
+                }))
+                .unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("bootstrapped with a trigger");
+    let trigger = |subject: String, filter: Option<&str>| {
+        daimyo_engine::machine_host::triggers::TriggerSubscription {
+            subject,
+            filter: filter.map(str::to_owned),
+        }
+    };
+    // Validation: another org's subjects, bad CEL.
+    for bad in [
+        trigger("daimyo.other.ext.github.>".into(), None),
+        trigger(format!("daimyo.{}.ext.x", h.org), Some("event.(")),
+    ] {
+        let err = h
+            .swarms()
+            .put_trigger(&h.owner(), &swarm.id, "bad", &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput, "{err:?}");
+    }
+    h.swarms()
+        .put_trigger(
+            &h.owner(),
+            &swarm.id,
+            "deploys",
+            &trigger(format!("daimyo.{}.ext.cd", h.org), None),
+        )
+        .await
+        .expect("a second subscription");
+    h.swarms()
+        .delete_trigger(&h.owner(), &swarm.id, "deploys")
+        .await
+        .expect("deleted");
+    assert_eq!(
+        h.swarms()
+            .delete_trigger(&h.owner(), &swarm.id, "deploys")
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::NotFound
+    );
+
+    // Explain: a filtered-out event never reaches the inbox; a match wakes.
+    let probe = |repo: &str| daimyo_engine::machine_host::DeliverItem {
+        kind: "external".into(),
+        name: Some("pushes".into()),
+        input: json!({"subject": format!("daimyo.{}.ext.github.push", h.org),
+                      "event": {"id": "e1", "data": {"repo": repo}}}),
+        idempotency_key: String::new(),
+    };
+    let report = h
+        .swarms()
+        .explain_machine(&h.owner(), &swarm.id, Some(&probe("elsewhere")))
+        .await
+        .unwrap();
+    assert_eq!(report["subscription"]["matches"], false, "{report}");
+    assert_eq!(report["probe"]["status"], "not_delivered", "{report}");
+    let report = h
+        .swarms()
+        .explain_machine(&h.owner(), &swarm.id, Some(&probe("daimyo")))
+        .await
+        .unwrap();
+    assert_eq!(report["subscription"]["matches"], true, "{report}");
+    assert_eq!(report["wakes"], true, "{report}");
+    assert_eq!(report["finalState"], "heard", "{report}");
+
+    // What the consumer delivers drives the machine.
+    let instance = h
+        .swarms()
+        .machine(&h.owner(), &swarm.id)
+        .await
+        .unwrap()
+        .instance_id;
+    {
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        daimyo_store::machines::deliver(
+            &mut tx,
+            &instance,
+            h.org.as_str(),
+            &daimyo_store::machines::NewItem {
+                id: ulid::Ulid::generate().to_string(),
+                kind: "external".into(),
+                name: Some("pushes".into()),
+                payload: daimyo_machine::triggers::payload(
+                    "pushes",
+                    "daimyo.x.ext.github.push",
+                    &json!({"id": "e1", "data": {"repo": "daimyo"}}),
+                ),
+                author_kind: "service".into(),
+                trust: "external".into(),
+                sender: Some("trigger:x".into()),
+                hop: 0,
+                dedupe_key: Some(daimyo_machine::triggers::dedupe_key("pushes", "e1")),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let v = until_swarm(&h, &swarm.id, "the machine hears the push", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "heard")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["repo"], "daimyo");
+}

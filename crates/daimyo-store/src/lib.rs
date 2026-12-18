@@ -28,6 +28,7 @@ pub mod idempotency;
 pub mod leases;
 pub mod ledger;
 pub mod log_wake;
+pub mod machine_triggers;
 pub mod machines;
 pub mod mcp_subscriptions;
 pub mod memory;

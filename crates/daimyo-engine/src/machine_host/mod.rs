@@ -30,6 +30,7 @@ mod delivery;
 pub(crate) mod pump;
 mod reconcile;
 mod swarm;
+pub mod triggers;
 mod turns;
 pub(crate) mod views;
 

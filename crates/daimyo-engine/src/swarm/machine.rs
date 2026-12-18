@@ -1217,6 +1217,72 @@ impl Swarms {
         Ok(json!({"swarm": swarm.id, "roles": value}))
     }
 
+    /// `PUT /v1/swarms/{id}/triggers/{name}`: the swarm's machine hears
+    /// matching external events (INV-TRIG-1).
+    pub async fn put_trigger(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        name: &str,
+        req: &machine_host::triggers::TriggerSubscription,
+    ) -> Result<daimyo_store::machine_triggers::Subscription, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        let sub = self
+            .put_trigger_in(&mut tx, principal, &caller, &swarm, name, req)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(sub)
+    }
+
+    /// [`Swarms::put_trigger`] on a locked swarm inside the caller's
+    /// transaction.
+    pub(crate) async fn put_trigger_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        swarm: &swarms::SwarmRow,
+        name: &str,
+        req: &machine_host::triggers::TriggerSubscription,
+    ) -> Result<daimyo_store::machine_triggers::Subscription, Problem> {
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, swarm, caller).await?;
+        let instance = active_machine(&mut *tx, &swarm.id).await?;
+        machine_host::triggers::put_trigger_in(&mut *tx, &instance, principal, name, req).await
+    }
+
+    /// `DELETE /v1/swarms/{id}/triggers/{name}`.
+    pub async fn delete_trigger(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        name: &str,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        let instance = active_machine(&mut tx, &swarm.id).await?;
+        machine_host::triggers::delete_trigger(&mut tx, &instance, name).await?;
+        tx.commit().await.map_err(unavailable)
+    }
+
+    /// `POST /v1/swarms/{id}/machine/explain`: what the swarm's machine
+    /// would do with its pending inbox plus `probe`, written nowhere.
+    pub async fn explain_machine(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        probe: Option<&machine_host::DeliverItem>,
+    ) -> Result<Value, Problem> {
+        self.get(principal, id).await?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let instance = active_machine(&mut conn, id.as_str()).await?;
+        machine_host::triggers::explain_probe(&self.deps, &mut conn, &instance, principal, probe)
+            .await
+    }
+
     /// `GET /v1/swarms/{id}/machine`.
     pub async fn machine(
         &self,
@@ -1328,6 +1394,17 @@ impl Swarms {
             deadlocks: cycles(&edges),
         })
     }
+}
+
+/// The swarm's active machine.
+async fn active_machine(conn: &mut PgConnection, swarm: &str) -> Result<InstanceRow, Problem> {
+    machine_host::instance_of_host(conn, HOST, swarm)
+        .await?
+        .filter(|i| i.status == "active")
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("swarm {swarm} runs no active machine"))
+        })
 }
 
 /// A swarm has no turns of its own: its states may not run, steer or

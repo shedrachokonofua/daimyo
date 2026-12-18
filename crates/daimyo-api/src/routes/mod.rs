@@ -146,6 +146,19 @@ fn authenticated_routes(
             post(sessions::explain_machine),
         )
         .route(
+            "/v1/sessions/{id}/machine/triggers/{name}",
+            axum::routing::put(sessions::put_machine_trigger)
+                .delete(sessions::delete_machine_trigger),
+        )
+        .route(
+            "/v1/swarms/{id}/triggers/{name}",
+            axum::routing::put(swarms::put_swarm_trigger).delete(swarms::delete_swarm_trigger),
+        )
+        .route(
+            "/v1/swarms/{id}/machine/explain",
+            post(swarms::explain_swarm_machine),
+        )
+        .route(
             "/v1/sessions/{id}/alarms",
             post(sessions::create_alarm).get(sessions::list_alarms),
         )

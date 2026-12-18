@@ -1829,8 +1829,10 @@ pub struct DeliveredDoc {
 #[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MachineExplainRequest {
-    /// The item to try: `message` or `signal`; absent explains the pending
-    /// inbox alone.
+    /// The item to try: `message`, `signal`, or `external` (an external
+    /// trigger event: `name` is the subscription, `input` is `{subject,
+    /// event}`, and the report says whether the subscription takes it);
+    /// absent explains the pending inbox alone.
     #[serde(default)]
     pub kind: Option<String>,
     /// The signal's name.
@@ -1974,6 +1976,99 @@ pub async fn explain_machine(
         .await
     {
         Ok(report) => Json(report).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Body of `PUT …/triggers/{name}`: an external trigger subscription.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TriggerSubscriptionRequest {
+    /// NATS subject pattern under `daimyo.<org>.ext.` (`*`, `>` wildcards).
+    pub subject: String,
+    /// CEL over `event` (the CloudEvent), `data` and `input`, e.g.
+    /// `event.data.repo in data.repos`; every event on the subject when absent.
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+impl From<TriggerSubscriptionRequest>
+    for daimyo_engine::machine_host::triggers::TriggerSubscription
+{
+    fn from(r: TriggerSubscriptionRequest) -> Self {
+        Self {
+            subject: r.subject,
+            filter: r.filter,
+        }
+    }
+}
+
+/// `PUT /v1/sessions/{id}/machine/triggers/{name}`: the session's machine
+/// hears matching external events.
+///
+/// Each event on the org's `TRIGGERS-<org>` queue whose NATS subject
+/// matches and whose filter passes reaches the inbox once as an `external`
+/// item named `name` (`trust: external`), payload `{subscription, subject,
+/// event}`.
+#[utoipa::path(
+    put,
+    path = "/v1/sessions/{id}/machine/triggers/{name}",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id"),
+           ("name" = String, Path, description = "Subscription name")),
+    request_body = TriggerSubscriptionRequest,
+    responses(
+        (status = 200, description = "The subscription.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session, or it runs no machine.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The machine is not active, or holds too many subscriptions.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid subscription; `issues` lists why.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_machine_trigger(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, name)): Path<(SessionId, String)>,
+    Json(body): Json<TriggerSubscriptionRequest>,
+) -> Response {
+    match state
+        .sessions()
+        .put_trigger(&principal, &session, &name, &body.into())
+        .await
+    {
+        Ok(sub) => Json(sub).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/sessions/{id}/machine/triggers/{name}`.
+#[utoipa::path(
+    delete,
+    path = "/v1/sessions/{id}/machine/triggers/{name}",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id"),
+           ("name" = String, Path, description = "Subscription name")),
+    responses(
+        (status = 204, description = "Removed."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session, machine or subscription.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn delete_machine_trigger(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((session, name)): Path<(SessionId, String)>,
+) -> Response {
+    match state
+        .sessions()
+        .delete_trigger(&principal, &session, &name)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

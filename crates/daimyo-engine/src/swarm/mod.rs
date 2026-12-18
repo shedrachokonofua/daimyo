@@ -158,6 +158,10 @@ pub struct SwarmBootstrap {
     /// Store subscriptions of the swarm's machine (needs `machine`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscriptions: Vec<BootstrapSubscription>,
+    /// External trigger subscriptions of the swarm's machine by name
+    /// (needs `machine`; INV-TRIG-1).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub triggers: BTreeMap<String, crate::machine_host::triggers::TriggerSubscription>,
 }
 
 /// A workflow member in a swarm's bootstrap.
@@ -935,8 +939,8 @@ impl Swarms {
         id: &SwarmId,
         b: &SwarmBootstrap,
     ) -> Result<(), Problem> {
-        if !b.subscriptions.is_empty() && b.machine.is_none() {
-            return Err(invalid("subscriptions need a machine"));
+        if (!b.subscriptions.is_empty() || !b.triggers.is_empty()) && b.machine.is_none() {
+            return Err(invalid("subscriptions and triggers need a machine"));
         }
         if b.persistent {
             let row = load_swarm(tx, id).await?;
@@ -993,6 +997,13 @@ impl Swarms {
                     },
                 )
                 .await?;
+        }
+        if instance.is_some() {
+            for (name, trigger) in &b.triggers {
+                let row = load_swarm(tx, id).await?;
+                self.put_trigger_in(tx, principal, caller, &row, name, trigger)
+                    .await?;
+            }
         }
         if let Some(instance) = instance {
             for sub in &b.subscriptions {
