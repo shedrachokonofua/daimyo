@@ -546,6 +546,7 @@ build:daimyo-molecule:
           - crates/daimyo-a2a/**/*
           - crates/daimyo-archive/**/*
           - crates/daimyo-expr/**/*
+          - crates/daimyo-kernel/**/*
           - crates/daimyo-launcher/**/*
           - crates/daimyo-store/**/*
           - crates/daimyo-supervise/**/*

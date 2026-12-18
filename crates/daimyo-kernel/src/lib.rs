@@ -16,6 +16,8 @@
 //! are plain values and slices; integer arithmetic is checked or
 //! saturating; every precondition and postcondition is stated on the
 //! function and exercised by the crate's property tests.
+//!
+//! Included in both the server and Molecule runner CI build inputs.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
