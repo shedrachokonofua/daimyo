@@ -1794,3 +1794,186 @@ pub async fn fork_session(
         Err(problem) => crate::problem_response(problem),
     }
 }
+
+/// Body of `POST /v1/sessions/{id}/inbox`.
+#[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InboxRequest {
+    /// `message` (the default) or `signal`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The signal's name; required for a signal.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The payload.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub input: serde_json::Value,
+}
+
+/// What `POST /v1/sessions/{id}/inbox` did.
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredDoc {
+    /// The inbox item, settled or still pending.
+    #[schema(value_type = Object)]
+    pub item: serde_json::Value,
+    /// Whether an earlier delivery with the same key holds it.
+    pub duplicate: bool,
+    /// The turn the machine's decision queued, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnDoc>,
+}
+
+/// Body of `POST /v1/sessions/{id}/machine/explain`: an optional probe.
+#[derive(Debug, Default, serde::Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineExplainRequest {
+    /// The item to try: `message` or `signal`; absent explains the pending
+    /// inbox alone.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The signal's name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The payload.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub input: serde_json::Value,
+}
+
+/// `GET /v1/sessions/{id}/machine`.
+///
+/// The session machine's flat read model: state, data, what the state
+/// accepts, the pending and latest inbox items with their settlement and
+/// provenance, the latest journal decisions with their bounded traces,
+/// timers, and effects not applied.
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/machine",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    responses(
+        (status = 200, description = "The machine read model.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session, or it runs no machine.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_machine(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+) -> Response {
+    match state.sessions().machine(&principal, &session).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}/inbox`.
+///
+/// Delivers a message or a named signal into the session machine's durable
+/// inbox with the caller's verified provenance, then settles the machine in
+/// the same transaction. A repeated `Idempotency-Key` returns the first
+/// item.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/inbox",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = InboxRequest,
+    responses(
+        (status = 200, description = "The item and the turn it started, if any.", body = DeliveredDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session, or it runs no machine.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The session is closed.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input or a missing Idempotency-Key.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn post_inbox(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    headers: HeaderMap,
+    Json(body): Json<InboxRequest>,
+) -> Response {
+    let Some(key) = idempotency_key(&headers) else {
+        return crate::problem_response(missing_key());
+    };
+    let item = daimyo_engine::session::machine_host::DeliverItem {
+        kind: body.kind.unwrap_or_else(|| "message".to_owned()),
+        name: body.name,
+        input: body.input,
+        idempotency_key: key,
+    };
+    match state.sessions().deliver(&principal, &session, &item).await {
+        Ok(delivered) => Json(DeliveredDoc {
+            item: serde_json::to_value(&delivered.item).unwrap_or_default(),
+            duplicate: delivered.duplicate,
+            turn: delivered.turn.as_ref().map(turn_doc),
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/sessions/{id}/machine/explain`.
+///
+/// What the machine would do with its pending inbox plus the probe: each
+/// decision's transition, settlements, effects and trace, decided by the
+/// same kernel and written nowhere.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/machine/explain",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = MachineExplainRequest,
+    responses(
+        (status = 200, description = "The dry run.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such session, or it runs no machine.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid probe.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn explain_machine(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(session): Path<SessionId>,
+    body: Bytes,
+) -> Response {
+    let body: MachineExplainRequest = if body.0.iter().all(u8::is_ascii_whitespace) {
+        MachineExplainRequest::default()
+    } else {
+        match serde_json::from_slice(&body.0) {
+            Ok(body) => body,
+            Err(error) => {
+                return crate::problem_response(
+                    Problem::new(ProblemKind::InvalidInput)
+                        .with_detail(format!("the body is not a machine probe: {error}")),
+                );
+            }
+        }
+    };
+    let probe = body
+        .kind
+        .map(|kind| daimyo_engine::session::machine_host::DeliverItem {
+            kind,
+            name: body.name,
+            input: body.input,
+            idempotency_key: String::new(),
+        });
+    match state
+        .sessions()
+        .explain_machine(&principal, &session, probe.as_ref())
+        .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

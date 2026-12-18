@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 daimyo-types.workspace = true
+daimyo-machine.workspace = true
 daimyo-store.workspace = true
 daimyo-supervise.workspace = true
 daimyo-identity.workspace = true

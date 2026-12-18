@@ -502,6 +502,7 @@ fn agent_spec() -> AgentSpec {
             max_lifetime: None,
             budget_usd: None,
             background_jobs: false,
+            machine: None,
         }),
         durability: None,
         memory: Vec::new(),

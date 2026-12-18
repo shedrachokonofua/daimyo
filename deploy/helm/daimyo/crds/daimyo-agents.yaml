@@ -1109,6 +1109,1860 @@ spec:
                     nullable: true
                     pattern: ^[0-9]+(s|m|h|d)$
                     type: string
+                  machine:
+                    description: |-
+                      The state machine every session of this agent runs (roadmap #2):
+                      its states pick the operation, model, busy policy and capabilities of
+                      each turn, and every message, signal, alarm and turn end lands in its
+                      durable inbox. `None` keeps the plain message-per-turn session.
+                    nullable: true
+                    properties:
+                      capabilities:
+                        description: |-
+                          The ceiling every state's capabilities narrow from. `None` means the
+                          host's own grants, tools and operations.
+                        nullable: true
+                        properties:
+                          dbProfiles:
+                            description: '`pg_cedar` disclosure profiles for attached stores (P1b).'
+                            items:
+                              type: string
+                            nullable: true
+                            type: array
+                          grantScope:
+                            description: Narrowed grant specs (`grant_scope`), e.g. a branch-limited GitLab grant.
+                            items:
+                              description: A grant an agent declares; exactly one of the variants is set (§6.1).
+                              properties:
+                                git:
+                                  description: The org's GitLab bot token.
+                                  nullable: true
+                                  properties:
+                                    access:
+                                      description: Access level.
+                                      enum:
+                                      - read
+                                      - write
+                                      type: string
+                                    expectedOldSha:
+                                      description: |-
+                                        Optional exact old commit SHA required on compare-and-update pushes for
+                                        a single literal ref (adopted MR author branches).
+                                      nullable: true
+                                      type: string
+                                    fastForwardOnly:
+                                      description: Require fast-forward updates on the scoped ref.
+                                      type: boolean
+                                    refs:
+                                      description: |-
+                                        Optional write ref allowlist: fully qualified literal refs or a single
+                                        terminal `/*` after a non-empty namespace. Write-only; requires an
+                                        exact repository path (no repo wildcard).
+                                      items:
+                                        type: string
+                                      nullable: true
+                                      type: array
+                                    repo:
+                                      description: Exact repository path or namespace pattern (`so/sub/*` includes subgroups).
+                                      type: string
+                                  required:
+                                  - access
+                                  - repo
+                                  type: object
+                                http:
+                                  description: |-
+                                    A credential for an HTTP API, sent in a declared header or as a
+                                    task token (§9.1).
+                                  nullable: true
+                                  properties:
+                                    auth:
+                                      description: |-
+                                        How the sidecar authenticates to the upstream; absent for an
+                                        upstream without client auth (reachable only through network
+                                        policy), which the sidecar reaches with no credential.
+                                      nullable: true
+                                      oneOf:
+                                      - required:
+                                        - secret
+                                      - required:
+                                        - taskToken
+                                      - required:
+                                        - gitlab
+                                      - required:
+                                        - oauth2ClientCredentials
+                                      properties:
+                                        gitlab:
+                                          description: |-
+                                            The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                            added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                            `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                            perAgent`, and the grant's upstream must be the server's GitLab host.
+                                          type: object
+                                        oauth2ClientCredentials:
+                                          description: |-
+                                            OAuth 2.0 `client_credentials` token exchange (RFC 6749 §4.4),
+                                            supported on workflow `call` step grants. Exchanges `clientId` and the
+                                            OpenBao-backed `clientSecret` at `tokenUrl` and sends
+                                            `Authorization: Bearer <access_token>`.
+                                          properties:
+                                            clientId:
+                                              description: OAuth 2.0 client identifier.
+                                              type: string
+                                            clientSecret:
+                                              description: OpenBao path and key holding the OAuth 2.0 client secret.
+                                              properties:
+                                                key:
+                                                  description: Key inside the secret.
+                                                  type: string
+                                                path:
+                                                  description: OpenBao path.
+                                                  type: string
+                                              required:
+                                              - key
+                                              - path
+                                              type: object
+                                            scope:
+                                              description: Optional space-delimited OAuth 2.0 scope string.
+                                              nullable: true
+                                              type: string
+                                            tokenUrl:
+                                              description: OAuth 2.0 token endpoint URL.
+                                              format: uri
+                                              type: string
+                                          required:
+                                          - clientId
+                                          - clientSecret
+                                          - tokenUrl
+                                          type: object
+                                        secret:
+                                          description: A secret from OpenBao, sent in the configured header.
+                                          properties:
+                                            header:
+                                              description: Header the credential is sent in.
+                                              properties:
+                                                name:
+                                                  description: Header name.
+                                                  type: string
+                                              required:
+                                              - name
+                                              type: object
+                                            prefix:
+                                              description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                              nullable: true
+                                              type: string
+                                            secret:
+                                              description: OpenBao path and key holding the credential.
+                                              properties:
+                                                key:
+                                                  description: Key inside the secret.
+                                                  type: string
+                                                path:
+                                                  description: OpenBao path.
+                                                  type: string
+                                              required:
+                                              - key
+                                              - path
+                                              type: object
+                                          required:
+                                          - header
+                                          - secret
+                                          type: object
+                                        taskToken:
+                                          description: |-
+                                            A task token with the configured `aud`, for upstreams that trust
+                                            Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                                          properties:
+                                            audience:
+                                              description: Audience the task token is minted for.
+                                              type: string
+                                          required:
+                                          - audience
+                                          type: object
+                                      type: object
+                                    baseUrl:
+                                      description: Upstream base URL.
+                                      format: uri
+                                      type: string
+                                    internal:
+                                      description: |-
+                                        An internal grant exists only to carry the file rules of the agent's
+                                        `mcp` grants (§9.6): the agent gets no `DAIMYO_HTTP_<NAME>_URL` for
+                                        it and the sidecar's http port does not serve it, so its upstream and
+                                        credential are reached only through a policy-gated tool call.
+                                      type: boolean
+                                    pathPrefixes:
+                                      description: Allowed path prefixes, percent-encoded.
+                                      items:
+                                        type: string
+                                      type: array
+                                  required:
+                                  - baseUrl
+                                  - pathPrefixes
+                                  type: object
+                                kubernetes:
+                                  description: A Secret-bound Kubernetes ServiceAccount credential.
+                                  nullable: true
+                                  properties:
+                                    serviceAccount:
+                                      description: ServiceAccount name in the org's `<org>-tasks` namespace.
+                                      type: string
+                                  required:
+                                  - serviceAccount
+                                  type: object
+                                mcp:
+                                  description: An MCP server credential with an optional tool allowlist.
+                                  nullable: true
+                                  properties:
+                                    auth:
+                                      description: |-
+                                        How the sidecar authenticates to the server; absent for a server
+                                        without client auth (reachable only through network policy), which
+                                        the sidecar reaches with no credential.
+                                      nullable: true
+                                      oneOf:
+                                      - required:
+                                        - secret
+                                      - required:
+                                        - taskToken
+                                      - required:
+                                        - gitlab
+                                      - required:
+                                        - oauth2ClientCredentials
+                                      properties:
+                                        gitlab:
+                                          description: |-
+                                            The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                            added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                            `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                            perAgent`, and the grant's upstream must be the server's GitLab host.
+                                          type: object
+                                        oauth2ClientCredentials:
+                                          description: |-
+                                            OAuth 2.0 `client_credentials` token exchange (RFC 6749 §4.4),
+                                            supported on workflow `call` step grants. Exchanges `clientId` and the
+                                            OpenBao-backed `clientSecret` at `tokenUrl` and sends
+                                            `Authorization: Bearer <access_token>`.
+                                          properties:
+                                            clientId:
+                                              description: OAuth 2.0 client identifier.
+                                              type: string
+                                            clientSecret:
+                                              description: OpenBao path and key holding the OAuth 2.0 client secret.
+                                              properties:
+                                                key:
+                                                  description: Key inside the secret.
+                                                  type: string
+                                                path:
+                                                  description: OpenBao path.
+                                                  type: string
+                                              required:
+                                              - key
+                                              - path
+                                              type: object
+                                            scope:
+                                              description: Optional space-delimited OAuth 2.0 scope string.
+                                              nullable: true
+                                              type: string
+                                            tokenUrl:
+                                              description: OAuth 2.0 token endpoint URL.
+                                              format: uri
+                                              type: string
+                                          required:
+                                          - clientId
+                                          - clientSecret
+                                          - tokenUrl
+                                          type: object
+                                        secret:
+                                          description: A secret from OpenBao, sent in the configured header.
+                                          properties:
+                                            header:
+                                              description: Header the credential is sent in.
+                                              properties:
+                                                name:
+                                                  description: Header name.
+                                                  type: string
+                                              required:
+                                              - name
+                                              type: object
+                                            prefix:
+                                              description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                              nullable: true
+                                              type: string
+                                            secret:
+                                              description: OpenBao path and key holding the credential.
+                                              properties:
+                                                key:
+                                                  description: Key inside the secret.
+                                                  type: string
+                                                path:
+                                                  description: OpenBao path.
+                                                  type: string
+                                              required:
+                                              - key
+                                              - path
+                                              type: object
+                                          required:
+                                          - header
+                                          - secret
+                                          type: object
+                                        taskToken:
+                                          description: |-
+                                            A task token with the configured `aud`, for upstreams that trust
+                                            Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                                          properties:
+                                            audience:
+                                              description: Audience the task token is minted for.
+                                              type: string
+                                          required:
+                                          - audience
+                                          type: object
+                                      type: object
+                                    files:
+                                      description: |-
+                                        File rules (§9.6): per tool, how a file argument or a file result
+                                        travels as plain HTTP through one of the agent's `http` grants
+                                        instead of as base64 inside the call. A Daimyo convention, not MCP.
+                                      items:
+                                        description: |-
+                                          One file rule of an `mcp` grant (§9.6): one tool, and how its file
+                                          argument (`upload`), its file result (`download`), or both travel.
+                                        properties:
+                                          download:
+                                            description: How a file result of the tool is fetched.
+                                            nullable: true
+                                            properties:
+                                              path:
+                                                description: |-
+                                                  The request path below the grant's base URL, a template as for an
+                                                  upload; `{$name}` is the base name of `$out`.
+                                                type: string
+                                              via:
+                                                description: Name of an `http` grant of the same agent.
+                                                type: string
+                                            required:
+                                            - path
+                                            - via
+                                            type: object
+                                          tool:
+                                            description: The tool the rule applies to, by its exact name on the server.
+                                            type: string
+                                          upload:
+                                            description: How a file argument of the tool is sent.
+                                            nullable: true
+                                            properties:
+                                              argument:
+                                                description: The tool argument that may carry a file.
+                                                type: string
+                                              headers:
+                                                description: Extra request headers.
+                                                items:
+                                                  description: |-
+                                                    One request header of an upload (§9.6).
+
+                                                    Exactly one of `value` and `argument` is set. With `argument` the header
+                                                    carries that string argument of the call and is sent only when the call
+                                                    has it; with `unlessArgument` the header is sent only when the call lacks
+                                                    that argument.
+                                                  properties:
+                                                    argument:
+                                                      description: The string argument of the call whose value is sent.
+                                                      nullable: true
+                                                      type: string
+                                                    name:
+                                                      description: The header's name.
+                                                      type: string
+                                                    unlessArgument:
+                                                      description: An argument whose presence in the call suppresses the header.
+                                                      nullable: true
+                                                      type: string
+                                                    value:
+                                                      description: A fixed value.
+                                                      nullable: true
+                                                      type: string
+                                                  required:
+                                                  - name
+                                                  type: object
+                                                type: array
+                                              method:
+                                                default: PUT
+                                                description: The request method; `PUT` when omitted.
+                                                enum:
+                                                - PUT
+                                                - POST
+                                                type: string
+                                              path:
+                                                description: |-
+                                                  The request path below the grant's base URL. `{name}` is the call's
+                                                  string argument `name`, each of its `/`-separated segments
+                                                  percent-encoded; `{$name}` is the file's base name.
+                                                type: string
+                                              via:
+                                                description: |-
+                                                  Name of an `http` grant of the same agent: its base URL, path
+                                                  prefixes and credential carry the request.
+                                                type: string
+                                            required:
+                                            - argument
+                                            - path
+                                            - via
+                                            type: object
+                                        required:
+                                        - tool
+                                        type: object
+                                      nullable: true
+                                      type: array
+                                    optional:
+                                      description: Allow the harness to start if this server cannot be discovered.
+                                      type: boolean
+                                    tools:
+                                      description: |-
+                                        The grant's tool entries (§9.1, §9.4): its allowlist, each entry a
+                                        tool name or glob with its policy (a plain name is `allow`). A tool
+                                        no entry matches is denied and hidden. `None` forwards every tool,
+                                        each under the §9.4 default policy.
+                                      items:
+                                        description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).'
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      nullable: true
+                                      type: array
+                                    url:
+                                      description: Upstream Streamable HTTP URL of the MCP server.
+                                      format: uri
+                                      type: string
+                                  required:
+                                  - url
+                                  type: object
+                                model:
+                                  description: A LiteLLM virtual key.
+                                  nullable: true
+                                  properties:
+                                    budgetUsd:
+                                      description: Maximum spend in US dollars.
+                                      format: double
+                                      nullable: true
+                                      type: number
+                                    models:
+                                      description: Models the key may call.
+                                      items:
+                                        type: string
+                                      type: array
+                                  required:
+                                  - models
+                                  type: object
+                                name:
+                                  description: Grant name; also the `DAIMYO_HTTP_<NAME>_URL` variable name.
+                                  type: string
+                                s3:
+                                  description: A prefix-scoped credential for the org bucket (section 9.1).
+                                  nullable: true
+                                  properties:
+                                    prefixes:
+                                      description: The prefixes the grant may reach.
+                                      items:
+                                        description: |-
+                                          One prefix an s3 grant allows (section 9.1, section 11c.2).
+
+                                          `prefix` is a section 11c.1 prefix and may contain the placeholders
+                                          `<self>` and `<owner>`, which the broker resolves when it mints the grant.
+                                        properties:
+                                          access:
+                                            description: Whether the prefix may be written.
+                                            enum:
+                                            - read
+                                            - write
+                                            type: string
+                                          prefix:
+                                            description: The object-key prefix, with optional `<self>` and `<owner>` placeholders.
+                                            type: string
+                                        required:
+                                        - access
+                                        - prefix
+                                        type: object
+                                      type: array
+                                  required:
+                                  - prefixes
+                                  type: object
+                                tunnel:
+                                  description: A workload tunnel connection dialed out by the sidecar.
+                                  nullable: true
+                                  properties:
+                                    auth:
+                                      description: How the sidecar authenticates to the tunnel server.
+                                      oneOf:
+                                      - required:
+                                        - taskToken
+                                      properties:
+                                        taskToken:
+                                          description: |-
+                                            A task token with the configured `aud`, for tunnel servers that trust
+                                            Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                                          properties:
+                                            audience:
+                                              description: Audience the task token is minted for.
+                                              type: string
+                                          required:
+                                          - audience
+                                          type: object
+                                      type: object
+                                    ports:
+                                      description: Optional allowlist of loopback ports the tunnel may reach.
+                                      items:
+                                        format: uint16
+                                        maximum: 65535.0
+                                        minimum: 0.0
+                                        type: integer
+                                      nullable: true
+                                      type: array
+                                    url:
+                                      description: Upstream WebSocket URL of the tunnel server (`wss://...`).
+                                      format: uri
+                                      type: string
+                                  required:
+                                  - auth
+                                  - url
+                                  type: object
+                              required:
+                              - name
+                              type: object
+                            nullable: true
+                            type: array
+                          grants:
+                            description: Grant names kept (a subset of the session's effective grants).
+                            items:
+                              type: string
+                            nullable: true
+                            type: array
+                          messageTargets:
+                            description: Message targets (`owner`, aliases, `role:<name>`, session ids).
+                            items:
+                              type: string
+                            nullable: true
+                            type: array
+                          operations:
+                            description: Agent operations turns may run.
+                            items:
+                              type: string
+                            nullable: true
+                            type: array
+                          tools:
+                            description: Tool names (or `server.*` prefixes) kept.
+                            items:
+                              type: string
+                            nullable: true
+                            type: array
+                        type: object
+                      data:
+                        description: Typed control-plane variables (#4).
+                        nullable: true
+                        properties:
+                          initial:
+                            additionalProperties:
+                              type: string
+                            description: 'Initial values: top-level key to CEL expression.'
+                            type: object
+                          schema:
+                            description: JSON Schema of the whole `data` object.
+                            nullable: true
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                        type: object
+                      hopLimit:
+                        description: Causal hop cap for events this machine's effects cause; 16 by default.
+                        format: uint32
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                      initial:
+                        description: The state a new instance starts in.
+                        type: string
+                      maxTransitions:
+                        description: Committed transitions allowed before `onLimit` (or failure).
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      onLimit:
+                        description: State entered when the transition budget runs out.
+                        nullable: true
+                        type: string
+                      states:
+                        additionalProperties:
+                          description: One state.
+                          properties:
+                            busy:
+                              description: How an arrival is treated while a turn is in flight (D9).
+                              properties:
+                                interruptFrom:
+                                  description: Senders that may interrupt the running turn.
+                                  items:
+                                    description: Matches an event's verified provenance (D9).
+                                    properties:
+                                      authorKind:
+                                        description: |-
+                                          Who caused an inbox item. Recorded by the host from the authenticated
+                                          caller, never from the payload.
+                                        enum:
+                                        - user
+                                        - service
+                                        - member
+                                        - engine
+                                        - machine
+                                        nullable: true
+                                        type: string
+                                      sender:
+                                        description: The sender's id or alias (`owner`, a member alias, a principal).
+                                        nullable: true
+                                        type: string
+                                      trust:
+                                        description: Whether an agent may receive personal capabilities.
+                                        enum:
+                                        - private
+                                        - external
+                                        nullable: true
+                                        type: string
+                                    type: object
+                                  type: array
+                                mode:
+                                  default: queue
+                                  description: The default arrival.
+                                  enum:
+                                  - queue
+                                  - steer
+                                  - interrupt
+                                  type: string
+                                steerFrom:
+                                  description: Senders that may steer the running turn even when `mode` is `queue`.
+                                  items:
+                                    description: Matches an event's verified provenance (D9).
+                                    properties:
+                                      authorKind:
+                                        description: |-
+                                          Who caused an inbox item. Recorded by the host from the authenticated
+                                          caller, never from the payload.
+                                        enum:
+                                        - user
+                                        - service
+                                        - member
+                                        - engine
+                                        - machine
+                                        nullable: true
+                                        type: string
+                                      sender:
+                                        description: The sender's id or alias (`owner`, a member alias, a principal).
+                                        nullable: true
+                                        type: string
+                                      trust:
+                                        description: Whether an agent may receive personal capabilities.
+                                        enum:
+                                        - private
+                                        - external
+                                        nullable: true
+                                        type: string
+                                    type: object
+                                  type: array
+                              type: object
+                            capabilities:
+                              description: Narrowed capabilities while in this state (#7, D10). `None` inherits.
+                              nullable: true
+                              properties:
+                                dbProfiles:
+                                  description: '`pg_cedar` disclosure profiles for attached stores (P1b).'
+                                  items:
+                                    type: string
+                                  nullable: true
+                                  type: array
+                                grantScope:
+                                  description: Narrowed grant specs (`grant_scope`), e.g. a branch-limited GitLab grant.
+                                  items:
+                                    description: A grant an agent declares; exactly one of the variants is set (§6.1).
+                                    properties:
+                                      git:
+                                        description: The org's GitLab bot token.
+                                        nullable: true
+                                        properties:
+                                          access:
+                                            description: Access level.
+                                            enum:
+                                            - read
+                                            - write
+                                            type: string
+                                          expectedOldSha:
+                                            description: |-
+                                              Optional exact old commit SHA required on compare-and-update pushes for
+                                              a single literal ref (adopted MR author branches).
+                                            nullable: true
+                                            type: string
+                                          fastForwardOnly:
+                                            description: Require fast-forward updates on the scoped ref.
+                                            type: boolean
+                                          refs:
+                                            description: |-
+                                              Optional write ref allowlist: fully qualified literal refs or a single
+                                              terminal `/*` after a non-empty namespace. Write-only; requires an
+                                              exact repository path (no repo wildcard).
+                                            items:
+                                              type: string
+                                            nullable: true
+                                            type: array
+                                          repo:
+                                            description: Exact repository path or namespace pattern (`so/sub/*` includes subgroups).
+                                            type: string
+                                        required:
+                                        - access
+                                        - repo
+                                        type: object
+                                      http:
+                                        description: |-
+                                          A credential for an HTTP API, sent in a declared header or as a
+                                          task token (§9.1).
+                                        nullable: true
+                                        properties:
+                                          auth:
+                                            description: |-
+                                              How the sidecar authenticates to the upstream; absent for an
+                                              upstream without client auth (reachable only through network
+                                              policy), which the sidecar reaches with no credential.
+                                            nullable: true
+                                            oneOf:
+                                            - required:
+                                              - secret
+                                            - required:
+                                              - taskToken
+                                            - required:
+                                              - gitlab
+                                            - required:
+                                              - oauth2ClientCredentials
+                                            properties:
+                                              gitlab:
+                                                description: |-
+                                                  The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                                  added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                                  `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                                  perAgent`, and the grant's upstream must be the server's GitLab host.
+                                                type: object
+                                              oauth2ClientCredentials:
+                                                description: |-
+                                                  OAuth 2.0 `client_credentials` token exchange (RFC 6749 §4.4),
+                                                  supported on workflow `call` step grants. Exchanges `clientId` and the
+                                                  OpenBao-backed `clientSecret` at `tokenUrl` and sends
+                                                  `Authorization: Bearer <access_token>`.
+                                                properties:
+                                                  clientId:
+                                                    description: OAuth 2.0 client identifier.
+                                                    type: string
+                                                  clientSecret:
+                                                    description: OpenBao path and key holding the OAuth 2.0 client secret.
+                                                    properties:
+                                                      key:
+                                                        description: Key inside the secret.
+                                                        type: string
+                                                      path:
+                                                        description: OpenBao path.
+                                                        type: string
+                                                    required:
+                                                    - key
+                                                    - path
+                                                    type: object
+                                                  scope:
+                                                    description: Optional space-delimited OAuth 2.0 scope string.
+                                                    nullable: true
+                                                    type: string
+                                                  tokenUrl:
+                                                    description: OAuth 2.0 token endpoint URL.
+                                                    format: uri
+                                                    type: string
+                                                required:
+                                                - clientId
+                                                - clientSecret
+                                                - tokenUrl
+                                                type: object
+                                              secret:
+                                                description: A secret from OpenBao, sent in the configured header.
+                                                properties:
+                                                  header:
+                                                    description: Header the credential is sent in.
+                                                    properties:
+                                                      name:
+                                                        description: Header name.
+                                                        type: string
+                                                    required:
+                                                    - name
+                                                    type: object
+                                                  prefix:
+                                                    description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                                    nullable: true
+                                                    type: string
+                                                  secret:
+                                                    description: OpenBao path and key holding the credential.
+                                                    properties:
+                                                      key:
+                                                        description: Key inside the secret.
+                                                        type: string
+                                                      path:
+                                                        description: OpenBao path.
+                                                        type: string
+                                                    required:
+                                                    - key
+                                                    - path
+                                                    type: object
+                                                required:
+                                                - header
+                                                - secret
+                                                type: object
+                                              taskToken:
+                                                description: |-
+                                                  A task token with the configured `aud`, for upstreams that trust
+                                                  Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                                                properties:
+                                                  audience:
+                                                    description: Audience the task token is minted for.
+                                                    type: string
+                                                required:
+                                                - audience
+                                                type: object
+                                            type: object
+                                          baseUrl:
+                                            description: Upstream base URL.
+                                            format: uri
+                                            type: string
+                                          internal:
+                                            description: |-
+                                              An internal grant exists only to carry the file rules of the agent's
+                                              `mcp` grants (§9.6): the agent gets no `DAIMYO_HTTP_<NAME>_URL` for
+                                              it and the sidecar's http port does not serve it, so its upstream and
+                                              credential are reached only through a policy-gated tool call.
+                                            type: boolean
+                                          pathPrefixes:
+                                            description: Allowed path prefixes, percent-encoded.
+                                            items:
+                                              type: string
+                                            type: array
+                                        required:
+                                        - baseUrl
+                                        - pathPrefixes
+                                        type: object
+                                      kubernetes:
+                                        description: A Secret-bound Kubernetes ServiceAccount credential.
+                                        nullable: true
+                                        properties:
+                                          serviceAccount:
+                                            description: ServiceAccount name in the org's `<org>-tasks` namespace.
+                                            type: string
+                                        required:
+                                        - serviceAccount
+                                        type: object
+                                      mcp:
+                                        description: An MCP server credential with an optional tool allowlist.
+                                        nullable: true
+                                        properties:
+                                          auth:
+                                            description: |-
+                                              How the sidecar authenticates to the server; absent for a server
+                                              without client auth (reachable only through network policy), which
+                                              the sidecar reaches with no credential.
+                                            nullable: true
+                                            oneOf:
+                                            - required:
+                                              - secret
+                                            - required:
+                                              - taskToken
+                                            - required:
+                                              - gitlab
+                                            - required:
+                                              - oauth2ClientCredentials
+                                            properties:
+                                              gitlab:
+                                                description: |-
+                                                  The task's per-task PAT of the agent's GitLab user, with `read_api`
+                                                  added to its scopes, for the GitLab REST API (§9.1). Sent as
+                                                  `Authorization: Bearer <token>`. Needs the org's `git.identity:
+                                                  perAgent`, and the grant's upstream must be the server's GitLab host.
+                                                type: object
+                                              oauth2ClientCredentials:
+                                                description: |-
+                                                  OAuth 2.0 `client_credentials` token exchange (RFC 6749 §4.4),
+                                                  supported on workflow `call` step grants. Exchanges `clientId` and the
+                                                  OpenBao-backed `clientSecret` at `tokenUrl` and sends
+                                                  `Authorization: Bearer <access_token>`.
+                                                properties:
+                                                  clientId:
+                                                    description: OAuth 2.0 client identifier.
+                                                    type: string
+                                                  clientSecret:
+                                                    description: OpenBao path and key holding the OAuth 2.0 client secret.
+                                                    properties:
+                                                      key:
+                                                        description: Key inside the secret.
+                                                        type: string
+                                                      path:
+                                                        description: OpenBao path.
+                                                        type: string
+                                                    required:
+                                                    - key
+                                                    - path
+                                                    type: object
+                                                  scope:
+                                                    description: Optional space-delimited OAuth 2.0 scope string.
+                                                    nullable: true
+                                                    type: string
+                                                  tokenUrl:
+                                                    description: OAuth 2.0 token endpoint URL.
+                                                    format: uri
+                                                    type: string
+                                                required:
+                                                - clientId
+                                                - clientSecret
+                                                - tokenUrl
+                                                type: object
+                                              secret:
+                                                description: A secret from OpenBao, sent in the configured header.
+                                                properties:
+                                                  header:
+                                                    description: Header the credential is sent in.
+                                                    properties:
+                                                      name:
+                                                        description: Header name.
+                                                        type: string
+                                                    required:
+                                                    - name
+                                                    type: object
+                                                  prefix:
+                                                    description: Prefix prepended to the secret, e.g. `Bearer` (§9.1).
+                                                    nullable: true
+                                                    type: string
+                                                  secret:
+                                                    description: OpenBao path and key holding the credential.
+                                                    properties:
+                                                      key:
+                                                        description: Key inside the secret.
+                                                        type: string
+                                                      path:
+                                                        description: OpenBao path.
+                                                        type: string
+                                                    required:
+                                                    - key
+                                                    - path
+                                                    type: object
+                                                required:
+                                                - header
+                                                - secret
+                                                type: object
+                                              taskToken:
+                                                description: |-
+                                                  A task token with the configured `aud`, for upstreams that trust
+                                                  Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                                                properties:
+                                                  audience:
+                                                    description: Audience the task token is minted for.
+                                                    type: string
+                                                required:
+                                                - audience
+                                                type: object
+                                            type: object
+                                          files:
+                                            description: |-
+                                              File rules (§9.6): per tool, how a file argument or a file result
+                                              travels as plain HTTP through one of the agent's `http` grants
+                                              instead of as base64 inside the call. A Daimyo convention, not MCP.
+                                            items:
+                                              description: |-
+                                                One file rule of an `mcp` grant (§9.6): one tool, and how its file
+                                                argument (`upload`), its file result (`download`), or both travel.
+                                              properties:
+                                                download:
+                                                  description: How a file result of the tool is fetched.
+                                                  nullable: true
+                                                  properties:
+                                                    path:
+                                                      description: |-
+                                                        The request path below the grant's base URL, a template as for an
+                                                        upload; `{$name}` is the base name of `$out`.
+                                                      type: string
+                                                    via:
+                                                      description: Name of an `http` grant of the same agent.
+                                                      type: string
+                                                  required:
+                                                  - path
+                                                  - via
+                                                  type: object
+                                                tool:
+                                                  description: The tool the rule applies to, by its exact name on the server.
+                                                  type: string
+                                                upload:
+                                                  description: How a file argument of the tool is sent.
+                                                  nullable: true
+                                                  properties:
+                                                    argument:
+                                                      description: The tool argument that may carry a file.
+                                                      type: string
+                                                    headers:
+                                                      description: Extra request headers.
+                                                      items:
+                                                        description: |-
+                                                          One request header of an upload (§9.6).
+
+                                                          Exactly one of `value` and `argument` is set. With `argument` the header
+                                                          carries that string argument of the call and is sent only when the call
+                                                          has it; with `unlessArgument` the header is sent only when the call lacks
+                                                          that argument.
+                                                        properties:
+                                                          argument:
+                                                            description: The string argument of the call whose value is sent.
+                                                            nullable: true
+                                                            type: string
+                                                          name:
+                                                            description: The header's name.
+                                                            type: string
+                                                          unlessArgument:
+                                                            description: An argument whose presence in the call suppresses the header.
+                                                            nullable: true
+                                                            type: string
+                                                          value:
+                                                            description: A fixed value.
+                                                            nullable: true
+                                                            type: string
+                                                        required:
+                                                        - name
+                                                        type: object
+                                                      type: array
+                                                    method:
+                                                      default: PUT
+                                                      description: The request method; `PUT` when omitted.
+                                                      enum:
+                                                      - PUT
+                                                      - POST
+                                                      type: string
+                                                    path:
+                                                      description: |-
+                                                        The request path below the grant's base URL. `{name}` is the call's
+                                                        string argument `name`, each of its `/`-separated segments
+                                                        percent-encoded; `{$name}` is the file's base name.
+                                                      type: string
+                                                    via:
+                                                      description: |-
+                                                        Name of an `http` grant of the same agent: its base URL, path
+                                                        prefixes and credential carry the request.
+                                                      type: string
+                                                  required:
+                                                  - argument
+                                                  - path
+                                                  - via
+                                                  type: object
+                                              required:
+                                              - tool
+                                              type: object
+                                            nullable: true
+                                            type: array
+                                          optional:
+                                            description: Allow the harness to start if this server cannot be discovered.
+                                            type: boolean
+                                          tools:
+                                            description: |-
+                                              The grant's tool entries (§9.1, §9.4): its allowlist, each entry a
+                                              tool name or glob with its policy (a plain name is `allow`). A tool
+                                              no entry matches is denied and hidden. `None` forwards every tool,
+                                              each under the §9.4 default policy.
+                                            items:
+                                              description: 'An mcp grant''s `tools` entry: a tool name or glob (allowed), or `{name, policy, when?}` (§9.4).'
+                                              x-kubernetes-preserve-unknown-fields: true
+                                            nullable: true
+                                            type: array
+                                          url:
+                                            description: Upstream Streamable HTTP URL of the MCP server.
+                                            format: uri
+                                            type: string
+                                        required:
+                                        - url
+                                        type: object
+                                      model:
+                                        description: A LiteLLM virtual key.
+                                        nullable: true
+                                        properties:
+                                          budgetUsd:
+                                            description: Maximum spend in US dollars.
+                                            format: double
+                                            nullable: true
+                                            type: number
+                                          models:
+                                            description: Models the key may call.
+                                            items:
+                                              type: string
+                                            type: array
+                                        required:
+                                        - models
+                                        type: object
+                                      name:
+                                        description: Grant name; also the `DAIMYO_HTTP_<NAME>_URL` variable name.
+                                        type: string
+                                      s3:
+                                        description: A prefix-scoped credential for the org bucket (section 9.1).
+                                        nullable: true
+                                        properties:
+                                          prefixes:
+                                            description: The prefixes the grant may reach.
+                                            items:
+                                              description: |-
+                                                One prefix an s3 grant allows (section 9.1, section 11c.2).
+
+                                                `prefix` is a section 11c.1 prefix and may contain the placeholders
+                                                `<self>` and `<owner>`, which the broker resolves when it mints the grant.
+                                              properties:
+                                                access:
+                                                  description: Whether the prefix may be written.
+                                                  enum:
+                                                  - read
+                                                  - write
+                                                  type: string
+                                                prefix:
+                                                  description: The object-key prefix, with optional `<self>` and `<owner>` placeholders.
+                                                  type: string
+                                              required:
+                                              - access
+                                              - prefix
+                                              type: object
+                                            type: array
+                                        required:
+                                        - prefixes
+                                        type: object
+                                      tunnel:
+                                        description: A workload tunnel connection dialed out by the sidecar.
+                                        nullable: true
+                                        properties:
+                                          auth:
+                                            description: How the sidecar authenticates to the tunnel server.
+                                            oneOf:
+                                            - required:
+                                              - taskToken
+                                            properties:
+                                              taskToken:
+                                                description: |-
+                                                  A task token with the configured `aud`, for tunnel servers that trust
+                                                  Daimyo's org issuer (§7.2). Sent as `Authorization: Bearer <token>`.
+                                                properties:
+                                                  audience:
+                                                    description: Audience the task token is minted for.
+                                                    type: string
+                                                required:
+                                                - audience
+                                                type: object
+                                            type: object
+                                          ports:
+                                            description: Optional allowlist of loopback ports the tunnel may reach.
+                                            items:
+                                              format: uint16
+                                              maximum: 65535.0
+                                              minimum: 0.0
+                                              type: integer
+                                            nullable: true
+                                            type: array
+                                          url:
+                                            description: Upstream WebSocket URL of the tunnel server (`wss://...`).
+                                            format: uri
+                                            type: string
+                                        required:
+                                        - auth
+                                        - url
+                                        type: object
+                                    required:
+                                    - name
+                                    type: object
+                                  nullable: true
+                                  type: array
+                                grants:
+                                  description: Grant names kept (a subset of the session's effective grants).
+                                  items:
+                                    type: string
+                                  nullable: true
+                                  type: array
+                                messageTargets:
+                                  description: Message targets (`owner`, aliases, `role:<name>`, session ids).
+                                  items:
+                                    type: string
+                                  nullable: true
+                                  type: array
+                                operations:
+                                  description: Agent operations turns may run.
+                                  items:
+                                    type: string
+                                  nullable: true
+                                  type: array
+                                tools:
+                                  description: Tool names (or `server.*` prefixes) kept.
+                                  items:
+                                    type: string
+                                  nullable: true
+                                  type: array
+                              type: object
+                            context:
+                              description: What LLM context entering this state keeps (D9).
+                              enum:
+                              - carry
+                              - compact
+                              - isolated
+                              type: string
+                            enter:
+                              description: Effects performed on every entry into this state.
+                              items:
+                                description: |-
+                                  An effect a transition asks the host to perform. CEL strings are
+                                  evaluated by the kernel; the host receives resolved JSON.
+                                oneOf:
+                                - required:
+                                  - runTurn
+                                - required:
+                                  - steer
+                                - required:
+                                  - interrupt
+                                - required:
+                                  - signal
+                                - required:
+                                  - alarm
+                                - required:
+                                  - cancelAlarm
+                                - required:
+                                  - settleBoard
+                                - required:
+                                  - requestBoard
+                                - required:
+                                  - acquireLease
+                                - required:
+                                  - releaseLease
+                                - required:
+                                  - recruit
+                                - required:
+                                  - retire
+                                - required:
+                                  - storeWrite
+                                - required:
+                                  - emit
+                                properties:
+                                  acquireLease:
+                                    description: Acquire a lease (#16).
+                                    properties:
+                                      capacity:
+                                        description: Capacity for `capacity` mode.
+                                        format: uint32
+                                        minimum: 0.0
+                                        nullable: true
+                                        type: integer
+                                      mode:
+                                        description: '`exclusive`, `shared` or `capacity`.'
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Local name the grant is known by in `leases`.
+                                        type: string
+                                      releaseOn:
+                                        description: Release on `turn`, `state` (default) or `run`.
+                                        nullable: true
+                                        type: string
+                                      resource:
+                                        description: Resource key, e.g. `env:prod` (CEL when it starts with `=`).
+                                        type: string
+                                      scope:
+                                        description: '`org`, `project` or `swarm`.'
+                                        nullable: true
+                                        type: string
+                                      ttl:
+                                        description: Lease TTL; heartbeated while held.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                    required:
+                                    - name
+                                    - resource
+                                    type: object
+                                  alarm:
+                                    description: Schedule a named durable alarm.
+                                    properties:
+                                      after:
+                                        description: Fire after this long.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      at:
+                                        description: CEL for an RFC 3339 instant.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Alarm name; re-scheduling a name replaces it.
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  cancelAlarm:
+                                    description: Cancel a named alarm.
+                                    properties:
+                                      name:
+                                        description: The name (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  emit:
+                                    description: Publish an event to the instance's event stream.
+                                    properties:
+                                      input:
+                                        description: CEL input.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        type: string
+                                      to:
+                                        description: Target (CEL when it starts with `=`); ignored for `emit`.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  interrupt:
+                                    description: Cancel the running turn and run this input next.
+                                    properties:
+                                      input:
+                                        description: CEL for the input.
+                                        type: string
+                                    required:
+                                    - input
+                                    type: object
+                                  recruit:
+                                    description: Recruit a swarm member (#15).
+                                    properties:
+                                      alias:
+                                        description: Optional alias (CEL when it starts with `=`).
+                                        nullable: true
+                                        type: string
+                                      role:
+                                        description: Role to recruit into.
+                                        type: string
+                                    required:
+                                    - role
+                                    type: object
+                                  releaseLease:
+                                    description: Release a lease (#16).
+                                    properties:
+                                      name:
+                                        description: The name (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  requestBoard:
+                                    description: Request a board item.
+                                    properties:
+                                      assignee:
+                                        description: Member alias or `role:<name>`.
+                                        nullable: true
+                                        type: string
+                                      bind:
+                                        description: Name under `data` that receives the new item id.
+                                        nullable: true
+                                        type: string
+                                      input:
+                                        description: CEL input.
+                                        nullable: true
+                                        type: string
+                                      title:
+                                        description: Item title.
+                                        type: string
+                                    required:
+                                    - title
+                                    type: object
+                                  retire:
+                                    description: Retire a swarm member (#15).
+                                    properties:
+                                      name:
+                                        description: The name (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  runTurn:
+                                    description: Run a turn (#3). The busy policy decides queue, steer or interrupt.
+                                    properties:
+                                      input:
+                                        description: CEL for the turn input; the triggering event's payload when absent.
+                                        nullable: true
+                                        type: string
+                                      operation:
+                                        description: Operation; the state's operation when absent.
+                                        nullable: true
+                                        type: string
+                                    type: object
+                                  settleBoard:
+                                    description: Settle a board item.
+                                    properties:
+                                      item:
+                                        description: CEL for the item id.
+                                        type: string
+                                      outcome:
+                                        description: '`done` or `failed`.'
+                                        type: string
+                                      result:
+                                        description: CEL for the result.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - item
+                                    - outcome
+                                    type: object
+                                  signal:
+                                    description: |-
+                                      Send a typed signal to a target (`self`, a member alias, `role:<r>`,
+                                      `owner`, a session id or a workflow run id).
+                                    properties:
+                                      input:
+                                        description: CEL input.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        type: string
+                                      to:
+                                        description: Target (CEL when it starts with `=`); ignored for `emit`.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  steer:
+                                    description: Deliver into the running turn.
+                                    properties:
+                                      input:
+                                        description: CEL for the input.
+                                        type: string
+                                    required:
+                                    - input
+                                    type: object
+                                  storeWrite:
+                                    description: Write a record in an attached store (#26).
+                                    properties:
+                                      collection:
+                                        description: Collection (StateStore) or doc path (DocStore).
+                                        type: string
+                                      key:
+                                        description: CEL for the record key.
+                                        type: string
+                                      op:
+                                        description: '`put` (default), `patch` or `delete`.'
+                                        nullable: true
+                                        type: string
+                                      store:
+                                        description: Attached store name.
+                                        type: string
+                                      value:
+                                        description: CEL for the record value (or patch).
+                                        type: string
+                                    required:
+                                    - collection
+                                    - key
+                                    - store
+                                    - value
+                                    type: object
+                                type: object
+                              type: array
+                            messages:
+                              description: What a plain message no handler takes does in this state.
+                              enum:
+                              - run
+                              - defer
+                              - reject
+                              type: string
+                            model:
+                              description: Model override for turns in this state.
+                              nullable: true
+                              type: string
+                            on:
+                              description: Ordered event handlers. The first whose matcher and guard pass wins.
+                              items:
+                                description: An event handler.
+                                properties:
+                                  actions:
+                                    description: Effects to perform.
+                                    items:
+                                      description: |-
+                                        An effect a transition asks the host to perform. CEL strings are
+                                        evaluated by the kernel; the host receives resolved JSON.
+                                      oneOf:
+                                      - required:
+                                        - runTurn
+                                      - required:
+                                        - steer
+                                      - required:
+                                        - interrupt
+                                      - required:
+                                        - signal
+                                      - required:
+                                        - alarm
+                                      - required:
+                                        - cancelAlarm
+                                      - required:
+                                        - settleBoard
+                                      - required:
+                                        - requestBoard
+                                      - required:
+                                        - acquireLease
+                                      - required:
+                                        - releaseLease
+                                      - required:
+                                        - recruit
+                                      - required:
+                                        - retire
+                                      - required:
+                                        - storeWrite
+                                      - required:
+                                        - emit
+                                      properties:
+                                        acquireLease:
+                                          description: Acquire a lease (#16).
+                                          properties:
+                                            capacity:
+                                              description: Capacity for `capacity` mode.
+                                              format: uint32
+                                              minimum: 0.0
+                                              nullable: true
+                                              type: integer
+                                            mode:
+                                              description: '`exclusive`, `shared` or `capacity`.'
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: Local name the grant is known by in `leases`.
+                                              type: string
+                                            releaseOn:
+                                              description: Release on `turn`, `state` (default) or `run`.
+                                              nullable: true
+                                              type: string
+                                            resource:
+                                              description: Resource key, e.g. `env:prod` (CEL when it starts with `=`).
+                                              type: string
+                                            scope:
+                                              description: '`org`, `project` or `swarm`.'
+                                              nullable: true
+                                              type: string
+                                            ttl:
+                                              description: Lease TTL; heartbeated while held.
+                                              nullable: true
+                                              pattern: ^[0-9]+(s|m|h|d)$
+                                              type: string
+                                          required:
+                                          - name
+                                          - resource
+                                          type: object
+                                        alarm:
+                                          description: Schedule a named durable alarm.
+                                          properties:
+                                            after:
+                                              description: Fire after this long.
+                                              nullable: true
+                                              pattern: ^[0-9]+(s|m|h|d)$
+                                              type: string
+                                            at:
+                                              description: CEL for an RFC 3339 instant.
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: Alarm name; re-scheduling a name replaces it.
+                                              type: string
+                                          required:
+                                          - name
+                                          type: object
+                                        cancelAlarm:
+                                          description: Cancel a named alarm.
+                                          properties:
+                                            name:
+                                              description: The name (CEL when it starts with `=`).
+                                              type: string
+                                          required:
+                                          - name
+                                          type: object
+                                        emit:
+                                          description: Publish an event to the instance's event stream.
+                                          properties:
+                                            input:
+                                              description: CEL input.
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: Signal name.
+                                              type: string
+                                            to:
+                                              description: Target (CEL when it starts with `=`); ignored for `emit`.
+                                              nullable: true
+                                              type: string
+                                          required:
+                                          - name
+                                          type: object
+                                        interrupt:
+                                          description: Cancel the running turn and run this input next.
+                                          properties:
+                                            input:
+                                              description: CEL for the input.
+                                              type: string
+                                          required:
+                                          - input
+                                          type: object
+                                        recruit:
+                                          description: Recruit a swarm member (#15).
+                                          properties:
+                                            alias:
+                                              description: Optional alias (CEL when it starts with `=`).
+                                              nullable: true
+                                              type: string
+                                            role:
+                                              description: Role to recruit into.
+                                              type: string
+                                          required:
+                                          - role
+                                          type: object
+                                        releaseLease:
+                                          description: Release a lease (#16).
+                                          properties:
+                                            name:
+                                              description: The name (CEL when it starts with `=`).
+                                              type: string
+                                          required:
+                                          - name
+                                          type: object
+                                        requestBoard:
+                                          description: Request a board item.
+                                          properties:
+                                            assignee:
+                                              description: Member alias or `role:<name>`.
+                                              nullable: true
+                                              type: string
+                                            bind:
+                                              description: Name under `data` that receives the new item id.
+                                              nullable: true
+                                              type: string
+                                            input:
+                                              description: CEL input.
+                                              nullable: true
+                                              type: string
+                                            title:
+                                              description: Item title.
+                                              type: string
+                                          required:
+                                          - title
+                                          type: object
+                                        retire:
+                                          description: Retire a swarm member (#15).
+                                          properties:
+                                            name:
+                                              description: The name (CEL when it starts with `=`).
+                                              type: string
+                                          required:
+                                          - name
+                                          type: object
+                                        runTurn:
+                                          description: Run a turn (#3). The busy policy decides queue, steer or interrupt.
+                                          properties:
+                                            input:
+                                              description: CEL for the turn input; the triggering event's payload when absent.
+                                              nullable: true
+                                              type: string
+                                            operation:
+                                              description: Operation; the state's operation when absent.
+                                              nullable: true
+                                              type: string
+                                          type: object
+                                        settleBoard:
+                                          description: Settle a board item.
+                                          properties:
+                                            item:
+                                              description: CEL for the item id.
+                                              type: string
+                                            outcome:
+                                              description: '`done` or `failed`.'
+                                              type: string
+                                            result:
+                                              description: CEL for the result.
+                                              nullable: true
+                                              type: string
+                                          required:
+                                          - item
+                                          - outcome
+                                          type: object
+                                        signal:
+                                          description: |-
+                                            Send a typed signal to a target (`self`, a member alias, `role:<r>`,
+                                            `owner`, a session id or a workflow run id).
+                                          properties:
+                                            input:
+                                              description: CEL input.
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: Signal name.
+                                              type: string
+                                            to:
+                                              description: Target (CEL when it starts with `=`); ignored for `emit`.
+                                              nullable: true
+                                              type: string
+                                          required:
+                                          - name
+                                          type: object
+                                        steer:
+                                          description: Deliver into the running turn.
+                                          properties:
+                                            input:
+                                              description: CEL for the input.
+                                              type: string
+                                          required:
+                                          - input
+                                          type: object
+                                        storeWrite:
+                                          description: Write a record in an attached store (#26).
+                                          properties:
+                                            collection:
+                                              description: Collection (StateStore) or doc path (DocStore).
+                                              type: string
+                                            key:
+                                              description: CEL for the record key.
+                                              type: string
+                                            op:
+                                              description: '`put` (default), `patch` or `delete`.'
+                                              nullable: true
+                                              type: string
+                                            store:
+                                              description: Attached store name.
+                                              type: string
+                                            value:
+                                              description: CEL for the record value (or patch).
+                                              type: string
+                                          required:
+                                          - collection
+                                          - key
+                                          - store
+                                          - value
+                                          type: object
+                                      type: object
+                                    type: array
+                                  assign:
+                                    additionalProperties:
+                                      type: string
+                                    description: 'Data assignments: dotted path under `data` to CEL, applied in order.'
+                                    type: object
+                                  consume:
+                                    description: How many matching items a win consumes.
+                                    enum:
+                                    - one
+                                    - all
+                                    - latest
+                                    type: string
+                                  event:
+                                    description: Which inbox items this handler considers.
+                                    properties:
+                                      filter:
+                                        description: CEL filter over `event`. False leaves the item for other handlers.
+                                        nullable: true
+                                        type: string
+                                      from:
+                                        description: Provenance the sender must have.
+                                        nullable: true
+                                        properties:
+                                          authorKind:
+                                            description: |-
+                                              Who caused an inbox item. Recorded by the host from the authenticated
+                                              caller, never from the payload.
+                                            enum:
+                                            - user
+                                            - service
+                                            - member
+                                            - engine
+                                            - machine
+                                            nullable: true
+                                            type: string
+                                          sender:
+                                            description: The sender's id or alias (`owner`, a member alias, a principal).
+                                            nullable: true
+                                            type: string
+                                          trust:
+                                            description: Whether an agent may receive personal capabilities.
+                                            enum:
+                                            - private
+                                            - external
+                                            nullable: true
+                                            type: string
+                                        type: object
+                                      kind:
+                                        description: The item kind.
+                                        enum:
+                                        - message
+                                        - signal
+                                        - turnEnded
+                                        - board
+                                        - alarm
+                                        - approval
+                                        - store
+                                        - lease
+                                        - member
+                                        - timeout
+                                        - external
+                                        type: string
+                                      name:
+                                        description: The item name (`*` suffix matches a prefix).
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - kind
+                                    type: object
+                                  orderBy:
+                                    description: CEL over `event` ordering candidates for `latest`.
+                                    nullable: true
+                                    type: string
+                                  supersedeThrough:
+                                    description: 'CEL over `data`/`state`: candidates ordering at or below it are retired.'
+                                    nullable: true
+                                    type: string
+                                  to:
+                                    description: Target state. `None` stays in the current state without re-entry.
+                                    nullable: true
+                                    type: string
+                                  when:
+                                    description: CEL guard over `event` (or `events`), `data`, `state` and `machine`.
+                                    nullable: true
+                                    type: string
+                                required:
+                                - event
+                                type: object
+                              type: array
+                            operation:
+                              description: |-
+                                The declared agent operation turns in this state run (#3). `None`
+                                keeps the session's own operation.
+                              nullable: true
+                              type: string
+                            reasoningEffort:
+                              description: Reasoning-effort override for turns in this state.
+                              nullable: true
+                              type: string
+                            terminal:
+                              description: 'A terminal state: the instance completes on entry.'
+                              type: boolean
+                            timeout:
+                              description: |-
+                                Leave the state after a quiet period: a durable alarm the host
+                                schedules on entry and cancels on exit.
+                              nullable: true
+                              properties:
+                                after:
+                                  description: How long after entry.
+                                  pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                                to:
+                                  description: The state entered when it fires.
+                                  type: string
+                              required:
+                              - after
+                              - to
+                              type: object
+                          type: object
+                        description: States by name.
+                        type: object
+                    required:
+                    - initial
+                    - states
+                    type: object
                   maxLifetime:
                     description: How long a session may live; `None` means 7 d.
                     nullable: true

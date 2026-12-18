@@ -138,6 +138,12 @@ fn authenticated_routes(
             get(sessions::get_session_grant_state),
         )
         .route("/v1/sessions/{id}/messages", post(sessions::send_message))
+        .route("/v1/sessions/{id}/inbox", post(sessions::post_inbox))
+        .route("/v1/sessions/{id}/machine", get(sessions::get_machine))
+        .route(
+            "/v1/sessions/{id}/machine/explain",
+            post(sessions::explain_machine),
+        )
         .route(
             "/v1/sessions/{id}/alarms",
             post(sessions::create_alarm).get(sessions::list_alarms),

@@ -425,6 +425,7 @@ async fn seed(
                 ),
                 background_jobs: false,
                 budget_usd: None,
+                machine: None,
             }),
             memory: Vec::new(),
             mounts: Vec::new(),

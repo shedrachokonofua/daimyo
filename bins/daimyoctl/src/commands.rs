@@ -1182,6 +1182,70 @@ pub async fn sessions(
                 println!("rewound {id} to turn {to_turn}");
             }
         }
+        SessionsAction::Machine {
+            id,
+            probe,
+            name,
+            input,
+        } => {
+            if let Some(kind) = probe {
+                let body = serde_json::json!({
+                    "kind": kind,
+                    "name": name,
+                    "input": json_or_text(input.as_deref()),
+                });
+                let report: serde_json::Value = client
+                    .post(&format!("/v1/sessions/{id}/machine/explain"), Some(&body))
+                    .await?;
+                if format == Format::Json {
+                    print_json(&report, format);
+                } else {
+                    print!("{}", render_machine_explain(&report));
+                }
+            } else {
+                let view: serde_json::Value =
+                    client.get(&format!("/v1/sessions/{id}/machine")).await?;
+                if format == Format::Json {
+                    print_json(&view, format);
+                } else {
+                    print!("{}", render_machine(&view));
+                }
+            }
+        }
+        SessionsAction::Inbox {
+            id,
+            kind,
+            name,
+            input,
+        } => {
+            let body = serde_json::json!({
+                "kind": kind,
+                "name": name,
+                "input": json_or_text(input.as_deref()),
+            });
+            let key = ulid::Ulid::generate().to_string();
+            let delivered: serde_json::Value = client
+                .post_with_key(&format!("/v1/sessions/{id}/inbox"), Some(&body), &key)
+                .await?;
+            if format == Format::Json {
+                print_json(&delivered, format);
+            } else {
+                let item = &delivered["item"];
+                println!(
+                    "{} #{} {}{}",
+                    item["id"].as_str().unwrap_or("?"),
+                    item["seq"],
+                    item["status"].as_str().unwrap_or("?"),
+                    item["reason"]
+                        .as_str()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default(),
+                );
+                if let Some(task) = delivered["turn"]["task"]["id"].as_str() {
+                    println!("turn {} started: task {task}", delivered["turn"]["turn"]);
+                }
+            }
+        }
         SessionsAction::Alarms { action } => match action {
             SessionAlarmsAction::Ls { id } => {
                 let list: SessionAlarmListDoc =
@@ -3779,5 +3843,173 @@ mod explain_tests {
         assert!(text.contains("await steps.wait source 1: no_match"));
         assert!(text.contains("✗ filter   `x` is false"));
         assert!(text.contains("blocked on: await steps.wait"));
+    }
+}
+
+/// Parses `--input` as JSON, or sends it as a string.
+fn json_or_text(input: Option<&str>) -> serde_json::Value {
+    match input {
+        None => serde_json::Value::Null,
+        Some(raw) => {
+            serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
+        }
+    }
+}
+
+/// The text view of `GET /v1/sessions/{id}/machine`.
+fn render_machine(view: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "state {} ({}), visit {}, {} transitions{}",
+        view["state"].as_str().unwrap_or("?"),
+        view["status"].as_str().unwrap_or("?"),
+        view["visit"],
+        view["transitions"],
+        if view["turnInFlight"].as_bool() == Some(true) {
+            ", turn running"
+        } else {
+            ""
+        },
+    );
+    if let Some(failure) = view["failure"].as_str() {
+        let _ = writeln!(out, "failed: {failure}");
+    }
+    let _ = writeln!(out, "data {}", view["data"]);
+    let accepts: Vec<String> = view["accepts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            format!(
+                "{}{}{}",
+                a["kind"].as_str().unwrap_or("?"),
+                a["name"]
+                    .as_str()
+                    .map(|n| format!(":{n}"))
+                    .unwrap_or_default(),
+                a["to"]
+                    .as_str()
+                    .map(|t| format!(" -> {t}"))
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let _ = writeln!(out, "accepts {}", accepts.join(", "));
+    let pending = view["pending"].as_array().map_or(0, Vec::len);
+    let _ = writeln!(out, "pending {pending}");
+    for item in view["pending"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "  #{} {}{} from {} ({})",
+            item["seq"],
+            item["kind"].as_str().unwrap_or("?"),
+            item["name"]
+                .as_str()
+                .map(|n| format!(":{n}"))
+                .unwrap_or_default(),
+            item["sender"].as_str().unwrap_or("-"),
+            item["authorKind"].as_str().unwrap_or("?"),
+        );
+    }
+    for timer in view["timers"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "timer {} ({}) due {}",
+            timer["name"].as_str().unwrap_or("?"),
+            timer["kind"].as_str().unwrap_or("?"),
+            timer["dueAt"].as_str().unwrap_or("?"),
+        );
+    }
+    for entry in view["journal"].as_array().into_iter().flatten().take(5) {
+        let _ = writeln!(
+            out,
+            "decision {}: {} -> {}",
+            entry["seq"],
+            entry["from"].as_str().unwrap_or("?"),
+            entry["to"].as_str().unwrap_or("?"),
+        );
+    }
+    out
+}
+
+/// The text view of `POST /v1/sessions/{id}/machine/explain`.
+fn render_machine_explain(report: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let probe = &report["probe"];
+    let _ = writeln!(
+        out,
+        "{}: {}{}",
+        if report["wakes"].as_bool() == Some(true) {
+            "wakes"
+        } else {
+            "does not wake"
+        },
+        probe["status"].as_str().unwrap_or("?"),
+        probe["reason"]
+            .as_str()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default(),
+    );
+    let _ = writeln!(
+        out,
+        "{} -> {}",
+        report["state"].as_str().unwrap_or("?"),
+        report["finalState"].as_str().unwrap_or("?"),
+    );
+    for decision in report["decisions"].as_array().into_iter().flatten() {
+        for entry in decision["trace"].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                out,
+                "  {} {}: {}",
+                entry["item"].as_str().unwrap_or("?"),
+                entry["outcome"].as_str().unwrap_or("?"),
+                entry["detail"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod machine_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn machine_view_names_state_accepts_and_pending() {
+        let text = render_machine(&json!({
+            "state": "review", "status": "active", "visit": 2, "transitions": 5,
+            "turnInFlight": true, "data": {"round": 2},
+            "accepts": [{"kind": "signal", "name": "approved", "to": "merge"}, {"kind": "message"}],
+            "pending": [{"seq": 9, "kind": "signal", "name": "later", "sender": "user:a", "authorKind": "user"}],
+            "timers": [{"name": "@timeout", "kind": "timeout", "dueAt": "2026-12-17T10:00:00Z"}],
+            "journal": [{"seq": 5, "from": "build", "to": "review"}],
+        }));
+        assert!(text.contains("state review (active), visit 2, 5 transitions, turn running"));
+        assert!(text.contains("accepts signal:approved -> merge, message"));
+        assert!(text.contains("#9 signal:later from user:a (user)"));
+        assert!(text.contains("timer @timeout (timeout)"));
+        assert!(text.contains("decision 5: build -> review"));
+    }
+
+    #[test]
+    fn explain_view_says_whether_the_probe_wakes() {
+        let text = render_machine_explain(&json!({
+            "state": "idle", "finalState": "idle", "wakes": false,
+            "probe": {"status": "rejected", "reason": "state idle rejects messages"},
+            "decisions": [{"trace": [{"item": "probe", "outcome": "rejected", "detail": "messages: reject"}]}],
+        }));
+        assert!(text.starts_with("does not wake: rejected (state idle rejects messages)"));
+        assert!(text.contains("probe rejected: messages: reject"));
+    }
+
+    #[test]
+    fn input_is_json_or_text() {
+        assert_eq!(json_or_text(Some("{\"a\":1}")), json!({"a": 1}));
+        assert_eq!(json_or_text(Some("hello there")), json!("hello there"));
+        assert_eq!(json_or_text(None), serde_json::Value::Null);
     }
 }

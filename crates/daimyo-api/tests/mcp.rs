@@ -74,6 +74,8 @@ const EXPECTED_TOOLS: &[&str] = &[
     "session_warm",
     "session_rewind",
     "session_fork",
+    "session_machine",
+    "session_inbox",
     "swarm_create",
     "swarm_get",
     "swarm_post",

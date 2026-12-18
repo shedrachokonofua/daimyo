@@ -27,6 +27,7 @@ pub use import::{ImportSession, ImportSessions, ImportTurn, ImportedSession};
 pub use rewind::{Restore, Rewind, RewindMessage, RewindSession};
 mod job_approvals;
 pub mod jobs;
+pub mod machine_host;
 mod supervise;
 mod transcript;
 
@@ -970,8 +971,32 @@ impl Sessions {
         // lock on its own connection, and `append_in` holds that lock here
         // until commit, so the other order would wait on itself.
         let row = load_row(&mut tx, &id).await?;
-        let turn = self
-            .first_turn(
+        let turn = if let Some(def) = sessions_spec.machine.as_ref() {
+            // A machine session (roadmap #2): the first message is the
+            // machine's input and its first inbox item; the machine decides
+            // whether and how it becomes a turn.
+            if first.is_some() {
+                authorize_session(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+            }
+            let effective = narrowed_grants
+                .as_deref()
+                .unwrap_or(compiled.grants.as_slice());
+            machine_host::attach(
+                &self.deps,
+                &mut tx,
+                principal,
+                &row,
+                def,
+                machine_host::ceiling(
+                    compiled.operations.iter().map(|op| op.name.to_string()),
+                    effective.iter().map(|g| g.name.clone()),
+                ),
+                first,
+                &req.idempotency_key,
+            )
+            .await?
+        } else {
+            self.first_turn(
                 &mut tx,
                 principal,
                 &row,
@@ -982,7 +1007,8 @@ impl Sessions {
                 req.trigger,
                 req.outcome.clone(),
             )
-            .await?;
+            .await?
+        };
         audit::append_in(
             &mut tx,
             &AuditRecord {
@@ -1403,6 +1429,27 @@ impl Sessions {
             tx.commit().await.map_err(unavailable)?;
             supervise::release_closed(&self.deps, id.clone(), ended);
             return Err(closed(id));
+        }
+        if let Some(instance) = machine_host::instance_of(&mut tx, &row.id).await?
+            && instance.status == "active"
+        {
+            // A machine session takes every message through its inbox (#5):
+            // the machine's state decides whether it runs, steers, waits or
+            // is rejected. A message it holds is durable once this commits.
+            let receipt = machine_host::deliver_message(
+                &mut tx,
+                &instance,
+                principal,
+                &msg.input,
+                Some(&msg.idempotency_key),
+            )
+            .await?;
+            let pumped = machine_host::pump(&self.deps, &mut tx, &instance.id).await?;
+            tx.commit().await.map_err(unavailable)?;
+            return match pumped.turns.into_iter().next() {
+                Some(turn) => Ok(turn),
+                None => Err(machine_host::held(id, &receipt)),
+            };
         }
         let steer_allowed = msg.model.is_none()
             && msg.reasoning_effort.is_none()
@@ -2422,7 +2469,7 @@ async fn queue_turn(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0, None,
-        None, None, None, None,
+        None, None, None, None, None,
     )
     .await
 }
@@ -2463,6 +2510,7 @@ async fn queue_turn_with_overrides(
         grant_scope,
         accounting,
         assignment,
+        None,
     )
     .await
 }
@@ -2483,7 +2531,7 @@ pub(crate) async fn queue_turn_with_hop(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
-        swarm_hop, None, None, None, None, None,
+        swarm_hop, None, None, None, None, None, None,
     )
     .await
 }
@@ -2507,11 +2555,17 @@ async fn queue_turn_inner(
     grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
     accounting: Option<&daimyo_types::budget::AccountingBinding>,
     assignment: Option<&str>,
+    operation_override: Option<&OperationName>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;
-    let operation = parse::<OperationName>("operation", &row.turn_operation)?;
+    // A multi-operation session (#3) may run another declared operation of
+    // its pinned revision for one turn; `require_operation` below checks it.
+    let operation = match operation_override {
+        Some(operation) => operation.clone(),
+        None => parse::<OperationName>("operation", &row.turn_operation)?,
+    };
     let session = row.session_id().map_err(row_unreadable)?;
 
     if let Some(acct) = accounting {

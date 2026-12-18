@@ -37,6 +37,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "session_warm",
     "session_rewind",
     "session_fork",
+    "session_machine",
+    "session_inbox",
     "swarm_create",
     "swarm_get",
     "swarm_post",
@@ -268,6 +270,8 @@ fn handler_for(name: &str) -> Handler {
         "session_warm" => wrap_complete(|ctx| Box::pin(session_warm(ctx))),
         "session_rewind" => wrap_complete(|ctx| Box::pin(session_rewind(ctx))),
         "session_fork" => wrap_complete(|ctx| Box::pin(session_fork(ctx))),
+        "session_machine" => wrap_complete(|ctx| Box::pin(session_machine(ctx))),
+        "session_inbox" => wrap_complete(|ctx| Box::pin(session_inbox(ctx))),
         "swarm_create" => wrap_complete(|ctx| Box::pin(swarm_create(ctx))),
         "swarm_get" => wrap_complete(|ctx| Box::pin(swarm_get(ctx))),
         "swarm_post" => wrap_complete(|ctx| Box::pin(swarm_post(ctx))),
@@ -803,6 +807,33 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "idempotencyKey": { "type": "string" },
                 },
                 "required": ["sessionId", "toTurn"],
+            }),
+        ),
+        "session_machine" => (
+            "Reads a session machine: its state, typed data, what the state accepts, pending and recent inbox items with provenance and settlement, the latest journal decisions with traces, timers and unapplied effects. With probeKind (message or signal), it instead dry-runs the machine on its pending inbox plus that probe and says whether it would wake it and what it would do; nothing is written.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "probeKind": { "type": "string", "enum": ["message", "signal"] },
+                    "name": { "type": "string", "description": "probeKind=signal: the signal name" },
+                    "input": { "description": "the probe payload" },
+                },
+                "required": ["sessionId"],
+            }),
+        ),
+        "session_inbox" => (
+            "Delivers a message or a named signal into a session machine's durable inbox with your verified provenance, then lets the machine decide: it may start or steer a turn, transition, defer the item or reject it. Returns the inbox item and any turn it started.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["message", "signal"] },
+                    "name": { "type": "string" },
+                    "input": {},
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["sessionId"],
             }),
         ),
         "session_fork" => (
@@ -2219,6 +2250,75 @@ async fn session_warm(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
     Ok(serde_json::to_value(&warmed.view).unwrap_or(Value::Null))
 }
 
+/// Arguments of `session_machine` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionMachineArgs {
+    session_id: daimyo_types::ids::SessionId,
+    probe_kind: Option<String>,
+    name: Option<String>,
+    input: Option<Value>,
+}
+
+/// `session_machine {sessionId, probeKind?, name?, input?}`.
+async fn session_machine(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SessionMachineArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let Some(kind) = args.probe_kind else {
+        let view = state
+            .sessions()
+            .machine(principal, &args.session_id)
+            .await?;
+        return Ok(serde_json::to_value(&view).unwrap_or(Value::Null));
+    };
+    let probe = daimyo_engine::session::machine_host::DeliverItem {
+        kind,
+        name: args.name,
+        input: args.input.unwrap_or(Value::Null),
+        idempotency_key: String::new(),
+    };
+    state
+        .sessions()
+        .explain_machine(principal, &args.session_id, Some(&probe))
+        .await
+}
+
+/// Arguments of `session_inbox` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionInboxArgs {
+    session_id: daimyo_types::ids::SessionId,
+    kind: Option<String>,
+    name: Option<String>,
+    input: Option<Value>,
+    idempotency_key: Option<String>,
+}
+
+/// `session_inbox {sessionId, kind?, name?, input?, idempotencyKey?}`.
+async fn session_inbox(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SessionInboxArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let item = daimyo_engine::session::machine_host::DeliverItem {
+        kind: args.kind.unwrap_or_else(|| "message".to_owned()),
+        name: args.name,
+        input: args.input.unwrap_or(Value::Null),
+        idempotency_key: args
+            .idempotency_key
+            .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+    };
+    let delivered = state
+        .sessions()
+        .deliver(principal, &args.session_id, &item)
+        .await?;
+    Ok(json!({
+        "item": delivered.item,
+        "duplicate": delivered.duplicate,
+        "turn": delivered.turn.map(|t| json!({"taskId": t.task.id, "turn": t.turn})),
+    }))
+}
+
 /// Arguments of `session_rewind` (advertised by [`tool_shape`]).
 #[derive(serde::Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -2995,6 +3095,8 @@ mod tests {
             "session_warm" => SessionWarmArgs,
             "session_rewind" => SessionRewindArgs,
             "session_fork" => SessionForkArgs,
+            "session_machine" => SessionMachineArgs,
+            "session_inbox" => SessionInboxArgs,
             "swarm_create" => SwarmCreateArgs,
             "swarm_get" => SwarmGetArgs,
             "swarm_post" => SwarmPostArgs,

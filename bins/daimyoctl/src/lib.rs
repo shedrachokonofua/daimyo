@@ -505,6 +505,35 @@ pub enum SessionsAction {
         #[arg(long)]
         message: Option<String>,
     },
+    /// Show a session machine: state, data, what it accepts, inbox and journal.
+    /// With `--probe`, dry-run the machine on a message or signal instead.
+    Machine {
+        /// The session id.
+        id: String,
+        /// Dry-run this kind of item (`message` or `signal`); nothing is written.
+        #[arg(long)]
+        probe: Option<String>,
+        /// The probe signal's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The probe's JSON payload.
+        #[arg(long)]
+        input: Option<String>,
+    },
+    /// Deliver a message or a named signal into a session machine's inbox.
+    Inbox {
+        /// The session id.
+        id: String,
+        /// `message` (default) or `signal`.
+        #[arg(long, default_value = "message")]
+        kind: String,
+        /// The signal's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The JSON payload (a bare string is sent as text).
+        #[arg(long)]
+        input: Option<String>,
+    },
     /// List, schedule or cancel durable wake-up alarms on a session (SPEC-0005 Stage 2).
     Alarms {
         /// The subcommand.

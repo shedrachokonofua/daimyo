@@ -396,6 +396,16 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // Session machines (roadmap #2–#8): missed turn ends, alarms and
+        // state timeouts, flagged instances and outboxed effects.
+        let machine_deps = deps.clone();
+        spawn_supervised(&mut tasks, "machine host", &shutdown, move |shutdown| {
+            let deps = machine_deps.clone();
+            async move {
+                daimyo_engine::session::machine_host::run(deps, shutdown).await;
+                Ok(())
+            }
+        });
         // The workflow engine (§11.3): advance, timer and reconciliation loops.
         let engine_workflow_deps = workflow_deps.clone();
         spawn_supervised(&mut tasks, "workflow engine", &shutdown, move |shutdown| {

@@ -665,6 +665,41 @@ impl CompiledRevision {
     }
 }
 
+/// Static validation of `sessions.machine` at admission (roadmap #9): every
+/// state reachable, every target and operation declared, every CEL program
+/// compiled, capabilities only narrowing the agent's own. Errors keep the
+/// revision from going ready, naming the path; warnings are not reported here.
+fn validate_session_machine(agent: &AgentSpec) -> Vec<Condition> {
+    let Some(def) = agent.sessions.as_ref().and_then(|s| s.machine.as_ref()) else {
+        return Vec::new();
+    };
+    // The operations the agent serves, a harness agent's default included.
+    let operations: std::collections::BTreeSet<String> = agent
+        .served_operations()
+        .iter()
+        .map(|op| op.name.as_str().to_owned())
+        .collect();
+    let env = daimyo_machine::Environment {
+        operations: operations.clone(),
+        ceiling: daimyo_types::machine::Capabilities {
+            grants: Some(agent.grants.iter().map(|g| g.name.clone()).collect()),
+            operations: Some(operations.into_iter().collect()),
+            ..Default::default()
+        },
+    };
+    daimyo_machine::validate::errors(&daimyo_machine::validate(def, &env))
+        .into_iter()
+        .map(|error| {
+            Condition::new(
+                "Ready",
+                "False",
+                reason::INVALID_SPEC,
+                format!("sessions.machine: {error}"),
+            )
+        })
+        .collect()
+}
+
 /// Compiles `agent` against `bundle_contents` (§6.2, §6.3).
 ///
 /// Pure aside from ConfigMap lookups. `bundle_contents` is the pinned bundle
@@ -717,6 +752,8 @@ pub async fn compile_revision(
             ));
         }
     }
+
+    conditions.extend(validate_session_machine(agent));
 
     let image = match (&agent.image, &agent.harness) {
         (Some(_), Some(_)) => {
@@ -2028,6 +2065,7 @@ mod tests {
             max_lifetime: None,
             background_jobs: true,
             budget_usd: Some(5.0),
+            machine: None,
         });
         let failure = compile(&spec)
             .await
@@ -2036,6 +2074,47 @@ mod tests {
         // The same spec on the built-in image compiles.
         spec.harness.as_mut().unwrap().image = None;
         compile(&spec).await.expect("built-in harness compiles");
+    }
+
+    #[tokio::test]
+    async fn a_session_machine_is_validated_at_admission() {
+        let mut spec = harness_agent();
+        let op = "ask";
+        let machine = |body: serde_json::Value| {
+            Some(daimyo_types::crd::SessionsSpec {
+                enabled: true,
+                machine: Some(serde_json::from_value(body).unwrap()),
+                ..Default::default()
+            })
+        };
+        spec.sessions = machine(json!({
+            "initial": "a",
+            "states": {
+                "a": {"operation": "nope", "on": [{"event": {"kind": "message"}, "to": "ghost"}]},
+                "orphan": {"terminal": true}
+            }
+        }));
+        let failure = compile(&spec)
+            .await
+            .expect_err("an undeclared operation and target keep it from going ready");
+        let messages: Vec<&str> = failure.iter().map(|c| c.message.as_str()).collect();
+        assert!(has_reason(&failure, reason::INVALID_SPEC));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("sessions.machine: ") && m.contains("ghost")),
+            "{messages:?}"
+        );
+        assert!(messages.iter().any(|m| m.contains("nope")), "{messages:?}");
+        // The same shape over declared names compiles.
+        spec.sessions = machine(json!({
+            "initial": "a",
+            "states": {
+                "a": {"operation": op, "on": [{"event": {"kind": "message"}, "to": "done"}]},
+                "done": {"terminal": true}
+            }
+        }));
+        compile(&spec).await.expect("a valid machine compiles");
     }
 
     #[tokio::test]

@@ -445,6 +445,7 @@ async fn seed(
                 ),
                 background_jobs: false,
                 budget_usd: None,
+                machine: None,
             }),
             memory: Vec::new(),
             mounts: Vec::new(),
@@ -13522,4 +13523,378 @@ async fn session_and_turn_idempotency_conflict_and_lookup() {
         .expect("turn lookup");
     assert_eq!(turn_lookup.resource_kind, "task");
     assert_eq!(turn_lookup.resource_id, turn_first.task.id.as_str());
+}
+
+// ---------------------------------------------------------------------------
+// Session machines (roadmap #2–#10)
+// ---------------------------------------------------------------------------
+
+/// Puts `machine` on the agent's `sessions` block, as an Agent CR edit would.
+async fn with_machine(harness: &Harness, machine: Value) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, AGENT)
+        .await
+        .unwrap()
+        .expect("agent");
+    let mut spec = row.spec;
+    spec["sessions"]["machine"] = machine;
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        AGENT,
+        &spec,
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+}
+
+/// Starts the session engine and the machine host loop.
+fn start_with_machines(
+    deps: Arc<EngineDeps>,
+) -> (Vec<tokio::task::JoinHandle<()>>, CancellationToken) {
+    let (engine, shutdown) = start(deps.clone());
+    let token = shutdown.clone();
+    let host = tokio::spawn(async move {
+        daimyo_engine::session::machine_host::run(deps, token).await;
+    });
+    (vec![engine, host], shutdown)
+}
+
+/// Polls the machine read model until `pred` holds.
+async fn until_machine(
+    harness: &Harness,
+    id: &SessionId,
+    what: &str,
+    pred: impl Fn(&daimyo_engine::session::machine_host::MachineView) -> bool,
+) -> daimyo_engine::session::machine_host::MachineView {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut last = None;
+    while tokio::time::Instant::now() < deadline {
+        let view = harness
+            .sessions()
+            .machine(&harness.principal(), id)
+            .await
+            .expect("machine view");
+        if pred(&view) {
+            return view;
+        }
+        last = Some(view);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("machine never reached {what}: {last:#?}");
+}
+
+fn parked_machine() -> Value {
+    json!({
+        "initial": "listening",
+        "data": {"initial": {"turns": "0"}},
+        "states": {
+            "listening": {
+                "on": [{"event": {"kind": "turnEnded"}, "assign": {"turns": "data.turns + 1"}, "to": "parked"}]
+            },
+            "parked": {
+                "messages": "defer",
+                "on": [
+                    {"event": {"kind": "signal", "name": "resume"}, "to": "listening",
+                     "actions": [{"runTurn": {"input": "event.payload"}}]},
+                    {"event": {"kind": "signal", "name": "stop"}, "to": "done"}
+                ]
+            },
+            "done": {"terminal": true}
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_machine_session_runs_turns_by_state_and_holds_messages_it_defers() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    with_machine(&harness, parked_machine()).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    // The first message is the machine's first inbox item: `listening`
+    // runs it as a turn.
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(view.state, "listening");
+    assert!(view.turn_in_flight, "the first message started a turn");
+    assert_eq!(view.recent[0].kind, "message");
+    assert_eq!(
+        view.recent[0].author_kind, "user",
+        "provenance is the caller's"
+    );
+    assert_eq!(view.recent[0].status, "consumed");
+    assert_eq!(harness.turns(&created.id).await.len(), 1);
+
+    let (tasks, shutdown) = start_with_machines(harness.deps.clone());
+    // The turn ends; the machine hears it and parks, counting the turn.
+    let parked = until_machine(&harness, &created.id, "parked", |v| v.state == "parked").await;
+    assert_eq!(parked.data, json!({"turns": 1}));
+    assert!(!parked.turn_in_flight);
+    assert!(parked.turn_task.is_none());
+
+    // `parked` defers messages: the send is held, durable, and no turn runs.
+    let held = sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": "later"}),
+                idempotency_key: "held".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("held, not a turn");
+    assert_eq!(held.kind, ProblemKind::Conflict);
+    assert_eq!(held.extra.get("code"), Some(&json!("machine_held")));
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(view.pending.len(), 1, "the message waits in the inbox");
+    assert_eq!(harness.turns(&created.id).await.len(), 1);
+
+    // Explain is a dry run: `stop` would end the machine, and nothing moves.
+    let report = sessions
+        .explain_machine(
+            &principal,
+            &created.id,
+            Some(&daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("stop".into()),
+                input: json!({}),
+                idempotency_key: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report["wakes"], json!(true));
+    assert_eq!(report["finalState"], json!("done"));
+    let after = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(after.state, "parked");
+    assert_eq!(after.journal_seq, view.journal_seq, "explain wrote nothing");
+
+    // A signal resumes it with a turn whose input the handler built.
+    let delivered = sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("resume".into()),
+                input: json!({"n": 2}),
+                idempotency_key: "resume-1".into(),
+            },
+        )
+        .await
+        .expect("delivered");
+    assert_eq!(delivered.item.status, "consumed");
+    let turn = delivered.turn.expect("the resume started a turn");
+    let tasks_now = harness.turns(&created.id).await;
+    let resumed = tasks_now
+        .iter()
+        .find(|t| t.id == turn.task.id.as_str())
+        .expect("the resumed turn");
+    assert_eq!(resumed.input, json!({"n": 2}));
+
+    // A repeated delivery is the same item and starts nothing.
+    let again = sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("resume".into()),
+                input: json!({"n": 2}),
+                idempotency_key: "resume-1".into(),
+            },
+        )
+        .await
+        .expect("replayed");
+    assert!(again.duplicate);
+    assert_eq!(again.item.id, delivered.item.id);
+    assert!(again.turn.is_none());
+
+    // The deferred message runs once the machine is back in `listening`
+    // and its turn has ended; every decision is journaled.
+    let settled = until_machine(
+        &harness,
+        &created.id,
+        "the deferred message consumed",
+        |v| v.pending.is_empty() && v.data["turns"].as_i64() >= Some(2),
+    )
+    .await;
+    assert!(settled.journal.len() >= 4, "{:#?}", settled.journal);
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_turn_the_session_refuses_reaches_the_machine_as_rejected() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "start",
+            "states": {
+                "start": {
+                    "on": [
+                        // `say` takes an object: the session's admission refuses a string.
+                        {"event": {"kind": "message"}, "actions": [{"runTurn": {"input": "'just text'"}}]},
+                        {"event": {"kind": "turnEnded", "name": "rejected"}, "to": "broken",
+                         "assign": {"why": "event.payload.error"}}
+                    ]
+                },
+                "broken": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+    let held = sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"go": true}),
+                idempotency_key: "go".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("no turn ran");
+    assert_eq!(held.kind, ProblemKind::Conflict);
+    assert!(harness.turns(&created.id).await.is_empty());
+    // The refusal is an inbox item; the background loop settles it.
+    let (tasks, shutdown) = start_with_machines(harness.deps.clone());
+    let view = until_machine(&harness, &created.id, "broken", |v| v.state == "broken").await;
+    assert_eq!(view.status, "completed");
+    assert!(
+        view.data["why"].as_str().unwrap_or("").contains("schema"),
+        "{:?}",
+        view.data
+    );
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_machine_state_timeout_fires_with_no_model_call() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "waiting",
+            "states": {
+                "waiting": {"messages": "defer", "timeout": {"after": "1s", "to": "late"}},
+                "late": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("created");
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(
+        view.timers.len(),
+        1,
+        "the timeout is scheduled: {:?}",
+        view.timers
+    );
+    let (tasks, shutdown) = start_with_machines(harness.deps.clone());
+    let late = until_machine(&harness, &created.id, "late", |v| v.state == "late").await;
+    assert_eq!(late.status, "completed");
+    assert!(late.timers.is_empty());
+    assert!(harness.turns(&created.id).await.is_empty(), "no turn ran");
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn machine_to_machine_signals_carry_machine_provenance() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "idle",
+            "states": {
+                "idle": {
+                    "messages": "defer",
+                    "on": [
+                        {"event": {"kind": "signal", "name": "poke"},
+                         "actions": [{"signal": {"to": "=event.payload.peer", "name": "ping", "input": "{'from': 'a'}"}}]},
+                        {"event": {"kind": "signal", "name": "ping", "from": {"authorKind": "machine"}}, "to": "pinged",
+                         "assign": {"from": "event.sender"}}
+                    ]
+                },
+                "pinged": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let a = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .unwrap();
+    let b = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .unwrap();
+    // A user's `ping` is not from a machine: it waits.
+    let user_ping = sessions
+        .deliver(
+            &principal,
+            &b.id,
+            &daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("ping".into()),
+                input: json!({}),
+                idempotency_key: "user-ping".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(user_ping.item.status, "pending");
+    sessions
+        .deliver(
+            &principal,
+            &a.id,
+            &daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("poke".into()),
+                input: json!({"peer": format!("session:{}", b.id)}),
+                idempotency_key: "poke".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (tasks, shutdown) = start_with_machines(harness.deps.clone());
+    let view = until_machine(&harness, &b.id, "pinged", |v| v.state == "pinged").await;
+    assert_eq!(view.data["from"], json!(format!("session:{}", a.id)));
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
 }

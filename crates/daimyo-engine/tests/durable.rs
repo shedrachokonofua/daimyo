@@ -943,6 +943,7 @@ async fn seed_agent(
                 max_lifetime: Some(daimyo_types::crd::Duration::parse("86400s").unwrap()),
                 background_jobs: false,
                 budget_usd: None,
+                machine: None,
             }),
             memory: Vec::new(),
             mounts: Vec::new(),
