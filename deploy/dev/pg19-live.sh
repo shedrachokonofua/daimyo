@@ -11,28 +11,36 @@
 # Needs docker (Colima: DOCKER_HOST=unix://$HOME/.colima/docker.sock),
 # the aether-postgres:19.0 image, psql and openssl. Idempotent: an
 # existing container is reused. Override with PG19_NAME / PG19_PORT /
-# PG19_IMAGE / PG19_KEY_DIR.
+# PG19_IMAGE / PG19_KEY_DIR. PG19_EXTERNAL=1 with PG19_HOST uses a server
+# already running there (CI: a service whose `postgres` role trusts the
+# network) instead of docker.
 set -euo pipefail
 
 name=${PG19_NAME:-daimyo-pg19}
 port=${PG19_PORT:-55433}
 image=${PG19_IMAGE:-aether-postgres:19.0}
 keys=${PG19_KEY_DIR:-${TMPDIR:-/tmp}/daimyo-pg19-keys}
-url="postgres://daimyo:daimyo@127.0.0.1:${port}"
+host=${PG19_HOST:-127.0.0.1}
+url="postgres://daimyo:daimyo@${host}:${port}"
 
-if ! docker inspect "$name" >/dev/null 2>&1; then
-  docker run -d --name "$name" -p "127.0.0.1:${port}:5432" --entrypoint bash "$image" -c \
-    'set -e; export PGDATA=/tmp/pgdata; initdb -U postgres --auth=trust >/tmp/initdb.log
-     echo "host all all 0.0.0.0/0 scram-sha-256" >> $PGDATA/pg_hba.conf
-     exec postgres -c listen_addresses=* -c max_connections=400 \
-       -c shared_preload_libraries=pg_cedar,pg_lattice,pg_loro -c pg_loro.worker_database=daimyo' \
-    >/dev/null
-elif [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then
-  docker start "$name" >/dev/null
+if [ "${PG19_EXTERNAL:-}" = 1 ]; then
+  superuser() { psql -qX -v ON_ERROR_STOP=1 -U postgres -h "$host" -p "$port" -d postgres; }
+else
+  superuser() { docker exec -i "$name" psql -qX -v ON_ERROR_STOP=1 -U postgres -h 127.0.0.1 -d postgres; }
+  if ! docker inspect "$name" >/dev/null 2>&1; then
+    docker run -d --name "$name" -p "127.0.0.1:${port}:5432" --entrypoint bash "$image" -c \
+      'set -e; export PGDATA=/tmp/pgdata; initdb -U postgres --auth=trust >/tmp/initdb.log
+       echo "host all all 0.0.0.0/0 scram-sha-256" >> $PGDATA/pg_hba.conf
+       exec postgres -c listen_addresses=* -c max_connections=400 \
+         -c shared_preload_libraries=pg_cedar,pg_lattice,pg_loro -c pg_loro.worker_database=daimyo' \
+      >/dev/null
+  elif [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then
+    docker start "$name" >/dev/null
+  fi
+  until docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do sleep 1; done
 fi
-until docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do sleep 1; done
 
-docker exec -i "$name" psql -qX -v ON_ERROR_STOP=1 -U postgres -h 127.0.0.1 -d postgres >/dev/null <<'SQL'
+superuser >/dev/null <<'SQL'
 SELECT 'CREATE ROLE daimyo LOGIN SUPERUSER PASSWORD ''daimyo'''
   WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'daimyo') \gexec
 SELECT 'CREATE DATABASE daimyo OWNER daimyo'

@@ -228,17 +228,10 @@ pub(crate) async fn check_fence(
     org: &str,
     fence: &Fence,
 ) -> Result<(), Problem> {
-    let held: Option<i64> = sqlx::query_scalar(
-        "SELECT fencing_token FROM leases WHERE org_id = $1 AND resource = $2 \
-         AND fencing_token = $3 AND status = 'held' FOR SHARE",
-    )
-    .bind(org)
-    .bind(&fence.resource)
-    .bind(fence.fencing_token)
-    .fetch_optional(conn)
-    .await
-    .map_err(unavailable)?;
-    if held.is_none() {
+    let held = daimyo_store::leases::lock_fence(conn, org, &fence.resource, fence.fencing_token)
+        .await
+        .map_err(unavailable)?;
+    if !held {
         return Err(Problem::new(ProblemKind::Conflict)
             .with_detail(format!(
                 "the lease on {} with fencing token {} is no longer held",
@@ -1190,13 +1183,33 @@ pub(crate) async fn db_gate(
     context: &AuthzContext,
     action: Action,
 ) -> Result<(), Problem> {
+    db_gate_with(
+        conn,
+        cedar::Issuer::from_env(),
+        principal,
+        row,
+        context,
+        action,
+    )
+    .await
+}
+
+/// [`db_gate`] with the issuer given (INV-AUTH-1 is tested with none).
+async fn db_gate_with(
+    conn: &mut PgConnection,
+    issuer: Option<&cedar::Issuer>,
+    principal: &Principal,
+    row: &StoreRow,
+    context: &AuthzContext,
+    action: Action,
+) -> Result<(), Problem> {
     if !cedar::detect(conn).await.cedar {
         return Ok(());
     }
     // pg_cedar is installed: the database must decide too. Without an
     // issuer the engine cannot bind an assertion, so the call fails closed
     // rather than skipping the second decision.
-    let Some(issuer) = cedar::Issuer::from_env() else {
+    let Some(issuer) = issuer else {
         tracing::error!(
             store = %row.name,
             "pg_cedar is installed but DAIMYO_PG_CEDAR_KEY_FILE is missing or unusable; refusing"
@@ -1243,10 +1256,19 @@ pub(crate) async fn db_gate_all(
     principal: &Principal,
     checks: &[(&StoreRow, Action)],
 ) -> Result<(), Problem> {
+    db_gate_all_with(conn, cedar::Issuer::from_env(), principal, checks).await
+}
+
+async fn db_gate_all_with(
+    conn: &mut PgConnection,
+    issuer: Option<&cedar::Issuer>,
+    principal: &Principal,
+    checks: &[(&StoreRow, Action)],
+) -> Result<(), Problem> {
     if !cedar::detect(conn).await.cedar {
         return Ok(());
     }
-    let Some(issuer) = cedar::Issuer::from_env() else {
+    let Some(issuer) = issuer else {
         tracing::error!(
             "pg_cedar is installed but DAIMYO_PG_CEDAR_KEY_FILE is missing or unusable; refusing"
         );
@@ -1511,6 +1533,60 @@ pub(crate) async fn machine_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// INV-AUTH-1: with pg_cedar installed and no usable issuer, every
+    /// data-store call is refused, never left to the engine's decision.
+    /// Runs where the test database has pg_cedar (PG-19 live).
+    #[tokio::test]
+    async fn an_installed_pg_cedar_without_an_issuer_fails_closed() {
+        use sqlx::Connection;
+        let Ok(url) = std::env::var("DAIMYO_TEST_DATABASE_URL") else {
+            return;
+        };
+        let db = daimyo_store::TestDatabase::create(&url)
+            .await
+            .expect("test database");
+        let mut conn = PgConnection::connect(&db.url).await.expect("connect");
+        if !cedar::detect(&mut conn).await.cedar {
+            return;
+        }
+        let row = StoreRow {
+            org_id: "acme".into(),
+            name: "ledger".into(),
+            kind: "state".into(),
+            project: "default".into(),
+            scope_kind: "project".into(),
+            scope_id: "default".into(),
+            owner: "user:o".into(),
+            spec: json!({}),
+            generation: 0,
+            authority_epoch: 1,
+            record_count: 0,
+            live_bytes: 0,
+            state: "active".into(),
+            created_at: Utc::now(),
+        };
+        let principal = Principal::Service {
+            org: OrgName::new("acme").unwrap(),
+            id: "service:auditor".into(),
+        };
+        let refused = db_gate_with(
+            &mut conn,
+            None,
+            &principal,
+            &row,
+            &AuthzContext::default(),
+            Action::StateRead,
+        )
+        .await
+        .expect_err("refused without an issuer");
+        assert_eq!(refused.kind, ProblemKind::Unavailable);
+        let refused = db_gate_all_with(&mut conn, None, &principal, &[(&row, Action::StateRead)])
+            .await
+            .expect_err("so is a call over several stores");
+        assert_eq!(refused.kind, ProblemKind::Unavailable);
+        eprintln!("pg_cedar installed: the gate was exercised");
+    }
 
     #[test]
     fn projection_views_are_safe_bounded_and_distinct() {

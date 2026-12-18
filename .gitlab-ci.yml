@@ -115,6 +115,7 @@ default:
     - AUTH="$(printf '%s:%s' "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')"
     - printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CI_REGISTRY" "$AUTH" > "$DOCKER_CONFIG/config.json"
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
 
@@ -123,6 +124,7 @@ default:
 # so every main commit still resolves a complete image set by SHA.
 .rust-image-rules:
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
@@ -189,6 +191,13 @@ default:
         --import-cache "type=registry,ref=${IMAGE}:buildcache" \
         --export-cache "type=registry,ref=${IMAGE}:buildcache,mode=max" \
         --output "type=image,\"name=${NAMES}\",push=true"
+
+# The nightly verification pipeline (DAIMYO_NIGHTLY=1, see verify:* below)
+# builds and publishes no images: on a schedule every `changes` rule holds.
+.not-nightly:
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
 
 # build:ci is provided by so/ci-templates/ci-image@1 above.
 # helm-test already covers deploy/helm/daimyo render invariants; disable duplicate chart:check.
@@ -514,6 +523,7 @@ build:daimyo-molecule:
   # The runner embeds Wasmtime and builds the WASM registry. Limit that
   # work to its Cargo dependency graph, verified by the build job.
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
@@ -562,6 +572,7 @@ build:echo-agent:
   extends: .python-agent
   variables: { AGENT: echo-agent }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/echo-agent/**/*] }
@@ -570,6 +581,7 @@ build:fake-siege:
   extends: .python-agent
   variables: { AGENT: fake-siege }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/fake-siege/**/*] }
@@ -578,6 +590,7 @@ build:dataset-reader:
   extends: .python-agent
   variables: { AGENT: dataset-reader }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/dataset-reader/**/*] }
@@ -586,6 +599,7 @@ build:score-evaluator:
   extends: .python-agent
   variables: { AGENT: score-evaluator }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/score-evaluator/**/*] }
@@ -599,6 +613,7 @@ build:memory-eval:
     DOCKERFILE: scripts/memory_eval/Dockerfile
     CONTEXT: .
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [scripts/memory_eval/**/*] }
@@ -607,6 +622,7 @@ build:rubric-grader:
   extends: .python-agent
   variables: { AGENT: rubric-grader }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/rubric-grader/**/*] }
@@ -615,6 +631,7 @@ build:browser-probe:
   extends: .python-agent
   variables: { AGENT: browser-probe }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/browser-probe/**/*] }
@@ -623,6 +640,7 @@ build:caller:
   extends: .python-agent
   variables: { AGENT: caller }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/caller/**/*] }
@@ -631,6 +649,7 @@ build:asker:
   extends: .python-agent
   variables: { AGENT: asker }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/asker/**/*] }
@@ -639,6 +658,7 @@ build:notes-agent:
   extends: .python-agent
   variables: { AGENT: notes-agent }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/python/**/*, examples/notes-agent/**/*] }
@@ -650,6 +670,7 @@ build:echo-agent-ts:
     DOCKERFILE: examples/echo-agent-ts/Dockerfile
     CONTEXT: .
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, examples/echo-agent-ts/**/*] }
@@ -670,6 +691,7 @@ build:harness-claude-code:
   extends: .harness-image
   variables: { HARNESS: claude-code }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, harness/claude-code/**/*] }
@@ -678,6 +700,7 @@ build:harness-omp:
   extends: .harness-image
   variables: { HARNESS: omp }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
@@ -692,6 +715,7 @@ build:harness-omp-dev:
     HARNESS: omp-dev
     BUILD_ARGS: --opt build-arg:OMP_IMAGE=$CI_REGISTRY_IMAGE/daimyo-harness-omp:$CI_COMMIT_SHA
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
@@ -701,6 +725,7 @@ build:harness-strands:
   extends: .harness-image
   variables: { HARNESS: strands }
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, harness/strands/**/*] }
@@ -710,6 +735,7 @@ build:workflow-runner:
   variables:
     HARNESS: workflow-runner
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [sdk/typescript/**/*, harness/workflow-runner/**/*] }
@@ -718,6 +744,7 @@ build:workflow-runner:
 # shell image this same pipeline pushes.
 .sandbox-image-rules:
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [deploy/images/shell/**/*, deploy/images/browser/**/*] }
@@ -748,8 +775,125 @@ build:daimyo-nix:
     DOCKERFILE: deploy/images/nix/Dockerfile
     CONTEXT: deploy/images/nix
   rules:
+    - !reference [.not-nightly, rules]
     - if: $CI_COMMIT_TAG
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: { paths: [deploy/images/nix/**/*] }
 
 # tag-unchanged (oci-promote@1) and chart:publish (helm-chart@1) are included above.
+
+# --- Layered verification (docs/invariants.md, column CI) -----------------
+#
+# Merge requests and main run the kernel proptest suites and every
+# Stateright protocol model (the PostgreSQL 17 concurrency and fault tests
+# run in rust-test / rust-test-engine above). A schedule with
+# DAIMYO_NIGHTLY=1 runs the deep jobs: proptest at 100k cases, the models
+# across every core with their counterexample traces kept, and the PG-19
+# live extension paths. Verus / Kani qualification (verification/) never
+# blocks: allow_failure.
+
+.verify:
+  stage: verify
+  extends: [.cargo-job, .small-check]
+  needs:
+    - job: build:ci
+      optional: true
+  variables:
+    CARGO_CACHE_GROUP: verify
+    KUBERNETES_CPU_REQUEST: "2"
+    KUBERNETES_MEMORY_REQUEST: "2Gi"
+    KUBERNETES_MEMORY_LIMIT: "6Gi"
+  cache:
+    policy: pull-push
+
+.verify-change:
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
+    - !reference [.rust-shared, rules]
+
+.verify-nightly:
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1" && $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/
+
+verify:kernel:
+  extends: [.verify, .verify-change]
+  variables:
+    PROPTEST_CASES: "2048"
+  script:
+    - cargo test --locked -p daimyo-kernel
+  artifacts:
+    when: on_failure
+    paths:
+      - crates/daimyo-kernel/tests/*.proptest-regressions
+
+# Each `*-head` run must still find the defect it pins (D1-D7).
+verify:models:
+  extends: [.verify, .verify-change]
+  variables:
+    DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
+  script:
+    - cargo test --locked --release -p daimyo-models -- --nocapture
+    - cat model-report/states.tsv
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - model-report/
+
+verify:kernel:deep:
+  extends: [.verify, .verify-nightly]
+  timeout: 3h
+  variables:
+    PROPTEST_CASES: "100000"
+  script:
+    - cargo test --locked --release -p daimyo-kernel
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - crates/daimyo-kernel/tests/*.proptest-regressions
+
+verify:models:deep:
+  extends: [.verify, .verify-nightly]
+  timeout: 3h
+  variables:
+    DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
+  script:
+    - DAIMYO_MODEL_THREADS=$(nproc) cargo test --locked --release -p daimyo-models -- --nocapture
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - model-report/
+
+# Layer P19: pg_cedar / pg_lattice / pg_loro live on aether-postgres 19.0,
+# run as a service (PG19_IMAGE: its registry path; unset, the job is off).
+verify:pg19:
+  extends: .verify
+  rules:
+    - if: $PG19_IMAGE == null || $PG19_IMAGE == ""
+      when: never
+    - !reference [.verify-nightly, rules]
+  timeout: 2h
+  services:
+    - name: $PG19_IMAGE
+      alias: pg19
+      entrypoint: ["bash", "-c"]
+      command:
+        - >-
+          set -e; export PGDATA=/tmp/pgdata; initdb -U postgres --auth=trust >/tmp/initdb.log;
+          echo "host all all 0.0.0.0/0 trust" >> $PGDATA/pg_hba.conf;
+          exec postgres -c listen_addresses=* -c max_connections=400
+          -c shared_preload_libraries=pg_cedar,pg_lattice,pg_loro -c pg_loro.worker_database=daimyo
+  variables:
+    PG19_EXTERNAL: "1"
+    PG19_HOST: pg19
+    PG19_PORT: "5432"
+    RUST_TEST_THREADS: "2"
+  script:
+    - for i in $(seq 1 60); do pg_isready -h pg19 -U postgres && break || sleep 2; done
+    - eval "$(bash deploy/dev/pg19-live.sh)"
+    - cargo test --locked -p daimyo-engine --lib -- stores::
+    - cargo test --locked -p daimyo-engine --test swarms
+

@@ -4355,6 +4355,84 @@ async fn a_revocation_waits_for_the_calls_holding_the_store() {
     assert_eq!(refused.kind, ProblemKind::NotFound);
 }
 
+/// INV-AUTH-1 on the live PG-19 setup: the database refuses a call it
+/// cannot decide — no policy bundle synced for the org, or a grant
+/// pg_cedar never issued — rather than letting it through.
+#[tokio::test]
+async fn the_database_refuses_without_a_bundle_or_a_live_grant() {
+    use daimyo_engine::stores::cedar;
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        return;
+    };
+    if !cedar::detect(&mut conn).await.cedar {
+        return;
+    }
+    let org = h.org.as_str();
+    data_stores(&h)
+        .create(&h.owner(), &new_store(&h, "ledger", "state", json!({})))
+        .await
+        .expect("store");
+    let reader = Principal::Service {
+        org: h.org.clone(),
+        id: "service:auditor".into(),
+    };
+    let recipient = format!("{org}:{}", reader.sub());
+
+    // No bundle synced yet (a fresh database): a grant and an assertion,
+    // but no policy to permit.
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    let no_bundle = match cedar::ensure_grant(
+        &mut tx, issuer, org, "ledger", &recipient, "service", "read", 1,
+    )
+    .await
+    {
+        Ok(grant) => cedar::bind_and_require(
+            &mut tx,
+            issuer,
+            &reader,
+            &grant,
+            "state::read",
+            org,
+            "ledger",
+        )
+        .await
+        .err(),
+        Err(refused) => Some(refused),
+    };
+    drop(tx);
+    let no_bundle = no_bundle.expect("refused without a bundle");
+    assert_eq!(no_bundle.kind, ProblemKind::NotFound, "{no_bundle:?}");
+
+    // A grant pg_cedar never issued.
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    cedar::sync_policies(&mut tx, issuer, org)
+        .await
+        .expect("bundle");
+    let real = cedar::ensure_grant(
+        &mut tx, issuer, org, "ledger", &recipient, "service", "read", 1,
+    )
+    .await
+    .expect("grant");
+    let forged = cedar::Grant {
+        id: "00000000-0000-4000-8000-000000000000".into(),
+        ..real
+    };
+    let refused = cedar::bind_and_require(
+        &mut tx,
+        issuer,
+        &reader,
+        &forged,
+        "state::read",
+        org,
+        "ledger",
+    )
+    .await
+    .expect_err("an unknown grant is refused");
+    assert_eq!(refused.kind, ProblemKind::NotFound, "{refused:?}");
+}
+
 /// Model counterexample (`daimyo-models` `grants`, "no live grant without
 /// authority"): closing a swarm or session bumped its stores' epoch but
 /// revoked none of their database grants, which stayed live in pg_cedar.

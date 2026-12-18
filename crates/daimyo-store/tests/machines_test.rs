@@ -248,3 +248,313 @@ async fn wait_edges_follow_the_kernel_not_like_patterns() {
         .unwrap();
     assert_eq!(edges, [("m2".into(), "m3".into(), "svc_a".into())]);
 }
+
+fn settle_commit(
+    version: i64,
+    item: &str,
+    outbox: Vec<(i32, serde_json::Value)>,
+) -> machines::Commit {
+    machines::Commit {
+        expected_version: version,
+        snapshot: json!({"state": "b"}),
+        state: "b".into(),
+        status: "active".into(),
+        from_state: "a".into(),
+        handler: Some(0),
+        settled: vec![machines::Settle {
+            id: item.to_owned(),
+            status: "consumed".into(),
+            reason: None,
+        }],
+        effects: json!([]),
+        outbox,
+        timers: vec![],
+        data: json!({}),
+        trace: json!([]),
+        trace_dropped: 0,
+        needs_pump: false,
+    }
+}
+
+/// Applies an outboxed `deliver` as the engine does: its dedupe key keeps
+/// a repeat from delivering twice.
+async fn apply(
+    conn: &mut PgConnection,
+    e: &machines::EffectRow,
+) -> daimyo_store::Result<machines::Receipt> {
+    let mut item = message(e.effect["dedupe"].as_str().unwrap());
+    item.kind = "signal".into();
+    let target = e.effect["instance"].as_str().unwrap();
+    Ok(machines::deliver(conn, target, "acme", &item)
+        .await
+        .unwrap())
+}
+
+async fn count(conn: &mut PgConnection, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+}
+
+/// INV-INBOX-1 under real concurrency: two pumps decide on the same read of
+/// an instance; exactly one commit wins the version compare-and-swap, so
+/// the item is settled, journaled and its effects outboxed once.
+#[tokio::test]
+async fn two_pumps_deciding_on_one_version_commit_once() {
+    let (_db, url) = fresh().await;
+    let mut setup = PgConnection::connect(&url).await.unwrap();
+    instance(&mut setup, "m1").await;
+    let item = machines::deliver(&mut setup, "m1", "acme", &message("k"))
+        .await
+        .unwrap()
+        .id;
+    let read = machines::get(&mut setup, "m1").await.unwrap().unwrap();
+
+    let effect = json!({"effect": "emit", "name": "once"});
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let (url, read, item, effect) = (url.clone(), read.clone(), item.clone(), effect.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            let c = settle_commit(read.version, &item, vec![(0, effect)]);
+            let won = machines::commit(&mut tx, &read, &c).await;
+            tx.commit().await.unwrap();
+            won.is_ok()
+        }));
+    }
+    let mut wins = 0;
+    for t in tasks {
+        wins += usize::from(t.await.unwrap());
+    }
+    assert_eq!(wins, 1, "one commit wins the compare-and-swap");
+    assert_eq!(
+        count(
+            &mut setup,
+            "SELECT count(*) FROM machine_journal WHERE instance_id = 'm1'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut setup,
+            "SELECT count(*) FROM machine_effects WHERE instance_id = 'm1'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut setup,
+            "SELECT count(*) FROM machine_inbox WHERE instance_id = 'm1' AND status = 'consumed'"
+        )
+        .await,
+        1
+    );
+}
+
+/// INV-INBOX-6, fault injected: the engine dies after a decision commits
+/// and again in the middle of dispatching its effect. The effect is still
+/// pending, the next dispatch applies it, and applying it once more (an
+/// at-least-once retry) delivers nothing new.
+#[tokio::test]
+async fn an_outboxed_delivery_survives_crashes_and_applies_once() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    instance(&mut conn, "m2").await;
+    let item = machines::deliver(&mut conn, "m1", "acme", &message("k"))
+        .await
+        .unwrap()
+        .id;
+    let read = machines::get(&mut conn, "m1").await.unwrap().unwrap();
+    let effect = json!({"effect": "deliver", "instance": "m2", "dedupe": "machine:m1:1:0"});
+    machines::commit(
+        &mut conn,
+        &read,
+        &settle_commit(read.version, &item, vec![(0, effect)]),
+    )
+    .await
+    .unwrap();
+    // Crash 1: nothing dispatched after the commit.
+
+    // Crash 2: claimed and applied, then the transaction dies.
+    {
+        let mut tx = conn.begin().await.unwrap();
+        let effects = machines::claim_effects(&mut tx, None, 64).await.unwrap();
+        assert_eq!(effects.len(), 1);
+        apply(&mut tx, &effects[0]).await.unwrap();
+        drop(tx);
+    }
+    assert_eq!(
+        count(
+            &mut conn,
+            "SELECT count(*) FROM machine_inbox WHERE instance_id = 'm2'"
+        )
+        .await,
+        0,
+        "the crashed dispatch left nothing behind"
+    );
+
+    // The next dispatch replays it.
+    let mut tx = conn.begin().await.unwrap();
+    let effects = machines::claim_effects(&mut tx, None, 64).await.unwrap();
+    assert_eq!(effects.len(), 1, "the effect is still pending");
+    let receipt = apply(&mut tx, &effects[0]).await.unwrap();
+    assert!(!receipt.duplicate);
+    machines::finish_effect(&mut tx, effects[0].id, Ok(json!({"item": receipt.id})), 3)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // A retry of an effect already applied is idempotent.
+    let again = apply(&mut conn, &effects[0]).await.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.id, receipt.id);
+    assert_eq!(
+        count(
+            &mut conn,
+            "SELECT count(*) FROM machine_inbox WHERE instance_id = 'm2'"
+        )
+        .await,
+        1
+    );
+    let mut tx = conn.begin().await.unwrap();
+    assert!(
+        machines::claim_effects(&mut tx, None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// INV-INBOX-6: an effect failing at every attempt is settled `failed` at
+/// the cap, never retried forever.
+#[tokio::test]
+async fn a_failing_effect_is_settled_failed_at_the_attempt_cap() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    let item = machines::deliver(&mut conn, "m1", "acme", &message("k"))
+        .await
+        .unwrap()
+        .id;
+    let read = machines::get(&mut conn, "m1").await.unwrap().unwrap();
+    machines::commit(
+        &mut conn,
+        &read,
+        &settle_commit(read.version, &item, vec![(0, json!({"effect": "emit"}))]),
+    )
+    .await
+    .unwrap();
+    for attempt in 1..=3 {
+        let mut tx = conn.begin().await.unwrap();
+        let effects = machines::claim_effects(&mut tx, None, 64).await.unwrap();
+        assert_eq!(effects.len(), 1, "attempt {attempt} still finds it");
+        machines::finish_effect(&mut tx, effects[0].id, Err("down".into()), 3)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut tx = conn.begin().await.unwrap();
+    assert!(
+        machines::claim_effects(&mut tx, None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(tx);
+    let left = machines::unapplied_effects(&mut conn, "m1").await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].2, "failed");
+    assert_eq!(left[0].3.as_deref(), Some("down"));
+}
+
+/// INV-LEASE-5 under real concurrency: a fenced write and a release race
+/// on one lease. Write first: the release waits for the write to commit.
+/// Release first: the write waits, re-reads the row and is refused.
+#[tokio::test]
+async fn a_fenced_write_and_a_release_race_without_a_zombie_write() {
+    use daimyo_store::leases;
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    let ask = |id: &str| leases::Request {
+        id: id.into(),
+        org_id: "acme".into(),
+        scope_kind: "org".into(),
+        scope_id: "acme".into(),
+        resource: "repo/main".into(),
+        mode: "exclusive".into(),
+        capacity: None,
+        holder_instance: "m1".into(),
+        holder_name: id.into(),
+        release_on: "run".into(),
+        ttl_secs: None,
+    };
+
+    // The write holds the fence: the release waits for it.
+    let token = leases::acquire(&mut conn, &ask("l1"))
+        .await
+        .unwrap()
+        .fencing_token
+        .unwrap();
+    let mut writer = PgConnection::connect(&url).await.unwrap();
+    let mut write = writer.begin().await.unwrap();
+    assert!(
+        leases::lock_fence(&mut write, "acme", "repo/main", token)
+            .await
+            .unwrap()
+    );
+    let releasing = {
+        let url = url.clone();
+        tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            leases::release(&mut conn, "m1", Some("l1"), None)
+                .await
+                .unwrap()
+                .len()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!releasing.is_finished(), "the release waits for the write");
+    write.commit().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), releasing)
+            .await
+            .expect("then releases")
+            .unwrap(),
+        1
+    );
+
+    // The release goes first: the write behind it is refused.
+    let token = leases::acquire(&mut conn, &ask("l2"))
+        .await
+        .unwrap()
+        .fencing_token
+        .unwrap();
+    let mut releaser = PgConnection::connect(&url).await.unwrap();
+    let mut release = releaser.begin().await.unwrap();
+    leases::release(&mut release, "m1", Some("l2"), None)
+        .await
+        .unwrap();
+    let writing = {
+        let url = url.clone();
+        tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            leases::lock_fence(&mut tx, "acme", "repo/main", token)
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!writing.is_finished(), "the write waits for the release");
+    release.commit().await.unwrap();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .expect("then decides")
+            .unwrap(),
+        "a write behind a release is refused"
+    );
+}

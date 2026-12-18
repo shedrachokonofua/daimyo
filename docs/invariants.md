@@ -11,7 +11,7 @@ column per verification layer:
 | **P** — Postgres | the real SQL under real concurrency on PostgreSQL 17 | `crates/*/tests`, `DAIMYO_TEST_DATABASE_URL` |
 | **P19** — PG-19 | the same against `aether-postgres:19.0` (pg_cedar, pg_lattice, pg_loro) | `deploy/dev/pg19-live.sh` |
 | **V** — Verus / Kani | a machine-checked proof (Verus) or bounded model check (Kani) of the pure decision | `verification/` (isolated jobs) |
-| **CI** | the job that runs the evidence | `.gitlab-ci.yml` |
+| **CI** | the job that runs the evidence | `.gitlab-ci.yml`: `test` is `rust-test` / `rust-test-engine` (every MR, PostgreSQL 17); layer K also runs in `verify:kernel`, T in `verify:models`; nightly `verify:*:deep` and `verify:pg19` |
 
 `planned (Pn)` marks evidence the verification track (roadmap, *Layered
 verification*) delivers in phase *n*; it is replaced by the artifact when it
@@ -35,12 +35,12 @@ good eventually happens, under the fairness stated in *Assumptions*).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-INBOX-1 | — | `inbox` (one decision commits as one step), "quiescence settles everything" | planned (P4) | — | — | planned (P4) |
+| INV-INBOX-1 | — | `inbox` (one decision commits as one step), "quiescence settles everything" | `machines_test.rs` `two_pumps_deciding_on_one_version_commit_once` | — | — | `test` |
 | INV-INBOX-2 | — | `inbox` "a duplicate delivery gets a receipt" (**D1**) | `machines_test.rs` `a_concurrent_duplicate_delivery_returns_the_first_receipt`; `swarms.rs` `swarm_messaging_hop_cap_and_owner_reset` | — | — | `test` |
 | INV-INBOX-3 | — | `inbox` "no lost wakeup", "quiescence settles everything", "no lock cycle" (**D2**, **D3**) | `machines_test.rs` `the_timer_sweep_skips_a_timer_whose_instance_a_pump_holds`, `pending_items_of_a_stopped_instance_are_rejected_once`; `sessions.rs` `a_message_to_a_completed_machine_is_settled_rejected`; `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` (the stranded item) | — | — | `test` |
 | INV-INBOX-4 | — | `inbox` "a stale turn end never ends a later turn" | `kernel.rs` `a_turn_end_beaten_by_a_timeout_cannot_clear_the_next_states_turn` | — | — | `test` |
 | INV-INBOX-5 | — | — | `kernel.rs` `causal_hops_are_capped_across_machine_signals` | — | — | `test` |
-| INV-INBOX-6 | — | `inbox` "an effect applies" (with a crash between commit and dispatch) | planned (P4) crash-after-commit replay | — | — | planned (P4) |
+| INV-INBOX-6 | — | `inbox` "an effect applies" (with a crash between commit and dispatch) | `machines_test.rs` `an_outboxed_delivery_survives_crashes_and_applies_once` (crash after commit, crash mid-dispatch, repeated apply), `a_failing_effect_is_settled_failed_at_the_attempt_cap` | — | — | `test` |
 | INV-INBOX-7 | `settlement.rs` `the_first_passing_guard_wins` | — | `edges.rs` unit tests | — | — | `test` |
 | INV-INBOX-8 | `settlement.rs` `the_transition_budget_holds` | — | `kernel.rs` `the_transition_budget_diverts_to_on_limit` | — | — | `test` |
 
@@ -52,7 +52,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-LEASE-2 | S | Capacity: the held `capacity` leases on one resource never outnumber the smallest capacity any of them declared (a later, larger request cannot widen a pool). | `daimyo-kernel/src/lease.rs` `grantable` |
 | INV-LEASE-3 | S | Resources conflict iff equal or one is a `/`-segment prefix of the other (`repo` vs `repo/main`, never `repo/main` vs `repo/mainline`). | `daimyo-kernel/src/lease.rs` `conflicts` (also filtering `daimyo-store/src/leases.rs` `wait_edges`) |
 | INV-LEASE-4 | S | FIFO without overtaking: a waiter is never granted while an earlier waiter in its scope whose resource conflicts with it is still waiting. | `daimyo-kernel/src/lease.rs` `promotion` |
-| INV-LEASE-5 | S | Fencing: tokens strictly increase across grants (one database sequence); a fenced write commits only while a lease with that resource and token is `held`, so a zombie holder's write is refused. | `leases.rs` `grant`; `daimyo-engine/src/stores/mod.rs` `check_fence` |
+| INV-LEASE-5 | S | Fencing: tokens strictly increase across grants (one database sequence); a fenced write commits only while a lease with that resource and token is `held`, so a zombie holder's write is refused. | `leases.rs` `grant`, `lock_fence` (via `daimyo-engine/src/stores/mod.rs` `check_fence`) |
 | INV-LEASE-6 | L | No stranded waiter: every release, expiry and acquire promotes its scope under the scope's advisory lock, so a waiter that fits is granted in the same transaction. | `leases.rs` `acquire`, `release`, `heartbeat_and_expire`, `lock_scope(s)` |
 | INV-LEASE-7 | S | Deadlock reporting: a cycle in the wait-for graph (waiting instance → holding instance over conflicting resources) is reported. | `daimyo-kernel/src/lease.rs` `cycles`; `leases.rs` `wait_edges`; `daimyo-engine/src/swarm/machine.rs` `detect_deadlocks` |
 
@@ -62,7 +62,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-LEASE-2 | `lease.rs` `capacity_is_the_smallest_declared` | — (one capacity pool: kernel only) | `leases.rs` `a_larger_capacity_request_cannot_widen_a_smaller_pool` | — | planned (P5) | `test` |
 | INV-LEASE-3 | `lease.rs` `conflicts_on_segment_prefixes_only` | `leases` (`r` vs `r/x`) | `leases.rs` `prefixes_conflict_on_segment_boundaries_only`; `machines_test.rs` `wait_edges_follow_the_kernel_not_like_patterns` (**D5**) | — | planned (P5) | `test` |
 | INV-LEASE-4 | `lease.rs` `promotion_is_fifo_and_consistent` | `leases` "no waiter overtakes a conflicting one" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
-| INV-LEASE-5 | — | `leases` "tokens increase", "fenced writes are ordered", "a zombie token is refused after expiry" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | `swarms.rs` (live) | — | `test` |
+| INV-LEASE-5 | — | `leases` "tokens increase", "fenced writes are ordered", "a zombie token is refused after expiry" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held`; `machines_test.rs` `a_fenced_write_and_a_release_race_without_a_zombie_write` | `swarms.rs` (live) | — | `test` |
 | INV-LEASE-6 | `lease.rs` `promotion_strands_no_waiter_that_fits` (decision side) | `leases` "no waiter that fits is stranded", "no lock cycle" (**D4**) | `swarms.rs` `concurrent_lease_release_and_acquire_never_strand_a_waiter`, `the_lease_sweep_never_waits_on_a_busy_instance` | — | — | `test` |
 | INV-LEASE-7 | `lease.rs` `cycles_are_real`, `a_closed_walk_is_reported` | `leases` "no machine waits forever" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
 
@@ -132,7 +132,7 @@ All amounts are integer micro-USD (`i64`).
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-AUTH-1 | — | — | planned (P4) | planned (P4) | — | planned (P4) |
+| INV-AUTH-1 | — | — | `stores/mod.rs` `an_installed_pg_cedar_without_an_issuer_fails_closed` (skips without pg_cedar) | same, and `swarms.rs` `the_database_refuses_without_a_bundle_or_a_live_grant` | — | `verify:pg19` |
 | INV-AUTH-2 | `grant.rs` `actions_nest_strictly` | — | `cedar.rs` `write_attachments_map_to_write_actions_only` | `swarms.rs` `the_database_refuses_an_action_the_grant_does_not_carry` | — | `test` |
 | INV-AUTH-3 | `grant.rs` `reuse_is_exact`, `a_write_grant_never_serves_a_read` | `grants` "no orphaned database grant" | `cedar.rs` `a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime` | — | — | `test` |
 | INV-AUTH-4 | — | — | `cedar.rs` `an_assertion_is_a_pinned_short_lived_es256_jws_bound_to_the_challenge` | `swarms.rs` (live) | — | `test` |
@@ -237,7 +237,10 @@ Not verified here; their correctness is assumed:
   proved: models abstract each transaction to one step, and a statement
   that diverges from its model is caught only by tests.
 - Crash recovery of in-flight pods, NATS delivery and the sidecar's grant
-  swap are tested, not modelled.
+  swap are tested, not modelled (the swap and its enforcement:
+  `bins/daimyo-sidecar` `grants.rs` `a_rewritten_file_is_picked_up`,
+  `mcp_tests.rs` `denied_tools_call_is_refused_without_any_upstream_contact`;
+  the outbox's crash windows: `machines_test.rs`, at the transaction level).
 - pg_loro 2dc8513 misses a conflicting write by a peer already present in
   the reader's version vector (found running INV-STORE-4 live; reported
   upstream). Until fixed, INV-STORE-4 on the pg_loro backend holds only for

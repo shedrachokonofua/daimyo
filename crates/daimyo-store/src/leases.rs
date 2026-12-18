@@ -317,6 +317,28 @@ pub async fn release(
     .collect()
 }
 
+/// Locks the held lease a fenced write names (`FOR SHARE`) until the
+/// writer commits, so a release or expiry waits for the write, and a write
+/// behind a release re-reads the row and finds it gone (INV-LEASE-5).
+/// Returns whether a lease on `resource` is held with exactly `token`.
+pub async fn lock_fence(
+    conn: &mut PgConnection,
+    org: &str,
+    resource: &str,
+    token: i64,
+) -> Result<bool> {
+    let held: Option<i64> = sqlx::query_scalar(
+        "SELECT fencing_token FROM leases WHERE org_id = $1 AND resource = $2 \
+         AND fencing_token = $3 AND status = 'held' FOR SHARE",
+    )
+    .bind(org)
+    .bind(resource)
+    .bind(token)
+    .fetch_optional(conn)
+    .await?;
+    Ok(held.is_some())
+}
+
 /// Locks several scopes in one global order, so two releases that touch
 /// the same scopes cannot deadlock.
 async fn lock_scopes(
