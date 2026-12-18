@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use daimyo_broker::SecretStore;
 use daimyo_expr::Scope;
-use daimyo_types::crd::{CallStep, GrantAuth, HttpGrant, McpGrant, WorkflowSpec};
+use daimyo_types::crd::{CallStep, GrantAuth, GrantSpec, HttpGrant, McpGrant, WorkflowSpec};
 use daimyo_types::tool_policy::{ToolPolicy, glob_matches};
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -50,6 +50,73 @@ pub struct CallExecution {
     pub output: Value,
 }
 
+/// One call with every expression already evaluated: what a workflow
+/// `call` step resolves to, and what a machine's `call` effect carries
+/// (the machine evaluates its CEL when it decides, so the effect is the
+/// whole request).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedCall {
+    /// Grant name.
+    pub grant: String,
+    /// HTTP method for an `http` grant (default `GET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Path (and query) under the `http` grant's base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Request headers.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// HTTP body: a string is sent as text, anything else as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+    /// MCP tool for an `mcp` grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// MCP arguments (an object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Value>,
+}
+
+/// Evaluates a `call` step's expressions against `scope`.
+pub fn resolve(call: &CallStep, scope: &Scope, step_path: &str) -> Result<ResolvedCall, String> {
+    let path = call
+        .path
+        .as_ref()
+        .map(|expr| graph::eval_string(expr, scope, &format!("{step_path}.call.path")))
+        .transpose()?;
+    let headers = call
+        .headers
+        .iter()
+        .map(|(name, expr)| {
+            Ok((
+                name.clone(),
+                graph::eval_string(expr, scope, &format!("{step_path}.call.headers.{name}"))?,
+            ))
+        })
+        .collect::<Result<_, String>>()?;
+    let body = call
+        .body
+        .as_ref()
+        .map(|expr| graph::eval_input(expr, scope, &format!("{step_path}.call.body")))
+        .transpose()?;
+    let arguments = call
+        .arguments
+        .as_ref()
+        .map(|expr| graph::eval_input(expr, scope, &format!("{step_path}.call.arguments")))
+        .transpose()?;
+    Ok(ResolvedCall {
+        grant: call.grant.clone(),
+        method: call.method.clone(),
+        path,
+        headers,
+        body,
+        tool: call.tool.clone(),
+        arguments,
+    })
+}
+
 /// Executes one `call` step against its declared `http` or `mcp` grant.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute(
@@ -62,18 +129,46 @@ pub async fn execute(
     scope: &Scope,
     step_path: &str,
 ) -> Result<CallExecution, String> {
-    let grant = spec
-        .grants
-        .iter()
-        .find(|grant| grant.name == call.grant)
-        .ok_or_else(|| format!("{step_path}.call references unknown grant {:?}", call.grant))?;
-
+    if !spec.grants.iter().any(|grant| grant.name == call.grant) {
+        return Err(format!(
+            "{step_path}.call references unknown grant {:?}",
+            call.grant
+        ));
+    }
     let timeout = call
         .timeout
         .or(step_timeout)
         .map(|duration| duration.to_std())
         .unwrap_or(DEFAULT_CALL_TIMEOUT);
+    let resolved = resolve(call, scope, step_path)?;
+    execute_resolved(
+        http,
+        secrets,
+        org_openbao_path,
+        &spec.grants,
+        &resolved,
+        timeout,
+        step_path,
+    )
+    .await
+}
 
+/// Executes one resolved call against its grant among `grants`: the
+/// grant's path prefixes or tool allowlist and policies, its credential,
+/// no redirects, a bounded response, `timeout`.
+pub async fn execute_resolved(
+    http: &reqwest::Client,
+    secrets: &dyn SecretStore,
+    org_openbao_path: Option<&str>,
+    grants: &[GrantSpec],
+    call: &ResolvedCall,
+    timeout: Duration,
+    step_path: &str,
+) -> Result<CallExecution, String> {
+    let grant = grants
+        .iter()
+        .find(|grant| grant.name == call.grant)
+        .ok_or_else(|| format!("{step_path}.call references unknown grant {:?}", call.grant))?;
     match (&grant.http, &grant.mcp) {
         (Some(http_grant), None) => {
             execute_http(
@@ -83,7 +178,6 @@ pub async fn execute(
                 http_grant,
                 call,
                 timeout,
-                scope,
                 step_path,
             )
             .await
@@ -96,7 +190,6 @@ pub async fn execute(
                 mcp_grant,
                 call,
                 timeout,
-                scope,
                 step_path,
             )
             .await
@@ -115,19 +208,15 @@ async fn execute_http(
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
     grant: &HttpGrant,
-    call: &CallStep,
+    call: &ResolvedCall,
     timeout: Duration,
-    scope: &Scope,
     step_path: &str,
 ) -> Result<CallExecution, String> {
     let method_str = call.method.as_deref().unwrap_or("GET").trim();
     let method = reqwest::Method::from_bytes(method_str.to_ascii_uppercase().as_bytes())
         .map_err(|err| format!("{step_path}.call.method {method_str:?} is invalid: {err}"))?;
 
-    let raw_path = match &call.path {
-        Some(expr) => graph::eval_string(expr, scope, &format!("{step_path}.call.path"))?,
-        None => "/".to_owned(),
-    };
+    let raw_path = call.path.clone().unwrap_or_else(|| "/".to_owned());
     let (normalized_path, query) = check_http_path(&raw_path, &grant.path_prefixes)?;
     let url = join_base_url(&grant.base_url, &normalized_path, query.as_deref())?;
 
@@ -140,14 +229,13 @@ async fn execute_http(
         timeout,
     )
     .await?;
-    let mut headers = eval_headers(&call.headers, scope, step_path, auth.as_ref())?;
+    let mut headers = build_headers(&call.headers, step_path, auth.as_ref())?;
     if let Some((auth_name, auth_value)) = auth {
         headers.insert(auth_name, auth_value);
     }
 
     let mut request = http.request(method.clone(), url).timeout(timeout);
-    if let Some(body_expr) = &call.body {
-        let evaluated = graph::eval_input(body_expr, scope, &format!("{step_path}.call.body"))?;
+    if let Some(evaluated) = call.body.clone() {
         match evaluated {
             Value::String(text) => {
                 if !headers.contains_key(CONTENT_TYPE) {
@@ -224,9 +312,8 @@ async fn execute_mcp(
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
     grant: &McpGrant,
-    call: &CallStep,
+    call: &ResolvedCall,
     timeout: Duration,
-    scope: &Scope,
     step_path: &str,
 ) -> Result<CallExecution, String> {
     let tool = call
@@ -243,9 +330,8 @@ async fn execute_mcp(
 
     check_mcp_tool_allowed(grant, tool, &call.grant)?;
 
-    let arguments = match &call.arguments {
-        Some(expr) => {
-            let value = graph::eval_input(expr, scope, &format!("{step_path}.call.arguments"))?;
+    let arguments = match call.arguments.clone() {
+        Some(value) => {
             if !value.is_object() {
                 return Err(format!(
                     "{step_path}.call.arguments evaluated to {value}, expected a JSON object"
@@ -265,7 +351,7 @@ async fn execute_mcp(
         timeout,
     )
     .await?;
-    let mut headers = eval_headers(&call.headers, scope, step_path, auth.as_ref())?;
+    let mut headers = build_headers(&call.headers, step_path, auth.as_ref())?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers
         .entry(ACCEPT)
@@ -514,11 +600,10 @@ async fn resolve_auth(
     }
 }
 
-/// Evaluates step-level CEL header expressions, refusing any attempt to
-/// override the grant's authentication header.
-fn eval_headers(
+/// Builds the call's request headers, refusing any attempt to override the
+/// grant's authentication header.
+fn build_headers(
     headers: &std::collections::BTreeMap<String, String>,
-    scope: &Scope,
     step_path: &str,
     auth: Option<&(HeaderName, HeaderValue)>,
 ) -> Result<HeaderMap, String> {
@@ -533,9 +618,8 @@ fn eval_headers(
                 "{step_path}.call.headers cannot override grant auth header {name:?}"
             ));
         }
-        let value_str =
-            graph::eval_string(expr, scope, &format!("{step_path}.call.headers.{name}"))?;
-        let header_value = HeaderValue::from_str(&value_str).map_err(|_| {
+        let value_str = expr;
+        let header_value = HeaderValue::from_str(value_str).map_err(|_| {
             format!("{step_path}.call.headers.{name:?} evaluated to an invalid header value")
         })?;
         map.insert(header_name, header_value);

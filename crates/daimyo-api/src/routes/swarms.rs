@@ -161,6 +161,14 @@ pub struct CreateSwarmRequest {
     #[serde(default)]
     #[schema(value_type = Vec<Object>)]
     pub subscriptions: Vec<daimyo_engine::swarm::BootstrapSubscription>,
+    /// External trigger subscriptions of the machine by name: `{<name>:
+    /// {subject, filter}}` (`PUT …/triggers/{name}`).
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub triggers: std::collections::BTreeMap<
+        String,
+        daimyo_engine::machine_host::triggers::TriggerSubscription,
+    >,
 }
 
 /// Query parameters of `GET /v1/orgs/{org}/projects/{project}/swarms`.
@@ -256,6 +264,14 @@ pub struct CreateSwarmItemRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub result_schema: Option<Value>,
+    /// Key, unique in the swarm (`[A-Za-z0-9_.:-]{1,128}`); a second
+    /// item with the same key is refused with 409.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Group: once every item of the group is `done`, or one fails or is
+    /// canceled, the swarm's machine hears `board/group_settled`.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// Request body of `PATCH /v1/swarms/{id}/items/{item_id}`.
@@ -559,6 +575,12 @@ pub struct SwarmItemDoc {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<String>, format = DateTime)]
     pub accepted_at: Option<DateTime<Utc>>,
+    /// Key, unique in the swarm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Group behind one barrier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// `POST /v1/orgs/{org}/projects/{project}/swarms`.
@@ -637,6 +659,7 @@ pub async fn create_swarm(
             machine: body.machine,
             stores: body.stores,
             subscriptions: body.subscriptions,
+            triggers: body.triggers,
         },
     };
     match state.swarms().create(&principal, &req).await {
@@ -974,6 +997,8 @@ pub async fn create_item(
         metadata: body.metadata,
         input: body.input,
         result_schema: body.result_schema,
+        key: body.key,
+        group: body.group,
     };
     match state.swarms().create_item(&principal, &id, &req).await {
         Ok(item) => (StatusCode::CREATED, Json(item_doc(&item))).into_response(),
@@ -1502,6 +1527,8 @@ pub fn item_doc(view: &SwarmItemView) -> SwarmItemDoc {
         updated_at: view.updated_at,
         accepted_by: view.accepted_by.clone(),
         accepted_at: view.accepted_at,
+        key: view.key.clone(),
+        group: view.group.clone(),
     }
 }
 
@@ -2012,6 +2039,121 @@ pub async fn put_swarm_roles(
     };
     match state.swarms().put_roles(&principal, &id, &body.roles).await {
         Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `PUT /v1/swarms/{id}/triggers/{name}`: the swarm's machine hears
+/// matching external events (see the session route of the same name).
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/triggers/{name}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("name" = String, Path, description = "Subscription name")),
+    request_body = crate::routes::sessions::TriggerSubscriptionRequest,
+    responses(
+        (status = 200, description = "The subscription.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, or it runs no active machine.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Too many subscriptions.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid subscription; `issues` lists why.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_trigger(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, name)): Path<(String, String)>,
+    Json(body): Json<crate::routes::sessions::TriggerSubscriptionRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .put_trigger(&principal, &id, &name, &body.into())
+        .await
+    {
+        Ok(sub) => Json(sub).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/swarms/{id}/triggers/{name}`.
+#[utoipa::path(
+    delete,
+    path = "/v1/swarms/{id}/triggers/{name}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("name" = String, Path, description = "Subscription name")),
+    responses(
+        (status = 204, description = "Removed."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, machine or subscription.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn delete_swarm_trigger(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().delete_trigger(&principal, &id, &name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}/machine/explain`: the swarm machine's dry run
+/// (see the session route of the same name; an `external` probe also
+/// reports whether the named trigger subscription takes the event).
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/machine/explain",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = crate::routes::sessions::MachineExplainRequest,
+    responses(
+        (status = 200, description = "The dry run.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, or it runs no active machine.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid probe.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn explain_swarm_machine(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<crate::routes::sessions::MachineExplainRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let probe = body
+        .kind
+        .map(|kind| daimyo_engine::machine_host::DeliverItem {
+            kind,
+            name: body.name,
+            input: body.input,
+            idempotency_key: String::new(),
+        });
+    match state
+        .swarms()
+        .explain_machine(&principal, &id, probe.as_ref())
+        .await
+    {
+        Ok(report) => Json(report).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

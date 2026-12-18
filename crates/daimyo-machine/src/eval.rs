@@ -240,6 +240,37 @@ pub enum Effect {
         /// Data key receiving the id.
         bind: Option<String>,
     },
+    /// Request a batch of keyed board items (INV-BOARD-10).
+    RequestBoardMany {
+        /// The items, in creation order (dependencies first).
+        items: Vec<FanoutItem>,
+        /// JSON Schema of every item's `done` result.
+        #[serde(
+            default,
+            rename = "resultSchema",
+            skip_serializing_if = "Option::is_none"
+        )]
+        result_schema: Option<Value>,
+        /// Data key receiving `{key: id}`.
+        bind: Option<String>,
+    },
+    /// One HTTP or MCP call, made out of band; the host delivers
+    /// `callEnded` named `name` (INV-CALL-1). Every expression is already
+    /// evaluated: the effect is the whole request.
+    Call {
+        /// The `callEnded` event's name.
+        name: String,
+        /// The resolved request (`grant`, `method`, `path`, `headers`,
+        /// `body`, `tool`, `arguments`).
+        request: Value,
+        /// Per-attempt timeout, seconds.
+        #[serde(rename = "timeoutSecs")]
+        timeout_secs: u64,
+        /// Attempts in all.
+        attempts: u32,
+        /// The state's capabilities, which narrow the host's grants.
+        capabilities: Capabilities,
+    },
     /// Acquire a lease.
     AcquireLease {
         /// Local name.
@@ -1305,6 +1336,15 @@ fn resolve(
             result_schema: a.result_schema.as_ref().map(|s| s.0.clone()),
             bind: a.bind.clone(),
         },
+        Action::Call(a) => call(def, a, scope, host, state_name)?,
+        Action::RequestBoardMany(a) => Effect::RequestBoardMany {
+            items: fanout_items(
+                eval(&a.items, scope, "requestBoardMany.items")?,
+                a.group.as_deref(),
+            )?,
+            result_schema: a.result_schema.as_ref().map(|s| s.0.clone()),
+            bind: a.bind.clone(),
+        },
         Action::AcquireLease(a) => {
             let mode = a.mode.clone().unwrap_or_else(|| "exclusive".into());
             if !["exclusive", "shared", "capacity"].contains(&mode.as_str()) {
@@ -1402,4 +1442,158 @@ pub fn settle(
         }
     }
     Ok(out)
+}
+
+/// One item of a `requestBoardMany` fan-out, as evaluated.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FanoutItem {
+    /// Key, unique in the swarm.
+    pub key: String,
+    /// Title.
+    pub title: String,
+    /// Member alias or `role:<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Input.
+    #[serde(default)]
+    pub input: Value,
+    /// Keys (in the batch or existing) or item ids it waits on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
+    /// Group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Reads a fan-out list and plans it (INV-BOARD-10): every element is an
+/// object with a string `key` and `title`; the batch is within the cap,
+/// keys and groups are well-formed and unique, and in-batch dependencies
+/// form no cycle. The items come back in creation order.
+fn fanout_items(list: Value, group: Option<&str>) -> Result<Vec<FanoutItem>, String> {
+    use daimyo_kernel::fanout;
+    let Value::Array(list) = list else {
+        return Err(format!(
+            "requestBoardMany.items evaluated to {list}, not a list"
+        ));
+    };
+    let mut items = Vec::with_capacity(list.len());
+    for (i, v) in list.into_iter().enumerate() {
+        let mut item: FanoutItem =
+            serde_json::from_value(v).map_err(|e| format!("requestBoardMany.items[{i}]: {e}"))?;
+        if item.group.is_none() {
+            item.group = group.map(str::to_owned);
+        }
+        if let Some(g) = &item.group
+            && !fanout::valid_key(g)
+        {
+            return Err(format!(
+                "requestBoardMany.items[{i}].group {g:?} is malformed"
+            ));
+        }
+        if item.blocked_by.len() > 32 {
+            return Err(format!(
+                "requestBoardMany.items[{i}] waits on more than 32 items"
+            ));
+        }
+        items.push(item);
+    }
+    let specs: Vec<fanout::Spec> = items
+        .iter()
+        .map(|i| fanout::Spec {
+            key: i.key.clone(),
+            blocked_by: i.blocked_by.clone(),
+        })
+        .collect();
+    let order =
+        fanout::plan(&specs, fanout::MAX_FANOUT).map_err(|e| format!("requestBoardMany: {e}"))?;
+    let mut slots: Vec<Option<FanoutItem>> = items.into_iter().map(Some).collect();
+    Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
+}
+
+/// Default per-attempt timeout of a `call`, seconds.
+pub const CALL_TIMEOUT_SECS: u64 = 30;
+/// Longest per-attempt timeout of a `call`, seconds.
+pub const MAX_CALL_TIMEOUT_SECS: u64 = 300;
+/// Default retries of a `call`.
+pub const CALL_RETRIES: u32 = 2;
+/// Most retries of a `call`.
+pub const MAX_CALL_RETRIES: u32 = 5;
+
+/// Resolves a `call` (INV-CALL-1): its grant (and MCP tool) within the
+/// state's capabilities, every expression evaluated now, so the effect is
+/// the whole request and the host only carries it out.
+fn call(
+    def: &MachineDef,
+    a: &daimyo_types::machine::CallAction,
+    scope: &Scope,
+    host: &HostContext,
+    state_name: &str,
+) -> Result<Effect, String> {
+    let state = def
+        .states
+        .get(state_name)
+        .ok_or_else(|| format!("unknown state `{state_name}`"))?;
+    let capabilities = state_capabilities(def, state, host)?;
+    if !caps::allows(&capabilities.grants, &a.grant) {
+        return Err(format!(
+            "grant `{}` is not allowed in state `{state_name}`",
+            a.grant
+        ));
+    }
+    if let Some(tool) = &a.tool
+        && !caps::allows(&capabilities.tools, &format!("{}.{tool}", a.grant))
+    {
+        return Err(format!(
+            "tool `{}.{tool}` is not allowed in state `{state_name}`",
+            a.grant
+        ));
+    }
+    let opt = |expr: &Option<String>, role: &str| -> Result<Option<Value>, String> {
+        expr.as_ref().map(|e| eval(e, scope, role)).transpose()
+    };
+    let path = match opt(&a.path, "call.path")? {
+        None => None,
+        Some(Value::String(p)) => Some(p),
+        Some(other) => return Err(format!("call.path evaluated to {other}, not a string")),
+    };
+    let mut headers = serde_json::Map::new();
+    for (name, expr) in &a.headers {
+        let value = match eval(expr, scope, "call.headers")? {
+            Value::String(v) => v,
+            other => other.to_string(),
+        };
+        headers.insert(name.clone(), Value::String(value));
+    }
+    let arguments = opt(&a.arguments, "call.arguments")?;
+    if arguments.as_ref().is_some_and(|v| !v.is_object()) {
+        return Err("call.arguments must evaluate to an object".into());
+    }
+    let mut request = serde_json::json!({"grant": a.grant});
+    let fields = [
+        ("method", a.method.clone().map(Value::String)),
+        ("path", path.map(Value::String)),
+        (
+            "headers",
+            (!headers.is_empty()).then_some(Value::Object(headers)),
+        ),
+        ("body", opt(&a.body, "call.body")?),
+        ("tool", a.tool.clone().map(Value::String)),
+        ("arguments", arguments),
+    ];
+    for (key, value) in fields {
+        if let Some(value) = value {
+            request[key] = value;
+        }
+    }
+    Ok(Effect::Call {
+        name: a.name.clone().unwrap_or_else(|| a.grant.clone()),
+        request,
+        timeout_secs: a
+            .timeout
+            .map_or(CALL_TIMEOUT_SECS, |t| t.as_secs())
+            .clamp(1, MAX_CALL_TIMEOUT_SECS),
+        attempts: 1 + a.retries.unwrap_or(CALL_RETRIES).min(MAX_CALL_RETRIES),
+        capabilities,
+    })
 }

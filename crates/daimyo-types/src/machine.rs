@@ -365,6 +365,8 @@ pub enum EventKind {
     Timeout,
     /// An external JetStream bridge delivered an event.
     External,
+    /// A `call` action's call ended (payload: ok, result, error, attempts).
+    CallEnded,
 }
 
 impl EventKind {
@@ -382,6 +384,7 @@ impl EventKind {
             Self::Member => "member",
             Self::Timeout => "timeout",
             Self::External => "external",
+            Self::CallEnded => "callEnded",
         }
     }
 
@@ -399,6 +402,7 @@ impl EventKind {
             "member" => Self::Member,
             "timeout" => Self::Timeout,
             "external" => Self::External,
+            "callEnded" => Self::CallEnded,
             _ => return None,
         })
     }
@@ -447,6 +451,9 @@ pub enum Action {
     SettleBoard(SettleAction),
     /// Request a board item.
     RequestBoard(RequestBoardAction),
+    /// Request a batch of keyed board items, a DAG, in one transaction
+    /// (INV-BOARD-10).
+    RequestBoardMany(RequestBoardManyAction),
     /// Acquire a lease (#16).
     AcquireLease(LeaseAction),
     /// Release a lease (#16).
@@ -459,6 +466,9 @@ pub enum Action {
     StoreWrite(StoreWriteAction),
     /// Publish an event to the instance's event stream.
     Emit(SignalAction),
+    /// One deterministic HTTP or MCP call through a grant the state keeps;
+    /// its outcome comes back as a `callEnded` event (INV-CALL-1).
+    Call(CallAction),
 }
 
 /// `runTurn`.
@@ -557,6 +567,71 @@ pub struct RequestBoardAction {
     /// Name under `data` that receives the new item id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
+}
+
+/// `requestBoardMany`: a dynamic fan-out. `items` is CEL for a list of
+/// objects `{key, title, assignee?, input?, blockedBy?, group?}`; each
+/// `blockedBy` entry is a key in this batch, the key of an item that exists,
+/// or an item id. The whole batch is created at once or not at all; keys
+/// that already exist in the swarm are skipped, so a retried or repeated
+/// fan-out creates nothing twice.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestBoardManyAction {
+    /// CEL for the list of items, e.g.
+    /// `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+    pub items: String,
+    /// Group of items that name none: `board/group_settled` reaches the
+    /// swarm's machine once the group settles (INV-BOARD-11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// JSON Schema every item's `done` result must satisfy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<crate::crd::FreeformJson>,
+    /// Name under `data` that receives `{key: item id}` for the batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+/// `call`: one HTTP request or MCP `tools/call` through a grant, made
+/// out of band by the host (no turn, no LLM) with the host's credential for
+/// the grant, within the state's capabilities. The outcome arrives as
+/// `{kind: callEnded, name}` with payload `{ok, result, error, attempts}`.
+/// A single call: loops, pipelines and approvals belong in a Workflow.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CallAction {
+    /// The `callEnded` event's name; the grant's name when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Grant (an `http` or `mcp` grant of the host) the state keeps.
+    pub grant: String,
+    /// HTTP method (default `GET`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// CEL for the path under the grant's base URL, checked against its
+    /// path prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Request headers, values in CEL.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// CEL for the HTTP body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// MCP tool, within the grant's tools and the state's `tools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// CEL for the MCP arguments object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+    /// Per-attempt timeout (default 30s, at most 5m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+    /// Attempts after the first on failure (default 2, at most 5), with
+    /// backoff; every attempt carries the same `Idempotency-Key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retries: Option<u32>,
 }
 
 /// `acquireLease`.

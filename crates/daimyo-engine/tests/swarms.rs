@@ -5793,3 +5793,544 @@ async fn request_board_result_schema_gates_the_items_done_result() {
         .expect("a conforming result settles");
     assert_eq!(settled.status, SwarmItemStatus::Done);
 }
+
+// INV-TRIG-1 on the host side: a swarm's machine subscribes to external
+// triggers (endpoint or bootstrap), subscriptions are validated, explain
+// reports whether a subscription takes an event, and an `external` item
+// the trigger consumer delivered drives the machine.
+#[tokio::test]
+async fn swarm_machines_subscribe_to_external_triggers_and_explain_them() {
+    let h = SwarmHarness::new().await;
+    let swarm = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                idempotency_key: "k-trig".into(),
+                bootstrap: serde_json::from_value(json!({
+                    "machine": {
+                        "machine": {"initial": "idle", "data": {"initial": {"repos": "['daimyo']"}},
+                            "states": {
+                            "idle": {"on": [{"event": {"kind": "external", "name": "pushes"},
+                                             "to": "heard",
+                                             "assign": {"repo": "event.payload.event.data.repo"}}]},
+                            "heard": {"on": []}}}
+                    },
+                    "triggers": {"pushes": {
+                        "subject": format!("daimyo.{}.ext.github.>", h.org),
+                        "filter": "event.data.repo in data.repos"}}
+                }))
+                .unwrap(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("bootstrapped with a trigger");
+    let trigger = |subject: String, filter: Option<&str>| {
+        daimyo_engine::machine_host::triggers::TriggerSubscription {
+            subject,
+            filter: filter.map(str::to_owned),
+        }
+    };
+    // Validation: another org's subjects, bad CEL.
+    for bad in [
+        trigger("daimyo.other.ext.github.>".into(), None),
+        trigger(format!("daimyo.{}.ext.x", h.org), Some("event.(")),
+    ] {
+        let err = h
+            .swarms()
+            .put_trigger(&h.owner(), &swarm.id, "bad", &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ProblemKind::InvalidInput, "{err:?}");
+    }
+    h.swarms()
+        .put_trigger(
+            &h.owner(),
+            &swarm.id,
+            "deploys",
+            &trigger(format!("daimyo.{}.ext.cd", h.org), None),
+        )
+        .await
+        .expect("a second subscription");
+    h.swarms()
+        .delete_trigger(&h.owner(), &swarm.id, "deploys")
+        .await
+        .expect("deleted");
+    assert_eq!(
+        h.swarms()
+            .delete_trigger(&h.owner(), &swarm.id, "deploys")
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::NotFound
+    );
+
+    // Explain: a filtered-out event never reaches the inbox; a match wakes.
+    let probe = |repo: &str| daimyo_engine::machine_host::DeliverItem {
+        kind: "external".into(),
+        name: Some("pushes".into()),
+        input: json!({"subject": format!("daimyo.{}.ext.github.push", h.org),
+                      "event": {"id": "e1", "data": {"repo": repo}}}),
+        idempotency_key: String::new(),
+    };
+    let report = h
+        .swarms()
+        .explain_machine(&h.owner(), &swarm.id, Some(&probe("elsewhere")))
+        .await
+        .unwrap();
+    assert_eq!(report["subscription"]["matches"], false, "{report}");
+    assert_eq!(report["probe"]["status"], "not_delivered", "{report}");
+    let report = h
+        .swarms()
+        .explain_machine(&h.owner(), &swarm.id, Some(&probe("daimyo")))
+        .await
+        .unwrap();
+    assert_eq!(report["subscription"]["matches"], true, "{report}");
+    assert_eq!(report["wakes"], true, "{report}");
+    assert_eq!(report["finalState"], "heard", "{report}");
+
+    // What the consumer delivers drives the machine.
+    let instance = h
+        .swarms()
+        .machine(&h.owner(), &swarm.id)
+        .await
+        .unwrap()
+        .instance_id;
+    {
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        daimyo_store::machines::deliver(
+            &mut tx,
+            &instance,
+            h.org.as_str(),
+            &daimyo_store::machines::NewItem {
+                id: ulid::Ulid::generate().to_string(),
+                kind: "external".into(),
+                name: Some("pushes".into()),
+                payload: daimyo_machine::triggers::payload(
+                    "pushes",
+                    "daimyo.x.ext.github.push",
+                    &json!({"id": "e1", "data": {"repo": "daimyo"}}),
+                ),
+                author_kind: "service".into(),
+                trust: "external".into(),
+                sender: Some("trigger:x".into()),
+                hop: 0,
+                dedupe_key: Some(daimyo_machine::triggers::dedupe_key("pushes", "e1")),
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let v = until_swarm(&h, &swarm.id, "the machine hears the push", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "heard")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["repo"], "daimyo");
+}
+
+/// The machine's inbox items of one kind/name, by dedupe key.
+async fn inbox_items(
+    h: &SwarmHarness,
+    instance: &str,
+    name: &str,
+) -> Vec<(Option<String>, serde_json::Value)> {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query_as(
+        "SELECT dedupe_key, payload FROM machine_inbox WHERE instance_id = $1 AND name = $2 ORDER BY seq",
+    )
+    .bind(instance)
+    .bind(name)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap()
+}
+
+// INV-BOARD-10/11: `requestBoardMany` creates a keyed DAG in one go and a
+// repeat creates nothing twice; a group's barrier is announced once, as
+// `board/group_settled`, when every item is done (or at its first failure),
+// and `board.groups` shows the same in scope.
+#[tokio::test]
+async fn request_board_many_fans_out_a_dag_and_announces_each_group_once() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let fanout = "data.repos.map(r, {'key': 'scan:' + r, 'title': 'scan ' + r, 'assignee': 'recon'}) \
+                  + [{'key': 'report', 'title': 'report', 'assignee': 'recon', 'group': 'report', \
+                      'blockedBy': data.repos.map(r, 'scan:' + r)}]";
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "planning", "data": {"initial": {"repos": "['a', 'b', 'c']"}},
+        "states": {
+            "planning": {
+                "enter": [{"requestBoardMany": {"items": fanout, "group": "scans", "bind": "ids"}}],
+                "on": [{"event": {"kind": "board", "name": "group_settled"},
+                        "when": "event.payload.group == 'scans'",
+                        "to": "scanned",
+                        "assign": {"outcome": "event.payload.outcome", "doneCount": "event.payload.done",
+                                   "inScope": "board.groups.scans.settled"}}]},
+            "scanned": {
+                // The same fan-out again: every key exists, nothing is created.
+                "enter": [{"requestBoardMany": {"items": fanout, "group": "scans", "bind": "again"}}],
+                "on": []}}}
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    let v = until_swarm(&h, &swarm.id, "fanned out", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("ids").is_some())
+    })
+    .await;
+    let ids = v.machine.unwrap().data["ids"].clone();
+    assert_eq!(ids.as_object().unwrap().len(), 4, "{ids}");
+    let items = h
+        .swarms()
+        .list_items(&h.owner(), &swarm.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(items.len(), 4);
+    let by_key = |k: &str| {
+        items
+            .iter()
+            .find(|i| i.key.as_deref() == Some(k))
+            .unwrap()
+            .clone()
+    };
+    let report = by_key("report");
+    assert_eq!(report.status, SwarmItemStatus::Blocked);
+    assert_eq!(report.group.as_deref(), Some("report"));
+    let mut waits: Vec<String> = report.blocked_by.iter().map(ToString::to_string).collect();
+    waits.sort();
+    let mut scans: Vec<String> = ["scan:a", "scan:b", "scan:c"]
+        .iter()
+        .map(|k| ids[*k].as_str().unwrap().to_owned())
+        .collect();
+    scans.sort();
+    assert_eq!(waits, scans, "report waits on the scans by key");
+    assert_eq!(by_key("scan:a").group.as_deref(), Some("scans"));
+
+    // A second item under a taken key is refused.
+    let dup = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &CreateSwarmItem {
+                title: "again".into(),
+                key: Some("scan:a".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dup.kind, ProblemKind::Conflict, "{dup:?}");
+
+    let settle = |key: &'static str, status: SwarmItemStatus| {
+        let h = &h;
+        let swarm = &swarm;
+        let by_key = &by_key;
+        async move {
+            let id = by_key(key).id;
+            let current = h
+                .swarms()
+                .get_item(&h.owner(), &swarm.id, &id)
+                .await
+                .unwrap();
+            h.swarms()
+                .patch_item(
+                    &h.owner(),
+                    &swarm.id,
+                    &id,
+                    &PatchSwarmItemReq {
+                        version: current.version,
+                        status: Some(status),
+                        result: Some(Some(json!({"ok": key}))),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let instance = h
+        .swarms()
+        .machine(&h.owner(), &swarm.id)
+        .await
+        .unwrap()
+        .instance_id;
+    settle("scan:a", SwarmItemStatus::Done).await;
+    settle("scan:b", SwarmItemStatus::Done).await;
+    assert!(
+        inbox_items(&h, &instance, "group_settled").await.is_empty(),
+        "two of three"
+    );
+    settle("scan:c", SwarmItemStatus::Done).await;
+    let v = until_swarm(&h, &swarm.id, "the scans settle", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("again").is_some())
+    })
+    .await;
+    let m = v.machine.unwrap();
+    assert_eq!(m.state, "scanned");
+    assert_eq!(m.data["outcome"], "done");
+    assert_eq!(m.data["doneCount"], 3);
+    assert_eq!(
+        m.data["inScope"], true,
+        "board.groups agrees with the barrier"
+    );
+    assert_eq!(
+        m.data["again"], ids,
+        "a repeated fan-out returns the same items"
+    );
+    assert_eq!(
+        h.swarms()
+            .list_items(&h.owner(), &swarm.id, None, None)
+            .await
+            .unwrap()
+            .len(),
+        4,
+        "and creates none"
+    );
+    assert_eq!(
+        h.swarms()
+            .get_item(&h.owner(), &swarm.id, &report.id)
+            .await
+            .unwrap()
+            .status,
+        SwarmItemStatus::Open,
+        "the scans unblock the report"
+    );
+
+    // A failure settles its group at once; each group is announced once.
+    settle("report", SwarmItemStatus::Failed).await;
+    let announced = inbox_items(&h, &instance, "group_settled").await;
+    assert_eq!(announced.len(), 2, "{announced:?}");
+    assert_eq!(announced[0].0.as_deref(), Some("board-group:scans"));
+    assert_eq!(announced[0].1["total"], 3);
+    assert_eq!(announced[1].0.as_deref(), Some("board-group:report"));
+    assert_eq!(announced[1].1["outcome"], "failed");
+}
+
+/// Records machine calls; fails the first `fail` of them.
+struct FakeCalls {
+    fail: std::sync::atomic::AtomicUsize,
+    seen: std::sync::Mutex<Vec<(Vec<String>, serde_json::Value)>>,
+}
+
+#[async_trait::async_trait]
+impl daimyo_engine::machine_host::calls::CallExecutor for FakeCalls {
+    async fn call(
+        &self,
+        _org: &str,
+        grants: &[GrantSpec],
+        request: &serde_json::Value,
+        _timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.seen.lock().unwrap().push((
+            grants.iter().map(|g| g.name.clone()).collect(),
+            request.clone(),
+        ));
+        let left = self.fail.load(std::sync::atomic::Ordering::SeqCst);
+        if left > 0 {
+            self.fail
+                .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+            return Err("upstream returned status 503".into());
+        }
+        Ok(json!({"answer": 42, "path": request["path"]}))
+    }
+}
+
+/// Gives `agent` an http grant `api` and an mcp grant `tools`.
+async fn give_call_grants(h: &SwarmHarness, agent: &str) {
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE agents SET spec = jsonb_set(spec, '{grants}', $3) WHERE org_id = $1 AND name = $2",
+    )
+    .bind(h.org.as_str())
+    .bind(agent)
+    .bind(json!([
+        {"name": "api", "http": {"baseUrl": "https://api.example", "pathPrefixes": ["/v1"]}},
+        {"name": "tools", "mcp": {"url": "https://mcp.example/mcp"}},
+        {"name": "models", "model": {"models": ["claude-sonnet"]}}
+    ]))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+/// Makes the next attempt of every pending call due now.
+async fn calls_due_now(h: &SwarmHarness) {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE machine_effects SET not_before = NULL WHERE effect->>'effect' = 'call'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+}
+
+// INV-CALL-1: a swarm machine's `call` is decided purely, made out of band
+// with the grants of its `grantsFrom` agent narrowed to the state's
+// capabilities, retried with one idempotency key, and ends as one
+// `callEnded`; a machine that stopped meanwhile discards it unmade.
+#[tokio::test]
+async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let machine = |grants_from: Option<&str>| -> daimyo_engine::swarm::machine::SwarmMachineSpec {
+        let mut spec = json!({"machine": {"initial": "calling",
+            "data": {"initial": {"repo": "'daimyo'"}},
+            "states": {
+            "calling": {
+                "capabilities": {"grants": ["api"]},
+                "enter": [{"call": {"name": "lookup", "grant": "api", "method": "POST",
+                                    "path": "'/v1/repos/' + data.repo", "body": "{'q': data.repo}",
+                                    "retries": 1}}],
+                "on": [{"event": {"kind": "callEnded", "name": "lookup"}, "to": "called",
+                        "assign": {"ok": "event.payload.ok", "answer": "event.payload.result.answer"}}]},
+            "called": {"on": []}}}});
+        if let Some(agent) = grants_from {
+            spec["grantsFrom"] = json!(agent);
+        }
+        serde_json::from_value(spec).unwrap()
+    };
+    let swarm = board_swarm(&h, false).await;
+    let err = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(None))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::InvalidInput,
+        "a call needs grantsFrom: {err:?}"
+    );
+    let err = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(Some("nobody")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::NotFound, "{err:?}");
+    let mut outside = machine(Some("recon"));
+    outside
+        .machine
+        .states
+        .get_mut("calling")
+        .unwrap()
+        .capabilities = Some(serde_json::from_value(json!({"grants": ["tools"]})).unwrap());
+    let err = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &outside)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::InvalidInput,
+        "outside the state's grants: {err:?}"
+    );
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(Some("recon")))
+        .await
+        .expect("attached");
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+
+    let fake = FakeCalls {
+        fail: 1.into(),
+        seen: Default::default(),
+    };
+    assert!(
+        daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap()
+    );
+    // The failed attempt backs off: nothing is due yet.
+    assert!(
+        !daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap()
+    );
+    calls_due_now(&h).await;
+    assert!(
+        daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap()
+    );
+    calls_due_now(&h).await;
+    assert!(
+        !daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap(),
+        "settled once"
+    );
+    let v = until_swarm(&h, &swarm.id, "the call ends", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "called")
+    })
+    .await;
+    let m = v.machine.unwrap();
+    assert_eq!(m.data["ok"], true);
+    assert_eq!(m.data["answer"], 42);
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "one failure, one retry");
+    assert_eq!(
+        seen[0].0,
+        ["api"],
+        "the state's capabilities narrow the agent's grants"
+    );
+    assert_eq!(seen[0].1["path"], "/v1/repos/daimyo");
+    assert_eq!(seen[0].1["body"], json!({"q": "daimyo"}));
+    let key = seen[0].1["headers"]["Idempotency-Key"].clone();
+    assert!(
+        key.as_str().is_some_and(|k| k.starts_with(&m.instance_id)),
+        "{key}"
+    );
+    assert_eq!(
+        seen[1].1["headers"]["Idempotency-Key"], key,
+        "one key for every attempt"
+    );
+    let ended = inbox_items(&h, &m.instance_id, "lookup").await;
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].1["attempts"], 2);
+
+    // A machine that stops with a call outstanding never makes it.
+    let other = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                idempotency_key: "k-late-call".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &other.id, &machine(Some("recon")))
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let instance = h
+        .swarms()
+        .machine(&h.owner(), &other.id)
+        .await
+        .unwrap()
+        .instance_id;
+    h.swarms().close(&h.owner(), &other.id).await.unwrap();
+    let late = FakeCalls {
+        fail: 0.into(),
+        seen: Default::default(),
+    };
+    daimyo_engine::machine_host::calls::tick(&h.deps, &late)
+        .await
+        .unwrap();
+    assert!(late.seen.lock().unwrap().is_empty(), "the call is not made");
+    assert!(
+        inbox_items(&h, &instance, "lookup").await.is_empty(),
+        "nothing is delivered"
+    );
+}

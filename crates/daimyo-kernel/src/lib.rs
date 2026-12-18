@@ -28,6 +28,7 @@ pub mod board;
 pub mod budget;
 pub mod caps;
 pub mod edges;
+pub mod fanout;
 pub mod grant;
 pub mod lease;
 pub mod member;

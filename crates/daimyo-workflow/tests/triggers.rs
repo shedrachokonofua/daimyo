@@ -1596,3 +1596,74 @@ async fn swarm_idle_and_closed_events_wake_waiting_workflow_swarm_step() {
         "swarm.state closed must flag waiting workflow run"
     );
 }
+
+// INV-TRIG-1: a machine's external trigger subscription receives each
+// matching TRIGGERS-<org> event once, as an `external` inbox item with
+// `trust: external`, filtered by CEL over the event and the machine's data.
+#[tokio::test]
+async fn machine_trigger_subscriptions_deliver_matching_events_once() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.github.push", world.org);
+    let instance = ulid::Ulid::generate().to_string();
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "INSERT INTO machine_instances (id, org_id, project, host_kind, host_id, def, def_hash, \
+         snapshot, state, principal) VALUES ($1, $2, 'siege', 'swarm', $1, '{}', 'h', $3, 'idle', '{}')",
+    )
+    .bind(&instance)
+    .bind(world.org.as_str())
+    .bind(json!({"state": "idle", "data": {"repos": ["daimyo"]}, "input": null}))
+    .execute(&mut *tx)
+    .await
+    .expect("instance");
+    daimyo_store::machine_triggers::put(
+        &mut tx,
+        world.org.as_str(),
+        &daimyo_store::machine_triggers::Subscription {
+            instance_id: instance.clone(),
+            name: "pushes".into(),
+            subject: format!("daimyo.{}.ext.github.>", world.org),
+            filter: Some("event.data.repo in data.repos".into()),
+        },
+        "owner",
+        32,
+    )
+    .await
+    .expect("subscription");
+    tx.commit().await.expect("commit");
+    let consumer = world.consumer();
+    let event = |repo: &str| {
+        CloudEvent::new(
+            format!("/orgs/{}/webhooks/github", world.org),
+            subject.clone(),
+            "daimyo.ext.v1",
+            1,
+            json!({"repo": repo}),
+        )
+    };
+    let wanted = event("daimyo");
+    world.publish(&wanted, &subject).await;
+    world.publish(&event("elsewhere"), &subject).await;
+    world.publish(&wanted, &subject).await; // redelivered
+    world.drain(&consumer, 3).await;
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    type Row = (String, Option<String>, String, Value, Option<String>);
+    let items: Vec<Row> = sqlx::query_as(
+        "SELECT kind, name, trust, payload, dedupe_key FROM machine_inbox WHERE instance_id = $1",
+    )
+    .bind(&instance)
+    .fetch_all(&mut *tx)
+    .await
+    .expect("inbox");
+    assert_eq!(items.len(), 1, "{items:?}");
+    let (kind, name, trust, payload, dedupe) = &items[0];
+    assert_eq!(kind, "external");
+    assert_eq!(name.as_deref(), Some("pushes"));
+    assert_eq!(trust, "external");
+    assert_eq!(payload["subject"], json!(subject));
+    assert_eq!(payload["event"]["data"]["repo"], "daimyo");
+    assert_eq!(
+        dedupe.as_deref(),
+        Some(format!("trigger:pushes:{}", wanted.id).as_str())
+    );
+}

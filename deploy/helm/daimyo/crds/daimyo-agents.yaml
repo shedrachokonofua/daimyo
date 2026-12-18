@@ -2326,6 +2326,8 @@ spec:
                                 - required:
                                   - requestBoard
                                 - required:
+                                  - requestBoardMany
+                                - required:
                                   - acquireLease
                                 - required:
                                   - releaseLease
@@ -2337,6 +2339,8 @@ spec:
                                   - storeWrite
                                 - required:
                                   - emit
+                                - required:
+                                  - call
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -2399,6 +2403,61 @@ spec:
                                         type: string
                                     required:
                                     - name
+                                    type: object
+                                  call:
+                                    description: |-
+                                      One deterministic HTTP or MCP call through a grant the state keeps;
+                                      its outcome comes back as a `callEnded` event (INV-CALL-1).
+                                    properties:
+                                      arguments:
+                                        description: CEL for the MCP arguments object.
+                                        nullable: true
+                                        type: string
+                                      body:
+                                        description: CEL for the HTTP body.
+                                        nullable: true
+                                        type: string
+                                      grant:
+                                        description: Grant (an `http` or `mcp` grant of the host) the state keeps.
+                                        type: string
+                                      headers:
+                                        additionalProperties:
+                                          type: string
+                                        description: Request headers, values in CEL.
+                                        type: object
+                                      method:
+                                        description: HTTP method (default `GET`).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: The `callEnded` event's name; the grant's name when absent.
+                                        nullable: true
+                                        type: string
+                                      path:
+                                        description: |-
+                                          CEL for the path under the grant's base URL, checked against its
+                                          path prefixes.
+                                        nullable: true
+                                        type: string
+                                      retries:
+                                        description: |-
+                                          Attempts after the first on failure (default 2, at most 5), with
+                                          backoff; every attempt carries the same `Idempotency-Key`.
+                                        format: uint32
+                                        minimum: 0.0
+                                        nullable: true
+                                        type: integer
+                                      timeout:
+                                        description: Per-attempt timeout (default 30s, at most 5m).
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      tool:
+                                        description: MCP tool, within the grant's tools and the state's `tools`.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - grant
                                     type: object
                                   cancelAlarm:
                                     description: Cancel a named alarm.
@@ -2492,6 +2551,34 @@ spec:
                                         type: string
                                     required:
                                     - title
+                                    type: object
+                                  requestBoardMany:
+                                    description: |-
+                                      Request a batch of keyed board items, a DAG, in one transaction
+                                      (INV-BOARD-10).
+                                    properties:
+                                      bind:
+                                        description: 'Name under `data` that receives `{key: item id}` for the batch.'
+                                        nullable: true
+                                        type: string
+                                      group:
+                                        description: |-
+                                          Group of items that name none: `board/group_settled` reaches the
+                                          swarm's machine once the group settles (INV-BOARD-11).
+                                        nullable: true
+                                        type: string
+                                      items:
+                                        description: |-
+                                          CEL for the list of items, e.g.
+                                          `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+                                        type: string
+                                      resultSchema:
+                                        description: JSON Schema every item's `done` result must satisfy.
+                                        nullable: true
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                    required:
+                                    - items
                                     type: object
                                   retire:
                                     description: Retire a swarm member (#15).
@@ -2657,6 +2744,8 @@ spec:
                                       - required:
                                         - requestBoard
                                       - required:
+                                        - requestBoardMany
+                                      - required:
                                         - acquireLease
                                       - required:
                                         - releaseLease
@@ -2668,6 +2757,8 @@ spec:
                                         - storeWrite
                                       - required:
                                         - emit
+                                      - required:
+                                        - call
                                       properties:
                                         acquireLease:
                                           description: Acquire a lease (#16).
@@ -2730,6 +2821,61 @@ spec:
                                               type: string
                                           required:
                                           - name
+                                          type: object
+                                        call:
+                                          description: |-
+                                            One deterministic HTTP or MCP call through a grant the state keeps;
+                                            its outcome comes back as a `callEnded` event (INV-CALL-1).
+                                          properties:
+                                            arguments:
+                                              description: CEL for the MCP arguments object.
+                                              nullable: true
+                                              type: string
+                                            body:
+                                              description: CEL for the HTTP body.
+                                              nullable: true
+                                              type: string
+                                            grant:
+                                              description: Grant (an `http` or `mcp` grant of the host) the state keeps.
+                                              type: string
+                                            headers:
+                                              additionalProperties:
+                                                type: string
+                                              description: Request headers, values in CEL.
+                                              type: object
+                                            method:
+                                              description: HTTP method (default `GET`).
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: The `callEnded` event's name; the grant's name when absent.
+                                              nullable: true
+                                              type: string
+                                            path:
+                                              description: |-
+                                                CEL for the path under the grant's base URL, checked against its
+                                                path prefixes.
+                                              nullable: true
+                                              type: string
+                                            retries:
+                                              description: |-
+                                                Attempts after the first on failure (default 2, at most 5), with
+                                                backoff; every attempt carries the same `Idempotency-Key`.
+                                              format: uint32
+                                              minimum: 0.0
+                                              nullable: true
+                                              type: integer
+                                            timeout:
+                                              description: Per-attempt timeout (default 30s, at most 5m).
+                                              nullable: true
+                                              pattern: ^[0-9]+(s|m|h|d)$
+                                              type: string
+                                            tool:
+                                              description: MCP tool, within the grant's tools and the state's `tools`.
+                                              nullable: true
+                                              type: string
+                                          required:
+                                          - grant
                                           type: object
                                         cancelAlarm:
                                           description: Cancel a named alarm.
@@ -2823,6 +2969,34 @@ spec:
                                               type: string
                                           required:
                                           - title
+                                          type: object
+                                        requestBoardMany:
+                                          description: |-
+                                            Request a batch of keyed board items, a DAG, in one transaction
+                                            (INV-BOARD-10).
+                                          properties:
+                                            bind:
+                                              description: 'Name under `data` that receives `{key: item id}` for the batch.'
+                                              nullable: true
+                                              type: string
+                                            group:
+                                              description: |-
+                                                Group of items that name none: `board/group_settled` reaches the
+                                                swarm's machine once the group settles (INV-BOARD-11).
+                                              nullable: true
+                                              type: string
+                                            items:
+                                              description: |-
+                                                CEL for the list of items, e.g.
+                                                `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+                                              type: string
+                                            resultSchema:
+                                              description: JSON Schema every item's `done` result must satisfy.
+                                              nullable: true
+                                              type: object
+                                              x-kubernetes-preserve-unknown-fields: true
+                                          required:
+                                          - items
                                           type: object
                                         retire:
                                           description: Retire a swarm member (#15).
@@ -3009,6 +3183,7 @@ spec:
                                         - member
                                         - timeout
                                         - external
+                                        - callEnded
                                         type: string
                                       name:
                                         description: The item name (`*` suffix matches a prefix).

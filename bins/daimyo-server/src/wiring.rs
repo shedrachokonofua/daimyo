@@ -403,6 +403,21 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // Machine `call` effects (INV-CALL-1), out of band through the
+        // workflow `call` executor.
+        let call_deps = deps.clone();
+        let call_executor: Arc<dyn daimyo_engine::machine_host::calls::CallExecutor> =
+            Arc::new(MachineCalls {
+                workflow: workflow_deps.clone(),
+            });
+        spawn_supervised(&mut tasks, "machine calls", &shutdown, move |shutdown| {
+            let deps = call_deps.clone();
+            let executor = call_executor.clone();
+            async move {
+                daimyo_engine::machine_host::calls::run(deps, executor, shutdown).await;
+                Ok(())
+            }
+        });
         // The workflow engine (§11.3): advance, timer and reconciliation loops.
         let engine_workflow_deps = workflow_deps.clone();
         spawn_supervised(&mut tasks, "workflow engine", &shutdown, move |shutdown| {
@@ -1425,6 +1440,50 @@ impl WorkflowAdvanceHook {
         Self {
             engine: daimyo_workflow::WorkflowEngine::new(deps),
         }
+    }
+}
+
+/// Makes machine `call`s (INV-CALL-1) with the workflow `call` executor:
+/// the same grant checks, credentials, redirect-free client and bounds.
+struct MachineCalls {
+    workflow: Arc<daimyo_workflow::WorkflowDeps>,
+}
+
+#[async_trait]
+impl daimyo_engine::machine_host::calls::CallExecutor for MachineCalls {
+    async fn call(
+        &self,
+        org: &str,
+        grants: &[daimyo_types::crd::GrantSpec],
+        request: &serde_json::Value,
+        timeout: std::time::Duration,
+    ) -> Result<serde_json::Value, String> {
+        let resolved: daimyo_workflow::call::ResolvedCall =
+            serde_json::from_value(request.clone()).map_err(|e| format!("call request: {e}"))?;
+        let openbao_path = {
+            let mut conn = self
+                .workflow
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            orgs::get(&mut conn, org)
+                .await
+                .map_err(|e| e.to_string())?
+                .and_then(|row| serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec).ok())
+                .map(|spec| spec.secrets.openbao_path)
+        };
+        daimyo_workflow::call::execute_resolved(
+            &self.workflow.http,
+            &*self.workflow.secrets,
+            openbao_path.as_deref(),
+            grants,
+            &resolved,
+            timeout,
+            "machine",
+        )
+        .await
+        .map(|execution| execution.output)
     }
 }
 
