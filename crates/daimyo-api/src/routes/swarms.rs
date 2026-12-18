@@ -1774,3 +1774,51 @@ pub async fn get_swarm_governance(
         Err(problem) => crate::problem_response(problem),
     }
 }
+
+/// Body of `PUT /v1/swarms/{id}/persistence`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmPersistenceRequest {
+    /// Whether the swarm is persistent.
+    pub persistent: bool,
+}
+
+/// `PUT /v1/swarms/{id}/persistence`: an indefinitely addressable team.
+///
+/// A persistent swarm has no time expiry; members sleep cold and a member
+/// whose session ends is renewed under the same alias. It needs a budget.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/persistence",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = SwarmPersistenceRequest,
+    responses(
+        (status = 200, description = "The new setting.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The swarm is closed.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The swarm has no budget.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_persistence(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<SwarmPersistenceRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .set_persistent(&principal, &id, body.persistent)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

@@ -437,7 +437,44 @@ pub(crate) async fn reconcile(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
         }
     }
     worked |= detect_deadlocks(deps).await?;
+    worked |= renew_members(deps).await?;
     Ok(worked)
+}
+
+/// Renews members of persistent swarms whose session ended (#19): the
+/// alias is re-admitted cold from its recorded spec, as the principal that
+/// admitted it, so the team stays addressable indefinitely while asleep.
+async fn renew_members(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    let gaps = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        daimyo_store::swarm_persistence::gaps(&mut conn, 32)
+            .await
+            .map_err(unavailable)?
+    };
+    let swarms_api = Swarms::new(deps.clone());
+    let mut renewed = false;
+    for (swarm, alias, spec, principal) in gaps {
+        let outcome = async {
+            let principal: Principal = serde_json::from_value(principal)
+                .map_err(|e| Problem::new(ProblemKind::Internal).with_detail(e.to_string()))?;
+            let req = super::member_from_spec(&alias, &spec)
+                .map_err(|e| Problem::new(ProblemKind::Internal).with_detail(e))?;
+            let id: SwarmId = swarm.parse().map_err(|e: daimyo_types::ids::IdError| {
+                Problem::new(ProblemKind::Internal).with_detail(e.to_string())
+            })?;
+            swarms_api.add_member(&principal, &id, &req).await?;
+            let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+            daimyo_store::swarm_persistence::renewed(&mut conn, &swarm, &alias)
+                .await
+                .map_err(unavailable)
+        }
+        .await;
+        match outcome {
+            Ok(()) => renewed = true,
+            Err(problem) => warn!(%swarm, %alias, ?problem, "persistent member renewal failed"),
+        }
+    }
+    Ok(renewed)
 }
 
 /// Keeps each role between `min` and `max`, dispatches `role:<name>` items
@@ -650,6 +687,8 @@ pub struct SwarmFlatView {
     pub workflow_members: Vec<daimyo_store::board_members::WorkflowMember>,
     /// Attached sandboxes (#17).
     pub sandboxes: Vec<daimyo_store::swarm_sandboxes::SwarmSandbox>,
+    /// Whether the swarm is persistent (#19).
+    pub persistent: bool,
     /// Board items.
     pub board: Vec<machines::BoardBrief>,
     /// Leases held or awaited in the swarm's scope.
@@ -882,6 +921,52 @@ impl Swarms {
         Ok(())
     }
 
+    /// `PUT /v1/swarms/{id}/persistence`: makes a swarm persistent (#19).
+    ///
+    /// A persistent swarm has no time expiry and renews members whose
+    /// session ended under the same alias, cold. It must bound its spend
+    /// with a budget (`budgetUsd` or an accounting binding).
+    pub async fn set_persistent(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        persistent: bool,
+    ) -> Result<Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} is {}", swarm.state)));
+        }
+        if persistent {
+            let budgeted = swarm.budget_usd.is_some()
+                || daimyo_store::budgets::get_swarm_accounting(&mut tx, id)
+                    .await
+                    .map_err(unavailable)?
+                    .is_some_and(|(budget, _)| budget.is_some());
+            if !budgeted {
+                return Err(Problem::new(ProblemKind::InvalidInput)
+                    .with_detail("a persistent swarm needs a budget to bound its spend"));
+            }
+            sqlx::query(
+                "UPDATE swarms SET ttl_s = $2, expires_at = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(id.as_str())
+            .bind(daimyo_store::swarms::UNBOUNDED_SWARM_TTL_SENTINEL)
+            .bind(daimyo_store::swarms::unbounded_swarm_expires_at())
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
+        daimyo_store::swarm_persistence::set(&mut tx, id.as_str(), persistent)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(json!({"swarm": id, "persistent": persistent}))
+    }
+
     /// `GET /v1/swarms/{id}/machine`.
     pub async fn machine(
         &self,
@@ -952,6 +1037,9 @@ impl Swarms {
         let sandboxes = daimyo_store::swarm_sandboxes::list(&mut conn, id.as_str())
             .await
             .map_err(unavailable)?;
+        let persistent = daimyo_store::swarm_persistence::is_persistent(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
         let leases = daimyo_store::leases::in_scope(
             &mut conn,
             swarm_view.org.as_str(),
@@ -978,6 +1066,7 @@ impl Swarms {
             members,
             workflow_members,
             sandboxes,
+            persistent,
             board,
             leases,
             deadlocks: cycles(&edges),

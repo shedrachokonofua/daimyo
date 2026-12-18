@@ -3103,3 +3103,89 @@ async fn governance_nests_member_allocations_caps_rolling_spend_and_limits_agent
         .unwrap_err();
     assert_eq!(refused.kind, ProblemKind::PolicyDenied);
 }
+
+#[tokio::test]
+async fn a_persistent_swarm_never_expires_and_renews_a_member_whose_session_ended() {
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+    // An unbudgeted swarm may not be persistent.
+    let unbudgeted = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(3600)),
+                budget_usd: None,
+                member_turn_budget_usd: None,
+                max_hops: Some(6),
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![h.member("recon", None, false)],
+                idempotency_key: "k-unbudgeted".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
+            },
+        )
+        .await
+        .unwrap();
+    let refused = swarms
+        .set_persistent(&h.owner(), &unbudgeted.id, true)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+
+    let swarm = board_swarm(&h, false).await;
+    swarms
+        .set_persistent(&h.owner(), &swarm.id, true)
+        .await
+        .expect("persistent");
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::swarms::get(&mut conn, &swarm.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.is_unbounded_expiry(),
+        "a persistent swarm has no time expiry"
+    );
+
+    // recon's session ends (its lifetime, or a direct close): the alias is
+    // renewed, cold, from its recorded spec.
+    let recon = swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "recon")
+        .unwrap()
+        .session_id
+        .clone();
+    h.sessions()
+        .close(&h.owner(), &recon)
+        .await
+        .expect("closed");
+    let renewed = until_swarm(&h, &swarm.id, "recon renewed", |v| {
+        v.members
+            .iter()
+            .any(|m| m.alias == "recon" && m.session_id != recon.as_str())
+    })
+    .await;
+    assert!(renewed.persistent);
+    let fresh = renewed.members.iter().find(|m| m.alias == "recon").unwrap();
+    assert_eq!(fresh.session_state, "cold");
+
+    // A removed member is gone for good.
+    swarms
+        .remove_member(&h.owner(), &swarm.id, "auth")
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        daimyo_engine::session::machine_host::tick(&h.deps)
+            .await
+            .unwrap();
+    }
+    let view = swarms.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert!(!view.members.iter().any(|m| m.alias == "auth"));
+}

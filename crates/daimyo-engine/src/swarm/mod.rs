@@ -1060,6 +1060,9 @@ impl Swarms {
         };
         let sid = member.session_id().map_err(row_unreadable)?;
         let ended = close_in(&mut tx, &sid, &member).await?;
+        daimyo_store::swarm_persistence::forget_member(&mut tx, id.as_str(), alias)
+            .await
+            .map_err(unavailable)?;
         let org = swarm.org().map_err(row_unreadable)?;
         let project = swarm.project_name().map_err(row_unreadable)?;
         let (author_kind, author_principal) = author_of(principal);
@@ -2606,6 +2609,41 @@ async fn maybe_emit_idle(conn: &mut PgConnection, swarm: &swarms::SwarmRow) -> R
 }
 
 /// Eagerly validates and inserts one member session inside the caller's TX.
+/// The admission request of a member, for renewal (#19).
+fn member_spec_json(req: &CreateSwarmMember) -> Value {
+    json!({
+        "agent": req.agent,
+        "operation": req.operation,
+        "endpoint": req.endpoint,
+        "idleTtlSecs": req.idle_ttl.map(|d| d.as_secs()),
+        "turnBudgetUsd": req.turn_budget_usd,
+        "replyTo": req.reply_to,
+        "memory": req.memory,
+        "declaredMemory": req.declared_memory,
+    })
+}
+
+/// Rebuilds a member's admission request from its recorded spec.
+pub(crate) fn member_from_spec(alias: &str, spec: &Value) -> Result<CreateSwarmMember, String> {
+    let field = |name: &str| spec.get(name).cloned().unwrap_or(Value::Null);
+    Ok(CreateSwarmMember {
+        agent: serde_json::from_value(field("agent")).map_err(|e| e.to_string())?,
+        operation: serde_json::from_value(field("operation")).map_err(|e| e.to_string())?,
+        endpoint: serde_json::from_value(field("endpoint")).map_err(|e| e.to_string())?,
+        alias: Some(alias.to_owned()),
+        idle_ttl: spec
+            .get("idleTtlSecs")
+            .and_then(Value::as_u64)
+            .map(Duration::from_secs),
+        turn_budget_usd: spec.get("turnBudgetUsd").and_then(Value::as_f64),
+        warm: false,
+        reply_to: serde_json::from_value(field("replyTo")).map_err(|e| e.to_string())?,
+        memory: serde_json::from_value(field("memory")).unwrap_or_default(),
+        declared_memory: serde_json::from_value(field("declaredMemory")).unwrap_or_default(),
+        idempotency_key: None,
+    })
+}
+
 /// The session member an item is assigned to; `None` for a workflow
 /// member, whose items the workflow host dispatches as runs (#12).
 async fn session_assignee(
@@ -2826,6 +2864,17 @@ async fn insert_member_in_tx(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| unavailable("inserted member session disappeared"))?;
+    // Recorded so a persistent swarm can renew the alias (#19).
+    daimyo_store::swarm_persistence::record_member(
+        conn,
+        swarm_id.as_str(),
+        org.as_str(),
+        &alias,
+        &member_spec_json(req),
+        &serde_json::to_value(principal).unwrap_or_default(),
+    )
+    .await
+    .map_err(unavailable)?;
     // A member whose agent declares a session machine runs it (#11): its
     // state transitions reach the swarm as member events.
     if let Some(def) = sessions_spec.machine.as_ref() {

@@ -247,6 +247,10 @@ fn authenticated_routes(
         .route("/v1/swarms/{id}/inbox", post(swarms::post_swarm_inbox))
         .route("/v1/swarms/{id}/view", get(swarms::get_swarm_view))
         .route(
+            "/v1/swarms/{id}/persistence",
+            axum::routing::put(swarms::put_swarm_persistence),
+        )
+        .route(
             "/v1/swarms/{id}/governance",
             get(swarms::get_swarm_governance).put(swarms::put_swarm_governance),
         )
