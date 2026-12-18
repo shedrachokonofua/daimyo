@@ -9,6 +9,7 @@
 #![allow(clippy::result_large_err)]
 mod admission;
 mod approvals;
+pub mod board_members;
 pub mod call;
 mod continuation;
 mod engine;

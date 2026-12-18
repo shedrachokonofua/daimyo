@@ -1566,12 +1566,7 @@ impl Swarms {
         let (actor, next_hop, _) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
 
         let assignee_row = match &req.assignee {
-            Some(alias) => Some(
-                swarms::find_member_by_alias(&mut tx, id, alias)
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| not_found_member(alias))?,
-            ),
+            Some(alias) => session_assignee(&mut tx, id, alias).await?,
             None => None,
         };
 
@@ -1857,12 +1852,7 @@ impl Swarms {
         };
 
         let assignee_row = match &effective_assignee {
-            Some(Some(alias)) => Some(
-                swarms::find_member_by_alias(&mut tx, id, alias)
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| not_found_member(alias))?,
-            ),
+            Some(Some(alias)) => session_assignee(&mut tx, id, alias).await?,
             _ => None,
         };
 
@@ -2594,6 +2584,28 @@ async fn maybe_emit_idle(conn: &mut PgConnection, swarm: &swarms::SwarmRow) -> R
 }
 
 /// Eagerly validates and inserts one member session inside the caller's TX.
+/// The session member an item is assigned to; `None` for a workflow
+/// member, whose items the workflow host dispatches as runs (#12).
+async fn session_assignee(
+    conn: &mut PgConnection,
+    id: &SwarmId,
+    alias: &str,
+) -> Result<Option<sessions::SessionRow>, Problem> {
+    if let Some(row) = swarms::find_member_by_alias(conn, id, alias)
+        .await
+        .map_err(unavailable)?
+    {
+        return Ok(Some(row));
+    }
+    if daimyo_store::board_members::is_member(conn, id.as_str(), alias)
+        .await
+        .map_err(unavailable)?
+    {
+        return Ok(None);
+    }
+    Err(not_found_member(alias))
+}
+
 async fn insert_member_in_tx(
     deps: &EngineDeps,
     conn: &mut PgConnection,

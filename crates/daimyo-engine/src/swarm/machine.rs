@@ -126,12 +126,23 @@ pub(crate) async fn project(
         by_alias.insert(
             m.alias.clone(),
             json!({
+                "kind": "session",
                 "session": m.session_id,
                 "sessionState": m.session_state,
                 "state": m.machine_state,
                 "status": m.machine_status,
                 "busy": m.turn_task.is_some(),
             }),
+        );
+    }
+    for m in daimyo_store::board_members::list(conn, swarm)
+        .await
+        .map_err(unavailable)?
+    {
+        by_alias.insert(
+            m.alias.clone(),
+            json!({"kind": "workflow", "workflow": m.workflow, "busy": m.active_runs > 0,
+                   "activeRuns": m.active_runs}),
         );
     }
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -622,6 +633,8 @@ pub struct SwarmFlatView {
     pub roles: Value,
     /// Members with their session and machine state.
     pub members: Vec<machines::MemberProjection>,
+    /// Workflow members (#12).
+    pub workflow_members: Vec<daimyo_store::board_members::WorkflowMember>,
     /// Board items.
     pub board: Vec<machines::BoardBrief>,
     /// Leases held or awaited in the swarm's scope.
@@ -677,6 +690,83 @@ impl Swarms {
         let view = machine_host::view_of(&mut tx, &instance).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// `PUT /v1/swarms/{id}/workflow-members/{alias}`: makes a workflow of
+    /// the swarm's project a member (#12). Board items assigned to `alias`
+    /// start runs of it, as `principal`; each run's end settles its item.
+    pub async fn add_workflow_member(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        alias: &str,
+        workflow: &str,
+    ) -> Result<daimyo_store::board_members::WorkflowMember, Problem> {
+        super::validate_swarm_alias(alias).map_err(super::invalid)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} is {}", swarm.state)));
+        }
+        let found = daimyo_store::workflows::get(&mut tx, &swarm.org_id, workflow)
+            .await
+            .map_err(unavailable)?
+            .filter(|w| w.project == swarm.project);
+        if found.is_none() {
+            return Err(Problem::new(ProblemKind::NotFound).with_detail(format!(
+                "workflow {workflow} not found in project {}",
+                swarm.project
+            )));
+        }
+        let added = daimyo_store::board_members::add(
+            &mut tx,
+            id.as_str(),
+            &swarm.org_id,
+            &swarm.project,
+            alias,
+            workflow,
+            &serde_json::to_value(principal).unwrap_or_default(),
+        )
+        .await
+        .map_err(unavailable)?;
+        if !added {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("alias {alias} is taken in swarm {id}")));
+        }
+        let member = daimyo_store::board_members::list(&mut tx, id.as_str())
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .find(|m| m.alias == alias)
+            .ok_or_else(|| unavailable("workflow member vanished"))?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(member)
+    }
+
+    /// `DELETE /v1/swarms/{id}/workflow-members/{alias}`: its waiting items
+    /// fail `member_unavailable`; running ones finish.
+    pub async fn remove_workflow_member(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        alias: &str,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if !daimyo_store::board_members::remove(&mut tx, id.as_str(), alias)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("swarm {id} has no workflow member {alias}")));
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
     }
 
     /// `GET /v1/swarms/{id}/machine`.
@@ -743,6 +833,9 @@ impl Swarms {
         let board = machines::board_brief(&mut conn, id.as_str(), 500)
             .await
             .map_err(unavailable)?;
+        let workflow_members = daimyo_store::board_members::list(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
         let leases = daimyo_store::leases::in_scope(
             &mut conn,
             swarm_view.org.as_str(),
@@ -767,6 +860,7 @@ impl Swarms {
                 .map_or_else(|| json!({}), |i| i.roles.clone()),
             machine,
             members,
+            workflow_members,
             board,
             leases,
             deadlocks: cycles(&edges),

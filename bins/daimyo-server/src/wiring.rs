@@ -417,6 +417,18 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // Workflow swarm members (#12): board items assigned to a workflow
+        // member start runs; canceled items cancel them.
+        let member_deps = workflow_deps.clone();
+        let member_authz = authz_source(store.share());
+        spawn_supervised(&mut tasks, "workflow members", &shutdown, move |shutdown| {
+            let member_deps = member_deps.clone();
+            let member_authz = member_authz.clone();
+            async move {
+                daimyo_workflow::board_members::run(member_deps, member_authz, shutdown).await;
+                Ok(())
+            }
+        });
         // The schedule loop (§12.6) under `LockKey::Schedules`: one replica
         // fires each slot, and a lost lock stops the round.
         let schedule_metrics = deps.metrics.clone();

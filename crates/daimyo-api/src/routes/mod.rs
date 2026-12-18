@@ -247,6 +247,10 @@ fn authenticated_routes(
         .route("/v1/swarms/{id}/inbox", post(swarms::post_swarm_inbox))
         .route("/v1/swarms/{id}/view", get(swarms::get_swarm_view))
         .route(
+            "/v1/swarms/{id}/workflow-members/{alias}",
+            axum::routing::put(swarms::put_workflow_member).delete(swarms::delete_workflow_member),
+        )
+        .route(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
             post(workflows::start_workflow_run),
         )

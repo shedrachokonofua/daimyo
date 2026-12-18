@@ -5528,3 +5528,118 @@ async fn explain_signal_matches_the_engine_without_consuming() {
         .unwrap();
     assert_eq!(consumed.recorded.unwrap()["status"], "consumed");
 }
+
+#[tokio::test]
+async fn a_workflow_swarm_member_runs_its_board_items_and_its_runs_settle_them() {
+    let w = World::new(&[("siege/attack", json!({"findings": 2}))]).await;
+    w.mirror(
+        "builder",
+        spec(json!([agent(
+            "attack",
+            "attack",
+            "{\"title\": input.item.title}"
+        )])),
+    )
+    .await;
+    w.mirror(
+        "slow",
+        spec(json!([{"id": "pause", "timer": {"until": "\"2999-01-01T00:00:00Z\""}}])),
+    )
+    .await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let (built, stopped) = (
+        ulid::Ulid::generate().to_string(),
+        ulid::Ulid::generate().to_string(),
+    );
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    let principal = serde_json::to_value(user()).unwrap();
+    for (alias, workflow) in [("builder", "builder"), ("sleeper", "slow")] {
+        assert!(
+            daimyo_store::board_members::add(
+                &mut tx, &swarm, ORG, PROJECT, alias, workflow, &principal
+            )
+            .await
+            .unwrap()
+        );
+    }
+    assert!(
+        !daimyo_store::board_members::add(
+            &mut tx, &swarm, ORG, PROJECT, "builder", "slow", &principal
+        )
+        .await
+        .unwrap(),
+        "an alias is one member"
+    );
+    for (id, alias) in [(&built, "builder"), (&stopped, "sleeper")] {
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by,assignee,input) VALUES($1,$2,$3,'compile','open','owner',$4,'{\"crate\":\"x\"}')").bind(id).bind(&swarm).bind(ORG).bind(alias).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let admission = w.admission();
+    assert_eq!(
+        daimyo_workflow::board_members::dispatch_once(&admission)
+            .await
+            .unwrap(),
+        2
+    );
+    // Re-dispatching starts nothing new.
+    assert_eq!(
+        daimyo_workflow::board_members::dispatch_once(&admission)
+            .await
+            .unwrap(),
+        0
+    );
+    let run_of = |item: String| {
+        let store = w.store.share();
+        async move {
+            let mut tx = store.engine_tx().await.unwrap();
+            let (run, status): (Option<String>, String) =
+                sqlx::query_as("SELECT member_run_id, status FROM board_items WHERE id=$1")
+                    .bind(&item)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            (run.expect("bound to a run"), status)
+        }
+    };
+    let (build_run, status) = run_of(built.clone()).await;
+    assert_eq!(status, "in_progress");
+    let row = w.run_row(&build_run).await;
+    assert_eq!(row.input["item"]["title"], json!("compile"));
+    assert_eq!(row.input["input"], json!({"crate": "x"}));
+
+    // The run's end settles the item with its output.
+    assert_eq!(w.drain(&build_run, 12).await, WorkflowRunState::Succeeded);
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let (status, result, completion): (String, Option<Value>, Value) =
+        sqlx::query_as("SELECT status, result, completion FROM board_items WHERE id=$1")
+            .bind(&built)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(status, "done");
+    assert!(result.is_some());
+    assert_eq!(completion["author"], json!(format!("workflow:{build_run}")));
+
+    // Canceling an item cancels its run, whose end records the cancel.
+    let (sleep_run, _) = run_of(stopped.clone()).await;
+    daimyo_store::board::cancel(&mut tx, std::slice::from_ref(&stopped), "no longer needed")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_workflow::board_members::dispatch_once(&admission)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.settle(&sleep_run, Duration::from_secs(5)).await,
+        WorkflowRunState::Canceled
+    );
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM board_items WHERE id=$1")
+        .bind(&stopped)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(status, "canceled");
+}

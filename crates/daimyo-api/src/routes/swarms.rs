@@ -1543,3 +1543,87 @@ pub async fn get_swarm_view(
         Err(problem) => crate::problem_response(problem),
     }
 }
+
+/// Body of `PUT /v1/swarms/{id}/workflow-members/{alias}`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowMemberRequest {
+    /// A workflow in the swarm's project.
+    pub workflow: String,
+}
+
+/// `PUT /v1/swarms/{id}/workflow-members/{alias}`: a workflow member.
+///
+/// Board items assigned to `alias` start one run of the workflow each, as
+/// the caller, with `{item, input}` as the run input; the run's end settles
+/// the item (`succeeded` → done with its output, `failed`/`timed_out` →
+/// failed, `canceled` → canceled). Canceling the item cancels the run.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/workflow-members/{alias}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("alias" = String, Path, description = "Member alias")),
+    request_body = WorkflowMemberRequest,
+    responses(
+        (status = 200, description = "The workflow member.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or workflow.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The alias is taken or the swarm is closed.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_workflow_member(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, alias)): Path<(String, String)>,
+    Json(body): Json<WorkflowMemberRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .add_workflow_member(&principal, &id, &alias, &body.workflow)
+        .await
+    {
+        Ok(member) => Json(member).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/swarms/{id}/workflow-members/{alias}`.
+#[utoipa::path(
+    delete,
+    path = "/v1/swarms/{id}/workflow-members/{alias}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("alias" = String, Path, description = "Member alias")),
+    responses(
+        (status = 204, description = "Removed; its waiting items failed `member_unavailable`."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or member.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn delete_workflow_member(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, alias)): Path<(String, String)>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .remove_workflow_member(&principal, &id, &alias)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

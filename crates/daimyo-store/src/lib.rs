@@ -10,6 +10,7 @@ pub mod approvals;
 pub mod attestations;
 pub mod audit;
 pub mod board;
+pub mod board_members;
 pub mod budgets;
 pub mod command_tasks;
 pub mod config_bundles;
