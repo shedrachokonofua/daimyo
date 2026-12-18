@@ -2406,7 +2406,7 @@ async fn session_machine(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Val
             .await?;
         return Ok(serde_json::to_value(&view).unwrap_or(Value::Null));
     };
-    let probe = daimyo_engine::session::machine_host::DeliverItem {
+    let probe = daimyo_engine::machine_host::DeliverItem {
         kind,
         name: args.name,
         input: args.input.unwrap_or(Value::Null),
@@ -2434,7 +2434,7 @@ struct SessionInboxArgs {
 async fn session_inbox(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionInboxArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
-    let item = daimyo_engine::session::machine_host::DeliverItem {
+    let item = daimyo_engine::machine_host::DeliverItem {
         kind: args.kind.unwrap_or_else(|| "message".to_owned()),
         name: args.name,
         input: args.input.unwrap_or(Value::Null),

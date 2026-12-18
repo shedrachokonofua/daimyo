@@ -20,6 +20,7 @@
 pub mod context;
 pub mod fork;
 pub mod import;
+mod machine;
 pub mod rewind;
 pub mod workspace;
 pub mod workspace_compaction;
@@ -28,7 +29,6 @@ pub use import::{ImportSession, ImportSessions, ImportTurn, ImportedSession};
 pub use rewind::{Restore, Rewind, RewindMessage, RewindSession};
 mod job_approvals;
 pub mod jobs;
-pub mod machine_host;
 mod supervise;
 mod transcript;
 
@@ -982,13 +982,13 @@ impl Sessions {
             let effective = narrowed_grants
                 .as_deref()
                 .unwrap_or(compiled.grants.as_slice());
-            machine_host::attach(
+            crate::machine_host::attach(
                 &self.deps,
                 &mut tx,
                 principal,
                 &row,
                 def,
-                machine_host::ceiling(
+                crate::machine_host::ceiling(
                     compiled.operations.iter().map(|op| op.name.to_string()),
                     effective.iter().map(|g| g.name.clone()),
                 ),
@@ -1431,13 +1431,13 @@ impl Sessions {
             supervise::release_closed(&self.deps, id.clone(), ended);
             return Err(closed(id));
         }
-        if let Some(instance) = machine_host::instance_of(&mut tx, &row.id).await?
+        if let Some(instance) = crate::machine_host::instance_of(&mut tx, &row.id).await?
             && instance.status == "active"
         {
             // A machine session takes every message through its inbox (#5):
             // the machine's state decides whether it runs, steers, waits or
             // is rejected. A message it holds is durable once this commits.
-            let receipt = machine_host::deliver_message(
+            let receipt = crate::machine_host::deliver_message(
                 &mut tx,
                 &instance,
                 principal,
@@ -1445,11 +1445,11 @@ impl Sessions {
                 Some(&msg.idempotency_key),
             )
             .await?;
-            let pumped = machine_host::pump(&self.deps, &mut tx, &instance.id).await?;
+            let pumped = crate::machine_host::pump(&self.deps, &mut tx, &instance.id).await?;
             tx.commit().await.map_err(unavailable)?;
             return match pumped.turns.into_iter().next() {
                 Some(turn) => Ok(turn),
-                None => Err(machine_host::held(id, &receipt)),
+                None => Err(crate::machine_host::held(id, &receipt)),
             };
         }
         let steer_allowed = msg.model.is_none()
@@ -2274,7 +2274,7 @@ struct SteerAdmission {
     parent_task: Option<TaskId>,
 }
 
-async fn admit_steer(
+pub(crate) async fn admit_steer(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     principal: &Principal,
@@ -2549,7 +2549,7 @@ pub(crate) struct MachineTurn<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn queue_turn_inner(
+pub(crate) async fn queue_turn_inner(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     principal: &Principal,
@@ -3288,7 +3288,7 @@ pub(crate) async fn close_in(
         .await
         .map_err(unavailable)?;
     jobs::suppress_wakes(conn, id).await.map_err(unavailable)?;
-    machine_host::close_host(conn, machine_host::HOST, id.as_str()).await?;
+    crate::machine_host::close_host(conn, crate::machine_host::HOST, id.as_str()).await?;
     timers::cancel_all_session_alarms(conn, id.as_str())
         .await
         .map_err(unavailable)?;
@@ -3450,7 +3450,7 @@ pub(crate) async fn load_revision(
     })
 }
 
-async fn load_row(
+pub(crate) async fn load_row(
     conn: &mut PgConnection,
     id: &SessionId,
 ) -> Result<sessions::SessionRow, Problem> {
@@ -3540,7 +3540,7 @@ pub(crate) async fn authorize_session_row(
     authorize_session(deps, principal, action, row, caller).await
 }
 
-async fn authorize_session(
+pub(crate) async fn authorize_session(
     deps: &EngineDeps,
     principal: &Principal,
     action: Action,
@@ -3656,7 +3656,7 @@ fn not_found(id: &SessionId) -> Problem {
     Problem::new(ProblemKind::NotFound).with_detail(format!("session {id} not found"))
 }
 
-fn closed(id: &SessionId) -> Problem {
+pub(crate) fn closed(id: &SessionId) -> Problem {
     Problem::new(ProblemKind::Conflict).with_detail(format!("session {id} is closed"))
 }
 
@@ -3786,7 +3786,7 @@ pub(crate) async fn fence_session_grants_for(
     }
 }
 
-fn unavailable(err: impl std::fmt::Display) -> Problem {
+pub(crate) fn unavailable(err: impl std::fmt::Display) -> Problem {
     warn!(error = %err, "store error during session admission");
     Problem::new(ProblemKind::Unavailable).with_detail("the request could not be completed")
 }

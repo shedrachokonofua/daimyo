@@ -2574,7 +2574,7 @@ async fn until_swarm(
 ) -> daimyo_engine::swarm::machine::SwarmFlatView {
     let mut last = None;
     for _ in 0..80 {
-        daimyo_engine::session::machine_host::tick(&h.deps)
+        daimyo_engine::machine_host::tick(&h.deps)
             .await
             .expect("tick");
         let view = h.swarms().flat_view(&h.owner(), id).await.expect("view");
@@ -2761,7 +2761,7 @@ async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
             .deliver(
                 &h.owner(),
                 swarm,
-                &daimyo_engine::session::machine_host::DeliverItem {
+                &daimyo_engine::machine_host::DeliverItem {
                     kind: "signal".into(),
                     name: Some("go".into()),
                     input: json!({}),
@@ -2853,7 +2853,7 @@ async fn a_member_machine_state_reaches_the_swarm_machine_as_a_projection() {
         .deliver(
             &h.owner(),
             &auth.session_id,
-            &daimyo_engine::session::machine_host::DeliverItem {
+            &daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("work".into()),
                 input: json!({}),
@@ -3182,9 +3182,7 @@ async fn a_persistent_swarm_never_expires_and_renews_a_member_whose_session_ende
         .await
         .unwrap();
     for _ in 0..3 {
-        daimyo_engine::session::machine_host::tick(&h.deps)
-            .await
-            .unwrap();
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
     }
     let view = swarms.flat_view(&h.owner(), &swarm.id).await.unwrap();
     assert!(!view.members.iter().any(|m| m.alias == "auth"));
@@ -3268,7 +3266,7 @@ async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
         .deliver(
             &h.owner(),
             &swarm.id,
-            &daimyo_engine::session::machine_host::DeliverItem {
+            &daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("go".into()),
                 input: json!({}),
@@ -3286,9 +3284,7 @@ async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
         .clone();
     let mut heard = json!(null);
     for _ in 0..60 {
-        daimyo_engine::session::machine_host::tick(&h.deps)
-            .await
-            .unwrap();
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
         heard = h.sessions().machine(&h.owner(), &auth).await.unwrap().data["heard"].clone();
         if heard.as_array().is_some_and(|a| a.len() == 3) {
             break;

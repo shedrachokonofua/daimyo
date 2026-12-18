@@ -537,7 +537,7 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
         }
         if row.session_id.is_some() {
             crate::swarm::on_turn_settled(deps, row, usd.unwrap_or(0.0)).await;
-            crate::session::machine_host::on_turn_settled(deps, row).await;
+            crate::machine_host::on_turn_settled(deps, row).await;
         }
         return Some(Recorded { usd, settled });
     }
@@ -553,7 +553,7 @@ async fn record_spend(deps: &Arc<EngineDeps>, row: &TaskRow) -> Option<Recorded>
                         // `refresh_background_session_spend`; still notify the
                         // swarm lifecycle so quiescence and external replyTo fire.
                         crate::swarm::on_turn_settled(deps, row, 0.0).await;
-                        crate::session::machine_host::on_turn_settled(deps, row).await;
+                        crate::machine_host::on_turn_settled(deps, row).await;
                         // A turn estimate must not become a second bill or exact archive cost.
                         None
                     }
@@ -723,7 +723,7 @@ async fn record_turn_spend(
     let settled_usd = figure.map(|(usd, _)| usd.to_f64().unwrap_or(0.0));
     // Spend delta was rolled up atomically inside the `claim_reading` tx above.
     crate::swarm::on_turn_settled(deps, row, 0.0).await;
-    crate::session::machine_host::on_turn_settled(deps, row).await;
+    crate::machine_host::on_turn_settled(deps, row).await;
     Some(Recorded {
         usd: settled_usd,
         settled,

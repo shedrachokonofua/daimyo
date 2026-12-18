@@ -1,0 +1,417 @@
+//! The one-transaction pump (#6): settle the pure kernel against the
+//! pending inbox under the instance's row lock and apply its decisions.
+
+use chrono::Utc;
+use daimyo_machine::eval::{Arrival, Decision, Effect, HostContext, InboxItem, Snapshot};
+use daimyo_store::machines::{self, InstanceRow, TimerChange};
+use daimyo_types::crd::AgentTrust;
+use daimyo_types::ids::OperationName;
+use daimyo_types::machine::{AuthorKind, Capabilities, ContextPolicy, EventKind, MachineDef};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use tracing::warn;
+
+use crate::EngineDeps;
+use crate::session::unavailable;
+
+use super::*;
+
+/// Settles an instance against its pending inbox, in the caller's
+/// transaction. Returns the turns its decisions queued.
+pub(crate) async fn pump(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    instance_id: &str,
+) -> Result<Pumped, Problem> {
+    let Some(instance) = machines::lock(conn, instance_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(Pumped::default());
+    };
+    if instance.status != "active" {
+        machines::clear_pump(conn, &instance.id)
+            .await
+            .map_err(unavailable)?;
+        return Ok(Pumped::default());
+    }
+    let mut host = load_host(conn, &instance).await?;
+    pump_locked(deps, conn, instance, &mut host).await
+}
+
+pub(crate) fn to_item(row: &machines::InboxRow) -> Option<InboxItem> {
+    Some(InboxItem {
+        id: row.id.clone(),
+        seq: row.seq,
+        kind: EventKind::parse(&row.kind)?,
+        name: row.name.clone(),
+        payload: row.payload.clone(),
+        author_kind: AuthorKind::parse(&row.author_kind)?,
+        trust: if row.trust == "external" {
+            AgentTrust::External
+        } else {
+            AgentTrust::Private
+        },
+        sender: row.sender.clone(),
+        hop: u32::try_from(row.hop).unwrap_or(0),
+        at: row.created_at,
+    })
+}
+
+pub(super) async fn pump_locked(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    mut instance: InstanceRow,
+    host_row: &mut Host,
+) -> Result<Pumped, Problem> {
+    let mut out = Pumped::default();
+    let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
+    let mut snap: Snapshot = serde_json::from_value(instance.snapshot.clone()).map_err(internal)?;
+    snap.world = world(conn, &instance, host_row).await?;
+    let principal: Principal =
+        serde_json::from_value(instance.principal.clone()).map_err(internal)?;
+    let ceiling: Capabilities =
+        serde_json::from_value(instance.ceiling.clone()).map_err(internal)?;
+    let rows = machines::pending(conn, &instance.id, PENDING_LIMIT)
+        .await
+        .map_err(unavailable)?;
+    let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PENDING_LIMIT;
+    let items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
+    let host = HostContext {
+        now: Utc::now(),
+        ceiling,
+    };
+    let decisions = match daimyo_machine::settle(&def, &snap, &items, &host, MAX_STEPS) {
+        Ok(decisions) => decisions,
+        Err(err) => {
+            warn!(instance = %instance.id, error = %err, "machine evaluation failed");
+            machines::fail(conn, &instance.id, &err)
+                .await
+                .map_err(unavailable)?;
+            return Ok(out);
+        }
+    };
+    let saturated = decisions.len() >= MAX_STEPS;
+    for decision in &decisions {
+        apply_decision(
+            Some(deps),
+            conn,
+            &mut instance,
+            host_row,
+            &principal,
+            decision,
+            &mut out,
+        )
+        .await?;
+    }
+    if full || saturated {
+        machines::flag(conn, &instance.id)
+            .await
+            .map_err(unavailable)?;
+    } else if decisions.is_empty() {
+        machines::clear_pump(conn, &instance.id)
+            .await
+            .map_err(unavailable)?;
+    }
+    Ok(out)
+}
+
+pub(super) fn status_of(snap: &Snapshot) -> &'static str {
+    if snap.failure.is_some() {
+        "failed"
+    } else if snap.completed {
+        "completed"
+    } else {
+        "active"
+    }
+}
+
+/// Whether the host applies `effect` in the decision's transaction; the
+/// rest go to the effects outbox and apply after commit.
+pub(super) fn in_transaction(effect: &Effect, host: &Host) -> bool {
+    let turns = matches!(host, Host::Session(_));
+    match effect {
+        Effect::RunTurn { .. } | Effect::Steer { .. } | Effect::Interrupt { .. } => turns,
+        Effect::AcquireLease { .. } | Effect::ReleaseLease { .. } => true,
+        other => in_transaction_always(other),
+    }
+}
+
+pub(super) fn in_transaction_always(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::Signal { .. }
+            | Effect::Emit { .. }
+            | Effect::Alarm { .. }
+            | Effect::CancelAlarm { .. }
+            | Effect::ExitState { .. }
+            | Effect::EnterState { .. }
+            | Effect::Completed { .. }
+            | Effect::Failed { .. }
+            | Effect::StoreWrite { .. }
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_decision(
+    deps: Option<&EngineDeps>,
+    conn: &mut PgConnection,
+    instance: &mut InstanceRow,
+    host_row: &mut Host,
+    principal: &Principal,
+    decision: &Decision,
+    out: &mut Pumped,
+) -> Result<(), Problem> {
+    let mut timers = Vec::new();
+    for effect in &decision.effects {
+        match effect {
+            Effect::Alarm { name, at } => timers.push(TimerChange::Set {
+                name: name.clone(),
+                kind: "alarm".to_owned(),
+                due_at: *at,
+                payload: json!({"name": name}),
+            }),
+            Effect::CancelAlarm { name } => timers.push(TimerChange::Cancel { name: name.clone() }),
+            Effect::ExitState { .. } => timers.push(TimerChange::Cancel {
+                name: "@timeout".to_owned(),
+            }),
+            Effect::EnterState {
+                state,
+                visit,
+                timeout_at: Some(at),
+                ..
+            } => timers.push(TimerChange::Set {
+                name: "@timeout".to_owned(),
+                kind: "timeout".to_owned(),
+                due_at: *at,
+                payload: json!({"state": state, "visit": visit}),
+            }),
+            _ => {}
+        }
+    }
+    let outbox: Vec<(i32, Value)> = decision
+        .effects
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !in_transaction(e, host_row))
+        .map(|(i, e)| {
+            (
+                i32::try_from(i).unwrap_or(i32::MAX),
+                serde_json::to_value(e).unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    let from_state = if instance.state.is_empty() {
+        decision.snapshot.state.clone()
+    } else {
+        instance.state.clone()
+    };
+    let commit = machines::Commit {
+        expected_version: instance.version,
+        snapshot: serde_json::to_value(&decision.snapshot).map_err(internal)?,
+        state: decision.snapshot.state.clone(),
+        status: status_of(&decision.snapshot).to_owned(),
+        from_state,
+        handler: decision
+            .handler
+            .map(|h| i32::try_from(h).unwrap_or(i32::MAX)),
+        settled: decision
+            .settled
+            .iter()
+            .map(|s| machines::Settle {
+                id: s.id.clone(),
+                status: s.status.as_str().to_owned(),
+                reason: s.reason.clone(),
+            })
+            .collect(),
+        effects: serde_json::to_value(&decision.effects).map_err(internal)?,
+        outbox,
+        timers,
+        data: decision.snapshot.data.clone(),
+        trace: serde_json::to_value(&decision.trace).map_err(internal)?,
+        trace_dropped: i32::try_from(decision.trace_dropped).unwrap_or(i32::MAX),
+        needs_pump: false,
+    };
+    let seq = machines::commit(conn, instance, &commit)
+        .await
+        .map_err(|err| match err {
+            daimyo_store::StoreError::StaleState => {
+                Problem::new(ProblemKind::Conflict).with_detail("the session machine moved; retry")
+            }
+            other => unavailable(other),
+        })?;
+    instance.version += 1;
+    instance.journal_seq = seq;
+    instance.state = decision.snapshot.state.clone();
+    instance.status = commit.status.clone();
+    instance.snapshot = commit.snapshot.clone();
+    out.decisions += 1;
+
+    let mut extra = Outbox { seq };
+    // A member session's state change reaches its swarm's machine (#11).
+    if let (Host::Session(row), Some((from, to))) = (&*host_row, &decision.transition)
+        && let (Some(swarm), Some(alias)) = (&row.swarm_id, &row.swarm_alias)
+    {
+        let effect = json!({"effect": "memberState", "swarm": swarm, "alias": alias,
+                            "sessionId": row.id, "from": from, "to": to});
+        extra.push(conn, instance, effect).await?;
+    }
+    for (ordinal, effect) in decision.effects.iter().enumerate() {
+        let key = format!("machine:{}:{seq}:{ordinal}", instance.id);
+        if !in_transaction(effect, host_row) {
+            continue;
+        }
+        match effect {
+            Effect::AcquireLease {
+                name,
+                resource,
+                mode,
+                capacity,
+                scope,
+                release_on,
+                ttl_secs,
+            } => {
+                let ask = LeaseAsk {
+                    name,
+                    resource,
+                    mode,
+                    capacity: *capacity,
+                    scope,
+                    release_on,
+                    ttl_secs: *ttl_secs,
+                };
+                acquire_lease(conn, instance, host_row, &mut extra, ask).await?;
+            }
+            Effect::ReleaseLease { name } => {
+                release_leases(conn, instance, &mut extra, Some(name), None).await?;
+            }
+            Effect::ExitState { .. } => {
+                release_leases(conn, instance, &mut extra, None, Some("state")).await?;
+            }
+            Effect::Completed { .. } | Effect::Failed { .. } => {
+                release_leases(conn, instance, &mut extra, None, None).await?;
+            }
+            Effect::RunTurn {
+                operation,
+                input,
+                model,
+                reasoning_effort,
+                arrival,
+                capabilities,
+                context,
+            } => {
+                let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
+                    continue;
+                };
+                let operation = match operation.as_deref().map(OperationName::new) {
+                    Some(Ok(op)) => Some(op),
+                    Some(Err(err)) => {
+                        turn_refused(conn, instance, &key, &err.to_string()).await?;
+                        continue;
+                    }
+                    None => None,
+                };
+                let withheld = withheld_grants(conn, instance).await?;
+                let turn = run_turn(
+                    deps,
+                    conn,
+                    principal,
+                    row,
+                    input,
+                    *arrival,
+                    &key,
+                    operation.as_ref(),
+                    model.as_deref(),
+                    reasoning_effort.as_deref(),
+                    capabilities,
+                    withheld,
+                    *context,
+                )
+                .await;
+                settle_turn(conn, instance, row, &key, turn, out).await?;
+            }
+            Effect::Steer { input } | Effect::Interrupt { input } => {
+                let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
+                    continue;
+                };
+                let arrival = if matches!(effect, Effect::Steer { .. }) {
+                    Arrival::Steer
+                } else {
+                    Arrival::Interrupt
+                };
+                let def: MachineDef =
+                    serde_json::from_value(instance.def.clone()).map_err(internal)?;
+                let host = HostContext {
+                    now: Utc::now(),
+                    ceiling: serde_json::from_value(instance.ceiling.clone()).map_err(internal)?,
+                };
+                let caps = def
+                    .states
+                    .get(&decision.snapshot.state)
+                    .and_then(|state| {
+                        daimyo_machine::eval::state_capabilities(&def, state, &host).ok()
+                    })
+                    .unwrap_or_default();
+                let withheld = withheld_grants(conn, instance).await?;
+                let turn = run_turn(
+                    deps,
+                    conn,
+                    principal,
+                    row,
+                    input,
+                    arrival,
+                    &key,
+                    None,
+                    None,
+                    None,
+                    &caps,
+                    withheld,
+                    ContextPolicy::Carry,
+                )
+                .await;
+                settle_turn(conn, instance, row, &key, turn, out).await?;
+            }
+            Effect::Signal {
+                to,
+                name,
+                input,
+                hop,
+            } => {
+                signal(
+                    conn, instance, host_row, &mut extra, to, name, input, *hop, &key,
+                )
+                .await?;
+            }
+            Effect::Emit { name, input } => {
+                emit(conn, instance, name, input).await?;
+            }
+            Effect::StoreWrite {
+                store,
+                collection,
+                key: record,
+                value,
+                op,
+                fence,
+            } => {
+                let Some(deps) = deps else { continue };
+                store_write(
+                    deps,
+                    conn,
+                    instance,
+                    store,
+                    collection,
+                    record,
+                    value,
+                    op,
+                    fence.as_deref(),
+                    &key,
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}

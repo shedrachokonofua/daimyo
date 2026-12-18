@@ -39,7 +39,7 @@ use super::{
     authorize_swarm, lock_swarm, unavailable,
 };
 use crate::EngineDeps;
-use crate::session::machine_host::{self, MachineView};
+use crate::machine_host::{self, MachineView};
 
 /// `host_kind` of a swarm machine.
 pub const HOST: &str = "swarm";

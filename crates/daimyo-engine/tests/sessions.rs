@@ -13558,7 +13558,7 @@ fn start_with_machines(
     let (engine, shutdown) = start(deps.clone());
     let token = shutdown.clone();
     let host = tokio::spawn(async move {
-        daimyo_engine::session::machine_host::run(deps, token).await;
+        daimyo_engine::machine_host::run(deps, token).await;
     });
     (vec![engine, host], shutdown)
 }
@@ -13568,8 +13568,8 @@ async fn until_machine(
     harness: &Harness,
     id: &SessionId,
     what: &str,
-    pred: impl Fn(&daimyo_engine::session::machine_host::MachineView) -> bool,
-) -> daimyo_engine::session::machine_host::MachineView {
+    pred: impl Fn(&daimyo_engine::machine_host::MachineView) -> bool,
+) -> daimyo_engine::machine_host::MachineView {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut last = None;
     while tokio::time::Instant::now() < deadline {
@@ -13663,7 +13663,7 @@ async fn a_machine_session_runs_turns_by_state_and_holds_messages_it_defers() {
         .explain_machine(
             &principal,
             &created.id,
-            Some(&daimyo_engine::session::machine_host::DeliverItem {
+            Some(&daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("stop".into()),
                 input: json!({}),
@@ -13683,7 +13683,7 @@ async fn a_machine_session_runs_turns_by_state_and_holds_messages_it_defers() {
         .deliver(
             &principal,
             &created.id,
-            &daimyo_engine::session::machine_host::DeliverItem {
+            &daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("resume".into()),
                 input: json!({"n": 2}),
@@ -13706,7 +13706,7 @@ async fn a_machine_session_runs_turns_by_state_and_holds_messages_it_defers() {
         .deliver(
             &principal,
             &created.id,
-            &daimyo_engine::session::machine_host::DeliverItem {
+            &daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("resume".into()),
                 input: json!({"n": 2}),
@@ -13867,7 +13867,7 @@ async fn machine_to_machine_signals_carry_machine_provenance() {
         .deliver(
             &principal,
             &b.id,
-            &daimyo_engine::session::machine_host::DeliverItem {
+            &daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("ping".into()),
                 input: json!({}),
@@ -13881,7 +13881,7 @@ async fn machine_to_machine_signals_carry_machine_provenance() {
         .deliver(
             &principal,
             &a.id,
-            &daimyo_engine::session::machine_host::DeliverItem {
+            &daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("poke".into()),
                 input: json!({"peer": format!("session:{}", b.id)}),
@@ -14032,7 +14032,7 @@ async fn a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held() {
         .deliver(
             &principal,
             &created.id,
-            &daimyo_engine::session::machine_host::DeliverItem {
+            &daimyo_engine::machine_host::DeliverItem {
                 kind: "signal".into(),
                 name: Some("deploy".into()),
                 input: json!({}),

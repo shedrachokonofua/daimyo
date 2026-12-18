@@ -2202,7 +2202,7 @@ async fn close_swarm_in(
         to_release.push((sid, ended));
     }
 
-    crate::session::machine_host::close_host(conn, machine::HOST, id.as_str()).await?;
+    crate::machine_host::close_host(conn, machine::HOST, id.as_str()).await?;
     daimyo_store::swarm_sandboxes::detach_all(conn, id.as_str())
         .await
         .map_err(unavailable)?;
@@ -2887,13 +2887,13 @@ async fn insert_member_in_tx(
     // A member whose agent declares a session machine runs it (#11): its
     // state transitions reach the swarm as member events.
     if let Some(def) = sessions_spec.machine.as_ref() {
-        crate::session::machine_host::attach(
+        crate::machine_host::attach(
             deps,
             conn,
             principal,
             &row,
             def,
-            crate::session::machine_host::ceiling(
+            crate::machine_host::ceiling(
                 compiled.operations.iter().map(|op| op.name.to_string()),
                 compiled.grants.iter().map(|g| g.name.clone()),
             ),

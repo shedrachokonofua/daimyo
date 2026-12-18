@@ -402,7 +402,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         spawn_supervised(&mut tasks, "machine host", &shutdown, move |shutdown| {
             let deps = machine_deps.clone();
             async move {
-                daimyo_engine::session::machine_host::run(deps, shutdown).await;
+                daimyo_engine::machine_host::run(deps, shutdown).await;
                 Ok(())
             }
         });

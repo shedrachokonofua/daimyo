@@ -1,0 +1,251 @@
+//! The reconcile loop: due timers, stranded inboxes and outboxed
+//! effects (alarms, timeouts, retries).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use daimyo_store::machines::{self};
+use daimyo_types::crd::AgentTrust;
+use daimyo_types::machine::{AuthorKind, EventKind};
+use daimyo_types::problem::Problem;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use crate::EngineDeps;
+use crate::session::unavailable;
+
+use super::*;
+
+/// One pass of the background loop: missed turn ends, due timers, flagged
+/// instances and outboxed effects. Returns whether it did anything.
+pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    let mut worked = false;
+    // Missed completion hooks.
+    let ended = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        machines::ended_turns(&mut conn, 64)
+            .await
+            .map_err(unavailable)?
+    };
+    for (instance, _org, task, state, result) in ended {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        turn_ended(deps, &mut tx, &instance, &task, &state, result).await?;
+        tx.commit().await.map_err(unavailable)?;
+        worked = true;
+    }
+    // Due alarms and state timeouts.
+    {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let due = machines::take_due_timers(&mut tx, Utc::now(), 64)
+            .await
+            .map_err(unavailable)?;
+        for timer in &due {
+            let Some(instance) = machines::get(&mut tx, &timer.instance_id)
+                .await
+                .map_err(unavailable)?
+            else {
+                continue;
+            };
+            let (kind, name) = if timer.kind == "timeout" {
+                (EventKind::Timeout, None)
+            } else {
+                (EventKind::Alarm, Some(timer.name.clone()))
+            };
+            deliver(
+                &mut tx,
+                &instance,
+                kind,
+                name,
+                timer.payload.clone(),
+                AuthorKind::Engine,
+                AgentTrust::Private,
+                None,
+                0,
+                Some(format!(
+                    "timer:{}:{}",
+                    timer.name,
+                    timer.due_at.timestamp_micros()
+                )),
+            )
+            .await?;
+        }
+        worked |= !due.is_empty();
+        tx.commit().await.map_err(unavailable)?;
+    }
+    // Flagged instances, each in its own transaction.
+    let flagged = {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let ids = machines::needing_pump(&mut tx, 32)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        ids
+    };
+    for id in flagged {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        match pump(deps, &mut tx, &id).await {
+            Ok(_) => tx.commit().await.map_err(unavailable)?,
+            Err(problem) => {
+                drop(tx);
+                warn!(instance = %id, ?problem, "machine pump failed");
+            }
+        }
+        worked = true;
+    }
+    // Lease auto-heartbeat for live holders; expiry for the rest (#16).
+    {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let expired = daimyo_store::leases::heartbeat_and_expire(&mut tx, Utc::now())
+            .await
+            .map_err(unavailable)?;
+        for lease in &expired {
+            if let Some(holder) = machines::get(&mut tx, &lease.holder_instance)
+                .await
+                .map_err(unavailable)?
+            {
+                deliver(
+                    &mut tx,
+                    &holder,
+                    EventKind::Lease,
+                    Some("expired".to_owned()),
+                    lease_item(lease, "expired"),
+                    AuthorKind::Engine,
+                    AgentTrust::Private,
+                    None,
+                    0,
+                    Some(format!("lease-expired:{}", lease.id)),
+                )
+                .await?;
+            }
+            let grants = daimyo_store::leases::promote(
+                &mut tx,
+                &lease.org_id,
+                &lease.scope_kind,
+                &lease.scope_id,
+            )
+            .await
+            .map_err(unavailable)?;
+            for grant in &grants {
+                if let Some(holder) = machines::get(&mut tx, &grant.holder_instance)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    deliver(
+                        &mut tx,
+                        &holder,
+                        EventKind::Lease,
+                        Some("granted".to_owned()),
+                        lease_item(grant, "granted"),
+                        AuthorKind::Engine,
+                        AgentTrust::Private,
+                        None,
+                        0,
+                        Some(format!(
+                            "lease:{}:{}",
+                            grant.id,
+                            grant.fencing_token.unwrap_or(0)
+                        )),
+                    )
+                    .await?;
+                }
+            }
+        }
+        worked |= !expired.is_empty();
+        tx.commit().await.map_err(unavailable)?;
+    }
+    // Swarm role pools and deadlock detection (#15, #20).
+    worked |= crate::swarm::machine::reconcile(deps).await?;
+    // Outboxed effects.
+    {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let effects = machines::claim_effects(&mut tx, None, 64)
+            .await
+            .map_err(unavailable)?;
+        for effect in &effects {
+            let outcome = apply_outboxed(deps, &mut tx, effect).await;
+            machines::finish_effect(&mut tx, effect.id, outcome, EFFECT_ATTEMPTS)
+                .await
+                .map_err(unavailable)?;
+        }
+        worked |= !effects.is_empty();
+        tx.commit().await.map_err(unavailable)?;
+    }
+    Ok(worked)
+}
+
+pub(super) async fn apply_outboxed(
+    deps: &Arc<EngineDeps>,
+    conn: &mut PgConnection,
+    effect: &machines::EffectRow,
+) -> Result<Value, String> {
+    let instance = machines::get(conn, &effect.instance_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("machine instance is gone")?;
+    let body = &effect.effect;
+    let kind = body.get("effect").and_then(Value::as_str).unwrap_or("?");
+    match kind {
+        // A delivery to another instance, deferred out of the decision's
+        // transaction; the dedupe key keeps a retry from repeating it.
+        "deliver" => {
+            let target = body["instance"]
+                .as_str()
+                .ok_or("deliver without instance")?;
+            let Some(target) = machines::get(conn, target)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(json!({"skipped": "target is gone"}));
+            };
+            let receipt = deliver(
+                conn,
+                &target,
+                EventKind::parse(body["kind"].as_str().unwrap_or("signal"))
+                    .ok_or("unknown item kind")?,
+                body["name"].as_str().map(str::to_owned),
+                body["payload"].clone(),
+                body["author"]
+                    .as_str()
+                    .and_then(AuthorKind::parse)
+                    .unwrap_or(AuthorKind::Engine),
+                AgentTrust::Private,
+                body["sender"].as_str().map(str::to_owned),
+                u32::try_from(body["hop"].as_u64().unwrap_or(0)).unwrap_or(0),
+                body["dedupe"].as_str().map(str::to_owned),
+            )
+            .await
+            .map_err(|p| format!("{p:?}"))?;
+            Ok(json!({"item": receipt.id, "duplicate": receipt.duplicate}))
+        }
+        "runTurn" | "steer" | "interrupt" => {
+            Err(format!("{kind}: a {} has no turns", instance.host_kind))
+        }
+        _ => crate::swarm::machine::apply_effect(deps, conn, &instance, effect).await,
+    }
+}
+
+/// Runs [`tick`] until `shutdown`, backing off while idle.
+pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
+    let mut idle = Duration::from_millis(250);
+    loop {
+        let worked = match tick(&deps).await {
+            Ok(worked) => worked,
+            Err(problem) => {
+                warn!(?problem, "machine loop tick failed");
+                false
+            }
+        };
+        idle = if worked {
+            Duration::from_millis(50)
+        } else {
+            (idle * 2).min(Duration::from_secs(2))
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(idle) => {}
+        }
+    }
+}

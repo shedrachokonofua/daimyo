@@ -21,6 +21,7 @@ pub mod file_sets;
 pub mod files;
 pub(crate) mod journal;
 mod machine;
+pub mod machine_host;
 pub mod memory;
 pub mod memory_dream;
 pub mod memory_index;

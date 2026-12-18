@@ -1904,7 +1904,7 @@ pub async fn post_inbox(
     let Some(key) = idempotency_key(&headers) else {
         return crate::problem_response(missing_key());
     };
-    let item = daimyo_engine::session::machine_host::DeliverItem {
+    let item = daimyo_engine::machine_host::DeliverItem {
         kind: body.kind.unwrap_or_else(|| "message".to_owned()),
         name: body.name,
         input: body.input,
@@ -1962,7 +1962,7 @@ pub async fn explain_machine(
     };
     let probe = body
         .kind
-        .map(|kind| daimyo_engine::session::machine_host::DeliverItem {
+        .map(|kind| daimyo_engine::machine_host::DeliverItem {
             kind,
             name: body.name,
             input: body.input,

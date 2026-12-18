@@ -1496,7 +1496,7 @@ pub async fn post_swarm_inbox(
             Problem::new(ProblemKind::InvalidInput).with_detail("Idempotency-Key is required"),
         );
     };
-    let item = daimyo_engine::session::machine_host::DeliverItem {
+    let item = daimyo_engine::machine_host::DeliverItem {
         kind: body.kind.unwrap_or_else(|| "signal".to_owned()),
         name: body.name,
         input: body.input,
