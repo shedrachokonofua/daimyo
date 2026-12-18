@@ -15,7 +15,7 @@
 //! board-by-role dispatch, `scaleOn: board` growth to `max`, and idle
 //! retirement past `min`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -609,32 +609,17 @@ async fn reconcile_pools(
     Ok(changed)
 }
 
-/// The cycles of a wait-for graph, each as its sorted member list.
+/// The cycles of a wait-for graph, each as its sorted member list (the
+/// kernel decides, `INV-LEASE-7`).
 pub fn cycles(edges: &[(String, String)]) -> Vec<Vec<String>> {
-    let mut graph: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (from, to) in edges {
-        graph.entry(from.as_str()).or_default().push(to.as_str());
-    }
-    let mut found: BTreeSet<Vec<String>> = BTreeSet::new();
-    for start in graph.keys() {
-        // Depth-first from each node, bounded by the node count.
-        let mut stack: Vec<(&str, Vec<&str>)> = vec![(start, vec![start])];
-        while let Some((node, path)) = stack.pop() {
-            for next in graph.get(node).into_iter().flatten() {
-                if next == start {
-                    let mut cycle: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
-                    cycle.sort();
-                    cycle.dedup();
-                    found.insert(cycle);
-                } else if !path.contains(next) && path.len() < graph.len() {
-                    let mut longer = path.clone();
-                    longer.push(next);
-                    stack.push((next, longer));
-                }
-            }
-        }
-    }
-    found.into_iter().collect()
+    let refs: Vec<(&str, &str)> = edges
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    daimyo_kernel::lease::cycles(&refs)
+        .into_iter()
+        .map(|c| c.into_iter().map(str::to_owned).collect())
+        .collect()
 }
 
 /// Finds circular waits among lease holders and tells every machine in a

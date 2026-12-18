@@ -12,6 +12,7 @@ use sqlx::Row;
 use sqlx::postgres::{PgConnection, PgRow};
 
 use crate::error::Result;
+use daimyo_kernel::lease::{Claim, Mode};
 
 /// One lease or waiter.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -108,45 +109,37 @@ pub struct Request {
 
 /// Whether two resource keys conflict (equal, or one a `/`-prefix of the other).
 pub fn conflicts(a: &str, b: &str) -> bool {
-    a == b
-        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
-        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+    daimyo_kernel::lease::conflicts(a, b)
+}
+
+/// The kernel's view of a lease row (`None` for an unknown mode).
+fn claim<'a>(mode: &str, resource: &'a str, capacity: Option<i32>) -> Option<Claim<'a>> {
+    Some(Claim {
+        mode: Mode::parse(mode)?,
+        resource,
+        capacity,
+    })
 }
 
 /// Whether `want` can be granted beside `held` (all held in its scope).
+/// An unknown mode, requested or held, is never granted beside.
 pub fn grantable(
     want_mode: &str,
     want_resource: &str,
     want_capacity: Option<i32>,
     held: &[LeaseRow],
 ) -> bool {
-    let conflicting: Vec<&LeaseRow> = held
+    let Some(want) = claim(want_mode, want_resource, want_capacity) else {
+        return false;
+    };
+    let Some(held) = held
         .iter()
-        .filter(|h| conflicts(&h.resource, want_resource))
-        .collect();
-    match want_mode {
-        "exclusive" => conflicting.is_empty(),
-        "shared" => conflicting.iter().all(|h| h.mode == "shared"),
-        "capacity" => {
-            if !conflicting
-                .iter()
-                .all(|h| h.mode == "capacity" && h.resource == want_resource)
-            {
-                return false;
-            }
-            // The tightest cap anyone declared holds: a later caller asking
-            // for more slots cannot widen a pool a holder sized smaller.
-            let cap = conflicting
-                .iter()
-                .filter_map(|h| h.capacity)
-                .chain(std::iter::once(want_capacity.unwrap_or(1)))
-                .map(|c| c.max(1))
-                .min()
-                .unwrap_or(1);
-            i32::try_from(conflicting.len()).unwrap_or(i32::MAX) < cap
-        }
-        _ => false,
-    }
+        .map(|h| claim(&h.mode, &h.resource, h.capacity))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    daimyo_kernel::lease::grantable(&want, &held)
 }
 
 /// Serializes every change to one scope's leases (acquire, promote,
@@ -255,7 +248,7 @@ pub async fn promote(
     id: &str,
 ) -> Result<Vec<LeaseRow>> {
     lock_scope(conn, org, kind, id).await?;
-    let mut held = held_in(conn, org, kind, id).await?;
+    let held = held_in(conn, org, kind, id).await?;
     let waiting: Vec<LeaseRow> = sqlx::query(concat!(
         "SELECT ",
         lease_columns!(),
@@ -270,17 +263,23 @@ pub async fn promote(
     .into_iter()
     .map(lease)
     .collect::<Result<_>>()?;
+    // The kernel picks the waiters (FIFO, no overtaking). The CHECK
+    // constraint admits only known modes; any other row is left out.
+    let held_claims: Vec<Claim<'_>> = held
+        .iter()
+        .filter_map(|h| claim(&h.mode, &h.resource, h.capacity))
+        .collect();
+    let (ids, waiting_claims): (Vec<&str>, Vec<Claim<'_>>) = waiting
+        .iter()
+        .filter_map(|w| Some((w.id.as_str(), claim(&w.mode, &w.resource, w.capacity)?)))
+        .unzip();
+    let chosen: Vec<String> = daimyo_kernel::lease::promotion(&held_claims, &waiting_claims)
+        .into_iter()
+        .map(|i| ids[i].to_owned())
+        .collect();
     let mut granted = Vec::new();
-    let mut blocked: Vec<&LeaseRow> = Vec::new();
-    for w in &waiting {
-        let behind = blocked.iter().any(|b| conflicts(&b.resource, &w.resource));
-        if !behind && grantable(&w.mode, &w.resource, w.capacity, &held) {
-            let row = grant(conn, &w.id).await?;
-            held.push(row.clone());
-            granted.push(row);
-        } else {
-            blocked.push(w);
-        }
+    for id in chosen {
+        granted.push(grant(conn, &id).await?);
     }
     Ok(granted)
 }

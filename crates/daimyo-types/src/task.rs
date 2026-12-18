@@ -58,16 +58,47 @@ impl TaskState {
 
     /// Whether no further transition is legal from this state (§8.1).
     pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            TaskState::Succeeded
-                | TaskState::NeedsReview
-                | TaskState::Failed
-                | TaskState::Canceled
-                | TaskState::TimedOut
-                | TaskState::Lost
-                | TaskState::Rejected
-        )
+        daimyo_kernel::task::State::from(self).is_terminal()
+    }
+}
+
+impl From<TaskState> for daimyo_kernel::task::State {
+    fn from(s: TaskState) -> Self {
+        use daimyo_kernel::task::State as K;
+        match s {
+            TaskState::Pending => K::Pending,
+            TaskState::Admitted => K::Admitted,
+            TaskState::Starting => K::Starting,
+            TaskState::Running => K::Running,
+            TaskState::Canceling => K::Canceling,
+            TaskState::Succeeded => K::Succeeded,
+            TaskState::NeedsReview => K::NeedsReview,
+            TaskState::Failed => K::Failed,
+            TaskState::Canceled => K::Canceled,
+            TaskState::TimedOut => K::TimedOut,
+            TaskState::Lost => K::Lost,
+            TaskState::Rejected => K::Rejected,
+        }
+    }
+}
+
+impl From<daimyo_kernel::task::State> for TaskState {
+    fn from(s: daimyo_kernel::task::State) -> Self {
+        use daimyo_kernel::task::State as K;
+        match s {
+            K::Pending => TaskState::Pending,
+            K::Admitted => TaskState::Admitted,
+            K::Starting => TaskState::Starting,
+            K::Running => TaskState::Running,
+            K::Canceling => TaskState::Canceling,
+            K::Succeeded => TaskState::Succeeded,
+            K::NeedsReview => TaskState::NeedsReview,
+            K::Failed => TaskState::Failed,
+            K::Canceled => TaskState::Canceled,
+            K::TimedOut => TaskState::TimedOut,
+            K::Lost => TaskState::Lost,
+            K::Rejected => TaskState::Rejected,
+        }
     }
 }
 

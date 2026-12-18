@@ -1618,6 +1618,7 @@ dependencies = [
  "daimyo-config",
  "daimyo-events",
  "daimyo-identity",
+ "daimyo-kernel",
  "daimyo-launcher",
  "daimyo-machine",
  "daimyo-sandbox",
@@ -1721,6 +1722,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimyo-kernel"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "daimyo-launcher"
 version = "0.1.0"
 dependencies = [
@@ -1754,6 +1762,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "daimyo-expr",
+ "daimyo-kernel",
  "daimyo-types",
  "jsonschema",
  "proptest",
@@ -1931,6 +1940,7 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "chrono",
+ "daimyo-kernel",
  "daimyo-types",
  "futures",
  "hex",
@@ -1977,6 +1987,7 @@ name = "daimyo-types"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "daimyo-kernel",
  "hex",
  "insta",
  "k8s-openapi",

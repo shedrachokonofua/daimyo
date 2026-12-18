@@ -1,0 +1,15 @@
+[package]
+name = "daimyo-kernel"
+description = "The pure security and scheduling decisions of the Daimyo runtime: capability narrowing, leases, budgets, settlement machines and edge selection. Zero runtime dependencies, written to be checked by Verus."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Deliberately empty: the kernel is std-only so it can be proved (Verus) and
+# reused by every crate without pulling a runtime. See docs/invariants.md.
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true

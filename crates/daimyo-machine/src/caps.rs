@@ -6,45 +6,25 @@
 //! cover a prefix (`gitlab.*`); a narrower prefix or exact name under a
 //! ceiling prefix is a subset.
 
+use daimyo_kernel::caps as kernel;
 use daimyo_types::machine::Capabilities;
 
 /// Whether `name` is covered by `pattern` (exact, or a `*` prefix).
-pub fn covers(pattern: &str, name: &str) -> bool {
-    match pattern.strip_suffix('*') {
-        Some(prefix) => name.starts_with(prefix),
-        None => pattern == name,
-    }
-}
+pub use daimyo_kernel::caps::covers;
 
-/// Whether every entry of `child` is covered by some entry of `parent`.
-fn subset(parent: &[String], child: &[String]) -> Result<(), String> {
-    for entry in child {
-        // A child prefix is covered only by a parent prefix at least as wide.
-        let ok = parent.iter().any(|p| match entry.strip_suffix('*') {
-            Some(prefix) => p.strip_suffix('*').is_some_and(|pp| prefix.starts_with(pp)),
-            None => covers(p, entry),
-        });
-        if !ok {
-            return Err(entry.clone());
-        }
-    }
-    Ok(())
-}
-
+/// One dimension narrowed by the kernel, its refusal named for the caller.
 fn narrow_list(
     dimension: &str,
     parent: &Option<Vec<String>>,
     child: &Option<Vec<String>>,
 ) -> Result<Option<Vec<String>>, String> {
-    match (parent, child) {
-        (_, None) => Ok(parent.clone()),
-        (None, Some(c)) => Ok(Some(c.clone())),
-        (Some(p), Some(c)) => {
-            subset(p, c).map_err(|entry| {
-                format!("{dimension} `{entry}` is not within the enclosing capabilities")
-            })?;
-            Ok(Some(c.clone()))
-        }
+    let (p, c) = (parent.as_deref(), child.as_deref());
+    match kernel::narrow_list(p, c) {
+        Ok(kept) => Ok(kept.map(<[String]>::to_vec)),
+        Err(i) => Err(format!(
+            "{dimension} `{}` is not within the enclosing capabilities",
+            child.as_deref().unwrap_or_default()[i]
+        )),
     }
 }
 
@@ -95,8 +75,7 @@ pub fn narrow(parent: &Capabilities, child: &Capabilities) -> Result<Capabilitie
 
 /// Whether `caps` allow `entry` in a dimension (`None` allows everything).
 pub fn allows(list: &Option<Vec<String>>, entry: &str) -> bool {
-    list.as_ref()
-        .is_none_or(|list| list.iter().any(|p| covers(p, entry)))
+    kernel::allows(list.as_deref(), entry)
 }
 
 /// Whether moving from `from` to `to` only narrows: what a host must hold
@@ -112,7 +91,7 @@ pub fn is_narrowing(from: &Capabilities, to: &Capabilities) -> bool {
             (&from.db_profiles, &to.db_profiles),
         ]
         .iter()
-        .all(|(f, t)| f.is_none() || t.is_some())
+        .all(|(f, t)| kernel::is_narrowing_list(f.as_deref(), t.as_deref()))
 }
 
 /// Every action a definition can take: state entries and handler actions.

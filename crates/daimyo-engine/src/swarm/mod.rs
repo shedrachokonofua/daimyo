@@ -1778,35 +1778,39 @@ impl Swarms {
         let now = Utc::now();
         let lease_active = existing.status == SwarmItemStatus::InProgress
             && existing.lease_expires_at.is_some_and(|exp| exp > now);
-        if lease_active && !is_owner && existing.assignee.as_deref() != Some(actor.as_str()) {
-            let holder = existing.assignee.as_deref().unwrap_or("another member");
-            let exp = existing.lease_expires_at.expect("checked active");
-            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
-                "swarm item {item_id} is leased by {holder:?} until {}",
-                exp.to_rfc3339()
-            )));
-        }
-
         let next_status = req.status.unwrap_or(existing.status);
-        if next_status == SwarmItemStatus::CancelRequested {
-            return Err(invalid("cancel_requested is reserved for board.cancel"));
-        }
-        if existing.status == SwarmItemStatus::CancelRequested
-            && (!matches!(
-                next_status,
-                SwarmItemStatus::Done | SwarmItemStatus::Canceled
-            ) || req.assignee.is_some()
-                || (!is_owner && existing.assignee.as_deref() != Some(actor.as_str())))
-        {
-            return Err(Problem::new(ProblemKind::Conflict).with_detail(
-                "pending cancellation requires done or canceled from the assignee or owner",
-            ));
-        }
-        if existing.status.is_terminal() && (next_status != existing.status || req.result.is_some())
-        {
-            return Err(
-                Problem::new(ProblemKind::Conflict).with_detail("board completion is immutable")
-            );
+        // The kernel decides which updates a caller may make (INV-BOARD-1, 2).
+        let update = daimyo_kernel::board::Update {
+            from: existing.status.into(),
+            to: next_status.into(),
+            lease_active,
+            by_owner: is_owner,
+            by_assignee: existing.assignee.as_deref() == Some(actor.as_str()),
+            reassigns: req.assignee.is_some(),
+            sets_result: req.result.is_some(),
+        };
+        match daimyo_kernel::board::update(&update) {
+            Ok(()) => {}
+            Err(daimyo_kernel::board::Refusal::Leased) => {
+                let holder = existing.assignee.as_deref().unwrap_or("another member");
+                let exp = existing.lease_expires_at.expect("checked active");
+                return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                    "swarm item {item_id} is leased by {holder:?} until {}",
+                    exp.to_rfc3339()
+                )));
+            }
+            Err(daimyo_kernel::board::Refusal::Reserved) => {
+                return Err(invalid("cancel_requested is reserved for board.cancel"));
+            }
+            Err(daimyo_kernel::board::Refusal::PendingCancel) => {
+                return Err(Problem::new(ProblemKind::Conflict).with_detail(
+                    "pending cancellation requires done or canceled from the assignee or owner",
+                ));
+            }
+            Err(daimyo_kernel::board::Refusal::Settled) => {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail("board completion is immutable"));
+            }
         }
         if next_status == SwarmItemStatus::Done
             && let Some(schema) = &existing.result_schema
@@ -3190,7 +3194,13 @@ pub(crate) async fn swarm_settled_spend_usd(
             .map_err(|e| e.to_string())?
     {
         return Ok(daimyo_types::budget::microusd_to_usd_f64(
-            b.settled_microusd.max(b.provider_spend_microusd).max(0),
+            daimyo_kernel::budget::report(
+                b.limit_microusd,
+                b.settled_microusd,
+                b.provider_spend_microusd,
+            )
+            .reported
+            .max(0),
         ));
     }
     Ok(row.settled_spend_usd)

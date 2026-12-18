@@ -119,7 +119,7 @@ pub async fn close(c: &mut PgConnection, run: &str) -> Result<()> {
 /// Retry only recoverable stops, with one attempt consumed per settlement.
 async fn settle(c: &mut PgConnection, ids: Vec<String>, reason: &str) -> Result<()> {
     for id in ids {
-        let retry = matches!(reason, "lease_expired" | "abandoned" | "max_turns");
+        let retry = daimyo_kernel::board::retryable(reason);
         if retry && sqlx::query("UPDATE board_items SET status='open',attempts=attempts+1,lease_expires_at=NULL,version=version+1 WHERE id=$1 AND attempts+1<max_attempts AND completion IS NULL")
  .bind(&id).execute(&mut *c).await?.rows_affected()>0{
  wake(c,&id).await?;

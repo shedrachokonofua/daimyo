@@ -6,27 +6,19 @@
 
 use daimyo_expr::{Expr, Scope};
 
-/// The index of the first edge whose guard passes (an absent guard passes).
+/// The index of the first edge whose CEL guard passes (an absent guard
+/// passes). The kernel decides; this compiles and evaluates the guards.
 pub fn first_passing<'a>(
     guards: impl IntoIterator<Item = Option<&'a str>>,
     scope: &Scope,
     role: &str,
 ) -> Result<Option<usize>, String> {
-    for (i, guard) in guards.into_iter().enumerate() {
-        match guard {
-            None => return Ok(Some(i)),
-            Some(expr) => {
-                if Expr::compile(expr)
-                    .map_err(|e| e.to_string())?
-                    .eval_bool(scope, role)
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(Some(i));
-                }
-            }
-        }
-    }
-    Ok(None)
+    daimyo_kernel::edges::first_passing(guards, |expr| {
+        Expr::compile(expr)
+            .map_err(|e| e.to_string())?
+            .eval_bool(scope, role)
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// Where a transition to `to` lands under the budget: `(target, diverted)`.
@@ -40,13 +32,15 @@ pub fn budgeted<'a>(
     max_transitions: u32,
     on_limit: Option<&'a str>,
 ) -> Result<(&'a str, Option<&'a str>), String> {
-    if to_is_terminal || transitions < u64::from(max_transitions) {
-        return Ok((to, None));
-    }
-    match on_limit {
-        Some(limit) if limit != current => Ok((limit, Some(to))),
-        _ => Err("max_transitions".into()),
-    }
+    daimyo_kernel::edges::budgeted(
+        current,
+        to,
+        to_is_terminal,
+        transitions,
+        max_transitions,
+        on_limit,
+    )
+    .map_err(|_| "max_transitions".into())
 }
 
 #[cfg(test)]

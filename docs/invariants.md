@@ -7,10 +7,10 @@ column per verification layer:
 | Layer | What it checks | Where |
 |---|---|---|
 | **K** — kernel + proptest | the pure decision, for all inputs proptest generates | `crates/daimyo-kernel` (`cargo test -p daimyo-kernel`) |
-| **T** — TLA+ | the protocol: interleavings, crashes, retries, within bounds | `verification/tla/*.tla`, checked by EveryState |
+| **T** — Stateright | the protocol: interleavings, crashes, retries, within bounds, with every decision made by the kernel functions production calls | `crates/daimyo-models` (`cargo test -p daimyo-models`) |
 | **P** — Postgres | the real SQL under real concurrency on PostgreSQL 17 | `crates/*/tests`, `DAIMYO_TEST_DATABASE_URL` |
 | **P19** — PG-19 | the same against `aether-postgres:19.0` (pg_cedar, pg_lattice, pg_loro) | `deploy/dev/pg19-live.sh` |
-| **V** — Verus | a machine-checked proof of the pure decision | `verification/verus` (isolated job) |
+| **V** — Verus / Kani | a machine-checked proof (Verus) or bounded model check (Kani) of the pure decision | `verification/` (isolated jobs) |
 | **CI** | the job that runs the evidence | `.gitlab-ci.yml` |
 
 `planned (Pn)` marks evidence the verification track (roadmap, *Layered
@@ -30,75 +30,75 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-INBOX-4 | S | A `turnEnded` for a turn other than the one the instance awaits never clears `turn_in_flight` (a turn end beaten by a timeout cannot end the next state's turn). | `daimyo-machine/src/eval.rs` `evaluate` |
 | INV-INBOX-5 | S | A machine-to-machine signal whose causal hop count exceeds the cap is dead-lettered, never delivered. | `eval.rs`; `machine_host/swarm.rs` `signal` |
 | INV-INBOX-6 | S+L | Every outbox effect a commit records is applied at least once and its application is idempotent (`(instance, journal_seq, ordinal)`); a crash between commit and dispatch replays it; an effect failing `EFFECT_ATTEMPTS` times is settled failed, not retried forever. | `machines.rs` `claim_effects`, `finish_effect`; `machine_host/reconcile.rs` `apply_outboxed` |
-| INV-INBOX-7 | S | Edge selection is deterministic: the first edge (in declaration order) whose guard passes is taken; an absent guard passes; a guard error is an error, never a silent skip. | `daimyo-machine/src/edges.rs` `first_passing` |
-| INV-INBOX-8 | S | Transition budget: a non-terminal transition taken with `transitions ≥ maxTransitions` lands on `onLimit` (when it differs from the current state) or fails; a terminal target is always allowed. | `edges.rs` `budgeted` |
+| INV-INBOX-7 | S | Edge selection is deterministic: the first edge (in declaration order) whose guard passes is taken; an absent guard passes; a guard error is an error, never a silent skip. | `daimyo-kernel/src/edges.rs` `first_passing` (CEL evaluation: `daimyo-machine/src/edges.rs`) |
+| INV-INBOX-8 | S | Transition budget: a non-terminal transition taken with `transitions ≥ maxTransitions` lands on `onLimit` (when it differs from the current state) or fails; a terminal target is always allowed. | `daimyo-kernel/src/edges.rs` `budgeted` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-INBOX-1 | — | planned (P3) `Inbox.tla` | planned (P4) | — | — | planned (P4) |
+| INV-INBOX-1 | — | planned (P3) `inbox` | planned (P4) | — | — | planned (P4) |
 | INV-INBOX-2 | — | planned (P3) | `swarms.rs` `swarm_messaging_hop_cap_and_owner_reset` | — | — | `test` |
 | INV-INBOX-3 | — | planned (P3) | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` (regression for the stranded item) | — | — | `test` |
 | INV-INBOX-4 | — | planned (P3) | `kernel.rs` `a_turn_end_beaten_by_a_timeout_cannot_clear_the_next_states_turn` | — | — | `test` |
 | INV-INBOX-5 | — | — | `kernel.rs` `causal_hops_are_capped_across_machine_signals` | — | — | `test` |
 | INV-INBOX-6 | — | planned (P3) | planned (P4) crash-after-commit replay | — | — | planned (P4) |
-| INV-INBOX-7 | planned (P2) | — | `edges.rs` unit tests | — | — | `test` |
-| INV-INBOX-8 | planned (P2) | — | `kernel.rs` `the_transition_budget_diverts_to_on_limit` | — | — | `test` |
+| INV-INBOX-7 | `settlement.rs` `the_first_passing_guard_wins` | — | `edges.rs` unit tests | — | — | `test` |
+| INV-INBOX-8 | `settlement.rs` `the_transition_budget_holds` | — | `kernel.rs` `the_transition_budget_diverts_to_on_limit` | — | — | `test` |
 
 ## Leases (`INV-LEASE-*`)
 
 | ID | Kind | Statement | Implementation |
 |---|---|---|---|
-| INV-LEASE-1 | S | Mutual exclusion: two held leases in one scope whose resources conflict are both `shared`, or both `capacity` on the identical resource. | `daimyo-store/src/leases.rs` `grantable`, `promote` |
-| INV-LEASE-2 | S | Capacity: the held `capacity` leases on one resource never outnumber the smallest capacity any of them declared (a later, larger request cannot widen a pool). | `leases.rs` `grantable` |
-| INV-LEASE-3 | S | Resources conflict iff equal or one is a `/`-segment prefix of the other (`repo` vs `repo/main`, never `repo/main` vs `repo/mainline`). | `leases.rs` `conflicts`, `wait_edges` |
-| INV-LEASE-4 | S | FIFO without overtaking: a waiter is never granted while an earlier waiter in its scope whose resource conflicts with it is still waiting. | `leases.rs` `promote` |
+| INV-LEASE-1 | S | Mutual exclusion: two held leases in one scope whose resources conflict are both `shared`, or both `capacity` on the identical resource. | `daimyo-kernel/src/lease.rs` `grantable`, `promotion`; applied by `daimyo-store/src/leases.rs` `acquire`, `promote` |
+| INV-LEASE-2 | S | Capacity: the held `capacity` leases on one resource never outnumber the smallest capacity any of them declared (a later, larger request cannot widen a pool). | `daimyo-kernel/src/lease.rs` `grantable` |
+| INV-LEASE-3 | S | Resources conflict iff equal or one is a `/`-segment prefix of the other (`repo` vs `repo/main`, never `repo/main` vs `repo/mainline`). | `daimyo-kernel/src/lease.rs` `conflicts`; `daimyo-store/src/leases.rs` `wait_edges` (SQL) |
+| INV-LEASE-4 | S | FIFO without overtaking: a waiter is never granted while an earlier waiter in its scope whose resource conflicts with it is still waiting. | `daimyo-kernel/src/lease.rs` `promotion` |
 | INV-LEASE-5 | S | Fencing: tokens strictly increase across grants (one database sequence); a fenced write commits only while a lease with that resource and token is `held`, so a zombie holder's write is refused. | `leases.rs` `grant`; `daimyo-engine/src/stores/mod.rs` `check_fence` |
 | INV-LEASE-6 | L | No stranded waiter: every release, expiry and acquire promotes its scope under the scope's advisory lock, so a waiter that fits is granted in the same transaction. | `leases.rs` `acquire`, `release`, `heartbeat_and_expire`, `lock_scope(s)` |
-| INV-LEASE-7 | S | Deadlock reporting: a cycle in the wait-for graph (waiting instance → holding instance over conflicting resources) is reported. | `leases.rs` `wait_edges`; `daimyo-engine/src/swarm/machine.rs` (deadlock report) |
+| INV-LEASE-7 | S | Deadlock reporting: a cycle in the wait-for graph (waiting instance → holding instance over conflicting resources) is reported. | `daimyo-kernel/src/lease.rs` `cycles`; `leases.rs` `wait_edges`; `daimyo-engine/src/swarm/machine.rs` `detect_deadlocks` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-LEASE-1 | planned (P2) | planned (P3) `Leases.tla` | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | `swarms.rs` (live) | planned (P5) | `test` |
-| INV-LEASE-2 | planned (P2) | planned (P3) | `leases.rs` `a_larger_capacity_request_cannot_widen_a_smaller_pool` | — | planned (P5) | `test` |
-| INV-LEASE-3 | planned (P2) | planned (P3) | `leases.rs` `prefixes_conflict_on_segment_boundaries_only` | — | planned (P5) | `test` |
-| INV-LEASE-4 | planned (P2) | planned (P3) | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
+| INV-LEASE-1 | `lease.rs` `grants_keep_exclusion_and_capacity`, `promotion_is_fifo_and_consistent` | planned (P3) `leases` | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | `swarms.rs` (live) | planned (P5) | `test` |
+| INV-LEASE-2 | `lease.rs` `capacity_is_the_smallest_declared` | planned (P3) | `leases.rs` `a_larger_capacity_request_cannot_widen_a_smaller_pool` | — | planned (P5) | `test` |
+| INV-LEASE-3 | `lease.rs` `conflicts_on_segment_prefixes_only` | planned (P3) | `leases.rs` `prefixes_conflict_on_segment_boundaries_only` | — | planned (P5) | `test` |
+| INV-LEASE-4 | `lease.rs` `promotion_is_fifo_and_consistent` | planned (P3) | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
 | INV-LEASE-5 | — | planned (P3) | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | `swarms.rs` (live) | — | `test` |
-| INV-LEASE-6 | — | planned (P3) | `swarms.rs` `concurrent_lease_release_and_acquire_never_strand_a_waiter` | — | — | `test` |
-| INV-LEASE-7 | planned (P2) | planned (P3) | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
+| INV-LEASE-6 | `lease.rs` `promotion_strands_no_waiter_that_fits` (decision side) | planned (P3) | `swarms.rs` `concurrent_lease_release_and_acquire_never_strand_a_waiter` | — | — | `test` |
+| INV-LEASE-7 | `lease.rs` `cycles_are_real`, `a_closed_walk_is_reported` | planned (P3) | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
 
 ## Board and task settlement (`INV-BOARD-*`)
 
 | ID | Kind | Statement | Implementation |
 |---|---|---|---|
-| INV-BOARD-1 | S | A settled board item (`completion` set, or `canceled` / `failed`) never changes status again. | `daimyo-store/src/board.rs` (`completion IS NULL` guards) |
-| INV-BOARD-2 | S | An item is `in_progress` for at most one assignee; a claim is a compare-and-swap on `version`. | `board.rs`; `daimyo-engine/src/swarm` |
-| INV-BOARD-3 | S+L | An `in_progress` item whose lease expires returns to `open` with `attempts + 1` while attempts remain, else fails; a live holder's lease is renewed before it lapses. | `board.rs` `settle`, expiry sweep |
-| INV-BOARD-4 | S+L | Cancelling an `in_progress` item is cooperative: `cancel_requested`, then `canceled` when the cancel turn ends; an item not in progress is `canceled` at once. | `board.rs` `cancel_with_mode` |
-| INV-BOARD-5 | S | Task states follow exactly the §8.1 edges; terminal states (`succeeded`, `needs_review`, `failed`, `canceled`, `timed_out`, `lost`, `rejected`) have no outgoing edge. | `daimyo-engine/src/machine.rs` `next_state`; `daimyo-store/src/tasks.rs` `transition` (CAS on `from`) |
+| INV-BOARD-1 | S | A settled board item (`completion` set, or `canceled` / `failed`) never changes status again. | `daimyo-kernel/src/board.rs` `update`, `next`; `daimyo-store/src/board.rs` (`completion IS NULL` guards) and the `board_settle` trigger |
+| INV-BOARD-2 | S | An item is `in_progress` for at most one assignee; a claim is a compare-and-swap on `version`. | `daimyo-kernel/src/board.rs` `update`; `daimyo-engine/src/swarm/mod.rs` `update_item` (CAS on `version`) |
+| INV-BOARD-3 | S+L | An `in_progress` item whose lease expires returns to `open` with `attempts + 1` while attempts remain, else fails; a live holder's lease is renewed before it lapses. | `daimyo-kernel/src/board.rs` `retryable`, `next`; `daimyo-store/src/board.rs` `settle`, `sweep` |
+| INV-BOARD-4 | S+L | Cancelling an `in_progress` item is cooperative: `cancel_requested`, then `canceled` when the cancel turn ends; an item not in progress is `canceled` at once. | `daimyo-kernel/src/board.rs` `next`; `daimyo-store/src/board.rs` `cancel_with_mode`, `end_turn` |
+| INV-BOARD-5 | S | Task states follow exactly the §8.1 edges; terminal states (`succeeded`, `needs_review`, `failed`, `canceled`, `timed_out`, `lost`, `rejected`) have no outgoing edge. | `daimyo-kernel/src/task.rs` `next` (via `daimyo-engine/src/machine.rs` `next_state`); `daimyo-store/src/tasks.rs` `transition` (CAS on `from`) |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-BOARD-1 | planned (P2) | planned (P3) `Board.tla` | `swarms.rs` `swarm_items_cas_cycles_unblock_and_spend_tail_safety` | — | — | `test` |
-| INV-BOARD-2 | planned (P2) | planned (P3) | `swarms.rs` `swarm_item_leases_expiry_release_and_verified_authors` | — | — | `test` |
-| INV-BOARD-3 | planned (P2) | planned (P3) | `swarms.rs` `board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal` | — | — | `test` |
-| INV-BOARD-4 | planned (P2) | planned (P3) | `swarms.rs` `cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end` | — | — | `test` |
-| INV-BOARD-5 | planned (P2) (moves the existing proptest) | — | `daimyo-engine` task-machine proptests | — | — | `test` |
+| INV-BOARD-1 | `settlement.rs` `settled_items_are_immutable` | planned (P3) `board` | `swarms.rs` `swarm_items_cas_cycles_unblock_and_spend_tail_safety` | — | — | `test` |
+| INV-BOARD-2 | `settlement.rs` `leases_and_reserved_status_hold` | planned (P3) | `swarms.rs` `swarm_item_leases_expiry_release_and_verified_authors` | — | — | `test` |
+| INV-BOARD-3 | `settlement.rs` `engine_settlements_follow_the_rules` | planned (P3) | `swarms.rs` `board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal` | — | — | `test` |
+| INV-BOARD-4 | `settlement.rs` `engine_settlements_follow_the_rules` | planned (P3) | `swarms.rs` `cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end` | — | — | `test` |
+| INV-BOARD-5 | `settlement.rs` `task_runs_follow_the_diagram` | — | `daimyo-engine` task-machine proptests | — | — | `test` |
 
 ## Capabilities (`INV-CAPS-*`)
 
 | ID | Kind | Statement | Implementation |
 |---|---|---|---|
-| INV-CAPS-1 | S | Narrowing never widens: in every dimension, the narrowed list is covered by the parent's (`None` is "whatever the ceiling allows"). | `daimyo-machine/src/caps.rs` `narrow` |
-| INV-CAPS-2 | S | `covers(p, n)`: `p` ends in `*` and `n` starts with the rest, or `p == n`. A child pattern is within a parent only under a parent pattern at least as wide. | `caps.rs` `covers`, `subset` |
-| INV-CAPS-3 | S | Narrowing composes: if `b` narrows `a` and `c` narrows `b`, then `c` narrows `a` (state capabilities nest monotonically). | `caps.rs` `narrow`, `is_narrowing` |
+| INV-CAPS-1 | S | Narrowing never widens: in every dimension, the narrowed list is covered by the parent's (`None` is "whatever the ceiling allows"). | `daimyo-kernel/src/caps.rs` `narrow_list` (via `daimyo-machine/src/caps.rs` `narrow`) |
+| INV-CAPS-2 | S | `covers(p, n)`: `p` ends in `*` and `n` starts with the rest, or `p == n`. A child pattern is within a parent only under a parent pattern at least as wide. | `daimyo-kernel/src/caps.rs` `covers`, `within` |
+| INV-CAPS-3 | S | Narrowing composes: if `b` narrows `a` and `c` narrows `b`, then `c` narrows `a` (state capabilities nest monotonically). | `daimyo-kernel/src/caps.rs` `is_narrowing_list` |
 | INV-CAPS-4 | S | A turn a machine runs holds only grants that its state's capabilities allow and that no lease-bound grant withholds; MCP tools narrow per grant. | `caps.rs` `apply_to_grants`, `withheld_grants`; `daimyo-engine/src/session/mod.rs` `queue_turn_inner` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-CAPS-1 | planned (P2) | — | `caps.rs` unit tests | — | planned (P5) | `test` |
-| INV-CAPS-2 | planned (P2) | — | `caps.rs` unit tests | — | planned (P5) | `test` |
-| INV-CAPS-3 | planned (P2) | — | — | — | planned (P5) | — |
-| INV-CAPS-4 | planned (P2) | planned (P3) `Grants.tla` | `sessions.rs` `a_machine_states_capabilities_narrow_the_grants_of_the_turns_it_runs`, `a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held` | — | — | `test` |
+| INV-CAPS-1 | `caps.rs` `narrowing_never_widens` | — | `caps.rs` unit tests | — | planned (P5) | `test` |
+| INV-CAPS-2 | `caps.rs` `within_preserves_coverage`, `within_is_a_preorder`, `star_is_the_top` | — | `caps.rs` unit tests | — | planned (P5) | `test` |
+| INV-CAPS-3 | `caps.rs` `narrowing_composes`, `bounded_stays_bounded` | — | — | — | planned (P5) | — |
+| INV-CAPS-4 | — (grant shaping stays in `daimyo-machine`; it calls `caps::allows`) | planned (P3) `grants` | `sessions.rs` `a_machine_states_capabilities_narrow_the_grants_of_the_turns_it_runs`, `a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held` | — | — | `test` |
 
 ## Budgets (`INV-BUDGET-*`)
 
@@ -106,19 +106,19 @@ All amounts are integer micro-USD (`i64`).
 
 | ID | Kind | Statement | Implementation |
 |---|---|---|---|
-| INV-BUDGET-1 | S | A reservation is positive and never exceeds the remaining balance of any budget on the chain: `0 < cap ≤ min_i(limit_i − max(settled_i, provider_i) − reserved_i)`; a chain with any disabled, unsynced or exhausted budget reserves nothing. | `daimyo-engine/src/budgets.rs` `reserve_for_task` |
-| INV-BUDGET-2 | S | Budget arithmetic never overflows or wraps: every sum and difference is checked or saturating. | `budgets.rs` |
-| INV-BUDGET-3 | S | Settlement is exactly-once: a task's reservation legs are released once, a final cost entry is immutable, and settled spend rolls up the chain by the delta only. | `budgets.rs` `record_task_cost_in_tx`; `daimyo-store/src/budgets.rs` `settle_task_reservations` |
-| INV-BUDGET-4 | S | Reporting: `available = max(0, limit − reported)`, `overrun = max(0, reported − limit)`; at most one of them is positive. | `budgets.rs` view |
-| INV-BUDGET-5 | S | A per-turn cap is at least 1 and at most the chain's smallest remaining balance when that is positive. | `budgets.rs` `active_mint_info` |
+| INV-BUDGET-1 | S | A reservation is positive and never exceeds the remaining balance of any budget on the chain: `0 < cap ≤ min_i(limit_i − max(settled_i, provider_i) − reserved_i)`; a chain with any disabled, unsynced or exhausted budget reserves nothing. | `daimyo-kernel/src/budget.rs` `reserve` (via `daimyo-engine/src/budgets.rs` `reserve_for_task`) |
+| INV-BUDGET-2 | S | Budget arithmetic never overflows or wraps: every sum and difference is checked or saturating. | `daimyo-kernel/src/budget.rs` |
+| INV-BUDGET-3 | S | Settlement is exactly-once: a task's reservation legs are released once, a final cost entry is immutable, and settled spend rolls up the chain by the delta only. | `daimyo-kernel/src/budget.rs` `cost_step` (via `budgets.rs` `record_task_cost_in_tx`); `daimyo-store/src/budgets.rs` `settle_task_reservations` |
+| INV-BUDGET-4 | S | Reporting: `available = max(0, limit − reported)`, `overrun = max(0, reported − limit)`; at most one of them is positive. | `daimyo-kernel/src/budget.rs` `report` |
+| INV-BUDGET-5 | S | A per-turn cap is at least 1 and at most the chain's smallest remaining balance when that is positive. | `daimyo-kernel/src/budget.rs` `turn_cap` (via `budgets.rs` `active_mint_info`) |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
-| INV-BUDGET-1 | planned (P2) | planned (P3) `Budget.tla` | `budgets.rs` `parent_and_child_budgets_enforce_hierarchy_disable_and_fund`, `concurrent_session_turns_across_sessions_enforce_shared_budget_limit` | — | — | `test` |
-| INV-BUDGET-2 | planned (P2) | — | — | — | — | — |
-| INV-BUDGET-3 | planned (P2) | planned (P3) | `budgets.rs` `provisional_cost_reconciles_releases_reservation_and_avoids_double_counting`, `concurrent_identical_turn_sends_do_not_leak_reservation_legs` | — | — | `test` |
-| INV-BUDGET-4 | planned (P2) | — | `budgets.rs` | — | — | `test` |
-| INV-BUDGET-5 | planned (P2) | — | — | — | — | — |
+| INV-BUDGET-1 | `budget.rs` `reservations_fit_every_ancestor` | planned (P3) `budget` | `budgets.rs` `parent_and_child_budgets_enforce_hierarchy_disable_and_fund`, `concurrent_session_turns_across_sessions_enforce_shared_budget_limit` | — | — | `test` |
+| INV-BUDGET-2 | every `budget.rs` property, over amounts including `i64::MIN`/`MAX` | — | — | — | — | — |
+| INV-BUDGET-3 | `budget.rs` `cost_settlement_is_exactly_once` | planned (P3) | `budgets.rs` `provisional_cost_reconciles_releases_reservation_and_avoids_double_counting`, `concurrent_identical_turn_sends_do_not_leak_reservation_legs` | — | — | `test` |
+| INV-BUDGET-4 | `budget.rs` `reports_are_one_sided` | — | `budgets.rs` | — | — | `test` |
+| INV-BUDGET-5 | `budget.rs` `turn_caps_are_bounded` | — | — | — | — | — |
 
 ## Authorization (`INV-AUTH-*`)
 
@@ -133,8 +133,8 @@ All amounts are integer micro-USD (`i64`).
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
 | INV-AUTH-1 | — | — | planned (P4) | planned (P4) | — | planned (P4) |
-| INV-AUTH-2 | planned (P2) | — | `cedar.rs` `write_attachments_map_to_write_actions_only` | `swarms.rs` `the_database_refuses_an_action_the_grant_does_not_carry` | — | `test` |
-| INV-AUTH-3 | — | planned (P3) `Grants.tla` | `cedar.rs` `a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime` | — | — | `test` |
+| INV-AUTH-2 | — | — | `cedar.rs` `write_attachments_map_to_write_actions_only` | `swarms.rs` `the_database_refuses_an_action_the_grant_does_not_carry` | — | `test` |
+| INV-AUTH-3 | — | planned (P3) `grants` | `cedar.rs` `a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime` | — | — | `test` |
 | INV-AUTH-4 | — | — | `cedar.rs` `an_assertion_is_a_pinned_short_lived_es256_jws_bound_to_the_challenge` | `swarms.rs` (live) | — | `test` |
 | INV-AUTH-5 | — | planned (P3) | `swarms.rs` `data_store_attachments_are_the_only_grant_and_disclose_only_named_fields` | — | — | `test` |
 
@@ -152,9 +152,9 @@ All amounts are integer micro-USD (`i64`).
 |---|---|---|---|---|---|---|
 | INV-STORE-1 | — | — | `swarms.rs` `a_state_store_is_versioned_idempotent_bounded_and_queried_through_projections` | same (live) | — | `test` |
 | INV-STORE-2 | — | — | same | same (live) | — | `test` |
-| INV-STORE-3 | planned (P2) | — | `swarms.rs` `a_machine_counts_with_bounded_inc_and_dec_and_hears_the_floor` | same (live) | — | `test` |
+| INV-STORE-3 | — (decided in one SQL statement under the row lock) | — | `swarms.rs` `a_machine_counts_with_bounded_inc_and_dec_and_hears_the_floor` | same (live) | — | `test` |
 | INV-STORE-4 | — | — | `swarms.rs` `a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges` | same (live; see *Unverified boundaries*) | — | `test` |
-| INV-STORE-5 | — | planned (P3) `Leases.tla` | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | same (live) | — | `test` |
+| INV-STORE-5 | — | planned (P3) `leases` | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | same (live) | — | `test` |
 
 ## Assumptions
 
@@ -179,8 +179,9 @@ breaks one is outside what is verified.
 
 ## Exploration bounds
 
-TLA+ models are checked exhaustively within small constants (filled in by
-P3 with the exact constants and distinct states explored per model).
+Stateright models are checked exhaustively (breadth-first, every
+reachable state) within small constants, filled in by P3 with the exact
+constants and unique states explored per model.
 Proptest suites run 256 cases per property by default, `PROPTEST_CASES`
 deeper in the nightly job. A bound that a property needs (list lengths,
 amount ranges) is stated next to it in the suite.
@@ -195,7 +196,10 @@ Not verified here; their correctness is assumed:
 - The Cedar engine behind `daimyo-authz` (application-level decisions).
 - CEL evaluation (`daimyo-expr`) of guards: the kernel decides *which* edge
   given guard results, not what a guard evaluates to.
-- The kernel's Rust-to-Verus correspondence: Verus checks the kernel
+- Stateright (its search is trusted; the models call the kernel, so the
+  decisions they check are the production ones, but each model's
+  abstraction of the SQL and the scheduler is hand-written).
+- The kernel's Rust-to-Verus/Kani correspondence: both check the kernel
   source itself, but production builds use stock rustc 1.97 on the same
   source.
 

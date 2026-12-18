@@ -157,6 +157,21 @@ pub enum SwarmItemStatus {
     Canceled,
 }
 
+impl From<SwarmItemStatus> for daimyo_kernel::board::Status {
+    fn from(s: SwarmItemStatus) -> Self {
+        use daimyo_kernel::board::Status as K;
+        match s {
+            SwarmItemStatus::Open => K::Open,
+            SwarmItemStatus::InProgress => K::InProgress,
+            SwarmItemStatus::CancelRequested => K::CancelRequested,
+            SwarmItemStatus::Blocked => K::Blocked,
+            SwarmItemStatus::Done => K::Done,
+            SwarmItemStatus::Failed => K::Failed,
+            SwarmItemStatus::Canceled => K::Canceled,
+        }
+    }
+}
+
 impl SwarmItemStatus {
     /// Wire representation.
     pub fn as_str(self) -> &'static str {
@@ -173,7 +188,7 @@ impl SwarmItemStatus {
 
     /// Whether the item is in a terminal state (`done`, `failed` or `canceled`).
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Done | Self::Failed | Self::Canceled)
+        daimyo_kernel::board::Status::from(self).is_settled()
     }
 }
 
