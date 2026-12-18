@@ -403,6 +403,48 @@ fn check_action(
                 );
             }
         }
+        Action::Call(a) => {
+            f.text(&format!("{at}.call.grant"), &a.grant);
+            if a.grant.is_empty() {
+                f.error(format!("{at}.call.grant"), "names a grant");
+            } else if !caps::allows(&caps_here.grants, &a.grant) {
+                f.error(
+                    format!("{at}.call.grant"),
+                    format!("grant `{}` is outside the state's capabilities", a.grant),
+                );
+            }
+            if let Some(tool) = &a.tool
+                && !caps::allows(&caps_here.tools, &format!("{}.{tool}", a.grant))
+            {
+                f.error(
+                    format!("{at}.call.tool"),
+                    format!(
+                        "tool `{}.{tool}` is outside the state's capabilities",
+                        a.grant
+                    ),
+                );
+            }
+            for (role, expr) in [
+                ("path", &a.path),
+                ("body", &a.body),
+                ("arguments", &a.arguments),
+            ] {
+                if let Some(expr) = expr {
+                    f.cel(&format!("{at}.call.{role}"), expr);
+                }
+            }
+            for (name, expr) in &a.headers {
+                f.cel(&format!("{at}.call.headers.{name}"), expr);
+            }
+            if a.timeout
+                .is_some_and(|t| t.as_secs() > crate::eval::MAX_CALL_TIMEOUT_SECS)
+            {
+                f.error(format!("{at}.call.timeout"), "is at most 5m");
+            }
+            if a.retries.is_some_and(|r| r > crate::eval::MAX_CALL_RETRIES) {
+                f.error(format!("{at}.call.retries"), "is at most 5");
+            }
+        }
         Action::RequestBoardMany(a) => {
             f.cel(&format!("{at}.requestBoardMany.items"), &a.items);
             if let Some(g) = &a.group

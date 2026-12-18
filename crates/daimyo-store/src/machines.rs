@@ -834,6 +834,7 @@ pub async fn claim_effects(
     let rows = sqlx::query(
         "SELECT id, instance_id, journal_seq, ordinal, effect, attempts FROM machine_effects \
          WHERE status = 'pending' AND ($1::text IS NULL OR instance_id = $1) \
+           AND effect->>'effect' IS DISTINCT FROM 'call' \
          ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
     )
     .bind(instance_id)
@@ -852,6 +853,114 @@ pub async fn claim_effects(
             })
         })
         .collect()
+}
+
+/// Claims up to `limit` due `call` effects (INV-CALL-1) until `until`, in
+/// its own statement: the caller commits, makes the calls with no
+/// transaction open, then finishes each with [`finish_call`] or
+/// [`retry_call`]. A claim that lapses (a crashed worker) is claimed again.
+pub async fn claim_calls(
+    conn: &mut PgConnection,
+    limit: i64,
+    lease: std::time::Duration,
+) -> Result<Vec<EffectRow>> {
+    let rows = sqlx::query(
+        "UPDATE machine_effects SET claimed_until = now() + $2 * interval '1 second', \
+                attempts = attempts + 1 \
+         WHERE id IN (SELECT id FROM machine_effects \
+                      WHERE status = 'pending' AND effect->>'effect' = 'call' \
+                        AND (claimed_until IS NULL OR claimed_until < now()) \
+                        AND (not_before IS NULL OR not_before <= now()) \
+                      ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) \
+         RETURNING id, instance_id, journal_seq, ordinal, effect, attempts",
+    )
+    .bind(limit)
+    .bind(lease.as_secs_f64())
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(EffectRow {
+                id: row.try_get("id")?,
+                instance_id: row.try_get("instance_id")?,
+                journal_seq: row.try_get("journal_seq")?,
+                ordinal: row.try_get("ordinal")?,
+                effect: row.try_get("effect")?,
+                attempts: row.try_get("attempts")?,
+            })
+        })
+        .collect()
+}
+
+/// Settles a claimed `call` effect: `applied` with its result, or `failed`
+/// with its error. Only a pending effect settles, once: `false` when it
+/// already had (a lapsed claim another worker finished).
+pub async fn finish_call(
+    conn: &mut PgConnection,
+    id: i64,
+    result: &Value,
+    error: Option<&str>,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE machine_effects SET status = CASE WHEN $3::text IS NULL THEN 'applied' ELSE 'failed' END, \
+                result = $2, error = $3, applied_at = now(), claimed_until = NULL \
+         WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(result)
+    .bind(error)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Releases a claimed `call` effect for another attempt after `backoff`.
+pub async fn retry_call(
+    conn: &mut PgConnection,
+    id: i64,
+    error: &str,
+    backoff: std::time::Duration,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE machine_effects SET error = $2, claimed_until = NULL, \
+                not_before = now() + $3 * interval '1 second' \
+         WHERE id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(error)
+    .bind(backoff.as_secs_f64())
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The agent whose grants a swarm machine's `call`s use, if any.
+pub async fn call_grants_from(
+    conn: &mut PgConnection,
+    instance_id: &str,
+) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT call_grants_from FROM machine_instances WHERE id = $1")
+            .bind(instance_id)
+            .fetch_optional(conn)
+            .await?
+            .flatten(),
+    )
+}
+
+/// Sets the agent whose grants a swarm machine's `call`s use.
+pub async fn set_call_grants_from(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    agent: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE machine_instances SET call_grants_from = $2 WHERE id = $1")
+        .bind(instance_id)
+        .bind(agent)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Records an effect's outcome. A failure under the attempt cap stays pending.

@@ -26,6 +26,7 @@
 #![allow(clippy::result_large_err)]
 
 mod attach;
+pub mod calls;
 mod delivery;
 pub(crate) mod pump;
 mod reconcile;

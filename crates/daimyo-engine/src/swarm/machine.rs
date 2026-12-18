@@ -90,6 +90,33 @@ pub struct SwarmMachineSpec {
     /// The machine's `input`.
     #[serde(default)]
     pub input: Value,
+    /// The agent of the swarm's project whose `http` and `mcp` grants the
+    /// machine's `call`s use (INV-CALL-1): the attaching principal must be
+    /// allowed to invoke it, then and at every call. The machine declares
+    /// no credentials of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants_from: Option<String>,
+}
+
+/// What is wrong with a swarm machine's calls: a `call` needs `grantsFrom`.
+pub fn validate_calls(spec: &SwarmMachineSpec) -> Vec<String> {
+    use daimyo_types::machine::Action;
+    let mut out = Vec::new();
+    if spec.grants_from.is_some() {
+        return out;
+    }
+    for (name, state) in &spec.machine.states {
+        let actions = state
+            .enter
+            .iter()
+            .chain(state.on.iter().flat_map(|h| h.actions.iter()));
+        if actions.into_iter().any(|a| matches!(a, Action::Call(_))) {
+            out.push(format!(
+                "states.{name}: a call needs grantsFrom, the agent whose grants it uses"
+            ));
+        }
+    }
+    out
 }
 
 /// What is wrong with declared role pools: names must be valid aliases,
@@ -906,12 +933,18 @@ impl Swarms {
         let turn_actions = swarm_turn_actions(&spec.machine);
         let gaps = daimyo_machine::validate::host_gaps(&spec.machine);
         let roles = validate_roles(&spec.roles);
-        if !issues.is_empty() || !turn_actions.is_empty() || !gaps.is_empty() || !roles.is_empty() {
+        let grants = validate_calls(spec);
+        if !issues.is_empty()
+            || !turn_actions.is_empty()
+            || !gaps.is_empty()
+            || !roles.is_empty()
+            || !grants.is_empty()
+        {
             return Err(Problem::new(ProblemKind::InvalidInput)
                 .with_detail("the swarm machine is invalid")
                 .with_extra(
                     "issues",
-                    json!([issues, turn_actions, gaps, roles].concat()),
+                    json!([issues, turn_actions, gaps, roles, grants].concat()),
                 ));
         }
         let id = swarm.swarm_id().map_err(unavailable)?;
@@ -932,6 +965,12 @@ impl Swarms {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!("role {role} is already declared on swarm {id}")));
         }
+        if let Some(agent) = &spec.grants_from {
+            machine_host::calls::authorize_grants_from(
+                &self.deps, &mut *tx, principal, &swarm, agent,
+            )
+            .await?;
+        }
         let instance = machine_host::attach_swarm(
             &self.deps,
             &mut *tx,
@@ -942,6 +981,11 @@ impl Swarms {
             spec.input.clone(),
         )
         .await?;
+        if let Some(agent) = &spec.grants_from {
+            machines::set_call_grants_from(&mut *tx, &instance.id, agent)
+                .await
+                .map_err(unavailable)?;
+        }
         machine_host::view_of(&mut *tx, &instance).await
     }
 

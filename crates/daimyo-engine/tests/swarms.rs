@@ -6116,3 +6116,221 @@ async fn request_board_many_fans_out_a_dag_and_announces_each_group_once() {
     assert_eq!(announced[1].0.as_deref(), Some("board-group:report"));
     assert_eq!(announced[1].1["outcome"], "failed");
 }
+
+/// Records machine calls; fails the first `fail` of them.
+struct FakeCalls {
+    fail: std::sync::atomic::AtomicUsize,
+    seen: std::sync::Mutex<Vec<(Vec<String>, serde_json::Value)>>,
+}
+
+#[async_trait::async_trait]
+impl daimyo_engine::machine_host::calls::CallExecutor for FakeCalls {
+    async fn call(
+        &self,
+        _org: &str,
+        grants: &[GrantSpec],
+        request: &serde_json::Value,
+        _timeout: Duration,
+    ) -> Result<serde_json::Value, String> {
+        self.seen.lock().unwrap().push((
+            grants.iter().map(|g| g.name.clone()).collect(),
+            request.clone(),
+        ));
+        let left = self.fail.load(std::sync::atomic::Ordering::SeqCst);
+        if left > 0 {
+            self.fail
+                .store(left - 1, std::sync::atomic::Ordering::SeqCst);
+            return Err("upstream returned status 503".into());
+        }
+        Ok(json!({"answer": 42, "path": request["path"]}))
+    }
+}
+
+/// Gives `agent` an http grant `api` and an mcp grant `tools`.
+async fn give_call_grants(h: &SwarmHarness, agent: &str) {
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE agents SET spec = jsonb_set(spec, '{grants}', $3) WHERE org_id = $1 AND name = $2",
+    )
+    .bind(h.org.as_str())
+    .bind(agent)
+    .bind(json!([
+        {"name": "api", "http": {"baseUrl": "https://api.example", "pathPrefixes": ["/v1"]}},
+        {"name": "tools", "mcp": {"url": "https://mcp.example/mcp"}},
+        {"name": "models", "model": {"models": ["claude-sonnet"]}}
+    ]))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+}
+
+/// Makes the next attempt of every pending call due now.
+async fn calls_due_now(h: &SwarmHarness) {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE machine_effects SET not_before = NULL WHERE effect->>'effect' = 'call'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+}
+
+// INV-CALL-1: a swarm machine's `call` is decided purely, made out of band
+// with the grants of its `grantsFrom` agent narrowed to the state's
+// capabilities, retried with one idempotency key, and ends as one
+// `callEnded`; a machine that stopped meanwhile discards it unmade.
+#[tokio::test]
+async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let machine = |grants_from: Option<&str>| -> daimyo_engine::swarm::machine::SwarmMachineSpec {
+        let mut spec = json!({"machine": {"initial": "calling",
+            "data": {"initial": {"repo": "'daimyo'"}},
+            "states": {
+            "calling": {
+                "capabilities": {"grants": ["api"]},
+                "enter": [{"call": {"name": "lookup", "grant": "api", "method": "POST",
+                                    "path": "'/v1/repos/' + data.repo", "body": "{'q': data.repo}",
+                                    "retries": 1}}],
+                "on": [{"event": {"kind": "callEnded", "name": "lookup"}, "to": "called",
+                        "assign": {"ok": "event.payload.ok", "answer": "event.payload.result.answer"}}]},
+            "called": {"on": []}}}});
+        if let Some(agent) = grants_from {
+            spec["grantsFrom"] = json!(agent);
+        }
+        serde_json::from_value(spec).unwrap()
+    };
+    let swarm = board_swarm(&h, false).await;
+    let err = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(None))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::InvalidInput,
+        "a call needs grantsFrom: {err:?}"
+    );
+    let err = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(Some("nobody")))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::NotFound, "{err:?}");
+    let mut outside = machine(Some("recon"));
+    outside
+        .machine
+        .states
+        .get_mut("calling")
+        .unwrap()
+        .capabilities = Some(serde_json::from_value(json!({"grants": ["tools"]})).unwrap());
+    let err = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &outside)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::InvalidInput,
+        "outside the state's grants: {err:?}"
+    );
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(Some("recon")))
+        .await
+        .expect("attached");
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+
+    let fake = FakeCalls {
+        fail: 1.into(),
+        seen: Default::default(),
+    };
+    assert!(
+        daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap()
+    );
+    // The failed attempt backs off: nothing is due yet.
+    assert!(
+        !daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap()
+    );
+    calls_due_now(&h).await;
+    assert!(
+        daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap()
+    );
+    calls_due_now(&h).await;
+    assert!(
+        !daimyo_engine::machine_host::calls::tick(&h.deps, &fake)
+            .await
+            .unwrap(),
+        "settled once"
+    );
+    let v = until_swarm(&h, &swarm.id, "the call ends", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "called")
+    })
+    .await;
+    let m = v.machine.unwrap();
+    assert_eq!(m.data["ok"], true);
+    assert_eq!(m.data["answer"], 42);
+    let seen = fake.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "one failure, one retry");
+    assert_eq!(
+        seen[0].0,
+        ["api"],
+        "the state's capabilities narrow the agent's grants"
+    );
+    assert_eq!(seen[0].1["path"], "/v1/repos/daimyo");
+    assert_eq!(seen[0].1["body"], json!({"q": "daimyo"}));
+    let key = seen[0].1["headers"]["Idempotency-Key"].clone();
+    assert!(
+        key.as_str().is_some_and(|k| k.starts_with(&m.instance_id)),
+        "{key}"
+    );
+    assert_eq!(
+        seen[1].1["headers"]["Idempotency-Key"], key,
+        "one key for every attempt"
+    );
+    let ended = inbox_items(&h, &m.instance_id, "lookup").await;
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].1["attempts"], 2);
+
+    // A machine that stops with a call outstanding never makes it.
+    let other = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                idempotency_key: "k-late-call".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &other.id, &machine(Some("recon")))
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let instance = h
+        .swarms()
+        .machine(&h.owner(), &other.id)
+        .await
+        .unwrap()
+        .instance_id;
+    h.swarms().close(&h.owner(), &other.id).await.unwrap();
+    let late = FakeCalls {
+        fail: 0.into(),
+        seen: Default::default(),
+    };
+    daimyo_engine::machine_host::calls::tick(&h.deps, &late)
+        .await
+        .unwrap();
+    assert!(late.seen.lock().unwrap().is_empty(), "the call is not made");
+    assert!(
+        inbox_items(&h, &instance, "lookup").await.is_empty(),
+        "nothing is delivered"
+    );
+}

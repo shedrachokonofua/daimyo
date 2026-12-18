@@ -1,0 +1,355 @@
+//! Machine `call` effects, out of band (INV-CALL-1).
+//!
+//! The kernel decided the whole request (`daimyo_machine::eval`'s
+//! `Effect::Call`) and the decision's transaction put it in the effects
+//! outbox. A worker claims it for its timeout, commits, re-authorizes the
+//! machine's principal against its host with Cedar, narrows the host's
+//! grants by the state's capabilities (INV-CAPS-1), and makes the call
+//! with no transaction open, through the [`CallExecutor`] (the workflow
+//! `call` executor: grant path prefixes and MCP tool policy, the grant's
+//! credential, no redirects, bounded body, timeout). A failed attempt is
+//! retried after a backoff, up to the effect's attempts; every attempt
+//! sends `Idempotency-Key: <instance>:<journal seq>:<ordinal>`. The end
+//! reaches the machine once as `callEnded` (dedupe `call:<key>`); an
+//! instance that is no longer active discards it.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use daimyo_store::machines::{self, EffectRow, InstanceRow};
+use daimyo_types::crd::{AgentTrust, GrantSpec};
+use daimyo_types::machine::{AuthorKind, Capabilities, EventKind};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::Problem;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use tokio_util::sync::CancellationToken;
+use tracing::warn;
+
+use crate::EngineDeps;
+use crate::session::unavailable;
+
+/// Makes one attempt of a machine's call.
+#[async_trait::async_trait]
+pub trait CallExecutor: Send + Sync {
+    /// Calls `request` (`grant`, `method`, `path`, `headers`, `body`,
+    /// `tool`, `arguments`) against its grant among `grants`, within
+    /// `timeout`, for `org`. Returns the structured result.
+    async fn call(
+        &self,
+        org: &str,
+        grants: &[GrantSpec],
+        request: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String>;
+}
+
+/// Calls claimed per pass.
+const BATCH: i64 = 16;
+/// How long a claim holds: the longest timeout plus a margin.
+const CLAIM: Duration = Duration::from_secs(daimyo_machine::eval::MAX_CALL_TIMEOUT_SECS + 30);
+/// Longest backoff between attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// One pass: claims due calls and makes them concurrently. Returns whether
+/// it did anything.
+pub async fn tick(deps: &Arc<EngineDeps>, executor: &dyn CallExecutor) -> Result<bool, Problem> {
+    let claimed = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        machines::claim_calls(&mut conn, BATCH, CLAIM)
+            .await
+            .map_err(unavailable)?
+    };
+    let worked = !claimed.is_empty();
+    let results =
+        futures::future::join_all(claimed.iter().map(|e| run_one(deps, executor, e))).await;
+    for (effect, result) in claimed.iter().zip(results) {
+        if let Err(problem) = result {
+            warn!(
+                effect = effect.id,
+                ?problem,
+                "machine call did not finish; its claim lapses"
+            );
+        }
+    }
+    Ok(worked)
+}
+
+/// The background loop.
+pub async fn run(
+    deps: Arc<EngineDeps>,
+    executor: Arc<dyn CallExecutor>,
+    shutdown: CancellationToken,
+) {
+    let mut idle = Duration::from_millis(250);
+    loop {
+        let worked = match tick(&deps, executor.as_ref()).await {
+            Ok(worked) => worked,
+            Err(problem) => {
+                warn!(?problem, "machine call tick failed");
+                false
+            }
+        };
+        idle = if worked {
+            Duration::from_millis(50)
+        } else {
+            (idle * 2).min(Duration::from_secs(2))
+        };
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(idle) => {}
+        }
+    }
+}
+
+/// What stops a call before it is made: it is final, not retried.
+struct Refused(String);
+
+async fn run_one(
+    deps: &Arc<EngineDeps>,
+    executor: &dyn CallExecutor,
+    effect: &EffectRow,
+) -> Result<(), Problem> {
+    let body = &effect.effect;
+    let key = format!(
+        "{}:{}:{}",
+        effect.instance_id, effect.journal_seq, effect.ordinal
+    );
+    let attempts = i32::try_from(body["attempts"].as_u64().unwrap_or(1)).unwrap_or(1);
+    let timeout = Duration::from_secs(
+        body["timeoutSecs"]
+            .as_u64()
+            .unwrap_or(daimyo_machine::eval::CALL_TIMEOUT_SECS),
+    );
+    let prepared = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        let Some(instance) = machines::get(&mut conn, &effect.instance_id)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Ok(());
+        };
+        if instance.status != "active" {
+            // INV-INBOX-3: a stopped machine hears nothing more; the call
+            // is not made.
+            let discarded = json!({"discarded": instance.status});
+            machines::finish_call(&mut conn, effect.id, &discarded, None)
+                .await
+                .map_err(unavailable)?;
+            return Ok(());
+        }
+        prepare(deps, &mut conn, &instance, body)
+            .await
+            .map(|grants| (instance, grants))
+    };
+    let outcome = match &prepared {
+        Ok((instance, grants)) => {
+            let mut request = body["request"].clone();
+            if request["headers"].is_null() {
+                request["headers"] = json!({});
+            }
+            let has_key = request["headers"]
+                .as_object()
+                .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("idempotency-key")));
+            if !has_key {
+                request["headers"]["Idempotency-Key"] = json!(key);
+            }
+            executor
+                .call(&instance.org_id, grants, &request, timeout)
+                .await
+                .map_err(|e| (e, true))
+        }
+        Err(Refused(reason)) => Err((reason.clone(), false)),
+    };
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    match outcome {
+        Err((error, true)) if effect.attempts < attempts => {
+            let backoff = Duration::from_secs(1u64 << effect.attempts.clamp(0, 6)).min(MAX_BACKOFF);
+            machines::retry_call(&mut tx, effect.id, &error, backoff)
+                .await
+                .map_err(unavailable)?;
+        }
+        outcome => {
+            let (ok, result, error) = match outcome {
+                Ok(result) => (true, result, None),
+                Err((error, _)) => (false, Value::Null, Some(error)),
+            };
+            let summary = json!({"ok": ok, "attempts": effect.attempts});
+            if machines::finish_call(&mut tx, effect.id, &summary, error.as_deref())
+                .await
+                .map_err(unavailable)?
+            {
+                deliver_end(&mut tx, effect, body, &key, ok, result, error).await?;
+            }
+        }
+    }
+    tx.commit().await.map_err(unavailable)
+}
+
+/// Re-authorizes the machine's principal on its host and returns the host's
+/// grants narrowed by the state's capabilities.
+async fn prepare(
+    deps: &Arc<EngineDeps>,
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    body: &Value,
+) -> Result<Vec<GrantSpec>, Refused> {
+    let refused = |e: Problem| Refused(e.detail.unwrap_or_else(|| format!("{:?}", e.kind)));
+    let principal: Principal = serde_json::from_value(instance.principal.clone())
+        .map_err(|e| Refused(format!("the machine's principal is unreadable: {e}")))?;
+    let caller = crate::admission::caller_context(conn, &principal).await;
+    let grants: Vec<GrantSpec> = match instance.host_kind.as_str() {
+        "swarm" => {
+            let id: daimyo_types::ids::SwarmId = instance
+                .host_id
+                .parse()
+                .map_err(|e| Refused(format!("{e}")))?;
+            let row = daimyo_store::swarms::get(conn, &id)
+                .await
+                .map_err(|e| Refused(e.to_string()))?
+                .ok_or_else(|| Refused(format!("swarm {id} is gone")))?;
+            crate::swarm::authorize_swarm_row(
+                deps,
+                &principal,
+                daimyo_authz::Action::SwarmManage,
+                &row,
+                &caller,
+            )
+            .await
+            .map_err(refused)?;
+            let agent = machines::call_grants_from(conn, &instance.id)
+                .await
+                .map_err(|e| Refused(e.to_string()))?
+                .ok_or_else(|| Refused("the swarm machine has no grantsFrom".into()))?;
+            authorize_grants_from(deps, conn, &principal, &row, &agent)
+                .await
+                .map_err(refused)?
+        }
+        _ => {
+            let id: daimyo_types::ids::SessionId = instance
+                .host_id
+                .parse()
+                .map_err(|e| Refused(format!("{e}")))?;
+            let row = daimyo_store::sessions::get(conn, &id)
+                .await
+                .map_err(|e| Refused(e.to_string()))?
+                .ok_or_else(|| Refused(format!("session {id} is gone")))?;
+            crate::session::authorize_session_row(
+                deps,
+                &principal,
+                daimyo_authz::Action::SessionUse,
+                &row,
+                &caller,
+            )
+            .await
+            .map_err(refused)?;
+            let agent = daimyo_store::agents::get(conn, &row.org_id, &row.agent)
+                .await
+                .map_err(|e| Refused(e.to_string()))?
+                .ok_or_else(|| Refused(format!("agent {} is gone", row.agent)))?;
+            serde_json::from_value(agent.spec["grants"].clone()).unwrap_or_default()
+        }
+    };
+    let capabilities: Capabilities = serde_json::from_value(body["capabilities"].clone())
+        .map_err(|e| Refused(format!("the call's capabilities are unreadable: {e}")))?;
+    let usable: Vec<GrantSpec> = grants
+        .into_iter()
+        .filter(|g| g.http.is_some() != g.mcp.is_some())
+        .collect();
+    daimyo_machine::caps::apply_to_grants(&capabilities, &usable).map_err(Refused)
+}
+
+/// The grants of `agent` in `swarm`'s project. `principal` borrows the
+/// agent's credentials, so it must be allowed to invoke every operation of
+/// the agent (Cedar `agent::invoke`; an agent declaring none serves `ask`).
+pub(crate) async fn authorize_grants_from(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    swarm: &daimyo_store::swarms::SwarmRow,
+    agent: &str,
+) -> Result<Vec<GrantSpec>, Problem> {
+    use daimyo_types::problem::ProblemKind;
+    let name: daimyo_types::ids::AgentName = agent.parse().map_err(|e| {
+        Problem::new(ProblemKind::InvalidInput).with_detail(format!("grantsFrom: {e}"))
+    })?;
+    let row = daimyo_store::agents::get(conn, &swarm.org_id, agent)
+        .await
+        .map_err(unavailable)?
+        .filter(|row| row.project == swarm.project)
+        .ok_or_else(|| {
+            Problem::new(ProblemKind::NotFound).with_detail(format!(
+                "grantsFrom: no agent {agent} in project {}",
+                swarm.project
+            ))
+        })?;
+    let spec: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec.clone())
+        .map_err(|e| unavailable(format!("agent {agent} is unreadable: {e}")))?;
+    let mut operations: Vec<String> = spec.operations.iter().map(|o| o.name.to_string()).collect();
+    if operations.is_empty() {
+        operations.push("ask".to_owned());
+    }
+    let caller = crate::admission::caller_context(conn, principal).await;
+    for operation in operations {
+        let decision = crate::admission::authorize_resource(
+            deps,
+            principal,
+            daimyo_authz::Action::AgentInvoke,
+            daimyo_authz::Resource::Operation {
+                org: swarm.org().map_err(unavailable)?,
+                project: swarm.project_name().map_err(unavailable)?,
+                agent: name.clone(),
+                operation: operation.parse().map_err(unavailable)?,
+            },
+            &caller,
+            None,
+        )
+        .await?;
+        if !decision.allowed {
+            return Err(Problem::new(ProblemKind::PolicyDenied).with_detail(format!(
+                "grantsFrom: the principal may not invoke {agent}/{operation}"
+            )));
+        }
+    }
+    Ok(spec.grants)
+}
+
+/// Delivers `callEnded` to the machine once, unless it stopped meanwhile.
+async fn deliver_end(
+    conn: &mut PgConnection,
+    effect: &EffectRow,
+    body: &Value,
+    key: &str,
+    ok: bool,
+    result: Value,
+    error: Option<String>,
+) -> Result<(), Problem> {
+    let Some(instance) = machines::get(conn, &effect.instance_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    if instance.status != "active" {
+        return Ok(());
+    }
+    super::deliver(
+        conn,
+        &instance,
+        EventKind::CallEnded,
+        body["name"].as_str().map(str::to_owned),
+        json!({"ok": ok, "result": result, "error": error, "attempts": effect.attempts,
+               "grant": body["request"]["grant"], "key": key}),
+        AuthorKind::Engine,
+        // The result is what an outside system said.
+        AgentTrust::External,
+        Some(format!(
+            "call:{}",
+            body["request"]["grant"].as_str().unwrap_or("?")
+        )),
+        0,
+        Some(format!("call:{key}")),
+    )
+    .await?;
+    Ok(())
+}

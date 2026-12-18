@@ -571,3 +571,68 @@ fn hosts_refuse_db_profile_promises_they_cannot_keep() {
     .unwrap();
     assert!(daimyo_machine::validate::host_gaps(&carry).is_empty());
 }
+
+// INV-CALL-1: the kernel decides the whole call (every expression
+// evaluated, bounds clamped, the state's capabilities attached) and refuses
+// one outside the state's grants or tools; the host only carries it out.
+#[test]
+fn a_call_is_decided_whole_within_the_states_capabilities() {
+    let def = |grants: &str, tool: Option<&str>| -> MachineDef {
+        let mut call = json!({"grant": "api", "method": "POST", "path": "'/v1/' + input.repo",
+                              "headers": {"X-Repo": "input.repo"}, "body": "{'n': 1}",
+                              "timeout": "600s", "retries": 9});
+        if let Some(tool) = tool {
+            call = json!({"grant": "tools", "tool": tool, "arguments": "{'q': input.repo}"});
+        }
+        serde_json::from_value(json!({"initial": "go", "states": {
+            "go": {"capabilities": {"grants": [grants], "tools": ["tools.search"]},
+                   "enter": [{"call": call}], "on": []}}}))
+        .unwrap()
+    };
+    let host = HostContext {
+        now: chrono::Utc::now(),
+        ceiling: Capabilities::default(),
+    };
+    let input = json!({"repo": "daimyo"});
+    let decision = daimyo_machine::eval::start(&def("api", None), input.clone(), &host).unwrap();
+    let call = decision
+        .effects
+        .iter()
+        .find(|e| matches!(e, Effect::Call { .. }))
+        .expect("a call effect");
+    let Effect::Call {
+        name,
+        request,
+        timeout_secs,
+        attempts,
+        capabilities,
+    } = call
+    else {
+        unreachable!()
+    };
+    assert_eq!(name, "api", "named after its grant by default");
+    assert_eq!(
+        *request,
+        json!({"grant": "api", "method": "POST", "path": "/v1/daimyo",
+               "headers": {"X-Repo": "daimyo"}, "body": {"n": 1}})
+    );
+    assert_eq!(*timeout_secs, daimyo_machine::eval::MAX_CALL_TIMEOUT_SECS);
+    assert_eq!(*attempts, 1 + daimyo_machine::eval::MAX_CALL_RETRIES);
+    assert_eq!(capabilities.grants, Some(vec!["api".to_owned()]));
+
+    assert!(daimyo_machine::eval::start(&def("other", None), input.clone(), &host).is_err());
+    assert!(
+        daimyo_machine::eval::start(&def("tools", Some("search")), input.clone(), &host).is_ok()
+    );
+    assert!(
+        daimyo_machine::eval::start(&def("tools", Some("delete")), input.clone(), &host).is_err(),
+        "a tool outside the state's tools"
+    );
+    let issues = validate(&def("other", None), &Environment::default());
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.path.contains("call.grant")),
+        "{issues:?}"
+    );
+}
