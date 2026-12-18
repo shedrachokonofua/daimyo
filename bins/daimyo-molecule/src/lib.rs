@@ -17,6 +17,7 @@ pub mod artifacts;
 pub mod bindings;
 pub mod cache;
 pub mod config;
+mod decision;
 pub mod files;
 pub mod grants;
 pub mod harness;

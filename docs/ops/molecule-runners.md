@@ -82,9 +82,9 @@ without updating `agentComponent` strands the pool unable to serve new
 revisions, so treat both as one deploy.
 
 For a fresh checkout, run `bash scripts/prepare-molecule.sh` before invoking
-Cargo directly. It clones revision `ffcb204f2ce019259896ce2ad8ad8b77681ff326`
+Cargo directly. It clones the revision pinned in that script
 into the ignored `.daimyo-sources/molecule` tree. `.cargo/config.toml` uses
-that repo-relative tree for both native Molecule crates. The lint, build,
+that repo-relative tree for the native Molecule crates. The lint, build,
 test and sqlx:prepare tasks, `scripts/cargo.sh`, and CI Rust jobs prepare it
 automatically. Docker prepares it once in its source stage and shares the
 same tree with the dependency planner/cache, native host, and wasm
@@ -94,6 +94,46 @@ Preparation fails without changing an existing tree if its revision, patch
 digest or source content differs. Move such a tree aside explicitly rather
 than discarding local edits; a failed or interrupted preparation lock must
 also be removed explicitly after confirming no preparation is running.
+
+## Automatic skill selection
+
+New Molecule revisions automatically activate relevant skills when the agent
+grants `gemini/gemini-decision-2`. For example, this Agent excerpt enables
+routing while keeping `moira/strong` as the model that answers the task.
+
+```yaml
+spec:
+  harness:
+    kind: molecule
+    model: moira/strong
+  grants:
+    - name: models
+      model:
+        models: [moira/strong, gemini/gemini-decision-2]
+        budgetUsd: 5
+```
+
+For a custom LiteLLM decisions alias, set `spec.harness.models.decision`
+and include that alias in a model grant. Apply the updated Agent CRD before
+using this field. The compiler rejects an ungranted override and includes
+the resolved alias in task key narrowing. The runner uses the first grant
+that includes the decision alias and reads its live virtual key on each
+request. Use a separate model grant after the primary grant for a distinct
+budget. The gateway must serve `/v1/decisions` and allow the alias for that key.
+
+Only grant a decision model approved to receive excerpts of the task, recent
+assistant text, tool output, and skill names and descriptions, including for
+child agents. These excerpts can contain sensitive data. Remove the alias
+from grants and clear any explicit override to disable automatic selection.
+Recompile the revision after changes. Older pinned bundles without routing
+metadata retain manual skill loading.
+
+Molecule checks the assignment and changed evidence before inference.
+It requests at most one skill on a unique score of 0.8 or higher. Check
+`molecule.skill.route` spans for the selected model, outcome, confidence
+and reported input tokens. If the gateway fails, the scores are ambiguous,
+or the 500 ms timeout expires, inference proceeds without a recommendation.
+Manual `search_skills`, `load_skill` and `read_skill_file` work without Bash.
 
 ## Session background jobs
 

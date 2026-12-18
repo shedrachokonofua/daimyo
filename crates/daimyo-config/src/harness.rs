@@ -632,9 +632,28 @@ fn document(
     if let Some(effort) = &harness.reasoning_effort {
         document["reasoningEffort"] = Value::String(effort.clone());
     }
-    if !harness.models.is_empty() {
-        document["models"] =
-            serde_json::to_value(&harness.models).expect("harness model slots serialize");
+    // Resolve the default before minting so task keys include the router only
+    // when the agent already grants access to it.
+    const DEFAULT_DECISION: &str = "gemini/gemini-decision-2";
+    let mut models = harness.models.clone();
+    if harness.kind.is_molecule()
+        && models.decision.is_none()
+        && model_is_granted(agent, DEFAULT_DECISION)
+    {
+        models.decision = Some(DEFAULT_DECISION.to_owned());
+    }
+    if let Some(alias) = &models.decision
+        && let Some(grant) = agent.grants.iter().find(|grant| {
+            grant
+                .model
+                .as_ref()
+                .is_some_and(|m| m.models.contains(alias))
+        })
+    {
+        document["decisionGrant"] = json!(grant.name);
+    }
+    if !models.is_empty() {
+        document["models"] = serde_json::to_value(&models).expect("harness model slots serialize");
     }
     if !harness.fallback_models.is_empty() {
         document["fallbackModels"] = json!(harness.fallback_models);

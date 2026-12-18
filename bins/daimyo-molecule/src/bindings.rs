@@ -115,6 +115,7 @@ pub fn classify(name: &str) -> ToolKind {
         "read_file" | "write_file" | "edit_file" | "glob" | "grep" => ToolKind::Builtin("files"),
         // Known Molecule orchestration tools.
         "update_plan"
+        | "load_skill" | "search_skills" | "read_skill_file"
         | "task"
         | "jobs"
         | "job_start"
@@ -2688,6 +2689,9 @@ mod tests {
             }
         );
         for orch in [
+            "load_skill",
+            "search_skills",
+            "read_skill_file",
             "update_plan",
             "task",
             "jobs",
@@ -3332,7 +3336,7 @@ mod tests {
             let max_concurrent_writes = Arc::new(AtomicUsize::new(0));
             let aw = active_writes.clone();
             let mcw = max_concurrent_writes.clone();
-            let seen_traceparent = Arc::new(std::sync::Mutex::new(None::<String>));
+            let seen_traceparent = Arc::new(std::sync::Mutex::new(Vec::new()));
             let tp_cap = seen_traceparent.clone();
 
             let app = axum::Router::new().route(
@@ -3395,7 +3399,7 @@ mod tests {
                             }),
                             Some("tools/call") => {
                                 if let Some(tp) = msg["params"]["_meta"]["traceparent"].as_str() {
-                                    *tp_cap.lock().unwrap() = Some(tp.to_owned());
+                                    tp_cap.lock().unwrap().push(tp.to_owned());
                                 }
                                 match msg["params"]["name"].as_str() {
                                     Some("mutate") => {
@@ -3466,10 +3470,18 @@ mod tests {
             assert_eq!(rich.blocks.len(), 4);
             assert_eq!(rich.structured_json.as_deref(), Some("{\"count\":1}"));
             assert!(rich.meta_json.as_deref().unwrap().contains("ui://app"));
-            assert_eq!(
-                seen_traceparent.lock().unwrap().as_deref(),
-                Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
-            );
+            // Each dispatch gets its own parent under the same trace.
+            let parents = seen_traceparent.lock().unwrap().clone();
+            assert_eq!(parents.len(), 3);
+            let mut ids = std::collections::HashSet::new();
+            for parent in &parents {
+                let id = parent.strip_prefix("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+                    .and_then(|rest| rest.strip_suffix("-01")).unwrap();
+                assert_eq!(id.len(), 16);
+                assert_ne!(u64::from_str_radix(id, 16).unwrap(), 0);
+                assert_ne!(id, "00f067aa0ba902b7");
+                assert!(ids.insert(id));
+            }
 
             // SEP-3415 events/list & events/poll
             let ev_list = mcp.invoke_rich(MCP_EVENTS.to_owned(), json!({"action": "list", "server": "rich"}).to_string()).await.unwrap();

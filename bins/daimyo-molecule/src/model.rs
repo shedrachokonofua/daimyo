@@ -1679,7 +1679,9 @@ struct Accumulated {
     tool_calls: Vec<ToolCall>,
     input_tokens: u64,
     output_tokens: u64,
+    usage_reported: bool,
     cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
     truncated: bool,
     finish_reason: Option<String>,
     open_tools: BTreeMap<u32, ToolCall>,
@@ -1838,6 +1840,7 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
             .or_else(|| usage.get("input_tokens"))
             .and_then(Value::as_u64)
         {
+            acc.usage_reported = true;
             acc.input_tokens = input;
         }
         if let Some(output) = usage
@@ -1845,7 +1848,14 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
             .or_else(|| usage.get("output_tokens"))
             .and_then(Value::as_u64)
         {
+            acc.usage_reported = true;
             acc.output_tokens = output;
+        }
+        if let Some(writes) = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+        {
+            acc.cache_write_tokens = Some(writes);
         }
         if let Some(cached) = parse_cached_input_tokens(usage) {
             acc.cached_input_tokens = Some(cached);
@@ -2089,6 +2099,24 @@ impl OpenAiSseStream {
 
 #[async_trait::async_trait]
 impl ModelCompletionStream for OpenAiSseStream {
+    fn usage_reported(&self) -> bool {
+        self.acc.usage_reported
+            || self.acc.cached_input_tokens.is_some()
+            || self.acc.cache_write_tokens.is_some()
+    }
+
+    fn cache_write_tokens(&self) -> Option<u64> {
+        self.acc.cache_write_tokens
+    }
+
+    fn reported_usage(&self) -> Option<Usage> {
+        self.usage_reported().then_some(Usage {
+            input_tokens: self.acc.input_tokens,
+            output_tokens: self.acc.output_tokens,
+            cached_input_tokens: self.acc.cached_input_tokens,
+        })
+    }
+
     async fn next_delta(&mut self) -> anyhow::Result<Option<ModelDelta>> {
         loop {
             if let Some(delta) = self.pending.pop_front() {
@@ -2966,6 +2994,18 @@ mod tests {
         let done = stream.finish().await.unwrap();
         assert_eq!(text_deltas, vec!["Cannot comply."]);
         assert_eq!(done.message.content, "Cannot comply.");
+    }
+
+    #[tokio::test]
+    async fn usage_survives_a_truncated_stream_and_missing_usage_stays_unknown() {
+        let frame = r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"length"}],"usage":{"prompt_tokens":13,"completion_tokens":0,"cache_creation_input_tokens":4}}"#;
+        let mut stream = sse_stream_from_chunks(vec![
+            format!("data: {frame}\n\ndata: [DONE]\n\n").into_bytes(),
+        ]);
+        assert!(stream.reported_usage().is_none());
+        assert!(stream.finish().await.is_err());
+        assert_eq!(stream.reported_usage().unwrap().input_tokens, 13);
+        assert_eq!(stream.cache_write_tokens(), Some(4));
     }
 
     #[tokio::test]

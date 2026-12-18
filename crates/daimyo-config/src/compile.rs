@@ -554,7 +554,7 @@ impl CompiledRevision {
     }
 
     /// Narrowed LiteLLM model list for a harness task:
-    /// `[effective_model, ...harness.models.{small,subagent,compaction}, ...harness.fallbackModels]`
+    /// `[effective_model, ...harness.models.{small,subagent,compaction,decision}, ...harness.fallbackModels]`
     /// deduplicated in order. Returns `None` for image agents (which keep
     /// their full declared grant model list untouched).
     pub fn harness_narrowed_models(
@@ -573,8 +573,8 @@ impl CompiledRevision {
             .and_then(|h| h.get("models"))
             .and_then(Value::as_object)
         {
-            for slot in ["small", "subagent", "compaction"] {
-                if let Some(alias) = slots.get(slot).and_then(Value::as_str)
+            for slot in daimyo_types::crd::HarnessModelSlot::ALL {
+                if let Some(alias) = slots.get(slot.as_str()).and_then(Value::as_str)
                     && self.allows_model(alias)
                     && !models.iter().any(|existing| existing == alias)
                 {
@@ -2816,6 +2816,31 @@ mod tests {
         assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
         assert_eq!(compiled.image, format!("molecule-agent@{DIGEST}"));
         assert_eq!(compiled.config_contents["harness"]["kind"], "molecule");
+    }
+
+    #[tokio::test]
+    async fn molecule_decision_is_grant_checked_and_survives_key_narrowing() {
+        let mut spec = molecule_agent();
+        let bare = compile_molecule(&spec).await.unwrap();
+        assert!(bare.config_contents["harness"]["models"].is_null());
+        let default = "gemini/gemini-decision-2";
+        spec.grants.push(serde_json::from_value(json!({"name":"router","model":{"models":[default,"decision-alias"],"budgetUsd":1}})).unwrap());
+        for alias in [default, "decision-alias"] {
+            if alias != default {
+                spec.harness.as_mut().unwrap().models.decision = Some(alias.into());
+            }
+            let compiled = compile_molecule(&spec).await.unwrap();
+            let doc = &compiled.config_contents["harness"];
+            assert_eq!(doc["models"]["decision"], alias);
+            assert_eq!(doc["decisionGrant"], "router");
+            let narrowed = compiled
+                .harness_narrowed_models(&"ask".parse().unwrap(), None)
+                .unwrap();
+            assert_eq!(narrowed.iter().filter(|m| m.as_str() == alias).count(), 1);
+            assert_eq!(narrowed.len(), 2);
+        }
+        spec.harness.as_mut().unwrap().models.decision = Some("missing".into());
+        assert!(compile_molecule(&spec).await.is_err());
     }
 
     #[tokio::test]

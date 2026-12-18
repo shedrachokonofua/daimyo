@@ -1648,7 +1648,10 @@ impl HarnessKind {
             (
                 Self::ClaudeCode,
                 HarnessModelSlot::Small | HarnessModelSlot::Subagent
-            ) | (Self::Omp | Self::Strands, _)
+            ) | (
+                Self::Omp | Self::Strands,
+                HarnessModelSlot::Small | HarnessModelSlot::Subagent | HarnessModelSlot::Compaction
+            ) | (Self::Molecule, HarnessModelSlot::Decision)
         )
     }
 
@@ -1720,18 +1723,26 @@ pub enum HarnessModelSlot {
     Subagent,
     /// The model the CLI compacts context with.
     Compaction,
+    /// The Molecule skill router's decision endpoint.
+    Decision,
 }
 
 impl HarnessModelSlot {
     /// Every slot, in declaration order.
-    pub const ALL: [HarnessModelSlot; 3] = [Self::Small, Self::Subagent, Self::Compaction];
+    pub const ALL: [HarnessModelSlot; 4] = [
+        Self::Small,
+        Self::Subagent,
+        Self::Compaction,
+        Self::Decision,
+    ];
 
-    /// The wire name: `small`, `subagent` or `compaction`.
+    /// The slot name on the wire.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Small => "small",
             Self::Subagent => "subagent",
             Self::Compaction => "compaction",
+            Self::Decision => "decision",
         }
     }
 }
@@ -1744,8 +1755,8 @@ impl fmt::Display for HarnessModelSlot {
 
 /// The harness's model slots (§6.3): each alias must be allowed by the
 /// agent's model grant, and the kind must support the slot — a slot the
-/// CLI has no dial for is refused at admission, not silently ignored. An
-/// unset slot stays on the main [`HarnessSpec::model`] alias.
+/// CLI cannot use is refused at admission. Unset chat slots use the main
+/// [`HarnessSpec::model`] alias. Decisions require a separate granted model.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessModelSlots {
@@ -1761,6 +1772,9 @@ pub struct HarnessModelSlots {
     /// `compactionModel`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<String>,
+    /// Molecule skill routing alias for /v1/decisions. Defaults to gemini/gemini-decision-2 when granted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<String>,
 }
 
 impl HarnessModelSlots {
@@ -1770,6 +1784,7 @@ impl HarnessModelSlots {
             HarnessModelSlot::Small => self.small.as_deref(),
             HarnessModelSlot::Subagent => self.subagent.as_deref(),
             HarnessModelSlot::Compaction => self.compaction.as_deref(),
+            HarnessModelSlot::Decision => self.decision.as_deref(),
         }
     }
 
@@ -1786,6 +1801,7 @@ impl HarnessModelSlots {
         self.get(HarnessModelSlot::Small).is_none()
             && self.get(HarnessModelSlot::Subagent).is_none()
             && self.get(HarnessModelSlot::Compaction).is_none()
+            && self.get(HarnessModelSlot::Decision).is_none()
     }
 }
 
@@ -3581,7 +3597,7 @@ spec:
     fn harness_kind_knows_its_model_slots() {
         assert_eq!(
             HarnessModelSlot::ALL.map(|slot| slot.as_str()),
-            ["small", "subagent", "compaction"]
+            ["small", "subagent", "compaction", "decision"]
         );
         assert!(HarnessKind::ClaudeCode.supports(HarnessModelSlot::Small));
         assert!(HarnessKind::ClaudeCode.supports(HarnessModelSlot::Subagent));
@@ -3604,8 +3620,9 @@ spec:
         assert!(
             HarnessModelSlot::ALL
                 .iter()
-                .all(|slot| !HarnessKind::Molecule.supports(*slot)),
-            "molecule runs one model; its subagents use the same one"
+                .all(|slot| HarnessKind::Molecule.supports(*slot)
+                    == (*slot == HarnessModelSlot::Decision)),
+            "Molecule supports only the decision slot"
         );
     }
 

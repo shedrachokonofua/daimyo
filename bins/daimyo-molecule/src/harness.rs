@@ -19,6 +19,12 @@ use serde_json::{Map, Value};
 pub struct HarnessDoc {
     /// The model alias the model grant allows.
     pub model: String,
+    /// Resolved secondary models from the grant-checked revision.
+    #[serde(default)]
+    pub models: daimyo_types::crd::HarnessModelSlots,
+    /// The model grant authorizing the decision alias, resolved by the compiler.
+    #[serde(default)]
+    pub decision_grant: Option<String>,
     /// The agent's system prompt, memory note included.
     #[serde(default)]
     pub system_prompt: Option<String>,

@@ -1838,6 +1838,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tar",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -4275,6 +4276,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -4318,18 +4321,32 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures",
+ "getrandom 0.4.3",
  "hex",
  "http",
  "molecule-host",
+ "molecule-skills",
+ "opentelemetry",
  "reqwest 0.13.5",
  "rmcp",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sse-stream",
+ "tempfile",
  "tokio",
  "tracing",
+ "tracing-opentelemetry",
  "url",
+]
+
+[[package]]
+name = "molecule-skills"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "serde_yaml",
+ "sha2 0.10.9",
 ]
 
 [[package]]

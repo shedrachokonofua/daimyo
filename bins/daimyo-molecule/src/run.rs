@@ -2289,6 +2289,18 @@ struct TracedModelStream {
 
 #[async_trait::async_trait]
 impl molecule_host::hooks::ModelCompletionStream for TracedModelStream {
+    fn reported_usage(&self) -> Option<molecule_host::hooks::Usage> {
+        self.inner.reported_usage()
+    }
+
+    fn usage_reported(&self) -> bool {
+        self.inner.usage_reported()
+    }
+
+    fn cache_write_tokens(&self) -> Option<u64> {
+        self.inner.cache_write_tokens()
+    }
+
     async fn next_delta(&mut self) -> anyhow::Result<Option<molecule_host::hooks::ModelDelta>> {
         self.inner.next_delta().await
     }
@@ -2973,6 +2985,9 @@ impl Turn {
         }
         if run.mcp.any() {
             config = config.tool_provider(Arc::new(SharedMcpTools(run.mcp.clone())));
+        }
+        if let Some(router) = crate::decision::router(&run.doc, &run.grants) {
+            config = config.skill_router(router);
         }
         if effective.narrowed_skills {
             if !effective.skills.is_empty() {
