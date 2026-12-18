@@ -1037,44 +1037,106 @@ pub async fn deliver_swarm_event(
     payload: &Value,
     seq: i64,
 ) -> Result<()> {
-    let Some((item_kind, name)) = swarm_event_item(kind, payload) else {
-        return Ok(());
-    };
-    let instance: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status = 'active'",
-    )
-    .bind(swarm)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some(instance) = instance else {
-        return Ok(());
-    };
     let hop = payload
         .get("hop")
         .and_then(Value::as_i64)
         .and_then(|h| i32::try_from(h).ok())
         .unwrap_or(0);
-    deliver(
-        conn,
-        &instance,
-        org,
-        &NewItem {
-            id: ulid::Ulid::generate().to_string(),
-            kind: item_kind.to_owned(),
-            name,
-            payload: payload.clone(),
-            author_kind: match author_kind {
-                "user" | "service" | "member" | "engine" | "machine" => author_kind.to_owned(),
-                _ => "engine".to_owned(),
-            },
-            trust: "private".to_owned(),
-            sender: Some(actor.to_owned()),
-            hop,
-            dedupe_key: Some(format!("swarm-event:{seq}")),
-        },
-    )
-    .await?;
+    let author_kind = match author_kind {
+        "user" | "service" | "member" | "engine" | "machine" => author_kind.to_owned(),
+        _ => "engine".to_owned(),
+    };
+    let item = |kind: &str, name: Option<String>, dedupe: String| NewItem {
+        id: ulid::Ulid::generate().to_string(),
+        kind: kind.to_owned(),
+        name,
+        payload: payload.clone(),
+        author_kind: author_kind.clone(),
+        trust: "private".to_owned(),
+        sender: Some(actor.to_owned()),
+        hop,
+        dedupe_key: Some(dedupe),
+    };
+    if let Some((item_kind, name)) = swarm_event_item(kind, payload) {
+        let instance: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status = 'active'",
+        )
+        .bind(swarm)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(instance) = instance {
+            deliver(
+                conn,
+                &instance,
+                org,
+                &item(item_kind, name, format!("swarm-event:{seq}")),
+            )
+            .await?;
+        }
+    }
+    // Member machines hear the board items assigned to them and the
+    // messages addressed to them (#13).
+    for (alias, item_kind, name) in member_recipients(kind, payload) {
+        if alias == actor {
+            continue;
+        }
+        let instance: Option<String> = sqlx::query_scalar(
+            "SELECT mi.id FROM sessions s JOIN machine_instances mi \
+             ON mi.host_kind = 'session' AND mi.host_id = s.id AND mi.status = 'active' \
+             WHERE s.swarm_id = $1 AND s.swarm_alias = $2 AND s.state <> 'closed'",
+        )
+        .bind(swarm)
+        .bind(&alias)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(instance) = instance {
+            deliver(
+                conn,
+                &instance,
+                org,
+                &item(item_kind, name, format!("swarm-event:{seq}:{alias}")),
+            )
+            .await?;
+        }
+    }
     Ok(())
+}
+
+/// The member aliases a swarm event concerns, with the inbox item it
+/// becomes for each: the assignee of a board item, the recipients of a
+/// message.
+pub fn member_recipients(
+    kind: &str,
+    payload: &Value,
+) -> Vec<(String, &'static str, Option<String>)> {
+    let aliases = |v: Option<&Value>| -> Vec<String> {
+        match v {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let reserved = |a: &String| a != "swarm" && a != "owner";
+    match kind {
+        "swarm.item" => {
+            let name = swarm_event_item(kind, payload).and_then(|(_, name)| name);
+            aliases(payload.pointer("/item/assignee"))
+                .into_iter()
+                .filter(reserved)
+                .map(|a| (a, "board", name.clone()))
+                .collect()
+        }
+        "swarm.message" => aliases(payload.get("to"))
+            .into_iter()
+            .filter(reserved)
+            .map(|a| (a, "message", None))
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Appends an effect a decision added after its commit (a delivery to
@@ -1211,4 +1273,27 @@ pub async fn board_item_by_effect(
     .bind(key)
     .fetch_optional(conn)
     .await?)
+}
+
+#[cfg(test)]
+mod recipient_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn board_assignees_and_message_recipients_reach_member_machines() {
+        let item =
+            json!({"action": "updated", "item": {"status": "done", "assignee": "builder-1"}});
+        assert_eq!(
+            member_recipients("swarm.item", &item),
+            vec![("builder-1".to_owned(), "board", Some("done".to_owned()))]
+        );
+        let msg = json!({"to": ["a", "swarm", "owner", "b"]});
+        let to: Vec<String> = member_recipients("swarm.message", &msg)
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(to, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(member_recipients("swarm.member", &json!({"to": "a"})).is_empty());
+    }
 }

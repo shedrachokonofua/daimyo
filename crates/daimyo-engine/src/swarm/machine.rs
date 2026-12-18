@@ -149,6 +149,19 @@ pub(crate) async fn project(
     for item in &board {
         *counts.entry(item.status.clone()).or_default() += 1;
     }
+    // The same members as a list, for quorum, barrier and vote guards:
+    // `size(memberList.filter(m, m.state == 'done')) * 2 > size(memberList)`.
+    let member_list: Vec<Value> = by_alias
+        .iter()
+        .map(|(alias, m)| {
+            let mut m = m.clone();
+            if let Some(o) = m.as_object_mut() {
+                o.insert("alias".to_owned(), json!(alias));
+            }
+            m
+        })
+        .collect();
+    world.insert("memberList".to_owned(), Value::Array(member_list));
     world.insert("members".to_owned(), Value::Object(by_alias));
     let sandboxes: serde_json::Map<String, Value> =
         daimyo_store::swarm_sandboxes::list(conn, swarm)
@@ -264,7 +277,8 @@ pub(crate) async fn apply_effect(
                         body: json!({"signal": body["name"], "input": body["input"]}).to_string(),
                         files: Vec::new(),
                         correlation_id: None,
-                        metadata: Some(json!({"signal": body["name"], "hop": body["hop"]})),
+                        metadata: Some(json!({"signal": body["name"], "hop": body["hop"],
+                                              "causalHop": body["hop"].as_u64().unwrap_or(0) + 1})),
                         steer: None,
                         idempotency_key: format!("machine:{key}"),
                     },

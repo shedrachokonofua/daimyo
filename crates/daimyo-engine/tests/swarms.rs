@@ -2830,7 +2830,7 @@ async fn a_member_machine_state_reaches_the_swarm_machine_as_a_projection() {
             "states": {
                 "watching": {
                     "on": [{"event": {"kind": "member", "name": "state"},
-                            "when": "members.auth.state == 'working'", "to": "seen",
+                            "when": "members.auth.state == 'working' && size(memberList.filter(m, m.state == 'working')) * 2 >= size(memberList) - 1 && !memberList.all(m, m.busy)", "to": "seen",
                             "assign": {"who": "event.payload.alias"}}]
                 },
                 "seen": {"terminal": true}
@@ -3188,4 +3188,118 @@ async fn a_persistent_swarm_never_expires_and_renews_a_member_whose_session_ende
     }
     let view = swarms.flat_view(&h.owner(), &swarm.id).await.unwrap();
     assert!(!view.members.iter().any(|m| m.alias == "auth"));
+}
+
+async fn give_auth_a_machine(h: &SwarmHarness, def: serde_json::Value) {
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut spec = row.spec;
+    spec["sessions"]["machine"] = def;
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &spec,
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
+    let h = SwarmHarness::new().await;
+    give_auth_a_machine(
+        &h,
+        json!({
+            "initial": "idle",
+            "data": {"initial": {"heard": "[]"}},
+            "states": {
+                "idle": {"messages": "defer", "on": [
+                    {"event": {"kind": "board", "name": "created"},
+                     "assign": {"heard": "data.heard + ['board:' + event.payload.item.title]"}},
+                    {"event": {"kind": "signal", "name": "ping"},
+                     "assign": {"heard": "data.heard + ['ping:' + event.sender]"}},
+                    {"event": {"kind": "signal", "name": "news"},
+                     "assign": {"heard": "data.heard + ['news']"}}
+                ]}
+            }
+        }),
+    )
+    .await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "a",
+            "states": {"a": {"on": [
+                {"event": {"kind": "signal", "name": "go"}, "actions": [
+                    {"signal": {"to": "role:auth", "name": "ping"}},
+                    {"signal": {"to": "topic:updates", "name": "news"}}
+                ]}
+            ]}}
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    h.swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "audit".into(),
+                description: String::new(),
+                assignee: Some("auth".into()),
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+    h.swarms()
+        .deliver(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("go".into()),
+                input: json!({}),
+                idempotency_key: "go".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let auth = swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "auth")
+        .unwrap()
+        .session_id
+        .clone();
+    let mut heard = json!(null);
+    for _ in 0..60 {
+        daimyo_engine::session::machine_host::tick(&h.deps)
+            .await
+            .unwrap();
+        heard = h.sessions().machine(&h.owner(), &auth).await.unwrap().data["heard"].clone();
+        if heard.as_array().is_some_and(|a| a.len() == 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let heard: Vec<String> = serde_json::from_value(heard).unwrap();
+    assert!(heard.contains(&"board:audit".to_owned()), "{heard:?}");
+    assert!(
+        heard.iter().any(|h| h.starts_with("ping:swarm:")),
+        "{heard:?}"
+    );
+    assert!(heard.contains(&"news".to_owned()), "{heard:?}");
 }

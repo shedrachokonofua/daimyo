@@ -1306,6 +1306,15 @@ impl Swarms {
         crate::files::check_inputs(&mut tx, &self.deps, principal, &org, &req.files, None).await?;
 
         let (actor, next_hop, is_owner) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
+        // A machine signal posted to a plain member keeps its causal hop
+        // (#13); a stated hop can only raise the computed one.
+        let next_hop = req
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("causalHop"))
+            .and_then(Value::as_u64)
+            .and_then(|h| u32::try_from(h).ok())
+            .map_or(next_hop, |h| next_hop.max(h));
         if req.steer == Some(true) && !is_owner {
             return Err(Problem::new(ProblemKind::PolicyDenied)
                 .with_detail("only the swarm owner may set steer: true"));

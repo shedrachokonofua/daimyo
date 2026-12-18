@@ -1173,6 +1173,24 @@ async fn release_leases(
 /// The machine instance a signal target names, from `instance`'s host:
 /// `self`, `swarm` (the host's swarm machine), `session:<id>`, or a member
 /// alias of the host's swarm.
+/// A member's machine, or the member itself when it runs none.
+async fn member_target(
+    conn: &mut PgConnection,
+    session: &str,
+    alias: &str,
+) -> Result<Target, Problem> {
+    Ok(
+        match machines::get_by_host(conn, HOST, session)
+            .await
+            .map_err(unavailable)?
+            .filter(|t| t.status == "active")
+        {
+            Some(machine) => Target::Machine(machine.id),
+            None => Target::Member(alias.to_owned()),
+        },
+    )
+}
+
 async fn resolve_target(
     conn: &mut PgConnection,
     instance: &InstanceRow,
@@ -1202,6 +1220,43 @@ async fn resolve_target(
     let Some(swarm) = host.swarm_id() else {
         return Ok(Target::None);
     };
+    // `role:<name>` reaches every member of a role; `topic:<name>` every
+    // machine in the swarm (members and the swarm's own), which ignore it
+    // unless they handle the signal (#13).
+    if let Some(role) = to.strip_prefix("role:") {
+        let mut targets = Vec::new();
+        for member in machines::swarm_members(conn, swarm)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .filter(|m| crate::swarm::machine::alias_in_role(&m.alias, role))
+        {
+            targets.push(member_target(conn, &member.session_id, &member.alias).await?);
+        }
+        return Ok(Target::Many(targets));
+    }
+    if to.strip_prefix("topic:").is_some() {
+        let mut targets = Vec::new();
+        for member in machines::swarm_members(conn, swarm)
+            .await
+            .map_err(unavailable)?
+        {
+            if let Target::Machine(id) =
+                member_target(conn, &member.session_id, &member.alias).await?
+                && id != instance.id
+            {
+                targets.push(Target::Machine(id));
+            }
+        }
+        if let Some(own) = machines::get_by_host(conn, "swarm", swarm)
+            .await
+            .map_err(unavailable)?
+            .filter(|t| t.status == "active" && t.id != instance.id)
+        {
+            targets.push(Target::Machine(own.id));
+        }
+        return Ok(Target::Many(targets));
+    }
     let swarm_id: daimyo_types::ids::SwarmId = swarm
         .parse()
         .map_err(|err: daimyo_types::ids::IdError| internal(err))?;
@@ -1227,6 +1282,7 @@ async fn resolve_target(
 enum Target {
     Machine(String),
     Member(String),
+    Many(Vec<Target>),
     None,
 }
 
@@ -1246,7 +1302,55 @@ async fn signal(
     key: &str,
 ) -> Result<(), Problem> {
     let sender = format!("{}:{}", instance.host_kind, instance.host_id);
-    match resolve_target(conn, instance, host, to).await? {
+    // One causal hop cap across vectors (#13): machine signals, swarm
+    // messages and board wakes share the swarm's `maxHops`.
+    if let Some(swarm) = host.swarm_id() {
+        let cap: Option<i32> = sqlx::query_scalar("SELECT max_hops FROM swarms WHERE id = $1")
+            .bind(swarm)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+        if let Some(cap) = cap
+            && i64::from(hop) > i64::from(cap)
+        {
+            warn!(instance = %instance.id, to, hop, cap, "signal dropped past the swarm hop cap");
+            return Ok(());
+        }
+    }
+    let target = resolve_target(conn, instance, host, to).await?;
+    let targets = match target {
+        Target::Many(all) => all,
+        one => vec![one],
+    };
+    for (n, target) in targets.into_iter().enumerate() {
+        let key = if n == 0 {
+            key.to_owned()
+        } else {
+            format!("{key}:{n}")
+        };
+        route_signal(
+            conn, instance, extra, target, to, name, input, hop, &key, &sender,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_signal(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    extra: &mut Outbox,
+    target: Target,
+    to: &str,
+    name: &str,
+    input: &Value,
+    hop: u32,
+    key: &str,
+    sender: &str,
+) -> Result<(), Problem> {
+    let sender = sender.to_owned();
+    match target {
         Target::Machine(target) if target == instance.id => {
             deliver(
                 conn,
@@ -1273,6 +1377,7 @@ async fn signal(
                                 "hop": hop, "key": key});
             extra.push(conn, instance, effect).await?;
         }
+        Target::Many(_) => warn!(instance = %instance.id, to, "nested signal fan-out"),
         Target::None => warn!(instance = %instance.id, to, "signal target runs no machine"),
     }
     Ok(())
