@@ -8,6 +8,7 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod machine;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -219,7 +220,7 @@ pub struct CreateSwarmItem {
 }
 
 /// Request to optimistically update one work item in `swarm_items`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatchSwarmItemReq {
     /// Expected current version (CAS; `409 Conflict` on mismatch).
     pub version: i64,
@@ -2198,6 +2199,7 @@ async fn close_swarm_in(
         to_release.push((sid, ended));
     }
 
+    crate::session::machine_host::close_host(conn, machine::HOST, id.as_str()).await?;
     swarms::transition(conn, &id, SwarmState::Closing, SwarmState::Closed)
         .await
         .map_err(unavailable)?;
@@ -2789,6 +2791,24 @@ async fn insert_member_in_tx(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| unavailable("inserted member session disappeared"))?;
+    // A member whose agent declares a session machine runs it (#11): its
+    // state transitions reach the swarm as member events.
+    if let Some(def) = sessions_spec.machine.as_ref() {
+        crate::session::machine_host::attach(
+            deps,
+            conn,
+            principal,
+            &row,
+            def,
+            crate::session::machine_host::ceiling(
+                compiled.operations.iter().map(|op| op.name.to_string()),
+                compiled.grants.iter().map(|g| g.name.clone()),
+            ),
+            None,
+            &format!("member:{sid}"),
+        )
+        .await?;
+    }
     member_view_of(&row)
 }
 

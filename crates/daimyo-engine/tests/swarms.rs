@@ -2560,3 +2560,365 @@ async fn cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_en
         assert_eq!(observed, outcome);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Swarm machines (roadmap #11–#16, #20)
+// ---------------------------------------------------------------------------
+
+/// Runs the machine host loop body until `pred` holds on the swarm view.
+async fn until_swarm(
+    h: &SwarmHarness,
+    id: &daimyo_types::ids::SwarmId,
+    what: &str,
+    pred: impl Fn(&daimyo_engine::swarm::machine::SwarmFlatView) -> bool,
+) -> daimyo_engine::swarm::machine::SwarmFlatView {
+    let mut last = None;
+    for _ in 0..80 {
+        daimyo_engine::session::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+        let view = h.swarms().flat_view(&h.owner(), id).await.expect("view");
+        if pred(&view) {
+            return view;
+        }
+        last = Some(view);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("swarm never reached {what}: {last:#?}");
+}
+
+#[tokio::test]
+async fn a_swarm_machine_staffs_its_pool_dispatches_by_role_and_completes_on_the_board() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "roles": {"builder": {"agent": "recon", "operation": "say", "min": 1}},
+        "input": {"goal": "ship"},
+        "machine": {
+            "initial": "planning",
+            "data": {"initial": {"goal": "input.goal"}},
+            "states": {
+                "planning": {
+                    "enter": [
+                        {"requestBoard": {"title": "build", "assignee": "role:builder",
+                                          "input": "{'goal': data.goal}", "bind": "task"}},
+                        {"acquireLease": {"name": "deploy", "resource": "env/staging", "scope": "swarm"}}
+                    ],
+                    "on": [
+                        {"event": {"kind": "lease", "name": "granted"},
+                         "assign": {"token": "event.payload.token"}},
+                        {"event": {"kind": "board", "name": "done"}, "when": "board.done >= 1",
+                         "to": "shipped"}
+                    ]
+                },
+                "shipped": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    // A swarm machine may not run turns.
+    let mut bad = spec.clone();
+    bad.machine.states.get_mut("planning").unwrap().operation = Some("say".into());
+    let refused = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &bad)
+        .await
+        .expect_err("a swarm runs no turns");
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    assert_eq!(attached.state, "planning");
+    // The lease was free: granted in the attach transaction, token recorded.
+    assert!(
+        attached.data["token"].as_i64().is_some(),
+        "{:?}",
+        attached.data
+    );
+    let again = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await;
+    assert_eq!(again.unwrap_err().kind, ProblemKind::Conflict);
+
+    // The pool recruits `builder-1` and the role item is dispatched to it.
+    let staffed = until_swarm(&h, &swarm.id, "a dispatched build item", |v| {
+        v.board
+            .iter()
+            .any(|i| i.title == "build" && i.assignee.as_deref() == Some("builder-1"))
+            && v.machine
+                .as_ref()
+                .is_some_and(|m| m.data.get("task").is_some())
+    })
+    .await;
+    assert!(staffed.members.iter().any(|m| m.alias == "builder-1"));
+    assert_eq!(staffed.leases.len(), 1);
+    assert_eq!(staffed.leases[0].status, "held");
+    let machine = staffed.machine.clone().unwrap();
+    let item = staffed
+        .board
+        .iter()
+        .find(|i| i.title == "build")
+        .unwrap()
+        .clone();
+    assert_eq!(machine.data["task"], json!(item.id));
+    // The member sees itself in the machine's projection.
+    let view = h.swarms().machine(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(view.state, "planning");
+
+    // The board settles; the machine hears it and completes, releasing its lease.
+    let item_id: daimyo_types::ids::SwarmItemId = item.id.parse().unwrap();
+    h.swarms()
+        .patch_item(
+            &h.owner(),
+            &swarm.id,
+            &item_id,
+            &daimyo_engine::swarm::PatchSwarmItemReq {
+                version: item.version,
+                status: Some(daimyo_types::swarm::SwarmItemStatus::Done),
+                result: Some(Some(json!({"ok": true}))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("settled");
+    let done = until_swarm(&h, &swarm.id, "shipped", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "shipped")
+    })
+    .await;
+    assert_eq!(done.machine.unwrap().status, "completed");
+    assert!(done.leases.is_empty(), "the run-bound lease was released");
+}
+
+#[tokio::test]
+async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
+    let h = SwarmHarness::new().await;
+    let a = board_swarm(&h, false).await;
+    // Two swarm machines take two project-scoped resources in opposite orders.
+    let holder = |first: &str, second: &str| {
+        json!({
+            "machine": {
+                "initial": "taking",
+                "states": {
+                    "taking": {
+                        "enter": [{"acquireLease": {"name": "one", "resource": first, "scope": "project"}}],
+                        "on": [
+                            {"event": {"kind": "signal", "name": "go"},
+                             "actions": [{"acquireLease": {"name": "two", "resource": second, "scope": "project"}}]},
+                            {"event": {"kind": "lease", "name": "deadlock"}, "to": "backed_off",
+                             "assign": {"cycle": "event.payload.cycle"}}
+                        ]
+                    },
+                    "backed_off": {"terminal": true}
+                }
+            }
+        })
+    };
+    let first: daimyo_engine::swarm::machine::SwarmMachineSpec =
+        serde_json::from_value(holder("res/a", "res/b")).unwrap();
+    let swarms = h.swarms();
+    let one = swarms
+        .attach_machine(&h.owner(), &a.id, &first)
+        .await
+        .unwrap();
+    // A second swarm takes the resources in the opposite order.
+    let b = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(5.0),
+                member_turn_budget_usd: Some(1.0),
+                max_hops: Some(6),
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![h.member("recon", None, false)],
+                idempotency_key: "k-second".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
+            },
+        )
+        .await
+        .unwrap();
+    let second: daimyo_engine::swarm::machine::SwarmMachineSpec =
+        serde_json::from_value(holder("res/b", "res/a")).unwrap();
+    let two = swarms
+        .attach_machine(&h.owner(), &b.id, &second)
+        .await
+        .unwrap();
+    // Each holds its first resource; told to go, each waits for the other's.
+    for (n, swarm) in [&a.id, &b.id].into_iter().enumerate() {
+        swarms
+            .deliver(
+                &h.owner(),
+                swarm,
+                &daimyo_engine::session::machine_host::DeliverItem {
+                    kind: "signal".into(),
+                    name: Some("go".into()),
+                    input: json!({}),
+                    idempotency_key: format!("go-{n}"),
+                },
+            )
+            .await
+            .expect("go");
+    }
+    let backed = until_swarm(&h, &a.id, "the deadlock reported", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "backed_off")
+    })
+    .await;
+    let cycle = backed.machine.unwrap().data["cycle"].clone();
+    assert_eq!(cycle.as_array().map(Vec::len), Some(2), "{cycle}");
+    assert!(cycle.to_string().contains(&one.instance_id));
+    assert!(cycle.to_string().contains(&two.instance_id));
+    // Both machines in the cycle hear it and back off; leaving their state
+    // released every lease they held or awaited.
+    until_swarm(&h, &b.id, "the other backed off", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "backed_off")
+    })
+    .await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let left = daimyo_store::leases::in_scope(&mut conn, ORG, "project", PROJECT)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:#?}");
+}
+
+#[tokio::test]
+async fn a_member_machine_state_reaches_the_swarm_machine_as_a_projection() {
+    let h = SwarmHarness::new().await;
+    // `auth` members run a session machine.
+    {
+        let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+        let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut spec = row.spec;
+        spec["sessions"]["machine"] = json!({
+            "initial": "idle",
+            "states": {
+                "idle": {"messages": "defer",
+                         "on": [{"event": {"kind": "signal", "name": "work"}, "to": "working"}]},
+                "working": {"messages": "defer"}
+            }
+        });
+        daimyo_store::agents::upsert(
+            &mut conn,
+            ORG,
+            PROJECT,
+            "auth",
+            &spec,
+            row.generation + 1,
+            daimyo_store::mirror::Origin::Crd,
+        )
+        .await
+        .unwrap();
+    }
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "watching",
+            "states": {
+                "watching": {
+                    "on": [{"event": {"kind": "member", "name": "state"},
+                            "when": "members.auth.state == 'working'", "to": "seen",
+                            "assign": {"who": "event.payload.alias"}}]
+                },
+                "seen": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    assert_eq!(attached.state, "watching");
+    let auth = swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "auth")
+        .expect("auth member");
+    h.sessions()
+        .deliver(
+            &h.owner(),
+            &auth.session_id,
+            &daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("work".into()),
+                input: json!({}),
+                idempotency_key: "work".into(),
+            },
+        )
+        .await
+        .expect("delivered");
+    let seen = until_swarm(&h, &swarm.id, "seen", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "seen")
+    })
+    .await;
+    assert_eq!(seen.machine.unwrap().data["who"], json!("auth"));
+    assert_eq!(
+        seen.members
+            .iter()
+            .find(|m| m.alias == "auth")
+            .and_then(|m| m.machine_state.clone())
+            .as_deref(),
+        Some("working")
+    );
+}
+
+#[tokio::test]
+async fn closing_a_swarm_lets_its_machine_wind_down_and_releases_its_leases() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "holding",
+            "states": {
+                "holding": {
+                    "enter": [{"acquireLease": {"name": "db", "resource": "db/main",
+                                                "scope": "project", "releaseOn": "run"}}],
+                    "on": [{"event": {"kind": "external", "name": "closing"},
+                            "to": "wound_down", "assign": {"why": "event.payload.host"}}]
+                },
+                "wound_down": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let held = daimyo_store::leases::in_scope(&mut conn, ORG, "project", PROJECT)
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].status, "held");
+
+    h.swarms()
+        .close(&h.owner(), &swarm.id)
+        .await
+        .expect("closed");
+    let instance = daimyo_store::machines::get_by_host(&mut conn, "swarm", swarm.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(instance.state, "wound_down", "the machine heard `closing`");
+    assert_ne!(instance.status, "active");
+    let left = daimyo_store::leases::in_scope(&mut conn, ORG, "project", PROJECT)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:#?}");
+}

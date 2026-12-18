@@ -3243,6 +3243,7 @@ pub(crate) async fn close_in(
         .await
         .map_err(unavailable)?;
     jobs::suppress_wakes(conn, id).await.map_err(unavailable)?;
+    machine_host::close_host(conn, machine_host::HOST, id.as_str()).await?;
     timers::cancel_all_session_alarms(conn, id.as_str())
         .await
         .map_err(unavailable)?;

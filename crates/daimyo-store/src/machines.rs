@@ -44,6 +44,8 @@ pub struct InstanceRow {
     pub principal: Value,
     /// The turn the machine waits on.
     pub turn_task: Option<String>,
+    /// A swarm machine's declared role pools.
+    pub roles: Value,
     /// CAS version.
     pub version: i64,
     /// Journal sequence of the last committed decision.
@@ -59,7 +61,7 @@ pub struct InstanceRow {
 macro_rules! instance_columns {
     () => {
         "id, org_id, project, host_kind, host_id, def, def_hash, revision, snapshot, state, status, \
-         ceiling, principal, turn_task, version, journal_seq, needs_pump, created_at, updated_at"
+         ceiling, principal, turn_task, roles, version, journal_seq, needs_pump, created_at, updated_at"
     };
 }
 
@@ -79,6 +81,7 @@ fn instance(row: PgRow) -> Result<InstanceRow> {
         ceiling: row.try_get("ceiling")?,
         principal: row.try_get("principal")?,
         turn_task: row.try_get("turn_task")?,
+        roles: row.try_get("roles")?,
         version: row.try_get("version")?,
         journal_seq: row.try_get("journal_seq")?,
         needs_pump: row.try_get("needs_pump")?,
@@ -938,4 +941,274 @@ pub async fn fail(conn: &mut PgConnection, id: &str, reason: &str) -> Result<()>
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Sets a swarm machine's role pools.
+pub async fn set_roles(conn: &mut PgConnection, id: &str, roles: &Value) -> Result<()> {
+    sqlx::query("UPDATE machine_instances SET roles = $2 WHERE id = $1")
+        .bind(id)
+        .bind(roles)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Active instances of a host kind (bounded), for reconcilers.
+pub async fn active_of_kind(
+    conn: &mut PgConnection,
+    host_kind: &str,
+    limit: i64,
+) -> Result<Vec<InstanceRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances WHERE host_kind = $1 AND status = 'active' ORDER BY updated_at LIMIT $2"
+    ))
+    .bind(host_kind)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(instance)
+    .collect()
+}
+
+/// Patches one top-level key of an instance's snapshot `data` (a bound
+/// board item id, #12), bumping its version.
+pub async fn bind_data(conn: &mut PgConnection, id: &str, key: &str, value: &Value) -> Result<()> {
+    sqlx::query(
+        "UPDATE machine_instances SET snapshot = jsonb_set(snapshot, ARRAY['data', $2], $3, true), \
+         version = version + 1, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(key)
+    .bind(value)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Maps a swarm event to the inbox item a swarm machine sees (#13):
+/// `(kind, name)`, or `None` for events a machine does not take.
+pub fn swarm_event_item(kind: &str, payload: &Value) -> Option<(&'static str, Option<String>)> {
+    let action = payload.get("action").and_then(Value::as_str);
+    match kind {
+        "swarm.member" => Some(("member", action.map(str::to_owned))),
+        "swarm.item" => Some((
+            "board",
+            match action {
+                // An update is named by the status it reached: `done`, `failed`, ….
+                Some("updated") => payload
+                    .pointer("/item/status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                other => other.map(str::to_owned),
+            },
+        )),
+        "swarm.approval" => Some(("approval", action.map(str::to_owned))),
+        "swarm.idle" => Some(("external", Some("idle".to_owned()))),
+        "swarm.state" => Some((
+            "external",
+            payload
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|s| format!("swarm.{s}")),
+        )),
+        // Only messages addressed to the swarm itself reach its machine.
+        "swarm.message" => payload
+            .get("to")
+            .and_then(Value::as_array)
+            .is_some_and(|to| to.iter().any(|t| t == "swarm"))
+            .then_some(("message", None)),
+        _ => None,
+    }
+}
+
+/// Delivers a swarm event into the swarm's machine inbox, in the event's
+/// transaction (reactive boards, #13). No-op for a swarm without a machine.
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_swarm_event(
+    conn: &mut PgConnection,
+    swarm: &str,
+    org: &str,
+    kind: &str,
+    actor: &str,
+    author_kind: &str,
+    payload: &Value,
+    seq: i64,
+) -> Result<()> {
+    let Some((item_kind, name)) = swarm_event_item(kind, payload) else {
+        return Ok(());
+    };
+    let instance: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status = 'active'",
+    )
+    .bind(swarm)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(instance) = instance else {
+        return Ok(());
+    };
+    let hop = payload
+        .get("hop")
+        .and_then(Value::as_i64)
+        .and_then(|h| i32::try_from(h).ok())
+        .unwrap_or(0);
+    deliver(
+        conn,
+        &instance,
+        org,
+        &NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: item_kind.to_owned(),
+            name,
+            payload: payload.clone(),
+            author_kind: match author_kind {
+                "user" | "service" | "member" | "engine" | "machine" => author_kind.to_owned(),
+                _ => "engine".to_owned(),
+            },
+            trust: "private".to_owned(),
+            sender: Some(actor.to_owned()),
+            hop,
+            dedupe_key: Some(format!("swarm-event:{seq}")),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// Appends an effect a decision added after its commit (a delivery to
+/// another instance, swarm work). Its ordinal follows the decision's own,
+/// taken under the instance lock the caller holds.
+pub async fn push_effect(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    org_id: &str,
+    journal_seq: i64,
+    effect: &Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO machine_effects (instance_id, org_id, journal_seq, ordinal, effect) \
+         SELECT $1, $2, $3, GREATEST(10000, COALESCE(MAX(ordinal), 0) + 1), $4 \
+         FROM machine_effects WHERE instance_id = $1 AND journal_seq = $3",
+    )
+    .bind(instance_id)
+    .bind(org_id)
+    .bind(journal_seq)
+    .bind(effect)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// One swarm member as a swarm machine sees it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberProjection {
+    /// Alias.
+    pub alias: String,
+    /// Its session.
+    pub session_id: String,
+    /// Session state (`hot`, `cold`, …).
+    pub session_state: String,
+    /// Last activity.
+    pub last_activity_at: DateTime<Utc>,
+    /// Its machine's state, when it runs one.
+    pub machine_state: Option<String>,
+    /// Its machine's status.
+    pub machine_status: Option<String>,
+    /// The turn its machine waits on.
+    pub turn_task: Option<String>,
+}
+
+/// The open members of a swarm with their machine state (#11).
+pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<MemberProjection>> {
+    let rows = sqlx::query(
+        "SELECT s.swarm_alias, s.id, s.state, s.last_activity_at, mi.state AS machine_state, \
+         mi.status AS machine_status, mi.turn_task FROM sessions s \
+         LEFT JOIN machine_instances mi ON mi.host_kind = 'session' AND mi.host_id = s.id \
+         WHERE s.swarm_id = $1 AND s.state <> 'closed' AND s.swarm_alias IS NOT NULL \
+         ORDER BY s.swarm_alias",
+    )
+    .bind(swarm)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(MemberProjection {
+                alias: row.try_get("swarm_alias")?,
+                session_id: row.try_get("id")?,
+                session_state: row.try_get("state")?,
+                last_activity_at: row.try_get("last_activity_at")?,
+                machine_state: row.try_get("machine_state")?,
+                machine_status: row.try_get("machine_status")?,
+                turn_task: row.try_get("turn_task")?,
+            })
+        })
+        .collect()
+}
+
+/// One board item, brief.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardBrief {
+    /// Id.
+    pub id: String,
+    /// Title.
+    pub title: String,
+    /// Status.
+    pub status: String,
+    /// Assignee alias.
+    pub assignee: Option<String>,
+    /// The role pool it waits for, when requested as `role:<name>`.
+    pub role: Option<String>,
+    /// CAS version.
+    pub version: i64,
+    /// Blockers.
+    pub blocked_by: Vec<String>,
+}
+
+/// A swarm's board items, newest last (bounded).
+pub async fn board_brief(
+    conn: &mut PgConnection,
+    swarm: &str,
+    limit: i64,
+) -> Result<Vec<BoardBrief>> {
+    let rows = sqlx::query(
+        "SELECT id, title, status, assignee, version, blocked_by, metadata->>'role' AS role \
+         FROM board_items \
+         WHERE swarm_id = $1 ORDER BY created_at LIMIT $2",
+    )
+    .bind(swarm)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(BoardBrief {
+                id: row.try_get("id")?,
+                title: row.try_get("title")?,
+                status: row.try_get("status")?,
+                assignee: row.try_get("assignee")?,
+                role: row.try_get("role")?,
+                version: row.try_get("version")?,
+                blocked_by: row.try_get("blocked_by")?,
+            })
+        })
+        .collect()
+}
+
+/// The board item a machine effect created, if it did (idempotent apply).
+pub async fn board_item_by_effect(
+    conn: &mut PgConnection,
+    swarm: &str,
+    key: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM board_items WHERE swarm_id = $1 AND metadata->>'machineEffect' = $2 LIMIT 1",
+    )
+    .bind(swarm)
+    .bind(key)
+    .fetch_optional(conn)
+    .await?)
 }

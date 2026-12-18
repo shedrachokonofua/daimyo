@@ -241,6 +241,12 @@ fn authenticated_routes(
             get(swarms::swarm_recent_events),
         )
         .route(
+            "/v1/swarms/{id}/machine",
+            get(swarms::get_swarm_machine).put(swarms::put_swarm_machine),
+        )
+        .route("/v1/swarms/{id}/inbox", post(swarms::post_swarm_inbox))
+        .route("/v1/swarms/{id}/view", get(swarms::get_swarm_view))
+        .route(
             "/v1/orgs/{org}/projects/{project}/workflows/{workflow}/runs",
             post(workflows::start_workflow_run),
         )

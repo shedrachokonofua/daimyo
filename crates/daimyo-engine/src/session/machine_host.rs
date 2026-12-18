@@ -54,6 +54,71 @@ pub struct Pumped {
     pub decisions: usize,
 }
 
+/// What runs a machine: a session or a swarm.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Host {
+    /// A session machine.
+    Session(sessions::SessionRow),
+    /// A swarm's collective machine.
+    Swarm(daimyo_store::swarms::SwarmRow),
+}
+
+impl Host {
+    /// The swarm the host belongs to (a member session's, or the swarm itself).
+    pub(crate) fn swarm_id(&self) -> Option<&str> {
+        match self {
+            Host::Session(row) => row.swarm_id.as_deref(),
+            Host::Swarm(swarm) => Some(swarm.id.as_str()),
+        }
+    }
+}
+
+async fn load_host(conn: &mut PgConnection, instance: &InstanceRow) -> Result<Host, Problem> {
+    if instance.host_kind == HOST {
+        let session: SessionId = instance
+            .host_id
+            .parse()
+            .map_err(|err: daimyo_types::ids::IdError| internal(err))?;
+        return Ok(Host::Session(load_row(conn, &session).await?));
+    }
+    let swarm: daimyo_types::ids::SwarmId = instance
+        .host_id
+        .parse()
+        .map_err(|err: daimyo_types::ids::IdError| internal(err))?;
+    daimyo_store::swarms::get(conn, &swarm)
+        .await
+        .map_err(unavailable)?
+        .map(Host::Swarm)
+        .ok_or_else(|| internal(format!("swarm {swarm} is gone")))
+}
+
+/// The read-only projections a machine sees beside `data`: its `leases`,
+/// and for a swarm (or a member of one) the swarm's `members` and `board`.
+async fn world(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    host: &Host,
+) -> Result<serde_json::Map<String, Value>, Problem> {
+    let mut world = serde_json::Map::new();
+    let mut leases = serde_json::Map::new();
+    for lease in daimyo_store::leases::of_instance(conn, &instance.id)
+        .await
+        .map_err(unavailable)?
+    {
+        leases.insert(
+            lease.holder_name.clone(),
+            json!({"resource": lease.resource, "status": lease.status, "mode": lease.mode,
+                   "token": lease.fencing_token}),
+        );
+    }
+    world.insert("leases".to_owned(), Value::Object(leases));
+    if let Some(swarm) = host.swarm_id() {
+        crate::swarm::machine::project(conn, swarm, &mut world).await?;
+    }
+    Ok(world)
+}
+
 /// The provenance a principal's delivery carries, authenticated by the host:
 /// `(author kind, trust, sender)`.
 pub fn provenance(principal: &Principal) -> (AuthorKind, AgentTrust, String) {
@@ -106,7 +171,7 @@ pub fn def_hash(def: &Value) -> String {
 /// delivers `first` (the creation message, if any) as its first item. The
 /// machine's `input` is that message.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn attach(
+pub(crate) async fn attach(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     principal: &Principal,
@@ -141,6 +206,7 @@ pub(super) async fn attach(
         ceiling: serde_json::to_value(&ceiling).map_err(internal)?,
         principal: serde_json::to_value(principal).map_err(internal)?,
         turn_task: None,
+        roles: json!({}),
         version: 0,
         journal_seq: 0,
         needs_pump: true,
@@ -171,12 +237,12 @@ pub(super) async fn attach(
         .map_err(unavailable)?
         .ok_or_else(|| internal("machine instance vanished"))?;
     let mut out = Pumped::default();
-    let mut row = row.clone();
+    let mut host = Host::Session(row.clone());
     apply_decision(
-        deps,
+        Some(deps),
         conn,
         &mut instance,
-        &mut row,
+        &mut host,
         principal,
         &start,
         &mut out,
@@ -185,7 +251,7 @@ pub(super) async fn attach(
     if let Some(first) = first {
         deliver_message(conn, &instance, principal, first, Some(key)).await?;
     }
-    let more = pump_locked(deps, conn, instance, &mut row).await?;
+    let more = pump_locked(deps, conn, instance, &mut host).await?;
     out.turns.extend(more.turns);
     Ok(out.turns.into_iter().next())
 }
@@ -202,6 +268,196 @@ pub(super) fn held(session: &SessionId, receipt: &Receipt) -> Problem {
         .with_extra("inboxItem", json!(receipt.id))
         .with_extra("inboxSeq", json!(receipt.seq))
         .with_extra("duplicate", json!(receipt.duplicate))
+}
+
+/// The machine a host runs, if any.
+pub(crate) async fn instance_of_host(
+    conn: &mut PgConnection,
+    host_kind: &str,
+    host_id: &str,
+) -> Result<Option<InstanceRow>, Problem> {
+    machines::get_by_host(conn, host_kind, host_id)
+        .await
+        .map_err(unavailable)
+}
+
+/// Attaches a collective machine to a swarm, in the caller's transaction,
+/// and settles its start (#11).
+pub(crate) async fn attach_swarm(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    swarm: daimyo_store::swarms::SwarmRow,
+    def: &MachineDef,
+    roles: &Value,
+    input: Value,
+) -> Result<InstanceRow, Problem> {
+    let ceiling = crate::swarm::machine::swarm_ceiling();
+    let def_value = serde_json::to_value(def).map_err(internal)?;
+    let id = ulid::Ulid::generate().to_string();
+    let host = Host::Swarm(swarm.clone());
+    // The start sees the swarm as it is: members and board in scope.
+    let probe = InstanceRow {
+        id: id.clone(),
+        org_id: swarm.org_id.clone(),
+        project: swarm.project.clone(),
+        host_kind: "swarm".to_owned(),
+        host_id: swarm.id.clone(),
+        def: def_value.clone(),
+        def_hash: def_hash(&def_value),
+        revision: None,
+        snapshot: Value::Null,
+        state: String::new(),
+        status: "active".to_owned(),
+        ceiling: serde_json::to_value(&ceiling).map_err(internal)?,
+        principal: serde_json::to_value(principal).map_err(internal)?,
+        turn_task: None,
+        roles: roles.clone(),
+        version: 0,
+        journal_seq: 0,
+        needs_pump: true,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    };
+    let world = world(conn, &probe, &host).await?;
+    let start = daimyo_machine::eval::start_in(
+        def,
+        input,
+        &HostContext {
+            now: Utc::now(),
+            ceiling: ceiling.clone(),
+        },
+        world,
+    )
+    .map_err(|err| {
+        Problem::new(ProblemKind::InvalidInput).with_detail(format!("swarm machine: {err}"))
+    })?;
+    machines::insert(
+        conn,
+        &machines::NewInstance {
+            id: id.clone(),
+            org_id: probe.org_id.clone(),
+            project: probe.project.clone(),
+            host_kind: "swarm".to_owned(),
+            host_id: probe.host_id.clone(),
+            def: def_value,
+            def_hash: probe.def_hash.clone(),
+            revision: None,
+            snapshot: serde_json::to_value(&start.snapshot).map_err(internal)?,
+            state: start.snapshot.state.clone(),
+            ceiling: probe.ceiling.clone(),
+            principal: probe.principal.clone(),
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    machines::set_roles(conn, &id, roles)
+        .await
+        .map_err(unavailable)?;
+    let mut instance = machines::lock(conn, &id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| internal("machine instance vanished"))?;
+    let mut host = host;
+    let mut out = Pumped::default();
+    apply_decision(
+        Some(deps),
+        conn,
+        &mut instance,
+        &mut host,
+        principal,
+        &start,
+        &mut out,
+    )
+    .await?;
+    pump_locked(deps, conn, instance, &mut host).await?;
+    machines::get(conn, &id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| internal("machine instance vanished"))
+}
+
+/// Closes the machine of a closing host, in the host's close transaction
+/// (#20): the machine hears `external`/`closing` and takes one bounded
+/// settle — its compensating board settlements, signals and lease
+/// releases are journaled and applied — then it is closed and every lease
+/// it holds or awaits is released to the next waiter. No turn starts.
+pub(crate) async fn close_host(
+    conn: &mut PgConnection,
+    host_kind: &str,
+    host_id: &str,
+) -> Result<(), Problem> {
+    let Some(instance) = machines::get_by_host(conn, host_kind, host_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    let Some(mut instance) = machines::lock(conn, &instance.id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    if instance.status == "active" {
+        deliver(
+            conn,
+            &instance,
+            EventKind::External,
+            Some("closing".to_owned()),
+            json!({"host": format!("{host_kind}:{host_id}")}),
+            AuthorKind::Engine,
+            AgentTrust::Private,
+            None,
+            0,
+            Some(format!("closing:{}", instance.id)),
+        )
+        .await?;
+        instance.version = machines::get(conn, &instance.id)
+            .await
+            .map_err(unavailable)?
+            .map_or(instance.version, |i| i.version);
+        let mut host = load_host(conn, &instance).await?;
+        let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
+        let mut snap: Snapshot =
+            serde_json::from_value(instance.snapshot.clone()).map_err(internal)?;
+        snap.world = world(conn, &instance, &host).await?;
+        let principal: Principal =
+            serde_json::from_value(instance.principal.clone()).map_err(internal)?;
+        let items: Vec<InboxItem> = machines::pending(conn, &instance.id, PENDING_LIMIT)
+            .await
+            .map_err(unavailable)?
+            .iter()
+            .filter_map(to_item)
+            .collect();
+        let host_ctx = HostContext {
+            now: Utc::now(),
+            ceiling: serde_json::from_value(instance.ceiling.clone()).map_err(internal)?,
+        };
+        if let Ok(decisions) = daimyo_machine::settle(&def, &snap, &items, &host_ctx, MAX_STEPS) {
+            let mut out = Pumped::default();
+            for decision in &decisions {
+                apply_decision(
+                    None,
+                    conn,
+                    &mut instance,
+                    &mut host,
+                    &principal,
+                    decision,
+                    &mut out,
+                )
+                .await?;
+            }
+        }
+    }
+    let mut extra = Outbox {
+        seq: instance.journal_seq,
+    };
+    release_leases(conn, &instance, &mut extra, None, None).await?;
+    machines::close(conn, host_kind, host_id)
+        .await
+        .map_err(unavailable)?;
+    Ok(())
 }
 
 /// The active machine of a session, if it runs one.
@@ -291,12 +547,8 @@ pub(crate) async fn pump(
             .map_err(unavailable)?;
         return Ok(Pumped::default());
     }
-    let session: SessionId = instance
-        .host_id
-        .parse()
-        .map_err(|err: daimyo_types::ids::IdError| internal(err))?;
-    let mut row = load_row(conn, &session).await?;
-    pump_locked(deps, conn, instance, &mut row).await
+    let mut host = load_host(conn, &instance).await?;
+    pump_locked(deps, conn, instance, &mut host).await
 }
 
 fn to_item(row: &machines::InboxRow) -> Option<InboxItem> {
@@ -322,11 +574,12 @@ async fn pump_locked(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     mut instance: InstanceRow,
-    row: &mut sessions::SessionRow,
+    host_row: &mut Host,
 ) -> Result<Pumped, Problem> {
     let mut out = Pumped::default();
     let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
-    let snap: Snapshot = serde_json::from_value(instance.snapshot.clone()).map_err(internal)?;
+    let mut snap: Snapshot = serde_json::from_value(instance.snapshot.clone()).map_err(internal)?;
+    snap.world = world(conn, &instance, host_row).await?;
     let principal: Principal =
         serde_json::from_value(instance.principal.clone()).map_err(internal)?;
     let ceiling: Capabilities =
@@ -353,10 +606,10 @@ async fn pump_locked(
     let saturated = decisions.len() >= MAX_STEPS;
     for decision in &decisions {
         apply_decision(
-            deps,
+            Some(deps),
             conn,
             &mut instance,
-            row,
+            host_row,
             &principal,
             decision,
             &mut out,
@@ -385,14 +638,21 @@ fn status_of(snap: &Snapshot) -> &'static str {
     }
 }
 
-/// Whether the session host applies `effect` in the decision's transaction.
-fn in_transaction(effect: &Effect) -> bool {
+/// Whether the host applies `effect` in the decision's transaction; the
+/// rest go to the effects outbox and apply after commit.
+fn in_transaction(effect: &Effect, host: &Host) -> bool {
+    let turns = matches!(host, Host::Session(_));
+    match effect {
+        Effect::RunTurn { .. } | Effect::Steer { .. } | Effect::Interrupt { .. } => turns,
+        Effect::AcquireLease { .. } | Effect::ReleaseLease { .. } => true,
+        other => in_transaction_always(other),
+    }
+}
+
+fn in_transaction_always(effect: &Effect) -> bool {
     matches!(
         effect,
-        Effect::RunTurn { .. }
-            | Effect::Steer { .. }
-            | Effect::Interrupt { .. }
-            | Effect::Signal { .. }
+        Effect::Signal { .. }
             | Effect::Emit { .. }
             | Effect::Alarm { .. }
             | Effect::CancelAlarm { .. }
@@ -405,10 +665,10 @@ fn in_transaction(effect: &Effect) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 async fn apply_decision(
-    deps: &EngineDeps,
+    deps: Option<&EngineDeps>,
     conn: &mut PgConnection,
     instance: &mut InstanceRow,
-    row: &mut sessions::SessionRow,
+    host_row: &mut Host,
     principal: &Principal,
     decision: &Decision,
     out: &mut Pumped,
@@ -444,7 +704,7 @@ async fn apply_decision(
         .effects
         .iter()
         .enumerate()
-        .filter(|(_, e)| !in_transaction(e))
+        .filter(|(_, e)| !in_transaction(e, host_row))
         .map(|(i, e)| {
             (
                 i32::try_from(i).unwrap_or(i32::MAX),
@@ -498,9 +758,50 @@ async fn apply_decision(
     instance.snapshot = commit.snapshot.clone();
     out.decisions += 1;
 
+    let mut extra = Outbox { seq };
+    // A member session's state change reaches its swarm's machine (#11).
+    if let (Host::Session(row), Some((from, to))) = (&*host_row, &decision.transition)
+        && let (Some(swarm), Some(alias)) = (&row.swarm_id, &row.swarm_alias)
+    {
+        let effect = json!({"effect": "memberState", "swarm": swarm, "alias": alias,
+                            "sessionId": row.id, "from": from, "to": to});
+        extra.push(conn, instance, effect).await?;
+    }
     for (ordinal, effect) in decision.effects.iter().enumerate() {
         let key = format!("machine:{}:{seq}:{ordinal}", instance.id);
+        if !in_transaction(effect, host_row) {
+            continue;
+        }
         match effect {
+            Effect::AcquireLease {
+                name,
+                resource,
+                mode,
+                capacity,
+                scope,
+                release_on,
+                ttl_secs,
+            } => {
+                let ask = LeaseAsk {
+                    name,
+                    resource,
+                    mode,
+                    capacity: *capacity,
+                    scope,
+                    release_on,
+                    ttl_secs: *ttl_secs,
+                };
+                acquire_lease(conn, instance, host_row, &mut extra, ask).await?;
+            }
+            Effect::ReleaseLease { name } => {
+                release_leases(conn, instance, &mut extra, Some(name), None).await?;
+            }
+            Effect::ExitState { .. } => {
+                release_leases(conn, instance, &mut extra, None, Some("state")).await?;
+            }
+            Effect::Completed { .. } | Effect::Failed { .. } => {
+                release_leases(conn, instance, &mut extra, None, None).await?;
+            }
             Effect::RunTurn {
                 operation,
                 input,
@@ -510,6 +811,9 @@ async fn apply_decision(
                 capabilities,
                 ..
             } => {
+                let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
+                    continue;
+                };
                 let operation = match operation.as_deref().map(OperationName::new) {
                     Some(Ok(op)) => Some(op),
                     Some(Err(err)) => {
@@ -535,6 +839,9 @@ async fn apply_decision(
                 settle_turn(conn, instance, row, &key, turn, out).await?;
             }
             Effect::Steer { input } | Effect::Interrupt { input } => {
+                let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
+                    continue;
+                };
                 let arrival = if matches!(effect, Effect::Steer { .. }) {
                     Arrival::Steer
                 } else {
@@ -565,7 +872,10 @@ async fn apply_decision(
                 input,
                 hop,
             } => {
-                signal(conn, instance, to, name, input, *hop, &key).await?;
+                signal(
+                    conn, instance, host_row, &mut extra, to, name, input, *hop, &key,
+                )
+                .await?;
             }
             Effect::Emit { name, input } => {
                 emit(conn, instance, name, input).await?;
@@ -707,43 +1017,264 @@ async fn turn_refused(
     Ok(())
 }
 
-/// Delivers a machine-to-machine signal. `to` names a session (`session:<id>`
-/// or a bare id) in the same org; RLS keeps it there.
+/// Effects a decision adds after its commit: deliveries to other
+/// instances (applied from the outbox, so two pumps never wait on each
+/// other's row locks) and swarm work.
+struct Outbox {
+    seq: i64,
+}
+
+impl Outbox {
+    async fn push(
+        &mut self,
+        conn: &mut PgConnection,
+        instance: &InstanceRow,
+        effect: Value,
+    ) -> Result<(), Problem> {
+        machines::push_effect(conn, &instance.id, &instance.org_id, self.seq, &effect)
+            .await
+            .map_err(unavailable)?;
+        Ok(())
+    }
+}
+
+/// One `acquireLease`, borrowed from its effect.
+struct LeaseAsk<'a> {
+    name: &'a str,
+    resource: &'a str,
+    mode: &'a str,
+    capacity: Option<u32>,
+    scope: &'a str,
+    release_on: &'a str,
+    ttl_secs: Option<u64>,
+}
+
+fn lease_item(lease: &daimyo_store::leases::LeaseRow, name: &str) -> Value {
+    json!({"name": lease.holder_name, "resource": lease.resource, "mode": lease.mode,
+           "token": lease.fencing_token, "status": name})
+}
+
+/// Tells each new holder of `grants` that it holds its lease: in this
+/// transaction for `instance` itself, through the outbox for the others.
+async fn notify_grants(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    extra: &mut Outbox,
+    grants: &[daimyo_store::leases::LeaseRow],
+) -> Result<(), Problem> {
+    for lease in grants {
+        let dedupe = format!("lease:{}:{}", lease.id, lease.fencing_token.unwrap_or(0));
+        if lease.holder_instance == instance.id {
+            deliver(
+                conn,
+                instance,
+                EventKind::Lease,
+                Some("granted".to_owned()),
+                lease_item(lease, "granted"),
+                AuthorKind::Engine,
+                AgentTrust::Private,
+                None,
+                0,
+                Some(dedupe),
+            )
+            .await?;
+        } else {
+            let effect = json!({"effect": "deliver", "instance": lease.holder_instance,
+                                "kind": "lease", "name": "granted",
+                                "payload": lease_item(lease, "granted"), "dedupe": dedupe});
+            extra.push(conn, instance, effect).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn acquire_lease(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    host: &Host,
+    extra: &mut Outbox,
+    ask: LeaseAsk<'_>,
+) -> Result<(), Problem> {
+    let scope_id = match ask.scope {
+        "org" => Some(instance.org_id.clone()),
+        "project" => Some(instance.project.clone()),
+        "swarm" => host.swarm_id().map(str::to_owned),
+        _ => None,
+    };
+    let Some(scope_id) = scope_id else {
+        // A swarm-scoped lease outside a swarm: refused, and the machine hears it.
+        deliver(
+            conn,
+            instance,
+            EventKind::Lease,
+            Some("refused".to_owned()),
+            json!({"name": ask.name, "resource": ask.resource,
+                   "error": format!("no {} scope for this host", ask.scope)}),
+            AuthorKind::Engine,
+            AgentTrust::Private,
+            None,
+            0,
+            Some(format!("lease-refused:{}:{}", instance.id, ask.name)),
+        )
+        .await?;
+        return Ok(());
+    };
+    let lease = daimyo_store::leases::acquire(
+        conn,
+        &daimyo_store::leases::Request {
+            id: ulid::Ulid::generate().to_string(),
+            org_id: instance.org_id.clone(),
+            scope_kind: ask.scope.to_owned(),
+            scope_id,
+            resource: ask.resource.to_owned(),
+            mode: ask.mode.to_owned(),
+            capacity: ask.capacity.map(|c| i32::try_from(c).unwrap_or(i32::MAX)),
+            holder_instance: instance.id.clone(),
+            holder_name: ask.name.to_owned(),
+            release_on: ask.release_on.to_owned(),
+            ttl_secs: ask.ttl_secs.map(|t| i64::try_from(t).unwrap_or(i64::MAX)),
+        },
+    )
+    .await
+    .map_err(unavailable)?;
+    if lease.status == "held" {
+        notify_grants(conn, instance, extra, std::slice::from_ref(&lease)).await?;
+    }
+    Ok(())
+}
+
+/// Releases an instance's leases (named, by trigger, or all) and grants
+/// the waiters they freed.
+async fn release_leases(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    extra: &mut Outbox,
+    name: Option<&str>,
+    release_on: Option<&str>,
+) -> Result<(), Problem> {
+    let released = daimyo_store::leases::release(conn, &instance.id, name, release_on)
+        .await
+        .map_err(unavailable)?;
+    let mut scopes: Vec<(String, String, String)> = released
+        .iter()
+        .map(|l| (l.org_id.clone(), l.scope_kind.clone(), l.scope_id.clone()))
+        .collect();
+    scopes.sort();
+    scopes.dedup();
+    for (org, kind, id) in scopes {
+        let grants = daimyo_store::leases::promote(conn, &org, &kind, &id)
+            .await
+            .map_err(unavailable)?;
+        notify_grants(conn, instance, extra, &grants).await?;
+    }
+    Ok(())
+}
+
+/// The machine instance a signal target names, from `instance`'s host:
+/// `self`, `swarm` (the host's swarm machine), `session:<id>`, or a member
+/// alias of the host's swarm.
+async fn resolve_target(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    host: &Host,
+    to: &str,
+) -> Result<Target, Problem> {
+    if to == "self" || to == instance.host_id || to == format!("session:{}", instance.host_id) {
+        return Ok(Target::Machine(instance.id.clone()));
+    }
+    if to == "swarm" {
+        let Some(swarm) = host.swarm_id() else {
+            return Ok(Target::None);
+        };
+        return Ok(machines::get_by_host(conn, "swarm", swarm)
+            .await
+            .map_err(unavailable)?
+            .filter(|t| t.status == "active")
+            .map_or(Target::None, |t| Target::Machine(t.id)));
+    }
+    if let Some(session) = to.strip_prefix("session:") {
+        return Ok(machines::get_by_host(conn, HOST, session)
+            .await
+            .map_err(unavailable)?
+            .filter(|t| t.org_id == instance.org_id)
+            .map_or(Target::None, |t| Target::Machine(t.id)));
+    }
+    let Some(swarm) = host.swarm_id() else {
+        return Ok(Target::None);
+    };
+    let swarm_id: daimyo_types::ids::SwarmId = swarm
+        .parse()
+        .map_err(|err: daimyo_types::ids::IdError| internal(err))?;
+    let Some(member) = daimyo_store::swarms::find_member_by_alias(conn, &swarm_id, to)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(Target::None);
+    };
+    Ok(
+        match machines::get_by_host(conn, HOST, &member.id)
+            .await
+            .map_err(unavailable)?
+            .filter(|t| t.status == "active")
+        {
+            Some(machine) => Target::Machine(machine.id),
+            // A member without a machine hears the signal as a swarm message.
+            None => Target::Member(to.to_owned()),
+        },
+    )
+}
+
+enum Target {
+    Machine(String),
+    Member(String),
+    None,
+}
+
+/// Routes a machine's signal (#13): into another machine's inbox with
+/// machine provenance and the causal hop, or to a plain member as a
+/// swarm message.
+#[allow(clippy::too_many_arguments)]
 async fn signal(
     conn: &mut PgConnection,
     instance: &InstanceRow,
+    host: &Host,
+    extra: &mut Outbox,
     to: &str,
     name: &str,
     input: &Value,
     hop: u32,
     key: &str,
 ) -> Result<(), Problem> {
-    let target_id = to.strip_prefix("session:").unwrap_or(to);
-    let target = if target_id == "self" || target_id == instance.host_id {
-        Some(instance.clone())
-    } else {
-        machines::get_by_host(conn, HOST, target_id)
-            .await
-            .map_err(unavailable)?
-            .filter(|t| t.org_id == instance.org_id)
-    };
-    let Some(target) = target else {
-        warn!(instance = %instance.id, to, "signal target runs no machine");
-        return Ok(());
-    };
-    deliver(
-        conn,
-        &target,
-        EventKind::Signal,
-        Some(name.to_owned()),
-        input.clone(),
-        AuthorKind::Machine,
-        AgentTrust::Private,
-        Some(format!("session:{}", instance.host_id)),
-        hop,
-        Some(format!("signal:{key}")),
-    )
-    .await?;
+    let sender = format!("{}:{}", instance.host_kind, instance.host_id);
+    match resolve_target(conn, instance, host, to).await? {
+        Target::Machine(target) if target == instance.id => {
+            deliver(
+                conn,
+                instance,
+                EventKind::Signal,
+                Some(name.to_owned()),
+                input.clone(),
+                AuthorKind::Machine,
+                AgentTrust::Private,
+                Some(sender),
+                hop,
+                Some(format!("signal:{key}")),
+            )
+            .await?;
+        }
+        Target::Machine(target) => {
+            let effect = json!({"effect": "deliver", "instance": target, "kind": "signal",
+                                "name": name, "payload": input, "sender": sender, "hop": hop,
+                                "author": "machine", "dedupe": format!("signal:{key}")});
+            extra.push(conn, instance, effect).await?;
+        }
+        Target::Member(alias) => {
+            let effect = json!({"effect": "post", "to": alias, "name": name, "input": input,
+                                "hop": hop, "key": key});
+            extra.push(conn, instance, effect).await?;
+        }
+        Target::None => warn!(instance = %instance.id, to, "signal target runs no machine"),
+    }
     Ok(())
 }
 
@@ -842,13 +1373,17 @@ async fn turn_ended(
     machines::set_turn_task(conn, instance_id, None)
         .await
         .map_err(unavailable)?;
+    let mut extra = Outbox {
+        seq: instance.journal_seq,
+    };
+    release_leases(conn, &instance, &mut extra, None, Some("turn")).await?;
     pump(deps, conn, instance_id).await?;
     Ok(())
 }
 
 /// One pass of the background loop: missed turn ends, due timers, flagged
 /// instances and outboxed effects. Returns whether it did anything.
-pub async fn tick(deps: &EngineDeps) -> Result<bool, Problem> {
+pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     let mut worked = false;
     // Missed completion hooks.
     let ended = {
@@ -922,7 +1457,70 @@ pub async fn tick(deps: &EngineDeps) -> Result<bool, Problem> {
         }
         worked = true;
     }
-    // Effects the session host cannot apply.
+    // Lease auto-heartbeat for live holders; expiry for the rest (#16).
+    {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let expired = daimyo_store::leases::heartbeat_and_expire(&mut tx, Utc::now())
+            .await
+            .map_err(unavailable)?;
+        for lease in &expired {
+            if let Some(holder) = machines::get(&mut tx, &lease.holder_instance)
+                .await
+                .map_err(unavailable)?
+            {
+                deliver(
+                    &mut tx,
+                    &holder,
+                    EventKind::Lease,
+                    Some("expired".to_owned()),
+                    lease_item(lease, "expired"),
+                    AuthorKind::Engine,
+                    AgentTrust::Private,
+                    None,
+                    0,
+                    Some(format!("lease-expired:{}", lease.id)),
+                )
+                .await?;
+            }
+            let grants = daimyo_store::leases::promote(
+                &mut tx,
+                &lease.org_id,
+                &lease.scope_kind,
+                &lease.scope_id,
+            )
+            .await
+            .map_err(unavailable)?;
+            for grant in &grants {
+                if let Some(holder) = machines::get(&mut tx, &grant.holder_instance)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    deliver(
+                        &mut tx,
+                        &holder,
+                        EventKind::Lease,
+                        Some("granted".to_owned()),
+                        lease_item(grant, "granted"),
+                        AuthorKind::Engine,
+                        AgentTrust::Private,
+                        None,
+                        0,
+                        Some(format!(
+                            "lease:{}:{}",
+                            grant.id,
+                            grant.fencing_token.unwrap_or(0)
+                        )),
+                    )
+                    .await?;
+                }
+            }
+        }
+        worked |= !expired.is_empty();
+        tx.commit().await.map_err(unavailable)?;
+    }
+    // Swarm role pools and deadlock detection (#15, #20).
+    worked |= crate::swarm::machine::reconcile(deps).await?;
+    // Outboxed effects.
     {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         let effects = machines::claim_effects(&mut tx, None, 64)
@@ -941,7 +1539,7 @@ pub async fn tick(deps: &EngineDeps) -> Result<bool, Problem> {
 }
 
 async fn apply_outboxed(
-    deps: &EngineDeps,
+    deps: &Arc<EngineDeps>,
     conn: &mut PgConnection,
     effect: &machines::EffectRow,
 ) -> Result<Value, String> {
@@ -949,18 +1547,46 @@ async fn apply_outboxed(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("machine instance is gone")?;
-    if instance.host_kind == HOST {
-        let kind = effect
-            .effect
-            .get("effect")
-            .and_then(Value::as_str)
-            .unwrap_or("?");
-        return Err(format!(
-            "{kind} is a swarm effect; a session host cannot apply it"
-        ));
+    let body = &effect.effect;
+    let kind = body.get("effect").and_then(Value::as_str).unwrap_or("?");
+    match kind {
+        // A delivery to another instance, deferred out of the decision's
+        // transaction; the dedupe key keeps a retry from repeating it.
+        "deliver" => {
+            let target = body["instance"]
+                .as_str()
+                .ok_or("deliver without instance")?;
+            let Some(target) = machines::get(conn, target)
+                .await
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(json!({"skipped": "target is gone"}));
+            };
+            let receipt = deliver(
+                conn,
+                &target,
+                EventKind::parse(body["kind"].as_str().unwrap_or("signal"))
+                    .ok_or("unknown item kind")?,
+                body["name"].as_str().map(str::to_owned),
+                body["payload"].clone(),
+                body["author"]
+                    .as_str()
+                    .and_then(AuthorKind::parse)
+                    .unwrap_or(AuthorKind::Engine),
+                AgentTrust::Private,
+                body["sender"].as_str().map(str::to_owned),
+                u32::try_from(body["hop"].as_u64().unwrap_or(0)).unwrap_or(0),
+                body["dedupe"].as_str().map(str::to_owned),
+            )
+            .await
+            .map_err(|p| format!("{p:?}"))?;
+            Ok(json!({"item": receipt.id, "duplicate": receipt.duplicate}))
+        }
+        "runTurn" | "steer" | "interrupt" => {
+            Err(format!("{kind}: a {} has no turns", instance.host_kind))
+        }
+        _ => crate::swarm::machine::apply_effect(deps, conn, &instance, effect).await,
     }
-    let _ = deps;
-    Err("swarm machine effects are applied by the swarm host".to_owned())
 }
 
 /// Runs [`tick`] until `shutdown`, backing off while idle.
@@ -1175,7 +1801,7 @@ impl super::Sessions {
             .machine_row(principal, id, daimyo_authz::Action::SessionRead)
             .await?;
         let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        view(&mut conn, &instance).await
+        view_of(&mut conn, &instance).await
     }
 
     /// `POST /v1/sessions/{id}/inbox`: delivers a message or signal with the
@@ -1199,35 +1825,9 @@ impl super::Sessions {
             return Err(super::closed(id));
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let (author, trust, sender) = provenance(principal);
-        let receipt = deliver(
-            &mut tx,
-            &instance,
-            kind,
-            item.name.clone(),
-            item.input.clone(),
-            author,
-            trust,
-            Some(sender),
-            0,
-            Some(format!("{}:{}", item.kind, item.idempotency_key)),
-        )
-        .await?;
-        let pumped = if receipt.duplicate {
-            Pumped::default()
-        } else {
-            pump(&self.deps, &mut tx, &instance.id).await?
-        };
-        let stored = machines::item(&mut tx, &instance.id, &receipt.id)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| internal("inbox item vanished"))?;
+        let delivered = deliver_item(&self.deps, &mut tx, principal, &instance, kind, item).await?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(Delivered {
-            item: stored.into(),
-            duplicate: receipt.duplicate,
-            turn: pumped.turns.into_iter().next(),
-        })
+        Ok(delivered)
     }
 
     /// `POST /v1/sessions/{id}/machine/explain`: what the machine would do
@@ -1265,6 +1865,55 @@ impl super::Sessions {
         }
         explain(&instance, &items, probe.map(|_| probe_id.as_str()))
     }
+}
+
+/// Delivers `item` from `principal` into `instance`'s inbox and settles it,
+/// in the caller's transaction.
+pub(crate) async fn deliver_item(
+    deps: &EngineDeps,
+    tx: &mut PgConnection,
+    principal: &Principal,
+    instance: &InstanceRow,
+    kind: EventKind,
+    item: &DeliverItem,
+) -> Result<Delivered, Problem> {
+    let (author, trust, sender) = provenance(principal);
+    let receipt = deliver(
+        tx,
+        instance,
+        kind,
+        item.name.clone(),
+        item.input.clone(),
+        author,
+        trust,
+        Some(sender),
+        0,
+        Some(format!("{}:{}", item.kind, item.idempotency_key)),
+    )
+    .await?;
+    let pumped = if receipt.duplicate {
+        Pumped::default()
+    } else {
+        pump(deps, tx, &instance.id).await?
+    };
+    let stored = machines::item(tx, &instance.id, &receipt.id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| internal("inbox item vanished"))?;
+    Ok(Delivered {
+        item: stored.into(),
+        duplicate: receipt.duplicate,
+        turn: pumped.turns.into_iter().next(),
+    })
+}
+
+/// Checks a delivery's kind and name.
+pub(crate) fn deliverable_item(item: &DeliverItem) -> Result<EventKind, Problem> {
+    let kind = deliverable(&item.kind)?;
+    if kind == EventKind::Signal && item.name.as_deref().is_none_or(str::is_empty) {
+        return Err(Problem::new(ProblemKind::InvalidInput).with_detail("a signal needs a name"));
+    }
+    Ok(kind)
 }
 
 /// The pure dry run behind [`super::Sessions::explain_machine`].
@@ -1311,7 +1960,11 @@ pub fn explain(
     }))
 }
 
-async fn view(conn: &mut PgConnection, instance: &InstanceRow) -> Result<MachineView, Problem> {
+/// The flat read model of any instance.
+pub(crate) async fn view_of(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+) -> Result<MachineView, Problem> {
     let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
     let snap: Snapshot = serde_json::from_value(instance.snapshot.clone()).map_err(internal)?;
     let accepts = def

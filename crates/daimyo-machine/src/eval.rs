@@ -49,6 +49,11 @@ pub struct Snapshot {
     /// Why it failed, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// Read-only projections the host supplies for this evaluation (a
+    /// swarm's `members`, `board`, `leases`, …): CEL variables beside
+    /// `data`. Never persisted; the host recomputes them under the lock.
+    #[serde(skip)]
+    pub world: serde_json::Map<String, Value>,
 }
 
 /// One inbox item with its verified provenance (#5, D9).
@@ -434,6 +439,9 @@ pub fn scope_of(def: &MachineDef, snap: &Snapshot) -> Scope {
             "turnInFlight": snap.turn_in_flight,
         }));
     scope.add("data", snap.data.clone());
+    for (name, value) in &snap.world {
+        scope.add(name, value.clone());
+    }
     scope
 }
 
@@ -489,6 +497,16 @@ pub fn initial_data(def: &MachineDef, input: &Value) -> Result<Value, String> {
 /// Starts an instance: evaluates `data.initial`, enters `initial` and
 /// returns its entry effects.
 pub fn start(def: &MachineDef, input: Value, host: &HostContext) -> Result<Decision, String> {
+    start_in(def, input, host, Default::default())
+}
+
+/// [`start`] with the host's read-only projections in scope from the start.
+pub fn start_in(
+    def: &MachineDef,
+    input: Value,
+    host: &HostContext,
+    world: serde_json::Map<String, Value>,
+) -> Result<Decision, String> {
     let data = initial_data(def, &input)?;
     check_data(def, &data)?;
     let state = def
@@ -506,6 +524,7 @@ pub fn start(def: &MachineDef, input: Value, host: &HostContext) -> Result<Decis
             pending_context: None,
             completed: false,
             failure: None,
+            world,
         },
         settled: vec![],
         effects: vec![],
