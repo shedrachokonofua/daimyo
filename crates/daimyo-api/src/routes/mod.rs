@@ -256,6 +256,10 @@ fn authenticated_routes(
             axum::routing::put(swarms::put_swarm_persistence),
         )
         .route(
+            "/v1/swarms/{id}/roles",
+            axum::routing::put(swarms::put_swarm_roles),
+        )
+        .route(
             "/v1/swarms/{id}/memory-upkeep/{store}",
             axum::routing::put(data_stores::put_swarm_memory_upkeep),
         )

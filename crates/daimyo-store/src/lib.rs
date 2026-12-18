@@ -45,6 +45,7 @@ pub mod sessions;
 pub mod swarm_governance;
 pub mod swarm_ownership;
 pub mod swarm_persistence;
+pub mod swarm_roles;
 pub mod swarm_sandboxes;
 pub mod swarms;
 pub mod task_events;

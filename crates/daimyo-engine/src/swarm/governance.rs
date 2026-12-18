@@ -319,21 +319,36 @@ impl Swarms {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = crate::admission::caller_context(&mut tx, principal).await;
         let swarm = lock_swarm(&mut tx, id).await?;
-        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        let view = self
+            .put_governance_in(&mut tx, principal, &caller, &swarm, spec)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    /// [`Swarms::put_governance`] on a locked swarm inside the caller's
+    /// transaction.
+    pub(crate) async fn put_governance_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        swarm: &daimyo_store::swarms::SwarmRow,
+        spec: &Governance,
+    ) -> Result<GovernanceView, Problem> {
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, swarm, caller).await?;
         spec.validate(swarm.budget_usd)
             .map_err(|e| Problem::new(ProblemKind::InvalidInput).with_detail(e))?;
         store::put(
-            &mut tx,
-            id.as_str(),
+            &mut *tx,
+            &swarm.id,
             &swarm.org_id,
             &serde_json::to_value(spec).unwrap_or_default(),
             &principal.sub(),
         )
         .await
         .map_err(unavailable)?;
-        let view = governance_view(&mut tx, id.as_str(), spec.clone()).await?;
-        tx.commit().await.map_err(unavailable)?;
-        Ok(view)
+        governance_view(&mut *tx, &swarm.id, spec.clone()).await
     }
 
     /// `GET /v1/swarms/{id}/governance`.

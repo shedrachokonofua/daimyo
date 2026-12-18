@@ -5539,3 +5539,180 @@ async fn a_workflow_owned_swarm_closes_with_its_run_and_not_with_its_continuatio
         0
     );
 }
+
+async fn count(h: &SwarmHarness, sql: &'static str) -> i64 {
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
+}
+
+fn bootstrapped(h: &SwarmHarness, workflow: &str) -> CreateSwarm {
+    CreateSwarm {
+        org: h.org.clone(),
+        project: h.project.clone(),
+        budget_usd: Some(5.0),
+        members: vec![h.member("auth", None, false)],
+        idempotency_key: "k-boot".into(),
+        bootstrap: serde_json::from_value(json!({
+            "persistent": true,
+            "governance": {"maxConcurrentTurns": 2},
+            "roles": {"builder": {"agent": "recon", "operation": "say", "min": 1, "max": 2,
+                                  "scaleOn": "board"}},
+            "workflowMembers": {"ci": {"workflow": workflow, "onParentClose": "cancel"}},
+            "machine": {"machine": {"initial": "running", "states": {"running": {"on": []}}}},
+            "attachments": [{"store": "notes", "access": "write"}],
+            "subscriptions": [{"store": "notes", "collection": "drafts"}]
+        }))
+        .unwrap(),
+        ..Default::default()
+    }
+}
+
+// POST /v1/swarms sets up everything the swarm starts with in its create
+// transaction: a refusal anywhere creates nothing (no half-configured
+// swarm), and the same idempotency key then succeeds once fixed.
+#[tokio::test]
+async fn a_swarm_bootstraps_atomically_or_not_at_all() {
+    let h = SwarmHarness::new().await;
+    data_stores(&h)
+        .create(&h.owner(), &new_store(&h, "notes", "state", json!({})))
+        .await
+        .expect("store");
+    let before = count(&h, "SELECT count(*) FROM swarms").await;
+    // The workflow member names a workflow that does not exist: the last
+    // check but two refuses, and nothing before it survives.
+    let err = h
+        .swarms()
+        .create(&h.owner(), &bootstrapped(&h, "ci"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::NotFound, "{err:?}");
+    assert_eq!(count(&h, "SELECT count(*) FROM swarms").await, before);
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM sessions WHERE swarm_id IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&h, "SELECT count(*) FROM machine_instances").await, 0);
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM data_attachments WHERE workload_kind = 'swarm'"
+        )
+        .await,
+        0
+    );
+
+    // A subscription without a machine is refused up front.
+    let mut no_machine = bootstrapped(&h, "ci");
+    no_machine.bootstrap.machine = None;
+    assert_eq!(
+        h.swarms()
+            .create(&h.owner(), &no_machine)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::InvalidInput
+    );
+
+    {
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        daimyo_store::workflows::upsert(&mut tx, ORG, PROJECT, "ci", &json!({"steps": []}), 1)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let swarm = h
+        .swarms()
+        .create(&h.owner(), &bootstrapped(&h, "ci"))
+        .await
+        .expect("bootstrapped");
+    let replay = h
+        .swarms()
+        .create(&h.owner(), &bootstrapped(&h, "ci"))
+        .await
+        .expect("replayed");
+    assert_eq!(replay.id, swarm.id, "the idempotency key replays the swarm");
+
+    let v = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert!(v.persistent);
+    assert!(v.machine.is_some());
+    assert_eq!(v.workflow_members.len(), 1);
+    assert_eq!(v.roles["builder"]["max"], 2);
+    let gov = h.swarms().governance(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(gov.spec.max_concurrent_turns, Some(2));
+    assert_eq!(
+        count(&h, "SELECT count(*) FROM data_attachments WHERE workload_kind = 'swarm' AND access = 'write'").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM store_subscriptions WHERE collection = 'drafts'"
+        )
+        .await,
+        1
+    );
+    // Standalone roles are reconciled with the machine's (none here).
+    until_swarm(&h, &swarm.id, "the builder pool's minimum", |v| {
+        builders(v) == 1
+    })
+    .await;
+}
+
+// Role pools on the swarm itself, no machine at all: `min` is kept and
+// `scaleOn: board` grows to `max` for role items.
+#[tokio::test]
+async fn standalone_roles_scale_a_swarm_without_a_machine() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let roles = serde_json::from_value(json!({
+        "builder": {"agent": "recon", "operation": "say", "min": 1, "max": 2, "scaleOn": "board"}
+    }))
+    .unwrap();
+    let bad = serde_json::from_value(json!({
+        "builder": {"agent": "recon", "operation": "say", "min": 3, "max": 1}
+    }))
+    .unwrap();
+    assert_eq!(
+        h.swarms()
+            .put_roles(&h.owner(), &swarm.id, &bad)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::InvalidInput
+    );
+    h.swarms()
+        .put_roles(&h.owner(), &swarm.id, &roles)
+        .await
+        .expect("roles");
+    let v = until_swarm(&h, &swarm.id, "the minimum pool", |v| builders(v) == 1).await;
+    assert!(v.machine.is_none(), "no machine is needed");
+    let first = post_role_item(&h, &swarm.id, "build a", "builder").await;
+    until_swarm(&h, &swarm.id, "the first build assigned", |v| {
+        assignee_of(v, &first).as_deref() == Some("builder-1")
+    })
+    .await;
+    let second = post_role_item(&h, &swarm.id, "build b", "builder").await;
+    let v = until_swarm(&h, &swarm.id, "a second builder", |v| {
+        assignee_of(v, &second).is_some()
+    })
+    .await;
+    assert_eq!(builders(&v), 2);
+    // A machine may not redeclare the swarm's role.
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "roles": {"builder": {"agent": "recon", "operation": "say", "min": 1}},
+        "machine": {"initial": "running", "states": {"running": {"on": []}}}
+    }))
+    .unwrap();
+    assert_eq!(
+        h.swarms()
+            .attach_machine(&h.owner(), &swarm.id, &spec)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::Conflict
+    );
+}

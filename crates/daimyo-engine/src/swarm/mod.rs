@@ -10,7 +10,7 @@
 
 pub mod governance;
 pub mod machine;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,6 +123,80 @@ pub struct CreateSwarm {
     /// leaves it to its TTL. Defaults to `cancel` with an owner; refused
     /// without one.
     pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
+    /// Everything else the swarm starts with, set up in its create
+    /// transaction: any refusal creates nothing.
+    pub bootstrap: SwarmBootstrap,
+}
+
+/// What a swarm is created with beyond its members, all in one
+/// transaction through the same checks as the individual endpoints
+/// (`PUT …/persistence`, `…/governance`, `…/roles`,
+/// `…/workflow-members/{alias}`, `…/machine`, data-store attachments and
+/// subscriptions), so a half-configured swarm never exists.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmBootstrap {
+    /// No time expiry; members renewed under their alias (needs a budget).
+    #[serde(default)]
+    pub persistent: bool,
+    /// Hierarchical and rolling governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<governance::Governance>,
+    /// Elastic role pools on the swarm itself, reconciled with or without
+    /// a machine.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, machine::RoleSpec>,
+    /// Workflow members by alias.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_members: BTreeMap<String, BootstrapWorkflowMember>,
+    /// The collective machine (its own `roles` disjoint from `roles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<machine::SwarmMachineSpec>,
+    /// Data stores attached to the swarm (its members use them).
+    #[serde(default, alias = "attachments", skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<BootstrapStore>,
+    /// Store subscriptions of the swarm's machine (needs `machine`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<BootstrapSubscription>,
+}
+
+/// A workflow member in a swarm's bootstrap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootstrapWorkflowMember {
+    /// A workflow in the swarm's project.
+    pub workflow: String,
+    /// `abandon` (default) or `cancel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
+}
+
+/// A data store attached in a swarm's bootstrap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootstrapStore {
+    /// The store.
+    pub store: String,
+    /// `read` (default) or `write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// Top-level fields disclosed; all when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+    /// Opt into memory upkeep.
+    #[serde(default)]
+    pub upkeep: bool,
+}
+
+/// A store subscription of the swarm's machine in its bootstrap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootstrapSubscription {
+    /// The store.
+    pub store: String,
+    /// One collection or document; `*` (default) for all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
 }
 
 impl Default for CreateSwarm {
@@ -145,6 +219,7 @@ impl Default for CreateSwarm {
             accounting: None,
             owner_run_id: None,
             on_parent_close: None,
+            bootstrap: SwarmBootstrap::default(),
         }
     }
 }
@@ -819,6 +894,8 @@ impl Swarms {
             insert_member_in_tx(&self.deps, &mut tx, principal, &caller, &swarm_row, member)
                 .await?;
         }
+        self.bootstrap_in(&mut tx, principal, &caller, &id, &req.bootstrap)
+            .await?;
 
         audit::append_in(
             &mut tx,
@@ -844,6 +921,91 @@ impl Swarms {
         let view = load_swarm_view(&mut tx, &updated).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// Applies a new swarm's [`SwarmBootstrap`] inside its create
+    /// transaction, each part through its endpoint's own checks.
+    async fn bootstrap_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        id: &SwarmId,
+        b: &SwarmBootstrap,
+    ) -> Result<(), Problem> {
+        if !b.subscriptions.is_empty() && b.machine.is_none() {
+            return Err(invalid("subscriptions need a machine"));
+        }
+        if b.persistent {
+            let row = load_swarm(tx, id).await?;
+            self.set_persistent_in(tx, principal, caller, &row, true)
+                .await?;
+        }
+        if let Some(spec) = &b.governance {
+            let row = load_swarm(tx, id).await?;
+            self.put_governance_in(tx, principal, caller, &row, spec)
+                .await?;
+        }
+        if !b.roles.is_empty() {
+            let row = load_swarm(tx, id).await?;
+            self.put_roles_in(tx, principal, caller, &row, &b.roles)
+                .await?;
+        }
+        for (alias, member) in &b.workflow_members {
+            let row = load_swarm(tx, id).await?;
+            self.add_workflow_member_in(
+                tx,
+                principal,
+                caller,
+                &row,
+                alias,
+                &member.workflow,
+                member.on_parent_close.unwrap_or_default(),
+            )
+            .await?;
+        }
+        let instance = match &b.machine {
+            Some(spec) => {
+                let row = load_swarm(tx, id).await?;
+                Some(
+                    self.attach_machine_in(tx, principal, caller, row, spec)
+                        .await?
+                        .instance_id,
+                )
+            }
+            None => None,
+        };
+        let stores = crate::stores::DataStores::new(self.deps.clone());
+        for s in &b.stores {
+            stores
+                .attach_in(
+                    tx,
+                    principal,
+                    &s.store,
+                    &crate::stores::AttachDataStore {
+                        workload_kind: "swarm".to_owned(),
+                        workload_id: id.to_string(),
+                        access: s.access.clone(),
+                        fields: s.fields.clone(),
+                        upkeep: s.upkeep,
+                    },
+                )
+                .await?;
+        }
+        if let Some(instance) = instance {
+            for sub in &b.subscriptions {
+                stores
+                    .subscribe_in(
+                        tx,
+                        principal,
+                        &sub.store,
+                        sub.collection.as_deref().unwrap_or("*"),
+                        &instance,
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads an engine-internal snapshot of `id` for workflow `swarm` step
@@ -3633,6 +3795,7 @@ fn swarm_create_hash(req: &CreateSwarm) -> String {
         "accounting": &req.accounting,
         "ownerRunId": &req.owner_run_id,
         "onParentClose": req.on_parent_close,
+        "bootstrap": &req.bootstrap,
     });
     idempotency::request_hash(&shape)
 }
