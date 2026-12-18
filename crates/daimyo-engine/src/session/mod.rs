@@ -17,6 +17,7 @@
 // session signature for no runtime gain, as it would in admission.
 #![allow(clippy::result_large_err)]
 
+pub mod context;
 pub mod fork;
 pub mod import;
 pub mod rewind;
@@ -2543,6 +2544,8 @@ pub(crate) struct MachineTurn<'a> {
     pub caps: &'a daimyo_types::machine::Capabilities,
     /// Lease-bound grants whose binding lease is not held.
     pub withheld: Vec<String>,
+    /// The context the turn starts from (D9); `carry` changes nothing.
+    pub context: daimyo_types::machine::ContextPolicy,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2869,6 +2872,18 @@ async fn queue_turn_inner(
     tasks::set_runtime(conn, &task, runtime_class(&compiled))
         .await
         .map_err(unavailable)?;
+    if let Some(policy) = machine.and_then(|m| match m.context {
+        daimyo_types::machine::ContextPolicy::Carry => None,
+        daimyo_types::machine::ContextPolicy::Compact => Some(context::Policy::Compact),
+        daimyo_types::machine::ContextPolicy::Isolated => Some(context::Policy::Isolated),
+    }) {
+        sqlx::query("UPDATE tasks SET context_policy = $2 WHERE id = $1")
+            .bind(task.as_str())
+            .bind(policy.as_str())
+            .execute(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+    }
     daimyo_store::grant_state::set_task_grants(
         conn,
         &task,

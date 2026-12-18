@@ -24,7 +24,7 @@ use daimyo_store::machines::{self, InstanceRow, NewItem, Receipt, TimerChange};
 use daimyo_store::sessions;
 use daimyo_types::crd::AgentTrust;
 use daimyo_types::ids::{OperationName, SessionId};
-use daimyo_types::machine::{AuthorKind, Capabilities, EventKind, MachineDef};
+use daimyo_types::machine::{AuthorKind, Capabilities, ContextPolicy, EventKind, MachineDef};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::task::TriggerKind;
@@ -814,7 +814,7 @@ async fn apply_decision(
                 reasoning_effort,
                 arrival,
                 capabilities,
-                ..
+                context,
             } => {
                 let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
                     continue;
@@ -841,6 +841,7 @@ async fn apply_decision(
                     reasoning_effort.as_deref(),
                     capabilities,
                     withheld,
+                    *context,
                 )
                 .await;
                 settle_turn(conn, instance, row, &key, turn, out).await?;
@@ -869,8 +870,19 @@ async fn apply_decision(
                     .unwrap_or_default();
                 let withheld = withheld_grants(conn, instance).await?;
                 let turn = run_turn(
-                    deps, conn, principal, row, input, arrival, &key, None, None, None, &caps,
+                    deps,
+                    conn,
+                    principal,
+                    row,
+                    input,
+                    arrival,
+                    &key,
+                    None,
+                    None,
+                    None,
+                    &caps,
                     withheld,
+                    ContextPolicy::Carry,
                 )
                 .await;
                 settle_turn(conn, instance, row, &key, turn, out).await?;
@@ -954,10 +966,13 @@ async fn run_turn(
     reasoning_effort: Option<&str>,
     capabilities: &Capabilities,
     withheld: Vec<String>,
+    context: ContextPolicy,
 ) -> Result<TurnView, Problem> {
     let mut sp = conn.begin().await.map_err(unavailable)?;
     let result = async {
-        if arrival == Arrival::Steer {
+        // A turn with its own context (D9) is never steered into the running
+        // one: it starts from the conversation its policy leaves.
+        if arrival == Arrival::Steer && context == ContextPolicy::Carry {
             let msg = SendMessage {
                 input: input.clone(),
                 interrupt: false,
@@ -999,6 +1014,7 @@ async fn run_turn(
             Some(&super::MachineTurn {
                 caps: capabilities,
                 withheld,
+                context,
             }),
         )
         .await

@@ -460,8 +460,6 @@ fn check_action(
 /// a machine that uses them at admission instead of running it with a
 /// capability or context promise it would silently not keep.
 ///
-/// - `context: compact|isolated`: the harness keeps one transcript per
-///   session and has no reset or summarize call.
 /// - `capabilities.dbProfiles`: pg_cedar disclosure profiles are not bound
 ///   to turn assertions; disclosure is set per attachment (`fields`).
 pub fn host_gaps(def: &MachineDef) -> Vec<String> {
@@ -477,12 +475,6 @@ pub fn host_gaps(def: &MachineDef) -> Vec<String> {
         );
     }
     for (name, state) in &def.states {
-        if state.context != daimyo_types::machine::ContextPolicy::Carry {
-            gaps.push(format!(
-                "states.{name}.context: {:?} is not supported by this host (only carry)",
-                state.context
-            ));
-        }
         if profiles(&state.capabilities) {
             gaps.push(format!(
                 "states.{name}.capabilities.dbProfiles: not enforced by this host"

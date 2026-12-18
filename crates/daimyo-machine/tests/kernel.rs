@@ -555,11 +555,9 @@ fn a_turn_end_beaten_by_a_timeout_cannot_clear_the_next_states_turn() {
 }
 
 #[test]
-fn hosts_refuse_context_and_db_profile_promises_they_cannot_keep() {
-    // The builder machine compacts in `diagnosing`: no host can do that yet.
-    let gaps = daimyo_machine::validate::host_gaps(&builder());
-    assert_eq!(gaps.len(), 1, "{gaps:?}");
-    assert!(gaps[0].contains("states.diagnosing.context"));
+fn hosts_refuse_db_profile_promises_they_cannot_keep() {
+    // Context policies are enforced by the session host (D9).
+    assert!(daimyo_machine::validate::host_gaps(&builder()).is_empty());
     let def: MachineDef = serde_json::from_value(json!({
         "initial": "a",
         "capabilities": {"dbProfiles": ["support"]},

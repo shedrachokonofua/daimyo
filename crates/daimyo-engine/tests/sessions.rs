@@ -14052,3 +14052,88 @@ async fn a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn machine_context_policies_reach_the_agent_as_a_cut_transcript() {
+    let mut harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let backend = RecordingBackend::new();
+    Arc::get_mut(&mut harness.deps).expect("sole deps").backend = backend.clone();
+    with_machine(
+        &harness,
+        json!({
+            "initial": "a",
+            "states": {
+                "a": {"on": [{"event": {"kind": "turnEnded"}, "to": "b"}]},
+                "b": {"context": "isolated", "enter": [{"runTurn": {"input": "{'step': 2}"}}],
+                      "on": [{"event": {"kind": "turnEnded"}, "to": "c"}]},
+                "c": {"context": "compact", "enter": [{"runTurn": {"input": "{'step': 3}"}}],
+                      "on": [{"event": {"kind": "turnEnded"}, "to": "done"}]},
+                "done": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let created = harness
+        .sessions()
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"step": 1}))),
+        )
+        .await
+        .expect("created");
+    let (tasks, shutdown) = start_with_machines(harness.deps.clone());
+    until_machine(&harness, &created.id, "done", |v| v.state == "done").await;
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let sessions: Vec<_> = backend
+        .messages()
+        .into_iter()
+        .filter_map(|m| m.task.session)
+        .filter(|s| s.id == created.id)
+        .collect();
+    let by_turn = |n: u32| {
+        sessions
+            .iter()
+            .rev()
+            .find(|s| s.turn == n)
+            .cloned()
+            .unwrap_or_else(|| panic!("turn {n} was delivered"))
+    };
+    assert!(
+        !by_turn(1).resumed,
+        "carry: the agent keeps its conversation"
+    );
+    let isolated = by_turn(2);
+    assert!(
+        isolated.resumed,
+        "isolated: the agent rebuilds from the history"
+    );
+    assert_eq!(isolated.history, Some(vec![]), "from an empty conversation");
+    let compact = by_turn(3);
+    assert!(compact.resumed);
+    let history = compact.history.expect("a compacted history");
+    assert_eq!(history.len(), 1, "one digest entry: {history:?}");
+    let digest = &history[0].input.as_ref().unwrap()["compactedContext"]["turns"];
+    let turns: Vec<u64> = digest
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["turn"].as_u64())
+        .collect();
+    assert_eq!(
+        turns,
+        vec![2, 2],
+        "only what the agent saw since the isolation"
+    );
+
+    // A later relaunch rebuilds from the cut, not the whole transcript.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let floor: Option<i32> = sqlx::query_scalar("SELECT context_floor FROM sessions WHERE id = $1")
+        .bind(created.id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(floor, Some(3));
+}
