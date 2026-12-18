@@ -1,6 +1,6 @@
-//! Board item decisions (`INV-BOARD-1..4`): which updates a caller may
-//! make, and where the engine's own settlements (lease expiry, cooperative
-//! cancel, member runs) move an item. The SQL in `daimyo-store/src/board.rs`
+//! Board item decisions (`INV-BOARD-1..4, 9`): which updates a caller may
+//! make, where the engine's own settlements (lease expiry, cooperative
+//! cancel, member runs) move an item, and who may accept finished work. The SQL in `daimyo-store/src/board.rs`
 //! applies these; the `board_settle` trigger additionally freezes a settled
 //! item in the database.
 
@@ -245,4 +245,23 @@ pub fn stop_event(reason: &str, attempts_left: bool) -> Event {
     } else {
         Event::StoppedFinal
     }
+}
+
+/// Whether `acceptor` may accept an item (`INV-BOARD-9`): acceptance is a
+/// ruling on finished work by someone other than whoever did it, so the
+/// item is `done` and the acceptor is neither its assignee nor the author
+/// of its completion. An acceptance is written once (see the store).
+///
+/// Acceptors are named like completion authors: `owner`, a member alias,
+/// `machine:<instance>`, `workflow:<run>`.
+pub fn acceptable(
+    status: Status,
+    assignee: Option<&str>,
+    author: Option<&str>,
+    acceptor: &str,
+) -> bool {
+    status == Status::Done
+        && !acceptor.is_empty()
+        && assignee != Some(acceptor)
+        && author != Some(acceptor)
 }

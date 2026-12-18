@@ -497,6 +497,15 @@ pub struct SwarmItemDoc {
     /// Last update timestamp.
     #[schema(value_type = String, format = DateTime)]
     pub updated_at: DateTime<Utc>,
+    /// Who accepted the finished item: `owner`, a member alias,
+    /// `machine:<instance>` or `workflow:<run>`. Memory upkeep learns only
+    /// from accepted items.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accepted_by: Option<String>,
+    /// When it was accepted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub accepted_at: Option<DateTime<Utc>>,
 }
 
 /// `POST /v1/orgs/{org}/projects/{project}/swarms`.
@@ -924,6 +933,45 @@ pub async fn list_items(
         .await
     {
         Ok(items) => Json(items.iter().map(item_doc).collect::<Vec<_>>()).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}/items/{item_id}/accept`.
+///
+/// Accepts a `done` item as the caller: the owner, or a member other than
+/// the one that did the work (a reviewer). Memory upkeep learns only from
+/// accepted items. Repeating it as the same acceptor is a no-op.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/items/{item_id}/accept",
+    tag = "swarms",
+    params(
+        ("id" = String, Path, description = "Swarm id"),
+        ("item_id" = String, Path, description = "Work item id"),
+    ),
+    responses(
+        (status = 200, description = "The accepted work item.", body = SwarmItemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or work item.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Not done, accepted by its own worker, or already accepted by another.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn accept_item(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, item_id)): Path<(String, String)>,
+) -> Response {
+    let Ok(id) = id.parse::<SwarmId>() else {
+        return crate::problem_response(not_found("swarm", id));
+    };
+    let Ok(item_id) = item_id.parse::<SwarmItemId>() else {
+        return crate::problem_response(not_found("swarm item", item_id));
+    };
+    match state.swarms().accept_item(&principal, &id, &item_id).await {
+        Ok(item) => Json(item_doc(&item)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }
@@ -1373,6 +1421,8 @@ pub fn item_doc(view: &SwarmItemView) -> SwarmItemDoc {
         version: view.version,
         created_at: view.created_at,
         updated_at: view.updated_at,
+        accepted_by: view.accepted_by.clone(),
+        accepted_at: view.accepted_at,
     }
 }
 

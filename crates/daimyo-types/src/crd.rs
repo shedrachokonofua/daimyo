@@ -4327,6 +4327,10 @@ pub enum BoardOperation {
     Cancel(BoardSelection),
     /// Wait for selected results.
     Await(BoardSelection),
+    /// Accept selected `done` items as this run (`workflow:<run>`), e.g.
+    /// after an approval step: a ruling memory upkeep learns from. Refused
+    /// for an item that is not done or that this run itself did.
+    Accept(BoardSelection),
 }
 /// A single item or a snapshot of a list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4622,7 +4626,8 @@ impl StepKind {
                     }
                     BoardOperation::Cancel(s)
                     | BoardOperation::Collect(s)
-                    | BoardOperation::Await(s) => s.cel(path, out),
+                    | BoardOperation::Await(s)
+                    | BoardOperation::Accept(s) => s.cel(path, out),
                 }
             }
             Self::Await(a) => {
@@ -4822,6 +4827,10 @@ fn validate_kind(
             BoardOperation::Request(_) => Ok(()),
             BoardOperation::Cancel(s) => s.validate(true),
             BoardOperation::Collect(s) | BoardOperation::Await(s) => s.validate(false),
+            BoardOperation::Accept(s) if s.mode.is_some() || s.reason.is_some() => {
+                Err(format!("{path}: board accept takes item or items only"))
+            }
+            BoardOperation::Accept(s) => s.validate(false),
         },
         StepKind::Await(a) => {
             if a.any.is_empty() {

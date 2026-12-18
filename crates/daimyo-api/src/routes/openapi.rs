@@ -135,6 +135,7 @@ use crate::state::ApiState;
         crate::routes::swarms::create_item,
         crate::routes::swarms::list_items,
         crate::routes::swarms::get_item,
+        crate::routes::swarms::accept_item,
         crate::routes::swarms::patch_item,
         crate::routes::swarms::swarm_events,
         crate::routes::swarms::swarm_recent_events,

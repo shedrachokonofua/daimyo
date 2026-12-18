@@ -5751,3 +5751,84 @@ async fn a_closing_swarm_cancels_or_abandons_member_runs_by_policy_and_starts_no
         .unwrap();
     assert_eq!(status, "in_progress");
 }
+
+// The approval path to acceptance (INV-BOARD-9): a workflow gates on an
+// approval, then accepts the member's finished item as `workflow:<run>`,
+// the ruling memory upkeep learns from.
+#[tokio::test]
+async fn a_workflow_accepts_board_work_after_an_approval() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "sign-off",
+            spec(json!([
+                {"id": "review", "approval": {
+                    "title": "\"accept the draft?\"",
+                    "assignees": ["user:shdrch"],
+                    "form": {"type": "object"},
+                    "decisions": ["accept"]
+                }},
+                {"id": "accept", "board": {"swarm": "input.s", "accept": {"item": "input.item"}}}
+            ])),
+        )
+        .await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let item = ulid::Ulid::generate().to_string();
+    let mut tx = world.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by,assignee) VALUES($1,$2,$3,'draft','in_progress','owner','designer')").bind(&item).bind(&swarm).bind(ORG).execute(&mut *tx).await.unwrap();
+    // The designer settles its own draft `done`: a claim, not yet accepted.
+    daimyo_store::board::set_actor(&mut tx, "designer")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE board_items SET status='done', result='{}' WHERE id=$1")
+        .bind(&item)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let id = world
+        .start("sign-off", json!({"s": swarm, "item": item}))
+        .await;
+    let _engine = world.spawn_engine();
+    let approval = world
+        .approval_of(&id, "steps.review", Duration::from_secs(5))
+        .await;
+    let accepted_by = || {
+        let store = world.store.share();
+        let item = item.clone();
+        async move {
+            let mut tx = store.engine_tx().await.unwrap();
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT accepted_by FROM board_items WHERE id=$1",
+            )
+            .bind(&item)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        accepted_by().await,
+        None,
+        "nothing accepted before the approval"
+    );
+    world
+        .approvals()
+        .resolve(
+            &user(),
+            &approval,
+            Resolution {
+                decision: "accept".to_owned(),
+                values: json!({}),
+            },
+        )
+        .await
+        .expect("resolve");
+    assert_eq!(
+        world.settle(&id, Duration::from_secs(5)).await,
+        WorkflowRunState::Succeeded
+    );
+    assert_eq!(accepted_by().await, Some(format!("workflow:{id}")));
+}

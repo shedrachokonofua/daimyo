@@ -1261,9 +1261,9 @@ fn resolve(
             name: text(&a.name, scope, "alarm.name")?,
         },
         Action::SettleBoard(a) => {
-            if a.outcome != "done" && a.outcome != "failed" {
+            if !["done", "failed", "accepted"].contains(&a.outcome.as_str()) {
                 return Err(format!(
-                    "settleBoard outcome `{}` is not done or failed",
+                    "settleBoard outcome `{}` is not done, failed or accepted",
                     a.outcome
                 ));
             }

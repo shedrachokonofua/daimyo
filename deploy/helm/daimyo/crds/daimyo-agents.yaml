@@ -2510,7 +2510,10 @@ spec:
                                         description: CEL for the item id.
                                         type: string
                                       outcome:
-                                        description: '`done` or `failed`.'
+                                        description: |-
+                                          `done` or `failed` settle the item; `accepted` accepts an item a
+                                          member already settled `done` (INV-BOARD-9: the swarm's machine as
+                                          verifier, never the worker).
                                         type: string
                                       result:
                                         description: CEL for the result.
@@ -2830,7 +2833,10 @@ spec:
                                               description: CEL for the item id.
                                               type: string
                                             outcome:
-                                              description: '`done` or `failed`.'
+                                              description: |-
+                                                `done` or `failed` settle the item; `accepted` accepts an item a
+                                                member already settled `done` (INV-BOARD-9: the swarm's machine as
+                                                verifier, never the worker).
                                               type: string
                                             result:
                                               description: CEL for the result.

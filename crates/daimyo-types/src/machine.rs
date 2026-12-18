@@ -523,7 +523,9 @@ pub struct AlarmAction {
 pub struct SettleAction {
     /// CEL for the item id.
     pub item: String,
-    /// `done` or `failed`.
+    /// `done` or `failed` settle the item; `accepted` accepts an item a
+    /// member already settled `done` (INV-BOARD-9: the swarm's machine as
+    /// verifier, never the worker).
     pub outcome: String,
     /// CEL for the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]

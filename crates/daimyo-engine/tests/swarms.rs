@@ -4461,6 +4461,167 @@ async fn store_wakes_carry_no_data_and_guards_read_only_disclosed_fields() {
     );
 }
 
+// Acceptance is a ruling on finished work by someone other than the worker
+// (INV-BOARD-9), and it must be reachable without a human: a reviewer
+// member accepts through the board API, and the swarm's machine accepts
+// with `settleBoard` outcome `accepted`. The worker can never accept its
+// own item.
+#[tokio::test]
+async fn reviewers_and_the_swarm_machine_accept_work_the_worker_cannot() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let view = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    let session_of = |alias: &str| -> SessionId {
+        view.members
+            .iter()
+            .find(|m| m.alias == alias)
+            .unwrap()
+            .session_id
+            .parse()
+            .unwrap()
+    };
+    let recon = h.member_principal(&swarm.id, "recon", &session_of("recon"), "recon");
+    let auth = h.member_principal(&swarm.id, "auth", &session_of("auth"), "auth");
+    let done_by_recon = |title: &'static str| {
+        let h = &h;
+        let swarm = &swarm;
+        let recon = &recon;
+        async move {
+            let item = h
+                .swarms()
+                .create_item(
+                    &h.owner(),
+                    &swarm.id,
+                    &daimyo_engine::swarm::CreateSwarmItem {
+                        title: title.into(),
+                        description: String::new(),
+                        assignee: Some("recon".into()),
+                        blocked_by: Vec::new(),
+                        wake_on_unblock: Some(false),
+                        metadata: None,
+                        input: None,
+                    },
+                )
+                .await
+                .expect("item");
+            h.swarms()
+                .patch_item(
+                    recon,
+                    &swarm.id,
+                    &item.id,
+                    &daimyo_engine::swarm::PatchSwarmItemReq {
+                        version: item.version,
+                        status: Some(daimyo_types::swarm::SwarmItemStatus::Done),
+                        result: Some(Some(json!({"draft": title}))),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("recon settles its own item")
+                .id
+        }
+    };
+
+    // Not done yet: nobody accepts.
+    let open = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "pending".into(),
+                description: String::new(),
+                assignee: None,
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+                input: None,
+            },
+        )
+        .await
+        .unwrap();
+    let early = h
+        .swarms()
+        .accept_item(&h.owner(), &swarm.id, &open.id)
+        .await
+        .expect_err("not done");
+    assert_eq!(early.extra["code"], json!("not_acceptable"));
+
+    // The worker cannot accept its own draft; a reviewer member can.
+    let draft = done_by_recon("draft").await;
+    let own = h
+        .swarms()
+        .accept_item(&recon, &swarm.id, &draft)
+        .await
+        .expect_err("self-acceptance");
+    assert_eq!(own.kind, ProblemKind::Conflict);
+    assert_eq!(own.extra["code"], json!("not_acceptable"));
+    let reviewed = h
+        .swarms()
+        .accept_item(&auth, &swarm.id, &draft)
+        .await
+        .expect("a reviewer accepts");
+    assert_eq!(reviewed.accepted_by.as_deref(), Some("auth"));
+    assert!(reviewed.accepted_at.is_some());
+    // Idempotent for the same acceptor, refused for another.
+    h.swarms()
+        .accept_item(&auth, &swarm.id, &draft)
+        .await
+        .expect("again");
+    let other = h
+        .swarms()
+        .accept_item(&h.owner(), &swarm.id, &draft)
+        .await
+        .expect_err("written once");
+    assert_eq!(other.extra["code"], json!("already_accepted"));
+
+    // The database refuses self-acceptance even past the engine.
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let bypass = sqlx::query("UPDATE board_items SET accepted_by = 'recon' WHERE id = $1")
+        .bind(open.id.as_str())
+        .execute(&mut conn)
+        .await;
+    assert!(bypass.is_err(), "not done: the check constraint refuses");
+
+    // The swarm's machine verifies and accepts each item a member finishes.
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "reviewing",
+            "states": {"reviewing": {"on": [
+                {"event": {"kind": "board", "name": "done"},
+                 "when": "event.payload.item.assignee != null",
+                 "actions": [{"settleBoard": {"item": "event.payload.item.id",
+                                              "outcome": "accepted"}}]}
+            ]}}
+        }
+    }))
+    .unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("machine");
+    let shipped = done_by_recon("ship").await;
+    let acceptor = format!("machine:{}", machine.instance_id);
+    let mut accepted = None;
+    for _ in 0..80 {
+        daimyo_engine::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+        let item = h
+            .swarms()
+            .get_item(&h.owner(), &swarm.id, &shipped)
+            .await
+            .unwrap();
+        if item.accepted_by.is_some() {
+            accepted = item.accepted_by;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(accepted.as_deref(), Some(acceptor.as_str()));
+}
+
 #[tokio::test]
 async fn only_write_mounts_with_upkeep_and_opted_in_verified_swarm_turns_feed_dreams() {
     let h = SwarmHarness::new().await;
@@ -4521,15 +4682,28 @@ async fn only_write_mounts_with_upkeep_and_opted_in_verified_swarm_turns_feed_dr
     .await
     .expect("opt in");
     assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+    // The member settling its own item `done` is a claim, not a ruling: it
+    // feeds nothing (a Designer's draft the owner later rejects).
+    let item = daimyo_types::ids::SwarmItemId::generate();
     sqlx::query(
         "INSERT INTO board_items (id, swarm_id, org_id, title, status, assignee, created_by, completion) \
-         VALUES ('item-1', $1, $2, 'ship', 'done', 'recon', 'service:test', '{\"outcome\": \"done\"}')",
+         VALUES ($3, $1, $2, 'ship', 'done', 'recon', 'service:test', \
+                 '{\"outcome\": \"done\", \"author\": \"recon\"}')",
     )
     .bind(swarm.id.to_string())
     .bind(h.org.as_str())
+    .bind(item.as_str())
     .execute(&mut conn)
     .await
-    .expect("verified item");
+    .expect("done item");
+    assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+    // The owner's acceptance is the ruling upkeep learns from.
+    let accepted = h
+        .swarms()
+        .accept_item(&h.owner(), &swarm.id, &item)
+        .await
+        .expect("owner accepts");
+    assert_eq!(accepted.accepted_by.as_deref(), Some("owner"));
     assert_eq!(
         dream_turns(&h, &mut conn).await,
         vec!["t-member".to_owned(), "t-write".to_owned()]

@@ -348,6 +348,19 @@ pub(crate) async fn apply_effect(
                 .ok_or("settleBoard without item")?
                 .parse()
                 .map_err(|e| format!("{e}"))?;
+            if body["outcome"].as_str() == Some("accepted") {
+                // Only the swarm's own machine rules on members' work; a
+                // member's machine accepting would be self-acceptance.
+                if instance.host_kind != HOST {
+                    return Err("only the swarm's machine accepts board items".to_owned());
+                }
+                let acceptor = format!("machine:{}", instance.id);
+                let view = swarms_api
+                    .accept_as(&principal, &swarm, &item, &acceptor)
+                    .await
+                    .map_err(problem)?;
+                return Ok(json!({"item": item.to_string(), "acceptedBy": view.accepted_by}));
+            }
             let current = swarms_api
                 .get_item(&principal, &swarm, &item)
                 .await

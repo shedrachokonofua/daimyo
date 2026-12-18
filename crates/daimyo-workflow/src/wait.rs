@@ -93,7 +93,9 @@ pub(crate) async fn start(
                 tasks,
                 matches!(
                     b.operation,
-                    BoardOperation::Request(_) | BoardOperation::Cancel(_)
+                    BoardOperation::Request(_)
+                        | BoardOperation::Cancel(_)
+                        | BoardOperation::Accept(_)
                 ),
                 c,
                 run,
@@ -119,6 +121,32 @@ pub(crate) async fn start(
                         board::wake(c, id.as_str()).await.map_err(into_problem)?;
                     }
                     return Ok(json!({"immediate":{"id":id,"swarm":swarm}}));
+                }
+                BoardOperation::Accept(s) => {
+                    // A ruling on members' finished work (INV-BOARD-9), e.g.
+                    // after an approval step; memory upkeep learns from it.
+                    let items = ids(scope, s.item.as_deref(), s.items.as_deref()).map_err(Step)?;
+                    let acceptor = format!("workflow:{}", run.id);
+                    for item in &items {
+                        match board::accept(c, swarm.as_str(), item, &acceptor)
+                            .await
+                            .map_err(into_problem)?
+                        {
+                            None => return Err(Step(format!("unknown board item {item}"))),
+                            Some(board::Acceptance::Refused) => {
+                                return Err(Step(format!(
+                                    "board item {item} is not acceptable: not done, or this run did the work"
+                                )));
+                            }
+                            Some(board::Acceptance::Already(by)) if by != acceptor => {
+                                return Err(Step(format!(
+                                    "board item {item} was already accepted by {by}"
+                                )));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    return Ok(json!({"immediate":{"accepted":items,"swarm":swarm}}));
                 }
                 BoardOperation::Await(s)
                 | BoardOperation::Collect(s)

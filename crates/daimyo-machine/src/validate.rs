@@ -376,10 +376,10 @@ fn check_action(
         }
         Action::SettleBoard(a) => {
             f.cel(&format!("{at}.settleBoard.item"), &a.item);
-            if a.outcome != "done" && a.outcome != "failed" {
+            if !["done", "failed", "accepted"].contains(&a.outcome.as_str()) {
                 f.error(
                     format!("{at}.settleBoard.outcome"),
-                    "must be done or failed",
+                    "must be done, failed or accepted",
                 );
             }
             if let Some(r) = &a.result {
