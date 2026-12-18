@@ -76,6 +76,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-4 | S+L | Cancelling an `in_progress` item is cooperative: `cancel_requested`, then `canceled` when the cancel turn ends; an item not in progress is `canceled` at once. | `daimyo-kernel/src/board.rs` `next`; `daimyo-store/src/board.rs` `cancel_with_mode`, `end_turn` |
 | INV-BOARD-5 | S | Task states follow exactly the §8.1 edges; terminal states (`succeeded`, `needs_review`, `failed`, `canceled`, `timed_out`, `lost`, `rejected`) have no outgoing edge. | `daimyo-kernel/src/task.rs` `next` (via `daimyo-engine/src/machine.rs` `next_state`); `daimyo-store/src/tasks.rs` `transition` (CAS on `from`) |
 | INV-BOARD-6 | S+L | A `scaleOn: board` pool recruits exactly the role items that no free (idle or booting) member takes, up to `max`; busy members are not capacity, and a later pass over the same queue recruits nothing. | `daimyo-kernel/src/pool.rs` `growth`; `daimyo-engine/src/swarm/machine.rs` `reconcile_pools` |
+| INV-BOARD-7 | S | An item a machine requests passes the same board checks as any create: its `blockedBy` ids exist in the swarm, number at most 32 and form no cycle, or nothing is created; it opens only when every blocker is `done`. | `daimyo-machine/src/eval.rs` (`requestBoard.blockedBy`); `daimyo-engine/src/swarm/machine.rs` `requestBoard` → `swarm/mod.rs` `create_item`, `validate_blockers` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
@@ -85,6 +86,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-BOARD-4 | `settlement.rs` `engine_settlements_follow_the_rules` | `board` "quiescence leaves no pending cancel", "a cooperative cancel completes" | `swarms.rs` `cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_end` | — | — | `test` |
 | INV-BOARD-5 | `settlement.rs` `task_runs_follow_the_diagram` | — | `daimyo-engine` task-machine proptests | — | — | `test` |
 | INV-BOARD-6 | `pool.rs` `growth_fills_the_queue_within_max`, `a_second_pass_recruits_nothing`, `busy_members_never_block_growth` | — | `swarms.rs` `scale_on_board_recruits_past_a_busy_member_without_double_recruiting` | — | — | `test` |
+| INV-BOARD-7 | — | — | `swarms.rs` `request_board_lays_out_a_dag_through_the_board_checks`, `swarm_items_cas_cycles_unblock_and_spend_tail_safety` | — | — | `test` |
 
 ## Capabilities (`INV-CAPS-*`)
 

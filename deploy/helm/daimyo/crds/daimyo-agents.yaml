@@ -2465,6 +2465,13 @@ spec:
                                         description: Name under `data` that receives the new item id.
                                         nullable: true
                                         type: string
+                                      blockedBy:
+                                        description: |-
+                                          CEL list of item ids the new item waits on (usually ids bound by
+                                          earlier `requestBoard`s). The board checks they exist in the swarm
+                                          and form no cycle; the item opens when they are all `done`.
+                                        nullable: true
+                                        type: string
                                       input:
                                         description: CEL input.
                                         nullable: true
@@ -2776,6 +2783,13 @@ spec:
                                               type: string
                                             bind:
                                               description: Name under `data` that receives the new item id.
+                                              nullable: true
+                                              type: string
+                                            blockedBy:
+                                              description: |-
+                                                CEL list of item ids the new item waits on (usually ids bound by
+                                                earlier `requestBoard`s). The board checks they exist in the swarm
+                                                and form no cycle; the item opens when they are all `done`.
                                               nullable: true
                                               type: string
                                             input:

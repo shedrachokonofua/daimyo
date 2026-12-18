@@ -2897,6 +2897,128 @@ async fn scale_on_board_recruits_past_a_busy_member_without_double_recruiting() 
     assert_eq!(assignee_of(&v, &fifth), None);
 }
 
+async fn signal_swarm(h: &SwarmHarness, swarm: &daimyo_types::ids::SwarmId, name: &str) {
+    h.swarms()
+        .deliver(
+            &h.owner(),
+            swarm,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some(name.into()),
+                input: json!({}),
+                idempotency_key: format!("signal-{name}"),
+            },
+        )
+        .await
+        .expect("signal");
+}
+
+// `requestBoard` could not say what an item waits on (blockedBy was
+// hard-coded empty), so a machine could not lay out a DAG. It now takes a
+// CEL list of item ids, checked by the board like any other create.
+#[tokio::test]
+async fn request_board_lays_out_a_dag_through_the_board_checks() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "planning",
+            "states": {
+                "planning": {
+                    "enter": [{"requestBoard": {"title": "lint", "bind": "lint"}}],
+                    "on": [
+                        {"event": {"kind": "signal", "name": "deploy"}, "actions": [
+                            {"requestBoard": {"title": "deploy", "blockedBy": "[data.lint]",
+                                              "bind": "deploy"}}]},
+                        {"event": {"kind": "signal", "name": "dangling"}, "actions": [
+                            {"requestBoard": {"title": "dangling",
+                                              "blockedBy": "['01JBADBADBADBADBADBADBADBA']",
+                                              "bind": "dangling"}}]}
+                    ]
+                }
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    let v = until_swarm(&h, &swarm.id, "lint requested", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("lint").is_some())
+    })
+    .await;
+    let lint = v.machine.unwrap().data["lint"].as_str().unwrap().to_owned();
+
+    signal_swarm(&h, &swarm.id, "deploy").await;
+    let v = until_swarm(&h, &swarm.id, "deploy requested", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("deploy").is_some())
+    })
+    .await;
+    let deploy_id: daimyo_types::ids::SwarmItemId = v.machine.unwrap().data["deploy"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deploy = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &deploy_id)
+        .await
+        .unwrap();
+    assert_eq!(deploy.status, daimyo_types::swarm::SwarmItemStatus::Blocked);
+    assert_eq!(
+        deploy
+            .blocked_by
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![lint.clone()]
+    );
+
+    // Lint done: deploy opens.
+    let lint_id: daimyo_types::ids::SwarmItemId = lint.parse().unwrap();
+    let item = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &lint_id)
+        .await
+        .unwrap();
+    h.swarms()
+        .patch_item(
+            &h.owner(),
+            &swarm.id,
+            &lint_id,
+            &daimyo_engine::swarm::PatchSwarmItemReq {
+                version: item.version,
+                status: Some(daimyo_types::swarm::SwarmItemStatus::Done),
+                result: Some(Some(json!({"ok": true}))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("lint done");
+    let deploy = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &deploy_id)
+        .await
+        .unwrap();
+    assert_eq!(deploy.status, daimyo_types::swarm::SwarmItemStatus::Open);
+
+    // A blocker outside the swarm is refused by the board: nothing created.
+    signal_swarm(&h, &swarm.id, "dangling").await;
+    for _ in 0..10 {
+        daimyo_engine::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+    }
+    let v = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert!(v.board.iter().all(|i| i.title != "dangling"));
+    assert!(v.machine.unwrap().data.get("dangling").is_none());
+}
+
 #[tokio::test]
 async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
     let h = SwarmHarness::new().await;

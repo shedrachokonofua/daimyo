@@ -542,6 +542,11 @@ pub struct RequestBoardAction {
     /// CEL input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    /// CEL list of item ids the new item waits on (usually ids bound by
+    /// earlier `requestBoard`s). The board checks they exist in the swarm
+    /// and form no cycle; the item opens when they are all `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
     /// Name under `data` that receives the new item id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,

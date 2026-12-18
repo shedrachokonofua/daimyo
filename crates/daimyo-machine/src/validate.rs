@@ -391,6 +391,9 @@ fn check_action(
             if let Some(i) = &a.input {
                 f.cel(&format!("{at}.requestBoard.input"), i);
             }
+            if let Some(b) = &a.blocked_by {
+                f.cel(&format!("{at}.requestBoard.blockedBy"), b);
+            }
         }
         Action::AcquireLease(a) => {
             f.text(&format!("{at}.acquireLease.resource"), &a.resource);

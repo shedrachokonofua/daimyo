@@ -297,6 +297,20 @@ pub(crate) async fn apply_effect(
                 None => {
                     // `role:<name>` waits unassigned for the pool to dispatch it.
                     let assignee = body["assignee"].as_str();
+                    // Dependencies go through the board's own checks: they
+                    // exist in this swarm, stay within the cap and form no
+                    // cycle (`create_item`).
+                    let blocked_by = body["blockedBy"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|id| {
+                            id.as_str()
+                                .ok_or("requestBoard.blockedBy holds a non-string")?
+                                .parse::<SwarmItemId>()
+                                .map_err(|e| format!("requestBoard.blockedBy: {e}"))
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
                     let role = assignee.and_then(|a| a.strip_prefix("role:"));
                     let item = swarms_api
                         .create_item(
@@ -306,7 +320,7 @@ pub(crate) async fn apply_effect(
                                 title: text(&body["title"]),
                                 description: text(&body["input"]),
                                 assignee: assignee.filter(|_| role.is_none()).map(str::to_owned),
-                                blocked_by: Vec::new(),
+                                blocked_by,
                                 wake_on_unblock: None,
                                 metadata: Some(json!({"machineEffect": key, "role": role})),
                                 input: Some(body["input"].clone()),
