@@ -96,18 +96,18 @@ flowchart TB
 ## P0 — Core Runtime & Session Machines
 *Self-contained on current Postgres; unblocks Session Machines immediately.*
 
-| # | Feature | Purpose |
-|---|---|---|
-| 1 | **Shared machine kernel** | Extract a pure, host-agnostic transition, guard, and typed-data kernel (`daimyo-machine`) reusable across Session, Swarm, and Workflow hosts. |
-| 2 | **Session state machines** | Give keyed sessions persistent behavioral states enforcing D9's context and busy policies, plus turn-to-transition and board auto-settlement (including for tool-less `trust: external` agents). |
-| 3 | **Multi-operation sessions** | Allow a single session to invoke different declared `Agent` operations per turn/state (different schemas, models, reasoning effort, skills) while preserving `/workspace`, caches, and session continuity. |
-| 4 | **Typed machine `data`** | Persistent local control-plane variables, counters, schemas, and deterministic CEL assignments mutated atomically inside transitions. |
-| 5 | **Unified durable event inbox** | Route messages, typed signals, board events, alarms, approvals, store wakes, and external JetStream bridges through one interface—with verified provenance (`authorKind`, `trust`) in guards, `one \| all \| latest` / `supersedeThrough`, dead-lettering, and **bounded match/rejection evaluation traces**. |
-| 6 | **Atomic transitions & control-plane journal** | Commit state changes, `data` updates, inbox consumption, and scheduled work in one Postgres transaction with consistent tracking, retries, deduplication, and recovery across existing primitives. |
-| 7 | **State-dependent capabilities** | Monotonically narrow sidecar (`install-grants --wait-drain`) / Molecule grants, tools, messaging targets, and operations according to machine state. |
-| 8 | **Zero-LLM machine execution** | Evaluate guards, coalesce bursts, and execute deterministic steps/gates without launching agent compute. |
-| 9 | **Static validation & deterministic machine tests** | Reject unreachable states, bad CEL/schemas, and invalid grant subsets at admission; test pure machines headlessly with mock operations, simulated clocks, and concurrent event races. |
-| 10 | **Flat introspection, event diagnostics & continuation** *(splittable)* | Single-query read model (`state`, `blockedOn`, pending inbox, folded loops/retries, active work), **`explain-event` ("why didn't event X wake waiter Y?")** live/dry-run diagnostics (shippable early on existing `waitEvent`/`await`), and revision pinning / continuation rollover. |
+| # | Feature | Status | Purpose |
+|---|---|---|---|
+| 1 | **Shared machine kernel** | `landed` | Extract a pure, host-agnostic transition, guard, and typed-data kernel (`daimyo-machine`) reusable across Session, Swarm, and Workflow hosts. |
+| 2 | **Session state machines** | `landed` | Give keyed sessions persistent behavioral states enforcing D9's context and busy policies, plus turn-to-transition and board auto-settlement (including for tool-less `trust: external` agents). |
+| 3 | **Multi-operation sessions** | `landed` | Allow a single session to invoke different declared `Agent` operations per turn/state (different schemas, models, reasoning effort, skills) while preserving `/workspace`, caches, and session continuity. |
+| 4 | **Typed machine `data`** | `landed` | Persistent local control-plane variables, counters, schemas, and deterministic CEL assignments mutated atomically inside transitions. |
+| 5 | **Unified durable event inbox** | `landed` | Route messages, typed signals, board events, alarms, approvals, store wakes, and external JetStream bridges through one interface—with verified provenance (`authorKind`, `trust`) in guards, `one \| all \| latest` / `supersedeThrough`, dead-lettering, and **bounded match/rejection evaluation traces**. |
+| 6 | **Atomic transitions & control-plane journal** | `landed` | Commit state changes, `data` updates, inbox consumption, and scheduled work in one Postgres transaction with consistent tracking, retries, deduplication, and recovery across existing primitives. |
+| 7 | **State-dependent capabilities** | `landed` | Monotonically narrow sidecar (`install-grants --wait-drain`) / Molecule grants, tools, messaging targets, and operations according to machine state. |
+| 8 | **Zero-LLM machine execution** | `landed` | Evaluate guards, coalesce bursts, and execute deterministic steps/gates without launching agent compute. |
+| 9 | **Static validation & deterministic machine tests** | `landed` | Reject unreachable states, bad CEL/schemas, and invalid grant subsets at admission; test pure machines headlessly with mock operations, simulated clocks, and concurrent event races. |
+| 10 | **Flat introspection, event diagnostics & continuation** *(splittable)* | `landed` | Single-query read model (`state`, `blockedOn`, pending inbox, folded loops/retries, active work), **`explain-event` ("why didn't event X wake waiter Y?")** live/dry-run diagnostics (shippable early on existing `waitEvent`/`await`), and revision pinning / continuation rollover. |
 
 **P0 dependencies.** Event diagnostics (#10a) can ship independently. The kernel (#1) and transactional journal (#6) support typed data and inbox processing (#4–5). Session machines (#2) build on these for multi-operation turns (#3), grant narrowing (#7) and deterministic execution (#8). Validate and inspect each step with #9 and #10b.
 
@@ -125,44 +125,44 @@ flowchart TB
 ## P1a — Session Machine Swarms, Boards & Leases
 *Ships independently of PG-19 cutover; unlocks native Metatron swarm lifecycle and full-stack concurrent building in Cicada.*
 
-| # | Feature | Purpose |
-|---|---|---|
-| 11 | **Swarm state machines** | Give swarms a 0-LLM collective controller and first-class `members.<alias>.state` projections (eliminating workflow↔swarm lifecycle races). |
-| 12 | **Polymorphic Swarm members & Board bindings** | Let Swarm `members` and the **Swarm Board** dispatch, heartbeat, cancel, and auto-settle both `Session`s and `Workflow`s uniformly. Correlate asynchronous results with the current board assignment so neither side must hold a worker while waiting. |
-| 13 | **Reactive Swarm Boards & typed Swarm signals** | Trigger member machines from board transitions and alias/role/topic signals under unified cross-vector causal hop caps. |
-| 14 | **Collective coordination primitives** | Support barriers, quorum, voting, collective guards, and completion conditions over member states, board items, and stores. |
-| 15 | **Dynamic swarm composition & scaled role pools** | Board-by-role dispatch with declarative role pools (`min`/`max`, `scaleOn: board`, `idleTtl` hibernate → `idleRetire` close) plus programmatic recruit, replace, and retire. |
-| 16 | **Capability-bound fenced `Lease`s** | General `org \| project \| swarm` leases (`exclusive \| shared \| capacity: K`, prefix conflict, monotonic `fencing_token`, turn/state/run auto-release, auto-heartbeat, optional proxy/grant enforcement, 0-LLM `await`). |
-| 17 | **Portable sandbox execution** | Swarm sandbox attachment and scoped member `exec` are available. Extend `SandboxClass` placement with a `SandboxBackend` profile for Kata. Use `sandbox.exec` for interactive commands and command tasks with authorized workspace references (#42) for durable jobs. Keep shared integration environments and disposable build caches separate from durable files. Qualify paired devices in P2 (#43). |
-| 18 | **Hierarchical & rolling resource governance** | Allocate and enforce nested budgets, rolling/epoch caps, concurrency, and permissions across Swarm → Session / Workflow trees. |
-| 19 | **Persistent swarms** | Support indefinitely addressable teams with independently sleeping Molecule/cold members. |
-| 20 | **Coordinated cancellation, deadlock detection & flat Swarm view** | Safe recursive `:close` and compensating transitions, wait-graph circular-wait detection across boards/leases/approvals/members, and a single-screen Swarm read API. |
+| # | Feature | Status | Purpose |
+|---|---|---|---|
+| 11 | **Swarm state machines** | `landed` | Give swarms a 0-LLM collective controller and first-class `members.<alias>.state` projections (eliminating workflow↔swarm lifecycle races). |
+| 12 | **Polymorphic Swarm members & Board bindings** | `landed` | Let Swarm `members` and the **Swarm Board** dispatch, heartbeat, cancel, and auto-settle both `Session`s and `Workflow`s uniformly. Correlate asynchronous results with the current board assignment so neither side must hold a worker while waiting. |
+| 13 | **Reactive Swarm Boards & typed Swarm signals** | `landed` | Trigger member machines from board transitions and alias/role/topic signals under unified cross-vector causal hop caps. |
+| 14 | **Collective coordination primitives** | `landed` | Support barriers, quorum, voting, collective guards, and completion conditions over member states, board items, and stores. |
+| 15 | **Dynamic swarm composition & scaled role pools** | `landed` | Board-by-role dispatch with declarative role pools (`min`/`max`, `scaleOn: board`, `idleTtl` hibernate → `idleRetire` close) plus programmatic recruit, replace, and retire. |
+| 16 | **Capability-bound fenced `Lease`s** | `landed` | General `org \| project \| swarm` leases (`exclusive \| shared \| capacity: K`, prefix conflict, monotonic `fencing_token`, turn/state/run auto-release, auto-heartbeat, optional proxy/grant enforcement, 0-LLM `await`). |
+| 17 | **Portable sandbox execution** | `partial` | Swarm sandbox attachment and scoped member `exec` are available. Extend `SandboxClass` placement with a `SandboxBackend` profile for Kata. Use `sandbox.exec` for interactive commands and command tasks with authorized workspace references (#42) for durable jobs. Keep shared integration environments and disposable build caches separate from durable files. Qualify paired devices in P2 (#43). |
+| 18 | **Hierarchical & rolling resource governance** | `landed` | Allocate and enforce nested budgets, rolling/epoch caps, concurrency, and permissions across Swarm → Session / Workflow trees. |
+| 19 | **Persistent swarms** | `landed` | Support indefinitely addressable teams with independently sleeping Molecule/cold members. |
+| 20 | **Coordinated cancellation, deadlock detection & flat Swarm view** | `landed` | Safe recursive `:close` and compensating transitions, wait-graph circular-wait detection across boards/leases/approvals/members, and a single-screen Swarm read API. |
 
 ---
 
 ## P1b — Aether Postgres PG-19 Stores & Reactivity
 *Wires Daimyo to the already-qualified `aether-postgres:19.0` stack (`pg_cedar`, `pg_lattice`, `pg_loro`).*
 
-| # | Feature | Purpose |
-|---|---|---|
-| 21 | **PG-19 cutover & single-source `pg_cedar` integration** | Move Daimyo CNPG to `aether-postgres:19.0`, compile/sync org Cedar policies from `daimyo-authz` into `pg_cedar`, and mint state-attenuated RFC 8725 JWS tokens (`challenge() → bind($1)`). |
-| 22 | **`StateStore` (`pg_lattice` + `pg_cedar`)** | First-class structured operational records (`org \| project \| swarm \| session` scope) with adaptive typed views/indexes and cell-level disclosure (no raw-JSONB bypass). |
-| 23 | **`DocStore` (`pg_loro` + `pg_cedar`)** | First-class concurrent collaborative docs, plans, trees, and canvases (`org \| project \| swarm \| session` scope) with per-key/per-node `40001` stale-read protection, `fork`/`diff`/`propose_merge`, and `pg_lattice` projections. |
-| 24 | **Unified store attachments & opt-in Swarm memory upkeep** | Shared attachment and non-inheritance contract across `MemoryStore`, `StateStore`, and `DocStore`; per-attachment `upkeep: true \| false` (`read` mounts never dream) and opt-in Swarm dreaming over verified outcomes. |
-| 25 | **Reactive store subscriptions** | Route `pg_trickle`/outbox/`loro.journal` changes into the Unified Inbox, waking 0-LLM transitions that re-check authoritative state inside the transition TX. |
-| 26 | **Same-TX 0-LLM store writes** | Allow deterministic 0-LLM machine transitions to execute bounded `StateStore`/`DocStore` mutations in the **exact same Postgres transaction** as `#6`'s state/inbox commit (strictly never holding DB transactions open across LLM inference or external tool loops). |
+| # | Feature | Status | Purpose |
+|---|---|---|---|
+| 21 | **PG-19 cutover & single-source `pg_cedar` integration** | `landed` | Move Daimyo CNPG to `aether-postgres:19.0`, compile/sync org Cedar policies from `daimyo-authz` into `pg_cedar`, and mint state-attenuated RFC 8725 JWS tokens (`challenge() → bind($1)`). |
+| 22 | **`StateStore` (`pg_lattice` + `pg_cedar`)** | `landed` | First-class structured operational records (`org \| project \| swarm \| session` scope) with adaptive typed views/indexes and cell-level disclosure (no raw-JSONB bypass). |
+| 23 | **`DocStore` (`pg_loro` + `pg_cedar`)** | `landed` | First-class concurrent collaborative docs, plans, trees, and canvases (`org \| project \| swarm \| session` scope) with per-key/per-node `40001` stale-read protection, `fork`/`diff`/`propose_merge`, and `pg_lattice` projections. |
+| 24 | **Unified store attachments & opt-in Swarm memory upkeep** | `landed` | Shared attachment and non-inheritance contract across `MemoryStore`, `StateStore`, and `DocStore`; per-attachment `upkeep: true \| false` (`read` mounts never dream) and opt-in Swarm dreaming over verified outcomes. |
+| 25 | **Reactive store subscriptions** | `landed` | Route `pg_trickle`/outbox/`loro.journal` changes into the Unified Inbox, waking 0-LLM transitions that re-check authoritative state inside the transition TX. |
+| 26 | **Same-TX 0-LLM store writes** | `landed` | Allow deterministic 0-LLM machine transitions to execute bounded `StateStore`/`DocStore` mutations in the **exact same Postgres transaction** as `#6`'s state/inbox commit (strictly never holding DB transactions open across LLM inference or external tool loops). |
 
 ---
 
 ## P1c — Deep Reliability, Execution History & Lifecycle
 
-| # | Feature | Purpose |
-|---|---|---|
-| 40 | **Internal effect ledger** | Append-only history of executed operations and consequences (logically distinct from the `machine_effects` dispatch outbox; no user-facing `Effect` CRUD resource). Derived from runtime primitives and explicit tool/grant contracts along three orthogonal dimensions: `scope` (`private \| shared \| external`), `retry` (`safe \| idempotent \| reconcile \| unsafe`), and `reversal` (`none \| restore \| compensate \| irreversible`), plus lifecycle `scheduled → running → completed \| failed \| uncertain \| compensated`. MCP annotations are advisory hints only; unmediated open-egress sandbox turns are tagged `unmediated_egress`. |
-| 41 | **Execution checkpoints, epochs & unified restoration** | Consistent checkpoints capturing `(epoch, turn, machineJournalSeq, machineRevision, machineSnapshot, workspaceMountManifest, inboxWatermark, effectWatermark, stateStoreVersions, docStoreVersions)` plus monotonic timeline `epoch` fencing tokens. One internal **Checkpoint Restoration Engine** drives `recover`, `rewind`, `fork`, `upgrade`, `simulate`, and `replay` with explicit verbs (`restore` owned state, `cancel` in-flight work, `compensate` supported completed ops, `acknowledge` permanent external effects) and mandatory preflight (`--dry-run`) blocking on unresolved `uncertain` effects. Adds historical `StateStore` fork/restore by watermark, compressed turn segments + blob offload for bounded O(1) recovery cost, and `INV-REWIND-1..12` (including recoverable `restoring` lifecycle `INV-REWIND-12`). |
-| 27 | **Fine-grained reasoning recovery** | Resume interrupted turns at recorded model/tool execution boundaries consuming `#40` Effect Ledger and `#41` Checkpoints (full on Molecule/Strands; checkpoint + replay-guard on external CLI harnesses). Apply event-tiered persistence: buffer streaming deltas, commit durable boundaries for completed model responses and external mutation intent/outcome, and compact completed turns into compressed segments. |
-| 28 | **In-place machine versioning & migration** | Upgrade long-lived sleeping sessions and persistent swarms safely across state-graph and schema changes, built on `#41`'s Restoration Engine — enabling the primary real workflow of **restarting or forking from checkpoint X on a new compatible revision**. |
-| 29 | **Recovery & fault-injection testing** | Continuous chaos suite verifying correctness across crashes, retries, concurrent inbox races, lease expiry, interrupted restoration (`INV-REWIND-12`), and rolling deployments. |
+| # | Feature | Status | Purpose |
+|---|---|---|---|
+| 40 | **Internal effect ledger** | `planned` | Append-only history of executed operations and consequences (logically distinct from the `machine_effects` dispatch outbox; no user-facing `Effect` CRUD resource). Derived from runtime primitives and explicit tool/grant contracts along three orthogonal dimensions: `scope` (`private \| shared \| external`), `retry` (`safe \| idempotent \| reconcile \| unsafe`), and `reversal` (`none \| restore \| compensate \| irreversible`), plus lifecycle `scheduled → running → completed \| failed \| uncertain \| compensated`. MCP annotations are advisory hints only; unmediated open-egress sandbox turns are tagged `unmediated_egress`. |
+| 41 | **Execution checkpoints, epochs & unified restoration** | `planned` | Consistent checkpoints capturing `(epoch, turn, machineJournalSeq, machineRevision, machineSnapshot, workspaceMountManifest, inboxWatermark, effectWatermark, stateStoreVersions, docStoreVersions)` plus monotonic timeline `epoch` fencing tokens. One internal **Checkpoint Restoration Engine** drives `recover`, `rewind`, `fork`, `upgrade`, `simulate`, and `replay` with explicit verbs (`restore` owned state, `cancel` in-flight work, `compensate` supported completed ops, `acknowledge` permanent external effects) and mandatory preflight (`--dry-run`) blocking on unresolved `uncertain` effects. Adds historical `StateStore` fork/restore by watermark, compressed turn segments + blob offload for bounded O(1) recovery cost, and `INV-REWIND-1..12` (including recoverable `restoring` lifecycle `INV-REWIND-12`). |
+| 27 | **Fine-grained reasoning recovery** | `partial` | Resume interrupted turns at recorded model/tool execution boundaries consuming `#40` Effect Ledger and `#41` Checkpoints (full on Molecule/Strands; checkpoint + replay-guard on external CLI harnesses). Apply event-tiered persistence: buffer streaming deltas, commit durable boundaries for completed model responses and external mutation intent/outcome, and compact completed turns into compressed segments. |
+| 28 | **In-place machine versioning & migration** | `planned` | Upgrade long-lived sleeping sessions and persistent swarms safely across state-graph and schema changes, built on `#41`'s Restoration Engine — enabling the primary real workflow of **restarting or forking from checkpoint X on a new compatible revision**. |
+| 29 | **Recovery & fault-injection testing** | `planned` | Continuous chaos suite verifying correctness across crashes, retries, concurrent inbox races, lease expiry, interrupted restoration (`INV-REWIND-12`), and rolling deployments. |
 
 ### Portable execution contract
 
@@ -210,27 +210,27 @@ Run these tests together on a Cicada build with concurrent builders and reviewer
 
 ## P2 — Workspace Unification, Developer & Operator Experience
 
-| # | Feature | Purpose |
-|---|---|---|
-| 42 | **Dynamic versioned workspaces & lazy compute (`crates/daimyo-vfs`)** | Internal shared workspace crate (filesystem counterpart to `daimyo-machine`; no separate daemon or user-facing CRD) with a `WorkspaceBackend` profile declaring supported features (`snapshots`, `branching`, `incremental_sync`, `lazy_reads`, `native_mounting`) over `backends/{journal, pvc, ephemeral, layerfs}` and pure mount-narrowing/fencing rules in `daimyo-kernel`. Agents dynamically compose authorized mounts (`workspace_mount/unmount/list/fork/diff/checkpoint`, `shell(..., { compute })`), edit in Molecule Wasm, and attach on-demand Kata compute to the same logical workspace while keeping build caches disposable and Git as repository publication protocol (D13, D15). Qualify LayerFS (including Postgres-backed multi-machine mode) against zero-copy S3 journals and PVCs on K8s + Kata + concurrent Rust/TS builds before adoption. **Legacy consolidation & retirement:** unify session and sandbox filesystem access behind `daimyo-vfs`, replace manual tar-sync, agent-managed `git clone`, worktree bookkeeping, and compute-bound persistence with compatibility adapters during Cicada/Metatron migration, then retire superseded implementations. |
-| 43 | **External agent runtimes and paired devices** | Use A2A to delegate objectives to externally hosted agents. Add endpoint registration, routing, availability checks and feature negotiation. Default to `trust: external` and require explicit delegation within existing trust limits. Use Deskplane for explicitly authorized device commands through `SandboxBackend`. Local agents can call Daimyo tools over MCP without registering as A2A agents. Apply D16 to each placement. |
-| 30 | **Typed machine SDKs (TS & Python)** | Author machines, events, operations, leases, and store bindings in TypeScript and Python compiling down to Daimyo's declarative machine IR. |
-| 31 | **Lightweight local dev runtime (`daimyo dev`)** | Single-process local execution with Molecule, mock LLMs, and simulated clocks without a full K8s deployment. |
-| 32 | **Visual statechart, Swarm, Store & History inspectors (Pop UI)** | Live statechart viewer, Swarm board/member/lease inspector, unified Execution History (`#40` Effect Ledger + `#41` Checkpoints), and live `StateStore` / collaborative `DocStore` explorer built on P0/P1's flat APIs. |
+| # | Feature | Status | Purpose |
+|---|---|---|---|
+| 42 | **Dynamic versioned workspaces & lazy compute (`crates/daimyo-vfs`)** | `planned` | Internal shared workspace crate (filesystem counterpart to `daimyo-machine`; no separate daemon or user-facing CRD) with a `WorkspaceBackend` profile declaring supported features (`snapshots`, `branching`, `incremental_sync`, `lazy_reads`, `native_mounting`) over `backends/{journal, pvc, ephemeral, layerfs}` and pure mount-narrowing/fencing rules in `daimyo-kernel`. Agents dynamically compose authorized mounts (`workspace_mount/unmount/list/fork/diff/checkpoint`, `shell(..., { compute })`), edit in Molecule Wasm, and attach on-demand Kata compute to the same logical workspace while keeping build caches disposable and Git as repository publication protocol (D13, D15). Qualify LayerFS (including Postgres-backed multi-machine mode) against zero-copy S3 journals and PVCs on K8s + Kata + concurrent Rust/TS builds before adoption. **Legacy consolidation & retirement:** unify session and sandbox filesystem access behind `daimyo-vfs`, replace manual tar-sync, agent-managed `git clone`, worktree bookkeeping, and compute-bound persistence with compatibility adapters during Cicada/Metatron migration, then retire superseded implementations. |
+| 43 | **External agent runtimes and paired devices** | `planned` | Use A2A to delegate objectives to externally hosted agents. Add endpoint registration, routing, availability checks and feature negotiation. Default to `trust: external` and require explicit delegation within existing trust limits. Use Deskplane for explicitly authorized device commands through `SandboxBackend`. Local agents can call Daimyo tools over MCP without registering as A2A agents. Apply D16 to each placement. |
+| 30 | **Typed machine SDKs (TS & Python)** | `planned` | Author machines, events, operations, leases, and store bindings in TypeScript and Python compiling down to Daimyo's declarative machine IR. |
+| 31 | **Lightweight local dev runtime (`daimyo dev`)** | `planned` | Single-process local execution with Molecule, mock LLMs, and simulated clocks without a full K8s deployment. |
+| 32 | **Visual statechart, Swarm, Store & History inspectors (Pop UI)** | `planned` | Live statechart viewer, Swarm board/member/lease inspector, unified Execution History (`#40` Effect Ledger + `#41` Checkpoints), and live `StateStore` / collaborative `DocStore` explorer built on P0/P1's flat APIs. |
 
 ---
 
 ## P3 — Advanced Differentiation
 
-| # | Feature | Purpose |
-|---|---|---|
-| 33 | **Deterministic historical replay** | Reconstruct and regression-test machine execution from `#40` recorded outcomes and `#41` checkpoints without re-executing external effects. |
-| 34 | **Machine-aware fork & rewind** | Full public `:fork` and `:rewind` policies across behavioral machine state, `#42` dynamic workspace mounts, and attached `StateStore`/`DocStore` watermarks over `#41`'s Restoration Engine, plus optional opt-in declarative `compensate:` hooks (freshly authorized and independently journaled). |
-| 35 | **Gnomon-backed simulation** | Explore isolated counterfactual execution histories and application data once `so/gnomon` adds PG-19 support (currently PG 16/18). |
-| 36 | **Multi-agent swarm simulation** | Test emergent interactions and convergence across multiple autonomous Session Machines over `#41` checkpoints before deploying. |
-| 37 | **Formal machine verification** | Compile declarative machines + grant-narrowing rules to bounded TLA+ (via Molecule's bundled `everystate.wasm`) to verify safety and deadlock invariants. |
-| 38 | **Behavioral revision evaluation** | Compare machine revisions, models, prompts, and swarm configurations from the same `#41` checkpoint against equivalent scenarios. |
-| 39 | **Runtime performance optimization** | Benchmark engine-only transitions, shared Molecule pool, dedicated Kata pods, attached sandboxes, and `daimyo-vfs` backends (`S3 journal` vs `PVC` vs `LayerFS`), plus GateLog-style long-session scaling at **100 / 1k / 10k / 100k turns** (storage amplification, bytes written per turn, WAL volume, cold/warm resume latency). Target sub-50 ms p99 zero-LLM wake, O(1) bounded resume cost independent of total turn count, no resident worker per dormant machine, and stateless Molecule worker correctness (warm affinity as optimization only). |
+| # | Feature | Status | Purpose |
+|---|---|---|---|
+| 33 | **Deterministic historical replay** | `planned` | Reconstruct and regression-test machine execution from `#40` recorded outcomes and `#41` checkpoints without re-executing external effects. |
+| 34 | **Machine-aware fork & rewind** | `partial` | Full public `:fork` and `:rewind` policies across behavioral machine state, `#42` dynamic workspace mounts, and attached `StateStore`/`DocStore` watermarks over `#41`'s Restoration Engine, plus optional opt-in declarative `compensate:` hooks (freshly authorized and independently journaled). |
+| 35 | **Gnomon-backed simulation** | `planned` | Explore isolated counterfactual execution histories and application data once `so/gnomon` adds PG-19 support (currently PG 16/18). |
+| 36 | **Multi-agent swarm simulation** | `planned` | Test emergent interactions and convergence across multiple autonomous Session Machines over `#41` checkpoints before deploying. |
+| 37 | **Formal machine verification** | `planned` | Compile declarative machines + grant-narrowing rules to bounded TLA+ (via Molecule's bundled `everystate.wasm`) to verify safety and deadlock invariants. |
+| 38 | **Behavioral revision evaluation** | `planned` | Compare machine revisions, models, prompts, and swarm configurations from the same `#41` checkpoint against equivalent scenarios. |
+| 39 | **Runtime performance optimization** | `planned` | Benchmark engine-only transitions, shared Molecule pool, dedicated Kata pods, attached sandboxes, and `daimyo-vfs` backends (`S3 journal` vs `PVC` vs `LayerFS`), plus GateLog-style long-session scaling at **100 / 1k / 10k / 100k turns** (storage amplification, bytes written per turn, WAL volume, cold/warm resume latency). Target sub-50 ms p99 zero-LLM wake, O(1) bounded resume cost independent of total turn count, no resident worker per dormant machine, and stateless Molecule worker correctness (warm affinity as optimization only). |
 
 ---
 
@@ -238,13 +238,13 @@ Run these tests together on a Cicada build with concurrent builders and reviewer
 
 *Every runtime invariant has one stable ID in [`docs/invariants.md`](invariants.md), with the code that keeps it and evidence per layer.* Each layer checks what the one below cannot:
 
-| Phase | Layer | Deliverable |
-|---|---|---|
-| V1 | Registry | `docs/invariants.md`: `INV-INBOX/LEASE/BOARD/CAPS/BUDGET/AUTH/STORE-*`, statements, traceability, assumptions, bounds, trusted components, unverified boundaries |
-| V2 | Kernel + proptest | `crates/daimyo-kernel`: zero runtime dependencies, pure and Verus-shaped (bounded types, checked arithmetic, no clocks, randomness or globals). The production decisions themselves — capability narrowing, lease conflict/capacity/FIFO/wait cycles, budget arithmetic, task and board settlement machines, edge selection and transition budgets — called directly by `daimyo-machine`, `daimyo-store`, `daimyo-engine` and `daimyo-types`, with a `proptest!` suite per invariant |
-| V3 | Stateright | `crates/daimyo-models`: bounded protocol models (inbox/pump/outbox, fenced leases, board claims, budget reserve/settle, data-store grant reuse and pg_cedar revocation) checked breadth-first by [Stateright](https://github.com/stateright/stateright) inside `cargo test`. The models call `daimyo-kernel` for every decision, so the checked decisions are the production ones (no spec-to-code drift, no JVM); every counterexample becomes a Rust/Postgres regression test. Landed: five models, ~532k unique states, seven defects found, fixed and pinned (D1–D7 in the registry). `everystate.wasm` stays reserved for checking user-defined machines at runtime inside Molecule (#37) |
-| V4 | Postgres / PG-19 | Multi-task concurrency and fault injection on real databases (advisory-lock races, stale fencing tokens, fail-closed pg_cedar, crash-after-commit outbox replay); proptest and the Stateright models in merge-request CI, deeper nightly exploration keeping counterexample traces |
-| V5 | Verus / Kani | Time-boxed qualification in isolated jobs against `crates/daimyo-kernel` (capability narrowing first, then lease capacity and conflicts); never blocks normal builds, which stay on pinned Rust 1.97 with one implementation. Landed: **Kani** qualified (`verification/kani`, nightly `verify:kani`, `allow_failure`) — capability narrowing (`INV-CAPS-1..3`) and lease conflicts (`INV-LEASE-3`) proved on the unmodified kernel source; lease exclusion and promotion stay with proptest and the `leases` model. **Verus** evaluated, not adopted: it proves code restated inside `verus!`, a second implementation |
+| Phase | Layer | Status | Deliverable |
+|---|---|---|---|
+| V1 | Registry | `landed` | `docs/invariants.md`: `INV-INBOX/LEASE/BOARD/CAPS/BUDGET/AUTH/STORE-*`, statements, traceability, assumptions, bounds, trusted components, unverified boundaries |
+| V2 | Kernel + proptest | `landed` | `crates/daimyo-kernel`: zero runtime dependencies, pure and Verus-shaped (bounded types, checked arithmetic, no clocks, randomness or globals). The production decisions themselves — capability narrowing, lease conflict/capacity/FIFO/wait cycles, budget arithmetic, task and board settlement machines, edge selection and transition budgets — called directly by `daimyo-machine`, `daimyo-store`, `daimyo-engine` and `daimyo-types`, with a `proptest!` suite per invariant |
+| V3 | Stateright | `landed` | `crates/daimyo-models`: bounded protocol models (inbox/pump/outbox, fenced leases, board claims, budget reserve/settle, data-store grant reuse and pg_cedar revocation) checked breadth-first by [Stateright](https://github.com/stateright/stateright) inside `cargo test`. The models call `daimyo-kernel` for every decision, so the checked decisions are the production ones (no spec-to-code drift, no JVM); every counterexample becomes a Rust/Postgres regression test. Landed: five models, ~532k unique states, seven defects found, fixed and pinned (D1–D7 in the registry). `everystate.wasm` stays reserved for checking user-defined machines at runtime inside Molecule (#37) |
+| V4 | Postgres / PG-19 | `landed` | Multi-task concurrency and fault injection on real databases (advisory-lock races, stale fencing tokens, fail-closed pg_cedar, crash-after-commit outbox replay); proptest and the Stateright models in merge-request CI, deeper nightly exploration keeping counterexample traces |
+| V5 | Verus / Kani | `landed` | Time-boxed qualification in isolated jobs against `crates/daimyo-kernel` (capability narrowing first, then lease capacity and conflicts); never blocks normal builds, which stay on pinned Rust 1.97 with one implementation. Landed: **Kani** qualified (`verification/kani`, nightly `verify:kani`, `allow_failure`) — capability narrowing (`INV-CAPS-1..3`) and lease conflicts (`INV-LEASE-3`) proved on the unmodified kernel source; lease exclusion and promotion stay with proptest and the `leases` model. **Verus** evaluated, not adopted: it proves code restated inside `verus!`, a second implementation |
 
 Non-goal: proving the SQL. Statements are covered by integration tests against the models' transaction-level abstractions (see *Unverified boundaries*).
 
