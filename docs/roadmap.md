@@ -183,6 +183,22 @@ Run these tests together on a Cicada build with concurrent builders and reviewer
 
 ---
 
+## Layered verification
+
+*Every runtime invariant has one stable ID in [`docs/invariants.md`](invariants.md), with the code that keeps it and evidence per layer.* Each layer checks what the one below cannot:
+
+| Phase | Layer | Deliverable |
+|---|---|---|
+| V1 | Registry | `docs/invariants.md`: `INV-INBOX/LEASE/BOARD/CAPS/BUDGET/AUTH/STORE-*`, statements, traceability, assumptions, bounds, trusted components, unverified boundaries |
+| V2 | Kernel + proptest | `crates/daimyo-kernel`: zero runtime dependencies, pure and Verus-shaped (bounded types, checked arithmetic, no clocks, randomness or globals). The production decisions themselves — capability narrowing, lease conflict/capacity/FIFO/wait cycles, budget arithmetic, task and board settlement machines, edge selection and transition budgets — called directly by `daimyo-machine`, `daimyo-store`, `daimyo-engine` and `daimyo-types`, with a `proptest!` suite per invariant |
+| V3 | TLA+ | Bounded models of the protocols (inbox/pump/outbox, fenced leases, board claims, budget reserve/settle, grant swap and pg_cedar revocation), checked by EveryState; every counterexample becomes a Rust/Postgres regression test |
+| V4 | Postgres / PG-19 | Multi-task concurrency and fault injection on real databases (advisory-lock races, stale fencing tokens, fail-closed pg_cedar, crash-after-commit outbox replay); proptest and EveryState in merge-request CI, deeper nightly exploration keeping counterexample traces |
+| V5 | Verus | Time-boxed qualification in an isolated job against `crates/daimyo-kernel` (capability narrowing first, then lease capacity and conflicts); never blocks normal builds, which stay on pinned Rust 1.97 with one implementation |
+
+Non-goal: proving the SQL. Statements are covered by integration tests against the models' transaction-level abstractions (see *Unverified boundaries*).
+
+---
+
 ## Non-Goals
 
 - **No user-facing `Effect` resource or separate `MachineInstance` identity:** `Session`, `Swarm`, and `Workflow` remain the only actor/process identities (D1).
