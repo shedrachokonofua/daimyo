@@ -683,3 +683,30 @@ fn sandbox_class_env_survives_structural_pruning() {
     check_spec::<SandboxClassSpec>(&spec, &schema["properties"]["spec"])
         .unwrap_or_else(|problem| panic!("{problem}"));
 }
+
+/// The chart files are exactly what the generator prints, byte for byte:
+/// comparing parsed YAML (above) cannot see YAML 1.1 hazards such as an
+/// unquoted `on:` key, which a regeneration once silently reintroduced
+/// over the hand fix in e33318c5.
+#[test]
+fn chart_crd_files_are_the_generated_text_with_yaml11_safe_keys() {
+    for crd in daimyo_types::crd_yaml::all() {
+        let plural = crd.spec.names.plural.clone();
+        let generated = daimyo_types::crd_yaml::quote_yaml11_keys(
+            &serde_yaml::to_string(&crd).expect("CRD serializes"),
+        );
+        let path = repo_root().join(format!("deploy/helm/daimyo/crds/daimyo-{plural}.yaml"));
+        let committed = std::fs::read_to_string(&path).expect("chart CRD readable");
+        assert!(
+            committed == generated,
+            "{} differs from the generator; regenerate it with \
+             `cargo run -q -p daimyo-types --example crds`",
+            path.display()
+        );
+        assert!(
+            !committed.lines().any(|l| l.trim_start() == "on:"),
+            "{} has an unquoted `on:` key",
+            path.display()
+        );
+    }
+}

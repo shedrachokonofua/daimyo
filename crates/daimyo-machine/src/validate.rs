@@ -394,6 +394,14 @@ fn check_action(
             if let Some(b) = &a.blocked_by {
                 f.cel(&format!("{at}.requestBoard.blockedBy"), b);
             }
+            if let Some(schema) = &a.result_schema
+                && let Err(e) = jsonschema::validator_for(&schema.0)
+            {
+                f.error(
+                    format!("{at}.requestBoard.resultSchema"),
+                    format!("schema does not compile: {e}"),
+                );
+            }
         }
         Action::AcquireLease(a) => {
             f.text(&format!("{at}.acquireLease.resource"), &a.resource);

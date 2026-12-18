@@ -230,6 +230,13 @@ pub enum Effect {
         /// Item ids the new item waits on.
         #[serde(default, rename = "blockedBy", skip_serializing_if = "Vec::is_empty")]
         blocked_by: Vec<String>,
+        /// JSON Schema of the item's `done` result.
+        #[serde(
+            default,
+            rename = "resultSchema",
+            skip_serializing_if = "Option::is_none"
+        )]
+        result_schema: Option<Value>,
         /// Data key receiving the id.
         bind: Option<String>,
     },
@@ -1295,6 +1302,7 @@ fn resolve(
                     .collect::<Result<_, _>>()?,
                 other => return Err(format!("requestBoard.blockedBy evaluated to {other}")),
             },
+            result_schema: a.result_schema.as_ref().map(|s| s.0.clone()),
             bind: a.bind.clone(),
         },
         Action::AcquireLease(a) => {

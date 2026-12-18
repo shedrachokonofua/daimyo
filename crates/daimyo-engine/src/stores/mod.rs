@@ -645,6 +645,21 @@ impl DataStores {
         store: &str,
         req: &AttachDataStore,
     ) -> Result<rows::Attachment, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let attached = self.attach_in(&mut tx, principal, store, req).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(attached)
+    }
+
+    /// [`DataStores::attach`] inside the caller's transaction (a swarm's
+    /// bootstrap attaches its stores in the swarm's own create).
+    pub(crate) async fn attach_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        store: &str,
+        req: &AttachDataStore,
+    ) -> Result<rows::Attachment, Problem> {
         let access = req.access.as_deref().unwrap_or("read");
         if !matches!(access, "read" | "write") {
             return Err(invalid("access is read or write"));
@@ -655,9 +670,8 @@ impl DataStores {
         ) {
             return Err(invalid("workloadKind is task, session, swarm or workflow"));
         }
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let (row, authority) = self
-            .authorized(&mut tx, principal, store, Action::StoreAttach)
+            .authorized(&mut *tx, principal, store, Action::StoreAttach)
             .await?;
         if principal.workload().is_some() {
             if access == "write" && !authority.context.stores_write.iter().any(|s| s == store) {
@@ -704,7 +718,7 @@ impl DataStores {
             )));
         }
         rows::attach(
-            &mut tx,
+            &mut *tx,
             &row.org_id,
             &req.workload_kind,
             &req.workload_id,
@@ -716,7 +730,6 @@ impl DataStores {
         )
         .await
         .map_err(unavailable)?;
-        tx.commit().await.map_err(unavailable)?;
         Ok(rows::Attachment {
             workload_kind: req.workload_kind.clone(),
             workload_id: req.workload_id.clone(),
@@ -1030,14 +1043,33 @@ impl DataStores {
             _ => return Err(invalid("name exactly one of session or swarm")),
         };
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let kind_read = self.kind_read(&mut tx, principal, store).await?;
-        let (row, _) = self
-            .authorized(&mut tx, principal, store, kind_read)
+        let out = self
+            .subscribe_in(&mut tx, principal, store, &collection, &instance)
             .await?;
-        rows::subscribe(&mut tx, &row.org_id, store, &collection, &instance)
+        tx.commit().await.map_err(unavailable)?;
+        Ok(out)
+    }
+
+    /// Subscribes machine `instance` inside the caller's transaction; the
+    /// caller must read the store. `collection` is `*` or a valid name.
+    pub(crate) async fn subscribe_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        store: &str,
+        collection: &str,
+        instance: &str,
+    ) -> Result<Value, Problem> {
+        if collection != "*" && !rows::valid_name(collection) {
+            return Err(invalid("collection is * or a valid name"));
+        }
+        let kind_read = self.kind_read(&mut *tx, principal, store).await?;
+        let (row, _) = self
+            .authorized(&mut *tx, principal, store, kind_read)
+            .await?;
+        rows::subscribe(&mut *tx, &row.org_id, store, collection, instance)
             .await
             .map_err(unavailable)?;
-        tx.commit().await.map_err(unavailable)?;
         Ok(json!({"store": store, "collection": collection, "instance": instance}))
     }
 }

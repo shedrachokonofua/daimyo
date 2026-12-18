@@ -18,12 +18,9 @@ use daimyo_launcher::{
     RoutedBackend,
 };
 use daimyo_store::{Store, orgs};
-use daimyo_types::crd::{
-    Agent, ConfigBundle, HarnessKind, Org, Policy, Project, SandboxClass, Schedule, Workflow,
-};
+use daimyo_types::crd::HarnessKind;
 use daimyo_types::ids::OrgName;
 
-use kube::CustomResourceExt;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -744,17 +741,10 @@ impl daimyo_config::OrgCleanupHook for SearchOrgCleanup {
 /// Every CRD as one YAML document, for `daimyo-server crds`.
 pub fn crds_yaml() -> Result<String, Error> {
     let mut out = String::new();
-    for crd in [
-        Org::crd(),
-        Project::crd(),
-        Agent::crd(),
-        ConfigBundle::crd(),
-        SandboxClass::crd(),
-        Workflow::crd(),
-        Policy::crd(),
-        Schedule::crd(),
-    ] {
-        out.push_str(&serde_yaml::to_string(&crd).map_err(Error::Yaml)?);
+    for crd in daimyo_types::crd_yaml::all() {
+        out.push_str(&daimyo_types::crd_yaml::quote_yaml11_keys(
+            &serde_yaml::to_string(&crd).map_err(Error::Yaml)?,
+        ));
         out.push_str("---\n");
     }
     Ok(out)
@@ -1304,6 +1294,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             idempotency_key: format!("{}/create", req.idempotency_key),
             key: req.key,
             on_closed: req.on_closed,
+            ..Default::default()
         };
         let swarm = match swarms
             .create_with_missing_policy(principal, &create_req, req.on_missing)
@@ -1392,6 +1383,12 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             items,
             settled_spend_usd: info.settled_spend_usd,
         })
+    }
+
+    async fn close_owned_swarms(&self, run: &str) -> Result<(), daimyo_types::problem::Problem> {
+        daimyo_engine::swarm::close_owned(&self.deps, Some(run))
+            .await
+            .map(drop)
     }
 
     async fn close_swarm_step(

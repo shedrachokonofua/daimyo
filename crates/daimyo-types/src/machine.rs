@@ -549,6 +549,11 @@ pub struct RequestBoardAction {
     /// and form no cycle; the item opens when they are all `done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<String>,
+    /// JSON Schema the item's `done` result must satisfy (a literal schema,
+    /// checked when the machine is validated, as on a workflow board
+    /// request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<crate::crd::FreeformJson>,
     /// Name under `data` that receives the new item id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,

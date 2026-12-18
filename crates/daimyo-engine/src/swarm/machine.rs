@@ -92,6 +92,35 @@ pub struct SwarmMachineSpec {
     pub input: Value,
 }
 
+/// What is wrong with declared role pools: names must be valid aliases,
+/// `max` at least `min`, `scaleOn` only `board`.
+pub fn validate_roles(roles: &BTreeMap<String, RoleSpec>) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, spec) in roles {
+        if let Err(e) = super::validate_swarm_alias(name) {
+            out.push(format!("roles.{name}: {e}"));
+        }
+        if spec.max.is_some_and(|max| max < spec.min) {
+            out.push(format!("roles.{name}: max is less than min"));
+        }
+        if spec.scale_on.as_deref().is_some_and(|s| s != "board") {
+            out.push(format!("roles.{name}: scaleOn is board"));
+        }
+    }
+    out
+}
+
+/// A swarm's own role pools (declared without a machine).
+pub(crate) async fn standalone_roles(
+    conn: &mut PgConnection,
+    swarm: &str,
+) -> Result<BTreeMap<String, RoleSpec>, Problem> {
+    let value = daimyo_store::swarm_roles::get(conn, swarm)
+        .await
+        .map_err(unavailable)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// Whether a member alias belongs to `role` (`<role>` or `<role>-<n>`).
 pub fn alias_in_role(alias: &str, role: &str) -> bool {
     alias == role
@@ -324,6 +353,10 @@ pub(crate) async fn apply_effect(
                                 wake_on_unblock: None,
                                 metadata: Some(json!({"machineEffect": key, "role": role})),
                                 input: Some(body["input"].clone()),
+                                result_schema: body
+                                    .get("resultSchema")
+                                    .filter(|s| !s.is_null())
+                                    .cloned(),
                             },
                         )
                         .await
@@ -471,9 +504,34 @@ pub(crate) async fn reconcile(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
         if roles.is_empty() {
             continue;
         }
-        match reconcile_pools(deps, &instance, &roles).await {
+        let pool = Pool {
+            principal: &instance.principal,
+            swarm: &instance.host_id,
+            tag: &instance.id,
+        };
+        match reconcile_pools(deps, pool, &roles).await {
             Ok(changed) => worked |= changed,
             Err(problem) => warn!(instance = %instance.id, ?problem, "role pool reconcile failed"),
+        }
+    }
+    // Pools declared on the swarm itself, machine or not.
+    let standalone = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        daimyo_store::swarm_roles::active(&mut conn, 64)
+            .await
+            .map_err(unavailable)?
+    };
+    for (swarm, roles, principal) in standalone {
+        let roles: BTreeMap<String, RoleSpec> = serde_json::from_value(roles).unwrap_or_default();
+        let tag = format!("swarm:{swarm}");
+        let pool = Pool {
+            principal: &principal,
+            swarm: &swarm,
+            tag: &tag,
+        };
+        match reconcile_pools(deps, pool, &roles).await {
+            Ok(changed) => worked |= changed,
+            Err(problem) => warn!(%swarm, ?problem, "swarm role pool reconcile failed"),
         }
     }
     worked |= detect_deadlocks(deps).await?;
@@ -517,17 +575,26 @@ async fn renew_members(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     Ok(renewed)
 }
 
+/// Who reconciles a set of role pools, on which swarm, keyed by `tag`
+/// (the machine instance, or `swarm:<id>` for the swarm's own pools).
+#[derive(Clone, Copy)]
+struct Pool<'a> {
+    principal: &'a Value,
+    swarm: &'a str,
+    tag: &'a str,
+}
+
 /// Keeps each role between `min` and `max`, dispatches `role:<name>` items
 /// to idle members, and retires idle members past `min`.
 async fn reconcile_pools(
     deps: &Arc<EngineDeps>,
-    instance: &InstanceRow,
+    pool_of: Pool<'_>,
     roles: &BTreeMap<String, RoleSpec>,
 ) -> Result<bool, Problem> {
-    let principal: Principal = serde_json::from_value(instance.principal.clone())
+    let principal: Principal = serde_json::from_value(pool_of.principal.clone())
         .map_err(|e| Problem::new(ProblemKind::Internal).with_detail(e.to_string()))?;
-    let swarm: SwarmId = instance
-        .host_id
+    let swarm: SwarmId = pool_of
+        .swarm
         .parse()
         .map_err(|e: daimyo_types::ids::IdError| {
             Problem::new(ProblemKind::Internal).with_detail(e.to_string())
@@ -561,7 +628,7 @@ async fn reconcile_pools(
         // `min`: always this many.
         while size < spec.min {
             let alias = next_alias(role, &taken);
-            let key = format!("pool:{}:{alias}", instance.id);
+            let key = format!("pool:{}:{alias}", pool_of.tag);
             recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
             taken.insert(alias);
             size += 1;
@@ -619,7 +686,7 @@ async fn reconcile_pools(
         if grow > 0 {
             for _ in 0..grow {
                 let alias = next_alias(role, &taken);
-                let key = format!("pool:{}:{alias}", instance.id);
+                let key = format!("pool:{}:{alias}", pool_of.tag);
                 recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
                 taken.insert(alias);
             }
@@ -744,35 +811,62 @@ impl Swarms {
         id: &SwarmId,
         spec: &SwarmMachineSpec,
     ) -> Result<MachineView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        let view = self
+            .attach_machine_in(&mut tx, principal, &caller, swarm, spec)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    /// [`Swarms::attach_machine`] on a locked swarm inside the caller's
+    /// transaction.
+    pub(crate) async fn attach_machine_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        swarm: swarms::SwarmRow,
+        spec: &SwarmMachineSpec,
+    ) -> Result<MachineView, Problem> {
         let issues = daimyo_machine::validate::errors(&daimyo_machine::validate(
             &spec.machine,
             &daimyo_machine::Environment::default(),
         ));
         let turn_actions = swarm_turn_actions(&spec.machine);
         let gaps = daimyo_machine::validate::host_gaps(&spec.machine);
-        if !issues.is_empty() || !turn_actions.is_empty() || !gaps.is_empty() {
+        let roles = validate_roles(&spec.roles);
+        if !issues.is_empty() || !turn_actions.is_empty() || !gaps.is_empty() || !roles.is_empty() {
             return Err(Problem::new(ProblemKind::InvalidInput)
                 .with_detail("the swarm machine is invalid")
-                .with_extra("issues", json!([issues, turn_actions, gaps].concat())));
+                .with_extra(
+                    "issues",
+                    json!([issues, turn_actions, gaps, roles].concat()),
+                ));
         }
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let caller = crate::admission::caller_context(&mut tx, principal).await;
-        let swarm = lock_swarm(&mut tx, id).await?;
-        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        let id = swarm.swarm_id().map_err(unavailable)?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, caller).await?;
         if swarm.state.is_terminal() {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!("swarm {id} is {}", swarm.state)));
         }
-        if machine_host::instance_of_host(&mut tx, HOST, id.as_str())
+        if machine_host::instance_of_host(&mut *tx, HOST, id.as_str())
             .await?
             .is_some()
         {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!("swarm {id} already runs a machine")));
         }
+        let standalone = standalone_roles(&mut *tx, id.as_str()).await?;
+        if let Some(role) = spec.roles.keys().find(|r| standalone.contains_key(*r)) {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("role {role} is already declared on swarm {id}")));
+        }
         let instance = machine_host::attach_swarm(
             &self.deps,
-            &mut tx,
+            &mut *tx,
             principal,
             swarm,
             &spec.machine,
@@ -780,9 +874,7 @@ impl Swarms {
             spec.input.clone(),
         )
         .await?;
-        let view = machine_host::view_of(&mut tx, &instance).await?;
-        tx.commit().await.map_err(unavailable)?;
-        Ok(view)
+        machine_host::view_of(&mut *tx, &instance).await
     }
 
     /// `PUT /v1/swarms/{id}/workflow-members/{alias}`: makes a workflow of
@@ -798,16 +890,46 @@ impl Swarms {
         workflow: &str,
         on_parent_close: daimyo_types::crd::ClosePolicy,
     ) -> Result<daimyo_store::board_members::WorkflowMember, Problem> {
-        super::validate_swarm_alias(alias).map_err(super::invalid)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = crate::admission::caller_context(&mut tx, principal).await;
         let swarm = lock_swarm(&mut tx, id).await?;
-        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        let member = self
+            .add_workflow_member_in(
+                &mut tx,
+                principal,
+                &caller,
+                &swarm,
+                alias,
+                workflow,
+                on_parent_close,
+            )
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(member)
+    }
+
+    /// [`Swarms::add_workflow_member`] on a locked swarm inside the caller's
+    /// transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn add_workflow_member_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        swarm: &swarms::SwarmRow,
+        alias: &str,
+        workflow: &str,
+        on_parent_close: daimyo_types::crd::ClosePolicy,
+    ) -> Result<daimyo_store::board_members::WorkflowMember, Problem> {
+        super::validate_swarm_alias(alias).map_err(super::invalid)?;
+        let id = swarm.swarm_id().map_err(unavailable)?;
+        let id = &id;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, swarm, caller).await?;
         if swarm.state.is_terminal() {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!("swarm {id} is {}", swarm.state)));
         }
-        let found = daimyo_store::workflows::get(&mut tx, &swarm.org_id, workflow)
+        let found = daimyo_store::workflows::get(&mut *tx, &swarm.org_id, workflow)
             .await
             .map_err(unavailable)?
             .filter(|w| w.project == swarm.project);
@@ -818,7 +940,7 @@ impl Swarms {
             )));
         }
         let added = daimyo_store::board_members::add(
-            &mut tx,
+            &mut *tx,
             id.as_str(),
             &swarm.org_id,
             &swarm.project,
@@ -840,14 +962,12 @@ impl Swarms {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!("alias {alias} is taken in swarm {id}")));
         }
-        let member = daimyo_store::board_members::list(&mut tx, id.as_str())
+        daimyo_store::board_members::list(&mut *tx, id.as_str())
             .await
             .map_err(unavailable)?
             .into_iter()
             .find(|m| m.alias == alias)
-            .ok_or_else(|| unavailable("workflow member vanished"))?;
-        tx.commit().await.map_err(unavailable)?;
-        Ok(member)
+            .ok_or_else(|| unavailable("workflow member vanished"))
     }
 
     /// `DELETE /v1/swarms/{id}/workflow-members/{alias}`: its waiting items
@@ -985,14 +1105,33 @@ impl Swarms {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = crate::admission::caller_context(&mut tx, principal).await;
         let swarm = lock_swarm(&mut tx, id).await?;
-        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        let out = self
+            .set_persistent_in(&mut tx, principal, &caller, &swarm, persistent)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(out)
+    }
+
+    /// [`Swarms::set_persistent`] on a locked swarm inside the caller's
+    /// transaction.
+    pub(crate) async fn set_persistent_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        swarm: &swarms::SwarmRow,
+        persistent: bool,
+    ) -> Result<Value, Problem> {
+        let id = swarm.swarm_id().map_err(unavailable)?;
+        let id = &id;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, swarm, caller).await?;
         if swarm.state.is_terminal() {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!("swarm {id} is {}", swarm.state)));
         }
         if persistent {
             let budgeted = swarm.budget_usd.is_some()
-                || daimyo_store::budgets::get_swarm_accounting(&mut tx, id)
+                || daimyo_store::budgets::get_swarm_accounting(&mut *tx, id)
                     .await
                     .map_err(unavailable)?
                     .is_some_and(|(budget, _)| budget.is_some());
@@ -1010,11 +1149,72 @@ impl Swarms {
             .await
             .map_err(unavailable)?;
         }
-        daimyo_store::swarm_persistence::set(&mut tx, id.as_str(), persistent)
+        daimyo_store::swarm_persistence::set(&mut *tx, id.as_str(), persistent)
             .await
             .map_err(unavailable)?;
-        tx.commit().await.map_err(unavailable)?;
         Ok(json!({"swarm": id, "persistent": persistent}))
+    }
+
+    /// `PUT /v1/swarms/{id}/roles`: elastic role pools on the swarm itself,
+    /// reconciled with or without a machine, as `principal` (an empty map
+    /// removes them; members already recruited stay).
+    pub async fn put_roles(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        roles: &BTreeMap<String, RoleSpec>,
+    ) -> Result<Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        let out = self
+            .put_roles_in(&mut tx, principal, &caller, &swarm, roles)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(out)
+    }
+
+    /// [`Swarms::put_roles`] on a locked swarm inside the caller's
+    /// transaction.
+    pub(crate) async fn put_roles_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        swarm: &swarms::SwarmRow,
+        roles: &BTreeMap<String, RoleSpec>,
+    ) -> Result<Value, Problem> {
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, swarm, caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {} is {}", swarm.id, swarm.state)));
+        }
+        let issues = validate_roles(roles);
+        if !issues.is_empty() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("the roles are invalid")
+                .with_extra("issues", json!(issues)));
+        }
+        if let Some(instance) = machine_host::instance_of_host(&mut *tx, HOST, &swarm.id).await? {
+            let machine: BTreeMap<String, RoleSpec> =
+                serde_json::from_value(instance.roles.clone()).unwrap_or_default();
+            if let Some(role) = roles.keys().find(|r| machine.contains_key(*r)) {
+                return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                    "role {role} is already declared by swarm {}'s machine",
+                    swarm.id
+                )));
+            }
+        }
+        let value = serde_json::to_value(roles).unwrap_or_default();
+        daimyo_store::swarm_roles::set(
+            &mut *tx,
+            &swarm.id,
+            &value,
+            &serde_json::to_value(principal).unwrap_or_default(),
+        )
+        .await
+        .map_err(unavailable)?;
+        Ok(json!({"swarm": swarm.id, "roles": value}))
     }
 
     /// `GET /v1/swarms/{id}/machine`.
@@ -1107,11 +1307,17 @@ impl Swarms {
                 .filter(|(w, h, _)| holders.contains(w.as_str()) || holders.contains(h.as_str()))
                 .map(|(w, h, _)| (w, h))
                 .collect();
+        let mut roles = serde_json::to_value(standalone_roles(&mut conn, id.as_str()).await?)
+            .unwrap_or_default();
+        if let (Some(all), Some(Value::Object(machine))) = (
+            roles.as_object_mut(),
+            instance.as_ref().map(|i| i.roles.clone()),
+        ) {
+            all.extend(machine);
+        }
         Ok(SwarmFlatView {
             swarm: serde_json::to_value(&swarm_view).unwrap_or_default(),
-            roles: instance
-                .as_ref()
-                .map_or_else(|| json!({}), |i| i.roles.clone()),
+            roles,
             machine,
             members,
             workflow_members,

@@ -334,6 +334,13 @@ pub trait TaskLauncher: Send + Sync {
             .with_detail("workflow swarm steps are not configured on this launcher"))
     }
 
+    /// Closes the `cancel` swarms owned by `run`, which just ended
+    /// (INV-SWARM-OWN-1). Runs after the end commits; the engine's sweep
+    /// closes any a crash here leaves open.
+    async fn close_owned_swarms(&self, _run: &str) -> Result<(), Problem> {
+        Ok(())
+    }
+
     /// Closes a runtime swarm owned by a workflow `swarm` step (auto-close on
     /// completion, step timeout, or workflow cancellation). Already-closed
     /// swarms succeed idempotently.

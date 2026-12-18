@@ -287,6 +287,8 @@ pub struct NewSwarmItem {
     pub metadata: Value,
     /// Structured input for the assignee.
     pub input: Option<Value>,
+    /// JSON Schema the item's `done` result must satisfy.
+    pub result_schema: Option<Value>,
 }
 
 /// Fields updated in one CAS [`patch_item_cas`] call.
@@ -888,10 +890,10 @@ fn board_row(row: &PgRow) -> Result<SwarmItemRow> {
 /// Inserts a new work item into `swarm_items`.
 pub async fn insert_item(conn: &mut PgConnection, item: &NewSwarmItem) -> Result<SwarmItemRow> {
     let row = sqlx::query("INSERT INTO board_items (id, swarm_id, org_id, title, description, status, assignee, \
-         created_by, blocked_by, wake_on_unblock, metadata, input) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+         created_by, blocked_by, wake_on_unblock, metadata, input, result_schema) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(&item.title).bind(&item.description).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(&item.metadata).bind(&item.input)
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(&item.title).bind(&item.description).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(&item.metadata).bind(&item.input).bind(&item.result_schema)
     .fetch_one(conn)
     .await?;
     board_row(&row)

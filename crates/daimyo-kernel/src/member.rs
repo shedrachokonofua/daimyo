@@ -48,3 +48,35 @@ pub fn cancels_run(item: Status, swarm_open: bool, policy: ClosePolicy) -> bool 
     matches!(item, Status::CancelRequested | Status::Canceled)
         || (!swarm_open && policy == ClosePolicy::Cancel)
 }
+
+/// Where a workflow run stands for what it owns (INV-SWARM-OWN-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RunEnd {
+    /// Pending or running: it still owns its swarms.
+    Live,
+    /// Continued as a new run, which took its swarms over in the same
+    /// transaction. Not an end.
+    Continued,
+    /// Succeeded, failed, canceled or timed out.
+    Ended,
+}
+
+impl RunEnd {
+    /// Classifies a stored workflow run state; `None` for an unknown one.
+    pub fn of(state: &str) -> Option<RunEnd> {
+        match state {
+            "pending" | "running" => Some(RunEnd::Live),
+            "continued" => Some(RunEnd::Continued),
+            "succeeded" | "failed" | "canceled" | "timed_out" => Some(RunEnd::Ended),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a swarm owned by a workflow run closes with it: it is open, its
+/// policy is [`ClosePolicy::Cancel`], and its owner has ended. A
+/// continuation hands the swarm on and never closes it; an `abandon` swarm
+/// outlives its owner (until its own TTL or an explicit close).
+pub fn owner_closes(policy: ClosePolicy, owner: RunEnd, swarm_open: bool) -> bool {
+    swarm_open && policy == ClosePolicy::Cancel && owner == RunEnd::Ended
+}

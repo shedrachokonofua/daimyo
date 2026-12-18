@@ -443,6 +443,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -469,6 +470,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -497,6 +499,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -527,6 +530,7 @@ async fn swarm_create_cold_born_and_eager_validation() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -593,6 +597,7 @@ async fn swarm_messaging_hop_cap_and_owner_reset() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -771,6 +776,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -791,6 +797,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 wake_on_unblock: Some(true),
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -809,6 +816,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 wake_on_unblock: Some(true),
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -1065,6 +1073,7 @@ async fn swarm_max_concurrent_sessions_and_quiescence_idle() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -1123,6 +1132,7 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -1148,6 +1158,7 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                 wake_on_unblock: Some(true),
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -1528,6 +1539,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -1553,6 +1565,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -1617,6 +1630,7 @@ async fn stage2_keyed_sessions_and_swarms_lifecycle() {
                 key: Some("swarm:inc-99".into()),
                 on_closed: SessionClosedPolicy::Reject,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -1828,6 +1842,7 @@ async fn swarm_workflow_kickoff_on_busy_and_live_output_schema_validation() {
                 key: Some("inc-busy-schema".into()),
                 on_closed: Default::default(),
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -2073,6 +2088,7 @@ async fn provisional_session_spend_reconciliation_rolls_into_swarm_settled_spend
                 key: None,
                 on_closed: Default::default(),
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -2412,6 +2428,7 @@ async fn board_swarm(h: &SwarmHarness, warm: bool) -> daimyo_engine::swarm::Swar
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -2751,6 +2768,7 @@ async fn board_input_reaches_a_workflow_member_from_a_machine_and_the_api() {
                 wake_on_unblock: None,
                 metadata: None,
                 input: Some(json!({"sha": "abc", "checks": ["fmt"]})),
+                ..Default::default()
             },
         )
         .await
@@ -2815,6 +2833,7 @@ async fn post_role_item(
                 wake_on_unblock: None,
                 metadata: Some(json!({"role": role})),
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -3072,6 +3091,7 @@ async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -3455,6 +3475,7 @@ async fn a_persistent_swarm_never_expires_and_renews_a_member_whose_session_ende
                 key: None,
                 on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
                 accounting: None,
+                ..Default::default()
             },
         )
         .await
@@ -3586,6 +3607,7 @@ async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
                 wake_on_unblock: None,
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -4500,6 +4522,7 @@ async fn reviewers_and_the_swarm_machine_accept_work_the_worker_cannot() {
                         wake_on_unblock: Some(false),
                         metadata: None,
                         input: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -4536,6 +4559,7 @@ async fn reviewers_and_the_swarm_machine_accept_work_the_worker_cannot() {
                 wake_on_unblock: None,
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -5349,4 +5373,423 @@ async fn the_database_refuses_an_action_the_grant_does_not_carry() {
     decide("state::read").await.expect("a read grant reads");
     let refused = decide("state::update").await.expect_err("but never writes");
     assert_eq!(refused.kind, ProblemKind::PolicyDenied);
+}
+
+/// A workflow run in this harness's project, as the owner started it.
+async fn workflow_run(h: &SwarmHarness, state: &str) -> String {
+    let id = ulid::Ulid::generate().to_string();
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::workflow_runs::insert(
+        &mut tx,
+        &daimyo_store::workflow_runs::NewWorkflowRun {
+            id: id.clone(),
+            org: h.org.to_string(),
+            project: h.project.to_string(),
+            workflow: "deploy".into(),
+            generation: 1,
+            input: json!({}),
+            deadline: None,
+            trigger: json!({"kind": "api"}),
+            principal: h.owner().sub(),
+            act: None,
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE workflow_runs SET state = $2 WHERE id = $1")
+        .bind(&id)
+        .bind(state)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn set_run_state(h: &SwarmHarness, run: &str, state: &str) {
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET state = $2 WHERE id = $1")
+        .bind(run)
+        .bind(state)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+// INV-SWARM-OWN-1: a swarm owned by a workflow run closes when the run
+// ends (`cancel`, the default with an owner), cascading like an owner
+// close; `abandon` outlives it; a continuation hands it on; a crash between
+// the run's end and the close is caught up by the sweep.
+#[tokio::test]
+async fn a_workflow_owned_swarm_closes_with_its_run_and_not_with_its_continuation() {
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+    let run = workflow_run(&h, "running").await;
+    let create = |key: &str, owner: Option<&str>, policy| CreateSwarm {
+        org: h.org.clone(),
+        project: h.project.clone(),
+        members: vec![h.member("recon", None, false)],
+        idempotency_key: key.into(),
+        owner_run_id: owner.map(str::to_owned),
+        on_parent_close: policy,
+        ..Default::default()
+    };
+    use daimyo_types::crd::ClosePolicy;
+    // Admission.
+    let err = swarms
+        .create(&h.owner(), &create("k0", None, Some(ClosePolicy::Cancel)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::InvalidInput,
+        "onParentClose needs an owner"
+    );
+    let err = swarms
+        .create(
+            &h.owner(),
+            &create("k1", Some("01NOSUCHRUN0000000000000000"), None),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::NotFound);
+    let ended = workflow_run(&h, "succeeded").await;
+    let err = swarms
+        .create(&h.owner(), &create("k2", Some(&ended), None))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::Conflict,
+        "an ended run owns nothing new"
+    );
+
+    let owned = swarms
+        .create(&h.owner(), &create("k3", Some(&run), None))
+        .await
+        .unwrap();
+    assert_eq!(owned.owner_run_id.as_deref(), Some(run.as_str()));
+    assert_eq!(
+        owned.on_parent_close,
+        Some(ClosePolicy::Cancel),
+        "cancel by default"
+    );
+    let kept = swarms
+        .create(
+            &h.owner(),
+            &create("k4", Some(&run), Some(ClosePolicy::Abandon)),
+        )
+        .await
+        .unwrap();
+
+    // The run continues: its successor owns both swarms, and nothing closes.
+    let next = workflow_run(&h, "running").await;
+    {
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        daimyo_store::swarm_ownership::transfer(&mut tx, &run, &next)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    set_run_state(&h, &run, "continued").await;
+    assert_eq!(
+        daimyo_engine::swarm::close_owned(&h.deps, Some(&run))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        daimyo_engine::swarm::close_owned(&h.deps, None)
+            .await
+            .unwrap(),
+        0
+    );
+    let view = swarms.get(&h.owner(), &owned.id).await.unwrap();
+    assert_eq!(view.state, SwarmState::Open);
+    assert_eq!(view.owner_run_id.as_deref(), Some(next.as_str()));
+
+    // The successor fails and the engine crashes before the immediate
+    // close: the sweep closes the `cancel` swarm, with its members.
+    set_run_state(&h, &next, "failed").await;
+    assert_eq!(
+        daimyo_engine::swarm::close_owned(&h.deps, None)
+            .await
+            .unwrap(),
+        1
+    );
+    let view = swarms.get(&h.owner(), &owned.id).await.unwrap();
+    assert_eq!(view.state, SwarmState::Closed);
+    assert!(
+        view.members.iter().all(|m| m.state.is_terminal()),
+        "{:?}",
+        view.members
+    );
+    let events = swarms
+        .recent_events(&h.owner(), &owned.id, 50)
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.payload["state"] == "closed" && e.payload["reason"] == "owner_ended"),
+        "{events:?}"
+    );
+    // `abandon` outlives its owner; a repeat pass closes nothing.
+    assert_eq!(
+        swarms.get(&h.owner(), &kept.id).await.unwrap().state,
+        SwarmState::Open
+    );
+    assert_eq!(
+        daimyo_engine::swarm::close_owned(&h.deps, Some(&next))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+async fn count(h: &SwarmHarness, sql: &'static str) -> i64 {
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    sqlx::query_scalar(sql).fetch_one(&mut *tx).await.unwrap()
+}
+
+fn bootstrapped(h: &SwarmHarness, workflow: &str) -> CreateSwarm {
+    CreateSwarm {
+        org: h.org.clone(),
+        project: h.project.clone(),
+        budget_usd: Some(5.0),
+        members: vec![h.member("auth", None, false)],
+        idempotency_key: "k-boot".into(),
+        bootstrap: serde_json::from_value(json!({
+            "persistent": true,
+            "governance": {"maxConcurrentTurns": 2},
+            "roles": {"builder": {"agent": "recon", "operation": "say", "min": 1, "max": 2,
+                                  "scaleOn": "board"}},
+            "workflowMembers": {"ci": {"workflow": workflow, "onParentClose": "cancel"}},
+            "machine": {"machine": {"initial": "running", "states": {"running": {"on": []}}}},
+            "attachments": [{"store": "notes", "access": "write"}],
+            "subscriptions": [{"store": "notes", "collection": "drafts"}]
+        }))
+        .unwrap(),
+        ..Default::default()
+    }
+}
+
+// POST /v1/swarms sets up everything the swarm starts with in its create
+// transaction: a refusal anywhere creates nothing (no half-configured
+// swarm), and the same idempotency key then succeeds once fixed.
+#[tokio::test]
+async fn a_swarm_bootstraps_atomically_or_not_at_all() {
+    let h = SwarmHarness::new().await;
+    data_stores(&h)
+        .create(&h.owner(), &new_store(&h, "notes", "state", json!({})))
+        .await
+        .expect("store");
+    let before = count(&h, "SELECT count(*) FROM swarms").await;
+    // The workflow member names a workflow that does not exist: the last
+    // check but two refuses, and nothing before it survives.
+    let err = h
+        .swarms()
+        .create(&h.owner(), &bootstrapped(&h, "ci"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::NotFound, "{err:?}");
+    assert_eq!(count(&h, "SELECT count(*) FROM swarms").await, before);
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM sessions WHERE swarm_id IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(&h, "SELECT count(*) FROM machine_instances").await, 0);
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM data_attachments WHERE workload_kind = 'swarm'"
+        )
+        .await,
+        0
+    );
+
+    // A subscription without a machine is refused up front.
+    let mut no_machine = bootstrapped(&h, "ci");
+    no_machine.bootstrap.machine = None;
+    assert_eq!(
+        h.swarms()
+            .create(&h.owner(), &no_machine)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::InvalidInput
+    );
+
+    {
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        daimyo_store::workflows::upsert(&mut tx, ORG, PROJECT, "ci", &json!({"steps": []}), 1)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let swarm = h
+        .swarms()
+        .create(&h.owner(), &bootstrapped(&h, "ci"))
+        .await
+        .expect("bootstrapped");
+    let replay = h
+        .swarms()
+        .create(&h.owner(), &bootstrapped(&h, "ci"))
+        .await
+        .expect("replayed");
+    assert_eq!(replay.id, swarm.id, "the idempotency key replays the swarm");
+
+    let v = h.swarms().flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert!(v.persistent);
+    assert!(v.machine.is_some());
+    assert_eq!(v.workflow_members.len(), 1);
+    assert_eq!(v.roles["builder"]["max"], 2);
+    let gov = h.swarms().governance(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(gov.spec.max_concurrent_turns, Some(2));
+    assert_eq!(
+        count(&h, "SELECT count(*) FROM data_attachments WHERE workload_kind = 'swarm' AND access = 'write'").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM store_subscriptions WHERE collection = 'drafts'"
+        )
+        .await,
+        1
+    );
+    // Standalone roles are reconciled with the machine's (none here).
+    until_swarm(&h, &swarm.id, "the builder pool's minimum", |v| {
+        builders(v) == 1
+    })
+    .await;
+}
+
+// Role pools on the swarm itself, no machine at all: `min` is kept and
+// `scaleOn: board` grows to `max` for role items.
+#[tokio::test]
+async fn standalone_roles_scale_a_swarm_without_a_machine() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let roles = serde_json::from_value(json!({
+        "builder": {"agent": "recon", "operation": "say", "min": 1, "max": 2, "scaleOn": "board"}
+    }))
+    .unwrap();
+    let bad = serde_json::from_value(json!({
+        "builder": {"agent": "recon", "operation": "say", "min": 3, "max": 1}
+    }))
+    .unwrap();
+    assert_eq!(
+        h.swarms()
+            .put_roles(&h.owner(), &swarm.id, &bad)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::InvalidInput
+    );
+    h.swarms()
+        .put_roles(&h.owner(), &swarm.id, &roles)
+        .await
+        .expect("roles");
+    let v = until_swarm(&h, &swarm.id, "the minimum pool", |v| builders(v) == 1).await;
+    assert!(v.machine.is_none(), "no machine is needed");
+    let first = post_role_item(&h, &swarm.id, "build a", "builder").await;
+    until_swarm(&h, &swarm.id, "the first build assigned", |v| {
+        assignee_of(v, &first).as_deref() == Some("builder-1")
+    })
+    .await;
+    let second = post_role_item(&h, &swarm.id, "build b", "builder").await;
+    let v = until_swarm(&h, &swarm.id, "a second builder", |v| {
+        assignee_of(v, &second).is_some()
+    })
+    .await;
+    assert_eq!(builders(&v), 2);
+    // A machine may not redeclare the swarm's role.
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "roles": {"builder": {"agent": "recon", "operation": "say", "min": 1}},
+        "machine": {"initial": "running", "states": {"running": {"on": []}}}
+    }))
+    .unwrap();
+    assert_eq!(
+        h.swarms()
+            .attach_machine(&h.owner(), &swarm.id, &spec)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::Conflict
+    );
+}
+
+// `requestBoard.resultSchema` reaches the item like a workflow board
+// request's: a `done` result must satisfy it; a schema that does not
+// compile is refused when the machine is attached.
+#[tokio::test]
+async fn request_board_result_schema_gates_the_items_done_result() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let machine = |schema: serde_json::Value| -> daimyo_engine::swarm::machine::SwarmMachineSpec {
+        serde_json::from_value(
+            json!({"machine": {"initial": "planning", "states": {"planning": {
+            "enter": [{"requestBoard": {"title": "report", "assignee": "recon",
+                                        "resultSchema": schema, "bind": "report"}}],
+            "on": []}}}}),
+        )
+        .unwrap()
+    };
+    let bad = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(json!({"type": 7})))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.kind, ProblemKind::InvalidInput, "{bad:?}");
+    let schema = json!({"type": "object", "required": ["url"]});
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(schema.clone()))
+        .await
+        .expect("attached");
+    let v = until_swarm(&h, &swarm.id, "report requested", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("report").is_some())
+    })
+    .await;
+    let id: daimyo_types::ids::SwarmItemId = v.machine.unwrap().data["report"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let item = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &id)
+        .await
+        .unwrap();
+    assert_eq!(item.result_schema, Some(schema));
+    let done = |version, result| PatchSwarmItemReq {
+        version,
+        status: Some(SwarmItemStatus::Done),
+        result: Some(Some(result)),
+        ..Default::default()
+    };
+    let err = h
+        .swarms()
+        .patch_item(&h.owner(), &swarm.id, &id, &done(item.version, json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::InvalidInput, "{err:?}");
+    let settled = h
+        .swarms()
+        .patch_item(
+            &h.owner(),
+            &swarm.id,
+            &id,
+            &done(item.version, json!({"url": "https://x"})),
+        )
+        .await
+        .expect("a conforming result settles");
+    assert_eq!(settled.status, SwarmItemStatus::Done);
 }

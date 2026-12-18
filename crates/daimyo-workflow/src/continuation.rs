@@ -118,6 +118,10 @@ pub async fn handoff(
     .execute(&mut *c)
     .await
     .map_err(into_problem)?;
+    // Owned swarms follow the chain: a continuation never closes them.
+    daimyo_store::swarm_ownership::transfer(c, &run.id, &id)
+        .await
+        .map_err(into_problem)?;
     let deadlines=sqlx::query_scalar::<_,Option<chrono::DateTime<Utc>>>("UPDATE approvals SET workflow_run_id=$2 WHERE workflow_run_id=$1 AND state='open' RETURNING expires_at").bind(&run.id).bind(&id).fetch_all(&mut *c).await.map_err(into_problem)?;
     for at in deadlines.into_iter().flatten() {
         daimyo_store::timers::insert(

@@ -46,3 +46,39 @@ proptest! {
         prop_assert_eq!(ClosePolicy::parse(p.as_str()), Some(p));
     }
 }
+
+mod ownership {
+    use daimyo_kernel::member::{ClosePolicy, RunEnd, owner_closes};
+    use proptest::prelude::*;
+
+    fn end() -> impl Strategy<Value = RunEnd> {
+        prop_oneof![
+            Just(RunEnd::Live),
+            Just(RunEnd::Continued),
+            Just(RunEnd::Ended)
+        ]
+    }
+
+    proptest! {
+        /// Only an ended owner closes, only a `cancel` swarm, only once.
+        #[test]
+        fn only_an_ended_owner_closes_a_cancel_swarm(e in end(), open in any::<bool>()) {
+            prop_assert!(!owner_closes(ClosePolicy::Abandon, e, open));
+            prop_assert!(!owner_closes(ClosePolicy::Cancel, e, false));
+            prop_assert_eq!(owner_closes(ClosePolicy::Cancel, e, true), e == RunEnd::Ended);
+        }
+    }
+
+    /// `continued` is not an end; every terminal state but it is.
+    #[test]
+    fn a_continuation_is_not_an_end() {
+        assert_eq!(RunEnd::of("continued"), Some(RunEnd::Continued));
+        for s in ["succeeded", "failed", "canceled", "timed_out"] {
+            assert_eq!(RunEnd::of(s), Some(RunEnd::Ended), "{s}");
+        }
+        for s in ["pending", "running"] {
+            assert_eq!(RunEnd::of(s), Some(RunEnd::Live), "{s}");
+        }
+        assert_eq!(RunEnd::of("nope"), None);
+    }
+}

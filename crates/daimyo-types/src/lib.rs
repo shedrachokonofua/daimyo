@@ -10,6 +10,7 @@ pub mod budget;
 pub mod command_task;
 pub mod contract;
 pub mod crd;
+pub mod crd_yaml;
 pub mod events;
 pub mod file_sets;
 pub mod files;

@@ -10,7 +10,7 @@
 
 pub mod governance;
 pub mod machine;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -116,6 +116,87 @@ pub struct CreateSwarm {
     /// Optional accounting binding naming an org-owned `Budget` resource (used
     /// directly or as the parent of this swarm's `budget_usd` ceiling, §8.3 / §0.2 item 9).
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// The workflow run that owns the swarm (INV-SWARM-OWN-1): pending or
+    /// running, in the swarm's org and project, readable by the caller.
+    pub owner_run_id: Option<String>,
+    /// What the owner's end does: `cancel` closes the swarm, `abandon`
+    /// leaves it to its TTL. Defaults to `cancel` with an owner; refused
+    /// without one.
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
+    /// Everything else the swarm starts with, set up in its create
+    /// transaction: any refusal creates nothing.
+    pub bootstrap: SwarmBootstrap,
+}
+
+/// What a swarm is created with beyond its members, all in one
+/// transaction through the same checks as the individual endpoints
+/// (`PUT …/persistence`, `…/governance`, `…/roles`,
+/// `…/workflow-members/{alias}`, `…/machine`, data-store attachments and
+/// subscriptions), so a half-configured swarm never exists.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmBootstrap {
+    /// No time expiry; members renewed under their alias (needs a budget).
+    #[serde(default)]
+    pub persistent: bool,
+    /// Hierarchical and rolling governance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<governance::Governance>,
+    /// Elastic role pools on the swarm itself, reconciled with or without
+    /// a machine.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub roles: BTreeMap<String, machine::RoleSpec>,
+    /// Workflow members by alias.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_members: BTreeMap<String, BootstrapWorkflowMember>,
+    /// The collective machine (its own `roles` disjoint from `roles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<machine::SwarmMachineSpec>,
+    /// Data stores attached to the swarm (its members use them).
+    #[serde(default, alias = "attachments", skip_serializing_if = "Vec::is_empty")]
+    pub stores: Vec<BootstrapStore>,
+    /// Store subscriptions of the swarm's machine (needs `machine`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscriptions: Vec<BootstrapSubscription>,
+}
+
+/// A workflow member in a swarm's bootstrap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootstrapWorkflowMember {
+    /// A workflow in the swarm's project.
+    pub workflow: String,
+    /// `abandon` (default) or `cancel`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
+}
+
+/// A data store attached in a swarm's bootstrap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootstrapStore {
+    /// The store.
+    pub store: String,
+    /// `read` (default) or `write`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+    /// Top-level fields disclosed; all when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
+    /// Opt into memory upkeep.
+    #[serde(default)]
+    pub upkeep: bool,
+}
+
+/// A store subscription of the swarm's machine in its bootstrap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BootstrapSubscription {
+    /// The store.
+    pub store: String,
+    /// One collection or document; `*` (default) for all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<String>,
 }
 
 impl Default for CreateSwarm {
@@ -136,6 +217,9 @@ impl Default for CreateSwarm {
             key: None,
             on_closed: SessionClosedPolicy::Recreate,
             accounting: None,
+            owner_run_id: None,
+            on_parent_close: None,
+            bootstrap: SwarmBootstrap::default(),
         }
     }
 }
@@ -204,7 +288,7 @@ pub struct PostSwarmMessage {
 }
 
 /// Request to create one work item in `swarm_items`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CreateSwarmItem {
     /// Short summary title.
     pub title: String,
@@ -221,6 +305,8 @@ pub struct CreateSwarmItem {
     /// Structured input for the assignee (<= 64 KiB): a workflow member's
     /// run receives it as `input.input`.
     pub input: Option<Value>,
+    /// JSON Schema the item's `done` result must satisfy.
+    pub result_schema: Option<Value>,
 }
 
 /// Request to optimistically update one work item in `swarm_items`.
@@ -345,6 +431,13 @@ pub struct SwarmView {
     /// Accounting binding / backing `Budget` resource for this swarm (§8.3 / §0.2 item 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// The workflow run that owns the swarm, when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_run_id: Option<String>,
+    /// What the owner's end does to the swarm (`cancel` or `abandon`);
+    /// present with `ownerRunId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
     /// Member roster.
     pub members: Vec<SwarmMemberView>,
 }
@@ -632,6 +725,10 @@ impl Swarms {
             )));
         }
         validate_approvers(&req.approvers)?;
+        let close_policy = owned_close_policy(req)?;
+        if let Some(run) = &req.owner_run_id {
+            admit_owner_run(&self.deps, &mut tx, principal, &caller, req, run).await?;
+        }
         let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
         validate_metadata(&metadata).map_err(invalid)?;
 
@@ -734,6 +831,14 @@ impl Swarms {
         )
         .await
         .map_err(unavailable)?;
+        daimyo_store::swarm_ownership::set(
+            &mut tx,
+            id.as_str(),
+            req.owner_run_id.as_deref(),
+            close_policy.as_str(),
+        )
+        .await
+        .map_err(unavailable)?;
 
         // Back the swarm ceiling on an org-owned `Budget` resource (`00-read-first.md` §0.2 item 9):
         // - If `budget_usd` is set, create `swarm:<id>` with optional parent = `accounting.budget_id`.
@@ -791,6 +896,8 @@ impl Swarms {
             insert_member_in_tx(&self.deps, &mut tx, principal, &caller, &swarm_row, member)
                 .await?;
         }
+        self.bootstrap_in(&mut tx, principal, &caller, &id, &req.bootstrap)
+            .await?;
 
         audit::append_in(
             &mut tx,
@@ -816,6 +923,91 @@ impl Swarms {
         let view = load_swarm_view(&mut tx, &updated).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(view)
+    }
+
+    /// Applies a new swarm's [`SwarmBootstrap`] inside its create
+    /// transaction, each part through its endpoint's own checks.
+    async fn bootstrap_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        caller: &daimyo_authz::AuthzContext,
+        id: &SwarmId,
+        b: &SwarmBootstrap,
+    ) -> Result<(), Problem> {
+        if !b.subscriptions.is_empty() && b.machine.is_none() {
+            return Err(invalid("subscriptions need a machine"));
+        }
+        if b.persistent {
+            let row = load_swarm(tx, id).await?;
+            self.set_persistent_in(tx, principal, caller, &row, true)
+                .await?;
+        }
+        if let Some(spec) = &b.governance {
+            let row = load_swarm(tx, id).await?;
+            self.put_governance_in(tx, principal, caller, &row, spec)
+                .await?;
+        }
+        if !b.roles.is_empty() {
+            let row = load_swarm(tx, id).await?;
+            self.put_roles_in(tx, principal, caller, &row, &b.roles)
+                .await?;
+        }
+        for (alias, member) in &b.workflow_members {
+            let row = load_swarm(tx, id).await?;
+            self.add_workflow_member_in(
+                tx,
+                principal,
+                caller,
+                &row,
+                alias,
+                &member.workflow,
+                member.on_parent_close.unwrap_or_default(),
+            )
+            .await?;
+        }
+        let instance = match &b.machine {
+            Some(spec) => {
+                let row = load_swarm(tx, id).await?;
+                Some(
+                    self.attach_machine_in(tx, principal, caller, row, spec)
+                        .await?
+                        .instance_id,
+                )
+            }
+            None => None,
+        };
+        let stores = crate::stores::DataStores::new(self.deps.clone());
+        for s in &b.stores {
+            stores
+                .attach_in(
+                    tx,
+                    principal,
+                    &s.store,
+                    &crate::stores::AttachDataStore {
+                        workload_kind: "swarm".to_owned(),
+                        workload_id: id.to_string(),
+                        access: s.access.clone(),
+                        fields: s.fields.clone(),
+                        upkeep: s.upkeep,
+                    },
+                )
+                .await?;
+        }
+        if let Some(instance) = instance {
+            for sub in &b.subscriptions {
+                stores
+                    .subscribe_in(
+                        tx,
+                        principal,
+                        &sub.store,
+                        sub.collection.as_deref().unwrap_or("*"),
+                        &instance,
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Reads an engine-internal snapshot of `id` for workflow `swarm` step
@@ -1577,6 +1769,11 @@ impl Swarms {
         let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
         validate_metadata(&metadata).map_err(invalid)?;
         let input = req.input.clone().filter(|input| !input.is_null());
+        let result_schema = req.result_schema.clone().filter(|s| !s.is_null());
+        if let Some(schema) = &result_schema {
+            jsonschema::validator_for(schema)
+                .map_err(|e| invalid(format!("resultSchema does not compile: {e}")))?;
+        }
         if let Some(input) = &input {
             daimyo_types::swarm::validate_item_input(input).map_err(invalid)?;
         }
@@ -1625,6 +1822,7 @@ impl Swarms {
                 wake_on_unblock,
                 metadata,
                 input,
+                result_schema,
             },
         )
         .await
@@ -3304,6 +3502,21 @@ async fn load_swarm_view(
         .iter()
         .map(member_view_of)
         .collect::<Result<Vec<_>, _>>()?;
+    let (owner_run_id, on_parent_close) =
+        match daimyo_store::swarm_ownership::get(conn, id.as_str())
+            .await
+            .map_err(unavailable)?
+        {
+            Some((Some(run), policy)) => (
+                Some(run),
+                Some(if policy == "cancel" {
+                    daimyo_types::crd::ClosePolicy::Cancel
+                } else {
+                    daimyo_types::crd::ClosePolicy::Abandon
+                }),
+            ),
+            _ => (None, None),
+        };
     Ok(SwarmView {
         id,
         org: row.org().map_err(row_unreadable)?,
@@ -3329,6 +3542,8 @@ async fn load_swarm_view(
         ended_at: row.ended_at,
         key: row.swarm_key.clone(),
         accounting,
+        owner_run_id,
+        on_parent_close,
         members,
     })
 }
@@ -3434,6 +3649,125 @@ pub(crate) async fn authorize_swarm_row(
     authorize_swarm(deps, principal, action, row, caller).await
 }
 
+/// The close policy a new swarm stores: `onParentClose` needs an owner,
+/// and an owner without one means `cancel` (owning a swarm is owning its
+/// lifetime; `abandon` must be asked for).
+fn owned_close_policy(req: &CreateSwarm) -> Result<daimyo_kernel::member::ClosePolicy, Problem> {
+    use daimyo_kernel::member::ClosePolicy;
+    match (&req.owner_run_id, req.on_parent_close) {
+        (None, Some(_)) => Err(invalid("onParentClose needs ownerRunId")),
+        (None, None) => Ok(ClosePolicy::Abandon),
+        (Some(_), None | Some(daimyo_types::crd::ClosePolicy::Cancel)) => Ok(ClosePolicy::Cancel),
+        (Some(_), Some(daimyo_types::crd::ClosePolicy::Abandon)) => Ok(ClosePolicy::Abandon),
+    }
+}
+
+/// Admits `run` as a new swarm's owner: it is in the swarm's org and
+/// project, still pending or running (share-locked until the swarm
+/// commits, so it cannot end unseen), and the caller started it or may
+/// read it.
+async fn admit_owner_run(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    caller: &daimyo_authz::AuthzContext,
+    req: &CreateSwarm,
+    run: &str,
+) -> Result<(), Problem> {
+    let missing = || {
+        Problem::new(ProblemKind::NotFound).with_detail(format!(
+            "workflow run {run} not found in project {}",
+            req.project
+        ))
+    };
+    let (state, starter, workflow) = daimyo_store::swarm_ownership::lock_owner(
+        conn,
+        req.org.as_str(),
+        req.project.as_str(),
+        run,
+    )
+    .await
+    .map_err(unavailable)?
+    .ok_or_else(missing)?;
+    if starter != principal.sub() {
+        let allowed = authorize(
+            deps,
+            principal,
+            Action::WorkflowRead,
+            Resource::WorkflowRun {
+                org: req.org.clone(),
+                project: req.project.clone(),
+                workflow,
+                id: run.to_owned(),
+                owner: starter,
+            },
+            caller,
+        )
+        .await?
+        .allowed;
+        if !allowed {
+            return Err(missing());
+        }
+    }
+    if daimyo_kernel::member::RunEnd::of(&state) != Some(daimyo_kernel::member::RunEnd::Live) {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!("workflow run {run} is {state}"))
+            .with_extra("code", json!("owner_run_ended")));
+    }
+    Ok(())
+}
+
+/// Closes the open `cancel` swarms whose owner run ended
+/// (INV-SWARM-OWN-1): those of `run` right after it ends, or (`None`) any
+/// the engine missed, e.g. after a crash between the run's end and this
+/// close. Each closes in its own transaction, as the engine, exactly as an
+/// owner close does (members, approvals, machine, scoped stores and their
+/// grants, sandboxes; `cancel` workflow members follow). Returns how many
+/// closed.
+pub async fn close_owned(deps: &Arc<EngineDeps>, run: Option<&str>) -> Result<usize, Problem> {
+    let candidates = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        daimyo_store::swarm_ownership::candidates(&mut conn, run, 64)
+            .await
+            .map_err(unavailable)?
+    };
+    let mut closed = 0;
+    for (swarm, policy, owner_state) in candidates {
+        let (Some(policy), Some(owner)) = (
+            daimyo_kernel::member::ClosePolicy::parse(&policy),
+            daimyo_kernel::member::RunEnd::of(&owner_state),
+        ) else {
+            continue;
+        };
+        if !daimyo_kernel::member::owner_closes(policy, owner, true) {
+            continue;
+        }
+        let id = parse::<SwarmId>("swarm", &swarm)?;
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let Some(row) = swarms::lock(&mut tx, &id).await.map_err(unavailable)? else {
+            continue;
+        };
+        if row.state != SwarmState::Open {
+            continue;
+        }
+        let to_release = close_swarm_in(
+            &mut tx,
+            &row,
+            "engine",
+            SwarmAuthorKind::Engine,
+            "engine",
+            "owner_ended",
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        for (sid, ended) in to_release {
+            crate::session::release_closed(deps, sid, ended);
+        }
+        closed += 1;
+    }
+    Ok(closed)
+}
+
 fn swarm_create_hash(req: &CreateSwarm) -> String {
     let members: Vec<Value> = req
         .members
@@ -3467,6 +3801,9 @@ fn swarm_create_hash(req: &CreateSwarm) -> String {
         "key": &req.key,
         "onClosed": req.on_closed,
         "accounting": &req.accounting,
+        "ownerRunId": &req.owner_run_id,
+        "onParentClose": req.on_parent_close,
+        "bootstrap": &req.bootstrap,
     });
     idempotency::request_hash(&shape)
 }

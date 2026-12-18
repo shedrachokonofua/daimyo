@@ -119,6 +119,48 @@ pub struct CreateSwarmRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// A pending or running workflow run in this project that owns the
+    /// swarm. The run continuing hands the swarm to its successor; the run
+    /// ending (succeeded, failed, canceled, timed out) applies
+    /// `onParentClose`.
+    #[serde(default)]
+    pub owner_run_id: Option<String>,
+    /// `cancel` (the default with `ownerRunId`): the swarm closes with its
+    /// owner, and with it its members, machine, `scope: swarm` stores and
+    /// their grants, sandboxes and `cancel` workflow members. `abandon`:
+    /// it stays open to its TTL. Refused without `ownerRunId`.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
+    /// Persistent from the start (`PUT …/persistence`; needs a budget).
+    #[serde(default)]
+    pub persistent: bool,
+    /// Governance from the start (`PUT …/governance`).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub governance: Option<daimyo_engine::swarm::governance::Governance>,
+    /// Elastic role pools on the swarm itself (`PUT …/roles`), reconciled
+    /// with or without a machine: `{<role>: {agent, operation, min, max,
+    /// scaleOn: board, idleTtl, idleRetire}}`.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub roles: std::collections::BTreeMap<String, daimyo_engine::swarm::machine::RoleSpec>,
+    /// Workflow members by alias (`PUT …/workflow-members/{alias}`).
+    #[serde(default)]
+    pub workflow_members: std::collections::BTreeMap<String, WorkflowMemberRequest>,
+    /// The collective machine (`PUT …/machine`).
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub machine: Option<daimyo_engine::swarm::machine::SwarmMachineSpec>,
+    /// Data stores attached to the swarm: `[{store, access, fields,
+    /// upkeep}]` (`attachments` is an alias).
+    #[serde(default, alias = "attachments")]
+    #[schema(value_type = Vec<Object>)]
+    pub stores: Vec<daimyo_engine::swarm::BootstrapStore>,
+    /// Store subscriptions of the machine: `[{store, collection}]`.
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub subscriptions: Vec<daimyo_engine::swarm::BootstrapSubscription>,
 }
 
 /// Query parameters of `GET /v1/orgs/{org}/projects/{project}/swarms`.
@@ -210,6 +252,10 @@ pub struct CreateSwarmItemRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub input: Option<Value>,
+    /// JSON Schema the item's `done` result must satisfy.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub result_schema: Option<Value>,
 }
 
 /// Request body of `PATCH /v1/swarms/{id}/items/{item_id}`.
@@ -388,6 +434,13 @@ pub struct SwarmDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// The workflow run that owns the swarm, when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_run_id: Option<String>,
+    /// What the owner's end does (`cancel` or `abandon`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
     /// Member roster.
     pub members: Vec<SwarmMemberDoc>,
 }
@@ -562,6 +615,29 @@ pub async fn create_swarm(
         key: body.key,
         on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
         accounting: body.accounting,
+        owner_run_id: body.owner_run_id,
+        on_parent_close: body.on_parent_close,
+        bootstrap: daimyo_engine::swarm::SwarmBootstrap {
+            persistent: body.persistent,
+            governance: body.governance,
+            roles: body.roles,
+            workflow_members: body
+                .workflow_members
+                .into_iter()
+                .map(|(alias, m)| {
+                    (
+                        alias,
+                        daimyo_engine::swarm::BootstrapWorkflowMember {
+                            workflow: m.workflow,
+                            on_parent_close: m.on_parent_close,
+                        },
+                    )
+                })
+                .collect(),
+            machine: body.machine,
+            stores: body.stores,
+            subscriptions: body.subscriptions,
+        },
     };
     match state.swarms().create(&principal, &req).await {
         Ok(view) => (StatusCode::CREATED, Json(swarm_doc(&view))).into_response(),
@@ -897,6 +973,7 @@ pub async fn create_item(
         wake_on_unblock: body.wake_on_unblock,
         metadata: body.metadata,
         input: body.input,
+        result_schema: body.result_schema,
     };
     match state.swarms().create_item(&principal, &id, &req).await {
         Ok(item) => (StatusCode::CREATED, Json(item_doc(&item))).into_response(),
@@ -1350,6 +1427,8 @@ pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
         ended_at: view.ended_at,
         key: view.key.clone(),
         accounting: view.accounting.clone(),
+        owner_run_id: view.owner_run_id.clone(),
+        on_parent_close: view.on_parent_close,
         members: view.members.iter().map(member_doc).collect(),
     }
 }
@@ -1601,7 +1680,7 @@ pub async fn get_swarm_view(
 }
 
 /// Body of `PUT /v1/swarms/{id}/workflow-members/{alias}`.
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkflowMemberRequest {
     /// A workflow in the swarm's project.
@@ -1886,6 +1965,52 @@ pub async fn put_swarm_persistence(
         .set_persistent(&principal, &id, body.persistent)
         .await
     {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Body of `PUT /v1/swarms/{id}/roles`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmRolesRequest {
+    /// Role pools by name; `{}` removes them (recruited members stay).
+    #[schema(value_type = Object)]
+    pub roles: std::collections::BTreeMap<String, daimyo_engine::swarm::machine::RoleSpec>,
+}
+
+/// `PUT /v1/swarms/{id}/roles`: elastic role pools on the swarm itself.
+///
+/// Reconciled like a machine's roles (`min` members, board-by-role
+/// dispatch, `scaleOn: board` growth to `max`, idle retirement), with or
+/// without a machine, as the caller. Names must not be the machine's.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/roles",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = SwarmRolesRequest,
+    responses(
+        (status = 200, description = "The swarm's role pools.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The swarm is closed, or its machine declares a role of the same name.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid roles; `issues` lists why.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_roles(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<SwarmRolesRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().put_roles(&principal, &id, &body.roles).await {
         Ok(view) => Json(view).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
