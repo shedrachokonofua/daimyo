@@ -1651,7 +1651,12 @@ impl HarnessKind {
             ) | (
                 Self::Omp | Self::Strands,
                 HarnessModelSlot::Small | HarnessModelSlot::Subagent | HarnessModelSlot::Compaction
-            ) | (Self::Molecule, HarnessModelSlot::Decision)
+            ) | (
+                Self::Molecule,
+                HarnessModelSlot::Decision
+                    | HarnessModelSlot::Compaction
+                    | HarnessModelSlot::Subagent
+            )
         )
     }
 
@@ -1753,6 +1758,54 @@ impl fmt::Display for HarnessModelSlot {
     }
 }
 
+/// Model alias or explicit role-local fallback chain, in dispatch order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum ModelRoute {
+    /// No explicit fallback list.
+    Alias(String),
+    /// A model with its own backup aliases.
+    Chain {
+        /// First choice.
+        model: String,
+        /// Additional candidates, in priority order.
+        #[serde(default)]
+        fallbacks: Vec<String>,
+    },
+}
+
+impl ModelRoute {
+    /// Requested alias.
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Alias(alias) | Self::Chain { model: alias, .. } => alias,
+        }
+    }
+    /// Only the role's own fallbacks.
+    pub fn fallbacks(&self) -> &[String] {
+        match self {
+            Self::Alias(_) => &[],
+            Self::Chain { fallbacks, .. } => fallbacks,
+        }
+    }
+}
+
+impl From<&str> for ModelRoute {
+    fn from(alias: &str) -> Self {
+        Self::Alias(alias.into())
+    }
+}
+
+impl schemars::JsonSchema for ModelRoute {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ModelRoute".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        // Kubernetes structural schemas cannot union strings and objects.
+        schemars::json_schema!({"x-kubernetes-preserve-unknown-fields": true})
+    }
+}
+
 /// The harness's model slots (§6.3): each alias must be allowed by the
 /// agent's model grant, and the kind must support the slot — a slot the
 /// CLI cannot use is refused at admission. Unset chat slots use the main
@@ -1760,6 +1813,9 @@ impl fmt::Display for HarnessModelSlot {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessModelSlots {
+    /// Molecule primary alias or {model, fallbacks}. Replaces harness.model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary: Option<ModelRoute>,
     /// The CLI's small/fast model (Claude Code's `ANTHROPIC_SMALL_FAST_MODEL`
     /// and `ANTHROPIC_DEFAULT_HAIKU_MODEL`, omp's `smol` role).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1767,24 +1823,36 @@ pub struct HarnessModelSlots {
     /// The model the CLI's sub-agents run on (Claude Code's
     /// `CLAUDE_CODE_SUBAGENT_MODEL`, omp's `task` role).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagent: Option<String>,
+    pub subagent: Option<ModelRoute>,
     /// The model the CLI compacts context with (omp's per-model
     /// `compactionModel`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<String>,
+    pub compaction: Option<ModelRoute>,
     /// Molecule skill routing alias for /v1/decisions. Defaults to gemini/gemini-decision-2 when granted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision: Option<String>,
+    pub decision: Option<ModelRoute>,
 }
 
 impl HarnessModelSlots {
+    /// All roles accepting Molecule chains, in declaration order.
+    pub fn routes(&self) -> impl Iterator<Item = (&'static str, &ModelRoute)> {
+        [
+            ("primary", &self.primary),
+            ("subagent", &self.subagent),
+            ("compaction", &self.compaction),
+            ("decision", &self.decision),
+        ]
+        .into_iter()
+        .filter_map(|(name, route)| Some((name, route.as_ref()?)))
+    }
+
     /// The alias `slot` is pinned to.
     pub fn get(&self, slot: HarnessModelSlot) -> Option<&str> {
         match slot {
             HarnessModelSlot::Small => self.small.as_deref(),
-            HarnessModelSlot::Subagent => self.subagent.as_deref(),
-            HarnessModelSlot::Compaction => self.compaction.as_deref(),
-            HarnessModelSlot::Decision => self.decision.as_deref(),
+            HarnessModelSlot::Subagent => self.subagent.as_ref().map(ModelRoute::model),
+            HarnessModelSlot::Compaction => self.compaction.as_ref().map(ModelRoute::model),
+            HarnessModelSlot::Decision => self.decision.as_ref().map(ModelRoute::model),
         }
     }
 
@@ -1798,7 +1866,8 @@ impl HarnessModelSlots {
 
     /// Whether every slot is unset.
     pub fn is_empty(&self) -> bool {
-        self.get(HarnessModelSlot::Small).is_none()
+        self.primary.is_none()
+            && self.get(HarnessModelSlot::Small).is_none()
             && self.get(HarnessModelSlot::Subagent).is_none()
             && self.get(HarnessModelSlot::Compaction).is_none()
             && self.get(HarnessModelSlot::Decision).is_none()
@@ -1928,7 +1997,8 @@ pub struct HarnessSpec {
     /// attestation for its digest, like an image agent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
-    /// Model alias resolved by the agent's model grant (LiteLLM).
+    /// Primary alias, required unless models.primary is set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     /// System prompt appended to (or, with `systemPromptMode: replace`,
     /// replacing) the harness's own.
@@ -1990,6 +2060,22 @@ pub struct HarnessSpec {
 }
 
 impl HarnessSpec {
+    /// Effective default before task and operation overrides.
+    pub fn primary_model(&self) -> &str {
+        self.models
+            .primary
+            .as_ref()
+            .map(ModelRoute::model)
+            .unwrap_or(&self.model)
+    }
+    /// Primary backups, including the legacy harness-level list.
+    pub fn primary_fallbacks(&self) -> &[String] {
+        match &self.models.primary {
+            Some(route @ ModelRoute::Chain { .. }) => route.fallbacks(),
+            _ => &self.fallback_models,
+        }
+    }
+
     /// The operation a harness agent serves when it declares none (§6.3).
     pub const DEFAULT_OPERATION: &'static str = "ask";
 
@@ -3565,7 +3651,10 @@ spec:
         }))
         .unwrap();
         assert_eq!(harness.models.small.as_deref(), Some("moira/smol"));
-        assert_eq!(harness.models.subagent.as_deref(), Some("moira/smol"));
+        assert_eq!(
+            harness.models.subagent.as_ref().map(ModelRoute::model),
+            Some("moira/smol")
+        );
         assert_eq!(harness.models.compaction, None);
         assert_eq!(
             harness.models.filled().collect::<Vec<_>>(),
@@ -3621,8 +3710,8 @@ spec:
             HarnessModelSlot::ALL
                 .iter()
                 .all(|slot| HarnessKind::Molecule.supports(*slot)
-                    == (*slot == HarnessModelSlot::Decision)),
-            "Molecule supports only the decision slot"
+                    == (*slot != HarnessModelSlot::Small)),
+            "Molecule supports subagent, compaction and decision roles"
         );
     }
 
@@ -3652,8 +3741,12 @@ spec:
             models["properties"]["small"]["type"], "string",
             "harness.models.small is declared in the CRD"
         );
-        assert_eq!(models["properties"]["subagent"]["type"], "string");
-        assert_eq!(models["properties"]["compaction"]["type"], "string");
+        for role in ["primary", "subagent", "compaction", "decision"] {
+            assert_eq!(
+                models["properties"][role]["x-kubernetes-preserve-unknown-fields"],
+                true
+            );
+        }
         assert_eq!(
             harness["properties"]["image"]["type"], "string",
             "harness.image is a plain string, digest-checked at compile time"

@@ -27,10 +27,18 @@ pub struct Current {
 impl Current {
     /// The first model grant's upstream and key.
     pub fn model(&self) -> Option<(&url::Url, &SecretString)> {
+        self.model_named(None)
+    }
+
+    /// Select the grant pinned by the compiler, using the first only for single-key and legacy bundles.
+    pub fn model_named(&self, grant_name: Option<&str>) -> Option<(&url::Url, &SecretString)> {
         self.file.grants.iter().find_map(|grant| match grant {
             IssuedGrant::Model {
-                upstream, token, ..
-            } => Some((upstream, token)),
+                name,
+                upstream,
+                token,
+                ..
+            } if grant_name.is_none_or(|n| n == name) => Some((upstream, token)),
             _ => None,
         })
     }

@@ -1,0 +1,40 @@
+# Apply the updated Agent CRD and deploy the matching runner and WASM first.
+# Replace the example aliases with granted models available on your gateway.
+apiVersion: daimyo.shdr.ch/v1alpha1
+kind: Agent
+metadata:
+  name: molecule-models
+  namespace: org-personal
+  labels:
+    daimyo.shdr.ch/instance: daimyo
+spec:
+  project: personal
+  harness:
+    kind: molecule
+    models:
+      primary:
+        model: moira/strong
+        fallbacks: [moira/balanced, moira/flash]
+      decision:
+        model: gemini/gemini-decision-2
+        fallbacks: [aether/qwen3-vl-reranker-8b]
+      compaction:
+        model: moira/flash
+        fallbacks: [moira/balanced]
+      subagent:
+        model: moira/balanced
+        fallbacks: [moira/strong]
+    tools:
+      files: true
+  grants:
+    - name: models
+      model:
+        models: [moira/strong, moira/balanced, moira/flash]
+        budgetUsd: 5
+    - name: skills
+      model:
+        models: [gemini/gemini-decision-2, aether/qwen3-vl-reranker-8b]
+        budgetUsd: 1
+  endpoints:
+    stable:
+      revision: latest

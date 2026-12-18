@@ -25,6 +25,15 @@ pub struct HarnessDoc {
     /// The model grant authorizing the decision alias, resolved by the compiler.
     #[serde(default)]
     pub decision_grant: Option<String>,
+    /// Fallbacks indexed by role, independent even when model names coincide.
+    #[serde(default)]
+    pub role_fallbacks: BTreeMap<String, Vec<String>>,
+    /// Primary backups. Old bundles can obtain these from the issued grant.
+    #[serde(default)]
+    pub fallback_models: Vec<String>,
+    /// Names of the grants authorizing aliases when multiple keys exist.
+    #[serde(default)]
+    pub model_grants: BTreeMap<String, String>,
     /// The agent's system prompt, memory note included.
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -130,6 +139,26 @@ pub struct EffectiveHarness {
 }
 
 impl HarnessDoc {
+    /// Only omitted roles inherit the effective primary, including its backups.
+    pub(crate) fn secondary_chain<'a>(
+        &'a self,
+        role: &str,
+        route: Option<&'a daimyo_types::crd::ModelRoute>,
+        primary: &'a str,
+        backups: &'a [String],
+    ) -> (&'a str, &'a [String]) {
+        match route {
+            None => (primary, backups),
+            Some(route) => (
+                route.model(),
+                self.role_fallbacks
+                    .get(role)
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| route.fallbacks()),
+            ),
+        }
+    }
+
     /// Reads the document out of a revision's config bundle.
     pub fn from_bundle(bundle: &Value) -> Result<Self, String> {
         let harness = bundle

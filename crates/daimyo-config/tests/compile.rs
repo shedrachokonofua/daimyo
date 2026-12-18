@@ -1465,7 +1465,7 @@ async fn harness_model_slot_outside_the_grant_is_refused() {
     let mut spec = researcher_with_slots("claude-code", json!({}));
     let harness = spec.harness.as_mut().expect("harness");
     harness.models.small = Some("moira/unknown".to_owned());
-    harness.models.subagent = Some("moira/unknown".to_owned());
+    harness.models.subagent = Some("moira/unknown".into());
     let failure = compile_revision(&spec, None, &InMemorySchemas::new(), &slot_images(), &[])
         .await
         .expect_err("a slot outside the grant must refuse the revision");

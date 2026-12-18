@@ -582,6 +582,18 @@ impl CompiledRevision {
                 }
             }
         }
+        if let Some(roles) = self.config_contents["harness"]["roleFallbacks"].as_object() {
+            for alias in roles
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if self.allows_model(alias) && !models.iter().any(|m| m == alias) {
+                    models.push(alias.to_owned());
+                }
+            }
+        }
         if let Some(fallbacks) = self
             .config_contents
             .get("harness")
@@ -2816,6 +2828,77 @@ mod tests {
         assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
         assert_eq!(compiled.image, format!("molecule-agent@{DIGEST}"));
         assert_eq!(compiled.config_contents["harness"]["kind"], "molecule");
+    }
+
+    #[tokio::test]
+    async fn molecule_models_example_compiles_with_separate_grants() {
+        let manifest: Value = serde_yaml::from_str(include_str!(
+            "../../../deploy/examples/molecule-models.yaml"
+        ))
+        .unwrap();
+        let mut agent: daimyo_types::crd::Agent = serde_json::from_value(manifest).unwrap();
+        let compiled = compile_molecule(&agent.spec).await.unwrap();
+        let doc = &compiled.config_contents["harness"];
+        assert_eq!(doc["model"], "moira/strong");
+        assert_eq!(doc["modelGrants"]["aether/qwen3-vl-reranker-8b"], "skills");
+        assert_eq!(doc["modelGrants"]["moira/balanced"], "models");
+        assert_eq!(
+            doc["roleFallbacks"]["compaction"],
+            json!(["moira/balanced"])
+        );
+        assert_eq!(doc["roleFallbacks"]["subagent"], json!(["moira/strong"]));
+        agent.spec.harness.as_mut().unwrap().models =
+            serde_json::from_value(json!({"primary":"moira/flash"})).unwrap();
+        let short = compile_molecule(&agent.spec).await.unwrap();
+        assert_eq!(short.config_contents["harness"]["model"], "moira/flash");
+        assert!(short.config_contents["harness"]["fallbackModels"].is_null());
+        assert_eq!(
+            short.config_contents["harness"]["models"]["decision"],
+            "gemini/gemini-decision-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn molecule_model_chains_are_independent_and_grant_checked() {
+        let mut spec = molecule_agent();
+        let harness = spec.harness.as_mut().unwrap();
+        harness.model.clear();
+        harness.models = serde_json::from_value(json!({
+            "primary":{"model":"shared","fallbacks":["backup"]},
+            "compaction":{"model":"shared","fallbacks":["cheap"]},
+            "subagent":"worker",
+            "decision":{"model":"decision","fallbacks":["local/skill-reranker"]}
+        }))
+        .unwrap();
+        let aliases = [
+            "shared",
+            "backup",
+            "cheap",
+            "worker",
+            "decision",
+            "local/skill-reranker",
+        ];
+        spec.grants[0].model.as_mut().unwrap().models =
+            aliases.iter().map(|s| s.to_string()).collect();
+        let compiled = compile_molecule(&spec).await.unwrap();
+        let doc = &compiled.config_contents["harness"];
+        assert_eq!(doc["model"], "shared");
+        assert_eq!(doc["fallbackModels"], json!(["backup"]));
+        assert_eq!(doc["roleFallbacks"]["compaction"], json!(["cheap"]));
+        assert_eq!(
+            doc["roleFallbacks"]["decision"],
+            json!(["local/skill-reranker"])
+        );
+        assert!(doc["roleFallbacks"]["subagent"].is_null());
+        let op = "ask".parse().unwrap();
+        let narrowed = compiled.harness_narrowed_models(&op, None).unwrap();
+        assert_eq!(narrowed.len(), aliases.len());
+        assert!(aliases.iter().all(|a| narrowed.iter().any(|m| m == a)));
+        spec.harness.as_mut().unwrap().model = "shared".into();
+        assert!(compile_molecule(&spec).await.is_err());
+        spec.harness.as_mut().unwrap().model.clear();
+        spec.grants[0].model.as_mut().unwrap().models.pop();
+        assert!(compile_molecule(&spec).await.is_err());
     }
 
     #[tokio::test]

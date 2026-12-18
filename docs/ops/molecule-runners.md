@@ -95,6 +95,38 @@ digest or source content differs. Move such a tree aside explicitly rather
 than discarding local edits; a failed or interrupted preparation lock must
 also be removed explicitly after confirming no preparation is running.
 
+## Model roles and fallbacks
+
+The [example Agent](../../deploy/examples/molecule-models.yaml) declares four
+independent roles and grants. Apply the updated Agent CRD before using these
+fields. Roll out the matching controller, runner and WASM component together.
+
+```yaml
+harness:
+  kind: molecule
+  models:
+    primary: {model: moira/strong, fallbacks: [moira/balanced, moira/flash]}
+    decision: {model: gemini/gemini-decision-2, fallbacks: [aether/qwen3-vl-reranker-8b]}
+    compaction: moira/flash
+    subagent: {model: moira/balanced, fallbacks: [moira/strong]}
+```
+
+A string selects one model. A mapping supplies ordered alternatives for that
+role alone. Omitted compaction and subagent roles inherit the effective primary
+model and its fallbacks, including primary overrides on tasks and operations.
+An explicit secondary role has its own cooldowns and never borrows another
+role's backups. A child doing compaction uses the compaction role. Both
+summary paths use it. Ordinary final replies use the agent's chat role.
+
+Use either `harness.models.primary` or the legacy `harness.model`. The legacy
+`fallbackModels` list still works with a string primary. The compiler rejects
+conflicting declarations, repeated candidates in a chain and ungranted aliases.
+Each request uses the first model grant listing the candidate. Each role
+can use the same model with a different fallback order. Check
+`molecule.model.role` on model spans, `served_model` on `model_call`, and
+`molecule.decision.attempt` for individual decision attempts. Billing follows
+the virtual key used by the gateway.
+
 ## Automatic skill selection
 
 New Molecule revisions automatically activate relevant skills when the agent
@@ -119,7 +151,12 @@ using this field. The compiler rejects an ungranted override and includes
 the resolved alias in task key narrowing. The runner uses the first grant
 that includes the decision alias and reads its live virtual key on each
 request. Use a separate model grant after the primary grant for a distinct
-budget. The gateway must serve `/v1/decisions` and allow the alias for that key.
+budget. The gateway must allow every alias for its assigned key. The aliases
+`aether/qwen3-vl-reranker-8b` and `local/skill-reranker` use `/v1/rerank` at
+that gateway. Other decision aliases use `/v1/decisions`. The entire chain
+shares a 500 ms deadline. A transport failure, timeout or unavailable model
+can trigger a backup. A valid low score, tie or authorization refusal ends
+selection without activating a skill.
 
 Only grant a decision model approved to receive excerpts of the task, recent
 assistant text, tool output, and skill names and descriptions, including for

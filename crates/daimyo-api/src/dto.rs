@@ -513,11 +513,19 @@ pub(crate) struct AgentSpecSummary {
 #[derive(Deserialize)]
 struct AgentHarnessSummary {
     model: Option<String>,
+    #[serde(default)]
+    models: daimyo_types::crd::HarnessModelSlots,
 }
 
 impl AgentSpecSummary {
     pub fn take_model(&mut self) -> Option<String> {
-        self.harness.take().and_then(|harness| harness.model)
+        self.harness.take().and_then(|harness| {
+            harness
+                .models
+                .primary
+                .map(|r| r.model().to_owned())
+                .or(harness.model)
+        })
     }
 }
 

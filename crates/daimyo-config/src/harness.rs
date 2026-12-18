@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use daimyo_types::crd::{
-    AgentSpec, Condition, HarnessKind, HarnessSpec, PromptSource, SystemPromptMode,
+    AgentSpec, Condition, HarnessKind, HarnessSpec, ModelRoute, PromptSource, SystemPromptMode,
 };
 
 use crate::compile::{CompiledOperation, ConditionReason, SchemaResolver, not_ready};
@@ -213,17 +213,59 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
         }
     }
 
-    let granted = agent
-        .grants
-        .iter()
-        .filter_map(|grant| grant.model.as_ref())
-        .any(|model| model.models.iter().any(|alias| alias == &harness.model));
+    let primary = harness.primary_model();
+    if harness.models.primary.is_some() && !harness.model.is_empty() {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            "choose one of harness.model and harness.models.primary".to_owned(),
+        ));
+    }
+    if matches!(harness.models.primary, Some(ModelRoute::Chain { .. }))
+        && !harness.fallback_models.is_empty()
+    {
+        conditions.push(not_ready(
+            ConditionReason::HarnessUnsupported,
+            "set primary fallbacks in one place".to_owned(),
+        ));
+    }
+    for (role, route) in harness.models.routes() {
+        if !harness.kind.is_molecule()
+            && (role == "primary" || matches!(route, ModelRoute::Chain { .. }))
+        {
+            conditions.push(not_ready(
+                ConditionReason::HarnessModelSlotUnsupported,
+                format!("models.{role} in this form requires Molecule"),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for alias in
+            std::iter::once(route.model()).chain(route.fallbacks().iter().map(String::as_str))
+        {
+            if alias.trim().is_empty() || !seen.insert(alias) {
+                conditions.push(not_ready(
+                    ConditionReason::HarnessUnsupported,
+                    format!("empty or duplicate alias in models.{role}"),
+                ));
+            }
+        }
+        if role != "primary" {
+            for alias in route.fallbacks() {
+                if !model_is_granted(agent, alias) {
+                    conditions.push(not_ready(
+                        ConditionReason::HarnessModelSlotNotGranted,
+                        format!("models.{role} fallback {alias:?} is not granted"),
+                    ));
+                }
+            }
+        }
+    }
+    let granted = !primary.trim().is_empty() && model_is_granted(agent, primary);
     if !granted {
         conditions.push(not_ready(
             ConditionReason::HarnessModelNotGranted,
             format!(
                 "harness model {:?} is not in any model grant's models",
-                harness.model
+                primary
             ),
         ));
     }
@@ -256,7 +298,7 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
         }
     }
 
-    for alias in &harness.fallback_models {
+    for alias in harness.primary_fallbacks() {
         let granted = agent
             .grants
             .iter()
@@ -546,7 +588,7 @@ fn document(
 
     let mut document = json!({
         "kind": harness.kind,
-        "model": harness.model,
+        "model": harness.primary_model(),
         // `{"bash": true | {"policy": …, "when"?}, …}`: the runner turns each
         // group into CLI flags and, for `ask`/`auto`, a permission hook (§9.4).
         "tools": serde_json::to_value(&harness.tools).expect("harness tools serialize"),
@@ -640,23 +682,45 @@ fn document(
         && models.decision.is_none()
         && model_is_granted(agent, DEFAULT_DECISION)
     {
-        models.decision = Some(DEFAULT_DECISION.to_owned());
+        models.decision = Some(DEFAULT_DECISION.into());
     }
-    if let Some(alias) = &models.decision
-        && let Some(grant) = agent.grants.iter().find(|grant| {
-            grant
-                .model
-                .as_ref()
-                .is_some_and(|m| m.models.contains(alias))
-        })
-    {
-        document["decisionGrant"] = json!(grant.name);
+    // Keep the pinned document usable by existing runners. The broker's
+    // alias-keyed chat chains cannot distinguish roles sharing an alias.
+    let mut slots = Map::new();
+    for (slot, alias) in models.filled() {
+        slots.insert(slot.as_str().into(), json!(alias));
     }
-    if !models.is_empty() {
-        document["models"] = serde_json::to_value(&models).expect("harness model slots serialize");
+    if !slots.is_empty() {
+        document["models"] = Value::Object(slots);
     }
-    if !harness.fallback_models.is_empty() {
-        document["fallbackModels"] = json!(harness.fallback_models);
+    if !harness.primary_fallbacks().is_empty() {
+        document["fallbackModels"] = json!(harness.primary_fallbacks());
+    }
+    if harness.kind.is_molecule() {
+        for (role, route) in models.routes() {
+            if role != "primary" && !route.fallbacks().is_empty() {
+                document["roleFallbacks"][role] = json!(route.fallbacks());
+            }
+        }
+        let mut grants = BTreeMap::new();
+        for grant in &agent.grants {
+            if let Some(model) = &grant.model {
+                for alias in &model.models {
+                    grants.entry(alias.as_str()).or_insert(&grant.name);
+                }
+            }
+        }
+        if let Some(alias) = models.decision.as_ref()
+            && let Some(name) = grants.get(alias.model())
+        {
+            document["decisionGrant"] = json!(name);
+        }
+        if grants
+            .values()
+            .any(|name| Some(name) != grants.values().next())
+        {
+            document["modelGrants"] = json!(grants);
+        }
     }
     json!({ "harness": document })
 }

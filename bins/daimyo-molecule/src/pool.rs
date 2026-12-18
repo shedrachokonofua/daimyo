@@ -21,7 +21,7 @@ use crate::config::{RunnerConfig, RunnerMount};
 use crate::harness::HarnessDoc;
 use crate::memory::resolve_pvc_mounts;
 use crate::metrics::RunnerMetrics;
-use crate::model::{ModelCooldowns, build_model_client};
+use crate::model::build_model_client;
 use crate::run::{Run, RunCacheSeed, RunDirs, Shared, restore_host_job_reports};
 
 /// How long past its deadline a run is kept before the reaper removes it:
@@ -203,7 +203,7 @@ impl Pool {
                 files_client,
                 mcp_tools: Arc::default(),
                 model_limits: Arc::default(),
-                cooldowns: Arc::new(ModelCooldowns::new()),
+                cooldowns: Default::default(),
                 metrics,
                 memory_budget,
             },

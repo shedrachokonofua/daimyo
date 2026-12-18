@@ -915,7 +915,7 @@ pub struct Shared {
     /// Gateway-reported model context windows cached across runs.
     pub model_limits: Arc<crate::model_limits::ModelLimitsCache>,
     /// Process-wide scoped model cooldown registry.
-    pub cooldowns: Arc<ModelCooldowns>,
+    pub cooldowns: RoleCooldowns,
     /// Runner-wide Prometheus metrics collectors.
     pub metrics: Arc<RunnerMetrics>,
     /// Optional runner-wide WebAssembly memory ledger shared across all runs,
@@ -2275,7 +2275,17 @@ impl TurnJournalFlusher {
     }
 }
 
+/// Cooldowns persist across turns but stay isolated by model role.
+#[derive(Default, Clone)]
+pub struct RoleCooldowns {
+    primary: Arc<ModelCooldowns>,
+    compaction: Arc<ModelCooldowns>,
+    subagent: Arc<ModelCooldowns>,
+    decision: Arc<ModelCooldowns>,
+}
+
 struct TimedModel {
+    role: &'static str,
     inner: Arc<dyn molecule_host::hooks::ModelProvider>,
     started: Instant,
     first_call: Arc<std::sync::OnceLock<Duration>>,
@@ -2334,6 +2344,7 @@ impl molecule_host::hooks::ModelProvider for TimedModel {
         let _ = self.first_call.set(self.started.elapsed());
         let span = tracing::info_span!(
             "model_call",
+            molecule.model.role = self.role,
             model = self.inner.model_name(),
             requested_model = self.inner.model_name(),
             served_model = tracing::field::Empty,
@@ -2350,7 +2361,9 @@ impl molecule_host::hooks::ModelProvider for TimedModel {
             .await?;
         // No receipt may precede actual provider context admission. Every
         // completion in this prompt is seen before any individual receipt.
-        self.admission.accept().await;
+        if self.role == "primary" {
+            self.admission.accept().await;
+        }
         Ok(Box::new(TracedModelStream {
             inner: stream,
             span,
@@ -2692,7 +2705,13 @@ impl Turn {
             return failed("the task deadline has passed".to_owned());
         }
         let current = run.grants.current();
-        let Some((model_url, model_key)) = current.model() else {
+        let effective = run.doc.effective(&operation, &message.task);
+        let Some((model_url, model_key)) = current.model_named(
+            run.doc
+                .model_grants
+                .get(&effective.model)
+                .map(String::as_str),
+        ) else {
             return failed("the run holds no model grant".to_owned());
         };
         // Resolve attached memory stores dynamically on every turn from live grants,
@@ -2865,7 +2884,6 @@ impl Turn {
             }
         }
 
-        let effective = run.doc.effective(&operation, &message.task);
         let context_window = run
             .shared
             .model_limits
@@ -2917,25 +2935,74 @@ impl Turn {
         };
 
         let call_ids = ModelCallIds::new();
-        let model_inner: Arc<dyn molecule_host::hooks::ModelProvider> =
-            Arc::new(ResilientOpenAiProvider::new(ProviderConfig {
+        let primary_chain = if run.doc.fallback_models.is_empty() {
+            current
+                .model_fallbacks()
+                .remove(&effective.model)
+                .unwrap_or_default()
+        } else {
+            run.doc.fallback_models.clone()
+        };
+        let deadline = Instant::now() + remaining;
+        let provider = |role: &'static str,
+                        alias: &str,
+                        fallbacks: &[String],
+                        cooldowns: &Arc<ModelCooldowns>| {
+            let primary = role == "primary";
+            let inner = ResilientOpenAiProvider::new(ProviderConfig {
                 client: run.shared.model_client.clone(),
                 upstream_base: model_url.as_str().to_owned(),
-                primary_model: effective.model.clone(),
+                primary_model: alias.to_owned(),
                 api_key: model_key.expose().to_owned(),
                 org: run.org().to_owned(),
                 temperature: effective.temperature,
-                fallbacks: current.model_fallbacks(),
-                cooldowns: run.shared.cooldowns.clone(),
+                fallbacks: [(alias.to_owned(), fallbacks.to_vec())].into(),
+                cooldowns: cooldowns.clone(),
                 model_limits: run.shared.model_limits.clone(),
                 primary_context_window: context_window,
                 default_context_window: run.shared.context_window,
-                deadline: Instant::now() + remaining,
+                deadline,
                 metrics: run.shared.metrics.clone(),
-                served,
+                served: if primary {
+                    served.clone()
+                } else {
+                    ServedModelTracker::new()
+                },
                 call_ids: call_ids.clone(),
                 timing: RetryTiming::default(),
-            }));
+            })
+            .with_grants(run.grants.clone(), run.doc.model_grants.clone(), !primary);
+            Arc::new(TimedModel {
+                role,
+                inner: Arc::new(inner),
+                started,
+                first_call: first_call.clone(),
+                admission: admission.clone(),
+            })
+        };
+        let cooldowns = &run.shared.cooldowns;
+        let primary = provider(
+            "primary",
+            &effective.model,
+            &primary_chain,
+            &cooldowns.primary,
+        );
+        let secondary = |role, route: Option<&daimyo_types::crd::ModelRoute>, cooldown| {
+            let (model, fallbacks) =
+                run.doc
+                    .secondary_chain(role, route, &effective.model, &primary_chain);
+            provider(role, model, fallbacks, cooldown)
+        };
+        let compaction = secondary(
+            "compaction",
+            run.doc.models.compaction.as_ref(),
+            &cooldowns.compaction,
+        );
+        let subagent = secondary(
+            "subagent",
+            run.doc.models.subagent.as_ref(),
+            &cooldowns.subagent,
+        );
 
         let js_caps = molecule_host::hooks::CommandCapabilities {
             http_outgoing: true,
@@ -2946,12 +3013,9 @@ impl Turn {
             .limits(limits)
             .memory_budget(workload_budget)
             .shell_enabled(run.doc.tools.bash.enabled())
-            .model_provider(Arc::new(TimedModel {
-                inner: model_inner,
-                started,
-                first_call: first_call.clone(),
-                admission: admission.clone(),
-            }))
+            .model_provider(primary)
+            .compaction_provider(compaction)
+            .subagent_provider(subagent)
             .policy_hook(policy)
             .event_sink(Arc::new(
                 Events::new(events_tx, run.jobs.clone())
@@ -2986,7 +3050,9 @@ impl Turn {
         if run.mcp.any() {
             config = config.tool_provider(Arc::new(SharedMcpTools(run.mcp.clone())));
         }
-        if let Some(router) = crate::decision::router(&run.doc, &run.grants) {
+        if let Some(router) =
+            crate::decision::router(&run.doc, &run.grants, cooldowns.decision.clone())
+        {
             config = config.skill_router(router);
         }
         if effective.narrowed_skills {
@@ -3639,6 +3705,7 @@ mod tests {
             cache_key: None,
         };
         let mut model = TimedModel {
+            role: "primary",
             inner: Arc::new(AdmissionProvider { accept: false }),
             started: Instant::now(),
             first_call: Arc::new(std::sync::OnceLock::new()),
@@ -4608,7 +4675,7 @@ mod tests {
             .files,
             mcp_tools: Arc::default(),
             model_limits: Arc::default(),
-            cooldowns: Arc::default(),
+            cooldowns: Default::default(),
             metrics: Arc::default(),
             memory_budget: None,
         };

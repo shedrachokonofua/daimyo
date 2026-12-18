@@ -424,6 +424,8 @@ pub struct ProviderConfig {
 /// injection, concurrency-429 deadline-bounded backoff, scoped quota cooldowns,
 /// fallback context-window re-checking, and zero loopback TCP listeners.
 pub struct ResilientOpenAiProvider {
+    live_grants: Option<(Arc<crate::grants::GrantsCell>, BTreeMap<String, String>)>,
+    secondary: bool,
     client: molecule_reqwest::Client,
     upstream_base: String,
     upstream_endpoint: String,
@@ -455,6 +457,8 @@ impl ResilientOpenAiProvider {
             .unwrap_or_default();
         let scope = scope_hash(&cfg.org, &cfg.api_key);
         Self {
+            live_grants: None,
+            secondary: false,
             client: cfg.client,
             upstream_base: base,
             upstream_endpoint,
@@ -473,6 +477,33 @@ impl ResilientOpenAiProvider {
             call_ids: cfg.call_ids,
             timing: cfg.timing,
         }
+    }
+
+    /// Follow key rotation for the exact grant named by each candidate.
+    pub(crate) fn with_grants(
+        mut self,
+        grants: Arc<crate::grants::GrantsCell>,
+        names: BTreeMap<String, String>,
+        secondary: bool,
+    ) -> Self {
+        self.live_grants = Some((grants, names));
+        self.secondary = secondary;
+        self
+    }
+
+    fn key_for(&self, alias: &str) -> anyhow::Result<String> {
+        let Some((grants, names)) = &self.live_grants else {
+            return Ok(self.api_key.clone());
+        };
+        let current = grants.current();
+        let (base, key) = current
+            .model_named(names.get(alias).map(String::as_str))
+            .ok_or_else(|| anyhow::anyhow!("model grant unavailable"))?;
+        anyhow::ensure!(
+            normalize_base(base.as_str()) == self.upstream_base,
+            "model gateway changed during turn"
+        );
+        Ok(key.expose().to_owned())
     }
 
     fn remaining_deadline(&self) -> Duration {
@@ -592,18 +623,18 @@ impl ModelProvider for ResilientOpenAiProvider {
 
             // Re-resolve context window for fallback aliases so smaller fallback
             // windows trigger clean compaction rather than an oversized dispatch.
-            if candidate != &self.primary_model {
+            if self.secondary || candidate != &self.primary_model {
                 let fallback_window = self
                     .model_limits
                     .resolve_context_window(
                         &self.client,
                         &self.upstream_base,
-                        &self.api_key,
+                        &self.key_for(candidate)?,
                         candidate,
                         self.default_context_window,
                     )
                     .await;
-                if fallback_window < self.primary_context_window
+                if (self.secondary || fallback_window < self.primary_context_window)
                     && estimated_tokens > u64::from(fallback_window)
                 {
                     tracing::warn!(
@@ -638,7 +669,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                     .client
                     .post(&self.upstream_endpoint)
                     .header("Accept", "text/event-stream")
-                    .bearer_auth(&self.api_key);
+                    .bearer_auth(self.key_for(candidate)?);
                 if let Some(ref key) = affinity_header {
                     req = req
                         .header("x-session-affinity", key)
@@ -2689,6 +2720,67 @@ mod tests {
         assert_eq!(failure.kind, ErrorKind::Overflow);
         // Never dispatched to moira/tiny!
         assert_eq!(*seen.0.lock().unwrap(), vec!["moira/large"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn role_chains_with_identical_first_choice_fail_over_independently() {
+        use crate::harness::HarnessDoc;
+        let doc = HarnessDoc::from_bundle(&json!({"harness":{"kind":"molecule","model":"shared","models":{"compaction":"shared","subagent":"worker"},"fallbackModels":["main-backup"],"roleFallbacks":{"compaction":["summary-backup"]}}})).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let log = log.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap();
+                    log.lock().unwrap().push(model.into());
+                    if model == "shared" {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "overloaded").into_response();
+                    }
+                    ok_sse(model)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (role, route, expected) in [
+            ("primary", None, "main-backup"),
+            (
+                "compaction",
+                doc.models.compaction.as_ref(),
+                "summary-backup",
+            ),
+            ("subagent", doc.models.subagent.as_ref(), "worker"),
+            ("subagent", None, "main-backup"),
+        ] {
+            let (model, backups) =
+                doc.secondary_chain(role, route, &doc.model, &doc.fallback_models);
+            let provider = test_provider(
+                base.clone(),
+                model,
+                backups.iter().map(String::as_str).collect(),
+            );
+            let mut stream = provider.complete(simple_request("hello")).await.unwrap();
+            assert_eq!(stream.finish().await.unwrap().message.content, expected);
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "shared",
+                "shared",
+                "main-backup",
+                "shared",
+                "shared",
+                "summary-backup",
+                "worker",
+                "shared",
+                "shared",
+                "main-backup"
+            ]
+        );
         server.abort();
     }
 

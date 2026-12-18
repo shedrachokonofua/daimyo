@@ -677,7 +677,7 @@ spec:
                     nullable: true
                     type: integer
                   model:
-                    description: Model alias resolved by the agent's model grant (LiteLLM).
+                    description: Primary alias, required unless models.primary is set.
                     type: string
                   models:
                     description: |-
@@ -688,12 +688,13 @@ spec:
                         description: |-
                           The model the CLI compacts context with (omp's per-model
                           `compactionModel`).
-                        nullable: true
-                        type: string
+                        x-kubernetes-preserve-unknown-fields: true
                       decision:
                         description: Molecule skill routing alias for /v1/decisions. Defaults to gemini/gemini-decision-2 when granted.
-                        nullable: true
-                        type: string
+                        x-kubernetes-preserve-unknown-fields: true
+                      primary:
+                        description: Molecule primary alias or {model, fallbacks}. Replaces harness.model.
+                        x-kubernetes-preserve-unknown-fields: true
                       small:
                         description: |-
                           The CLI's small/fast model (Claude Code's `ANTHROPIC_SMALL_FAST_MODEL`
@@ -704,8 +705,7 @@ spec:
                         description: |-
                           The model the CLI's sub-agents run on (Claude Code's
                           `CLAUDE_CODE_SUBAGENT_MODEL`, omp's `task` role).
-                        nullable: true
-                        type: string
+                        x-kubernetes-preserve-unknown-fields: true
                     type: object
                   reasoningEffort:
                     description: |-
@@ -771,7 +771,6 @@ spec:
                     type: object
                 required:
                 - kind
-                - model
                 type: object
               image:
                 description: |-
