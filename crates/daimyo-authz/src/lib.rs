@@ -50,6 +50,12 @@ struct Baseline {
 }
 
 // Fallible initialization preserves the constructor's owned AuthzError result.
+/// The baseline policy text and the Cedar schema, as compiled in: the
+/// sources a database-side policy bundle (pg_cedar) is built from.
+pub fn sources() -> (&'static str, &'static str) {
+    (BASELINE, SCHEMA)
+}
+
 static VALIDATED_BASELINE: OnceLock<Baseline> = OnceLock::new();
 static BASELINE_INIT: Mutex<()> = Mutex::new(());
 

@@ -9,11 +9,13 @@
 #![allow(clippy::result_large_err)]
 mod admission;
 mod approvals;
+pub mod board_members;
 pub mod call;
 mod continuation;
 mod engine;
 mod error;
 mod events;
+mod explain;
 mod graph;
 mod launcher;
 mod schedule;
@@ -33,6 +35,10 @@ pub use engine::{
     reconcile_terminal_tasks,
 };
 pub use error::TriggerError;
+pub use explain::{
+    BlockedStep, Check as ExplainCheck, ExplainProbe, ExplainReport, Verdict as ExplainVerdict,
+    WaiterExplanation,
+};
 pub use launcher::{
     CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, StartSwarmStepRequest,
     SwarmStepMemberSpec, SwarmStepRef, SwarmStepSnapshot, SwarmStepStartOutcome,

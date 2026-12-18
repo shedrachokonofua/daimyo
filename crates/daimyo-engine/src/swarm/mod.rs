@@ -8,6 +8,8 @@
 
 #![allow(clippy::result_large_err)]
 
+pub mod governance;
+pub mod machine;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -219,7 +221,7 @@ pub struct CreateSwarmItem {
 }
 
 /// Request to optimistically update one work item in `swarm_items`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PatchSwarmItemReq {
     /// Expected current version (CAS; `409 Conflict` on mismatch).
     pub version: i64,
@@ -1058,6 +1060,9 @@ impl Swarms {
         };
         let sid = member.session_id().map_err(row_unreadable)?;
         let ended = close_in(&mut tx, &sid, &member).await?;
+        daimyo_store::swarm_persistence::forget_member(&mut tx, id.as_str(), alias)
+            .await
+            .map_err(unavailable)?;
         let org = swarm.org().map_err(row_unreadable)?;
         let project = swarm.project_name().map_err(row_unreadable)?;
         let (author_kind, author_principal) = author_of(principal);
@@ -1301,6 +1306,15 @@ impl Swarms {
         crate::files::check_inputs(&mut tx, &self.deps, principal, &org, &req.files, None).await?;
 
         let (actor, next_hop, is_owner) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
+        // A machine signal posted to a plain member keeps its causal hop
+        // (#13); a stated hop can only raise the computed one.
+        let next_hop = req
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("causalHop"))
+            .and_then(Value::as_u64)
+            .and_then(|h| u32::try_from(h).ok())
+            .map_or(next_hop, |h| next_hop.max(h));
         if req.steer == Some(true) && !is_owner {
             return Err(Problem::new(ProblemKind::PolicyDenied)
                 .with_detail("only the swarm owner may set steer: true"));
@@ -1565,12 +1579,7 @@ impl Swarms {
         let (actor, next_hop, _) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
 
         let assignee_row = match &req.assignee {
-            Some(alias) => Some(
-                swarms::find_member_by_alias(&mut tx, id, alias)
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| not_found_member(alias))?,
-            ),
+            Some(alias) => session_assignee(&mut tx, id, alias).await?,
             None => None,
         };
 
@@ -1769,35 +1778,39 @@ impl Swarms {
         let now = Utc::now();
         let lease_active = existing.status == SwarmItemStatus::InProgress
             && existing.lease_expires_at.is_some_and(|exp| exp > now);
-        if lease_active && !is_owner && existing.assignee.as_deref() != Some(actor.as_str()) {
-            let holder = existing.assignee.as_deref().unwrap_or("another member");
-            let exp = existing.lease_expires_at.expect("checked active");
-            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
-                "swarm item {item_id} is leased by {holder:?} until {}",
-                exp.to_rfc3339()
-            )));
-        }
-
         let next_status = req.status.unwrap_or(existing.status);
-        if next_status == SwarmItemStatus::CancelRequested {
-            return Err(invalid("cancel_requested is reserved for board.cancel"));
-        }
-        if existing.status == SwarmItemStatus::CancelRequested
-            && (!matches!(
-                next_status,
-                SwarmItemStatus::Done | SwarmItemStatus::Canceled
-            ) || req.assignee.is_some()
-                || (!is_owner && existing.assignee.as_deref() != Some(actor.as_str())))
-        {
-            return Err(Problem::new(ProblemKind::Conflict).with_detail(
-                "pending cancellation requires done or canceled from the assignee or owner",
-            ));
-        }
-        if existing.status.is_terminal() && (next_status != existing.status || req.result.is_some())
-        {
-            return Err(
-                Problem::new(ProblemKind::Conflict).with_detail("board completion is immutable")
-            );
+        // The kernel decides which updates a caller may make (INV-BOARD-1, 2).
+        let update = daimyo_kernel::board::Update {
+            from: existing.status.into(),
+            to: next_status.into(),
+            lease_active,
+            by_owner: is_owner,
+            by_assignee: existing.assignee.as_deref() == Some(actor.as_str()),
+            reassigns: req.assignee.is_some(),
+            sets_result: req.result.is_some(),
+        };
+        match daimyo_kernel::board::update(&update) {
+            Ok(()) => {}
+            Err(daimyo_kernel::board::Refusal::Leased) => {
+                let holder = existing.assignee.as_deref().unwrap_or("another member");
+                let exp = existing.lease_expires_at.expect("checked active");
+                return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                    "swarm item {item_id} is leased by {holder:?} until {}",
+                    exp.to_rfc3339()
+                )));
+            }
+            Err(daimyo_kernel::board::Refusal::Reserved) => {
+                return Err(invalid("cancel_requested is reserved for board.cancel"));
+            }
+            Err(daimyo_kernel::board::Refusal::PendingCancel) => {
+                return Err(Problem::new(ProblemKind::Conflict).with_detail(
+                    "pending cancellation requires done or canceled from the assignee or owner",
+                ));
+            }
+            Err(daimyo_kernel::board::Refusal::Settled) => {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail("board completion is immutable"));
+            }
         }
         if next_status == SwarmItemStatus::Done
             && let Some(schema) = &existing.result_schema
@@ -1856,12 +1869,7 @@ impl Swarms {
         };
 
         let assignee_row = match &effective_assignee {
-            Some(Some(alias)) => Some(
-                swarms::find_member_by_alias(&mut tx, id, alias)
-                    .await
-                    .map_err(unavailable)?
-                    .ok_or_else(|| not_found_member(alias))?,
-            ),
+            Some(Some(alias)) => session_assignee(&mut tx, id, alias).await?,
             _ => None,
         };
 
@@ -2198,6 +2206,10 @@ async fn close_swarm_in(
         to_release.push((sid, ended));
     }
 
+    crate::machine_host::close_host(conn, machine::HOST, id.as_str()).await?;
+    daimyo_store::swarm_sandboxes::detach_all(conn, id.as_str())
+        .await
+        .map_err(unavailable)?;
     swarms::transition(conn, &id, SwarmState::Closing, SwarmState::Closed)
         .await
         .map_err(unavailable)?;
@@ -2240,6 +2252,24 @@ pub(crate) async fn reserve_turn_budget(
         .swarm_turn_budget_usd
         .or(swarm.member_turn_budget_usd)
         .or(swarm.budget_usd);
+    // Governance (#18): rolling caps, member allocations and concurrency
+    // bound the turn further; the swarm row lock serializes the check.
+    let governed =
+        governance::turn_headroom(conn, swarm_id.as_str(), row.swarm_alias.as_deref()).await?;
+    if let Some(left) = governed
+        && left < MIN_SWARM_TURN_USD
+    {
+        return Err(Problem::new(ProblemKind::BudgetExceeded)
+            .with_detail(format!(
+                "swarm {swarm_id} governance leaves {left:.4} USD for this turn"
+            ))
+            .with_extra("code", json!("swarm_governance_exhausted"))
+            .with_extra("remainingUsd", json!(left.max(0.0))));
+    }
+    let turn_cap = match (turn_cap, governed) {
+        (Some(cap), Some(left)) => Some(cap.min(left)),
+        (cap, left) => cap.or(left),
+    };
 
     // Prefer the swarm's backing `Budget` resource (which enforces both the
     // swarm's ceiling and its parent hierarchy under sorted row locks).
@@ -2592,6 +2622,63 @@ async fn maybe_emit_idle(conn: &mut PgConnection, swarm: &swarms::SwarmRow) -> R
 }
 
 /// Eagerly validates and inserts one member session inside the caller's TX.
+/// The admission request of a member, for renewal (#19).
+fn member_spec_json(req: &CreateSwarmMember) -> Value {
+    json!({
+        "agent": req.agent,
+        "operation": req.operation,
+        "endpoint": req.endpoint,
+        "idleTtlSecs": req.idle_ttl.map(|d| d.as_secs()),
+        "turnBudgetUsd": req.turn_budget_usd,
+        "replyTo": req.reply_to,
+        "memory": req.memory,
+        "declaredMemory": req.declared_memory,
+    })
+}
+
+/// Rebuilds a member's admission request from its recorded spec.
+pub(crate) fn member_from_spec(alias: &str, spec: &Value) -> Result<CreateSwarmMember, String> {
+    let field = |name: &str| spec.get(name).cloned().unwrap_or(Value::Null);
+    Ok(CreateSwarmMember {
+        agent: serde_json::from_value(field("agent")).map_err(|e| e.to_string())?,
+        operation: serde_json::from_value(field("operation")).map_err(|e| e.to_string())?,
+        endpoint: serde_json::from_value(field("endpoint")).map_err(|e| e.to_string())?,
+        alias: Some(alias.to_owned()),
+        idle_ttl: spec
+            .get("idleTtlSecs")
+            .and_then(Value::as_u64)
+            .map(Duration::from_secs),
+        turn_budget_usd: spec.get("turnBudgetUsd").and_then(Value::as_f64),
+        warm: false,
+        reply_to: serde_json::from_value(field("replyTo")).map_err(|e| e.to_string())?,
+        memory: serde_json::from_value(field("memory")).unwrap_or_default(),
+        declared_memory: serde_json::from_value(field("declaredMemory")).unwrap_or_default(),
+        idempotency_key: None,
+    })
+}
+
+/// The session member an item is assigned to; `None` for a workflow
+/// member, whose items the workflow host dispatches as runs (#12).
+async fn session_assignee(
+    conn: &mut PgConnection,
+    id: &SwarmId,
+    alias: &str,
+) -> Result<Option<sessions::SessionRow>, Problem> {
+    if let Some(row) = swarms::find_member_by_alias(conn, id, alias)
+        .await
+        .map_err(unavailable)?
+    {
+        return Ok(Some(row));
+    }
+    if daimyo_store::board_members::is_member(conn, id.as_str(), alias)
+        .await
+        .map_err(unavailable)?
+    {
+        return Ok(None);
+    }
+    Err(not_found_member(alias))
+}
+
 async fn insert_member_in_tx(
     deps: &EngineDeps,
     conn: &mut PgConnection,
@@ -2611,6 +2698,7 @@ async fn insert_member_in_tx(
         validate_swarm_alias(reply_to).map_err(invalid)?;
     }
 
+    governance::check_member_agent(conn, swarm_id.as_str(), &req.agent).await?;
     let agent_row = agents::get(conn, org.as_str(), req.agent.as_str())
         .await
         .map_err(unavailable)?
@@ -2789,6 +2877,35 @@ async fn insert_member_in_tx(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| unavailable("inserted member session disappeared"))?;
+    // Recorded so a persistent swarm can renew the alias (#19).
+    daimyo_store::swarm_persistence::record_member(
+        conn,
+        swarm_id.as_str(),
+        org.as_str(),
+        &alias,
+        &member_spec_json(req),
+        &serde_json::to_value(principal).unwrap_or_default(),
+    )
+    .await
+    .map_err(unavailable)?;
+    // A member whose agent declares a session machine runs it (#11): its
+    // state transitions reach the swarm as member events.
+    if let Some(def) = sessions_spec.machine.as_ref() {
+        crate::machine_host::attach(
+            deps,
+            conn,
+            principal,
+            &row,
+            def,
+            crate::machine_host::ceiling(
+                compiled.operations.iter().map(|op| op.name.to_string()),
+                compiled.grants.iter().map(|g| g.name.clone()),
+            ),
+            None,
+            &format!("member:{sid}"),
+        )
+        .await?;
+    }
     member_view_of(&row)
 }
 
@@ -3077,7 +3194,13 @@ pub(crate) async fn swarm_settled_spend_usd(
             .map_err(|e| e.to_string())?
     {
         return Ok(daimyo_types::budget::microusd_to_usd_f64(
-            b.settled_microusd.max(b.provider_spend_microusd).max(0),
+            daimyo_kernel::budget::report(
+                b.limit_microusd,
+                b.settled_microusd,
+                b.provider_spend_microusd,
+            )
+            .reported
+            .max(0),
         ));
     }
     Ok(row.settled_spend_usd)

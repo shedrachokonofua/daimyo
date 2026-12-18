@@ -1,0 +1,494 @@
+//! Static machine validation at admission (roadmap #9).
+//!
+//! Rejects definitions that cannot run as written: unknown or unreachable
+//! states, CEL that does not compile, a data schema that does not compile or
+//! that the initial data violates, operations the agent does not declare,
+//! and capabilities that widen their ceiling (D10). Warnings flag designs
+//! that run but are likely mistakes.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use daimyo_expr::Expr;
+use daimyo_types::machine::{Action, Capabilities, MachineDef};
+use serde::{Deserialize, Serialize};
+
+use crate::caps;
+use crate::eval::check_data;
+
+/// How bad an issue is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// Admission refuses the definition.
+    Error,
+    /// Admitted, but probably not intended.
+    Warning,
+}
+
+/// One finding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Issue {
+    /// Severity.
+    pub severity: Severity,
+    /// Where: `states.<name>.on[<i>].when`, ...
+    pub path: String,
+    /// What is wrong.
+    pub message: String,
+}
+
+/// What the host knows that the definition is checked against.
+#[derive(Clone, Debug, Default)]
+pub struct Environment {
+    /// Operations the agent declares (empty: not checked).
+    pub operations: BTreeSet<String>,
+    /// The host's capability ceiling.
+    pub ceiling: Capabilities,
+}
+
+struct Findings(Vec<Issue>);
+
+impl Findings {
+    fn error(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.0.push(Issue {
+            severity: Severity::Error,
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+    fn warn(&mut self, path: impl Into<String>, message: impl Into<String>) {
+        self.0.push(Issue {
+            severity: Severity::Warning,
+            path: path.into(),
+            message: message.into(),
+        });
+    }
+    fn cel(&mut self, path: &str, source: &str) {
+        let source = source.strip_prefix('=').unwrap_or(source);
+        if let Err(e) = Expr::compile(source) {
+            self.error(path, format!("CEL does not compile: {e}"));
+        }
+    }
+    /// A `=`-prefixed text field is CEL; anything else is a literal.
+    fn text(&mut self, path: &str, source: &str) {
+        if source.starts_with('=') {
+            self.cel(path, source);
+        }
+    }
+}
+
+/// Validates `def`. Admission refuses it when any issue is an error.
+pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
+    let mut f = Findings(vec![]);
+    if def.states.is_empty() {
+        f.error("states", "a machine needs at least one state");
+        return f.0;
+    }
+    if !def.states.contains_key(&def.initial) {
+        f.error(
+            "initial",
+            format!("unknown initial state `{}`", def.initial),
+        );
+    }
+    if def.max_transitions == 0 {
+        f.error("maxTransitions", "must be positive");
+    }
+    if let Some(limit) = &def.on_limit {
+        match def.states.get(limit) {
+            None => f.error("onLimit", format!("unknown state `{limit}`")),
+            Some(s) if !s.terminal => f.warn(
+                "onLimit",
+                format!("`{limit}` is not terminal; a machine at its limit can only leave it once"),
+            ),
+            _ => {}
+        }
+    }
+    if def.hop_limit == Some(0) {
+        f.error("hopLimit", "must be positive");
+    }
+    // Data: schema compiles and the initializers compile.
+    if let Some(decl) = &def.data {
+        if let Some(schema) = &decl.schema
+            && let Err(e) = jsonschema::validator_for(&schema.0)
+        {
+            f.error("data.schema", format!("schema does not compile: {e}"));
+        }
+        for (key, expr) in &decl.initial {
+            f.cel(&format!("data.initial.{key}"), expr);
+        }
+        // Initial data that only depends on literals must satisfy the schema.
+        if decl.initial.values().all(|e| !e.contains("input"))
+            && let Ok(data) = crate::eval::initial_data(def, &serde_json::Value::Null)
+            && let Err(e) = check_data(def, &data)
+        {
+            f.error(
+                "data.initial",
+                format!("initial data violates the schema: {e}"),
+            );
+        }
+    }
+    // Capabilities narrow monotonically from the host down (D10).
+    let machine_caps =
+        match caps::narrow(&env.ceiling, &def.capabilities.clone().unwrap_or_default()) {
+            Ok(c) => c,
+            Err(e) => {
+                f.error("capabilities", e);
+                env.ceiling.clone()
+            }
+        };
+    // A lease binds only grants the machine may hold at all (D7).
+    for (lease, grants) in caps::lease_bound_grants(def) {
+        for grant in grants {
+            if !caps::allows(&machine_caps.grants, &grant) {
+                f.error(
+                    "capabilities",
+                    format!(
+                        "lease `{lease}` binds grant `{grant}`, which the machine does not hold"
+                    ),
+                );
+            }
+        }
+    }
+    // A fenced write names a lease the machine acquires somewhere.
+    let leases: BTreeSet<&str> = caps::all_actions(def)
+        .filter_map(|a| match a {
+            Action::AcquireLease(l) => Some(l.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for action in caps::all_actions(def) {
+        if let Action::StoreWrite(w) = action
+            && let Some(fence) = &w.fence
+            && !leases.contains(fence.as_str())
+        {
+            f.error(
+                "storeWrite.fence",
+                format!("fence `{fence}` names no lease this machine acquires"),
+            );
+        }
+    }
+    let mut edges: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    for (name, state) in &def.states {
+        let at = format!("states.{name}");
+        let out = edges.entry(name.as_str()).or_default();
+        let caps_here = match caps::narrow(
+            &machine_caps,
+            &state.capabilities.clone().unwrap_or_default(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                f.error(format!("{at}.capabilities"), e);
+                machine_caps.clone()
+            }
+        };
+        if let Some(op) = &state.operation {
+            if !env.operations.is_empty() && !env.operations.contains(op) {
+                f.error(
+                    format!("{at}.operation"),
+                    format!("the agent declares no operation `{op}`"),
+                );
+            }
+            if !caps::allows(&caps_here.operations, op) {
+                f.error(
+                    format!("{at}.operation"),
+                    format!("operation `{op}` is outside the state's capabilities"),
+                );
+            }
+        }
+        if let Some(timeout) = &state.timeout {
+            if def.states.contains_key(&timeout.to) {
+                out.insert(timeout.to.clone());
+            } else {
+                f.error(
+                    format!("{at}.timeout.to"),
+                    format!("unknown state `{}`", timeout.to),
+                );
+            }
+        }
+        if state.terminal && (!state.on.is_empty() || state.timeout.is_some()) {
+            f.warn(
+                at.clone(),
+                "a terminal state's handlers and timeout never run",
+            );
+        }
+        for (i, action) in state.enter.iter().enumerate() {
+            check_action(&mut f, &format!("{at}.enter[{i}]"), action, &caps_here, env);
+        }
+        for (i, handler) in state.on.iter().enumerate() {
+            let hp = format!("{at}.on[{i}]");
+            if let Some(filter) = &handler.event.filter {
+                f.cel(&format!("{hp}.event.filter"), filter);
+            }
+            if let Some(name) = &handler.event.name
+                && name.contains('*')
+                && !name.ends_with('*')
+            {
+                f.error(
+                    format!("{hp}.event.name"),
+                    "`*` may only end a name pattern",
+                );
+            }
+            for (key, expr) in [
+                ("when", &handler.when),
+                ("orderBy", &handler.order_by),
+                ("supersedeThrough", &handler.supersede_through),
+            ] {
+                if let Some(expr) = expr {
+                    f.cel(&format!("{hp}.{key}"), expr);
+                }
+            }
+            if handler.supersede_through.is_some() && handler.order_by.is_none() {
+                f.warn(
+                    format!("{hp}.supersedeThrough"),
+                    "without orderBy the cutoff compares inbox sequence numbers",
+                );
+            }
+            for (path, expr) in &handler.assign {
+                if path.split('.').any(str::is_empty) {
+                    f.error(format!("{hp}.assign.{path}"), "empty path segment");
+                }
+                f.cel(&format!("{hp}.assign.{path}"), expr);
+            }
+            let target_caps = handler
+                .to
+                .as_ref()
+                .and_then(|t| def.states.get(t))
+                .and_then(|t| {
+                    caps::narrow(&machine_caps, &t.capabilities.clone().unwrap_or_default()).ok()
+                })
+                .unwrap_or_else(|| caps_here.clone());
+            for (j, action) in handler.actions.iter().enumerate() {
+                check_action(
+                    &mut f,
+                    &format!("{hp}.actions[{j}]"),
+                    action,
+                    &target_caps,
+                    env,
+                );
+            }
+            if let Some(to) = &handler.to {
+                if def.states.contains_key(to) {
+                    out.insert(to.clone());
+                } else {
+                    f.error(format!("{hp}.to"), format!("unknown state `{to}`"));
+                }
+            }
+            // A later handler with the same matcher and no guard is shadowed.
+            if handler.when.is_none() && handler.event.filter.is_none() {
+                for (k, later) in state.on.iter().enumerate().skip(i + 1) {
+                    if later.event == handler.event {
+                        f.warn(
+                            format!("{at}.on[{k}]"),
+                            format!("never wins: on[{i}] takes the same events unconditionally"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if let Some(limit) = &def.on_limit {
+        // Any state may divert to onLimit.
+        for out in edges.values_mut() {
+            out.insert(limit.clone());
+        }
+    }
+    // Reachability from `initial`.
+    let mut seen = BTreeSet::new();
+    let mut queue = VecDeque::from([def.initial.clone()]);
+    while let Some(s) = queue.pop_front() {
+        if !seen.insert(s.clone()) {
+            continue;
+        }
+        for next in edges.get(s.as_str()).into_iter().flatten() {
+            queue.push_back(next.clone());
+        }
+    }
+    for name in def.states.keys() {
+        if !seen.contains(name) {
+            f.error(
+                format!("states.{name}"),
+                "unreachable from the initial state",
+            );
+        }
+    }
+    f.0
+}
+
+fn check_action(
+    f: &mut Findings,
+    at: &str,
+    action: &Action,
+    caps_here: &Capabilities,
+    env: &Environment,
+) {
+    match action {
+        Action::RunTurn(a) => {
+            if let Some(input) = &a.input {
+                f.cel(&format!("{at}.runTurn.input"), input);
+            }
+            if let Some(op) = &a.operation {
+                if !env.operations.is_empty() && !env.operations.contains(op) {
+                    f.error(
+                        format!("{at}.runTurn.operation"),
+                        format!("the agent declares no operation `{op}`"),
+                    );
+                }
+                if !caps::allows(&caps_here.operations, op) {
+                    f.error(
+                        format!("{at}.runTurn.operation"),
+                        format!("operation `{op}` is outside the state's capabilities"),
+                    );
+                }
+            }
+        }
+        Action::Steer(a) | Action::Interrupt(a) => f.cel(&format!("{at}.input"), &a.input),
+        Action::Signal(a) | Action::Emit(a) => {
+            f.text(&format!("{at}.name"), &a.name);
+            if let Some(to) = &a.to {
+                f.text(&format!("{at}.to"), to);
+                if !to.starts_with('=')
+                    && to != "self"
+                    && !caps::allows(&caps_here.message_targets, to)
+                {
+                    f.error(
+                        format!("{at}.to"),
+                        format!("message target `{to}` is outside the state's capabilities"),
+                    );
+                }
+            }
+            if let Some(input) = &a.input {
+                f.cel(&format!("{at}.input"), input);
+            }
+        }
+        Action::Alarm(a) => {
+            f.text(&format!("{at}.alarm.name"), &a.name);
+            match (&a.after, &a.at) {
+                (None, None) => f.error(format!("{at}.alarm"), "needs `after` or `at`"),
+                (Some(_), Some(_)) => {
+                    f.error(format!("{at}.alarm"), "give `after` or `at`, not both")
+                }
+                (None, Some(expr)) => f.cel(&format!("{at}.alarm.at"), expr),
+                _ => {}
+            }
+        }
+        Action::CancelAlarm(a) | Action::ReleaseLease(a) | Action::Retire(a) => {
+            f.text(&format!("{at}.name"), &a.name)
+        }
+        Action::SettleBoard(a) => {
+            f.cel(&format!("{at}.settleBoard.item"), &a.item);
+            if a.outcome != "done" && a.outcome != "failed" {
+                f.error(
+                    format!("{at}.settleBoard.outcome"),
+                    "must be done or failed",
+                );
+            }
+            if let Some(r) = &a.result {
+                f.cel(&format!("{at}.settleBoard.result"), r);
+            }
+        }
+        Action::RequestBoard(a) => {
+            f.text(&format!("{at}.requestBoard.title"), &a.title);
+            if let Some(i) = &a.input {
+                f.cel(&format!("{at}.requestBoard.input"), i);
+            }
+        }
+        Action::AcquireLease(a) => {
+            f.text(&format!("{at}.acquireLease.resource"), &a.resource);
+            let mode = a.mode.as_deref().unwrap_or("exclusive");
+            if !["exclusive", "shared", "capacity"].contains(&mode) {
+                f.error(
+                    format!("{at}.acquireLease.mode"),
+                    "must be exclusive, shared or capacity",
+                );
+            }
+            if mode == "capacity" && a.capacity.unwrap_or(0) == 0 {
+                f.error(
+                    format!("{at}.acquireLease.capacity"),
+                    "capacity mode needs a positive capacity",
+                );
+            }
+            if let Some(scope) = &a.scope
+                && !["org", "project", "swarm"].contains(&scope.as_str())
+            {
+                f.error(
+                    format!("{at}.acquireLease.scope"),
+                    "must be org, project or swarm (D7)",
+                );
+            }
+            if let Some(r) = &a.release_on
+                && !["turn", "state", "run"].contains(&r.as_str())
+            {
+                f.error(
+                    format!("{at}.acquireLease.releaseOn"),
+                    "must be turn, state or run",
+                );
+            }
+        }
+        Action::Recruit(a) => {
+            if let Some(alias) = &a.alias {
+                f.text(&format!("{at}.recruit.alias"), alias);
+            }
+        }
+        Action::StoreWrite(a) => {
+            f.cel(&format!("{at}.storeWrite.key"), &a.key);
+            match a.op.as_deref().unwrap_or("put") {
+                "put" | "patch" => f.cel(&format!("{at}.storeWrite.value"), &a.value),
+                "delete" => {}
+                "inc" | "dec" => {
+                    if a.field.as_deref().is_none_or(str::is_empty) {
+                        f.error(format!("{at}.storeWrite.field"), "inc and dec need field");
+                    }
+                    if let Some(by) = &a.by {
+                        f.cel(&format!("{at}.storeWrite.by"), by);
+                    }
+                    if let (Some(min), Some(max)) = (a.min, a.max)
+                        && min > max
+                    {
+                        f.error(format!("{at}.storeWrite.min"), "min is above max");
+                    }
+                }
+                _ => f.error(
+                    format!("{at}.storeWrite.op"),
+                    "must be put, patch, delete, inc or dec",
+                ),
+            }
+        }
+    }
+}
+
+/// Declarations the kernel accepts but no host enforces yet. A host refuses
+/// a machine that uses them at admission instead of running it with a
+/// capability or context promise it would silently not keep.
+///
+/// - `capabilities.dbProfiles`: pg_cedar disclosure profiles are not bound
+///   to turn assertions; disclosure is set per attachment (`fields`).
+pub fn host_gaps(def: &MachineDef) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let profiles = |caps: &Option<daimyo_types::machine::Capabilities>| {
+        caps.as_ref().is_some_and(|c| c.db_profiles.is_some())
+    };
+    if profiles(&def.capabilities) {
+        gaps.push(
+            "capabilities.dbProfiles: not enforced by this host; narrow store disclosure with \
+             attachment fields instead"
+                .to_owned(),
+        );
+    }
+    for (name, state) in &def.states {
+        if profiles(&state.capabilities) {
+            gaps.push(format!(
+                "states.{name}.capabilities.dbProfiles: not enforced by this host"
+            ));
+        }
+    }
+    gaps
+}
+
+/// The errors only, joined for a problem detail.
+pub fn errors(issues: &[Issue]) -> Vec<String> {
+    issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .map(|i| format!("{}: {}", i.path, i.message))
+        .collect()
+}

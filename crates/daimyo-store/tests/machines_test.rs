@@ -1,0 +1,560 @@
+//! Machine inbox and timer concurrency on a real Postgres: the regression
+//! tests for the counterexamples the `daimyo-models` `inbox` model found.
+//!
+//! Needs `DAIMYO_TEST_DATABASE_URL` (see `audit_ledger.rs`).
+
+use std::time::Duration;
+
+use chrono::Utc;
+use serde_json::json;
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+
+use daimyo_store::machines::{self, NewInstance, NewItem};
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL is not set")
+}
+
+async fn fresh() -> (daimyo_store::TestDatabase, String) {
+    let db = daimyo_store::TestDatabase::create(&base_url())
+        .await
+        .expect("create test database");
+    let url = db.url.clone();
+    (db, url)
+}
+
+async fn instance(conn: &mut PgConnection, id: &str) {
+    assert!(
+        machines::insert(
+            conn,
+            &NewInstance {
+                id: id.to_owned(),
+                org_id: "acme".into(),
+                project: "default".into(),
+                host_kind: "session".into(),
+                host_id: format!("s-{id}"),
+                def: json!({}),
+                def_hash: "h".into(),
+                revision: None,
+                snapshot: json!({"state": "a"}),
+                state: "a".into(),
+                ceiling: json!({}),
+                principal: json!({}),
+            },
+        )
+        .await
+        .unwrap()
+    );
+}
+
+fn message(key: &str) -> NewItem {
+    NewItem {
+        id: ulid::Ulid::generate().to_string(),
+        kind: "message".into(),
+        name: None,
+        payload: json!({"text": "hi"}),
+        author_kind: "user".into(),
+        trust: "private".into(),
+        sender: None,
+        hop: 0,
+        dedupe_key: Some(key.to_owned()),
+    }
+}
+
+/// Model counterexample ("a duplicate delivery gets a receipt"): the dedupe
+/// probe ran before the instance lock, so a second delivery of one key
+/// waiting behind the first missed it and failed on the unique constraint.
+#[tokio::test]
+async fn a_concurrent_duplicate_delivery_returns_the_first_receipt() {
+    let (_db, url) = fresh().await;
+    let mut setup = PgConnection::connect(&url).await.unwrap();
+    instance(&mut setup, "m1").await;
+
+    let mut first = PgConnection::connect(&url).await.unwrap();
+    let mut tx = first.begin().await.unwrap();
+    let receipt = machines::deliver(&mut tx, "m1", "acme", &message("k"))
+        .await
+        .unwrap();
+
+    // The second delivery starts while the first holds the instance.
+    let second_url = url.clone();
+    let second = tokio::spawn(async move {
+        let mut conn = PgConnection::connect(&second_url).await.unwrap();
+        let mut tx = conn.begin().await.unwrap();
+        let r = machines::deliver(&mut tx, "m1", "acme", &message("k")).await;
+        tx.commit().await.unwrap();
+        r
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !second.is_finished(),
+        "the second delivery waits for the instance"
+    );
+    tx.commit().await.unwrap();
+
+    let again = second
+        .await
+        .unwrap()
+        .expect("a receipt, not a unique violation");
+    assert!(again.duplicate);
+    assert_eq!(again.id, receipt.id);
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM machine_inbox WHERE instance_id = 'm1'")
+            .fetch_one(&mut setup)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// Model counterexample ("no lock cycle"): the timer sweep took a due timer
+/// while a pump held its instance, then waited for the instance while the
+/// pump waited to rewrite the timer. The sweep now skips such a timer.
+#[tokio::test]
+async fn the_timer_sweep_skips_a_timer_whose_instance_a_pump_holds() {
+    let (_db, url) = fresh().await;
+    let mut setup = PgConnection::connect(&url).await.unwrap();
+    instance(&mut setup, "m1").await;
+    sqlx::query(
+        "INSERT INTO machine_timers (instance_id, name, org_id, kind, due_at, payload) \
+         VALUES ('m1', 'timeout', 'acme', 'timeout', now() - interval '1 minute', '{}')",
+    )
+    .execute(&mut setup)
+    .await
+    .unwrap();
+
+    // A pump holds the instance row.
+    let mut pump = PgConnection::connect(&url).await.unwrap();
+    let mut pump_tx = pump.begin().await.unwrap();
+    machines::lock(&mut pump_tx, "m1")
+        .await
+        .unwrap()
+        .expect("instance");
+
+    let mut sweep = PgConnection::connect(&url).await.unwrap();
+    let mut sweep_tx = sweep.begin().await.unwrap();
+    let due = tokio::time::timeout(
+        Duration::from_secs(5),
+        machines::take_due_timers(&mut sweep_tx, Utc::now(), 64),
+    )
+    .await
+    .expect("the sweep never waits")
+    .unwrap();
+    assert!(
+        due.is_empty(),
+        "a timer whose instance is locked is skipped"
+    );
+
+    // The sweep waits on nothing, so it ends; then the pump rewrites its
+    // timer. (A skipped row's timer lock lasts until the sweep commits: a
+    // wait on a transaction that is not waiting, never a cycle.)
+    sweep_tx.commit().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query("DELETE FROM machine_timers WHERE instance_id = 'm1' AND name = 'timeout'")
+            .execute(&mut *pump_tx),
+    )
+    .await
+    .expect("the pump never waits on the sweep once it ends")
+    .unwrap();
+    pump_tx.rollback().await.unwrap();
+
+    // Once the instance is free, the sweep takes the timer.
+    let mut tx = sweep.begin().await.unwrap();
+    let due = machines::take_due_timers(&mut tx, Utc::now(), 64)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    tx.commit().await.unwrap();
+}
+
+/// `reject_pending` settles only what is pending, once.
+#[tokio::test]
+async fn pending_items_of_a_stopped_instance_are_rejected_once() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    machines::deliver(&mut conn, "m1", "acme", &message("a"))
+        .await
+        .unwrap();
+    machines::deliver(&mut conn, "m1", "acme", &message("b"))
+        .await
+        .unwrap();
+    assert_eq!(
+        machines::reject_pending(&mut conn, "m1", "machine completed")
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        machines::reject_pending(&mut conn, "m1", "machine completed")
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+/// The wait-for graph used SQL `LIKE` for "is a `/`-prefix of", so `_` in a
+/// resource matched any character: a waiter on `svc_a` was reported behind
+/// a holder of `svcXa/1`, a phantom edge and a false deadlock report. The
+/// edges now use the kernel's `conflicts` (INV-LEASE-3, 7).
+#[tokio::test]
+async fn wait_edges_follow_the_kernel_not_like_patterns() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    for m in ["m1", "m2", "m3"] {
+        instance(&mut conn, m).await;
+    }
+    let ask = |id: &str, holder: &str, resource: &str| daimyo_store::leases::Request {
+        id: id.into(),
+        org_id: "acme".into(),
+        scope_kind: "org".into(),
+        scope_id: "acme".into(),
+        resource: resource.into(),
+        mode: "exclusive".into(),
+        capacity: None,
+        holder_instance: holder.into(),
+        holder_name: id.into(),
+        release_on: "run".into(),
+        ttl_secs: None,
+    };
+    let held = |r: daimyo_store::leases::LeaseRow| r.status;
+    assert_eq!(
+        held(
+            daimyo_store::leases::acquire(&mut conn, &ask("l1", "m1", "svcXa/1"))
+                .await
+                .unwrap()
+        ),
+        "held"
+    );
+    assert_eq!(
+        held(
+            daimyo_store::leases::acquire(&mut conn, &ask("l3", "m3", "svc_a"))
+                .await
+                .unwrap()
+        ),
+        "held"
+    );
+    assert_eq!(
+        held(
+            daimyo_store::leases::acquire(&mut conn, &ask("l2", "m2", "svc_a"))
+                .await
+                .unwrap()
+        ),
+        "waiting"
+    );
+    let edges = daimyo_store::leases::wait_edges(&mut conn, Some("acme"))
+        .await
+        .unwrap();
+    assert_eq!(edges, [("m2".into(), "m3".into(), "svc_a".into())]);
+}
+
+fn settle_commit(
+    version: i64,
+    item: &str,
+    outbox: Vec<(i32, serde_json::Value)>,
+) -> machines::Commit {
+    machines::Commit {
+        expected_version: version,
+        snapshot: json!({"state": "b"}),
+        state: "b".into(),
+        status: "active".into(),
+        from_state: "a".into(),
+        handler: Some(0),
+        settled: vec![machines::Settle {
+            id: item.to_owned(),
+            status: "consumed".into(),
+            reason: None,
+        }],
+        effects: json!([]),
+        outbox,
+        timers: vec![],
+        data: json!({}),
+        trace: json!([]),
+        trace_dropped: 0,
+        needs_pump: false,
+    }
+}
+
+/// Applies an outboxed `deliver` as the engine does: its dedupe key keeps
+/// a repeat from delivering twice.
+async fn apply(
+    conn: &mut PgConnection,
+    e: &machines::EffectRow,
+) -> daimyo_store::Result<machines::Receipt> {
+    let mut item = message(e.effect["dedupe"].as_str().unwrap());
+    item.kind = "signal".into();
+    let target = e.effect["instance"].as_str().unwrap();
+    Ok(machines::deliver(conn, target, "acme", &item)
+        .await
+        .unwrap())
+}
+
+async fn count(conn: &mut PgConnection, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(conn).await.unwrap()
+}
+
+/// INV-INBOX-1 under real concurrency: two pumps decide on the same read of
+/// an instance; exactly one commit wins the version compare-and-swap, so
+/// the item is settled, journaled and its effects outboxed once.
+#[tokio::test]
+async fn two_pumps_deciding_on_one_version_commit_once() {
+    let (_db, url) = fresh().await;
+    let mut setup = PgConnection::connect(&url).await.unwrap();
+    instance(&mut setup, "m1").await;
+    let item = machines::deliver(&mut setup, "m1", "acme", &message("k"))
+        .await
+        .unwrap()
+        .id;
+    let read = machines::get(&mut setup, "m1").await.unwrap().unwrap();
+
+    let effect = json!({"effect": "emit", "name": "once"});
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let (url, read, item, effect) = (url.clone(), read.clone(), item.clone(), effect.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            let c = settle_commit(read.version, &item, vec![(0, effect)]);
+            let won = machines::commit(&mut tx, &read, &c).await;
+            tx.commit().await.unwrap();
+            won.is_ok()
+        }));
+    }
+    let mut wins = 0;
+    for t in tasks {
+        wins += usize::from(t.await.unwrap());
+    }
+    assert_eq!(wins, 1, "one commit wins the compare-and-swap");
+    assert_eq!(
+        count(
+            &mut setup,
+            "SELECT count(*) FROM machine_journal WHERE instance_id = 'm1'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut setup,
+            "SELECT count(*) FROM machine_effects WHERE instance_id = 'm1'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &mut setup,
+            "SELECT count(*) FROM machine_inbox WHERE instance_id = 'm1' AND status = 'consumed'"
+        )
+        .await,
+        1
+    );
+}
+
+/// INV-INBOX-6, fault injected: the engine dies after a decision commits
+/// and again in the middle of dispatching its effect. The effect is still
+/// pending, the next dispatch applies it, and applying it once more (an
+/// at-least-once retry) delivers nothing new.
+#[tokio::test]
+async fn an_outboxed_delivery_survives_crashes_and_applies_once() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    instance(&mut conn, "m2").await;
+    let item = machines::deliver(&mut conn, "m1", "acme", &message("k"))
+        .await
+        .unwrap()
+        .id;
+    let read = machines::get(&mut conn, "m1").await.unwrap().unwrap();
+    let effect = json!({"effect": "deliver", "instance": "m2", "dedupe": "machine:m1:1:0"});
+    machines::commit(
+        &mut conn,
+        &read,
+        &settle_commit(read.version, &item, vec![(0, effect)]),
+    )
+    .await
+    .unwrap();
+    // Crash 1: nothing dispatched after the commit.
+
+    // Crash 2: claimed and applied, then the transaction dies.
+    {
+        let mut tx = conn.begin().await.unwrap();
+        let effects = machines::claim_effects(&mut tx, None, 64).await.unwrap();
+        assert_eq!(effects.len(), 1);
+        apply(&mut tx, &effects[0]).await.unwrap();
+        drop(tx);
+    }
+    assert_eq!(
+        count(
+            &mut conn,
+            "SELECT count(*) FROM machine_inbox WHERE instance_id = 'm2'"
+        )
+        .await,
+        0,
+        "the crashed dispatch left nothing behind"
+    );
+
+    // The next dispatch replays it.
+    let mut tx = conn.begin().await.unwrap();
+    let effects = machines::claim_effects(&mut tx, None, 64).await.unwrap();
+    assert_eq!(effects.len(), 1, "the effect is still pending");
+    let receipt = apply(&mut tx, &effects[0]).await.unwrap();
+    assert!(!receipt.duplicate);
+    machines::finish_effect(&mut tx, effects[0].id, Ok(json!({"item": receipt.id})), 3)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // A retry of an effect already applied is idempotent.
+    let again = apply(&mut conn, &effects[0]).await.unwrap();
+    assert!(again.duplicate);
+    assert_eq!(again.id, receipt.id);
+    assert_eq!(
+        count(
+            &mut conn,
+            "SELECT count(*) FROM machine_inbox WHERE instance_id = 'm2'"
+        )
+        .await,
+        1
+    );
+    let mut tx = conn.begin().await.unwrap();
+    assert!(
+        machines::claim_effects(&mut tx, None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// INV-INBOX-6: an effect failing at every attempt is settled `failed` at
+/// the cap, never retried forever.
+#[tokio::test]
+async fn a_failing_effect_is_settled_failed_at_the_attempt_cap() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    let item = machines::deliver(&mut conn, "m1", "acme", &message("k"))
+        .await
+        .unwrap()
+        .id;
+    let read = machines::get(&mut conn, "m1").await.unwrap().unwrap();
+    machines::commit(
+        &mut conn,
+        &read,
+        &settle_commit(read.version, &item, vec![(0, json!({"effect": "emit"}))]),
+    )
+    .await
+    .unwrap();
+    for attempt in 1..=3 {
+        let mut tx = conn.begin().await.unwrap();
+        let effects = machines::claim_effects(&mut tx, None, 64).await.unwrap();
+        assert_eq!(effects.len(), 1, "attempt {attempt} still finds it");
+        machines::finish_effect(&mut tx, effects[0].id, Err("down".into()), 3)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut tx = conn.begin().await.unwrap();
+    assert!(
+        machines::claim_effects(&mut tx, None, 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(tx);
+    let left = machines::unapplied_effects(&mut conn, "m1").await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].2, "failed");
+    assert_eq!(left[0].3.as_deref(), Some("down"));
+}
+
+/// INV-LEASE-5 under real concurrency: a fenced write and a release race
+/// on one lease. Write first: the release waits for the write to commit.
+/// Release first: the write waits, re-reads the row and is refused.
+#[tokio::test]
+async fn a_fenced_write_and_a_release_race_without_a_zombie_write() {
+    use daimyo_store::leases;
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    let ask = |id: &str| leases::Request {
+        id: id.into(),
+        org_id: "acme".into(),
+        scope_kind: "org".into(),
+        scope_id: "acme".into(),
+        resource: "repo/main".into(),
+        mode: "exclusive".into(),
+        capacity: None,
+        holder_instance: "m1".into(),
+        holder_name: id.into(),
+        release_on: "run".into(),
+        ttl_secs: None,
+    };
+
+    // The write holds the fence: the release waits for it.
+    let token = leases::acquire(&mut conn, &ask("l1"))
+        .await
+        .unwrap()
+        .fencing_token
+        .unwrap();
+    let mut writer = PgConnection::connect(&url).await.unwrap();
+    let mut write = writer.begin().await.unwrap();
+    assert!(
+        leases::lock_fence(&mut write, "acme", "repo/main", token)
+            .await
+            .unwrap()
+    );
+    let releasing = {
+        let url = url.clone();
+        tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            leases::release(&mut conn, "m1", Some("l1"), None)
+                .await
+                .unwrap()
+                .len()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!releasing.is_finished(), "the release waits for the write");
+    write.commit().await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), releasing)
+            .await
+            .expect("then releases")
+            .unwrap(),
+        1
+    );
+
+    // The release goes first: the write behind it is refused.
+    let token = leases::acquire(&mut conn, &ask("l2"))
+        .await
+        .unwrap()
+        .fencing_token
+        .unwrap();
+    let mut releaser = PgConnection::connect(&url).await.unwrap();
+    let mut release = releaser.begin().await.unwrap();
+    leases::release(&mut release, "m1", Some("l2"), None)
+        .await
+        .unwrap();
+    let writing = {
+        let url = url.clone();
+        tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            leases::lock_fence(&mut tx, "acme", "repo/main", token)
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!writing.is_finished(), "the write waits for the release");
+    release.commit().await.unwrap();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(5), writing)
+            .await
+            .expect("then decides")
+            .unwrap(),
+        "a write behind a release is refused"
+    );
+}

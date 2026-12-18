@@ -17,8 +17,10 @@
 // session signature for no runtime gain, as it would in admission.
 #![allow(clippy::result_large_err)]
 
+pub mod context;
 pub mod fork;
 pub mod import;
+mod machine;
 pub mod rewind;
 pub mod workspace;
 pub mod workspace_compaction;
@@ -970,8 +972,32 @@ impl Sessions {
         // lock on its own connection, and `append_in` holds that lock here
         // until commit, so the other order would wait on itself.
         let row = load_row(&mut tx, &id).await?;
-        let turn = self
-            .first_turn(
+        let turn = if let Some(def) = sessions_spec.machine.as_ref() {
+            // A machine session (roadmap #2): the first message is the
+            // machine's input and its first inbox item; the machine decides
+            // whether and how it becomes a turn.
+            if first.is_some() {
+                authorize_session(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
+            }
+            let effective = narrowed_grants
+                .as_deref()
+                .unwrap_or(compiled.grants.as_slice());
+            crate::machine_host::attach(
+                &self.deps,
+                &mut tx,
+                principal,
+                &row,
+                def,
+                crate::machine_host::ceiling(
+                    compiled.operations.iter().map(|op| op.name.to_string()),
+                    effective.iter().map(|g| g.name.clone()),
+                ),
+                first,
+                &req.idempotency_key,
+            )
+            .await?
+        } else {
+            self.first_turn(
                 &mut tx,
                 principal,
                 &row,
@@ -982,7 +1008,8 @@ impl Sessions {
                 req.trigger,
                 req.outcome.clone(),
             )
-            .await?;
+            .await?
+        };
         audit::append_in(
             &mut tx,
             &AuditRecord {
@@ -1403,6 +1430,27 @@ impl Sessions {
             tx.commit().await.map_err(unavailable)?;
             supervise::release_closed(&self.deps, id.clone(), ended);
             return Err(closed(id));
+        }
+        if let Some(instance) = crate::machine_host::instance_of(&mut tx, &row.id).await?
+            && instance.status == "active"
+        {
+            // A machine session takes every message through its inbox (#5):
+            // the machine's state decides whether it runs, steers, waits or
+            // is rejected. A message it holds is durable once this commits.
+            let receipt = crate::machine_host::deliver_message(
+                &mut tx,
+                &instance,
+                principal,
+                &msg.input,
+                Some(&msg.idempotency_key),
+            )
+            .await?;
+            let pumped = crate::machine_host::pump(&self.deps, &mut tx, &instance.id).await?;
+            tx.commit().await.map_err(unavailable)?;
+            return match pumped.turns.into_iter().next() {
+                Some(turn) => Ok(turn),
+                None => Err(crate::machine_host::held(id, &receipt)),
+            };
         }
         let steer_allowed = msg.model.is_none()
             && msg.reasoning_effort.is_none()
@@ -2226,7 +2274,7 @@ struct SteerAdmission {
     parent_task: Option<TaskId>,
 }
 
-async fn admit_steer(
+pub(crate) async fn admit_steer(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     principal: &Principal,
@@ -2422,7 +2470,7 @@ async fn queue_turn(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0, None,
-        None, None, None, None,
+        None, None, None, None, None, None,
     )
     .await
 }
@@ -2463,6 +2511,8 @@ async fn queue_turn_with_overrides(
         grant_scope,
         accounting,
         assignment,
+        None,
+        None,
     )
     .await
 }
@@ -2483,13 +2533,23 @@ pub(crate) async fn queue_turn_with_hop(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
-        swarm_hop, None, None, None, None, None,
+        swarm_hop, None, None, None, None, None, None, None,
     )
     .await
 }
 
+/// What a session machine adds to a turn it queues (#7, D7).
+pub(crate) struct MachineTurn<'a> {
+    /// The state's effective capabilities.
+    pub caps: &'a daimyo_types::machine::Capabilities,
+    /// Lease-bound grants whose binding lease is not held.
+    pub withheld: Vec<String>,
+    /// The context the turn starts from (D9); `carry` changes nothing.
+    pub context: daimyo_types::machine::ContextPolicy,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn queue_turn_inner(
+pub(crate) async fn queue_turn_inner(
     deps: &EngineDeps,
     conn: &mut PgConnection,
     principal: &Principal,
@@ -2507,11 +2567,18 @@ async fn queue_turn_inner(
     grant_scope: Option<&[daimyo_types::crd::GrantSpec]>,
     accounting: Option<&daimyo_types::budget::AccountingBinding>,
     assignment: Option<&str>,
+    operation_override: Option<&OperationName>,
+    machine: Option<&MachineTurn<'_>>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
     let agent = parse::<AgentName>("agent", &row.agent)?;
-    let operation = parse::<OperationName>("operation", &row.turn_operation)?;
+    // A multi-operation session (#3) may run another declared operation of
+    // its pinned revision for one turn; `require_operation` below checks it.
+    let operation = match operation_override {
+        Some(operation) => operation.clone(),
+        None => parse::<OperationName>("operation", &row.turn_operation)?,
+    };
     let session = row.session_id().map_err(row_unreadable)?;
 
     if let Some(acct) = accounting {
@@ -2610,6 +2677,26 @@ async fn queue_turn_inner(
             Some(narrowed)
         }
         None => session_grant_state.and_then(|s| s.effective_grants),
+    };
+    // A machine state's capabilities (#7) keep only the grants and MCP tools
+    // it names: the turn is admitted with exactly that set, never wider.
+    // Lease-bound grants (D7) the machine does not hold a binding lease for
+    // are withheld from the turn.
+    let turn_effective_grants = match machine {
+        Some(m) if m.caps.grants.is_some() || m.caps.tools.is_some() || !m.withheld.is_empty() => {
+            let base = turn_effective_grants
+                .as_deref()
+                .unwrap_or(compiled.grants.as_slice());
+            let mut kept =
+                daimyo_machine::caps::apply_to_grants(m.caps, base).map_err(|detail| {
+                    Problem::new(ProblemKind::PolicyDenied)
+                        .with_detail(detail)
+                        .with_extra("code", json!("capabilities_denied"))
+                })?;
+            kept.retain(|g| !m.withheld.contains(&g.name));
+            Some(kept)
+        }
+        _ => turn_effective_grants,
     };
     let turn_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
         turn_effective_grants
@@ -2785,6 +2872,18 @@ async fn queue_turn_inner(
     tasks::set_runtime(conn, &task, runtime_class(&compiled))
         .await
         .map_err(unavailable)?;
+    if let Some(policy) = machine.and_then(|m| match m.context {
+        daimyo_types::machine::ContextPolicy::Carry => None,
+        daimyo_types::machine::ContextPolicy::Compact => Some(context::Policy::Compact),
+        daimyo_types::machine::ContextPolicy::Isolated => Some(context::Policy::Isolated),
+    }) {
+        sqlx::query("UPDATE tasks SET context_policy = $2 WHERE id = $1")
+            .bind(task.as_str())
+            .bind(policy.as_str())
+            .execute(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+    }
     daimyo_store::grant_state::set_task_grants(
         conn,
         &task,
@@ -3189,6 +3288,7 @@ pub(crate) async fn close_in(
         .await
         .map_err(unavailable)?;
     jobs::suppress_wakes(conn, id).await.map_err(unavailable)?;
+    crate::machine_host::close_host(conn, crate::machine_host::HOST, id.as_str()).await?;
     timers::cancel_all_session_alarms(conn, id.as_str())
         .await
         .map_err(unavailable)?;
@@ -3350,7 +3450,7 @@ pub(crate) async fn load_revision(
     })
 }
 
-async fn load_row(
+pub(crate) async fn load_row(
     conn: &mut PgConnection,
     id: &SessionId,
 ) -> Result<sessions::SessionRow, Problem> {
@@ -3440,7 +3540,7 @@ pub(crate) async fn authorize_session_row(
     authorize_session(deps, principal, action, row, caller).await
 }
 
-async fn authorize_session(
+pub(crate) async fn authorize_session(
     deps: &EngineDeps,
     principal: &Principal,
     action: Action,
@@ -3556,7 +3656,7 @@ fn not_found(id: &SessionId) -> Problem {
     Problem::new(ProblemKind::NotFound).with_detail(format!("session {id} not found"))
 }
 
-fn closed(id: &SessionId) -> Problem {
+pub(crate) fn closed(id: &SessionId) -> Problem {
     Problem::new(ProblemKind::Conflict).with_detail(format!("session {id} is closed"))
 }
 
@@ -3686,7 +3786,7 @@ pub(crate) async fn fence_session_grants_for(
     }
 }
 
-fn unavailable(err: impl std::fmt::Display) -> Problem {
+pub(crate) fn unavailable(err: impl std::fmt::Display) -> Problem {
     warn!(error = %err, "store error during session admission");
     Problem::new(ProblemKind::Unavailable).with_detail("the request could not be completed")
 }

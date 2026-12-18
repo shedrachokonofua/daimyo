@@ -332,6 +332,7 @@ impl BudgetHarness {
                     max_lifetime: None,
                     background_jobs: false,
                     budget_usd: None,
+                    machine: None,
                 }),
                 memory: Vec::new(),
                 mounts: Vec::new(),

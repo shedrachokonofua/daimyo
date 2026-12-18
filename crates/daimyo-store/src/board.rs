@@ -28,6 +28,17 @@ pub async fn wake(c: &mut PgConnection, id: &str) -> Result<()> {
         return Ok(());
     };
     let Some(sid) = r.try_get::<Option<String>, _>("sid")? else {
+        // A workflow member's items are dispatched as runs (#12).
+        if crate::board_members::is_member(
+            c,
+            &r.try_get::<String, _>("swarm_id")?,
+            &r.try_get::<String, _>("assignee")?,
+        )
+        .await?
+        {
+            log_wake::notify_work(c, "workflows").await?;
+            return Ok(());
+        }
         return fail(c, id, "member_unavailable").await;
     };
     let sid: SessionId = parse_id("session", sid)?;
@@ -108,7 +119,7 @@ pub async fn close(c: &mut PgConnection, run: &str) -> Result<()> {
 /// Retry only recoverable stops, with one attempt consumed per settlement.
 async fn settle(c: &mut PgConnection, ids: Vec<String>, reason: &str) -> Result<()> {
     for id in ids {
-        let retry = matches!(reason, "lease_expired" | "abandoned" | "max_turns");
+        let retry = daimyo_kernel::board::retryable(reason);
         if retry && sqlx::query("UPDATE board_items SET status='open',attempts=attempts+1,lease_expires_at=NULL,version=version+1 WHERE id=$1 AND attempts+1<max_attempts AND completion IS NULL")
  .bind(&id).execute(&mut *c).await?.rows_affected()>0{
  wake(c,&id).await?;
@@ -133,7 +144,7 @@ pub async fn end_turn(c: &mut PgConnection, task: &str, reason: &str) -> Result<
 pub async fn sweep(c: &mut PgConnection) -> Result<()> {
     // A turn may have stopped just before registration or missed its end hook.
     sqlx::query("UPDATE board_items b SET status='canceled',steer_pending=false,version=version+1,updated_at=now()
-                 WHERE b.status='cancel_requested' AND NOT EXISTS (
+                 WHERE b.status='cancel_requested' AND b.member_run_id IS NULL AND NOT EXISTS (
                      SELECT FROM tasks t WHERE t.id=b.cancel_task_id AND t.state IN ('running','canceling')
                      AND t.superseded_at IS NULL)")
         .execute(&mut *c).await?;
@@ -142,7 +153,8 @@ pub async fn sweep(c: &mut PgConnection) -> Result<()> {
          WHERE j.result->>'itemId'=b.id AND d.state='refused' AND d.created_at>=b.updated_at)").execute(&mut *c).await?;
     sqlx::query("UPDATE board_items b SET status='failed',version=version+1,failure=jsonb_build_object('reason','member_unavailable')
        WHERE b.owner_run_id IS NOT NULL AND b.assignee IS NOT NULL AND b.status IN ('open','in_progress') AND NOT EXISTS (SELECT FROM sessions s
-         WHERE s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed')").execute(&mut *c).await?;
+         WHERE s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed')
+         AND NOT EXISTS (SELECT FROM swarm_workflow_members m WHERE m.swarm_id=b.swarm_id AND m.alias=b.assignee)").execute(&mut *c).await?;
 
     sqlx::query("UPDATE board_items b SET lease_expires_at=now()+interval '15 minutes' FROM sessions s WHERE b.swarm_id=s.swarm_id AND b.assignee=s.swarm_alias AND b.status='in_progress' AND b.lease_expires_at<now()+interval '1 minute' AND (EXISTS(SELECT FROM tasks t WHERE t.session_id=s.id AND t.state='running') OR EXISTS(SELECT FROM approvals a WHERE a.session_id=s.id AND a.state='open'))").execute(&mut *c).await?;
     let expired=sqlx::query_scalar::<_,String>("SELECT id FROM board_items WHERE status='in_progress' AND lease_expires_at<=now() LIMIT 100 FOR UPDATE SKIP LOCKED").fetch_all(&mut *c).await?;

@@ -1120,15 +1120,13 @@ fn machine_status(
         }
         other => return Ok(StepStatus::Descend(other)),
     };
-    for t in edges {
-        if let Some(expr) = &t.when
-            && !Expr::compile(expr)
-                .map_err(|e| e.to_string())?
-                .eval_bool(&child, "transition.when")
-                .map_err(|e| e.to_string())?
-        {
-            continue;
-        }
+    // The edge and budget rule is the shared machine kernel's (#1).
+    if let Some(i) = daimyo_machine::edges::first_passing(
+        edges.iter().map(|t| t.when.as_deref()),
+        &child,
+        "transition.when",
+    )? {
+        let t = &edges[i];
         let input = t
             .with
             .as_ref()
@@ -1137,15 +1135,14 @@ fn machine_status(
             .unwrap_or_else(|| v["state"]["input"].clone());
         let target_state = m.states.get(&t.to).ok_or("unknown transition target")?;
         let terminal = target_state.r#return.is_some() || target_state.r#continue.is_some();
-        let (target, next) = if !terminal && n >= u64::from(m.max_transitions) {
-            let limit = m.on_limit.as_ref().ok_or("max_transitions")?;
-            if limit == name {
-                return Err("max_transitions".into());
-            }
-            (limit, Some(&t.to))
-        } else {
-            (&t.to, None)
-        };
+        let (target, next) = daimyo_machine::edges::budgeted(
+            name,
+            &t.to,
+            terminal,
+            n,
+            m.max_transitions,
+            m.on_limit.as_deref(),
+        )?;
         let visit = json!({"state":{"name":target,"input":input,"visit":n+1},"machine":{"maxTransitions":m.max_transitions,"transitions":n+1,"nextState":next}});
         return Ok(StepStatus::Descend(Walk::Blocked(Directive::Start {
             steps: vec![ReadyStep {

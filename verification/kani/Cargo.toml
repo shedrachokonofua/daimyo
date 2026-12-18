@@ -1,0 +1,17 @@
+# Kani bounded proofs of daimyo-kernel (roadmap V5; docs/invariants.md
+# layer V). Its own workspace, outside the production one: normal builds
+# and the pinned Rust 1.97 toolchain never see it. Run with
+# `cargo kani` here (verification/README.md).
+[package]
+name = "daimyo-kernel-kani"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+daimyo-kernel = { path = "../../crates/daimyo-kernel" }
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

@@ -121,6 +121,10 @@ unless {
 // task-owned sandbox records the task id as its owner (the `sandboxes.owner`
 // column, which task cleanup also keys on), and the task id is the Task
 // principal's `name`; any other owner is a principal `sub`, never a bare id.
+//
+// A sandbox attached to a swarm (roadmap #17) is also usable, never
+// deletable, by that swarm's members the attachment names (`*` for all):
+// the principal's swarm membership is signed (SPEC-0005).
 @id("baseline-task-sandbox-owner")
 forbid (
   principal is Task,
@@ -128,7 +132,29 @@ forbid (
   resource is Sandbox
 )
 unless {
-  resource has owner && principal has name && resource.owner == principal.name
+  (resource has owner && principal has name && resource.owner == principal.name) ||
+  (action == Action::"sandbox::use" &&
+   resource has swarm && resource has swarm_members &&
+   principal has swarm && principal has swarm_alias &&
+   resource.swarm == principal.swarm &&
+   (resource.swarm_members.contains("*") ||
+    resource.swarm_members.contains(principal.swarm_alias)))
+};
+
+// The attachment is the grant: a swarm member may use a sandbox its swarm's
+// manager attached for it (roadmap #17), with no org permit of its own.
+@id("baseline-swarm-sandbox-use")
+permit (
+  principal is Task,
+  action == Action::"sandbox::use",
+  resource is Sandbox
+)
+when {
+  resource has swarm && resource has swarm_members &&
+  principal has swarm && principal has swarm_alias &&
+  resource.swarm == principal.swarm &&
+  (resource.swarm_members.contains("*") ||
+   resource.swarm_members.contains(principal.swarm_alias))
 };
 
 // Rule 2: a Task principal may write artifacts only for itself.
@@ -669,3 +695,56 @@ permit (
 when {
   principal has swarm && principal.swarm == resource.name
 };
+
+// Data stores (P1b, #22-#24): a user or service of the org creates stores
+// and reads and writes them; rule 1 confines them to their own org, and a
+// `DataStore` is a child of its `Project`, so a `Policy` narrows these to one
+// project. A task reaches only stores attached to it: it reads every one and
+// writes only those attached for write. The attachment is the grant; a
+// spawned task inherits none. External tasks are refused by rule 0.
+@id("baseline-data-store-user")
+permit (
+  principal is User,
+  action in [Action::"store::create", Action::"store::delete", Action::"store::attach",
+    Action::"state::read", Action::"state::list", Action::"state::create", Action::"state::update",
+    Action::"state::delete", Action::"state::history", Action::"state::restore", Action::"state::delegate",
+    Action::"doc::read", Action::"doc::write", Action::"doc::fork", Action::"doc::merge"],
+  resource
+);
+
+@id("baseline-data-store-service")
+permit (
+  principal is Service,
+  action in [Action::"store::create", Action::"store::delete", Action::"store::attach",
+    Action::"state::read", Action::"state::list", Action::"state::create", Action::"state::update",
+    Action::"state::delete", Action::"state::history", Action::"state::restore", Action::"state::delegate",
+    Action::"doc::read", Action::"doc::write", Action::"doc::fork", Action::"doc::merge"],
+  resource
+);
+
+@id("baseline-data-store-task-read")
+permit (
+  principal is Task,
+  action in [Action::"state::read", Action::"state::list", Action::"state::history", Action::"doc::read"],
+  resource is DataStore
+)
+when { context.stores.contains(resource.name) };
+
+@id("baseline-data-store-task-write")
+permit (
+  principal is Task,
+  action in [Action::"state::create", Action::"state::update", Action::"state::delete",
+    Action::"state::restore", Action::"doc::write", Action::"doc::fork", Action::"doc::merge"],
+  resource is DataStore
+)
+when { context.stores_write.contains(resource.name) };
+
+// A task passes on only stores it holds for write (non-inheritance: nothing
+// passes unless explicitly attached at the child's creation).
+@id("baseline-data-store-task-delegate")
+permit (
+  principal is Task,
+  action in [Action::"state::delegate", Action::"store::attach"],
+  resource is DataStore
+)
+when { context.stores_write.contains(resource.name) };

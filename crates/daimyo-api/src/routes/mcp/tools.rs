@@ -37,6 +37,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "session_warm",
     "session_rewind",
     "session_fork",
+    "session_machine",
+    "session_inbox",
     "swarm_create",
     "swarm_get",
     "swarm_post",
@@ -45,6 +47,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "swarm_close",
     "workflow_start",
     "workflow_run_get",
+    "workflow_run_explain",
     "workflow_run_script",
     "workflow_save",
     "approvals_list",
@@ -75,6 +78,13 @@ pub const TOOL_NAMES: &[&str] = &[
     "recall_list",
     "recall_read",
     "recall_query",
+    "data_stores_list",
+    "state_read",
+    "state_write",
+    "state_history",
+    "state_query",
+    "doc_get",
+    "doc_patch",
 ];
 
 /// Longest `task_events_tail`/`session_events_tail`/`session_send(wait)` wait (§14.3).
@@ -267,6 +277,8 @@ fn handler_for(name: &str) -> Handler {
         "session_warm" => wrap_complete(|ctx| Box::pin(session_warm(ctx))),
         "session_rewind" => wrap_complete(|ctx| Box::pin(session_rewind(ctx))),
         "session_fork" => wrap_complete(|ctx| Box::pin(session_fork(ctx))),
+        "session_machine" => wrap_complete(|ctx| Box::pin(session_machine(ctx))),
+        "session_inbox" => wrap_complete(|ctx| Box::pin(session_inbox(ctx))),
         "swarm_create" => wrap_complete(|ctx| Box::pin(swarm_create(ctx))),
         "swarm_get" => wrap_complete(|ctx| Box::pin(swarm_get(ctx))),
         "swarm_post" => wrap_complete(|ctx| Box::pin(swarm_post(ctx))),
@@ -277,6 +289,7 @@ fn handler_for(name: &str) -> Handler {
             Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| Box::pin(workflow_start(ctx)) as _)
         }
         "workflow_run_get" => wrap_complete(|ctx| Box::pin(workflow_run_get(ctx))),
+        "workflow_run_explain" => wrap_complete(|ctx| Box::pin(workflow_run_explain(ctx))),
         "workflow_run_script" => Arc::new(|ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
             Box::pin(workflow_run_script(ctx)) as _
         }),
@@ -311,6 +324,13 @@ fn handler_for(name: &str) -> Handler {
         "recall_read" => wrap_complete(|ctx| Box::pin(recall_read(ctx))),
         "recall_query" => wrap_complete(|ctx| Box::pin(recall_query(ctx))),
         "sandbox_delete" => wrap_complete(|ctx| Box::pin(sandbox_delete(ctx))),
+        "data_stores_list" => wrap_complete(|ctx| Box::pin(data_stores_list(ctx))),
+        "state_read" => wrap_complete(|ctx| Box::pin(state_read(ctx))),
+        "state_write" => wrap_complete(|ctx| Box::pin(state_write(ctx))),
+        "state_history" => wrap_complete(|ctx| Box::pin(state_history(ctx))),
+        "state_query" => wrap_complete(|ctx| Box::pin(state_query(ctx))),
+        "doc_get" => wrap_complete(|ctx| Box::pin(doc_get(ctx))),
+        "doc_patch" => wrap_complete(|ctx| Box::pin(doc_patch(ctx))),
         other => {
             let name = other.to_owned();
             Arc::new(move |_ctx: &mut ToolCallContext<'_, DaimyoMcp>| {
@@ -803,6 +823,33 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "required": ["sessionId", "toTurn"],
             }),
         ),
+        "session_machine" => (
+            "Reads a session machine: its state, typed data, what the state accepts, pending and recent inbox items with provenance and settlement, the latest journal decisions with traces, timers and unapplied effects. With probeKind (message or signal), it instead dry-runs the machine on its pending inbox plus that probe and says whether it would wake it and what it would do; nothing is written.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "probeKind": { "type": "string", "enum": ["message", "signal"] },
+                    "name": { "type": "string", "description": "probeKind=signal: the signal name" },
+                    "input": { "description": "the probe payload" },
+                },
+                "required": ["sessionId"],
+            }),
+        ),
+        "session_inbox" => (
+            "Delivers a message or a named signal into a session machine's durable inbox with your verified provenance, then lets the machine decide: it may start or steer a turn, transition, defer the item or reject it. Returns the inbox item and any turn it started.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "sessionId": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["message", "signal"] },
+                    "name": { "type": "string" },
+                    "input": {},
+                    "idempotencyKey": { "type": "string" },
+                },
+                "required": ["sessionId"],
+            }),
+        ),
         "session_fork" => (
             "Forks a session into a new independent session at a turn, optionally queuing a message as the fork's first turn.",
             json!({
@@ -866,6 +913,22 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                 "type": "object",
                 "properties": { "workflowRunId": { "type": "string" } },
                 "required": ["workflowRunId"],
+            }),
+        ),
+        "workflow_run_explain" => (
+            "Explains whether an event or signal would wake a workflow run's waits, and which check fails if not. A dry run: nothing is delivered or consumed. kind=event needs subject and event (a CloudEvent); kind=signal needs name (input optional) for a signal not yet sent; kind=signalId needs signalId for one already in the inbox.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workflowRunId": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["event", "signal", "signalId"] },
+                    "subject": { "type": "string", "description": "kind=event: the NATS subject the event arrives on" },
+                    "event": { "type": "object", "description": "kind=event: the CloudEvent" },
+                    "name": { "type": "string", "description": "kind=signal: the signal name" },
+                    "input": { "description": "kind=signal: the signal input" },
+                    "signalId": { "type": "string", "description": "kind=signalId: a signal id from its receipt" },
+                },
+                "required": ["workflowRunId", "kind"],
             }),
         ),
         "approvals_list" => (
@@ -1177,6 +1240,126 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "decision": { "type": "string", "enum": ["approve", "deny", "revert"] },
                 },
                 "required": ["dreamId", "decision"],
+            }),
+        ),
+        "data_stores_list" => (
+            "Lists a project's StateStores and DocStores the caller may read (#21-#23).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "org": { "type": "string" },
+                    "project": { "type": "string" },
+                },
+                "required": ["org", "project"],
+            }),
+        ),
+        "state_read" => (
+            "Reads one StateStore record (its disclosed fields only) with its version (#22).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "collection": { "type": "string" },
+                    "id": { "type": "string" },
+                },
+                "required": ["store", "collection", "id"],
+            }),
+        ),
+        "state_write" => (
+            "Writes one StateStore record: put, patch (JSON merge patch), delete, restore, or an atomic bounded inc/dec of a numeric field. A put with expectedVersion 0 creates; a stale expectedVersion is refused (#22).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "collection": { "type": "string" },
+                    "id": { "type": "string" },
+                    "op": { "type": "string", "enum": ["put", "patch", "delete", "restore", "inc", "dec"] },
+                    "data": { "type": "object", "description": "the record (put) or merge patch (patch)" },
+                    "expectedVersion": { "type": "integer", "description": "optimistic-concurrency guard; 0 creates" },
+                    "restoreVersion": { "type": "integer", "description": "restore: the version to bring back" },
+                    "field": { "type": "string", "description": "inc/dec: the dotted counter field" },
+                    "by": { "type": "integer", "description": "inc/dec: the positive amount (default 1)" },
+                    "min": { "type": "integer", "description": "inc/dec: the floor" },
+                    "max": { "type": "integer", "description": "inc/dec: the ceiling" },
+                    "requestId": { "type": "string", "description": "retry identity: a repeat answers from its receipt" },
+                    "ttlSecs": { "type": "integer", "description": "put: expire after this many seconds" },
+                    "reason": { "type": "string" },
+                    "fence": {
+                        "type": "object",
+                        "description": "a held lease's fencing token: the write is refused (fenced) once that lease is no longer held",
+                        "properties": {
+                            "resource": { "type": "string" },
+                            "fencingToken": { "type": "integer" },
+                        },
+                        "required": ["resource", "fencingToken"],
+                    },
+                },
+                "required": ["store", "collection", "id"],
+            }),
+        ),
+        "state_history" => (
+            "Lists one StateStore record's versions, newest first (#22).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "collection": { "type": "string" },
+                    "id": { "type": "string" },
+                },
+                "required": ["store", "collection", "id"],
+            }),
+        ),
+        "state_query" => (
+            "Queries a StateStore through one of its declared projections: typed filters on projected fields, a sort, and keyset pages (#22).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "projection": { "type": "string" },
+                    "filter": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "field": { "type": "string", "description": "a projected field alias" },
+                                "op": { "type": "string", "enum": ["eq", "ne", "gt", "gte", "lt", "lte", "exists"] },
+                                "value": { "description": "the comparand" },
+                            },
+                            "required": ["field"],
+                        },
+                    },
+                    "sort": { "type": "string" },
+                    "desc": { "type": "boolean" },
+                    "limit": { "type": "integer" },
+                    "cursor": { "type": "string" },
+                },
+                "required": ["store", "projection"],
+            }),
+        ),
+        "doc_get" => (
+            "Reads one DocStore document as JSON with its version; pass the version as readVersion to doc_patch (#23).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "doc": { "type": "string" },
+                },
+                "required": ["store", "doc"],
+            }),
+        ),
+        "doc_patch" => (
+            "Applies one change to a DocStore document: ops such as set, merge, delete, insert, push, move, text_insert, text_delete, inc and dec. With readVersion, edits to paths changed since are refused (stale_read) unless onStale is merge (#23).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "store": { "type": "string" },
+                    "doc": { "type": "string" },
+                    "ops": { "type": "array", "items": { "type": "object" } },
+                    "readVersion": { "type": "string" },
+                    "onStale": { "type": "string", "enum": ["error", "merge"] },
+                    "message": { "type": "string" },
+                },
+                "required": ["store", "doc", "ops"],
             }),
         ),
         "recall_search" => (
@@ -2201,6 +2384,75 @@ async fn session_warm(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
     Ok(serde_json::to_value(&warmed.view).unwrap_or(Value::Null))
 }
 
+/// Arguments of `session_machine` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionMachineArgs {
+    session_id: daimyo_types::ids::SessionId,
+    probe_kind: Option<String>,
+    name: Option<String>,
+    input: Option<Value>,
+}
+
+/// `session_machine {sessionId, probeKind?, name?, input?}`.
+async fn session_machine(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SessionMachineArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let Some(kind) = args.probe_kind else {
+        let view = state
+            .sessions()
+            .machine(principal, &args.session_id)
+            .await?;
+        return Ok(serde_json::to_value(&view).unwrap_or(Value::Null));
+    };
+    let probe = daimyo_engine::machine_host::DeliverItem {
+        kind,
+        name: args.name,
+        input: args.input.unwrap_or(Value::Null),
+        idempotency_key: String::new(),
+    };
+    state
+        .sessions()
+        .explain_machine(principal, &args.session_id, Some(&probe))
+        .await
+}
+
+/// Arguments of `session_inbox` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct SessionInboxArgs {
+    session_id: daimyo_types::ids::SessionId,
+    kind: Option<String>,
+    name: Option<String>,
+    input: Option<Value>,
+    idempotency_key: Option<String>,
+}
+
+/// `session_inbox {sessionId, kind?, name?, input?, idempotencyKey?}`.
+async fn session_inbox(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: SessionInboxArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let item = daimyo_engine::machine_host::DeliverItem {
+        kind: args.kind.unwrap_or_else(|| "message".to_owned()),
+        name: args.name,
+        input: args.input.unwrap_or(Value::Null),
+        idempotency_key: args
+            .idempotency_key
+            .unwrap_or_else(|| format!("mcp:{}", ulid::Ulid::generate())),
+    };
+    let delivered = state
+        .sessions()
+        .deliver(principal, &args.session_id, &item)
+        .await?;
+    Ok(json!({
+        "item": delivered.item,
+        "duplicate": delivered.duplicate,
+        "turn": delivered.turn.map(|t| json!({"taskId": t.task.id, "turn": t.turn})),
+    }))
+}
+
 /// Arguments of `session_rewind` (advertised by [`tool_shape`]).
 #[derive(serde::Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -2485,6 +2737,65 @@ async fn workflow_run_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Va
         }
         None => Err(unavailable_tool(
             "workflow_run_get",
+            "the workflow admission APIs are not on this server yet (M4)",
+        )),
+    }
+}
+
+/// Arguments of `workflow_run_explain` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct WorkflowRunExplainArgs {
+    workflow_run_id: String,
+    kind: String,
+    subject: Option<String>,
+    event: Option<serde_json::Map<String, Value>>,
+    name: Option<String>,
+    input: Option<Value>,
+    signal_id: Option<String>,
+}
+
+impl WorkflowRunExplainArgs {
+    fn probe(self) -> Result<daimyo_workflow::ExplainProbe, Problem> {
+        use daimyo_workflow::ExplainProbe;
+        let missing = |field: &str| {
+            Problem::new(ProblemKind::InvalidInput)
+                .with_detail(format!("kind={} needs {field}", self.kind))
+        };
+        Ok(match self.kind.as_str() {
+            "event" => ExplainProbe::Event {
+                subject: self.subject.clone().ok_or_else(|| missing("subject"))?,
+                event: Value::Object(self.event.clone().ok_or_else(|| missing("event"))?),
+            },
+            "signal" => ExplainProbe::Signal {
+                name: self.name.clone().ok_or_else(|| missing("name"))?,
+                input: self.input.clone().unwrap_or(Value::Null),
+            },
+            "signalId" => ExplainProbe::SignalId {
+                id: self.signal_id.clone().ok_or_else(|| missing("signalId"))?,
+            },
+            other => {
+                return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                    "kind must be event, signal or signalId, not {other}"
+                )));
+            }
+        })
+    }
+}
+
+/// `workflow_run_explain {workflow_run_id, kind, ...}`.
+async fn workflow_run_explain(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: WorkflowRunExplainArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    match state.workflow_admission() {
+        Some(admission) => {
+            let id = args.workflow_run_id.clone();
+            let report = admission.explain(principal, &id, args.probe()?).await?;
+            Ok(serde_json::to_value(&report).unwrap_or(Value::Null))
+        }
+        None => Err(unavailable_tool(
+            "workflow_run_explain",
             "the workflow admission APIs are not on this server yet (M4)",
         )),
     }
@@ -2918,6 +3229,8 @@ mod tests {
             "session_warm" => SessionWarmArgs,
             "session_rewind" => SessionRewindArgs,
             "session_fork" => SessionForkArgs,
+            "session_machine" => SessionMachineArgs,
+            "session_inbox" => SessionInboxArgs,
             "swarm_create" => SwarmCreateArgs,
             "swarm_get" => SwarmGetArgs,
             "swarm_post" => SwarmPostArgs,
@@ -2926,6 +3239,7 @@ mod tests {
             "swarm_close" => SwarmCloseArgs,
             "workflow_start" => WorkflowStartArgs,
             "workflow_run_get" => WorkflowRunGetArgs,
+            "workflow_run_explain" => WorkflowRunExplainArgs,
             "workflow_run_script" => WorkflowRunScriptArgs,
             "workflow_save" => WorkflowSaveArgs,
             "approvals_list" => ApprovalsListArgs,
@@ -2956,6 +3270,13 @@ mod tests {
             "recall_list" => RecallListArgs,
             "recall_read" => RecallReadArgs,
             "recall_query" => RecallQueryArgs,
+            "data_stores_list" => DataStoresListArgs,
+            "state_read" => StateRecordArgs,
+            "state_write" => StateWriteArgs,
+            "state_history" => StateRecordArgs,
+            "state_query" => StateQueryArgs,
+            "doc_get" => DocGetArgs,
+            "doc_patch" => DocPatchArgs,
         )
     }
 
@@ -3834,4 +4155,207 @@ fn parse_duration(text: &str) -> Result<chrono::Duration, Problem> {
         .filter(|seconds| *seconds <= 366 * 86_400)
         .ok_or_else(invalid)?;
     Ok(chrono::Duration::seconds(seconds))
+}
+
+/// Arguments of `data_stores_list` (advertised by [`tool_shape`]).
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct DataStoresListArgs {
+    org: OrgName,
+    project: String,
+}
+/// Arguments of `state_read` and `state_history`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct StateRecordArgs {
+    store: String,
+    collection: String,
+    id: String,
+}
+/// Arguments of `state_write`: the record address and the API's write.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct StateWriteArgs {
+    store: String,
+    collection: String,
+    id: String,
+    op: Option<String>,
+    data: Option<serde_json::Map<String, Value>>,
+    expected_version: Option<i64>,
+    restore_version: Option<i64>,
+    field: Option<String>,
+    by: Option<i64>,
+    min: Option<i64>,
+    max: Option<i64>,
+    request_id: Option<String>,
+    ttl_secs: Option<u64>,
+    reason: Option<String>,
+    fence: Option<FenceArg>,
+}
+/// A `state_write` fence.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct FenceArg {
+    resource: String,
+    fencing_token: i64,
+}
+/// Arguments of `state_query`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct StateQueryArgs {
+    store: String,
+    projection: String,
+    filter: Option<Vec<StateQueryFilterArg>>,
+    sort: Option<String>,
+    desc: Option<bool>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+/// One `state_query` filter.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct StateQueryFilterArg {
+    field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    op: Option<String>,
+    #[serde(default)]
+    value: Value,
+}
+/// Arguments of `doc_get`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct DocGetArgs {
+    store: String,
+    doc: String,
+}
+/// Arguments of `doc_patch`.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+struct DocPatchArgs {
+    store: String,
+    doc: String,
+    ops: Vec<serde_json::Map<String, Value>>,
+    read_version: Option<String>,
+    on_stale: Option<String>,
+    message: Option<String>,
+}
+
+fn to_value<T: serde::Serialize>(value: T) -> Result<Value, Problem> {
+    serde_json::to_value(value).map_err(|err| {
+        Problem::new(ProblemKind::Unavailable).with_detail(format!("unserializable answer: {err}"))
+    })
+}
+
+/// `data_stores_list {org, project}`.
+async fn data_stores_list(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: DataStoresListArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let project = ProjectName::new(&args.project)
+        .map_err(|_| Problem::new(ProblemKind::InvalidInput).with_detail("invalid project name"))?;
+    let items = state
+        .data_stores()
+        .list(principal, &args.org, &project)
+        .await?;
+    Ok(json!({ "items": to_value(items)? }))
+}
+
+/// `state_read {store, collection, id}`.
+async fn state_read(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: StateRecordArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    state
+        .data_stores()
+        .read(principal, &args.store, &args.collection, &args.id)
+        .await
+}
+
+/// `state_write {store, collection, id, op?, data?, ...}`.
+async fn state_write(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: StateWriteArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let req = daimyo_engine::stores::StateWrite {
+        op: args.op,
+        data: args.data.map(Value::Object).unwrap_or(Value::Null),
+        expected_version: args.expected_version,
+        restore_version: args.restore_version,
+        field: args.field,
+        by: args.by,
+        min: args.min,
+        max: args.max,
+        request_id: args.request_id,
+        ttl_secs: args.ttl_secs,
+        reason: args.reason,
+        fence: args.fence.map(|f| daimyo_engine::stores::Fence {
+            resource: f.resource,
+            fencing_token: f.fencing_token,
+        }),
+    };
+    let committed = state
+        .data_stores()
+        .write(principal, &args.store, &args.collection, &args.id, &req)
+        .await?;
+    to_value(committed)
+}
+
+/// `state_history {store, collection, id}`.
+async fn state_history(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: StateRecordArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let items = state
+        .data_stores()
+        .history(principal, &args.store, &args.collection, &args.id)
+        .await?;
+    Ok(json!({ "items": items }))
+}
+
+/// `state_query {store, projection, filter?, sort?, desc?, limit?, cursor?}`.
+async fn state_query(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: StateQueryArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let req: daimyo_engine::stores::StateQuery = serde_json::from_value(json!({
+        "filter": args.filter.unwrap_or_default(),
+        "sort": args.sort,
+        "desc": args.desc.unwrap_or(false),
+        "limit": args.limit,
+        "cursor": args.cursor,
+    }))
+    .map_err(|err| Problem::new(ProblemKind::InvalidInput).with_detail(err.to_string()))?;
+    state
+        .data_stores()
+        .query(principal, &args.store, &args.projection, &req)
+        .await
+}
+
+/// `doc_get {store, doc}`.
+async fn doc_get(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: DocGetArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    state
+        .data_stores()
+        .doc_get(principal, &args.store, &args.doc)
+        .await
+}
+
+/// `doc_patch {store, doc, ops, readVersion?, onStale?, message?}`.
+async fn doc_patch(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
+    let args: DocPatchArgs = parse_args(ctx)?;
+    let (state, principal) = ctx.service.parts();
+    let req = daimyo_engine::stores::doc::DocPatch {
+        ops: args.ops.into_iter().map(Value::Object).collect(),
+        read_version: args.read_version,
+        on_stale: args.on_stale,
+        message: args.message,
+    };
+    state
+        .data_stores()
+        .doc_patch(principal, &args.store, &args.doc, &req)
+        .await
 }

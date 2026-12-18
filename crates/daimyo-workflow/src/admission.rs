@@ -535,6 +535,39 @@ impl WorkflowAdmission {
         Ok(view)
     }
 
+    /// Explains whether `probe` would wake run `id`'s waits, and why not
+    /// (roadmap #10a), authorizing `workflow::read`.
+    ///
+    /// A dry run: the transaction it evaluates in is always rolled back, so a
+    /// probe signal is never delivered and no wait is consumed.
+    pub async fn explain(
+        &self,
+        principal: &Principal,
+        id: &str,
+        probe: crate::explain::ExplainProbe,
+    ) -> Result<crate::explain::ExplainReport, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let row = workflow_runs::get(&mut tx, id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow run", id))?;
+        self.authorize(
+            principal,
+            Action::WorkflowRead,
+            Resource::WorkflowRun {
+                org: row.org_id.parse().map_err(into_problem)?,
+                project: row.project.parse().map_err(into_problem)?,
+                workflow: row.workflow,
+                id: id.into(),
+                owner: row.principal,
+            },
+        )
+        .await?;
+        let report = crate::explain::explain(&mut tx, id, probe).await;
+        tx.rollback().await.map_err(into_problem)?;
+        report
+    }
+
     /// Authorize delivery with `workflow::signal` on the addressed run.
     pub async fn signal(
         &self,

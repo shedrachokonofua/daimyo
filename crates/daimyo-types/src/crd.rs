@@ -1520,6 +1520,12 @@ pub struct SessionsSpec {
     /// per-turn grant unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_usd: Option<f64>,
+    /// The state machine every session of this agent runs (roadmap #2):
+    /// its states pick the operation, model, busy policy and capabilities of
+    /// each turn, and every message, signal, alarm and turn end lands in its
+    /// durable inbox. `None` keeps the plain message-per-turn session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<crate::machine::MachineDef>,
 }
 
 impl SessionsSpec {
@@ -3259,6 +3265,7 @@ mod tests {
             max_lifetime: None,
             background_jobs: false,
             budget_usd: None,
+            machine: None,
         };
         assert_eq!(defaults.idle_ttl().as_secs(), 600);
         assert_eq!(defaults.max_lifetime().as_secs(), 7 * 86_400);

@@ -388,6 +388,7 @@ async fn seed_agent(
                 max_lifetime: Some(daimyo_types::crd::Duration::parse("86400s").unwrap()),
                 background_jobs: false,
                 budget_usd: None,
+                machine: None,
             }),
             memory: Vec::new(),
             mounts: Vec::new(),
@@ -2558,4 +2559,2169 @@ async fn cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_en
                 .unwrap();
         assert_eq!(observed, outcome);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Swarm machines (roadmap #11–#16, #20)
+// ---------------------------------------------------------------------------
+
+/// Runs the machine host loop body until `pred` holds on the swarm view.
+async fn until_swarm(
+    h: &SwarmHarness,
+    id: &daimyo_types::ids::SwarmId,
+    what: &str,
+    pred: impl Fn(&daimyo_engine::swarm::machine::SwarmFlatView) -> bool,
+) -> daimyo_engine::swarm::machine::SwarmFlatView {
+    let mut last = None;
+    for _ in 0..80 {
+        daimyo_engine::machine_host::tick(&h.deps)
+            .await
+            .expect("tick");
+        let view = h.swarms().flat_view(&h.owner(), id).await.expect("view");
+        if pred(&view) {
+            return view;
+        }
+        last = Some(view);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("swarm never reached {what}: {last:#?}");
+}
+
+#[tokio::test]
+async fn a_swarm_machine_staffs_its_pool_dispatches_by_role_and_completes_on_the_board() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "roles": {"builder": {"agent": "recon", "operation": "say", "min": 1}},
+        "input": {"goal": "ship"},
+        "machine": {
+            "initial": "planning",
+            "data": {"initial": {"goal": "input.goal"}},
+            "states": {
+                "planning": {
+                    "enter": [
+                        {"requestBoard": {"title": "build", "assignee": "role:builder",
+                                          "input": "{'goal': data.goal}", "bind": "task"}},
+                        {"acquireLease": {"name": "deploy", "resource": "env/staging", "scope": "swarm"}}
+                    ],
+                    "on": [
+                        {"event": {"kind": "lease", "name": "granted"},
+                         "assign": {"token": "event.payload.token"}},
+                        {"event": {"kind": "board", "name": "done"}, "when": "board.done >= 1",
+                         "to": "shipped"}
+                    ]
+                },
+                "shipped": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    // A swarm machine may not run turns.
+    let mut bad = spec.clone();
+    bad.machine.states.get_mut("planning").unwrap().operation = Some("say".into());
+    let refused = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &bad)
+        .await
+        .expect_err("a swarm runs no turns");
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    assert_eq!(attached.state, "planning");
+    // The lease was free: granted in the attach transaction, token recorded.
+    assert!(
+        attached.data["token"].as_i64().is_some(),
+        "{:?}",
+        attached.data
+    );
+    let again = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await;
+    assert_eq!(again.unwrap_err().kind, ProblemKind::Conflict);
+
+    // The pool recruits `builder-1` and the role item is dispatched to it.
+    let staffed = until_swarm(&h, &swarm.id, "a dispatched build item", |v| {
+        v.board
+            .iter()
+            .any(|i| i.title == "build" && i.assignee.as_deref() == Some("builder-1"))
+            && v.machine
+                .as_ref()
+                .is_some_and(|m| m.data.get("task").is_some())
+    })
+    .await;
+    assert!(staffed.members.iter().any(|m| m.alias == "builder-1"));
+    assert_eq!(staffed.leases.len(), 1);
+    assert_eq!(staffed.leases[0].status, "held");
+    let machine = staffed.machine.clone().unwrap();
+    let item = staffed
+        .board
+        .iter()
+        .find(|i| i.title == "build")
+        .unwrap()
+        .clone();
+    assert_eq!(machine.data["task"], json!(item.id));
+    // The member sees itself in the machine's projection.
+    let view = h.swarms().machine(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(view.state, "planning");
+
+    // The board settles; the machine hears it and completes, releasing its lease.
+    let item_id: daimyo_types::ids::SwarmItemId = item.id.parse().unwrap();
+    h.swarms()
+        .patch_item(
+            &h.owner(),
+            &swarm.id,
+            &item_id,
+            &daimyo_engine::swarm::PatchSwarmItemReq {
+                version: item.version,
+                status: Some(daimyo_types::swarm::SwarmItemStatus::Done),
+                result: Some(Some(json!({"ok": true}))),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("settled");
+    let done = until_swarm(&h, &swarm.id, "shipped", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "shipped")
+    })
+    .await;
+    assert_eq!(done.machine.unwrap().status, "completed");
+    assert!(done.leases.is_empty(), "the run-bound lease was released");
+}
+
+#[tokio::test]
+async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
+    let h = SwarmHarness::new().await;
+    let a = board_swarm(&h, false).await;
+    // Two swarm machines take two project-scoped resources in opposite orders.
+    let holder = |first: &str, second: &str| {
+        json!({
+            "machine": {
+                "initial": "taking",
+                "states": {
+                    "taking": {
+                        "enter": [{"acquireLease": {"name": "one", "resource": first, "scope": "project"}}],
+                        "on": [
+                            {"event": {"kind": "signal", "name": "go"},
+                             "actions": [{"acquireLease": {"name": "two", "resource": second, "scope": "project"}}]},
+                            {"event": {"kind": "lease", "name": "deadlock"}, "to": "backed_off",
+                             "assign": {"cycle": "event.payload.cycle"}}
+                        ]
+                    },
+                    "backed_off": {"terminal": true}
+                }
+            }
+        })
+    };
+    let first: daimyo_engine::swarm::machine::SwarmMachineSpec =
+        serde_json::from_value(holder("res/a", "res/b")).unwrap();
+    let swarms = h.swarms();
+    let one = swarms
+        .attach_machine(&h.owner(), &a.id, &first)
+        .await
+        .unwrap();
+    // A second swarm takes the resources in the opposite order.
+    let b = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: None,
+                budget_usd: Some(5.0),
+                member_turn_budget_usd: Some(1.0),
+                max_hops: Some(6),
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![h.member("recon", None, false)],
+                idempotency_key: "k-second".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
+            },
+        )
+        .await
+        .unwrap();
+    let second: daimyo_engine::swarm::machine::SwarmMachineSpec =
+        serde_json::from_value(holder("res/b", "res/a")).unwrap();
+    let two = swarms
+        .attach_machine(&h.owner(), &b.id, &second)
+        .await
+        .unwrap();
+    // Each holds its first resource; told to go, each waits for the other's.
+    for (n, swarm) in [&a.id, &b.id].into_iter().enumerate() {
+        swarms
+            .deliver(
+                &h.owner(),
+                swarm,
+                &daimyo_engine::machine_host::DeliverItem {
+                    kind: "signal".into(),
+                    name: Some("go".into()),
+                    input: json!({}),
+                    idempotency_key: format!("go-{n}"),
+                },
+            )
+            .await
+            .expect("go");
+    }
+    let backed = until_swarm(&h, &a.id, "the deadlock reported", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "backed_off")
+    })
+    .await;
+    let cycle = backed.machine.unwrap().data["cycle"].clone();
+    assert_eq!(cycle.as_array().map(Vec::len), Some(2), "{cycle}");
+    assert!(cycle.to_string().contains(&one.instance_id));
+    assert!(cycle.to_string().contains(&two.instance_id));
+    // Both machines in the cycle hear it and back off; leaving their state
+    // released every lease they held or awaited.
+    until_swarm(&h, &b.id, "the other backed off", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "backed_off")
+    })
+    .await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let left = daimyo_store::leases::in_scope(&mut conn, ORG, "project", PROJECT)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:#?}");
+}
+
+#[tokio::test]
+async fn a_member_machine_state_reaches_the_swarm_machine_as_a_projection() {
+    let h = SwarmHarness::new().await;
+    // `auth` members run a session machine.
+    {
+        let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+        let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut spec = row.spec;
+        spec["sessions"]["machine"] = json!({
+            "initial": "idle",
+            "states": {
+                "idle": {"messages": "defer",
+                         "on": [{"event": {"kind": "signal", "name": "work"}, "to": "working"}]},
+                "working": {"messages": "defer"}
+            }
+        });
+        daimyo_store::agents::upsert(
+            &mut conn,
+            ORG,
+            PROJECT,
+            "auth",
+            &spec,
+            row.generation + 1,
+            daimyo_store::mirror::Origin::Crd,
+        )
+        .await
+        .unwrap();
+    }
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "watching",
+            "states": {
+                "watching": {
+                    "on": [{"event": {"kind": "member", "name": "state"},
+                            "when": "members.auth.state == 'working' && size(memberList.filter(m, m.state == 'working')) * 2 >= size(memberList) - 1 && !memberList.all(m, m.busy)", "to": "seen",
+                            "assign": {"who": "event.payload.alias"}}]
+                },
+                "seen": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    assert_eq!(attached.state, "watching");
+    let auth = swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "auth")
+        .expect("auth member");
+    h.sessions()
+        .deliver(
+            &h.owner(),
+            &auth.session_id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("work".into()),
+                input: json!({}),
+                idempotency_key: "work".into(),
+            },
+        )
+        .await
+        .expect("delivered");
+    let seen = until_swarm(&h, &swarm.id, "seen", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "seen")
+    })
+    .await;
+    assert_eq!(seen.machine.unwrap().data["who"], json!("auth"));
+    assert_eq!(
+        seen.members
+            .iter()
+            .find(|m| m.alias == "auth")
+            .and_then(|m| m.machine_state.clone())
+            .as_deref(),
+        Some("working")
+    );
+}
+
+#[tokio::test]
+async fn closing_a_swarm_lets_its_machine_wind_down_and_releases_its_leases() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "holding",
+            "states": {
+                "holding": {
+                    "enter": [{"acquireLease": {"name": "db", "resource": "db/main",
+                                                "scope": "project", "releaseOn": "run"}}],
+                    "on": [{"event": {"kind": "external", "name": "closing"},
+                            "to": "wound_down", "assign": {"why": "event.payload.host"}}]
+                },
+                "wound_down": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let held = daimyo_store::leases::in_scope(&mut conn, ORG, "project", PROJECT)
+        .await
+        .unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].status, "held");
+
+    h.swarms()
+        .close(&h.owner(), &swarm.id)
+        .await
+        .expect("closed");
+    let instance = daimyo_store::machines::get_by_host(&mut conn, "swarm", swarm.id.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(instance.state, "wound_down", "the machine heard `closing`");
+    assert_ne!(instance.status, "active");
+    let left = daimyo_store::leases::in_scope(&mut conn, ORG, "project", PROJECT)
+        .await
+        .unwrap();
+    assert!(left.is_empty(), "{left:#?}");
+}
+
+#[tokio::test]
+async fn a_sandbox_the_owner_attaches_is_listed_scoped_and_detached_on_close() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let sandbox = |owner: String| daimyo_store::sandboxes::NewSandbox {
+        id: ulid::Ulid::generate().to_string(),
+        org: h.org.clone(),
+        class: "build".to_owned(),
+        owner_kind: daimyo_store::sandboxes::OwnerKind::Principal,
+        owner,
+        image: "registry.example/build@sha256:1".to_owned(),
+        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        labels: json!({}),
+        pod: "sb-pod".to_owned(),
+    };
+    let mine = sandbox(h.owner().sub());
+    let theirs = sandbox("user:someone-else".to_owned());
+    for s in [&mine, &theirs] {
+        let mut s = s.clone();
+        s.pod = format!("pod-{}", s.id.to_lowercase());
+        daimyo_store::sandboxes::insert(&mut conn, &s)
+            .await
+            .unwrap();
+    }
+    let swarms = h.swarms();
+    let refused = swarms
+        .attach_sandbox(&h.owner(), &swarm.id, "env", &theirs.id, &["*".to_owned()])
+        .await
+        .expect_err("only the owner's own sandbox may be shared");
+    assert_eq!(refused.kind, ProblemKind::PolicyDenied);
+    let attached = swarms
+        .attach_sandbox(
+            &h.owner(),
+            &swarm.id,
+            "env",
+            &mine.id,
+            &["recon".to_owned()],
+        )
+        .await
+        .expect("attached");
+    assert_eq!(attached.members, vec!["recon".to_owned()]);
+    // Re-scoping keeps the attachment; a second name for it is refused.
+    swarms
+        .attach_sandbox(&h.owner(), &swarm.id, "env", &mine.id, &["*".to_owned()])
+        .await
+        .expect("re-scoped");
+    let twice = swarms
+        .attach_sandbox(&h.owner(), &swarm.id, "other", &mine.id, &["*".to_owned()])
+        .await
+        .expect_err("one attachment per sandbox");
+    assert_eq!(twice.kind, ProblemKind::Conflict);
+    let view = swarms.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(view.sandboxes.len(), 1);
+    assert_eq!(view.sandboxes[0].members, vec!["*".to_owned()]);
+    // Authorization sees the attachment.
+    let found = daimyo_store::swarm_sandboxes::of_sandbox(&mut conn, &mine.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.swarm_id, swarm.id.as_str());
+
+    swarms.close(&h.owner(), &swarm.id).await.expect("closed");
+    assert!(
+        daimyo_store::swarm_sandboxes::of_sandbox(&mut conn, &mine.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "closing the swarm detaches its sandboxes"
+    );
+}
+
+#[tokio::test]
+async fn governance_nests_member_allocations_caps_rolling_spend_and_limits_agents() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let swarms = h.swarms();
+    let gov = |v: serde_json::Value| -> daimyo_engine::swarm::governance::Governance {
+        serde_json::from_value(v).unwrap()
+    };
+    let invalid = swarms
+        .put_governance(
+            &h.owner(),
+            &swarm.id,
+            &gov(json!({"members": {"recon": {"budgetUsd": 3.0}, "auth": {"budgetUsd": 3.0}}})),
+        )
+        .await
+        .expect_err("allocations past the swarm budget");
+    assert_eq!(invalid.kind, ProblemKind::InvalidInput);
+    swarms
+        .put_governance(
+            &h.owner(),
+            &swarm.id,
+            &gov(json!({
+                "members": {"recon": {"budgetUsd": 1.5}},
+                "rolling": [{"window": "1h", "usd": 3.0}],
+                "agents": ["recon", "auth"]
+            })),
+        )
+        .await
+        .expect("governed");
+    let sid = |alias: &str| {
+        swarm
+            .members
+            .iter()
+            .find(|m| m.alias == alias)
+            .unwrap()
+            .session_id
+            .clone()
+    };
+    let send = |sid: daimyo_types::ids::SessionId, key: &'static str| {
+        let sessions = h.sessions();
+        let owner = h.owner();
+        async move {
+            sessions
+                .send(
+                    &owner,
+                    &sid,
+                    &SendMessage {
+                        input: json!({"prompt": key}),
+                        interrupt: false,
+                        steer: Some(false),
+                        idempotency_key: key.into(),
+                        trigger: daimyo_types::task::TriggerKind::Api,
+                        files: Vec::new(),
+                        outcome: None,
+                        ..Default::default()
+                    },
+                )
+                .await
+        }
+    };
+    // recon's allocation (1.5) clamps its second turn to what is left.
+    let t1 = send(sid("recon"), "g1").await.expect("first turn");
+    let t2 = send(sid("recon"), "g2").await.expect("second turn");
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let reserved = |task: daimyo_types::ids::TaskId| {
+        let url = h.owner_url.clone();
+        async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            daimyo_store::tasks::swarm_turn_info(&mut conn, &task)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .unwrap()
+        }
+    };
+    assert!((reserved(t1.task.id.clone()).await - 1.0).abs() < 1e-6);
+    assert!((reserved(t2.task.id.clone()).await - 0.5).abs() < 1e-6);
+    let exhausted = send(sid("recon"), "g3").await.unwrap_err();
+    assert_eq!(exhausted.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(
+        exhausted.extra["code"],
+        json!("member_allocation_exhausted")
+    );
+
+    // Settled spend in the trailing hour counts against the rolling cap.
+    daimyo_store::swarm_governance::record_spend(
+        &mut conn,
+        swarm.id.as_str(),
+        sid("auth").as_str(),
+        1.6,
+    )
+    .await
+    .unwrap();
+    let capped = send(sid("auth"), "g4").await.unwrap_err();
+    assert_eq!(capped.kind, ProblemKind::BudgetExceeded);
+    assert_eq!(capped.extra["code"], json!("swarm_rolling_cap"));
+    let view = swarms.governance(&h.owner(), &swarm.id).await.unwrap();
+    assert!((view.usage["spentUsd"].as_f64().unwrap() - 1.6).abs() < 1e-6);
+    assert!((view.usage["reservedUsd"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+
+    // Only allowed agents may join.
+    let refused = swarms
+        .add_member(&h.owner(), &swarm.id, &h.member("verifier", None, false))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::PolicyDenied);
+}
+
+#[tokio::test]
+async fn a_persistent_swarm_never_expires_and_renews_a_member_whose_session_ended() {
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+    // An unbudgeted swarm may not be persistent.
+    let unbudgeted = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                ttl: Some(Duration::from_secs(3600)),
+                budget_usd: None,
+                member_turn_budget_usd: None,
+                max_hops: Some(6),
+                max_members: None,
+                max_concurrent_sessions: None,
+                approvers: Vec::new(),
+                metadata: None,
+                members: vec![h.member("recon", None, false)],
+                idempotency_key: "k-unbudgeted".into(),
+                key: None,
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                accounting: None,
+            },
+        )
+        .await
+        .unwrap();
+    let refused = swarms
+        .set_persistent(&h.owner(), &unbudgeted.id, true)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+
+    let swarm = board_swarm(&h, false).await;
+    swarms
+        .set_persistent(&h.owner(), &swarm.id, true)
+        .await
+        .expect("persistent");
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::swarms::get(&mut conn, &swarm.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row.is_unbounded_expiry(),
+        "a persistent swarm has no time expiry"
+    );
+
+    // recon's session ends (its lifetime, or a direct close): the alias is
+    // renewed, cold, from its recorded spec.
+    let recon = swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "recon")
+        .unwrap()
+        .session_id
+        .clone();
+    h.sessions()
+        .close(&h.owner(), &recon)
+        .await
+        .expect("closed");
+    let renewed = until_swarm(&h, &swarm.id, "recon renewed", |v| {
+        v.members
+            .iter()
+            .any(|m| m.alias == "recon" && m.session_id != recon.as_str())
+    })
+    .await;
+    assert!(renewed.persistent);
+    let fresh = renewed.members.iter().find(|m| m.alias == "recon").unwrap();
+    assert_eq!(fresh.session_state, "cold");
+
+    // A removed member is gone for good.
+    swarms
+        .remove_member(&h.owner(), &swarm.id, "auth")
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let view = swarms.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert!(!view.members.iter().any(|m| m.alias == "auth"));
+}
+
+async fn give_auth_a_machine(h: &SwarmHarness, def: serde_json::Value) {
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut spec = row.spec;
+    spec["sessions"]["machine"] = def;
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &spec,
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
+    let h = SwarmHarness::new().await;
+    give_auth_a_machine(
+        &h,
+        json!({
+            "initial": "idle",
+            "data": {"initial": {"heard": "[]"}},
+            "states": {
+                "idle": {"messages": "defer", "on": [
+                    {"event": {"kind": "board", "name": "created"},
+                     "assign": {"heard": "data.heard + ['board:' + event.payload.item.title]"}},
+                    {"event": {"kind": "signal", "name": "ping"},
+                     "assign": {"heard": "data.heard + ['ping:' + event.sender]"}},
+                    {"event": {"kind": "signal", "name": "news"},
+                     "assign": {"heard": "data.heard + ['news']"}}
+                ]}
+            }
+        }),
+    )
+    .await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "a",
+            "states": {"a": {"on": [
+                {"event": {"kind": "signal", "name": "go"}, "actions": [
+                    {"signal": {"to": "role:auth", "name": "ping"}},
+                    {"signal": {"to": "topic:updates", "name": "news"}}
+                ]}
+            ]}}
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    h.swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "audit".into(),
+                description: String::new(),
+                assignee: Some("auth".into()),
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+            },
+        )
+        .await
+        .unwrap();
+    h.swarms()
+        .deliver(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("go".into()),
+                input: json!({}),
+                idempotency_key: "go".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let auth = swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "auth")
+        .unwrap()
+        .session_id
+        .clone();
+    let mut heard = json!(null);
+    for _ in 0..60 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        heard = h.sessions().machine(&h.owner(), &auth).await.unwrap().data["heard"].clone();
+        if heard.as_array().is_some_and(|a| a.len() == 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let heard: Vec<String> = serde_json::from_value(heard).unwrap();
+    assert!(heard.contains(&"board:audit".to_owned()), "{heard:?}");
+    assert!(
+        heard.iter().any(|h| h.starts_with("ping:swarm:")),
+        "{heard:?}"
+    );
+    assert!(heard.contains(&"news".to_owned()), "{heard:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Data stores (P1b #22-#26)
+// ---------------------------------------------------------------------------
+
+fn data_stores(h: &SwarmHarness) -> daimyo_engine::stores::DataStores {
+    daimyo_engine::stores::DataStores::new(h.deps.clone())
+}
+
+fn new_store(
+    h: &SwarmHarness,
+    name: &str,
+    kind: &str,
+    extra: serde_json::Value,
+) -> daimyo_engine::stores::CreateDataStore {
+    let mut body =
+        json!({"org": h.org.as_str(), "project": h.project.as_str(), "name": name, "kind": kind});
+    if let (Some(b), Some(e)) = (body.as_object_mut(), extra.as_object()) {
+        b.extend(e.clone());
+    }
+    serde_json::from_value(body).expect("create body")
+}
+
+fn state_write(body: serde_json::Value) -> daimyo_engine::stores::StateWrite {
+    serde_json::from_value(body).expect("write body")
+}
+
+#[tokio::test]
+async fn a_state_store_is_versioned_idempotent_bounded_and_queried_through_projections() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let spec = json!({"spec": {"projections": {"quotes": {
+        "collection": "quotes",
+        "fields": {"price": "terms.price", "vendor": "vendor"},
+        "filter": ["price"], "sort": ["price"]
+    }}}});
+    ds.create(&owner, &new_store(&h, "sourcing", "state", spec.clone()))
+        .await
+        .expect("created");
+    let dup = ds
+        .create(&owner, &new_store(&h, "sourcing", "state", json!({})))
+        .await
+        .expect_err("a name is unique in the org");
+    assert_eq!(dup.kind, ProblemKind::Conflict);
+
+    // expectedVersion 0 creates; a second create conflicts.
+    for (i, price) in [(1, 129), (2, 115), (3, 99), (4, 140)] {
+        let c = ds
+            .write(
+                &owner,
+                "sourcing",
+                "quotes",
+                &format!("v{i}"),
+                &state_write(
+                    json!({"data": {"vendor": format!("v{i}"), "terms": {"price": price}},
+                                    "expectedVersion": 0}),
+                ),
+            )
+            .await
+            .expect("create");
+        assert_eq!(c.version, 1);
+    }
+    let again = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"data": {"vendor": "x"}, "expectedVersion": 0})),
+        )
+        .await
+        .expect_err("exists");
+    assert_eq!(again.kind, ProblemKind::Conflict);
+
+    // A stale CAS loses; a current one wins.
+    let ok = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "patch", "data": {"terms": {"price": 120}},
+                                   "expectedVersion": 1, "requestId": "r-1"})),
+        )
+        .await
+        .expect("patch");
+    assert_eq!(ok.version, 2);
+    let stale = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(
+                json!({"op": "patch", "data": {"terms": {"price": 1}}, "expectedVersion": 1}),
+            ),
+        )
+        .await
+        .expect_err("stale");
+    assert_eq!(stale.kind, ProblemKind::Conflict);
+
+    // A retry with the same requestId returns the receipt; a different
+    // operation under it is refused.
+    let retry = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "patch", "data": {"terms": {"price": 120}},
+                                   "expectedVersion": 1, "requestId": "r-1"})),
+        )
+        .await
+        .expect("retry");
+    assert!(retry.duplicate);
+    assert_eq!(retry.version, 2);
+    let reuse = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "patch", "data": {"terms": {"price": 5}},
+                                   "expectedVersion": 2, "requestId": "r-1"})),
+        )
+        .await
+        .expect_err("reuse");
+    assert_eq!(reuse.kind, ProblemKind::IdempotencyKeyReused);
+
+    // Bounded counters: concurrent decrements never go below the floor.
+    ds.write(
+        &owner,
+        "sourcing",
+        "stock",
+        "widgets",
+        &state_write(json!({"data": {"left": 5}, "expectedVersion": 0})),
+    )
+    .await
+    .expect("stock");
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let ds = ds.clone();
+        let owner = owner.clone();
+        handles.push(tokio::spawn(async move {
+            ds.write(
+                &owner,
+                "sourcing",
+                "stock",
+                "widgets",
+                &state_write(json!({"op": "dec", "field": "left", "min": 0})),
+            )
+            .await
+        }));
+    }
+    let mut won = 0;
+    for handle in handles {
+        match handle.await.expect("join") {
+            Ok(_) => won += 1,
+            Err(p) => assert_eq!(p.kind, ProblemKind::Conflict, "{p:?}"),
+        }
+    }
+    assert_eq!(won, 5, "exactly the stock on hand was taken");
+    let widgets = ds
+        .read(&owner, "sourcing", "stock", "widgets")
+        .await
+        .expect("read");
+    assert_eq!(widgets["data"]["left"], json!(0));
+
+    // Projection queries: declared aliases only, filtered, sorted, paged.
+    let page = ds
+        .query(
+            &owner,
+            "sourcing",
+            "quotes",
+            &serde_json::from_value(
+                json!({"filter": [{"field": "price", "op": "lt", "value": 130}],
+                                              "sort": "price", "limit": 2}),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("query");
+    let prices: Vec<_> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fields"]["price"].clone())
+        .collect();
+    assert_eq!(prices, vec![json!(99), json!(115)]);
+    let next = page["nextCursor"].as_str().expect("more").to_owned();
+    let page2 = ds
+        .query(
+            &owner,
+            "sourcing",
+            "quotes",
+            &serde_json::from_value(
+                json!({"filter": [{"field": "price", "op": "lt", "value": 130}],
+                                              "sort": "price", "limit": 2, "cursor": next}),
+            )
+            .unwrap(),
+        )
+        .await
+        .expect("page 2");
+    let prices: Vec<_> = page2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["fields"]["price"].clone())
+        .collect();
+    assert_eq!(prices, vec![json!(120)]);
+    assert!(page2["nextCursor"].is_null());
+    let raw = ds
+        .query(
+            &owner,
+            "sourcing",
+            "quotes",
+            &serde_json::from_value(json!({"filter": [{"field": "vendor", "value": "v1"}]}))
+                .unwrap(),
+        )
+        .await
+        .expect_err("vendor is not a filter alias");
+    assert_eq!(raw.kind, ProblemKind::InvalidInput);
+
+    // Delete is a versioned tombstone: invisible, and old creates cannot revive it.
+    ds.write(
+        &owner,
+        "sourcing",
+        "quotes",
+        "v4",
+        &state_write(json!({"op": "delete", "expectedVersion": 1})),
+    )
+    .await
+    .expect("delete");
+    let gone = ds
+        .read(&owner, "sourcing", "quotes", "v4")
+        .await
+        .expect_err("gone");
+    assert_eq!(gone.kind, ProblemKind::NotFound);
+    let revive = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v4",
+            &state_write(json!({"data": {"vendor": "v4"}, "expectedVersion": 0})),
+        )
+        .await
+        .expect_err("no resurrection");
+    assert_eq!(revive.kind, ProblemKind::Conflict);
+    let history = ds
+        .history(&owner, "sourcing", "quotes", "v1")
+        .await
+        .expect("history");
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["op"], "patch");
+    let restored = ds
+        .write(
+            &owner,
+            "sourcing",
+            "quotes",
+            "v1",
+            &state_write(json!({"op": "restore", "restoreVersion": 1})),
+        )
+        .await
+        .expect("restore");
+    assert_eq!(restored.version, 3);
+    let v1 = ds
+        .read(&owner, "sourcing", "quotes", "v1")
+        .await
+        .expect("read");
+    assert_eq!(v1["data"]["terms"]["price"], json!(129));
+
+    // Every committed change left an outbox event without the document.
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let events: Vec<serde_json::Value> =
+        sqlx::query_scalar("SELECT event FROM outbox WHERE subject LIKE '%.stores.%' ORDER BY id")
+            .fetch_all(&mut conn)
+            .await
+            .expect("outbox");
+    assert!(events.len() >= 10, "{}", events.len());
+    assert!(
+        events.iter().all(|e| e["data"].get("data").is_none()),
+        "no document in the event"
+    );
+}
+
+#[tokio::test]
+async fn data_store_attachments_are_the_only_grant_and_disclose_only_named_fields() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    let view = h.swarms().flat_view(&owner, &swarm.id).await.expect("view");
+    let recon = view
+        .members
+        .iter()
+        .find(|m| m.alias == "recon")
+        .expect("recon");
+    let session: SessionId = recon.session_id.parse().unwrap();
+    let member = h.member_principal(&swarm.id, "recon", &session, "recon");
+
+    ds.create(&owner, &new_store(&h, "deals", "state", json!({})))
+        .await
+        .expect("store");
+    ds.write(
+        &owner,
+        "deals",
+        "d",
+        "1",
+        &state_write(json!({"data": {"price": 10, "notes": "secret"}, "expectedVersion": 0})),
+    )
+    .await
+    .expect("seed");
+
+    // Unattached: invisible.
+    let hidden = ds
+        .read(&member, "deals", "d", "1")
+        .await
+        .expect_err("not attached");
+    assert_eq!(hidden.kind, ProblemKind::NotFound);
+
+    // A read attachment of one field: that field only, no writes.
+    ds.attach(
+        &owner,
+        "deals",
+        &serde_json::from_value(json!({
+            "workloadKind": "session", "workloadId": session.to_string(), "fields": ["price"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("attach");
+    let seen = ds.read(&member, "deals", "d", "1").await.expect("read");
+    assert_eq!(seen["data"], json!({"price": 10}));
+    let denied = ds
+        .write(
+            &member,
+            "deals",
+            "d",
+            "1",
+            &state_write(json!({"op": "patch", "data": {"price": 1}})),
+        )
+        .await
+        .expect_err("read only");
+    assert_eq!(denied.kind, ProblemKind::PolicyDenied);
+
+    // A swarm attachment reaches member sessions; hidden fields survive writes.
+    ds.detach(&owner, "deals", "session", session.as_ref())
+        .await
+        .expect("detach");
+    ds.attach(
+        &owner,
+        "deals",
+        &serde_json::from_value(json!({
+            "workloadKind": "swarm", "workloadId": swarm.id.to_string(), "access": "write",
+            "fields": ["price"]
+        }))
+        .unwrap(),
+    )
+    .await
+    .expect("swarm attach");
+    ds.write(
+        &member,
+        "deals",
+        "d",
+        "1",
+        &state_write(json!({"op": "patch", "data": {"price": 12}})),
+    )
+    .await
+    .expect("member writes");
+    let leak = ds
+        .write(
+            &member,
+            "deals",
+            "d",
+            "1",
+            &state_write(json!({"op": "patch", "data": {"notes": "x"}})),
+        )
+        .await
+        .expect_err("notes is not disclosed");
+    assert_eq!(leak.kind, ProblemKind::InvalidInput);
+    let full = ds
+        .read(&owner, "deals", "d", "1")
+        .await
+        .expect("owner reads");
+    assert_eq!(full["data"], json!({"price": 12, "notes": "secret"}));
+
+    // Closing the store revokes everything.
+    ds.close(&owner, "deals").await.expect("close");
+    let after = ds
+        .read(&member, "deals", "d", "1")
+        .await
+        .expect_err("closed");
+    assert_eq!(after.kind, ProblemKind::NotFound);
+}
+
+#[tokio::test]
+async fn a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let store = ds
+        .create(&owner, &new_store(&h, "plan", "doc", json!({})))
+        .await
+        .expect("doc store");
+    // pg_loro (the PG-19 aether image) backs the document with a CRDT;
+    // plain PostgreSQL keeps per-key versions. The contract below is the
+    // same on both.
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let loro = daimyo_engine::stores::cedar::detect(&mut conn).await.loro;
+    assert_eq!(store.spec["backend"], if loro { "loro" } else { "keys" });
+    let patch =
+        |ops: serde_json::Value, read: Option<&str>| -> daimyo_engine::stores::doc::DocPatch {
+            serde_json::from_value(json!({"ops": ops, "readVersion": read})).unwrap()
+        };
+    ds.doc_patch(
+        &owner,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "decision", "value": "Ship Monday"},
+                               {"op": "set", "path": "owners/release", "value": "ada"},
+                               {"op": "inc", "path": "votes/yes"}]),
+            None,
+        ),
+    )
+    .await
+    .expect("seed");
+    let read = ds.doc_get(&owner, "plan", "release").await.expect("get");
+    let version = read["version"].as_str().unwrap().to_owned();
+    assert_eq!(read["value"]["votes"]["yes"], json!(1));
+
+    // Agent 1 edits the decision from the read version.
+    // Two agents, each its own writer: pg_loro never counts a writer's own
+    // changes as stale. (pg_loro 2dc8513 also misses a conflicting write by
+    // a peer already in the reader's version, e.g. the seeding writer: see
+    // the report on that repository.)
+    let agent = |id: &str| Principal::Service {
+        org: h.org.clone(),
+        id: id.into(),
+    };
+    let (first, second) = (agent("service:planner"), agent("service:reviewer"));
+    ds.doc_patch(
+        &first,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "decision", "value": "Ship Tuesday"}]),
+            Some(&version),
+        ),
+    )
+    .await
+    .expect("first writer");
+    // Agent 2 edits the same key from the same, now stale, read: refused.
+    let stale = ds
+        .doc_patch(
+            &second,
+            "plan",
+            "release",
+            &patch(
+                json!([{"op": "set", "path": "decision", "value": "Ship Friday"}]),
+                Some(&version),
+            ),
+        )
+        .await
+        .expect_err("stale read");
+    assert_eq!(stale.kind, ProblemKind::Conflict);
+    assert_eq!(stale.extra.get("code"), Some(&json!("stale_read")));
+    // An independent key from the same read is fine.
+    ds.doc_patch(
+        &owner,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "owners/qa", "value": "bob"}]),
+            Some(&version),
+        ),
+    )
+    .await
+    .expect("independent key");
+
+    // Bounded counter.
+    let capped = ds
+        .doc_patch(
+            &owner,
+            "plan",
+            "release",
+            &patch(json!([{"op": "inc", "path": "votes/yes", "max": 1}]), None),
+        )
+        .await
+        .expect_err("over the cap");
+    assert_eq!(capped.kind, ProblemKind::Conflict);
+
+    // Fork, edit both sides, diff, and merge.
+    let fork = ds
+        .doc_fork(
+            &owner,
+            "plan",
+            &serde_json::from_value(json!({"name": "plan-b"})).unwrap(),
+        )
+        .await
+        .expect("fork");
+    assert_eq!(fork.kind, "doc");
+    ds.doc_patch(
+        &owner,
+        "plan-b",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "notes", "value": "from the fork"},
+                               {"op": "set", "path": "decision", "value": "Ship Thursday"}]),
+            None,
+        ),
+    )
+    .await
+    .expect("fork edit");
+    ds.doc_patch(
+        &owner,
+        "plan",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "decision", "value": "Ship Wednesday"}]),
+            None,
+        ),
+    )
+    .await
+    .expect("parent edit");
+    let diff = ds.doc_diff(&owner, "plan-b").await.expect("diff");
+    let changes = diff["changes"].as_array().unwrap();
+    if loro {
+        // pg_loro diffs per document, conflicts per path.
+        assert_eq!(changes.len(), 1, "{diff:#}");
+        assert_eq!(changes[0]["doc"], "release");
+        assert_eq!(changes[0]["conflict"], true);
+        assert_eq!(changes[0]["conflictPaths"], json!(["decision"]));
+    } else {
+        assert_eq!(changes.len(), 2, "{diff:#}");
+        assert!(
+            changes
+                .iter()
+                .any(|c| c["key"] == "decision" && c["conflict"] == true)
+        );
+        assert!(
+            changes
+                .iter()
+                .any(|c| c["key"] == "notes" && c["conflict"] == false)
+        );
+    }
+    let refused = ds
+        .doc_merge(&owner, "plan-b", &Default::default())
+        .await
+        .expect_err("conflicting merge");
+    assert_eq!(refused.extra.get("code"), Some(&json!("stale_read")));
+    let proposal = ds
+        .doc_merge(
+            &owner,
+            "plan-b",
+            &serde_json::from_value(json!({"dryRun": true})).unwrap(),
+        )
+        .await
+        .expect("dry run");
+    assert_eq!(proposal["conflicts"], json!(["release/decision"]));
+
+    // Resolve on the fork by taking the parent's decision, then merge.
+    ds.doc_patch(
+        &owner,
+        "plan-b",
+        "release",
+        &patch(json!([{"op": "delete", "path": "decision"}]), None),
+    )
+    .await
+    .expect("drop fork decision");
+    let still = ds.doc_merge(&owner, "plan-b", &Default::default()).await;
+    assert!(
+        still.is_err(),
+        "a fork delete of a moved key still conflicts"
+    );
+    // A fork with only new keys merges cleanly.
+    let fork2 = ds
+        .doc_fork(
+            &owner,
+            "plan",
+            &serde_json::from_value(json!({"name": "plan-c"})).unwrap(),
+        )
+        .await
+        .expect("fork 2");
+    assert_eq!(fork2.name, "plan-c");
+    ds.doc_patch(
+        &owner,
+        "plan-c",
+        "release",
+        &patch(
+            json!([{"op": "set", "path": "risks", "value": ["db"]}]),
+            None,
+        ),
+    )
+    .await
+    .expect("fork 2 edit");
+    let merged = ds
+        .doc_merge(&owner, "plan-c", &Default::default())
+        .await
+        .expect("merge");
+    assert_eq!(merged["merged"], json!(1));
+    let parent = ds.doc_get(&owner, "plan", "release").await.expect("parent");
+    assert_eq!(parent["value"]["risks"], json!(["db"]));
+    assert_eq!(parent["value"]["decision"], json!("Ship Wednesday"));
+
+    let changes = ds
+        .doc_observe(&owner, "plan", "release", None)
+        .await
+        .expect("observe");
+    assert!(changes["changes"].as_array().unwrap().len() >= 5);
+    let next = changes["next"].as_str().unwrap().to_owned();
+    let none = ds
+        .doc_observe(&owner, "plan", "release", Some(&next))
+        .await
+        .expect("observe");
+    assert!(none["changes"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_machine_writes_its_store_in_its_transition_and_subscribers_hear_it() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(
+        &owner,
+        &new_store(
+            &h,
+            "tally",
+            "state",
+            json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+        ),
+    )
+    .await
+    .expect("swarm store");
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "counting",
+            "states": {
+                "counting": {
+                    "enter": [{"storeWrite": {"store": "tally", "collection": "runs", "key": "'r1'",
+                                              "value": "{'n': 1}"}}],
+                    "on": [
+                        {"event": {"kind": "store", "name": "written"}, "to": "listening"},
+                        {"event": {"kind": "store", "name": "refused"}, "to": "failed"}
+                    ]
+                },
+                "listening": {
+                    "on": [{"event": {"kind": "store", "name": "tally"}, "when": "event.payload.id == 'r2'",
+                            "to": "heard"}]
+                },
+                "heard": {"terminal": true},
+                "failed": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach");
+    // The write committed with the transition that made it.
+    let r1 = ds
+        .read(&owner, "tally", "runs", "r1")
+        .await
+        .expect("machine wrote");
+    assert_eq!(r1["data"], json!({"n": 1}));
+    assert!(r1["version"].as_i64() == Some(1));
+    until_swarm(&h, &swarm.id, "listening", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "listening")
+    })
+    .await;
+
+    // Subscribed, it hears a change another writer commits.
+    ds.subscribe(
+        &owner,
+        "tally",
+        &serde_json::from_value(json!({"swarm": swarm.id.to_string()})).unwrap(),
+    )
+    .await
+    .expect("subscribe");
+    let committed = ds
+        .write(
+            &owner,
+            "tally",
+            "runs",
+            "r2",
+            &state_write(json!({"data": {"n": 2}, "expectedVersion": 0})),
+        )
+        .await
+        .expect("write");
+    assert_eq!(
+        committed.notified, 1,
+        "delivered in the writing transaction"
+    );
+    until_swarm(&h, &swarm.id, "heard", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "heard")
+    })
+    .await;
+
+    // Closing the swarm closes its scoped store.
+    h.swarms().close(&owner, &swarm.id).await.expect("close");
+    let closed = ds
+        .get(&owner, "tally")
+        .await
+        .expect_err("closed with its swarm");
+    assert_eq!(closed.kind, ProblemKind::NotFound);
+}
+
+#[tokio::test]
+async fn only_write_mounts_with_upkeep_and_opted_in_verified_swarm_turns_feed_dreams() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let view = h
+        .swarms()
+        .flat_view(&h.owner(), &swarm.id)
+        .await
+        .expect("view");
+    let recon = view
+        .members
+        .iter()
+        .find(|m| m.alias == "recon")
+        .expect("recon")
+        .session_id
+        .clone();
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    sqlx::query("INSERT INTO memory_stores (org_id, name, project, created_by) VALUES ($1, 'notes', $2, 'test')")
+        .bind(h.org.as_str())
+        .bind(h.project.as_str())
+        .execute(&mut conn)
+        .await
+        .expect("store");
+    insert_task(&h, "t-write", None).await;
+    insert_task(&h, "t-read", None).await;
+    insert_task(&h, "t-off", None).await;
+    insert_task(&h, "t-member", Some(recon.clone())).await;
+    for (id, access, upkeep) in [
+        ("t-write", "write", true),
+        ("t-read", "read", true),
+        ("t-off", "write", false),
+    ] {
+        sqlx::query(
+            "INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, upkeep) \
+             VALUES ($1, 'task', $2, 'notes', $3, $4)",
+        )
+        .bind(h.org.as_str())
+        .bind(id)
+        .bind(access)
+        .bind(upkeep)
+        .execute(&mut conn)
+        .await
+        .expect("attach");
+    }
+    assert_eq!(
+        dream_turns(&h, &mut conn).await,
+        vec!["t-write".to_owned()],
+        "read mounts and upkeep-off never dream"
+    );
+    // Opted in, a member turn still needs a verified outcome.
+    daimyo_store::memory::set_swarm_upkeep(
+        &mut conn,
+        h.org.as_str(),
+        swarm.id.as_ref(),
+        "notes",
+        true,
+    )
+    .await
+    .expect("opt in");
+    assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+    sqlx::query(
+        "INSERT INTO board_items (id, swarm_id, org_id, title, status, assignee, created_by, completion) \
+         VALUES ('item-1', $1, $2, 'ship', 'done', 'recon', 'service:test', '{\"outcome\": \"done\"}')",
+    )
+    .bind(swarm.id.to_string())
+    .bind(h.org.as_str())
+    .execute(&mut conn)
+    .await
+    .expect("verified item");
+    assert_eq!(
+        dream_turns(&h, &mut conn).await,
+        vec!["t-member".to_owned(), "t-write".to_owned()]
+    );
+    daimyo_store::memory::set_swarm_upkeep(
+        &mut conn,
+        h.org.as_str(),
+        swarm.id.as_ref(),
+        "notes",
+        false,
+    )
+    .await
+    .expect("opt out");
+    assert_eq!(dream_turns(&h, &mut conn).await, vec!["t-write".to_owned()]);
+}
+
+async fn insert_task(h: &SwarmHarness, id: &str, session: Option<String>) {
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input, trigger, \
+         principal, deadline, session_id, created_at, ended_at) VALUES ($1, $2, $3, 'recon', 'say', 'r-1', \
+         'succeeded', '{}', '{}', 'service:test', now() + interval '1 hour', $4, \
+         now() - interval '1 minute', now())",
+    )
+    .bind(id)
+    .bind(h.org.as_str())
+    .bind(h.project.as_str())
+    .bind(session)
+    .execute(&mut conn)
+    .await
+    .expect("task");
+}
+
+async fn dream_turns(h: &SwarmHarness, conn: &mut PgConnection) -> Vec<String> {
+    let mut ids: Vec<String> = daimyo_store::memory::store_turns(
+        conn,
+        h.org.as_str(),
+        h.project.as_str(),
+        "notes",
+        &[],
+        None,
+    )
+    .await
+    .expect("turns")
+    .into_iter()
+    .map(|t| t.task_id)
+    .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn concurrent_lease_release_and_acquire_never_strand_a_waiter() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "idle", "states": {"idle": {}}}
+    }))
+    .unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attach");
+    let instance = machine.instance_id.clone();
+    let mut tasks = Vec::new();
+    for i in 0..24 {
+        let deps = h.deps.clone();
+        let instance = instance.clone();
+        let org = h.org.to_string();
+        tasks.push(tokio::spawn(async move {
+            let name = format!("n{i}");
+            let mut tx = deps.store.engine_tx().await.expect("tx");
+            let row = daimyo_store::leases::acquire(
+                &mut tx,
+                &daimyo_store::leases::Request {
+                    id: format!("lease-{i}"),
+                    org_id: org.clone(),
+                    scope_kind: "org".into(),
+                    scope_id: org.clone(),
+                    resource: "env/staging".into(),
+                    mode: "exclusive".into(),
+                    capacity: None,
+                    holder_instance: instance.clone(),
+                    holder_name: name.clone(),
+                    release_on: "run".into(),
+                    ttl_secs: None,
+                },
+            )
+            .await
+            .expect("acquire");
+            tx.commit().await.expect("commit");
+            let mut status = row.status;
+            // A waiter is promoted by whoever releases before it.
+            for _ in 0..400 {
+                if status == "held" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let mut conn = deps.store.engine_conn().await.expect("conn");
+                status = sqlx::query_scalar::<_, String>("SELECT status FROM leases WHERE id = $1")
+                    .bind(format!("lease-{i}"))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("status");
+            }
+            assert_eq!(
+                status, "held",
+                "lease-{i} was stranded behind an empty scope"
+            );
+            let mut tx = deps.store.engine_tx().await.expect("tx");
+            daimyo_store::leases::release(&mut tx, &instance, Some(&name), None)
+                .await
+                .expect("release");
+            daimyo_store::leases::promote(&mut tx, &org, "org", &org)
+                .await
+                .expect("promote");
+            tx.commit().await.expect("commit");
+        }));
+    }
+    for task in tasks {
+        task.await.expect("no stranded waiter");
+    }
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM leases WHERE resource = 'env/staging'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("count");
+    assert_eq!(left, 0);
+}
+
+/// Model counterexample (`daimyo-models` `leases`, "no lock cycle"): the
+/// expiry sweep held the scope while it waited to deliver `granted` to an
+/// instance whose pump held the instance and waited for the scope. The
+/// sweep now gives up while a holder is busy and retries.
+#[tokio::test]
+async fn the_lease_sweep_never_waits_on_a_busy_instance() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "idle", "states": {"idle": {}}}
+    }))
+    .unwrap();
+    let waiter = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attach")
+        .instance_id;
+    let org = h.org.to_string();
+    let mut owner = PgConnection::connect(&h.owner_url).await.expect("connect");
+    // A closed holder whose lease has lapsed (closed holders are not renewed).
+    sqlx::query(
+        "INSERT INTO machine_instances (id, org_id, project, host_kind, host_id, def, def_hash, \
+         snapshot, state, status, principal) SELECT 'zombie', org_id, project, 'session', 'gone', \
+         def, def_hash, snapshot, state, 'closed', principal FROM machine_instances WHERE id = $1",
+    )
+    .bind(&waiter)
+    .execute(&mut owner)
+    .await
+    .expect("holder");
+    let request = |id: &str, holder: &str| daimyo_store::leases::Request {
+        id: id.into(),
+        org_id: org.clone(),
+        scope_kind: "org".into(),
+        scope_id: org.clone(),
+        resource: "env/prod".into(),
+        mode: "exclusive".into(),
+        capacity: None,
+        holder_instance: holder.into(),
+        holder_name: "deploy".into(),
+        release_on: "run".into(),
+        ttl_secs: Some(1),
+    };
+    let mut tx = h.deps.store.engine_tx().await.expect("tx");
+    let held = daimyo_store::leases::acquire(&mut tx, &request("held", "zombie"))
+        .await
+        .expect("acquire");
+    assert_eq!(held.status, "held");
+    let waiting = daimyo_store::leases::acquire(&mut tx, &request("waiting", &waiter))
+        .await
+        .expect("acquire");
+    assert_eq!(waiting.status, "waiting");
+    tx.commit().await.expect("commit");
+    sqlx::query("UPDATE leases SET expires_at = now() - interval '1 minute' WHERE id = 'held'")
+        .execute(&mut owner)
+        .await
+        .expect("lapse");
+
+    // The waiter's pump holds its instance.
+    let mut pump = h.deps.store.engine_tx().await.expect("tx");
+    daimyo_store::machines::lock(&mut pump, &waiter)
+        .await
+        .expect("lock")
+        .expect("instance");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        daimyo_engine::machine_host::tick(&h.deps),
+    )
+    .await
+    .expect("the sweep does not wait on the busy instance")
+    .expect("tick");
+    let status: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, status FROM leases WHERE resource = 'env/prod' ORDER BY id")
+            .fetch_all(&mut owner)
+            .await
+            .expect("leases");
+    assert_eq!(
+        status,
+        [
+            ("held".into(), "held".into()),
+            ("waiting".into(), "waiting".into())
+        ],
+        "the sweep gave up whole"
+    );
+    pump.rollback().await.expect("rollback");
+
+    // Once the instance is free, the next sweep expires, grants and tells.
+    daimyo_engine::machine_host::tick(&h.deps)
+        .await
+        .expect("tick");
+    let status: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, status FROM leases WHERE resource = 'env/prod' ORDER BY id")
+            .fetch_all(&mut owner)
+            .await
+            .expect("leases");
+    assert_eq!(status, [("waiting".into(), "held".into())]);
+    let told: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machine_inbox WHERE instance_id = $1 AND kind = 'lease' AND name = 'granted'",
+    )
+    .bind(&waiter)
+    .fetch_one(&mut owner)
+    .await
+    .expect("inbox");
+    assert_eq!(told, 1);
+}
+
+/// Model counterexample (`daimyo-models` `grants`, "no write outlives its
+/// revocation"): a call read its authority unlocked, so a detach or close
+/// could commit between its check and its write, and the call then issued
+/// a fresh database grant under the revoked authority. A revocation now
+/// waits for the calls holding the store's authority.
+#[tokio::test]
+async fn a_revocation_waits_for_the_calls_holding_the_store() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    ds.create(&h.owner(), &new_store(&h, "ledger", "state", json!({})))
+        .await
+        .expect("store");
+    // A call in flight holds the store's authority.
+    let mut call = h.deps.store.engine_tx().await.expect("tx");
+    daimyo_store::data_stores::lock_authority(&mut call, h.org.as_str(), "ledger", false)
+        .await
+        .expect("shared");
+    let closing = {
+        let ds = data_stores(&h);
+        let owner = h.owner();
+        tokio::spawn(async move { ds.close(&owner, "ledger").await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!closing.is_finished(), "the close waits for the call");
+    call.commit().await.expect("commit");
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .expect("then closes")
+        .expect("join")
+        .expect("close");
+    // A call after it reads the revoked authority.
+    let refused = ds
+        .get(&h.owner(), "ledger")
+        .await
+        .expect_err("a closed store answers as missing");
+    assert_eq!(refused.kind, ProblemKind::NotFound);
+}
+
+/// INV-AUTH-1 on the live PG-19 setup: the database refuses a call it
+/// cannot decide — no policy bundle synced for the org, or a grant
+/// pg_cedar never issued — rather than letting it through.
+#[tokio::test]
+async fn the_database_refuses_without_a_bundle_or_a_live_grant() {
+    use daimyo_engine::stores::cedar;
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        return;
+    };
+    if !cedar::detect(&mut conn).await.cedar {
+        return;
+    }
+    let org = h.org.as_str();
+    data_stores(&h)
+        .create(&h.owner(), &new_store(&h, "ledger", "state", json!({})))
+        .await
+        .expect("store");
+    let reader = Principal::Service {
+        org: h.org.clone(),
+        id: "service:auditor".into(),
+    };
+    let recipient = format!("{org}:{}", reader.sub());
+
+    // No bundle synced yet (a fresh database): a grant and an assertion,
+    // but no policy to permit.
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    let no_bundle = match cedar::ensure_grant(
+        &mut tx, issuer, org, "ledger", &recipient, "service", "read", 1,
+    )
+    .await
+    {
+        Ok(grant) => cedar::bind_and_require(
+            &mut tx,
+            issuer,
+            &reader,
+            &grant,
+            "state::read",
+            org,
+            "ledger",
+        )
+        .await
+        .err(),
+        Err(refused) => Some(refused),
+    };
+    drop(tx);
+    let no_bundle = no_bundle.expect("refused without a bundle");
+    assert_eq!(no_bundle.kind, ProblemKind::NotFound, "{no_bundle:?}");
+
+    // A grant pg_cedar never issued.
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    cedar::sync_policies(&mut tx, issuer, org)
+        .await
+        .expect("bundle");
+    let real = cedar::ensure_grant(
+        &mut tx, issuer, org, "ledger", &recipient, "service", "read", 1,
+    )
+    .await
+    .expect("grant");
+    let forged = cedar::Grant {
+        id: "00000000-0000-4000-8000-000000000000".into(),
+        ..real
+    };
+    let refused = cedar::bind_and_require(
+        &mut tx,
+        issuer,
+        &reader,
+        &forged,
+        "state::read",
+        org,
+        "ledger",
+    )
+    .await
+    .expect_err("an unknown grant is refused");
+    assert_eq!(refused.kind, ProblemKind::NotFound, "{refused:?}");
+}
+
+/// Model counterexample (`daimyo-models` `grants`, "no live grant without
+/// authority"): closing a swarm or session bumped its stores' epoch but
+/// revoked none of their database grants, which stayed live in pg_cedar.
+/// Needs the live PG-19 setup (`deploy/dev/pg19-live.sh`).
+#[tokio::test]
+async fn closing_a_host_revokes_its_stores_database_grants() {
+    use daimyo_engine::stores::cedar;
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        return;
+    };
+    if !cedar::detect(&mut conn).await.cedar {
+        return;
+    }
+    let org = h.org.as_str();
+    let swarm = board_swarm(&h, false).await;
+    data_stores(&h)
+        .create(
+            &h.owner(),
+            &new_store(
+                &h,
+                "scratch",
+                "state",
+                json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+            ),
+        )
+        .await
+        .expect("store");
+    let reader = Principal::Service {
+        org: h.org.clone(),
+        id: "service:auditor".into(),
+    };
+    let recipient = format!("{org}:{}", reader.sub());
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    cedar::sync_policies(&mut tx, issuer, org)
+        .await
+        .expect("bundle");
+    let grant = cedar::ensure_grant(
+        &mut tx, issuer, org, "scratch", &recipient, "service", "read", 1,
+    )
+    .await
+    .expect("grant");
+    tx.commit().await.unwrap();
+
+    h.swarms()
+        .close(&h.owner(), &swarm.id)
+        .await
+        .expect("close");
+
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM cedar_grants WHERE store = 'scratch'")
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(recorded, 0, "the engine forgot the grant");
+    let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+    let refused = cedar::bind_and_require(
+        &mut tx,
+        issuer,
+        &reader,
+        &grant,
+        "state::read",
+        org,
+        "scratch",
+    )
+    .await
+    .expect_err("the database no longer honours it");
+    assert!(
+        matches!(
+            refused.kind,
+            ProblemKind::PolicyDenied | ProblemKind::NotFound
+        ),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_machine_counts_with_bounded_inc_and_dec_and_hears_the_floor() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(
+        &owner,
+        &new_store(
+            &h,
+            "quota",
+            "state",
+            json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+        ),
+    )
+    .await
+    .expect("swarm store");
+    let write = |op: &str, extra: serde_json::Value| {
+        let mut w = json!({"store": "quota", "collection": "slots", "key": "'q'", "op": op});
+        w.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!([{"storeWrite": w}])
+    };
+    let step = |enter: serde_json::Value, written: &str, refused: &str| {
+        json!({"enter": enter, "on": [
+            {"event": {"kind": "store", "name": "written"}, "to": written},
+            {"event": {"kind": "store", "name": "refused"}, "to": refused}
+        ]})
+    };
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "seed",
+            "states": {
+                "seed": step(write("put", json!({"value": "{'left': 1}"})), "bump", "failed"),
+                "bump": step(write("inc", json!({"field": "left", "by": "1 + 1", "max": 3})), "take", "failed"),
+                "take": step(write("dec", json!({"field": "left", "by": "3", "min": 0})), "over", "failed"),
+                "over": step(write("dec", json!({"field": "left", "min": 0})), "failed", "exhausted"),
+                "exhausted": {"terminal": true},
+                "failed": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach");
+    until_swarm(&h, &swarm.id, "exhausted", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.state == "exhausted" || m.state == "failed")
+    })
+    .await;
+    let view = h.swarms().flat_view(&owner, &swarm.id).await.expect("view");
+    assert_eq!(
+        view.machine.unwrap().state,
+        "exhausted",
+        "the floor refused the last dec"
+    );
+    let q = ds
+        .read(&owner, "quota", "slots", "q")
+        .await
+        .expect("record");
+    assert_eq!(q["data"], json!({"left": 0}), "1 + 2 - 3, and no lower");
+    assert_eq!(q["version"], json!(3), "the refused dec wrote nothing");
+
+    // A counter op without its field is refused before the machine runs.
+    let bad: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "a", "states": {"a": {"enter": [{"storeWrite": {
+            "store": "quota", "collection": "c", "key": "'k'", "op": "inc"}}], "terminal": true}}}
+    }))
+    .unwrap();
+    let refused = h
+        .swarms()
+        .attach_machine(&owner, &board_swarm(&h, false).await.id, &bad)
+        .await
+        .expect_err("inc without field is invalid");
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn a_fenced_write_commits_only_while_its_lease_is_held() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(
+        &owner,
+        &new_store(
+            &h,
+            "ledger",
+            "state",
+            json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+        ),
+    )
+    .await
+    .expect("swarm store");
+    let write = |n: i64| {
+        json!({"storeWrite": {"store": "ledger", "collection": "c", "key": "'k'",
+                              "value": format!("{{'n': {n}}}"), "fence": "w"}})
+    };
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "hold",
+            "states": {
+                "hold": {
+                    "enter": [{"acquireLease": {"name": "w", "resource": "ledger/k", "scope": "swarm",
+                                                "releaseOn": "run"}}, write(1)],
+                    "on": [{"event": {"kind": "store", "name": "written"}, "to": "dropped"},
+                           {"event": {"kind": "store", "name": "refused"}, "to": "failed"}]
+                },
+                "dropped": {
+                    "enter": [{"releaseLease": {"name": "w"}}, write(2)],
+                    "on": [{"event": {"kind": "store", "name": "written"}, "to": "failed"},
+                           {"event": {"kind": "store", "name": "refused"}, "to": "fenced"}]
+                },
+                "fenced": {"terminal": true},
+                "failed": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach");
+    until_swarm(&h, &swarm.id, "settled", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.state == "fenced" || m.state == "failed")
+    })
+    .await;
+    let view = h.swarms().flat_view(&owner, &swarm.id).await.expect("view");
+    assert_eq!(view.machine.unwrap().state, "fenced");
+    let k = ds.read(&owner, "ledger", "c", "k").await.expect("record");
+    assert_eq!(
+        k["data"],
+        json!({"n": 1}),
+        "only the write under the held lease"
+    );
+
+    // A caller presenting a token no held lease carries is refused.
+    let stale = ds
+        .write(
+            &owner,
+            "ledger",
+            "c",
+            "k",
+            &state_write(json!({"data": {"n": 3},
+                                "fence": {"resource": "ledger/k", "fencingToken": 1}})),
+        )
+        .await
+        .expect_err("fenced");
+    assert_eq!(stale.kind, ProblemKind::Conflict);
+    assert_eq!(stale.extra.get("code"), Some(&json!("fenced")));
+
+    // A machine fencing with a lease it never acquires is invalid.
+    let bad: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "a", "states": {"a": {"enter": [write(1)], "terminal": true}}}
+    }))
+    .unwrap();
+    let refused = h
+        .swarms()
+        .attach_machine(&owner, &board_swarm(&h, false).await.id, &bad)
+        .await
+        .expect_err("no such lease");
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+}
+
+/// Live only on the PG-19 aether image with an issuer configured
+/// (`DAIMYO_PG_CEDAR_KEY_FILE`, see deploy/dev/pg19-live.sh): the database
+/// decides again under the grant it holds, so an action the grant does not
+/// carry is refused there even if the engine were to allow it.
+#[tokio::test]
+async fn the_database_refuses_an_action_the_grant_does_not_carry() {
+    use daimyo_engine::stores::cedar;
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        return;
+    };
+    if !cedar::detect(&mut conn).await.cedar {
+        return;
+    }
+    let org = h.org.as_str();
+    let ds = data_stores(&h);
+    ds.create(&h.owner(), &new_store(&h, "ledger", "state", json!({})))
+        .await
+        .expect("store");
+    let reader = Principal::Service {
+        org: h.org.clone(),
+        id: "service:auditor".into(),
+    };
+    let recipient = format!("{org}:{}", reader.sub());
+    let decide = |action: &'static str| {
+        let (url, recipient, reader) = (h.owner_url.clone(), recipient.clone(), reader.clone());
+        async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = sqlx::Connection::begin(&mut conn).await.unwrap();
+            cedar::sync_policies(&mut tx, issuer, org)
+                .await
+                .expect("bundle");
+            let grant = cedar::ensure_grant(
+                &mut tx, issuer, org, "ledger", &recipient, "service", "read", 1,
+            )
+            .await
+            .expect("grant");
+            cedar::bind_and_require(&mut tx, issuer, &reader, &grant, action, org, "ledger").await
+        }
+    };
+    decide("state::read").await.expect("a read grant reads");
+    let refused = decide("state::update").await.expect_err("but never writes");
+    assert_eq!(refused.kind, ProblemKind::PolicyDenied);
 }

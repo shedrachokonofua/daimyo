@@ -73,6 +73,8 @@ entity Sandbox in [Org] = {
   "name": String,
   "owner": String,
   "class": String,
+  "swarm"?: String,
+  "swarm_members"?: Set<String>,
   "org": String,
 };
 
@@ -106,6 +108,15 @@ entity MemoryStore in [Org, Project] = {
   "org": String,
   "project": String,
   "owner": String,
+};
+entity DataStore in [Org, Project] = {
+  "name": String,
+  "org": String,
+  "project": String,
+  "kind": String,
+  "owner": String,
+  "scope_kind": String,
+  "scope_id": String,
 };
 entity Schedule in [Project] = {
   "name": String,
@@ -164,6 +175,8 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
     "external_own_task": String,
   }
 };
@@ -178,6 +191,8 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
     "external_own_task": String,
   }
 };
@@ -191,6 +206,8 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
     "external_own_task": String,
   }
 };
@@ -205,6 +222,8 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
     "external_own_task": String,
   }
 };
@@ -218,6 +237,8 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
     "external_own_task": String,
   }
 };
@@ -231,6 +252,8 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
     "external_own_task": String,
   }
 };
@@ -244,6 +267,27 @@ appliesTo {
     "sandboxes": Set<String>,
     "memory": Set<String>,
     "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
+    "external_own_task": String,
+  }
+};
+
+// Data stores (P1b): StateStore records and DocStore documents.
+action "store::create", "store::delete", "store::attach",
+  "state::read", "state::list", "state::create", "state::update", "state::delete",
+  "state::history", "state::restore", "state::delegate",
+  "doc::read", "doc::write", "doc::fork", "doc::merge"
+appliesTo {
+  principal: [User, Service, Task],
+  resource: [Project, DataStore],
+  context: {
+    "calls": Set<String>,
+    "sandboxes": Set<String>,
+    "memory": Set<String>,
+    "memory_write": Set<String>,
+    "stores": Set<String>,
+    "stores_write": Set<String>,
     "external_own_task": String,
   }
 };

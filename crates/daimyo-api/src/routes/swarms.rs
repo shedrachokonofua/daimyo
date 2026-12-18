@@ -1369,3 +1369,456 @@ pub fn item_doc(view: &SwarmItemView) -> SwarmItemDoc {
         updated_at: view.updated_at,
     }
 }
+
+fn swarm_id_or_404(id: String) -> Result<SwarmId, Response> {
+    id.parse::<SwarmId>()
+        .map_err(|_| crate::problem_response(not_found("swarm", id)))
+}
+
+/// `PUT /v1/swarms/{id}/machine`.
+///
+/// Attaches a collective machine to an open swarm, with optional role
+/// pools: `{machine, roles: {<role>: {agent, operation, min, max, scaleOn,
+/// idleTtl, idleRetire}}, input}`. The machine sees `members`, `board` and
+/// `leases`; every swarm event reaches its inbox. Static validation runs
+/// first; a swarm machine may not run turns.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/machine",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = Object,
+    responses(
+        (status = 200, description = "The machine read model after its start.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The swarm is closed or already runs a machine.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The machine is invalid; `issues` lists why.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_machine(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(spec): Json<daimyo_engine::swarm::machine::SwarmMachineSpec>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().attach_machine(&principal, &id, &spec).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/machine`: the swarm machine's flat read model.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/machine",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "The machine read model.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, or it runs no machine.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_swarm_machine(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().machine(&principal, &id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Body of `POST /v1/swarms/{id}/inbox`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmInboxRequest {
+    /// `signal` (the default) or `message`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// The signal's name.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The payload.
+    #[serde(default)]
+    #[schema(value_type = Object)]
+    pub input: Value,
+}
+
+/// `POST /v1/swarms/{id}/inbox`: a signal or message to the swarm machine.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/inbox",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = SwarmInboxRequest,
+    responses(
+        (status = 200, description = "The inbox item, settled or pending.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm, or it runs no machine.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid input or a missing Idempotency-Key.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn post_swarm_inbox(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SwarmInboxRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some(key) = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return crate::problem_response(
+            Problem::new(ProblemKind::InvalidInput).with_detail("Idempotency-Key is required"),
+        );
+    };
+    let item = daimyo_engine::machine_host::DeliverItem {
+        kind: body.kind.unwrap_or_else(|| "signal".to_owned()),
+        name: body.name,
+        input: body.input,
+        idempotency_key: key.to_owned(),
+    };
+    match state.swarms().deliver(&principal, &id, &item).await {
+        Ok(delivered) => Json(json!({
+            "item": delivered.item,
+            "duplicate": delivered.duplicate,
+        }))
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/view`: the swarm on one screen.
+///
+/// The swarm, its machine, members with their session and machine state,
+/// board items, leases in the swarm's scope and any circular waits.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/view",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "The flat swarm view.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_swarm_view(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().flat_view(&principal, &id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Body of `PUT /v1/swarms/{id}/workflow-members/{alias}`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowMemberRequest {
+    /// A workflow in the swarm's project.
+    pub workflow: String,
+}
+
+/// `PUT /v1/swarms/{id}/workflow-members/{alias}`: a workflow member.
+///
+/// Board items assigned to `alias` start one run of the workflow each, as
+/// the caller, with `{item, input}` as the run input; the run's end settles
+/// the item (`succeeded` → done with its output, `failed`/`timed_out` →
+/// failed, `canceled` → canceled). Canceling the item cancels the run.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/workflow-members/{alias}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("alias" = String, Path, description = "Member alias")),
+    request_body = WorkflowMemberRequest,
+    responses(
+        (status = 200, description = "The workflow member.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or workflow.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The alias is taken or the swarm is closed.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_workflow_member(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, alias)): Path<(String, String)>,
+    Json(body): Json<WorkflowMemberRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .add_workflow_member(&principal, &id, &alias, &body.workflow)
+        .await
+    {
+        Ok(member) => Json(member).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/swarms/{id}/workflow-members/{alias}`.
+#[utoipa::path(
+    delete,
+    path = "/v1/swarms/{id}/workflow-members/{alias}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("alias" = String, Path, description = "Member alias")),
+    responses(
+        (status = 204, description = "Removed; its waiting items failed `member_unavailable`."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or member.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn delete_workflow_member(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, alias)): Path<(String, String)>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .remove_workflow_member(&principal, &id, &alias)
+        .await
+    {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Body of `PUT /v1/swarms/{id}/sandboxes/{name}`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmSandboxRequest {
+    /// A sandbox the caller owns.
+    pub sandbox: String,
+    /// Member aliases that may use it; `["*"]` for every member.
+    pub members: Vec<String>,
+}
+
+/// `PUT /v1/swarms/{id}/sandboxes/{name}`: attaches a sandbox.
+///
+/// The named members use it with their own task identity: exec, file read
+/// and write. Only its owner may delete it. Re-putting the same sandbox
+/// under the same name changes `members`. Closing the swarm detaches it.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/sandboxes/{name}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("name" = String, Path, description = "Attachment name")),
+    request_body = SwarmSandboxRequest,
+    responses(
+        (status = 200, description = "The attachment.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied, or the caller does not own the sandbox.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or sandbox.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Already attached elsewhere, or the swarm or sandbox ended.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_sandbox(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, name)): Path<(String, String)>,
+    Json(body): Json<SwarmSandboxRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .attach_sandbox(&principal, &id, &name, &body.sandbox, &body.members)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/swarms/{id}/sandboxes/{name}`: detaches a sandbox.
+#[utoipa::path(
+    delete,
+    path = "/v1/swarms/{id}/sandboxes/{name}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("name" = String, Path, description = "Attachment name")),
+    responses(
+        (status = 204, description = "Detached; the sandbox itself remains."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or attachment.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn delete_swarm_sandbox(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().detach_sandbox(&principal, &id, &name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `PUT /v1/swarms/{id}/governance`: hierarchical and rolling governance.
+///
+/// `{rolling: [{window, usd}], members: {<alias>|role:<name>|*: {budgetUsd,
+/// rolling}}, maxConcurrentTurns, maxConcurrentRuns, agents}`. Explicit
+/// alias allocations may not sum past the swarm budget. Member turns are
+/// refused (`402`/`429`) or clamped to the least headroom.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/governance",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = Object,
+    responses(
+        (status = 200, description = "The governance and its usage now.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid governance.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_governance(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(spec): Json<daimyo_engine::swarm::governance::Governance>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().put_governance(&principal, &id, &spec).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/governance`: the governance and its usage.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/governance",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "The governance and its usage now.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_swarm_governance(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().governance(&principal, &id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Body of `PUT /v1/swarms/{id}/persistence`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmPersistenceRequest {
+    /// Whether the swarm is persistent.
+    pub persistent: bool,
+}
+
+/// `PUT /v1/swarms/{id}/persistence`: an indefinitely addressable team.
+///
+/// A persistent swarm has no time expiry; members sleep cold and a member
+/// whose session ends is renewed under the same alias. It needs a budget.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/persistence",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = SwarmPersistenceRequest,
+    responses(
+        (status = 200, description = "The new setting.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The swarm is closed.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "The swarm has no budget.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_persistence(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<SwarmPersistenceRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .set_persistent(&principal, &id, body.persistent)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

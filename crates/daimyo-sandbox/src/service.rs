@@ -782,6 +782,8 @@ impl SandboxService {
         let row = sandboxes::get(&mut tx, id)
             .await?
             .ok_or_else(|| SandboxError::NotFound { id: id.to_owned() })?;
+        let attached = daimyo_store::swarm_sandboxes::of_sandbox(&mut tx, id).await?;
+        drop(tx);
         self.authorize(
             principal,
             action,
@@ -790,6 +792,8 @@ impl SandboxService {
                 id: row.id.clone(),
                 owner: row.owner.clone(),
                 class: row.class.clone(),
+                swarm: attached.as_ref().map(|a| a.swarm_id.clone()),
+                swarm_members: attached.map(|a| a.members).unwrap_or_default(),
             },
         )
         .await?;

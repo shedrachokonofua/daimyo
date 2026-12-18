@@ -149,7 +149,7 @@ pub(super) async fn settle_background_session_spend(
     daimyo_store::ledger::add_session_spend(&mut tx, &row, month, delta, settled)
         .await
         .map_err(|err| err.to_string())?;
-    super::add_swarm_spend(&mut tx, locked_swarm.as_ref(), delta).await?;
+    super::add_swarm_spend(&mut tx, locked_swarm.as_ref(), session, delta).await?;
     if let Ok(Some((_, _, Some(bg_budget_id)))) =
         daimyo_store::budgets::get_session_accounting(&mut tx, session).await
     {

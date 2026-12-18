@@ -1,0 +1,666 @@
+//! The declarative machine IR shared by session, swarm and workflow hosts
+//! (roadmap D1, #1–#9).
+//!
+//! A machine is data: states, ordered event handlers with CEL guards and
+//! assignments, and the effects a transition asks its host to perform. The
+//! pure kernel in `daimyo-machine` evaluates it without I/O; hosts persist
+//! the instance and apply effects with the primitives they already have
+//! (turns, steers, alarms, board settlement, leases). There is no user-facing
+//! machine resource: a machine belongs to the session or swarm that runs it.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::crd::{AgentTrust, Duration, FreeformJson, GrantSpec};
+
+/// Default `maxTransitions` for a long-lived machine.
+pub const DEFAULT_MAX_TRANSITIONS: u32 = 100_000;
+/// Default causal hop cap across every wake vector (messages, signals,
+/// board events, store wakes): a chain of machine-caused events longer than
+/// this is dead-lettered instead of delivered (D9).
+pub const DEFAULT_HOP_LIMIT: u32 = 16;
+
+fn default_max_transitions() -> u32 {
+    DEFAULT_MAX_TRANSITIONS
+}
+
+fn is_default_max(value: &u32) -> bool {
+    *value == DEFAULT_MAX_TRANSITIONS
+}
+
+/// A declarative state machine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineDef {
+    /// The state a new instance starts in.
+    pub initial: String,
+    /// Typed control-plane variables (#4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<DataDecl>,
+    /// Committed transitions allowed before `onLimit` (or failure).
+    #[serde(
+        default = "default_max_transitions",
+        skip_serializing_if = "is_default_max"
+    )]
+    pub max_transitions: u32,
+    /// State entered when the transition budget runs out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_limit: Option<String>,
+    /// Causal hop cap for events this machine's effects cause; 16 by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_limit: Option<u32>,
+    /// The ceiling every state's capabilities narrow from. `None` means the
+    /// host's own grants, tools and operations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    /// States by name.
+    pub states: BTreeMap<String, StateDef>,
+}
+
+impl MachineDef {
+    /// The effective causal hop cap.
+    pub fn hop_limit(&self) -> u32 {
+        self.hop_limit.unwrap_or(DEFAULT_HOP_LIMIT)
+    }
+}
+
+/// Typed machine `data` (#4): a JSON Schema every committed value must
+/// satisfy, and CEL initializers evaluated once, with `input` bound to the
+/// instance's creation input.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DataDecl {
+    /// JSON Schema of the whole `data` object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<FreeformJson>,
+    /// Initial values: top-level key to CEL expression.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub initial: BTreeMap<String, String>,
+}
+
+/// One state.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StateDef {
+    /// The declared agent operation turns in this state run (#3). `None`
+    /// keeps the session's own operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// Model override for turns in this state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning-effort override for turns in this state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// What LLM context entering this state keeps (D9).
+    #[serde(default, skip_serializing_if = "ContextPolicy::is_carry")]
+    pub context: ContextPolicy,
+    /// How an arrival is treated while a turn is in flight (D9).
+    #[serde(default, skip_serializing_if = "BusyPolicy::is_default")]
+    pub busy: BusyPolicy,
+    /// What a plain message no handler takes does in this state.
+    #[serde(default, skip_serializing_if = "MessagePolicy::is_run")]
+    pub messages: MessagePolicy,
+    /// Narrowed capabilities while in this state (#7, D10). `None` inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    /// Effects performed on every entry into this state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enter: Vec<Action>,
+    /// Ordered event handlers. The first whose matcher and guard pass wins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on: Vec<Handler>,
+    /// Leave the state after a quiet period: a durable alarm the host
+    /// schedules on entry and cancels on exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<StateTimeout>,
+    /// A terminal state: the instance completes on entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+}
+
+/// Context carried into a state (D9).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextPolicy {
+    /// Keep the conversation as it is.
+    #[default]
+    Carry,
+    /// Summarize the conversation before the next turn.
+    Compact,
+    /// Start the next turn from an empty conversation (the workspace stays).
+    Isolated,
+}
+
+impl ContextPolicy {
+    fn is_carry(&self) -> bool {
+        *self == Self::Carry
+    }
+}
+
+/// How an arriving message or turn request is treated while a turn runs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BusyPolicy {
+    /// The default arrival.
+    #[serde(default)]
+    pub mode: BusyMode,
+    /// Senders that may steer the running turn even when `mode` is `queue`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steer_from: Vec<SenderMatch>,
+    /// Senders that may interrupt the running turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupt_from: Vec<SenderMatch>,
+}
+
+impl BusyPolicy {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// The arrival used for a message while a turn is in flight.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum BusyMode {
+    /// Queue behind the running turn.
+    #[default]
+    Queue,
+    /// Deliver into the running turn when its runtime can take a steer.
+    Steer,
+    /// Cancel the running turn and run this next.
+    Interrupt,
+}
+
+/// What a plain `message` no handler takes does.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum MessagePolicy {
+    /// Run it as a turn of the state's operation, under the busy policy.
+    #[default]
+    Run,
+    /// Keep it pending until a later state takes it.
+    Defer,
+    /// Refuse it (it is recorded as rejected with the reason).
+    Reject,
+}
+
+impl MessagePolicy {
+    fn is_run(&self) -> bool {
+        *self == Self::Run
+    }
+}
+
+/// Matches an event's verified provenance (D9).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SenderMatch {
+    /// The sender's kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_kind: Option<AuthorKind>,
+    /// The sender's trust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<AgentTrust>,
+    /// The sender's id or alias (`owner`, a member alias, a principal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
+}
+
+/// Who caused an inbox item. Recorded by the host from the authenticated
+/// caller, never from the payload.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthorKind {
+    /// A person through the API.
+    #[default]
+    User,
+    /// A service principal or trigger.
+    Service,
+    /// Another swarm member or session.
+    Member,
+    /// Daimyo itself (alarms, board events, turn ends, store wakes).
+    Engine,
+    /// A machine's own effect.
+    Machine,
+}
+
+impl AuthorKind {
+    /// The stored spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Service => "service",
+            Self::Member => "member",
+            Self::Engine => "engine",
+            Self::Machine => "machine",
+        }
+    }
+
+    /// Parses the stored spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "user" => Self::User,
+            "service" => Self::Service,
+            "member" => Self::Member,
+            "engine" => Self::Engine,
+            "machine" => Self::Machine,
+            _ => return None,
+        })
+    }
+}
+
+/// Capabilities a state may use (#7, D10). Each `Some` list restricts to its
+/// entries; `None` inherits the enclosing ceiling. A state can only narrow.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    /// Grant names kept (a subset of the session's effective grants).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
+    /// Narrowed grant specs (`grant_scope`), e.g. a branch-limited GitLab grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<Vec<GrantSpec>>,
+    /// Tool names (or `server.*` prefixes) kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// Agent operations turns may run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operations: Option<Vec<String>>,
+    /// Message targets (`owner`, aliases, `role:<name>`, session ids).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_targets: Option<Vec<String>>,
+    /// `pg_cedar` disclosure profiles for attached stores (P1b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_profiles: Option<Vec<String>>,
+}
+
+/// Leave a state after it has been quiet for `after`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StateTimeout {
+    /// How long after entry.
+    pub after: Duration,
+    /// The state entered when it fires.
+    pub to: String,
+}
+
+/// An event handler.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Handler {
+    /// Which inbox items this handler considers.
+    pub event: EventMatch,
+    /// How many matching items a win consumes.
+    #[serde(default, skip_serializing_if = "ConsumeMode::is_one")]
+    pub consume: ConsumeMode,
+    /// CEL over `event` ordering candidates for `latest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_by: Option<String>,
+    /// CEL over `data`/`state`: candidates ordering at or below it are retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersede_through: Option<String>,
+    /// CEL guard over `event` (or `events`), `data`, `state` and `machine`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    /// Data assignments: dotted path under `data` to CEL, applied in order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assign: BTreeMap<String, String>,
+    /// Effects to perform.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+    /// Target state. `None` stays in the current state without re-entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+/// Which items a handler considers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EventMatch {
+    /// The item kind.
+    pub kind: EventKind,
+    /// The item name (`*` suffix matches a prefix).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Provenance the sender must have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<SenderMatch>,
+    /// CEL filter over `event`. False leaves the item for other handlers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<String>,
+}
+
+/// Inbox item kinds: every wake vector enters one inbox (#5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EventKind {
+    /// A conversational message for the session.
+    Message,
+    /// A typed, named signal.
+    Signal,
+    /// A turn of this session ended (payload: outcome, result, failure).
+    TurnEnded,
+    /// A board item changed (payload: item, status, verdict).
+    Board,
+    /// A durable alarm fired.
+    Alarm,
+    /// An approval was resolved.
+    Approval,
+    /// An attached store changed (P1b).
+    Store,
+    /// A lease was granted, lost or released (#16).
+    Lease,
+    /// A swarm member changed state (#11).
+    Member,
+    /// A state timeout fired.
+    Timeout,
+    /// An external JetStream bridge delivered an event.
+    External,
+}
+
+impl EventKind {
+    /// The stored spelling.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Signal => "signal",
+            Self::TurnEnded => "turnEnded",
+            Self::Board => "board",
+            Self::Alarm => "alarm",
+            Self::Approval => "approval",
+            Self::Store => "store",
+            Self::Lease => "lease",
+            Self::Member => "member",
+            Self::Timeout => "timeout",
+            Self::External => "external",
+        }
+    }
+
+    /// Parses the stored spelling.
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "message" => Self::Message,
+            "signal" => Self::Signal,
+            "turnEnded" => Self::TurnEnded,
+            "board" => Self::Board,
+            "alarm" => Self::Alarm,
+            "approval" => Self::Approval,
+            "store" => Self::Store,
+            "lease" => Self::Lease,
+            "member" => Self::Member,
+            "timeout" => Self::Timeout,
+            "external" => Self::External,
+            _ => return None,
+        })
+    }
+}
+
+/// How many items a winning handler consumes.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsumeMode {
+    /// The oldest match.
+    #[default]
+    One,
+    /// Every match pending at this check, bound as `events`.
+    All,
+    /// The greatest by `orderBy` (last arrival by default); the rest are superseded.
+    Latest,
+}
+
+impl ConsumeMode {
+    fn is_one(&self) -> bool {
+        *self == Self::One
+    }
+}
+
+/// An effect a transition asks the host to perform. CEL strings are
+/// evaluated by the kernel; the host receives resolved JSON.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum Action {
+    /// Run a turn (#3). The busy policy decides queue, steer or interrupt.
+    RunTurn(RunTurnAction),
+    /// Deliver into the running turn.
+    Steer(InputAction),
+    /// Cancel the running turn and run this input next.
+    Interrupt(InputAction),
+    /// Send a typed signal to a target (`self`, a member alias, `role:<r>`,
+    /// `owner`, a session id or a workflow run id).
+    Signal(SignalAction),
+    /// Schedule a named durable alarm.
+    Alarm(AlarmAction),
+    /// Cancel a named alarm.
+    CancelAlarm(NameAction),
+    /// Settle a board item.
+    SettleBoard(SettleAction),
+    /// Request a board item.
+    RequestBoard(RequestBoardAction),
+    /// Acquire a lease (#16).
+    AcquireLease(LeaseAction),
+    /// Release a lease (#16).
+    ReleaseLease(NameAction),
+    /// Recruit a swarm member (#15).
+    Recruit(RecruitAction),
+    /// Retire a swarm member (#15).
+    Retire(NameAction),
+    /// Write a record in an attached store (#26).
+    StoreWrite(StoreWriteAction),
+    /// Publish an event to the instance's event stream.
+    Emit(SignalAction),
+}
+
+/// `runTurn`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RunTurnAction {
+    /// Operation; the state's operation when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
+    /// CEL for the turn input; the triggering event's payload when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
+/// An action carrying one CEL input.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InputAction {
+    /// CEL for the input.
+    pub input: String,
+}
+
+/// An action naming one thing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NameAction {
+    /// The name (CEL when it starts with `=`).
+    pub name: String,
+}
+
+/// `signal` / `emit`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalAction {
+    /// Target (CEL when it starts with `=`); ignored for `emit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Signal name.
+    pub name: String,
+    /// CEL input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
+/// `alarm`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AlarmAction {
+    /// Alarm name; re-scheduling a name replaces it.
+    pub name: String,
+    /// Fire after this long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<Duration>,
+    /// CEL for an RFC 3339 instant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+}
+
+/// `settleBoard`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SettleAction {
+    /// CEL for the item id.
+    pub item: String,
+    /// `done` or `failed`.
+    pub outcome: String,
+    /// CEL for the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// `requestBoard`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestBoardAction {
+    /// Item title.
+    pub title: String,
+    /// Member alias or `role:<name>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// CEL input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Name under `data` that receives the new item id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
+}
+
+/// `acquireLease`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseAction {
+    /// Local name the grant is known by in `leases`.
+    pub name: String,
+    /// Resource key, e.g. `env:prod` (CEL when it starts with `=`).
+    pub resource: String,
+    /// `exclusive`, `shared` or `capacity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// Capacity for `capacity` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<u32>,
+    /// `org`, `project` or `swarm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Release on `turn`, `state` (default) or `run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_on: Option<String>,
+    /// Lease TTL; heartbeated while held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<Duration>,
+    /// Grants bound to this lease (capability-bound, D7): a turn the machine
+    /// runs holds them only while this lease is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
+}
+
+/// `recruit`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RecruitAction {
+    /// Role to recruit into.
+    pub role: String,
+    /// Optional alias (CEL when it starts with `=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+/// `storeWrite`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreWriteAction {
+    /// Attached StateStore name (a DocStore changes through patch ops, not
+    /// machine writes).
+    pub store: String,
+    /// Collection.
+    pub collection: String,
+    /// CEL for the record key.
+    pub key: String,
+    /// CEL for the record value (put) or merge patch (patch); unused by
+    /// `delete`, `inc` and `dec`.
+    #[serde(default)]
+    pub value: String,
+    /// `put` (default), `patch`, `delete`, `inc` or `dec`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    /// `inc` / `dec`: the dotted counter field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// `inc` / `dec`: CEL for the positive amount (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// `inc` / `dec`: the floor the counter may not pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    /// `inc` / `dec`: the ceiling the counter may not pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    /// A lease the machine holds, by name: the write carries its fencing
+    /// token and is refused once the lease is no longer held (D7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_builder_machine_round_trips() {
+        let def: MachineDef = serde_json::from_value(json!({
+            "initial": "studying",
+            "data": {"initial": {"attempts": "0"}},
+            "states": {
+                "studying": {
+                    "operation": "study",
+                    "capabilities": {"grants": ["gitlab-read"]},
+                    "on": [{"event": {"kind": "turnEnded"}, "to": "implementing"}]
+                },
+                "implementing": {
+                    "operation": "implement",
+                    "busy": {"mode": "steer", "interruptFrom": [{"authorKind": "user"}]},
+                    "on": [{
+                        "event": {"kind": "signal", "name": "ci.*", "filter": "event.payload.status == 'failed'"},
+                        "assign": {"attempts": "data.attempts + 1"},
+                        "actions": [{"runTurn": {"operation": "diagnose"}}],
+                        "to": "diagnosing"
+                    }]
+                },
+                "diagnosing": {"context": "carry", "terminal": true}
+            }
+        }))
+        .unwrap();
+        assert_eq!(def.max_transitions, DEFAULT_MAX_TRANSITIONS);
+        assert_eq!(def.states["implementing"].busy.mode, BusyMode::Steer);
+        let back: MachineDef = serde_json::from_value(serde_json::to_value(&def).unwrap()).unwrap();
+        assert_eq!(back, def);
+        assert_eq!(EventKind::parse("turnEnded"), Some(EventKind::TurnEnded));
+        assert_eq!(
+            AuthorKind::parse(AuthorKind::Machine.as_str()),
+            Some(AuthorKind::Machine)
+        );
+    }
+}

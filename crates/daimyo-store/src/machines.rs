@@ -1,0 +1,1365 @@
+//! Machine instances, their unified inbox, journal, effects outbox and
+//! timers (roadmap #2, #5, #6).
+//!
+//! A host commits one kernel decision with [`commit`]: the inbox
+//! settlement, the journal row, the outbox effects, the timers and the
+//! compare-and-swap snapshot write share the caller's transaction, so a
+//! crash leaves either all of a transition or none of it.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::Row;
+use sqlx::postgres::{PgConnection, PgRow};
+
+use crate::error::{Result, StoreError};
+
+/// One machine instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstanceRow {
+    /// Instance id.
+    pub id: String,
+    /// Owning org.
+    pub org_id: String,
+    /// Project.
+    pub project: String,
+    /// `session` or `swarm`.
+    pub host_kind: String,
+    /// The session or swarm id.
+    pub host_id: String,
+    /// The pinned definition.
+    pub def: Value,
+    /// Its hash.
+    pub def_hash: String,
+    /// The agent revision it was pinned with, for sessions.
+    pub revision: Option<String>,
+    /// The kernel snapshot.
+    pub snapshot: Value,
+    /// The active state (denormalized from the snapshot).
+    pub state: String,
+    /// `active`, `completed`, `failed` or `closed`.
+    pub status: String,
+    /// The host capability ceiling.
+    pub ceiling: Value,
+    /// The principal effects act as.
+    pub principal: Value,
+    /// The turn the machine waits on.
+    pub turn_task: Option<String>,
+    /// A swarm machine's declared role pools.
+    pub roles: Value,
+    /// CAS version.
+    pub version: i64,
+    /// Journal sequence of the last committed decision.
+    pub journal_seq: i64,
+    /// Whether pending work awaits evaluation.
+    pub needs_pump: bool,
+    /// Created.
+    pub created_at: DateTime<Utc>,
+    /// Last written.
+    pub updated_at: DateTime<Utc>,
+}
+
+macro_rules! instance_columns {
+    () => {
+        "id, org_id, project, host_kind, host_id, def, def_hash, revision, snapshot, state, status, \
+         ceiling, principal, turn_task, roles, version, journal_seq, needs_pump, created_at, updated_at"
+    };
+}
+
+fn instance(row: PgRow) -> Result<InstanceRow> {
+    Ok(InstanceRow {
+        id: row.try_get("id")?,
+        org_id: row.try_get("org_id")?,
+        project: row.try_get("project")?,
+        host_kind: row.try_get("host_kind")?,
+        host_id: row.try_get("host_id")?,
+        def: row.try_get("def")?,
+        def_hash: row.try_get("def_hash")?,
+        revision: row.try_get("revision")?,
+        snapshot: row.try_get("snapshot")?,
+        state: row.try_get("state")?,
+        status: row.try_get("status")?,
+        ceiling: row.try_get("ceiling")?,
+        principal: row.try_get("principal")?,
+        turn_task: row.try_get("turn_task")?,
+        roles: row.try_get("roles")?,
+        version: row.try_get("version")?,
+        journal_seq: row.try_get("journal_seq")?,
+        needs_pump: row.try_get("needs_pump")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    })
+}
+
+/// A new instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewInstance {
+    /// Id.
+    pub id: String,
+    /// Org.
+    pub org_id: String,
+    /// Project.
+    pub project: String,
+    /// `session` or `swarm`.
+    pub host_kind: String,
+    /// Host id.
+    pub host_id: String,
+    /// Definition.
+    pub def: Value,
+    /// Definition hash.
+    pub def_hash: String,
+    /// Pinned revision.
+    pub revision: Option<String>,
+    /// Initial snapshot.
+    pub snapshot: Value,
+    /// Initial state.
+    pub state: String,
+    /// Host ceiling.
+    pub ceiling: Value,
+    /// The principal effects act as.
+    pub principal: Value,
+}
+
+/// Inserts an instance; `false` when the host already has one.
+pub async fn insert(conn: &mut PgConnection, new: &NewInstance) -> Result<bool> {
+    let done = sqlx::query(
+        "INSERT INTO machine_instances (id, org_id, project, host_kind, host_id, def, def_hash, \
+         revision, snapshot, state, ceiling, principal, needs_pump) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,true) \
+         ON CONFLICT (host_kind, host_id) DO NOTHING",
+    )
+    .bind(&new.id)
+    .bind(&new.org_id)
+    .bind(&new.project)
+    .bind(&new.host_kind)
+    .bind(&new.host_id)
+    .bind(&new.def)
+    .bind(&new.def_hash)
+    .bind(&new.revision)
+    .bind(&new.snapshot)
+    .bind(&new.state)
+    .bind(&new.ceiling)
+    .bind(&new.principal)
+    .execute(conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Reads an instance.
+pub async fn get(conn: &mut PgConnection, id: &str) -> Result<Option<InstanceRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?
+    .map(instance)
+    .transpose()
+}
+
+/// Reads the instance a host runs, if it runs one.
+pub async fn get_by_host(
+    conn: &mut PgConnection,
+    host_kind: &str,
+    host_id: &str,
+) -> Result<Option<InstanceRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances WHERE host_kind = $1 AND host_id = $2"
+    ))
+    .bind(host_kind)
+    .bind(host_id)
+    .fetch_optional(conn)
+    .await?
+    .map(instance)
+    .transpose()
+}
+
+/// Locks an instance for a decision.
+pub async fn lock(conn: &mut PgConnection, id: &str) -> Result<Option<InstanceRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(id)
+    .fetch_optional(conn)
+    .await?
+    .map(instance)
+    .transpose()
+}
+
+/// The outcome of [`try_lock`].
+#[derive(Debug)]
+pub enum TryLock {
+    /// Locked for the rest of the transaction.
+    Locked(Box<InstanceRow>),
+    /// Another transaction holds it.
+    Busy,
+    /// No such instance.
+    Missing,
+}
+
+/// Locks an instance without waiting. A transaction that already holds
+/// other locks a pump wants (a lease scope, lease rows) must not wait for
+/// an instance row: the pump holding it may wait on them.
+pub async fn try_lock(conn: &mut PgConnection, id: &str) -> Result<TryLock> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances WHERE id = $1 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        Some(row) => TryLock::Locked(Box::new(instance(row)?)),
+        None if get(conn, id).await?.is_some() => TryLock::Busy,
+        None => TryLock::Missing,
+    })
+}
+
+/// Instances with pending work, oldest first, skipping ones another worker holds.
+pub async fn needing_pump(conn: &mut PgConnection, limit: i64) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM machine_instances WHERE needs_pump AND status = 'active' \
+         ORDER BY updated_at LIMIT $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Lists a project's (or org's) instances of a host kind, newest first.
+pub async fn list(
+    conn: &mut PgConnection,
+    org_id: &str,
+    host_kind: Option<&str>,
+    limit: i64,
+) -> Result<Vec<InstanceRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances \
+         WHERE org_id = $1 AND ($2::text IS NULL OR host_kind = $2) \
+         ORDER BY updated_at DESC LIMIT $3"
+    ))
+    .bind(org_id)
+    .bind(host_kind)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(instance)
+    .collect()
+}
+
+/// An inbox item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InboxRow {
+    /// Id.
+    pub id: String,
+    /// Instance.
+    pub instance_id: String,
+    /// Order.
+    pub seq: i64,
+    /// Kind.
+    pub kind: String,
+    /// Name.
+    pub name: Option<String>,
+    /// Payload.
+    pub payload: Value,
+    /// Provenance kind.
+    pub author_kind: String,
+    /// Provenance trust.
+    pub trust: String,
+    /// Sender.
+    pub sender: Option<String>,
+    /// Causal hop.
+    pub hop: i32,
+    /// Status.
+    pub status: String,
+    /// Why it settled as it did.
+    pub reason: Option<String>,
+    /// The journal row that settled it.
+    pub journal_seq: Option<i64>,
+    /// Arrived.
+    pub created_at: DateTime<Utc>,
+    /// Settled.
+    pub settled_at: Option<DateTime<Utc>>,
+}
+
+macro_rules! inbox_columns {
+    () => {
+        "id, instance_id, seq, kind, name, payload, author_kind, trust, sender, hop, status, \
+         reason, journal_seq, created_at, settled_at"
+    };
+}
+
+fn inbox(row: PgRow) -> Result<InboxRow> {
+    Ok(InboxRow {
+        id: row.try_get("id")?,
+        instance_id: row.try_get("instance_id")?,
+        seq: row.try_get("seq")?,
+        kind: row.try_get("kind")?,
+        name: row.try_get("name")?,
+        payload: row.try_get("payload")?,
+        author_kind: row.try_get("author_kind")?,
+        trust: row.try_get("trust")?,
+        sender: row.try_get("sender")?,
+        hop: row.try_get("hop")?,
+        status: row.try_get("status")?,
+        reason: row.try_get("reason")?,
+        journal_seq: row.try_get("journal_seq")?,
+        created_at: row.try_get("created_at")?,
+        settled_at: row.try_get("settled_at")?,
+    })
+}
+
+/// A new inbox item.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewItem {
+    /// Id.
+    pub id: String,
+    /// Kind.
+    pub kind: String,
+    /// Name.
+    pub name: Option<String>,
+    /// Payload.
+    pub payload: Value,
+    /// Provenance kind (authenticated by the host).
+    pub author_kind: String,
+    /// Provenance trust.
+    pub trust: String,
+    /// Sender.
+    pub sender: Option<String>,
+    /// Causal hop.
+    pub hop: i32,
+    /// Makes delivery at-most-once per instance.
+    pub dedupe_key: Option<String>,
+}
+
+/// The receipt of a delivery.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Receipt {
+    /// The item id (the earlier one for a duplicate).
+    pub id: String,
+    /// Its inbox sequence.
+    pub seq: i64,
+    /// Whether an earlier delivery with the same key already holds it.
+    pub duplicate: bool,
+}
+
+/// Appends an item to an instance's inbox and flags the instance for
+/// evaluation. A repeated `dedupe_key` returns the first receipt.
+pub async fn deliver(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    org_id: &str,
+    item: &NewItem,
+) -> Result<Receipt> {
+    // The instance row lock comes first: a dedupe probe made before it lets
+    // two deliveries of one key both miss, and the second then fails on the
+    // unique constraint instead of returning the first receipt
+    // (INV-INBOX-2; found by the `inbox` model).
+    sqlx::query("SELECT 1 FROM machine_instances WHERE id = $1 FOR UPDATE")
+        .bind(instance_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| StoreError::NotFound {
+            entity: "machine instance",
+            id: instance_id.to_owned(),
+        })?;
+    if let Some(key) = &item.dedupe_key
+        && let Some((id, seq)) = sqlx::query_as::<_, (String, i64)>(
+            "SELECT id, seq FROM machine_inbox WHERE instance_id = $1 AND dedupe_key = $2",
+        )
+        .bind(instance_id)
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await?
+    {
+        return Ok(Receipt {
+            id,
+            seq,
+            duplicate: true,
+        });
+    }
+    let seq: i64 = sqlx::query_scalar(
+        "UPDATE machine_instances SET next_seq = next_seq + 1, needs_pump = true, updated_at = now() \
+         WHERE id = $1 RETURNING next_seq - 1",
+    )
+    .bind(instance_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or_else(|| StoreError::NotFound {
+        entity: "machine instance",
+        id: instance_id.to_owned(),
+    })?;
+    sqlx::query(
+        "INSERT INTO machine_inbox (id, instance_id, org_id, seq, kind, name, payload, author_kind, \
+         trust, sender, hop, dedupe_key) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+    )
+    .bind(&item.id)
+    .bind(instance_id)
+    .bind(org_id)
+    .bind(seq)
+    .bind(&item.kind)
+    .bind(&item.name)
+    .bind(&item.payload)
+    .bind(&item.author_kind)
+    .bind(&item.trust)
+    .bind(&item.sender)
+    .bind(item.hop)
+    .bind(&item.dedupe_key)
+    .execute(conn)
+    .await?;
+    Ok(Receipt {
+        id: item.id.clone(),
+        seq,
+        duplicate: false,
+    })
+}
+
+/// The pending items of an instance, in inbox order (bounded).
+pub async fn pending(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    limit: i64,
+) -> Result<Vec<InboxRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        inbox_columns!(),
+        " FROM machine_inbox WHERE instance_id = $1 AND status = 'pending' \
+         ORDER BY seq LIMIT $2"
+    ))
+    .bind(instance_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(inbox)
+    .collect()
+}
+
+/// Pending item count.
+pub async fn pending_count(conn: &mut PgConnection, instance_id: &str) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM machine_inbox WHERE instance_id = $1 AND status = 'pending'",
+    )
+    .bind(instance_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The latest items of an instance, newest first.
+pub async fn recent_items(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    limit: i64,
+) -> Result<Vec<InboxRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        inbox_columns!(),
+        " FROM machine_inbox WHERE instance_id = $1 ORDER BY seq DESC LIMIT $2"
+    ))
+    .bind(instance_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(inbox)
+    .collect()
+}
+
+/// One item by id.
+pub async fn item(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    id: &str,
+) -> Result<Option<InboxRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        inbox_columns!(),
+        " FROM machine_inbox WHERE instance_id = $1 AND id = $2"
+    ))
+    .bind(instance_id)
+    .bind(id)
+    .fetch_optional(conn)
+    .await?
+    .map(inbox)
+    .transpose()
+}
+
+/// One settled item for [`commit`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settle {
+    /// Item.
+    pub id: String,
+    /// New status.
+    pub status: String,
+    /// Reason.
+    pub reason: Option<String>,
+}
+
+/// A timer change for [`commit`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum TimerChange {
+    /// Schedule or replace.
+    Set {
+        /// Name (`timeout` timers are named `@timeout`).
+        name: String,
+        /// `alarm` or `timeout`.
+        kind: String,
+        /// Due.
+        due_at: DateTime<Utc>,
+        /// Payload delivered when it fires.
+        payload: Value,
+    },
+    /// Cancel.
+    Cancel {
+        /// Name.
+        name: String,
+    },
+}
+
+/// One committed decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Commit {
+    /// The version read under the lock.
+    pub expected_version: i64,
+    /// The new snapshot.
+    pub snapshot: Value,
+    /// Its state.
+    pub state: String,
+    /// The new status.
+    pub status: String,
+    /// The state before.
+    pub from_state: String,
+    /// The winning handler.
+    pub handler: Option<i32>,
+    /// Settled items.
+    pub settled: Vec<Settle>,
+    /// All effects, for the journal.
+    pub effects: Value,
+    /// Effects the host applies after commit (outbox), with their ordinals.
+    pub outbox: Vec<(i32, Value)>,
+    /// Timer changes.
+    pub timers: Vec<TimerChange>,
+    /// `data` after the decision.
+    pub data: Value,
+    /// The bounded trace.
+    pub trace: Value,
+    /// Trace entries dropped.
+    pub trace_dropped: i32,
+    /// Whether work remains (more pending items, or a further step). A
+    /// commit only raises the flag: an item an earlier decision of the same
+    /// pump delivered must not be stranded by a later commit. A pump that
+    /// finds nothing to do clears it.
+    pub needs_pump: bool,
+}
+
+/// Commits a decision atomically with everything it implies. Fails with a
+/// conflict when the instance moved since it was read (CAS on `version`).
+/// Returns the journal sequence written.
+pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit) -> Result<i64> {
+    let seq: Option<i64> = sqlx::query_scalar(
+        "UPDATE machine_instances SET snapshot = $3, state = $4, status = $5, version = version + 1, \
+         journal_seq = journal_seq + 1, needs_pump = needs_pump OR $6, updated_at = now() \
+         WHERE id = $1 AND version = $2 RETURNING journal_seq",
+    )
+    .bind(&instance.id)
+    .bind(c.expected_version)
+    .bind(&c.snapshot)
+    .bind(&c.state)
+    .bind(&c.status)
+    .bind(c.needs_pump)
+    .fetch_optional(&mut *conn)
+    .await?;
+    // The instance moved since it was read: another decision won.
+    let seq = seq.ok_or(StoreError::StaleState)?;
+    for s in &c.settled {
+        sqlx::query(
+            "UPDATE machine_inbox SET status = $3, reason = $4, journal_seq = $5, settled_at = now() \
+             WHERE instance_id = $1 AND id = $2 AND status = 'pending'",
+        )
+        .bind(&instance.id)
+        .bind(&s.id)
+        .bind(&s.status)
+        .bind(&s.reason)
+        .bind(seq)
+        .execute(&mut *conn)
+        .await?;
+    }
+    sqlx::query(
+        "INSERT INTO machine_journal (instance_id, seq, org_id, from_state, to_state, handler, \
+         settled, effects, data, trace, trace_dropped) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    )
+    .bind(&instance.id)
+    .bind(seq)
+    .bind(&instance.org_id)
+    .bind(&c.from_state)
+    .bind(&c.state)
+    .bind(c.handler)
+    .bind(Value::Array(
+        c.settled
+            .iter()
+            .map(|s| serde_json::json!({"id": s.id, "status": s.status, "reason": s.reason}))
+            .collect(),
+    ))
+    .bind(&c.effects)
+    .bind(&c.data)
+    .bind(&c.trace)
+    .bind(c.trace_dropped)
+    .execute(&mut *conn)
+    .await?;
+    for (ordinal, effect) in &c.outbox {
+        sqlx::query(
+            "INSERT INTO machine_effects (instance_id, org_id, journal_seq, ordinal, effect) \
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+        )
+        .bind(&instance.id)
+        .bind(&instance.org_id)
+        .bind(seq)
+        .bind(ordinal)
+        .bind(effect)
+        .execute(&mut *conn)
+        .await?;
+    }
+    for t in &c.timers {
+        match t {
+            TimerChange::Set {
+                name,
+                kind,
+                due_at,
+                payload,
+            } => {
+                sqlx::query(
+                    "INSERT INTO machine_timers (instance_id, name, org_id, kind, due_at, payload) \
+                     VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (instance_id, name) \
+                     DO UPDATE SET kind = $4, due_at = $5, payload = $6",
+                )
+                .bind(&instance.id)
+                .bind(name)
+                .bind(&instance.org_id)
+                .bind(kind)
+                .bind(due_at)
+                .bind(payload)
+                .execute(&mut *conn)
+                .await?;
+            }
+            TimerChange::Cancel { name } => {
+                sqlx::query("DELETE FROM machine_timers WHERE instance_id = $1 AND name = $2")
+                    .bind(&instance.id)
+                    .bind(name)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+        }
+    }
+    Ok(seq)
+}
+
+/// Marks an instance's pending flag without a decision (nothing to do).
+pub async fn clear_pump(conn: &mut PgConnection, id: &str) -> Result<()> {
+    sqlx::query("UPDATE machine_instances SET needs_pump = false WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Settles everything pending on an instance that no longer evaluates
+/// (`rejected`, with `reason`), so its senders see an outcome instead of a
+/// receipt that stays pending forever (INV-INBOX-3; found by the `inbox`
+/// model). Returns how many it settled.
+pub async fn reject_pending(conn: &mut PgConnection, id: &str, reason: &str) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE machine_inbox SET status = 'rejected', reason = $2, settled_at = now() \
+         WHERE instance_id = $1 AND status = 'pending'",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
+
+/// Flags an instance for evaluation.
+pub async fn flag(conn: &mut PgConnection, id: &str) -> Result<()> {
+    sqlx::query("UPDATE machine_instances SET needs_pump = true, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Closes an instance with its host (no further evaluation).
+pub async fn close(conn: &mut PgConnection, host_kind: &str, host_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE machine_instances SET status = 'closed', needs_pump = false, updated_at = now() \
+         WHERE host_kind = $1 AND host_id = $2 AND status = 'active'",
+    )
+    .bind(host_kind)
+    .bind(host_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM machine_timers WHERE instance_id IN \
+         (SELECT id FROM machine_instances WHERE host_kind = $1 AND host_id = $2)",
+    )
+    .bind(host_kind)
+    .bind(host_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Replaces the pinned definition (in-place migration, #28/#10).
+pub async fn repin(
+    conn: &mut PgConnection,
+    id: &str,
+    def: &Value,
+    def_hash: &str,
+    revision: Option<&str>,
+    snapshot: &Value,
+    state: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE machine_instances SET def = $2, def_hash = $3, revision = $4, snapshot = $5, \
+         state = $6, version = version + 1, needs_pump = true, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(def)
+    .bind(def_hash)
+    .bind(revision)
+    .bind(snapshot)
+    .bind(state)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// One due timer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DueTimer {
+    /// Instance.
+    pub instance_id: String,
+    /// Org.
+    pub org_id: String,
+    /// Name.
+    pub name: String,
+    /// `alarm` or `timeout`.
+    pub kind: String,
+    /// Payload.
+    pub payload: Value,
+    /// When it was due.
+    pub due_at: DateTime<Utc>,
+}
+
+/// Claims and deletes due timers (bounded); the caller delivers them in the
+/// same transaction. Each timer is taken together with its instance row,
+/// or skipped while either is locked: a pump holds the instance and then
+/// rewrites the timer, so taking the timer alone and waiting for the
+/// instance closed a lock cycle (found by the `inbox` model).
+pub async fn take_due_timers(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<DueTimer>> {
+    let rows = sqlx::query(
+        "DELETE FROM machine_timers WHERE (instance_id, name) IN \
+         (SELECT t.instance_id, t.name FROM machine_timers t \
+          JOIN machine_instances i ON i.id = t.instance_id \
+          WHERE t.due_at <= $1 ORDER BY t.due_at \
+          LIMIT $2 FOR UPDATE OF t, i SKIP LOCKED) \
+         RETURNING instance_id, org_id, name, kind, payload, due_at",
+    )
+    .bind(now)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(DueTimer {
+                instance_id: row.try_get("instance_id")?,
+                org_id: row.try_get("org_id")?,
+                name: row.try_get("name")?,
+                kind: row.try_get("kind")?,
+                payload: row.try_get("payload")?,
+                due_at: row.try_get("due_at")?,
+            })
+        })
+        .collect()
+}
+
+/// The timers an instance has scheduled.
+pub async fn timers(
+    conn: &mut PgConnection,
+    instance_id: &str,
+) -> Result<Vec<(String, String, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "SELECT name, kind, due_at FROM machine_timers WHERE instance_id = $1 ORDER BY due_at",
+    )
+    .bind(instance_id)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// One outbox effect.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectRow {
+    /// Id.
+    pub id: i64,
+    /// Instance.
+    pub instance_id: String,
+    /// Journal seq.
+    pub journal_seq: i64,
+    /// Ordinal within the decision.
+    pub ordinal: i32,
+    /// The effect.
+    pub effect: Value,
+    /// Attempts so far.
+    pub attempts: i32,
+}
+
+/// Claims pending effects (bounded), oldest first.
+pub async fn claim_effects(
+    conn: &mut PgConnection,
+    instance_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<EffectRow>> {
+    let rows = sqlx::query(
+        "SELECT id, instance_id, journal_seq, ordinal, effect, attempts FROM machine_effects \
+         WHERE status = 'pending' AND ($1::text IS NULL OR instance_id = $1) \
+         ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(instance_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(EffectRow {
+                id: row.try_get("id")?,
+                instance_id: row.try_get("instance_id")?,
+                journal_seq: row.try_get("journal_seq")?,
+                ordinal: row.try_get("ordinal")?,
+                effect: row.try_get("effect")?,
+                attempts: row.try_get("attempts")?,
+            })
+        })
+        .collect()
+}
+
+/// Records an effect's outcome. A failure under the attempt cap stays pending.
+pub async fn finish_effect(
+    conn: &mut PgConnection,
+    id: i64,
+    outcome: std::result::Result<Value, String>,
+    max_attempts: i32,
+) -> Result<()> {
+    match outcome {
+        Ok(result) => {
+            sqlx::query(
+                "UPDATE machine_effects SET status = 'applied', result = $2, applied_at = now(), \
+                 attempts = attempts + 1 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(result)
+            .execute(conn)
+            .await?;
+        }
+        Err(error) => {
+            sqlx::query(
+                "UPDATE machine_effects SET attempts = attempts + 1, error = $2, \
+                 status = CASE WHEN attempts + 1 >= $3 THEN 'failed' ELSE 'pending' END WHERE id = $1",
+            )
+            .bind(id)
+            .bind(error)
+            .bind(max_attempts)
+            .execute(conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Effects of an instance that have not applied yet.
+pub async fn unapplied_effects(
+    conn: &mut PgConnection,
+    instance_id: &str,
+) -> Result<Vec<(i64, Value, String, Option<String>)>> {
+    Ok(sqlx::query_as(
+        "SELECT journal_seq, effect, status, error FROM machine_effects \
+         WHERE instance_id = $1 AND status <> 'applied' ORDER BY id",
+    )
+    .bind(instance_id)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// One journal row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JournalRow {
+    /// Seq.
+    pub seq: i64,
+    /// From.
+    pub from_state: String,
+    /// To.
+    pub to_state: String,
+    /// Handler.
+    pub handler: Option<i32>,
+    /// Settled items.
+    pub settled: Value,
+    /// Effects.
+    pub effects: Value,
+    /// Data after.
+    pub data: Value,
+    /// Trace.
+    pub trace: Value,
+    /// Dropped trace entries.
+    pub trace_dropped: i32,
+    /// When.
+    pub created_at: DateTime<Utc>,
+}
+
+/// The latest journal rows of an instance, newest first.
+pub async fn journal(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    limit: i64,
+) -> Result<Vec<JournalRow>> {
+    let rows = sqlx::query(
+        "SELECT seq, from_state, to_state, handler, settled, effects, data, trace, trace_dropped, \
+         created_at FROM machine_journal WHERE instance_id = $1 ORDER BY seq DESC LIMIT $2",
+    )
+    .bind(instance_id)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(JournalRow {
+                seq: row.try_get("seq")?,
+                from_state: row.try_get("from_state")?,
+                to_state: row.try_get("to_state")?,
+                handler: row.try_get("handler")?,
+                settled: row.try_get("settled")?,
+                effects: row.try_get("effects")?,
+                data: row.try_get("data")?,
+                trace: row.try_get("trace")?,
+                trace_dropped: row.try_get("trace_dropped")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
+/// Records the turn the machine now waits on (`None` once it ended).
+pub async fn set_turn_task(conn: &mut PgConnection, id: &str, task: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE machine_instances SET turn_task = $2 WHERE id = $1")
+        .bind(id)
+        .bind(task)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// The instance waiting on `task`, if any.
+pub async fn waiting_on(conn: &mut PgConnection, task: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM machine_instances WHERE turn_task = $1 AND status = 'active'",
+    )
+    .bind(task)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Instances whose awaited turn already ended (a missed completion hook):
+/// `(instance, org, task, task state, task result)`.
+pub async fn ended_turns(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<(String, String, String, String, Option<Value>)>> {
+    Ok(sqlx::query_as(
+        "SELECT mi.id, mi.org_id, t.id, t.state, t.result FROM machine_instances mi \
+         JOIN tasks t ON t.id = mi.turn_task \
+         WHERE mi.status = 'active' AND t.state IN \
+         ('succeeded','needs_review','failed','canceled','timed_out','lost') LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?)
+}
+
+/// Fails an instance whose evaluation could not proceed.
+pub async fn fail(conn: &mut PgConnection, id: &str, reason: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE machine_instances SET status = 'failed', needs_pump = false, \
+         snapshot = jsonb_set(snapshot, '{failure}', to_jsonb($2::text)), version = version + 1, \
+         updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Sets a swarm machine's role pools.
+pub async fn set_roles(conn: &mut PgConnection, id: &str, roles: &Value) -> Result<()> {
+    sqlx::query("UPDATE machine_instances SET roles = $2 WHERE id = $1")
+        .bind(id)
+        .bind(roles)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Active instances of a host kind (bounded), for reconcilers.
+pub async fn active_of_kind(
+    conn: &mut PgConnection,
+    host_kind: &str,
+    limit: i64,
+) -> Result<Vec<InstanceRow>> {
+    sqlx::query(concat!(
+        "SELECT ",
+        instance_columns!(),
+        " FROM machine_instances WHERE host_kind = $1 AND status = 'active' ORDER BY updated_at LIMIT $2"
+    ))
+    .bind(host_kind)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(instance)
+    .collect()
+}
+
+/// Patches one top-level key of an instance's snapshot `data` (a bound
+/// board item id, #12), bumping its version.
+pub async fn bind_data(conn: &mut PgConnection, id: &str, key: &str, value: &Value) -> Result<()> {
+    sqlx::query(
+        "UPDATE machine_instances SET snapshot = jsonb_set(snapshot, ARRAY['data', $2], $3, true), \
+         version = version + 1, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(key)
+    .bind(value)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Maps a swarm event to the inbox item a swarm machine sees (#13):
+/// `(kind, name)`, or `None` for events a machine does not take.
+pub fn swarm_event_item(kind: &str, payload: &Value) -> Option<(&'static str, Option<String>)> {
+    let action = payload.get("action").and_then(Value::as_str);
+    match kind {
+        "swarm.member" => Some(("member", action.map(str::to_owned))),
+        "swarm.item" => Some((
+            "board",
+            match action {
+                // An update is named by the status it reached: `done`, `failed`, ….
+                Some("updated") => payload
+                    .pointer("/item/status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                other => other.map(str::to_owned),
+            },
+        )),
+        "swarm.approval" => Some(("approval", action.map(str::to_owned))),
+        "swarm.idle" => Some(("external", Some("idle".to_owned()))),
+        "swarm.state" => Some((
+            "external",
+            payload
+                .get("state")
+                .and_then(Value::as_str)
+                .map(|s| format!("swarm.{s}")),
+        )),
+        // Only messages addressed to the swarm itself reach its machine.
+        "swarm.message" => payload
+            .get("to")
+            .and_then(Value::as_array)
+            .is_some_and(|to| to.iter().any(|t| t == "swarm"))
+            .then_some(("message", None)),
+        _ => None,
+    }
+}
+
+/// Delivers a swarm event into the swarm's machine inbox, in the event's
+/// transaction (reactive boards, #13). No-op for a swarm without a machine.
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_swarm_event(
+    conn: &mut PgConnection,
+    swarm: &str,
+    org: &str,
+    kind: &str,
+    actor: &str,
+    author_kind: &str,
+    payload: &Value,
+    seq: i64,
+) -> Result<()> {
+    let hop = payload
+        .get("hop")
+        .and_then(Value::as_i64)
+        .and_then(|h| i32::try_from(h).ok())
+        .unwrap_or(0);
+    let author_kind = match author_kind {
+        "user" | "service" | "member" | "engine" | "machine" => author_kind.to_owned(),
+        _ => "engine".to_owned(),
+    };
+    let item = |kind: &str, name: Option<String>, dedupe: String| NewItem {
+        id: ulid::Ulid::generate().to_string(),
+        kind: kind.to_owned(),
+        name,
+        payload: payload.clone(),
+        author_kind: author_kind.clone(),
+        trust: "private".to_owned(),
+        sender: Some(actor.to_owned()),
+        hop,
+        dedupe_key: Some(dedupe),
+    };
+    if let Some((item_kind, name)) = swarm_event_item(kind, payload) {
+        let instance: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status = 'active'",
+        )
+        .bind(swarm)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(instance) = instance {
+            deliver(
+                conn,
+                &instance,
+                org,
+                &item(item_kind, name, format!("swarm-event:{seq}")),
+            )
+            .await?;
+        }
+    }
+    // Member machines hear the board items assigned to them and the
+    // messages addressed to them (#13).
+    for (alias, item_kind, name) in member_recipients(kind, payload) {
+        if alias == actor {
+            continue;
+        }
+        let instance: Option<String> = sqlx::query_scalar(
+            "SELECT mi.id FROM sessions s JOIN machine_instances mi \
+             ON mi.host_kind = 'session' AND mi.host_id = s.id AND mi.status = 'active' \
+             WHERE s.swarm_id = $1 AND s.swarm_alias = $2 AND s.state <> 'closed'",
+        )
+        .bind(swarm)
+        .bind(&alias)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(instance) = instance {
+            deliver(
+                conn,
+                &instance,
+                org,
+                &item(item_kind, name, format!("swarm-event:{seq}:{alias}")),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// The member aliases a swarm event concerns, with the inbox item it
+/// becomes for each: the assignee of a board item, the recipients of a
+/// message.
+pub fn member_recipients(
+    kind: &str,
+    payload: &Value,
+) -> Vec<(String, &'static str, Option<String>)> {
+    let aliases = |v: Option<&Value>| -> Vec<String> {
+        match v {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let reserved = |a: &String| a != "swarm" && a != "owner";
+    match kind {
+        "swarm.item" => {
+            let name = swarm_event_item(kind, payload).and_then(|(_, name)| name);
+            aliases(payload.pointer("/item/assignee"))
+                .into_iter()
+                .filter(reserved)
+                .map(|a| (a, "board", name.clone()))
+                .collect()
+        }
+        "swarm.message" => aliases(payload.get("to"))
+            .into_iter()
+            .filter(reserved)
+            .map(|a| (a, "message", None))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Appends an effect a decision added after its commit (a delivery to
+/// another instance, swarm work). Its ordinal follows the decision's own,
+/// taken under the instance lock the caller holds.
+pub async fn push_effect(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    org_id: &str,
+    journal_seq: i64,
+    effect: &Value,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO machine_effects (instance_id, org_id, journal_seq, ordinal, effect) \
+         SELECT $1, $2, $3, GREATEST(10000, COALESCE(MAX(ordinal), 0) + 1), $4 \
+         FROM machine_effects WHERE instance_id = $1 AND journal_seq = $3",
+    )
+    .bind(instance_id)
+    .bind(org_id)
+    .bind(journal_seq)
+    .bind(effect)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// One swarm member as a swarm machine sees it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberProjection {
+    /// Alias.
+    pub alias: String,
+    /// Its session.
+    pub session_id: String,
+    /// Session state (`hot`, `cold`, …).
+    pub session_state: String,
+    /// Last activity.
+    pub last_activity_at: DateTime<Utc>,
+    /// Its machine's state, when it runs one.
+    pub machine_state: Option<String>,
+    /// Its machine's status.
+    pub machine_status: Option<String>,
+    /// The turn its machine waits on.
+    pub turn_task: Option<String>,
+}
+
+/// The open members of a swarm with their machine state (#11).
+pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<MemberProjection>> {
+    let rows = sqlx::query(
+        "SELECT s.swarm_alias, s.id, s.state, s.last_activity_at, mi.state AS machine_state, \
+         mi.status AS machine_status, mi.turn_task FROM sessions s \
+         LEFT JOIN machine_instances mi ON mi.host_kind = 'session' AND mi.host_id = s.id \
+         WHERE s.swarm_id = $1 AND s.state <> 'closed' AND s.swarm_alias IS NOT NULL \
+         ORDER BY s.swarm_alias",
+    )
+    .bind(swarm)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(MemberProjection {
+                alias: row.try_get("swarm_alias")?,
+                session_id: row.try_get("id")?,
+                session_state: row.try_get("state")?,
+                last_activity_at: row.try_get("last_activity_at")?,
+                machine_state: row.try_get("machine_state")?,
+                machine_status: row.try_get("machine_status")?,
+                turn_task: row.try_get("turn_task")?,
+            })
+        })
+        .collect()
+}
+
+/// One board item, brief.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardBrief {
+    /// Id.
+    pub id: String,
+    /// Title.
+    pub title: String,
+    /// Status.
+    pub status: String,
+    /// Assignee alias.
+    pub assignee: Option<String>,
+    /// The role pool it waits for, when requested as `role:<name>`.
+    pub role: Option<String>,
+    /// CAS version.
+    pub version: i64,
+    /// Blockers.
+    pub blocked_by: Vec<String>,
+}
+
+/// A swarm's board items, newest last (bounded).
+pub async fn board_brief(
+    conn: &mut PgConnection,
+    swarm: &str,
+    limit: i64,
+) -> Result<Vec<BoardBrief>> {
+    let rows = sqlx::query(
+        "SELECT id, title, status, assignee, version, blocked_by, metadata->>'role' AS role \
+         FROM board_items \
+         WHERE swarm_id = $1 ORDER BY created_at LIMIT $2",
+    )
+    .bind(swarm)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(BoardBrief {
+                id: row.try_get("id")?,
+                title: row.try_get("title")?,
+                status: row.try_get("status")?,
+                assignee: row.try_get("assignee")?,
+                role: row.try_get("role")?,
+                version: row.try_get("version")?,
+                blocked_by: row.try_get("blocked_by")?,
+            })
+        })
+        .collect()
+}
+
+/// The board item a machine effect created, if it did (idempotent apply).
+pub async fn board_item_by_effect(
+    conn: &mut PgConnection,
+    swarm: &str,
+    key: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM board_items WHERE swarm_id = $1 AND metadata->>'machineEffect' = $2 LIMIT 1",
+    )
+    .bind(swarm)
+    .bind(key)
+    .fetch_optional(conn)
+    .await?)
+}
+
+#[cfg(test)]
+mod recipient_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn board_assignees_and_message_recipients_reach_member_machines() {
+        let item =
+            json!({"action": "updated", "item": {"status": "done", "assignee": "builder-1"}});
+        assert_eq!(
+            member_recipients("swarm.item", &item),
+            vec![("builder-1".to_owned(), "board", Some("done".to_owned()))]
+        );
+        let msg = json!({"to": ["a", "swarm", "owner", "b"]});
+        let to: Vec<String> = member_recipients("swarm.message", &msg)
+            .into_iter()
+            .map(|r| r.0)
+            .collect();
+        assert_eq!(to, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(member_recipients("swarm.member", &json!({"to": "a"})).is_empty());
+    }
+}

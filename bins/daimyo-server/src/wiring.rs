@@ -396,6 +396,16 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // Session machines (roadmap #2–#8): missed turn ends, alarms and
+        // state timeouts, flagged instances and outboxed effects.
+        let machine_deps = deps.clone();
+        spawn_supervised(&mut tasks, "machine host", &shutdown, move |shutdown| {
+            let deps = machine_deps.clone();
+            async move {
+                daimyo_engine::machine_host::run(deps, shutdown).await;
+                Ok(())
+            }
+        });
         // The workflow engine (§11.3): advance, timer and reconciliation loops.
         let engine_workflow_deps = workflow_deps.clone();
         spawn_supervised(&mut tasks, "workflow engine", &shutdown, move |shutdown| {
@@ -404,6 +414,18 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                     .with_backstop(work_backstop);
             async move {
                 workflow_engine.run(shutdown).await;
+                Ok(())
+            }
+        });
+        // Workflow swarm members (#12): board items assigned to a workflow
+        // member start runs; canceled items cancel them.
+        let member_deps = workflow_deps.clone();
+        let member_authz = authz_source(store.share());
+        spawn_supervised(&mut tasks, "workflow members", &shutdown, move |shutdown| {
+            let member_deps = member_deps.clone();
+            let member_authz = member_authz.clone();
+            async move {
+                daimyo_workflow::board_members::run(member_deps, member_authz, shutdown).await;
                 Ok(())
             }
         });
@@ -450,6 +472,20 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // Data store upkeep (#22): expired records become tombstones.
+        let stores_deps = deps.clone();
+        spawn_supervised(
+            &mut tasks,
+            "data store upkeep",
+            &shutdown,
+            move |shutdown| {
+                let stores_deps = stores_deps.clone();
+                async move {
+                    daimyo_engine::stores::run(stores_deps, shutdown).await;
+                    Ok(())
+                }
+            },
+        );
         // The trigger consumer (§12.3, W6): durable per-org consumers over the
         // trigger and state streams, starting tasks idempotently.
         let trigger_deps = workflow_deps.clone();

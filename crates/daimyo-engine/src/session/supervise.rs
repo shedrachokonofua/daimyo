@@ -2985,6 +2985,8 @@ impl Guard {
                 None,
                 None,
                 None,
+                None,
+                None,
             )
             .await
             .map_err(|e| format!("steer fallback admission: {e:?}"))?;
@@ -3236,6 +3238,10 @@ impl Guard {
             None
         };
         let resumed = resumed || resume.is_some();
+        // A turn with a context policy (D9) is delivered as resumed with the
+        // transcript cut at it: the agent seeds its conversation from that
+        // instead of the one it holds.
+        let resumed = self.apply_context_policy(turn).await? || resumed;
         let mut context = TaskContext {
             id: turn.task_id().map_err(|e| e.to_string())?,
             org: self.org()?,
@@ -3292,6 +3298,61 @@ impl Guard {
             input: turn.input.clone(),
             task: context,
         })
+    }
+
+    /// Applies `turn`'s context policy, once: `isolated` cuts the
+    /// conversation at the turn, `compact` cuts it and keeps a bounded
+    /// digest of what the agent saw. Returns whether the turn carries one.
+    async fn apply_context_policy(&self, turn: &tasks::TaskRow) -> Result<bool, String> {
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let policy: Option<String> =
+            sqlx::query_scalar("SELECT context_policy FROM tasks WHERE id = $1")
+                .bind(&turn.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?
+                .flatten();
+        let Some(policy) = policy
+            .as_deref()
+            .and_then(crate::session::context::Policy::parse)
+        else {
+            return Ok(false);
+        };
+        let number = self.turn_number(turn).await?;
+        let floor: Option<i32> =
+            sqlx::query_scalar("SELECT context_floor FROM sessions WHERE id = $1 FOR UPDATE")
+                .bind(&self.row.id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        if floor == i32::try_from(number).ok() {
+            // Already cut for this turn (a redelivery): keep the same cut.
+            return Ok(true);
+        }
+        let digest = match policy {
+            crate::session::context::Policy::Isolated => None,
+            crate::session::context::Policy::Compact => {
+                let seen = self.history().await?;
+                Some(
+                    serde_json::to_value(crate::session::context::digest(&seen, number))
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+        };
+        sqlx::query("UPDATE sessions SET context_floor = $2, context_digest = $3 WHERE id = $1")
+            .bind(&self.row.id)
+            .bind(i32::try_from(number).unwrap_or(i32::MAX))
+            .bind(digest)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(true)
     }
 
     /// The turn number stored on the turn task (§11a.7).
@@ -3404,6 +3465,18 @@ impl Guard {
                 });
             }
         }
+        // A context policy (D9) cut the conversation: rebuild from the cut.
+        let (floor, digest): (Option<i32>, Option<Value>) =
+            sqlx::query_as("SELECT context_floor, context_digest FROM sessions WHERE id = $1")
+                .bind(session.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        let mut entries = crate::session::context::cut(
+            entries,
+            floor.and_then(|f| u32::try_from(f).ok()),
+            digest.and_then(|d| serde_json::from_value(d).ok()),
+        );
         while serde_json::to_vec(&entries)
             .map(|bytes| bytes.len())
             .unwrap_or(0)

@@ -80,6 +80,8 @@ pub struct ApiState {
     sessions: daimyo_engine::session::Sessions,
     /// Creates and coordinates runtime swarms (SPEC-0005).
     swarms: daimyo_engine::Swarms,
+    /// StateStore and DocStore data stores (P1b).
+    data_stores: daimyo_engine::stores::DataStores,
     /// Manages organization-owned runtime `Budget` resources (§8.4–8.5).
     budgets: daimyo_engine::Budgets,
     /// The last NATS probe `/readyz` reports; the server's background
@@ -258,6 +260,7 @@ impl ApiState {
                 )),
             ),
             swarms: daimyo_engine::Swarms::new(engine.clone()),
+            data_stores: daimyo_engine::stores::DataStores::new(engine.clone()),
             budgets: daimyo_engine::Budgets::new(engine),
             nats_health: Arc::new(crate::NatsHealth::new()),
             managed_store: None,
@@ -374,6 +377,11 @@ impl ApiState {
     /// The runtime swarm service the swarm routes and MCP swarm tools call (SPEC-0005).
     pub fn swarms(&self) -> &daimyo_engine::Swarms {
         &self.swarms
+    }
+
+    /// The data store service (StateStore, DocStore).
+    pub fn data_stores(&self) -> &daimyo_engine::stores::DataStores {
+        &self.data_stores
     }
 
     /// The store behind the engine.

@@ -190,6 +190,12 @@ pub enum Command {
         #[command(subcommand)]
         action: MemoryAction,
     },
+    /// Read and write StateStores and DocStores (#21-#23).
+    Stores {
+        /// The subcommand.
+        #[command(subcommand)]
+        action: StoresAction,
+    },
     /// Verify the org audit hash chain (section 15.2).
     Audit {
         /// The subcommand.
@@ -504,6 +510,35 @@ pub enum SessionsAction {
         /// JSON input queued as the next turn.
         #[arg(long)]
         message: Option<String>,
+    },
+    /// Show a session machine: state, data, what it accepts, inbox and journal.
+    /// With `--probe`, dry-run the machine on a message or signal instead.
+    Machine {
+        /// The session id.
+        id: String,
+        /// Dry-run this kind of item (`message` or `signal`); nothing is written.
+        #[arg(long)]
+        probe: Option<String>,
+        /// The probe signal's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The probe's JSON payload.
+        #[arg(long)]
+        input: Option<String>,
+    },
+    /// Deliver a message or a named signal into a session machine's inbox.
+    Inbox {
+        /// The session id.
+        id: String,
+        /// `message` (default) or `signal`.
+        #[arg(long, default_value = "message")]
+        kind: String,
+        /// The signal's name.
+        #[arg(long)]
+        name: Option<String>,
+        /// The JSON payload (a bare string is sent as text).
+        #[arg(long)]
+        input: Option<String>,
     },
     /// List, schedule or cancel durable wake-up alarms on a session (SPEC-0005 Stage 2).
     Alarms {
@@ -869,6 +904,27 @@ pub enum WorkflowsAction {
         /// The workflow run id.
         id: String,
     },
+    /// Explain whether an event or signal would wake a run's waits, and why
+    /// not. A dry run: nothing is delivered or consumed.
+    Explain {
+        /// The workflow run id.
+        id: String,
+        /// Explain a signal already in the run's inbox, by id.
+        #[arg(long, conflicts_with_all = ["signal", "event"])]
+        signal_id: Option<String>,
+        /// Explain a signal not yet sent, by name (input from `--input`).
+        #[arg(long, conflicts_with = "event")]
+        signal: Option<String>,
+        /// A CloudEvent JSON file to explain against `waitEvent` steps.
+        #[arg(long, requires = "subject")]
+        event: Option<std::path::PathBuf>,
+        /// The NATS subject the event arrives on.
+        #[arg(long)]
+        subject: Option<String>,
+        /// The signal input, as JSON.
+        #[arg(long, default_value = "null")]
+        input: String,
+    },
     /// Follow a workflow run until it ends (§11.5).
     Watch {
         /// The workflow run id.
@@ -1162,6 +1218,138 @@ pub enum FilesAction {
         org: Option<String>,
         /// The object key.
         key: String,
+    },
+}
+
+/// What `daimyoctl stores` does (#21-#23).
+///
+/// A StateStore holds versioned JSON records by collection and id, queried
+/// through declared projections; a DocStore holds documents changed by
+/// patch ops with stale-read checks.
+#[derive(Debug, Subcommand)]
+pub enum StoresAction {
+    /// List a project's stores the caller can read.
+    Ls {
+        /// The org; defaults to the configured one.
+        #[arg(long)]
+        org: Option<String>,
+        /// The project.
+        #[arg(long)]
+        project: String,
+    },
+    /// Show one store.
+    Get {
+        /// The store name.
+        store: String,
+    },
+    /// Read one StateStore record.
+    Read {
+        /// The store name.
+        store: String,
+        /// The collection.
+        collection: String,
+        /// The record id.
+        id: String,
+    },
+    /// Write one StateStore record: put, patch, delete, restore, inc or dec.
+    Write {
+        /// The store name.
+        store: String,
+        /// The collection.
+        collection: String,
+        /// The record id.
+        id: String,
+        /// `put` (default), `patch`, `delete`, `restore`, `inc` or `dec`.
+        #[arg(long)]
+        op: Option<String>,
+        /// The record (put) or merge patch (patch), as JSON; `-` reads stdin.
+        #[arg(long)]
+        data: Option<String>,
+        /// Optimistic-concurrency guard; 0 creates.
+        #[arg(long)]
+        expected_version: Option<i64>,
+        /// restore: the version to bring back.
+        #[arg(long)]
+        restore_version: Option<i64>,
+        /// inc/dec: the dotted counter field.
+        #[arg(long)]
+        field: Option<String>,
+        /// inc/dec: the positive amount (default 1).
+        #[arg(long)]
+        by: Option<i64>,
+        /// inc/dec: the floor.
+        #[arg(long, allow_hyphen_values = true)]
+        min: Option<i64>,
+        /// inc/dec: the ceiling.
+        #[arg(long, allow_hyphen_values = true)]
+        max: Option<i64>,
+        /// Retry identity: a repeat answers from its receipt.
+        #[arg(long)]
+        request_id: Option<String>,
+        /// put: expire after this many seconds.
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        /// Fence the write with a held lease: `resource:fencingToken`.
+        #[arg(long)]
+        fence: Option<String>,
+    },
+    /// List one record's versions, newest first.
+    History {
+        /// The store name.
+        store: String,
+        /// The collection.
+        collection: String,
+        /// The record id.
+        id: String,
+    },
+    /// Query a StateStore through a projection.
+    Query {
+        /// The store name.
+        store: String,
+        /// The projection.
+        projection: String,
+        /// A filter `field:op:value` (op eq, ne, gt, gte, lt, lte, exists;
+        /// value as JSON or text); repeatable, ANDed.
+        #[arg(long = "filter")]
+        filters: Vec<String>,
+        /// Sort by this projected field.
+        #[arg(long)]
+        sort: Option<String>,
+        /// Sort descending.
+        #[arg(long)]
+        desc: bool,
+        /// At most this many rows (up to 100).
+        #[arg(long)]
+        limit: Option<i64>,
+        /// Resume from this cursor.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Read one DocStore document with its version.
+    DocGet {
+        /// The store name.
+        store: String,
+        /// The document.
+        doc: String,
+    },
+    /// Apply one change to a DocStore document.
+    DocPatch {
+        /// The store name.
+        store: String,
+        /// The document.
+        doc: String,
+        /// The ops, as a JSON array; `-` reads stdin.
+        #[arg(long)]
+        ops: String,
+        /// The version read; edits to paths changed since are refused.
+        #[arg(long)]
+        read_version: Option<String>,
+        /// `error` (default) or `merge`.
+        #[arg(long)]
+        on_stale: Option<String>,
+        /// A commit message.
+        #[arg(long)]
+        message: Option<String>,
     },
 }
 

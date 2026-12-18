@@ -16,7 +16,23 @@ metadata:
     {{- include "daimyo.labels" . | nindent 4 }}
 spec:
   instances: {{ .Values.cnpg.instances }}
+  {{- $aether := .Values.cnpg.aether | default dict }}
+  {{- if $aether.enabled }}
+  # The aether PostgreSQL 19 image (pg_cedar, pg_lattice, pg_loro). Never
+  # point it at PG17 storage: a major upgrade needs a planned migration.
+  imageName: {{ $aether.imageName }}
+  postgresql:
+    shared_preload_libraries:
+      {{- range $aether.preload }}
+      - {{ . }}
+      {{- end }}
+    {{- with $aether.parameters }}
+    parameters:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- else }}
   imageName: {{ .Values.cnpg.imageName }}
+  {{- end }}
   storage:
     size: {{ .Values.cnpg.storageSize | quote }}
     {{- with .Values.cnpg.storageClass }}
@@ -66,7 +82,11 @@ spec:
   {{- with .Values.cnpg.extraSpec }}
   {{- toYaml . | nindent 2 }}
   {{- end }}
-{{- with .Values.cnpg.extensions }}
+{{- $extensions := .Values.cnpg.extensions | default list }}
+{{- if ((.Values.cnpg.aether).enabled) }}
+{{- $extensions = concat $extensions (.Values.cnpg.aether.extensions | default list) }}
+{{- end }}
+{{- with $extensions }}
 ---
 # The extensions the migrations need and the database's owner, who is no
 # superuser, cannot create (`vector`, migration 0067). The operator creates

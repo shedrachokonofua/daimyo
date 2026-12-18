@@ -102,6 +102,10 @@ pub enum Resource {
         owner: String,
         /// The sandbox class the sandbox was created from.
         class: String,
+        /// The swarm the sandbox is attached to, if any (roadmap #17).
+        swarm: Option<String>,
+        /// The member aliases of `swarm` that may use it (`*` for all).
+        swarm_members: Vec<String>,
     },
     /// A sandbox class an org offers.
     SandboxClass {
@@ -138,6 +142,23 @@ pub enum Resource {
         project: String,
         /// The §11c.1 prefix the key lives under.
         prefix: String,
+    },
+    /// A StateStore or DocStore (P1b, #22/#23).
+    DataStore {
+        /// The owning organization.
+        org: OrgName,
+        /// The project the store belongs to.
+        project: ProjectName,
+        /// The store's name.
+        name: String,
+        /// `state` or `doc`.
+        kind: String,
+        /// The principal `sub` that created it.
+        owner: String,
+        /// `org`, `project`, `swarm` or `session`.
+        scope_kind: String,
+        /// The scope's id.
+        scope_id: String,
     },
     /// A memory store (§11c.3).
     MemoryStore {
@@ -248,6 +269,7 @@ impl fmt::Display for Resource {
             Self::Dataset { org, name } => write!(f, "orgs/{org}/datasets/{name}"),
             Self::File { org, key, .. } => write!(f, "orgs/{org}/files/{key}"),
             Self::MemoryStore { org, name, .. } => write!(f, "orgs/{org}/memory-stores/{name}"),
+            Self::DataStore { org, name, .. } => write!(f, "orgs/{org}/data-stores/{name}"),
             Self::Session {
                 org,
                 project,

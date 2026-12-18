@@ -644,6 +644,45 @@ cnpg:
   # An empty list renders no `Database` object.
   extensions:
     - vector
+  # -- The aether PostgreSQL 19 image (roadmap #21): pg_cedar re-decides data
+  # store calls in the database, pg_lattice serves projection views to agent
+  # roles, pg_loro holds DocStore CRDT documents. The server detects each
+  # extension and falls back to plain PostgreSQL without it. Off by default:
+  # PG19 must never start on PG17 storage, so enabling it on an existing
+  # cluster needs a planned major-version migration (restore to a new cluster).
+  aether:
+    enabled: false
+    # -- Pin by digest from the aether-postgres CI artifact (the tag moves).
+    imageName: registry.gitlab.home.shdr.ch/so/aether-postgres:19.0
+    # -- `shared_preload_libraries`: shared Cedar telemetry and audit
+    # flushing, Lattice observation, the pg_loro maintenance worker.
+    preload:
+      - pg_cedar
+      - pg_lattice
+      - pg_loro
+    # -- Extra `postgresql.parameters`.
+    parameters:
+      pg_loro.worker_database: daimyo
+    # -- Created in `database` alongside `cnpg.extensions`.
+    extensions:
+      - pg_cedar
+      - pg_lattice
+      - pg_loro
+    cedar:
+      # -- Existing Secret holding the ES256 (P-256, PKCS#8) issuer key as
+      # `key.pem`. Register it once in the database (an operator step):
+      #   SELECT cedar.register_instance('<audience>', ARRAY['<broker>']);
+      #   SELECT cedar.register_issuer('<issuer>', '<kid>', 'ES256',
+      #            '<public key PEM>', now() + interval '1 year', true);
+      # The same key signs assertions and publishes the policy bundle.
+      # Empty while pg_cedar is installed: data-store calls fail closed.
+      issuerSecret: ""
+      kid: daimyo-1
+      issuer: daimyo
+      audience: daimyo-db
+      # -- The role the engine must connect as (assertions carry the live
+      # session_user); a mismatch fails closed. Empty: unpinned.
+      broker: daimyo_engine
   # -- Full Cluster spec override (merged over the fields above).
   extraSpec: {}
 

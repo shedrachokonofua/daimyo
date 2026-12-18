@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use daimyo_kernel::budget as kernel;
 use daimyo_store::{budgets as store, idempotency, outbox};
 use daimyo_types::budget::{
     BudgetPeriod, MICROUSD_PER_USD, litellm_user_id, microusd_to_usd_f64, validate_budget_id,
@@ -1630,6 +1631,48 @@ impl Budgets {
     }
 }
 
+/// The problem a kernel budget refusal answers with.
+fn refusal_problem(
+    refusal: kernel::Refusal,
+    chain: &[String],
+    rows: &HashMap<String, store::BudgetRow>,
+    accounts: &[kernel::Account],
+    budget_id: &str,
+) -> Problem {
+    match refusal {
+        kernel::Refusal::Disabled(i) => Problem::new(ProblemKind::BudgetExceeded)
+            .with_detail(format!("budget {} is disabled", chain[i]))
+            .with_extra("code", json!("budget_disabled"))
+            .with_extra("budgetId", json!(&chain[i])),
+        kernel::Refusal::Unsynced(i) => Problem::new(ProblemKind::Unavailable)
+            .with_detail(format!(
+                "budget {} provider enforcement is {}",
+                chain[i], rows[&chain[i]].provider_state
+            ))
+            .with_extra("code", json!("budget_unavailable"))
+            .with_extra("budgetId", json!(&chain[i])),
+        kernel::Refusal::Exhausted { index, remaining } => {
+            let a = &accounts[index];
+            Problem::new(ProblemKind::BudgetExceeded)
+                .with_detail(format!(
+                    "budget {} is exhausted (limit {} micro-USD, used {} micro-USD, reserved {} micro-USD)",
+                    chain[index], a.limit, a.reported(), a.reserved
+                ))
+                .with_extra("code", json!("budget_exhausted"))
+                .with_extra("budgetId", json!(&chain[index]))
+                .with_extra("remainingMicrousd", json!(remaining.to_string()))
+        }
+        kernel::Refusal::Empty | kernel::Refusal::Insufficient => {
+            Problem::new(ProblemKind::BudgetExceeded)
+                .with_detail(format!(
+                    "budget {budget_id} has insufficient remaining balance"
+                ))
+                .with_extra("code", json!("budget_exhausted"))
+                .with_extra("budgetId", json!(budget_id))
+        }
+    }
+}
+
 /// Reserves spend across `budget_id` and every ancestor in its parent chain
 /// under sorted `FOR UPDATE` row locks (`00-read-first.md` §0.2 item 9).
 ///
@@ -1668,56 +1711,29 @@ pub async fn reserve_for_task(
         rows_by_id.insert(row.id.clone(), row);
     }
 
-    let mut min_remaining = i64::MAX;
+    // The kernel decides the reservation (INV-BUDGET-1); this gathers the
+    // chain and names the refusal.
+    let mut accounts = Vec::with_capacity(chain.len());
     for id in &chain {
         let row = &rows_by_id[id];
-        if !row.enabled {
-            return Err(Problem::new(ProblemKind::BudgetExceeded)
-                .with_detail(format!("budget {} is disabled", row.id))
-                .with_extra("code", json!("budget_disabled"))
-                .with_extra("budgetId", json!(&row.id)));
-        }
-        if row.provider_state != "synced" {
-            return Err(Problem::new(ProblemKind::Unavailable)
-                .with_detail(format!(
-                    "budget {} provider enforcement is {}",
-                    row.id, row.provider_state
-                ))
-                .with_extra("code", json!("budget_unavailable"))
-                .with_extra("budgetId", json!(&row.id)));
-        }
         let reserved = store::sum_reserved(conn, org.as_str(), &row.id)
             .await
             .map_err(unavailable)?;
-        let reported = row.settled_microusd.max(row.provider_spend_microusd);
-        let remaining = row
-            .limit_microusd
-            .saturating_sub(reported.saturating_add(reserved));
-        if row.limit_microusd <= 0 || remaining <= 0 {
-            return Err(Problem::new(ProblemKind::BudgetExceeded)
-                .with_detail(format!(
-                    "budget {} is exhausted (limit {} micro-USD, used {} micro-USD, reserved {} micro-USD)",
-                    row.id, row.limit_microusd, reported, reserved
-                ))
-                .with_extra("code", json!("budget_exhausted"))
-                .with_extra("budgetId", json!(&row.id))
-                .with_extra("remainingMicrousd", json!(remaining.max(0).to_string())));
-        }
-        min_remaining = min_remaining.min(remaining);
+        accounts.push(kernel::Account {
+            enabled: row.enabled,
+            synced: row.provider_state == "synced",
+            limit: row.limit_microusd,
+            settled: row.settled_microusd,
+            provider: row.provider_spend_microusd,
+            reserved,
+        });
     }
-
-    let desired = requested_cap_microusd
-        .filter(|v| *v > 0)
-        .unwrap_or(DEFAULT_RESERVATION_MICROUSD);
-    let effective_cap = desired.min(min_remaining);
-    if effective_cap <= 0 {
-        return Err(Problem::new(ProblemKind::BudgetExceeded)
-            .with_detail(format!(
-                "budget {budget_id} has insufficient remaining balance"
-            ))
-            .with_extra("code", json!("budget_exhausted"))
-            .with_extra("budgetId", json!(budget_id)));
-    }
+    let effective_cap = kernel::reserve(
+        &accounts,
+        requested_cap_microusd,
+        DEFAULT_RESERVATION_MICROUSD,
+    )
+    .map_err(|refusal| refusal_problem(refusal, &chain, &rows_by_id, &accounts, budget_id))?;
 
     for id in &chain {
         store::insert_reservation_leg(conn, task_id, org.as_str(), id, effective_cap)
@@ -1750,7 +1766,8 @@ pub(crate) async fn active_mint_info(
         .map_err(|msg| Problem::new(ProblemKind::NotFound).with_detail(msg))?;
     let now = Utc::now();
     let mut leaf_row = None;
-    let mut min_remaining = i64::MAX;
+    let mut accounts = Vec::with_capacity(chain.len());
+    let mut provider_states = Vec::with_capacity(chain.len());
     for id in &chain {
         let mut row = store::get(conn, org.as_str(), id)
             .await
@@ -1759,40 +1776,46 @@ pub(crate) async fn active_mint_info(
         if let Some(rotated) = maybe_rotate_in_tx(conn, &row, now).await? {
             row = rotated;
         }
-        if !row.enabled {
-            return Err(Problem::new(ProblemKind::BudgetExceeded)
-                .with_detail(format!("budget {} is disabled", row.id))
-                .with_extra("code", json!("budget_disabled")));
-        }
-        if row.provider_state != "synced" {
-            return Err(Problem::new(ProblemKind::Unavailable).with_detail(format!(
-                "budget {} provider enforcement is {}",
-                row.id, row.provider_state
-            )));
-        }
-        let reported = row.settled_microusd.max(row.provider_spend_microusd);
-        let remaining = row.limit_microusd.saturating_sub(reported);
-        if row.limit_microusd <= 0 || remaining <= 0 {
-            return Err(Problem::new(ProblemKind::BudgetExceeded)
-                .with_detail(format!("budget {} is exhausted", row.id))
-                .with_extra("code", json!("budget_exhausted")));
-        }
-        min_remaining = min_remaining.min(remaining);
+        // A turn spends against its own reservation: no `reserved` here.
+        accounts.push(kernel::Account {
+            enabled: row.enabled,
+            synced: row.provider_state == "synced",
+            limit: row.limit_microusd,
+            settled: row.settled_microusd,
+            provider: row.provider_spend_microusd,
+            reserved: 0,
+        });
+        provider_states.push(row.provider_state.clone());
         if id == budget_id {
             leaf_row = Some(row);
         }
     }
-    let leaf = leaf_row.ok_or_else(|| not_found(budget_id))?;
-    let reserved = store::get_task_reservation(conn, task_id, org.as_str(), budget_id)
+    let reservation = store::get_task_reservation(conn, task_id, org.as_str(), budget_id)
         .await
         .map_err(unavailable)?
-        .map(|(amt, _)| amt)
-        .unwrap_or(min_remaining);
+        .map(|(amt, _)| amt);
+    // The kernel bounds the turn cap (INV-BUDGET-5).
+    let turn_cap = kernel::turn_cap(&accounts, reservation).map_err(|refusal| match refusal {
+        kernel::Refusal::Disabled(i) => Problem::new(ProblemKind::BudgetExceeded)
+            .with_detail(format!("budget {} is disabled", chain[i]))
+            .with_extra("code", json!("budget_disabled")),
+        kernel::Refusal::Unsynced(i) => {
+            Problem::new(ProblemKind::Unavailable).with_detail(format!(
+                "budget {} provider enforcement is {}",
+                chain[i], provider_states[i]
+            ))
+        }
+        kernel::Refusal::Exhausted { index, .. } => Problem::new(ProblemKind::BudgetExceeded)
+            .with_detail(format!("budget {} is exhausted", chain[index]))
+            .with_extra("code", json!("budget_exhausted")),
+        kernel::Refusal::Empty | kernel::Refusal::Insufficient => not_found(budget_id),
+    })?;
+    let leaf = leaf_row.ok_or_else(|| not_found(budget_id))?;
     Ok(BudgetMintInfo {
         budget_id: leaf.id,
         litellm_user_id: leaf.litellm_user_id,
         limit_microusd: leaf.limit_microusd,
-        turn_cap_microusd: reserved.min(min_remaining).max(1),
+        turn_cap_microusd: turn_cap,
         period_start: leaf.period_start,
     })
 }
@@ -1824,29 +1847,37 @@ pub(crate) async fn record_task_cost_in_tx(
     let prev = store::latest_task_cost(conn, org.as_str(), budget_id, task_id)
         .await
         .map_err(unavailable)?;
-    if let Some((_, _, true)) = prev {
-        // Final versions are immutable (§8.5); still ensure any stale reservation leg is settled.
-        if is_final {
-            let _ = store::settle_task_reservations(conn, task_id).await;
-        }
-        return Ok(None);
-    }
-    let (prev_version, prev_amount) = match prev {
-        Some((v, a, _)) => (v, a),
-        None => (0, 0),
-    };
-    // Skip emitting a duplicate non-final unchanged reading.
-    if prev_version > 0 && !is_final && amount_microusd == prev_amount {
-        return Ok(None);
-    }
-
-    if is_final {
-        store::settle_task_reservations(conn, task_id)
-            .await
-            .map_err(unavailable)?;
-    }
-
-    let delta = amount_microusd - prev_amount;
+    // The kernel decides what a reading does (INV-BUDGET-3): final entries
+    // are immutable, unchanged readings write nothing, deltas never double count.
+    let latest = prev.map(|(version, amount, is_final)| kernel::CostEntry {
+        version,
+        amount,
+        is_final,
+    });
+    let (next_version, amount_microusd, delta) =
+        match kernel::cost_step(latest, amount_microusd, is_final) {
+            kernel::CostStep::Closed { settle_legs } => {
+                // Still ensure any stale reservation leg is settled.
+                if settle_legs {
+                    let _ = store::settle_task_reservations(conn, task_id).await;
+                }
+                return Ok(None);
+            }
+            kernel::CostStep::Unchanged => return Ok(None),
+            kernel::CostStep::Record {
+                version,
+                amount,
+                delta,
+                settle_legs,
+            } => {
+                if settle_legs {
+                    store::settle_task_reservations(conn, task_id)
+                        .await
+                        .map_err(unavailable)?;
+                }
+                (version, amount, delta)
+            }
+        };
     if delta != 0 {
         for row in &locked {
             // Late charges from an earlier period stay attributed to their original
@@ -1862,7 +1893,6 @@ pub(crate) async fn record_task_cost_in_tx(
         }
     }
 
-    let next_version = prev_version + 1;
     let entry = store::insert_cost_entry(
         conn,
         org.as_str(),
@@ -2214,13 +2244,17 @@ async fn build_view(
     let unsettled = store::unsettled_task_count(conn, &row.org_id, &row.id)
         .await
         .map_err(unavailable)?;
-    let reported = row.settled_microusd.max(row.provider_spend_microusd);
-    let available = row.limit_microusd.saturating_sub(reported).max(0);
-    let overrun = reported.saturating_sub(row.limit_microusd).max(0);
-    let unallocated = row
-        .provider_spend_microusd
-        .saturating_sub(row.settled_microusd)
-        .max(0);
+    // The kernel reports the position (INV-BUDGET-4).
+    let kernel::Report {
+        reported,
+        available,
+        overrun,
+        unallocated,
+    } = kernel::report(
+        row.limit_microusd,
+        row.settled_microusd,
+        row.provider_spend_microusd,
+    );
     Ok(BudgetView {
         org: row.org_id.clone(),
         id: row.id.clone(),

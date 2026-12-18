@@ -58,57 +58,46 @@ pub struct Illegal {
 /// The next state and failure reason for one edge of the §8.1 diagram.
 ///
 /// `Err(Illegal)` for every pair the diagram does not draw. Terminal states
-/// absorb nothing: they have no outgoing edge at all.
+/// absorb nothing: they have no outgoing edge at all. The kernel
+/// (`daimyo_kernel::task::next`) holds the edges; this maps the types.
 pub fn next_state(
     from: TaskState,
     input: TaskInput,
 ) -> Result<(TaskState, Option<FailureReason>), Illegal> {
-    use TaskInput::{
-        Admit, AgentFailed, Blocked, BudgetExceeded, Cancel, CancelDone, Launched, LimitExceeded,
-        PodGone, Reject, Result, StartFailed, Streamed,
+    use daimyo_kernel::task::{Input as K, Reason as R};
+    let given = match input {
+        TaskInput::Reject(reason) => Some(reason),
+        _ => None,
     };
-    let edge = match (from, input) {
-        (TaskState::Pending, Admit) => (TaskState::Admitted, None),
-        (TaskState::Pending, Reject(reason)) => (TaskState::Rejected, Some(reason)),
-        // A task that never launched has no agent to stop.
-        (TaskState::Pending | TaskState::Admitted, Cancel { deadline: false }) => {
-            (TaskState::Canceled, Some(FailureReason::Canceled))
-        }
-        // A deadline that passes before the task runs leaves no agent to
-        // stop: it times out at once, without a cancel grace (§8.5).
-        (TaskState::Admitted | TaskState::Starting, Cancel { deadline: true }) => {
-            (TaskState::TimedOut, Some(FailureReason::Timeout))
-        }
-        (TaskState::Admitted, BudgetExceeded) => (TaskState::Failed, Some(FailureReason::Budget)),
-        (TaskState::Admitted, Launched) => (TaskState::Starting, None),
-        (TaskState::Starting, StartFailed) => (TaskState::Failed, Some(FailureReason::Start)),
-        // The agent refused the stream itself (a JSON-RPC error answer): the
-        // diagram's `starting → failed`, with the agent's own verdict.
-        (TaskState::Starting, AgentFailed) => (TaskState::Failed, Some(FailureReason::AgentError)),
-        (TaskState::Starting, Cancel { deadline: false }) => (TaskState::Canceling, None),
-        (TaskState::Starting, Streamed) => (TaskState::Running, None),
-        (TaskState::Running, Result { valid: true }) => (TaskState::Succeeded, None),
-        (TaskState::Running, Result { valid: false }) => {
-            (TaskState::Failed, Some(FailureReason::Schema))
-        }
-        (TaskState::Running, Blocked) => (TaskState::NeedsReview, None),
-        (TaskState::Running, AgentFailed) => (TaskState::Failed, Some(FailureReason::AgentError)),
-        (TaskState::Running, LimitExceeded) => (TaskState::Failed, Some(FailureReason::Limits)),
-        (TaskState::Running, BudgetExceeded) => (TaskState::Failed, Some(FailureReason::Budget)),
-        (TaskState::Running, PodGone) => (TaskState::Lost, Some(FailureReason::Lost)),
-        (TaskState::Running, Cancel { deadline: false }) => (TaskState::Canceling, None),
-        (TaskState::Running, Cancel { deadline: true }) => {
-            (TaskState::Canceling, Some(FailureReason::Timeout))
-        }
-        (TaskState::Canceling, CancelDone { deadline: false }) => {
-            (TaskState::Canceled, Some(FailureReason::Canceled))
-        }
-        (TaskState::Canceling, CancelDone { deadline: true }) => {
-            (TaskState::TimedOut, Some(FailureReason::Timeout))
-        }
-        _ => return Err(Illegal { from, input }),
+    let kinput = match input {
+        TaskInput::Admit => K::Admit,
+        TaskInput::Reject(_) => K::Reject,
+        TaskInput::Launched => K::Launched,
+        TaskInput::StartFailed => K::StartFailed,
+        TaskInput::Streamed => K::Streamed,
+        TaskInput::Result { valid } => K::Result { valid },
+        TaskInput::Blocked => K::Blocked,
+        TaskInput::AgentFailed => K::AgentFailed,
+        TaskInput::Cancel { deadline } => K::Cancel { deadline },
+        TaskInput::CancelDone { deadline } => K::CancelDone { deadline },
+        TaskInput::PodGone => K::PodGone,
+        TaskInput::LimitExceeded => K::LimitExceeded,
+        TaskInput::BudgetExceeded => K::BudgetExceeded,
     };
-    Ok(edge)
+    let (to, reason) =
+        daimyo_kernel::task::next(from.into(), kinput).map_err(|_| Illegal { from, input })?;
+    let reason = reason.map(|r| match r {
+        R::Given => given.expect("only Reject carries a given reason"),
+        R::Canceled => FailureReason::Canceled,
+        R::Timeout => FailureReason::Timeout,
+        R::Budget => FailureReason::Budget,
+        R::Start => FailureReason::Start,
+        R::AgentError => FailureReason::AgentError,
+        R::Schema => FailureReason::Schema,
+        R::Limits => FailureReason::Limits,
+        R::Lost => FailureReason::Lost,
+    });
+    Ok((to.into(), reason))
 }
 
 #[cfg(test)]

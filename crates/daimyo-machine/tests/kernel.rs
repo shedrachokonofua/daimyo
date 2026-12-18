@@ -1,0 +1,573 @@
+//! Behavior of the machine kernel through the deterministic harness.
+//!
+//! The builder machine is the roadmap's P0 exit scenario: `studying`
+//! (read-only) → `implementing` (branch write, steerable) → `waiting_ci`
+//! (0-LLM dormant) → `diagnosing` (same session) and back.
+
+use chrono::TimeDelta;
+use daimyo_machine::caps;
+use daimyo_machine::eval::{Arrival, Effect, HostContext, Settlement};
+use daimyo_machine::testing::{Harness, item, race};
+use daimyo_machine::validate::{Environment, Severity, validate};
+use daimyo_types::crd::AgentTrust;
+use daimyo_types::machine::{AuthorKind, Capabilities, ContextPolicy, EventKind, MachineDef};
+use serde_json::{Value, json};
+
+fn builder() -> MachineDef {
+    serde_json::from_value(json!({
+        "initial": "studying",
+        "capabilities": {"grants": ["gitlab-read", "gitlab-write"], "operations": ["study", "implement", "diagnose"]},
+        "data": {
+            "schema": {"type": "object", "properties": {"ciFailures": {"type": "integer", "maximum": 3}}},
+            "initial": {"ciFailures": "0", "branch": "input.branch"}
+        },
+        "states": {
+            "studying": {
+                "operation": "study",
+                "capabilities": {"grants": ["gitlab-read"]},
+                "on": [{"event": {"kind": "turnEnded", "name": "succeeded"}, "to": "implementing",
+                        "actions": [{"runTurn": {"input": "{'plan': event.payload.result}"}}]}]
+            },
+            "implementing": {
+                "operation": "implement",
+                "busy": {"mode": "steer", "interruptFrom": [{"authorKind": "user", "sender": "owner"}]},
+                "on": [
+                    {"event": {"kind": "turnEnded", "name": "succeeded"}, "to": "waiting_ci"},
+                    {"event": {"kind": "turnEnded", "name": "failed"}, "to": "failed"}
+                ]
+            },
+            "waiting_ci": {
+                "messages": "defer",
+                "timeout": {"after": "1h", "to": "failed"},
+                "on": [
+                    {"event": {"kind": "signal", "name": "ci.*", "filter": "event.payload.status == 'passed'"}, "to": "done"},
+                    {"event": {"kind": "signal", "name": "ci.*", "filter": "event.payload.status == 'failed'"},
+                     "assign": {"ciFailures": "data.ciFailures + 1", "lastJob": "event.payload.job"},
+                     "actions": [{"runTurn": {"input": "{'job': event.payload.job}"}}],
+                     "to": "diagnosing"}
+                ]
+            },
+            "diagnosing": {
+                "operation": "diagnose",
+                "context": "compact",
+                "on": [{"event": {"kind": "turnEnded"}, "to": "waiting_ci"}]
+            },
+            "done": {"terminal": true},
+            "failed": {"terminal": true}
+        }
+    }))
+    .unwrap()
+}
+
+fn ci(status: &str, job: i64) -> daimyo_machine::InboxItem {
+    let mut it = item(
+        EventKind::Signal,
+        Some("ci.pipeline"),
+        json!({"status": status, "job": job}),
+    );
+    it.author_kind = AuthorKind::Service;
+    it
+}
+
+fn run_turn_ops(h: &Harness) -> Vec<Option<String>> {
+    h.turns()
+        .iter()
+        .map(|e| match e {
+            Effect::RunTurn { operation, .. } => operation.clone(),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+#[test]
+fn the_builder_runs_end_to_end_with_one_turn_per_state() {
+    let mut h = Harness::start(builder(), json!({"branch": "feat/x"})).unwrap();
+    assert_eq!(h.state(), "studying");
+    assert_eq!(h.data(), &json!({"ciFailures": 0, "branch": "feat/x"}));
+
+    // A user message in `studying` runs the state's operation, read-only.
+    h.send(item(
+        EventKind::Message,
+        None,
+        json!({"text": "fix the bug"}),
+    ))
+    .unwrap();
+    let Effect::RunTurn {
+        operation,
+        capabilities,
+        arrival,
+        ..
+    } = h.turns()[0].clone()
+    else {
+        unreachable!()
+    };
+    assert_eq!(operation.as_deref(), Some("study"));
+    assert_eq!(arrival, Arrival::Queue);
+    assert_eq!(capabilities.grants, Some(vec!["gitlab-read".to_owned()]));
+
+    h.end_turn("succeeded", json!("plan A")).unwrap();
+    assert_eq!(h.state(), "implementing");
+    assert_eq!(
+        run_turn_ops(&h),
+        [Some("study".into()), Some("implement".into())]
+    );
+
+    h.end_turn("succeeded", Value::Null).unwrap();
+    assert_eq!(h.state(), "waiting_ci");
+    // Dormant: a message waits rather than launching compute.
+    h.send(item(EventKind::Message, None, json!("status?")))
+        .unwrap();
+    assert_eq!(h.turns().len(), 2);
+    assert_eq!(h.inbox.len(), 1);
+
+    h.send(ci("failed", 41)).unwrap();
+    assert_eq!(h.state(), "diagnosing");
+    assert_eq!(h.data()["ciFailures"], 1);
+    assert_eq!(h.data()["lastJob"], 41);
+    let Effect::RunTurn {
+        operation,
+        input,
+        context,
+        ..
+    } = h.turns()[2].clone()
+    else {
+        unreachable!()
+    };
+    assert_eq!(operation.as_deref(), Some("diagnose"));
+    assert_eq!(input, json!({"job": 41}));
+    assert_eq!(
+        context,
+        ContextPolicy::Compact,
+        "entering diagnosing compacts once"
+    );
+
+    h.end_turn("succeeded", Value::Null).unwrap();
+    assert_eq!(h.state(), "waiting_ci");
+    h.send(ci("passed", 42)).unwrap();
+    assert_eq!(h.state(), "done");
+    assert!(h.snapshot.completed);
+    assert!(
+        h.effects
+            .iter()
+            .any(|e| matches!(e, Effect::Completed { state } if state == "done"))
+    );
+}
+
+#[test]
+fn busy_policy_steers_by_default_and_lets_the_owner_interrupt() {
+    let mut h = Harness::start(builder(), json!({"branch": "b"})).unwrap();
+    h.send(item(EventKind::Message, None, json!("go"))).unwrap();
+    h.end_turn("succeeded", json!("plan")).unwrap();
+    assert!(h.snapshot.turn_in_flight);
+
+    let mut member = item(EventKind::Message, None, json!("also check docs"));
+    member.author_kind = AuthorKind::Member;
+    h.send(member).unwrap();
+    let Effect::RunTurn { arrival, .. } = h.turns().last().copied().unwrap().clone() else {
+        unreachable!()
+    };
+    assert_eq!(arrival, Arrival::Steer);
+
+    let mut owner = item(EventKind::Message, None, json!("stop, wrong file"));
+    owner.sender = Some("owner".into());
+    h.send(owner).unwrap();
+    let Effect::RunTurn { arrival, .. } = h.turns().last().copied().unwrap().clone() else {
+        unreachable!()
+    };
+    assert_eq!(arrival, Arrival::Interrupt);
+}
+
+#[test]
+fn data_that_violates_the_schema_voids_the_transition() {
+    let mut h = Harness::start(builder(), json!({"branch": "b"})).unwrap();
+    h.snapshot.state = "waiting_ci".into();
+    h.snapshot.data["ciFailures"] = json!(3);
+    h.send(ci("failed", 7)).unwrap();
+    assert_eq!(h.state(), "waiting_ci", "maximum 3 rejects the 4th failure");
+    let last = h.decisions.last().unwrap();
+    assert_eq!(last.settled[0].status, Settlement::DeadLetter);
+    assert!(
+        last.settled[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("ciFailures")
+    );
+    assert!(
+        last.effects.is_empty(),
+        "no effect of a voided win survives"
+    );
+    assert_eq!(h.data()["ciFailures"], 3);
+}
+
+#[test]
+fn the_state_timeout_fires_only_for_its_own_visit() {
+    let mut h = Harness::start(builder(), json!({"branch": "b"})).unwrap();
+    h.send(item(EventKind::Message, None, json!("go"))).unwrap();
+    h.end_turn("succeeded", json!("p")).unwrap();
+    h.end_turn("succeeded", Value::Null).unwrap();
+    assert_eq!(h.state(), "waiting_ci");
+    h.advance(TimeDelta::minutes(59)).unwrap();
+    assert_eq!(h.state(), "waiting_ci");
+    h.advance(TimeDelta::minutes(2)).unwrap();
+    assert_eq!(h.state(), "failed");
+}
+
+#[test]
+fn signals_wait_for_a_state_that_handles_them() {
+    let mut h = Harness::start(builder(), json!({"branch": "b"})).unwrap();
+    // CI reports before the build is even started: the signal waits.
+    h.send(ci("passed", 1)).unwrap();
+    assert_eq!(h.inbox.len(), 1);
+    h.send(item(EventKind::Message, None, json!("go"))).unwrap();
+    h.end_turn("succeeded", json!("p")).unwrap();
+    h.end_turn("succeeded", Value::Null).unwrap();
+    assert_eq!(
+        h.state(),
+        "done",
+        "the early signal is taken on entering waiting_ci"
+    );
+}
+
+#[test]
+fn a_burst_of_ci_results_settles_the_same_in_every_order() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "waiting",
+        "states": {
+            "waiting": {"on": [{
+                "event": {"kind": "signal", "name": "rev"},
+                "consume": "latest", "orderBy": "event.payload.rev",
+                "supersedeThrough": "data.seen",
+                "assign": {"seen": "event.payload.rev"},
+                "to": "waiting"
+            }]}
+        },
+        "data": {"initial": {"seen": "0"}}
+    }))
+    .unwrap();
+    let burst: Vec<_> = [3, 1, 2]
+        .into_iter()
+        .map(|rev| item(EventKind::Signal, Some("rev"), json!({"rev": rev})))
+        .collect();
+    let outcomes = race(&def, Value::Null, &burst).unwrap();
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    assert_eq!(outcomes[0].1["seen"], 3);
+}
+
+#[test]
+fn causal_hops_are_capped_across_machine_signals() {
+    // A machine that signals itself forever is cut off at the hop cap.
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "ping", "hopLimit": 3,
+        "data": {"initial": {"n": "0"}},
+        "states": {"ping": {"on": [{
+            "event": {"kind": "signal", "name": "tick"},
+            "assign": {"n": "data.n + 1"},
+            "actions": [{"signal": {"to": "self", "name": "tick"}}]
+        }]}}
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, Value::Null).unwrap();
+    h.send(item(EventKind::Signal, Some("tick"), Value::Null))
+        .unwrap();
+    assert_eq!(h.data()["n"], 4, "hops 0..=3 run; hop 4 is dead-lettered");
+    let dead = h
+        .decisions
+        .iter()
+        .flat_map(|d| &d.settled)
+        .find(|s| s.status == Settlement::DeadLetter)
+        .unwrap();
+    assert!(dead.reason.as_deref().unwrap().contains("hop 4"));
+}
+
+#[test]
+fn the_transition_budget_diverts_to_on_limit() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "a", "maxTransitions": 2, "onLimit": "stop",
+        "states": {
+            "a": {"on": [{"event": {"kind": "signal", "name": "go"}, "to": "b"}]},
+            "b": {"on": [{"event": {"kind": "signal", "name": "go"}, "to": "a"}]},
+            "stop": {"terminal": true}
+        }
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, Value::Null).unwrap();
+    for _ in 0..3 {
+        h.send(item(EventKind::Signal, Some("go"), Value::Null))
+            .unwrap();
+    }
+    assert_eq!(h.state(), "stop");
+    assert_eq!(h.snapshot.transitions, 3);
+}
+
+#[test]
+fn a_rejecting_state_refuses_messages_and_trace_says_why() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "closed",
+        "states": {"closed": {"messages": "reject"}}
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, Value::Null).unwrap();
+    h.send(item(EventKind::Message, None, json!("hi"))).unwrap();
+    let d = h.decisions.last().unwrap();
+    assert_eq!(d.settled[0].status, Settlement::Rejected);
+    assert_eq!(d.trace[0].outcome, "policy");
+}
+
+#[test]
+fn provenance_filters_handlers_by_verified_sender() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "idle",
+        "states": {
+            "idle": {"on": [{
+                "event": {"kind": "signal", "name": "deploy", "from": {"authorKind": "user", "trust": "private"}},
+                "to": "deploying"
+            }]},
+            "deploying": {"terminal": true}
+        }
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, Value::Null).unwrap();
+    let mut external = item(EventKind::Signal, Some("deploy"), Value::Null);
+    external.trust = AgentTrust::External;
+    h.send(external).unwrap();
+    assert_eq!(h.state(), "idle");
+    // Nothing progressed, so ask the kernel directly what it saw.
+    let d = daimyo_machine::evaluate(&h.def, &h.snapshot, &h.inbox, &h.host).unwrap();
+    let trace = &d.trace;
+    assert!(trace.iter().any(|t| t.outcome == "from"), "{trace:?}");
+    h.send(item(EventKind::Signal, Some("deploy"), Value::Null))
+        .unwrap();
+    assert_eq!(h.state(), "deploying");
+}
+
+#[test]
+fn operations_and_targets_outside_the_state_are_refused_at_runtime() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "locked",
+        "states": {"locked": {
+            "capabilities": {"operations": ["read"], "messageTargets": ["owner"]},
+            "on": [
+                {"event": {"kind": "signal", "name": "write"}, "actions": [{"runTurn": {"operation": "write"}}]},
+                {"event": {"kind": "signal", "name": "leak"}, "actions": [{"signal": {"to": "stranger", "name": "x"}}]}
+            ]
+        }}
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, Value::Null).unwrap();
+    h.send(item(EventKind::Signal, Some("write"), Value::Null))
+        .unwrap();
+    h.send(item(EventKind::Signal, Some("leak"), Value::Null))
+        .unwrap();
+    let reasons: Vec<_> = h
+        .decisions
+        .iter()
+        .flat_map(|d| &d.settled)
+        .filter_map(|s| s.reason.clone())
+        .collect();
+    assert!(
+        reasons.iter().any(|r| r.contains("operation `write`")),
+        "{reasons:?}"
+    );
+    assert!(
+        reasons.iter().any(|r| r.contains("target `stranger`")),
+        "{reasons:?}"
+    );
+    assert!(h.turns().is_empty());
+}
+
+#[test]
+fn host_ceiling_bounds_every_state() {
+    let host = HostContext {
+        now: chrono::Utc::now(),
+        ceiling: Capabilities {
+            grants: Some(vec!["gitlab-read".into()]),
+            ..Default::default()
+        },
+    };
+    // The builder asks for gitlab-write, which this host does not have.
+    let err = daimyo_machine::start(&builder(), json!({"branch": "b"}), &host).unwrap_err();
+    assert!(err.contains("gitlab-write"), "{err}");
+    let issues = validate(
+        &builder(),
+        &Environment {
+            ceiling: host.ceiling.clone(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.path == "capabilities" && i.severity == Severity::Error)
+    );
+    assert!(caps::is_narrowing(
+        &Capabilities {
+            grants: Some(vec!["a".into(), "b".into()]),
+            ..Default::default()
+        },
+        &Capabilities {
+            grants: Some(vec!["a".into()]),
+            ..Default::default()
+        },
+    ));
+}
+
+#[test]
+fn validation_finds_every_static_mistake() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "a",
+        "data": {"schema": {"type": "object", "properties": {"n": {"type": "string"}}}, "initial": {"n": "1"}},
+        "states": {
+            "a": {
+                "operation": "nope",
+                "on": [
+                    {"event": {"kind": "signal", "name": "x"}, "when": "data.n +", "to": "missing"},
+                    {"event": {"kind": "signal", "name": "x"}, "to": "b"},
+                    {"event": {"kind": "signal", "name": "y"},
+                     "actions": [{"acquireLease": {"name": "l", "resource": "env:prod", "scope": "session"}}]}
+                ]
+            },
+            "b": {"terminal": true},
+            "orphan": {}
+        }
+    }))
+    .unwrap();
+    let env = Environment {
+        operations: ["study".to_owned()].into(),
+        ..Default::default()
+    };
+    let issues = validate(&def, &env);
+    let errors: Vec<_> = issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .map(|i| i.path.as_str())
+        .collect();
+    for expected in [
+        "data.initial",
+        "states.a.operation",
+        "states.a.on[0].when",
+        "states.a.on[0].to",
+        "states.a.on[2].actions[0].acquireLease.scope",
+        "states.orphan",
+    ] {
+        assert!(
+            errors.contains(&expected),
+            "missing {expected} in {errors:?}"
+        );
+    }
+    // The second handler is reachable only because the first has a guard.
+    assert!(!issues.iter().any(|i| i.path == "states.a.on[1]"));
+    assert!(
+        validate(&builder(), &Environment::default())
+            .iter()
+            .all(|i| i.severity != Severity::Error)
+    );
+}
+
+#[test]
+fn an_event_filter_reads_data_and_input_and_filters_instead_of_dead_lettering() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "watching",
+        "data": {"initial": {"threshold": "input.threshold"}},
+        "states": {
+            "watching": {
+                "on": [{"event": {"kind": "signal", "name": "reading",
+                                  "filter": "event.payload.v > data.threshold && event.payload.v < input.ceiling"},
+                        "consume": "latest", "to": "alarmed"}]
+            },
+            "alarmed": {"terminal": true}
+        }
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, json!({"threshold": 5, "ceiling": 100})).unwrap();
+    let reading = |v: i64| {
+        let mut it = item(EventKind::Signal, Some("reading"), json!({"v": v}));
+        it.author_kind = AuthorKind::Service;
+        it
+    };
+    h.send(reading(3)).unwrap();
+    assert_eq!(h.state(), "watching", "below the threshold: filtered out");
+    let dead: Vec<_> = h
+        .decisions
+        .iter()
+        .flat_map(|d| d.settled.iter())
+        .filter(|s| s.status == Settlement::DeadLetter)
+        .collect();
+    assert!(
+        dead.is_empty(),
+        "a filter over data is not an error: {dead:?}"
+    );
+    h.send(reading(9)).unwrap();
+    assert_eq!(h.state(), "alarmed");
+}
+
+#[test]
+fn a_turn_end_beaten_by_a_timeout_cannot_clear_the_next_states_turn() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "working",
+        "capabilities": {"operations": ["work", "retry"]},
+        "states": {
+            "working": {
+                "operation": "work",
+                "enter": [{"runTurn": {"input": "'go'"}}],
+                "timeout": {"after": "1m", "to": "retrying"},
+                "on": [{"event": {"kind": "turnEnded"}, "to": "done"}]
+            },
+            "retrying": {
+                "operation": "retry",
+                "enter": [{"runTurn": {"input": "'again'"}}],
+                "on": [{"event": {"kind": "turnEnded"}, "to": "done"}]
+            },
+            "done": {"terminal": true}
+        }
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, json!({})).unwrap();
+    assert!(h.snapshot.turn_in_flight);
+    // The first turn's end and the state timeout land in the same step; the
+    // timeout wins and `retrying` starts a new turn.
+    let visit = h.snapshot.visit;
+    let mut timeout = item(
+        EventKind::Timeout,
+        None,
+        json!({"state": "working", "visit": visit}),
+    );
+    timeout.author_kind = AuthorKind::Engine;
+    let mut ended = item(
+        EventKind::TurnEnded,
+        Some("succeeded"),
+        json!({"outcome": "succeeded"}),
+    );
+    ended.author_kind = AuthorKind::Engine;
+    h.burst(vec![timeout, ended]).unwrap();
+    assert_eq!(
+        h.state(),
+        "retrying",
+        "the stale turn end does not finish the new turn"
+    );
+    assert!(h.snapshot.turn_in_flight, "the new turn is still in flight");
+    assert!(
+        h.inbox.iter().all(|i| i.kind != EventKind::TurnEnded),
+        "the old turn end was settled"
+    );
+    h.end_turn("succeeded", json!(null)).unwrap();
+    assert_eq!(h.state(), "done");
+}
+
+#[test]
+fn hosts_refuse_db_profile_promises_they_cannot_keep() {
+    // Context policies are enforced by the session host (D9).
+    assert!(daimyo_machine::validate::host_gaps(&builder()).is_empty());
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "a",
+        "capabilities": {"dbProfiles": ["support"]},
+        "states": {"a": {"capabilities": {"dbProfiles": ["support"]}, "terminal": true}}
+    }))
+    .unwrap();
+    assert_eq!(daimyo_machine::validate::host_gaps(&def).len(), 2);
+    let carry: MachineDef = serde_json::from_value(json!({
+        "initial": "a", "states": {"a": {"terminal": true}}
+    }))
+    .unwrap();
+    assert!(daimyo_machine::validate::host_gaps(&carry).is_empty());
+}

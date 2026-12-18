@@ -678,6 +678,17 @@ pub async fn append_event(
     .fetch_one(&mut *conn)
     .await?;
     crate::log_wake::notify_work(&mut *conn, &format!("swarm:{swarm}")).await?;
+    crate::machines::deliver_swarm_event(
+        conn,
+        swarm.as_str(),
+        org.as_str(),
+        kind.as_str(),
+        actor,
+        author_kind.as_str(),
+        &row.payload,
+        seq,
+    )
+    .await?;
     if publish_outbox {
         let ce = CloudEvent::new(
             source(org, project),

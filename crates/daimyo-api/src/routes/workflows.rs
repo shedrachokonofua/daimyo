@@ -368,6 +368,30 @@ pub async fn signal_run(
             .await,
     )
 }
+/// Explains whether an event or signal would wake a run's waits, and why not.
+///
+/// A dry run: nothing is delivered, consumed or advanced. The body is one of
+/// `{"kind":"event","subject":...,"event":{...CloudEvent}}`,
+/// `{"kind":"signal","name":...,"input":...}` (a signal not yet sent) or
+/// `{"kind":"signalId","id":...}` (a signal already in the inbox).
+#[utoipa::path(post,path="/v1/workflow-runs/{id}/explain",tag="workflows",params(("id"=String,Path)),
+ request_body(content=Object,description="The probe: an event, a hypothetical signal or a signal id."),
+ responses((status=200,description="Per-waiter checks and verdicts, with what the run is blocked on.",body=Object),
+ (status=401,description="No valid bearer token",body=crate::dto::ProblemDoc),
+ (status=403,description="Policy denied",body=crate::dto::ProblemDoc),
+ (status=404,description="Unknown run or signal",body=crate::dto::ProblemDoc),
+ (status=422,description="Malformed probe",body=crate::dto::ProblemDoc)),security(("bearer"=[])))]
+pub async fn explain_run(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(probe): Json<daimyo_workflow::ExplainProbe>,
+) -> Response {
+    match state.workflows.explain(&principal, &id, probe).await {
+        Ok(report) => Json(report).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
 /// Route by workflow and trigger key.
 #[utoipa::path(post,path="/v1/workflow-runs/signals",tag="workflows",request_body=SignalBody,responses((status=200,description="Signal receipt"),
  (status=400,description="Invalid signal",body=crate::dto::ProblemDoc),

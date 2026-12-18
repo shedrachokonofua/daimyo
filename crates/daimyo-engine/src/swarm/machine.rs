@@ -1,0 +1,1160 @@
+//! The swarm host of a machine (roadmap #11–#16, #19, #20).
+//!
+//! A swarm may run one collective machine: a 0-LLM controller that sees
+//! `members.<alias>` (each member session's state and, when it runs one, its
+//! machine state), the `board`, and its `leases`. Every swarm event — a
+//! member added, removed or changing machine state, a board item created or
+//! settled, the swarm going idle — reaches its inbox in the event's own
+//! transaction, so collective guards (`when`), barriers, quorums and votes
+//! are handlers over those projections.
+//!
+//! Its effects act through the swarm's own admission, as the principal
+//! that attached the machine: board requests and settlements, member
+//! recruitment and retirement, and messages to members without a machine.
+//! Declared role pools are reconciled here: `min` members per role,
+//! board-by-role dispatch, `scaleOn: board` growth to `max`, and idle
+//! retirement past `min`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use daimyo_authz::Action;
+use daimyo_machine::eval::HostContext;
+use daimyo_store::machines::{self, InstanceRow};
+use daimyo_store::swarms;
+use daimyo_types::ids::{AgentName, OperationName, SwarmId, SwarmItemId};
+use daimyo_types::machine::{Capabilities, MachineDef};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::swarm::{SwarmAuthorKind, SwarmEventKind, SwarmItemStatus};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use tracing::warn;
+
+use super::{
+    CreateSwarmItem, CreateSwarmMember, PatchSwarmItemReq, PostSwarmMessage, Swarms,
+    authorize_swarm, lock_swarm, unavailable,
+};
+use crate::EngineDeps;
+use crate::machine_host::{self, MachineView};
+
+/// `host_kind` of a swarm machine.
+pub const HOST: &str = "swarm";
+
+/// One declared role pool (#15).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSpec {
+    /// The agent members of this role run.
+    pub agent: AgentName,
+    /// Their session operation.
+    pub operation: OperationName,
+    /// The endpoint (`stable` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Members kept at all times.
+    #[serde(default)]
+    pub min: u32,
+    /// Members at most (`min` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    /// `board`: grow while items assigned to `role:<name>` outnumber idle members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_on: Option<String>,
+    /// Idle time after which a member's session hibernates (goes cold).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl: Option<daimyo_types::crd::Duration>,
+    /// Idle time after which a member past `min` is retired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_retire: Option<daimyo_types::crd::Duration>,
+}
+
+impl RoleSpec {
+    fn max(&self) -> u32 {
+        self.max.unwrap_or(self.min).max(self.min)
+    }
+}
+
+/// `PUT /v1/swarms/{id}/machine`: the machine, its role pools and its input.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmMachineSpec {
+    /// The collective machine.
+    pub machine: MachineDef,
+    /// Role pools by role name.
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleSpec>,
+    /// The machine's `input`.
+    #[serde(default)]
+    pub input: Value,
+}
+
+/// Whether a member alias belongs to `role` (`<role>` or `<role>-<n>`).
+pub fn alias_in_role(alias: &str, role: &str) -> bool {
+    alias == role
+        || alias
+            .strip_prefix(role)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The next free alias of a role: `<role>-1`, `<role>-2`, ….
+pub fn next_alias(role: &str, taken: &BTreeSet<String>) -> String {
+    (1..)
+        .map(|n| format!("{role}-{n}"))
+        .find(|a| !taken.contains(a))
+        .expect("an unbounded range has a free alias")
+}
+
+/// Adds `members` and `board` to a machine's world (#11, #14).
+pub(crate) async fn project(
+    conn: &mut PgConnection,
+    swarm: &str,
+    world: &mut serde_json::Map<String, Value>,
+) -> Result<(), Problem> {
+    let members = machines::swarm_members(conn, swarm)
+        .await
+        .map_err(unavailable)?;
+    let board = machines::board_brief(conn, swarm, 500)
+        .await
+        .map_err(unavailable)?;
+    let mut by_alias = serde_json::Map::new();
+    for m in &members {
+        by_alias.insert(
+            m.alias.clone(),
+            json!({
+                "kind": "session",
+                "session": m.session_id,
+                "sessionState": m.session_state,
+                "state": m.machine_state,
+                "status": m.machine_status,
+                "busy": m.turn_task.is_some(),
+            }),
+        );
+    }
+    for m in daimyo_store::board_members::list(conn, swarm)
+        .await
+        .map_err(unavailable)?
+    {
+        by_alias.insert(
+            m.alias.clone(),
+            json!({"kind": "workflow", "workflow": m.workflow, "busy": m.active_runs > 0,
+                   "activeRuns": m.active_runs}),
+        );
+    }
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for item in &board {
+        *counts.entry(item.status.clone()).or_default() += 1;
+    }
+    // The same members as a list, for quorum, barrier and vote guards:
+    // `size(memberList.filter(m, m.state == 'done')) * 2 > size(memberList)`.
+    let member_list: Vec<Value> = by_alias
+        .iter()
+        .map(|(alias, m)| {
+            let mut m = m.clone();
+            if let Some(o) = m.as_object_mut() {
+                o.insert("alias".to_owned(), json!(alias));
+            }
+            m
+        })
+        .collect();
+    world.insert("memberList".to_owned(), Value::Array(member_list));
+    world.insert("members".to_owned(), Value::Object(by_alias));
+    let sandboxes: serde_json::Map<String, Value> =
+        daimyo_store::swarm_sandboxes::list(conn, swarm)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    json!({"id": s.sandbox_id, "state": s.state, "members": s.members}),
+                )
+            })
+            .collect();
+    world.insert("sandboxes".to_owned(), Value::Object(sandboxes));
+    world.insert(
+        "board".to_owned(),
+        json!({
+            "total": board.len(),
+            "counts": counts,
+            "open": counts.get("open").copied().unwrap_or(0),
+            "done": counts.get("done").copied().unwrap_or(0),
+            "failed": counts.get("failed").copied().unwrap_or(0),
+            "items": board,
+        }),
+    );
+    Ok(())
+}
+
+fn swarm_of(host_kind: &str, host_id: &str, session_swarm: Option<String>) -> Option<String> {
+    if host_kind == HOST {
+        Some(host_id.to_owned())
+    } else {
+        session_swarm
+    }
+}
+
+async fn host_swarm(conn: &mut PgConnection, instance: &InstanceRow) -> Result<SwarmId, String> {
+    let session_swarm = if instance.host_kind == HOST {
+        None
+    } else {
+        let session: daimyo_types::ids::SessionId =
+            instance.host_id.parse().map_err(|e| format!("{e}"))?;
+        daimyo_store::sessions::get(conn, &session)
+            .await
+            .map_err(|e| e.to_string())?
+            .and_then(|row| row.swarm_id)
+    };
+    swarm_of(&instance.host_kind, &instance.host_id, session_swarm)
+        .ok_or_else(|| "this host belongs to no swarm".to_owned())?
+        .parse()
+        .map_err(|e| format!("{e}"))
+}
+
+fn text(value: &Value) -> String {
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
+}
+
+/// Applies one outboxed swarm effect, as the principal that attached the
+/// machine. Idempotent under retry: every effect carries a key derived
+/// from its journal position.
+pub(crate) async fn apply_effect(
+    deps: &Arc<EngineDeps>,
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    effect: &machines::EffectRow,
+) -> Result<Value, String> {
+    let body = &effect.effect;
+    let kind = body.get("effect").and_then(Value::as_str).unwrap_or("?");
+    let key = format!("{}:{}:{}", instance.id, effect.journal_seq, effect.ordinal);
+    let principal: Principal =
+        serde_json::from_value(instance.principal.clone()).map_err(|e| e.to_string())?;
+    let swarms_api = Swarms::new(deps.clone());
+    let problem = |p: Problem| p.detail.unwrap_or_else(|| format!("{:?}", p.kind));
+    match kind {
+        "memberState" => {
+            let swarm: SwarmId = body["swarm"]
+                .as_str()
+                .ok_or("memberState without swarm")?
+                .parse()
+                .map_err(|e| format!("{e}"))?;
+            let Some(row) = swarms::get(conn, &swarm).await.map_err(|e| e.to_string())? else {
+                return Ok(json!({"skipped": "swarm is gone"}));
+            };
+            let alias = body["alias"].as_str().unwrap_or("?");
+            swarms::append_event(
+                conn,
+                &swarm,
+                &row.org().map_err(|e| e.to_string())?,
+                &row.project_name().map_err(|e| e.to_string())?,
+                SwarmEventKind::Member,
+                alias,
+                SwarmAuthorKind::Engine,
+                "engine",
+                json!({"action": "state", "alias": alias, "sessionId": body["sessionId"],
+                       "state": body["to"], "from": body["from"]}),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(json!({"projected": alias}))
+        }
+        "post" => {
+            let swarm = host_swarm(conn, instance).await?;
+            let alias = body["to"].as_str().ok_or("post without target")?;
+            let result = swarms_api
+                .post_message(
+                    &principal,
+                    &swarm,
+                    &PostSwarmMessage {
+                        to: vec![alias.to_owned()],
+                        body: json!({"signal": body["name"], "input": body["input"]}).to_string(),
+                        files: Vec::new(),
+                        correlation_id: None,
+                        metadata: Some(json!({"signal": body["name"], "hop": body["hop"],
+                                              "causalHop": body["hop"].as_u64().unwrap_or(0) + 1})),
+                        steer: None,
+                        idempotency_key: format!("machine:{key}"),
+                    },
+                )
+                .await
+                .map_err(problem)?;
+            Ok(json!({"deliveries": result.deliveries.len()}))
+        }
+        "requestBoard" => {
+            let swarm = host_swarm(conn, instance).await?;
+            let existing = machines::board_item_by_effect(conn, swarm.as_str(), &key)
+                .await
+                .map_err(|e| e.to_string())?;
+            let id = match existing {
+                Some(id) => id,
+                None => {
+                    // `role:<name>` waits unassigned for the pool to dispatch it.
+                    let assignee = body["assignee"].as_str();
+                    let role = assignee.and_then(|a| a.strip_prefix("role:"));
+                    let item = swarms_api
+                        .create_item(
+                            &principal,
+                            &swarm,
+                            &CreateSwarmItem {
+                                title: text(&body["title"]),
+                                description: text(&body["input"]),
+                                assignee: assignee.filter(|_| role.is_none()).map(str::to_owned),
+                                blocked_by: Vec::new(),
+                                wake_on_unblock: None,
+                                metadata: Some(json!({"machineEffect": key, "role": role,
+                                                      "input": body["input"]})),
+                            },
+                        )
+                        .await
+                        .map_err(problem)?;
+                    item.id.to_string()
+                }
+            };
+            if let Some(bind) = body["bind"].as_str() {
+                machines::bind_data(conn, &instance.id, bind, &json!(id))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                machines::flag(conn, &instance.id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(json!({"item": id}))
+        }
+        "settleBoard" => {
+            let swarm = host_swarm(conn, instance).await?;
+            let item: SwarmItemId = body["item"]
+                .as_str()
+                .ok_or("settleBoard without item")?
+                .parse()
+                .map_err(|e| format!("{e}"))?;
+            let current = swarms_api
+                .get_item(&principal, &swarm, &item)
+                .await
+                .map_err(problem)?;
+            if current.status.is_terminal() {
+                return Ok(json!({"item": item.to_string(), "already": current.status}));
+            }
+            let status = match body["outcome"].as_str() {
+                Some("failed") => SwarmItemStatus::Failed,
+                _ => SwarmItemStatus::Done,
+            };
+            let settled = swarms_api
+                .patch_item(
+                    &principal,
+                    &swarm,
+                    &item,
+                    &PatchSwarmItemReq {
+                        version: current.version,
+                        status: Some(status),
+                        result: Some(Some(body["result"].clone())),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(problem)?;
+            Ok(json!({"item": settled.id.to_string(), "status": settled.status}))
+        }
+        "recruit" => {
+            let swarm = host_swarm(conn, instance).await?;
+            let role = body["role"].as_str().ok_or("recruit without role")?;
+            let roles: BTreeMap<String, RoleSpec> =
+                serde_json::from_value(instance.roles.clone()).unwrap_or_default();
+            let spec = roles
+                .get(role)
+                .ok_or_else(|| format!("role `{role}` is not declared"))?;
+            let alias = match body["alias"].as_str() {
+                Some(alias) => alias.to_owned(),
+                None => {
+                    let taken: BTreeSet<String> = machines::swarm_members(conn, swarm.as_str())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .map(|m| m.alias)
+                        .collect();
+                    next_alias(role, &taken)
+                }
+            };
+            recruit(&swarms_api, &principal, &swarm, spec, &alias, &key)
+                .await
+                .map_err(problem)
+        }
+        "retire" => {
+            let swarm = host_swarm(conn, instance).await?;
+            let alias = body["name"].as_str().ok_or("retire without name")?;
+            match swarms_api.remove_member(&principal, &swarm, alias).await {
+                Ok(_) => Ok(json!({"retired": alias})),
+                Err(p) if p.kind == ProblemKind::NotFound => Ok(json!({"already": alias})),
+                Err(p) => Err(problem(p)),
+            }
+        }
+        other => Err(format!("{other} is not a swarm effect")),
+    }
+}
+
+async fn recruit(
+    swarms_api: &Swarms,
+    principal: &Principal,
+    swarm: &SwarmId,
+    spec: &RoleSpec,
+    alias: &str,
+    key: &str,
+) -> Result<Value, Problem> {
+    let member = swarms_api
+        .add_member(
+            principal,
+            swarm,
+            &CreateSwarmMember {
+                agent: spec.agent.clone(),
+                operation: spec.operation.clone(),
+                endpoint: spec.endpoint.clone(),
+                alias: Some(alias.to_owned()),
+                idle_ttl: spec.idle_ttl.map(|d| Duration::from_secs(d.as_secs())),
+                turn_budget_usd: None,
+                warm: false,
+                reply_to: None,
+                memory: Vec::new(),
+                declared_memory: Vec::new(),
+                idempotency_key: Some(format!("recruit:{key}")),
+            },
+        )
+        .await?;
+    Ok(json!({"recruited": member.alias}))
+}
+
+/// One reconciler pass over swarm machines: role pools (#15) and lease
+/// deadlocks (#20). Returns whether it changed anything.
+pub(crate) async fn reconcile(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    let mut worked = false;
+    let instances = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        machines::active_of_kind(&mut conn, HOST, 64)
+            .await
+            .map_err(unavailable)?
+    };
+    for instance in instances {
+        let roles: BTreeMap<String, RoleSpec> =
+            serde_json::from_value(instance.roles.clone()).unwrap_or_default();
+        if roles.is_empty() {
+            continue;
+        }
+        match reconcile_pools(deps, &instance, &roles).await {
+            Ok(changed) => worked |= changed,
+            Err(problem) => warn!(instance = %instance.id, ?problem, "role pool reconcile failed"),
+        }
+    }
+    worked |= detect_deadlocks(deps).await?;
+    worked |= renew_members(deps).await?;
+    Ok(worked)
+}
+
+/// Renews members of persistent swarms whose session ended (#19): the
+/// alias is re-admitted cold from its recorded spec, as the principal that
+/// admitted it, so the team stays addressable indefinitely while asleep.
+async fn renew_members(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    let gaps = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        daimyo_store::swarm_persistence::gaps(&mut conn, 32)
+            .await
+            .map_err(unavailable)?
+    };
+    let swarms_api = Swarms::new(deps.clone());
+    let mut renewed = false;
+    for (swarm, alias, spec, principal) in gaps {
+        let outcome = async {
+            let principal: Principal = serde_json::from_value(principal)
+                .map_err(|e| Problem::new(ProblemKind::Internal).with_detail(e.to_string()))?;
+            let req = super::member_from_spec(&alias, &spec)
+                .map_err(|e| Problem::new(ProblemKind::Internal).with_detail(e))?;
+            let id: SwarmId = swarm.parse().map_err(|e: daimyo_types::ids::IdError| {
+                Problem::new(ProblemKind::Internal).with_detail(e.to_string())
+            })?;
+            swarms_api.add_member(&principal, &id, &req).await?;
+            let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+            daimyo_store::swarm_persistence::renewed(&mut conn, &swarm, &alias)
+                .await
+                .map_err(unavailable)
+        }
+        .await;
+        match outcome {
+            Ok(()) => renewed = true,
+            Err(problem) => warn!(%swarm, %alias, ?problem, "persistent member renewal failed"),
+        }
+    }
+    Ok(renewed)
+}
+
+/// Keeps each role between `min` and `max`, dispatches `role:<name>` items
+/// to idle members, and retires idle members past `min`.
+async fn reconcile_pools(
+    deps: &Arc<EngineDeps>,
+    instance: &InstanceRow,
+    roles: &BTreeMap<String, RoleSpec>,
+) -> Result<bool, Problem> {
+    let principal: Principal = serde_json::from_value(instance.principal.clone())
+        .map_err(|e| Problem::new(ProblemKind::Internal).with_detail(e.to_string()))?;
+    let swarm: SwarmId = instance
+        .host_id
+        .parse()
+        .map_err(|e: daimyo_types::ids::IdError| {
+            Problem::new(ProblemKind::Internal).with_detail(e.to_string())
+        })?;
+    let (members, board) = {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        (
+            machines::swarm_members(&mut conn, swarm.as_str())
+                .await
+                .map_err(unavailable)?,
+            machines::board_brief(&mut conn, swarm.as_str(), 500)
+                .await
+                .map_err(unavailable)?,
+        )
+    };
+    let swarms_api = Swarms::new(deps.clone());
+    let taken: BTreeSet<String> = members.iter().map(|m| m.alias.clone()).collect();
+    let mut taken = taken;
+    let busy: BTreeSet<&str> = board
+        .iter()
+        .filter(|i| matches!(i.status.as_str(), "open" | "in_progress" | "blocked"))
+        .filter_map(|i| i.assignee.as_deref())
+        .collect();
+    let mut changed = false;
+    for (role, spec) in roles {
+        let pool: Vec<_> = members
+            .iter()
+            .filter(|m| alias_in_role(&m.alias, role))
+            .collect();
+        let mut size = u32::try_from(pool.len()).unwrap_or(u32::MAX);
+        // `min`: always this many.
+        while size < spec.min {
+            let alias = next_alias(role, &taken);
+            let key = format!("pool:{}:{alias}", instance.id);
+            recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
+            taken.insert(alias);
+            size += 1;
+            changed = true;
+        }
+        // Board-by-role dispatch to idle members.
+        let mut idle: Vec<&str> = pool
+            .iter()
+            .map(|m| m.alias.as_str())
+            .filter(|a| !busy.contains(a))
+            .collect();
+        let queued: Vec<_> = board
+            .iter()
+            .filter(|i| {
+                i.status == "open" && i.assignee.is_none() && i.role.as_deref() == Some(role)
+            })
+            .collect();
+        for item in &queued {
+            let Some(alias) = idle.pop() else { break };
+            let id: SwarmItemId = item.id.parse().map_err(|e: daimyo_types::ids::IdError| {
+                Problem::new(ProblemKind::Internal).with_detail(e.to_string())
+            })?;
+            match swarms_api
+                .patch_item(
+                    &principal,
+                    &swarm,
+                    &id,
+                    &PatchSwarmItemReq {
+                        version: item.version,
+                        assignee: Some(Some(alias.to_owned())),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => changed = true,
+                // Moved under us: the next pass sees its new version.
+                Err(p) if p.kind == ProblemKind::Conflict => {}
+                Err(p) => return Err(p),
+            }
+        }
+        let waiting = queued.len().saturating_sub(pool.len());
+        // `scaleOn: board`: grow while items wait and room remains.
+        if spec.scale_on.as_deref() == Some("board") && waiting > 0 && size < spec.max() {
+            let alias = next_alias(role, &taken);
+            let key = format!("pool:{}:{alias}", instance.id);
+            recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
+            taken.insert(alias);
+            changed = true;
+        } else if let Some(after) = spec.idle_retire {
+            // Idle retirement past `min`, longest idle first.
+            let cutoff = Utc::now() - chrono::TimeDelta::seconds(after.as_secs() as i64);
+            let mut retirable: Vec<_> = pool
+                .iter()
+                .filter(|m| !busy.contains(m.alias.as_str()) && m.turn_task.is_none())
+                .filter(|m| m.last_activity_at < cutoff)
+                .collect();
+            retirable.sort_by_key(|m| m.last_activity_at);
+            let surplus = size.saturating_sub(spec.min) as usize;
+            for member in retirable.into_iter().take(surplus) {
+                match swarms_api
+                    .remove_member(&principal, &swarm, &member.alias)
+                    .await
+                {
+                    Ok(_) => changed = true,
+                    Err(p) if p.kind == ProblemKind::NotFound => {}
+                    Err(p) => return Err(p),
+                }
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// The cycles of a wait-for graph, each as its sorted member list (the
+/// kernel decides, `INV-LEASE-7`).
+pub fn cycles(edges: &[(String, String)]) -> Vec<Vec<String>> {
+    let refs: Vec<(&str, &str)> = edges
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    daimyo_kernel::lease::cycles(&refs)
+        .into_iter()
+        .map(|c| c.into_iter().map(str::to_owned).collect())
+        .collect()
+}
+
+/// Finds circular waits among lease holders and tells every machine in a
+/// cycle (`lease`/`deadlock`), once per cycle, so a machine can release
+/// and back off (#20).
+async fn detect_deadlocks(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    let edges = daimyo_store::leases::wait_edges(&mut tx, None)
+        .await
+        .map_err(unavailable)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    let pairs: Vec<(String, String)> = edges
+        .iter()
+        .map(|(w, h, _)| (w.clone(), h.clone()))
+        .collect();
+    let found = cycles(&pairs);
+    for cycle in &found {
+        let signature = cycle.join(",");
+        for member in cycle {
+            let Some(instance) = machines::get(&mut tx, member).await.map_err(unavailable)? else {
+                continue;
+            };
+            let resources: Vec<&str> = edges
+                .iter()
+                .filter(|(w, _, _)| w == member)
+                .map(|(_, _, r)| r.as_str())
+                .collect();
+            machine_host::deliver(
+                &mut tx,
+                &instance,
+                daimyo_types::machine::EventKind::Lease,
+                Some("deadlock".to_owned()),
+                json!({"cycle": cycle, "waitingOn": resources}),
+                daimyo_types::machine::AuthorKind::Engine,
+                daimyo_types::crd::AgentTrust::Private,
+                None,
+                0,
+                Some(format!("deadlock:{signature}")),
+            )
+            .await?;
+        }
+    }
+    tx.commit().await.map_err(unavailable)?;
+    Ok(!found.is_empty())
+}
+
+/// The flat single-screen swarm view (#20).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmFlatView {
+    /// The swarm.
+    pub swarm: Value,
+    /// Its machine, when it runs one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<MachineView>,
+    /// Declared role pools.
+    pub roles: Value,
+    /// Members with their session and machine state.
+    pub members: Vec<machines::MemberProjection>,
+    /// Workflow members (#12).
+    pub workflow_members: Vec<daimyo_store::board_members::WorkflowMember>,
+    /// Attached sandboxes (#17).
+    pub sandboxes: Vec<daimyo_store::swarm_sandboxes::SwarmSandbox>,
+    /// Whether the swarm is persistent (#19).
+    pub persistent: bool,
+    /// Board items.
+    pub board: Vec<machines::BoardBrief>,
+    /// Leases held or awaited in the swarm's scope.
+    pub leases: Vec<daimyo_store::leases::LeaseRow>,
+    /// Circular waits among the swarm's lease holders.
+    pub deadlocks: Vec<Vec<String>>,
+}
+
+impl Swarms {
+    /// `PUT /v1/swarms/{id}/machine`: attaches the collective machine and
+    /// its role pools to an open swarm (persistent swarms included, #19).
+    pub async fn attach_machine(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        spec: &SwarmMachineSpec,
+    ) -> Result<MachineView, Problem> {
+        let issues = daimyo_machine::validate::errors(&daimyo_machine::validate(
+            &spec.machine,
+            &daimyo_machine::Environment::default(),
+        ));
+        let turn_actions = swarm_turn_actions(&spec.machine);
+        let gaps = daimyo_machine::validate::host_gaps(&spec.machine);
+        if !issues.is_empty() || !turn_actions.is_empty() || !gaps.is_empty() {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("the swarm machine is invalid")
+                .with_extra("issues", json!([issues, turn_actions, gaps].concat())));
+        }
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} is {}", swarm.state)));
+        }
+        if machine_host::instance_of_host(&mut tx, HOST, id.as_str())
+            .await?
+            .is_some()
+        {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} already runs a machine")));
+        }
+        let instance = machine_host::attach_swarm(
+            &self.deps,
+            &mut tx,
+            principal,
+            swarm,
+            &spec.machine,
+            &serde_json::to_value(&spec.roles).unwrap_or_default(),
+            spec.input.clone(),
+        )
+        .await?;
+        let view = machine_host::view_of(&mut tx, &instance).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    /// `PUT /v1/swarms/{id}/workflow-members/{alias}`: makes a workflow of
+    /// the swarm's project a member (#12). Board items assigned to `alias`
+    /// start runs of it, as `principal`; each run's end settles its item.
+    pub async fn add_workflow_member(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        alias: &str,
+        workflow: &str,
+    ) -> Result<daimyo_store::board_members::WorkflowMember, Problem> {
+        super::validate_swarm_alias(alias).map_err(super::invalid)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} is {}", swarm.state)));
+        }
+        let found = daimyo_store::workflows::get(&mut tx, &swarm.org_id, workflow)
+            .await
+            .map_err(unavailable)?
+            .filter(|w| w.project == swarm.project);
+        if found.is_none() {
+            return Err(Problem::new(ProblemKind::NotFound).with_detail(format!(
+                "workflow {workflow} not found in project {}",
+                swarm.project
+            )));
+        }
+        let added = daimyo_store::board_members::add(
+            &mut tx,
+            id.as_str(),
+            &swarm.org_id,
+            &swarm.project,
+            alias,
+            workflow,
+            &serde_json::to_value(principal).unwrap_or_default(),
+        )
+        .await
+        .map_err(unavailable)?;
+        if !added {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("alias {alias} is taken in swarm {id}")));
+        }
+        let member = daimyo_store::board_members::list(&mut tx, id.as_str())
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .find(|m| m.alias == alias)
+            .ok_or_else(|| unavailable("workflow member vanished"))?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(member)
+    }
+
+    /// `DELETE /v1/swarms/{id}/workflow-members/{alias}`: its waiting items
+    /// fail `member_unavailable`; running ones finish.
+    pub async fn remove_workflow_member(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        alias: &str,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if !daimyo_store::board_members::remove(&mut tx, id.as_str(), alias)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("swarm {id} has no workflow member {alias}")));
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
+
+    /// `PUT /v1/swarms/{id}/sandboxes/{name}`: attaches a sandbox the caller
+    /// owns to the swarm, usable by `members` (`*` for every member) with
+    /// their own task identity (#17): a shared integration environment, or
+    /// a per-builder VM attached for one alias. Members may exec, read and
+    /// write files; only the owner may delete it.
+    pub async fn attach_sandbox(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        name: &str,
+        sandbox: &str,
+        members: &[String],
+    ) -> Result<daimyo_store::swarm_sandboxes::SwarmSandbox, Problem> {
+        super::validate_swarm_alias(name).map_err(super::invalid)?;
+        if members.is_empty() {
+            return Err(super::invalid(
+                "members must name at least one alias or `*`",
+            ));
+        }
+        for member in members.iter().filter(|m| m.as_str() != "*") {
+            super::validate_swarm_alias(member).map_err(super::invalid)?;
+        }
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} is {}", swarm.state)));
+        }
+        let row = daimyo_store::sandboxes::get(&mut tx, sandbox)
+            .await
+            .map_err(unavailable)?
+            .filter(|row| row.org_id == swarm.org_id)
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("sandbox {sandbox} not found"))
+            })?;
+        // Only what the caller could use itself may be shared.
+        if row.owner != principal.sub() {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail(format!("sandbox {sandbox} is not owned by the caller")));
+        }
+        if !matches!(
+            row.state,
+            daimyo_store::sandboxes::SandboxState::Creating
+                | daimyo_store::sandboxes::SandboxState::Ready
+        ) {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("sandbox {sandbox} is {}", row.state)));
+        }
+        let attached = daimyo_store::swarm_sandboxes::attach(
+            &mut tx,
+            &swarm.org_id,
+            id.as_str(),
+            name,
+            sandbox,
+            members,
+            &principal.sub(),
+        )
+        .await
+        .map_err(unavailable)?;
+        if !attached {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "{name} or sandbox {sandbox} is already attached elsewhere"
+            )));
+        }
+        let view = daimyo_store::swarm_sandboxes::of_sandbox(&mut tx, sandbox)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| unavailable("attachment vanished"))?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    /// `DELETE /v1/swarms/{id}/sandboxes/{name}`: detaches; the sandbox
+    /// itself lives on until its owner deletes it or its TTL passes.
+    pub async fn detach_sandbox(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        name: &str,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if !daimyo_store::swarm_sandboxes::detach(&mut tx, id.as_str(), name)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("swarm {id} has no sandbox {name}")));
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
+
+    /// `PUT /v1/swarms/{id}/persistence`: makes a swarm persistent (#19).
+    ///
+    /// A persistent swarm has no time expiry and renews members whose
+    /// session ended under the same alias, cold. It must bound its spend
+    /// with a budget (`budgetUsd` or an accounting binding).
+    pub async fn set_persistent(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        persistent: bool,
+    ) -> Result<Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} is {}", swarm.state)));
+        }
+        if persistent {
+            let budgeted = swarm.budget_usd.is_some()
+                || daimyo_store::budgets::get_swarm_accounting(&mut tx, id)
+                    .await
+                    .map_err(unavailable)?
+                    .is_some_and(|(budget, _)| budget.is_some());
+            if !budgeted {
+                return Err(Problem::new(ProblemKind::InvalidInput)
+                    .with_detail("a persistent swarm needs a budget to bound its spend"));
+            }
+            sqlx::query(
+                "UPDATE swarms SET ttl_s = $2, expires_at = $3, updated_at = now() WHERE id = $1",
+            )
+            .bind(id.as_str())
+            .bind(daimyo_store::swarms::UNBOUNDED_SWARM_TTL_SENTINEL)
+            .bind(daimyo_store::swarms::unbounded_swarm_expires_at())
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
+        daimyo_store::swarm_persistence::set(&mut tx, id.as_str(), persistent)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(json!({"swarm": id, "persistent": persistent}))
+    }
+
+    /// `GET /v1/swarms/{id}/machine`.
+    pub async fn machine(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+    ) -> Result<MachineView, Problem> {
+        self.get(principal, id).await?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let instance = machine_host::instance_of_host(&mut conn, HOST, id.as_str())
+            .await?
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("swarm {id} runs no machine"))
+            })?;
+        machine_host::view_of(&mut conn, &instance).await
+    }
+
+    /// `POST /v1/swarms/{id}/inbox`: a message or named signal to the
+    /// swarm's machine, with the caller's verified provenance.
+    pub async fn deliver(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        item: &machine_host::DeliverItem,
+    ) -> Result<machine_host::Delivered, Problem> {
+        let kind = machine_host::deliverable_item(item)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
+        let instance = machine_host::instance_of_host(&mut tx, HOST, id.as_str())
+            .await?
+            .filter(|i| i.status == "active")
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("swarm {id} runs no active machine"))
+            })?;
+        let delivered =
+            machine_host::deliver_item(&self.deps, &mut tx, principal, &instance, kind, item)
+                .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(delivered)
+    }
+
+    /// `GET /v1/swarms/{id}/view`: the swarm, its machine, members, board,
+    /// leases and circular waits on one screen (#20).
+    pub async fn flat_view(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+    ) -> Result<SwarmFlatView, Problem> {
+        let swarm_view = self.get(principal, id).await?;
+        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let instance = machine_host::instance_of_host(&mut conn, HOST, id.as_str()).await?;
+        let machine = match &instance {
+            Some(instance) => Some(machine_host::view_of(&mut conn, instance).await?),
+            None => None,
+        };
+        let members = machines::swarm_members(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
+        let board = machines::board_brief(&mut conn, id.as_str(), 500)
+            .await
+            .map_err(unavailable)?;
+        let workflow_members = daimyo_store::board_members::list(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
+        let sandboxes = daimyo_store::swarm_sandboxes::list(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
+        let persistent = daimyo_store::swarm_persistence::is_persistent(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
+        let leases = daimyo_store::leases::in_scope(
+            &mut conn,
+            swarm_view.org.as_str(),
+            "swarm",
+            id.as_str(),
+        )
+        .await
+        .map_err(unavailable)?;
+        let holders: BTreeSet<&str> = leases.iter().map(|l| l.holder_instance.as_str()).collect();
+        let edges: Vec<(String, String)> =
+            daimyo_store::leases::wait_edges(&mut conn, Some(swarm_view.org.as_str()))
+                .await
+                .map_err(unavailable)?
+                .into_iter()
+                .filter(|(w, h, _)| holders.contains(w.as_str()) || holders.contains(h.as_str()))
+                .map(|(w, h, _)| (w, h))
+                .collect();
+        Ok(SwarmFlatView {
+            swarm: serde_json::to_value(&swarm_view).unwrap_or_default(),
+            roles: instance
+                .as_ref()
+                .map_or_else(|| json!({}), |i| i.roles.clone()),
+            machine,
+            members,
+            workflow_members,
+            sandboxes,
+            persistent,
+            board,
+            leases,
+            deadlocks: cycles(&edges),
+        })
+    }
+}
+
+/// A swarm has no turns of its own: its states may not run, steer or
+/// interrupt one, nor take a turn's operation.
+pub fn swarm_turn_actions(def: &MachineDef) -> Vec<String> {
+    use daimyo_types::machine::Action;
+    let mut out = Vec::new();
+    for (name, state) in &def.states {
+        if state.operation.is_some() {
+            out.push(format!(
+                "states.{name}.operation: a swarm machine runs no turns"
+            ));
+        }
+        let actions = state
+            .enter
+            .iter()
+            .chain(state.on.iter().flat_map(|h| h.actions.iter()));
+        for action in actions {
+            if matches!(
+                action,
+                Action::RunTurn(_) | Action::Steer(_) | Action::Interrupt(_)
+            ) {
+                out.push(format!(
+                    "states.{name}: runTurn, steer and interrupt need a session machine"
+                ));
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// The capability ceiling of a swarm machine: no turns; messages and
+/// signals reach its own members.
+pub fn swarm_ceiling() -> Capabilities {
+    Capabilities {
+        operations: Some(Vec::new()),
+        ..Default::default()
+    }
+}
+
+/// The host context a swarm machine starts under.
+pub fn host_context() -> HostContext {
+    HostContext {
+        now: Utc::now(),
+        ceiling: swarm_ceiling(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_aliases_are_the_role_or_numbered() {
+        assert!(alias_in_role("builder", "builder"));
+        assert!(alias_in_role("builder-3", "builder"));
+        assert!(!alias_in_role("builder-x", "builder"));
+        assert!(!alias_in_role("builders-1", "builder"));
+        let taken: BTreeSet<String> = ["builder-1".to_owned(), "builder-3".to_owned()].into();
+        assert_eq!(next_alias("builder", &taken), "builder-2");
+    }
+
+    #[test]
+    fn cycles_are_found_once_and_chains_are_not_cycles() {
+        let e = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert!(cycles(&[e("a", "b"), e("b", "c")]).is_empty());
+        let found = cycles(&[e("a", "b"), e("b", "a"), e("c", "d")]);
+        assert_eq!(found, vec![vec!["a".to_owned(), "b".to_owned()]]);
+        let three = cycles(&[e("a", "b"), e("b", "c"), e("c", "a")]);
+        assert_eq!(
+            three,
+            vec![vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]]
+        );
+    }
+
+    #[test]
+    fn swarm_machines_may_not_run_turns() {
+        let def: MachineDef = serde_json::from_value(json!({
+            "initial": "a",
+            "states": {"a": {"operation": "x", "on": [{"event": {"kind": "board"},
+                "actions": [{"runTurn": {"input": "1"}}]}]}}
+        }))
+        .unwrap();
+        assert_eq!(swarm_turn_actions(&def).len(), 2);
+    }
+}

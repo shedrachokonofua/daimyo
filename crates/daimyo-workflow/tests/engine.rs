@@ -5307,3 +5307,339 @@ async fn approval_resolved_before_continue_remains_awaitable_by_successor() {
     assert_eq!(out["results"][0]["outcome"], "resolved");
     assert_eq!(out["results"][0]["decision"], "approved");
 }
+
+#[tokio::test]
+async fn explain_event_says_which_check_fails_and_changes_nothing() {
+    use daimyo_workflow::{ExplainProbe, ExplainVerdict};
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "waiting",
+            spec(json!([{
+                "id": "deployed",
+                "waitEvent": {"subject": "daimyo.seven30.ext.ci", "filter": "event.data.status == \"ok\""}
+            }])),
+        )
+        .await;
+    let id = world.start("waiting", json!({})).await;
+    daimyo_workflow::advance_until_idle(&world.deps, &id)
+        .await
+        .expect("waiting");
+    let a = world.admission();
+    let probe = |subject: &str, status: &str| ExplainProbe::Event {
+        subject: subject.into(),
+        event: serde_json::to_value(CloudEvent::new(
+            "/orgs/seven30/projects/siege",
+            "daimyo.seven30.ext.ci",
+            "daimyo.ext.v1",
+            1,
+            json!({"status": status}),
+        ))
+        .unwrap(),
+    };
+
+    let wrong = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.deploy", "ok"))
+        .await
+        .unwrap();
+    assert!(!wrong.wakes);
+    assert_eq!(wrong.waiters[0].verdict, ExplainVerdict::NoMatch);
+    assert_eq!(wrong.waiters[0].checks.last().unwrap().check, "subject");
+
+    let failed = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "failed"))
+        .await
+        .unwrap();
+    assert_eq!(failed.waiters[0].checks.last().unwrap().check, "filter");
+    assert_eq!(failed.blocked_on[0].step_path, "steps.deployed");
+
+    let ok = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "ok"))
+        .await
+        .unwrap();
+    assert!(ok.wakes, "{}", ok.summary);
+    // A dry run: the wait is still open and the step still running.
+    assert_eq!(w_state(&world, &id).await, WorkflowRunState::Running);
+    let again = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "ok"))
+        .await
+        .unwrap();
+    assert!(again.wakes);
+
+    // A run that has ended completes nothing, whatever its waits say.
+    a.cancel(&user(), &id).await.unwrap();
+    let ended = a
+        .explain(&user(), &id, probe("daimyo.seven30.ext.ci", "ok"))
+        .await
+        .unwrap();
+    assert!(!ended.wakes);
+    assert!(ended.waiters.is_empty());
+    assert!(
+        ended.summary.starts_with("not delivered: run"),
+        "{}",
+        ended.summary
+    );
+}
+
+/// Review finding 1: a signal probe addressed to a continued run follows
+/// `successorRunId` to the active run, as delivery does.
+#[tokio::test]
+async fn explain_signal_follows_a_continued_run_to_its_successor() {
+    use daimyo_workflow::ExplainProbe;
+    let w = World::new(&[]).await;
+    w.mirror(
+        "chain",
+        spec(json!([{"id":"wait","await":{"any":[{"signal":"go"},{"after":"1h"}]}}])),
+    )
+    .await;
+    let first = w.start("chain", json!({})).await;
+    let second = w.start("chain", json!({})).await;
+    assert_eq!(w.drain(&second, 2).await, WorkflowRunState::Running);
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET state='continued', successor_run_id=$2 WHERE id=$1")
+        .bind(&first)
+        .bind(&second)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let a = w.admission();
+    let report = a
+        .explain(
+            &user(),
+            &first,
+            ExplainProbe::Signal {
+                name: "go".into(),
+                input: Value::Null,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.run_id, second);
+    assert_eq!(report.followed_from.as_deref(), Some(first.as_str()));
+    assert!(report.wakes, "{}", report.summary);
+
+    // A signal delivered through the old id is found through it too.
+    let receipt = a
+        .signal(&user(), &first, "go", &Value::Null, None)
+        .await
+        .unwrap();
+    let live = a
+        .explain(
+            &user(),
+            &first,
+            ExplainProbe::SignalId {
+                id: receipt["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(live.run_id, second);
+    assert!(live.wakes, "{}", live.summary);
+}
+
+async fn w_state(world: &World, id: &str) -> WorkflowRunState {
+    world.run_row(id).await.state
+}
+
+#[tokio::test]
+async fn explain_signal_matches_the_engine_without_consuming() {
+    use daimyo_workflow::{ExplainProbe, ExplainVerdict};
+    let w = World::new(&[]).await;
+    let mut definition = spec(json!([
+    {"id":"latest","await":{"any":[{"signal":{"name":"edit","mode":"latest","filter":"signal.input.doc == input.doc","orderBy":"signal.input.rev","supersedeThrough":"input.rev"}},{"after":"1h"}]}}
+    ]));
+    definition["signals"] = json!({"edit":{"schema":{"type":"object"}}});
+    w.mirror("explain-signals", definition).await;
+    let id = w
+        .start("explain-signals", json!({"doc":"guide","rev":7}))
+        .await;
+    assert_eq!(w.drain(&id, 2).await, WorkflowRunState::Running);
+    let a = w.admission();
+    let send = |input: Value| ExplainProbe::Signal {
+        name: "edit".into(),
+        input,
+    };
+
+    let other_doc = a
+        .explain(&user(), &id, send(json!({"doc":"other","rev":9})))
+        .await
+        .unwrap();
+    assert_eq!(other_doc.waiters[0].verdict, ExplainVerdict::NoMatch);
+    assert_eq!(other_doc.waiters[0].checks.last().unwrap().check, "filter");
+
+    let stale = a
+        .explain(&user(), &id, send(json!({"doc":"guide","rev":6})))
+        .await
+        .unwrap();
+    assert_eq!(stale.waiters[0].verdict, ExplainVerdict::Superseded);
+
+    let bad = a.explain(&user(), &id, send(json!("nope"))).await.unwrap();
+    assert!(bad.waiters.is_empty());
+    assert!(
+        bad.summary.starts_with("not delivered: schema"),
+        "{}",
+        bad.summary
+    );
+
+    let fresh = a
+        .explain(&user(), &id, send(json!({"doc":"guide","rev":12})))
+        .await
+        .unwrap();
+    assert!(fresh.wakes, "{}", fresh.summary);
+
+    // A pending rev 13 outranks a probe of rev 12 under `latest`.
+    let receipt = a
+        .signal(&user(), &id, "edit", &json!({"doc":"guide","rev":13}), None)
+        .await
+        .unwrap();
+    let outranked = a
+        .explain(&user(), &id, send(json!({"doc":"guide","rev":12})))
+        .await
+        .unwrap();
+    assert_eq!(outranked.waiters[0].verdict, ExplainVerdict::Outranked);
+
+    // Nothing the probes did was kept: only the real signal is in the inbox,
+    // still pending, and it is the one that wins.
+    let history = a.get(&user(), &id).await.unwrap().signals;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["status"], "pending");
+    let live = a
+        .explain(
+            &user(),
+            &id,
+            ExplainProbe::SignalId {
+                id: receipt["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(live.wakes, "{}", live.summary);
+    assert_eq!(w.drain(&id, 2).await, WorkflowRunState::Succeeded);
+    let consumed = a
+        .explain(
+            &user(),
+            &id,
+            ExplainProbe::SignalId {
+                id: receipt["id"].as_str().unwrap().into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(consumed.recorded.unwrap()["status"], "consumed");
+}
+
+#[tokio::test]
+async fn a_workflow_swarm_member_runs_its_board_items_and_its_runs_settle_them() {
+    let w = World::new(&[("siege/attack", json!({"findings": 2}))]).await;
+    w.mirror(
+        "builder",
+        spec(json!([agent(
+            "attack",
+            "attack",
+            "{\"title\": input.item.title}"
+        )])),
+    )
+    .await;
+    w.mirror(
+        "slow",
+        spec(json!([{"id": "pause", "timer": {"until": "\"2999-01-01T00:00:00Z\""}}])),
+    )
+    .await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let (built, stopped) = (
+        ulid::Ulid::generate().to_string(),
+        ulid::Ulid::generate().to_string(),
+    );
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    let principal = serde_json::to_value(user()).unwrap();
+    for (alias, workflow) in [("builder", "builder"), ("sleeper", "slow")] {
+        assert!(
+            daimyo_store::board_members::add(
+                &mut tx, &swarm, ORG, PROJECT, alias, workflow, &principal
+            )
+            .await
+            .unwrap()
+        );
+    }
+    assert!(
+        !daimyo_store::board_members::add(
+            &mut tx, &swarm, ORG, PROJECT, "builder", "slow", &principal
+        )
+        .await
+        .unwrap(),
+        "an alias is one member"
+    );
+    for (id, alias) in [(&built, "builder"), (&stopped, "sleeper")] {
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by,assignee,input) VALUES($1,$2,$3,'compile','open','owner',$4,'{\"crate\":\"x\"}')").bind(id).bind(&swarm).bind(ORG).bind(alias).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let admission = w.admission();
+    assert_eq!(
+        daimyo_workflow::board_members::dispatch_once(&admission)
+            .await
+            .unwrap(),
+        2
+    );
+    // Re-dispatching starts nothing new.
+    assert_eq!(
+        daimyo_workflow::board_members::dispatch_once(&admission)
+            .await
+            .unwrap(),
+        0
+    );
+    let run_of = |item: String| {
+        let store = w.store.share();
+        async move {
+            let mut tx = store.engine_tx().await.unwrap();
+            let (run, status): (Option<String>, String) =
+                sqlx::query_as("SELECT member_run_id, status FROM board_items WHERE id=$1")
+                    .bind(&item)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            (run.expect("bound to a run"), status)
+        }
+    };
+    let (build_run, status) = run_of(built.clone()).await;
+    assert_eq!(status, "in_progress");
+    let row = w.run_row(&build_run).await;
+    assert_eq!(row.input["item"]["title"], json!("compile"));
+    assert_eq!(row.input["input"], json!({"crate": "x"}));
+
+    // The run's end settles the item with its output.
+    assert_eq!(w.drain(&build_run, 12).await, WorkflowRunState::Succeeded);
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let (status, result, completion): (String, Option<Value>, Value) =
+        sqlx::query_as("SELECT status, result, completion FROM board_items WHERE id=$1")
+            .bind(&built)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(status, "done");
+    assert!(result.is_some());
+    assert_eq!(completion["author"], json!(format!("workflow:{build_run}")));
+
+    // Canceling an item cancels its run, whose end records the cancel.
+    let (sleep_run, _) = run_of(stopped.clone()).await;
+    daimyo_store::board::cancel(&mut tx, std::slice::from_ref(&stopped), "no longer needed")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_workflow::board_members::dispatch_once(&admission)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.settle(&sleep_run, Duration::from_secs(5)).await,
+        WorkflowRunState::Canceled
+    );
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let status: String = sqlx::query_scalar("SELECT status FROM board_items WHERE id=$1")
+        .bind(&stopped)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(status, "canceled");
+}

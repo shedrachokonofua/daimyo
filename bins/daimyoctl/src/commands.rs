@@ -11,7 +11,7 @@ use crate::output::{Format, Page, print, print_json};
 use crate::{
     AgentsAction, ApprovalsAction, AttestationsAction, AuditAction, BundlesAction, FilesAction,
     MemoryAction, ProjectsAction, SandboxAction, SchedulesAction, SessionAlarmsAction,
-    SessionsAction, SwarmsAction, TasksAction, WorkflowsAction,
+    SessionsAction, StoresAction, SwarmsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -1182,6 +1182,70 @@ pub async fn sessions(
                 println!("rewound {id} to turn {to_turn}");
             }
         }
+        SessionsAction::Machine {
+            id,
+            probe,
+            name,
+            input,
+        } => {
+            if let Some(kind) = probe {
+                let body = serde_json::json!({
+                    "kind": kind,
+                    "name": name,
+                    "input": json_or_text(input.as_deref()),
+                });
+                let report: serde_json::Value = client
+                    .post(&format!("/v1/sessions/{id}/machine/explain"), Some(&body))
+                    .await?;
+                if format == Format::Json {
+                    print_json(&report, format);
+                } else {
+                    print!("{}", render_machine_explain(&report));
+                }
+            } else {
+                let view: serde_json::Value =
+                    client.get(&format!("/v1/sessions/{id}/machine")).await?;
+                if format == Format::Json {
+                    print_json(&view, format);
+                } else {
+                    print!("{}", render_machine(&view));
+                }
+            }
+        }
+        SessionsAction::Inbox {
+            id,
+            kind,
+            name,
+            input,
+        } => {
+            let body = serde_json::json!({
+                "kind": kind,
+                "name": name,
+                "input": json_or_text(input.as_deref()),
+            });
+            let key = ulid::Ulid::generate().to_string();
+            let delivered: serde_json::Value = client
+                .post_with_key(&format!("/v1/sessions/{id}/inbox"), Some(&body), &key)
+                .await?;
+            if format == Format::Json {
+                print_json(&delivered, format);
+            } else {
+                let item = &delivered["item"];
+                println!(
+                    "{} #{} {}{}",
+                    item["id"].as_str().unwrap_or("?"),
+                    item["seq"],
+                    item["status"].as_str().unwrap_or("?"),
+                    item["reason"]
+                        .as_str()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default(),
+                );
+                if let Some(task) = delivered["turn"]["task"]["id"].as_str() {
+                    println!("turn {} started: task {task}", delivered["turn"]["turn"]);
+                }
+            }
+        }
         SessionsAction::Alarms { action } => match action {
             SessionAlarmsAction::Ls { id } => {
                 let list: SessionAlarmListDoc =
@@ -1431,6 +1495,24 @@ pub async fn workflows(
                 print_json(&run, format);
             } else {
                 println!("workflow run {} is {}", run.id, run.state);
+            }
+        }
+        WorkflowsAction::Explain {
+            id,
+            signal_id,
+            signal,
+            event,
+            subject,
+            input,
+        } => {
+            let probe = explain_probe(signal_id, signal, event, subject, &input)?;
+            let report: Value = client
+                .post(&format!("/v1/workflow-runs/{id}/explain"), Some(&probe))
+                .await?;
+            if format == Format::Json {
+                print_json(&report, format);
+            } else {
+                print!("{}", render_explain(&report));
             }
         }
         WorkflowsAction::Apply {
@@ -3633,4 +3715,571 @@ pub async fn swarms(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The `workflows explain` request body from its flags.
+fn explain_probe(
+    signal_id: Option<String>,
+    signal: Option<String>,
+    event: Option<std::path::PathBuf>,
+    subject: Option<String>,
+    input: &str,
+) -> anyhow::Result<Value> {
+    if let Some(id) = signal_id {
+        return Ok(json!({"kind": "signalId", "id": id}));
+    }
+    if let Some(name) = signal {
+        let input: Value = serde_json::from_str(input).context("--input is not valid JSON")?;
+        return Ok(json!({"kind": "signal", "name": name, "input": input}));
+    }
+    if let (Some(file), Some(subject)) = (event, subject) {
+        let event: Value = serde_json::from_str(
+            &std::fs::read_to_string(&file)
+                .with_context(|| format!("the event file {} could not be read", file.display()))?,
+        )
+        .context("the event file is not valid JSON")?;
+        return Ok(json!({"kind": "event", "subject": subject, "event": event}));
+    }
+    anyhow::bail!("give one of --signal-id, --signal or --event with --subject")
+}
+
+/// A human reading of an explain report: the summary, then each waiter's
+/// verdict with its checks.
+fn render_explain(report: &Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "run {} ({})\n{}",
+        report["runId"].as_str().unwrap_or_default(),
+        report["runState"].as_str().unwrap_or_default(),
+        report["summary"].as_str().unwrap_or_default(),
+    );
+    if let Some(from) = report["followedFrom"].as_str() {
+        let _ = writeln!(out, "(followed continuation from run {from})");
+    }
+    for check in report["delivery"].as_array().into_iter().flatten() {
+        let _ = writeln!(out, "  {}", check_line(check));
+    }
+    for waiter in report["waiters"].as_array().into_iter().flatten() {
+        let source = waiter["source"]
+            .as_u64()
+            .map(|s| format!(" source {s}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "\n{} {}{source}: {}",
+            waiter["kind"].as_str().unwrap_or_default(),
+            waiter["stepPath"].as_str().unwrap_or_default(),
+            waiter["verdict"].as_str().unwrap_or_default(),
+        );
+        for check in waiter["checks"].as_array().into_iter().flatten() {
+            let _ = writeln!(out, "  {}", check_line(check));
+        }
+        if let Some(r) = waiter.get("wouldReturn").filter(|r| !r.is_null()) {
+            let _ = writeln!(out, "  next check returns {r}");
+        }
+    }
+    let blocked: Vec<String> = report["blockedOn"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|b| {
+            format!(
+                "{} {}",
+                b["stepType"].as_str().unwrap_or_default(),
+                b["stepPath"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    if !blocked.is_empty() {
+        let _ = writeln!(out, "\nblocked on: {}", blocked.join(", "));
+    }
+    out
+}
+
+fn check_line(check: &Value) -> String {
+    format!(
+        "{} {:<8} {}",
+        if check["passed"] == true {
+            "✓"
+        } else {
+            "✗"
+        },
+        check["check"].as_str().unwrap_or_default(),
+        check["detail"].as_str().unwrap_or_default()
+    )
+}
+
+#[cfg(test)]
+mod explain_tests {
+    use super::*;
+
+    #[test]
+    fn probe_from_flags() {
+        assert_eq!(
+            explain_probe(Some("01S".into()), None, None, None, "null").unwrap(),
+            json!({"kind":"signalId","id":"01S"})
+        );
+        assert_eq!(
+            explain_probe(None, Some("go".into()), None, None, r#"{"rev":2}"#).unwrap(),
+            json!({"kind":"signal","name":"go","input":{"rev":2}})
+        );
+        assert!(explain_probe(None, None, None, None, "null").is_err());
+        assert!(explain_probe(None, Some("go".into()), None, None, "{bad").is_err());
+    }
+
+    #[test]
+    fn render_lists_verdicts_and_failed_checks() {
+        let report = json!({
+            "runId":"r1","runState":"running","summary":"does not wake await `steps.wait`",
+            "delivery":[{"check":"schema","passed":true,"detail":"valid"}],
+            "waiters":[{"stepPath":"steps.wait","kind":"await","source":1,"verdict":"no_match",
+                "checks":[{"check":"name","passed":true,"detail":"`go`"},
+                          {"check":"filter","passed":false,"detail":"`x` is false"}]}],
+            "blockedOn":[{"stepPath":"steps.wait","stepType":"await","startedAt":"2026-12-17T00:00:00Z"}]
+        });
+        let text = render_explain(&report);
+        assert!(text.contains("await steps.wait source 1: no_match"));
+        assert!(text.contains("✗ filter   `x` is false"));
+        assert!(text.contains("blocked on: await steps.wait"));
+    }
+}
+
+/// Parses `--input` as JSON, or sends it as a string.
+fn json_or_text(input: Option<&str>) -> serde_json::Value {
+    match input {
+        None => serde_json::Value::Null,
+        Some(raw) => {
+            serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_owned()))
+        }
+    }
+}
+
+/// The text view of `GET /v1/sessions/{id}/machine`.
+fn render_machine(view: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "state {} ({}), visit {}, {} transitions{}",
+        view["state"].as_str().unwrap_or("?"),
+        view["status"].as_str().unwrap_or("?"),
+        view["visit"],
+        view["transitions"],
+        if view["turnInFlight"].as_bool() == Some(true) {
+            ", turn running"
+        } else {
+            ""
+        },
+    );
+    if let Some(failure) = view["failure"].as_str() {
+        let _ = writeln!(out, "failed: {failure}");
+    }
+    let _ = writeln!(out, "data {}", view["data"]);
+    let accepts: Vec<String> = view["accepts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            format!(
+                "{}{}{}",
+                a["kind"].as_str().unwrap_or("?"),
+                a["name"]
+                    .as_str()
+                    .map(|n| format!(":{n}"))
+                    .unwrap_or_default(),
+                a["to"]
+                    .as_str()
+                    .map(|t| format!(" -> {t}"))
+                    .unwrap_or_default(),
+            )
+        })
+        .collect();
+    let _ = writeln!(out, "accepts {}", accepts.join(", "));
+    let pending = view["pending"].as_array().map_or(0, Vec::len);
+    let _ = writeln!(out, "pending {pending}");
+    for item in view["pending"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "  #{} {}{} from {} ({})",
+            item["seq"],
+            item["kind"].as_str().unwrap_or("?"),
+            item["name"]
+                .as_str()
+                .map(|n| format!(":{n}"))
+                .unwrap_or_default(),
+            item["sender"].as_str().unwrap_or("-"),
+            item["authorKind"].as_str().unwrap_or("?"),
+        );
+    }
+    for timer in view["timers"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "timer {} ({}) due {}",
+            timer["name"].as_str().unwrap_or("?"),
+            timer["kind"].as_str().unwrap_or("?"),
+            timer["dueAt"].as_str().unwrap_or("?"),
+        );
+    }
+    for entry in view["journal"].as_array().into_iter().flatten().take(5) {
+        let _ = writeln!(
+            out,
+            "decision {}: {} -> {}",
+            entry["seq"],
+            entry["from"].as_str().unwrap_or("?"),
+            entry["to"].as_str().unwrap_or("?"),
+        );
+    }
+    out
+}
+
+/// The text view of `POST /v1/sessions/{id}/machine/explain`.
+fn render_machine_explain(report: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let probe = &report["probe"];
+    let _ = writeln!(
+        out,
+        "{}: {}{}",
+        if report["wakes"].as_bool() == Some(true) {
+            "wakes"
+        } else {
+            "does not wake"
+        },
+        probe["status"].as_str().unwrap_or("?"),
+        probe["reason"]
+            .as_str()
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default(),
+    );
+    let _ = writeln!(
+        out,
+        "{} -> {}",
+        report["state"].as_str().unwrap_or("?"),
+        report["finalState"].as_str().unwrap_or("?"),
+    );
+    for decision in report["decisions"].as_array().into_iter().flatten() {
+        for entry in decision["trace"].as_array().into_iter().flatten() {
+            let _ = writeln!(
+                out,
+                "  {} {}: {}",
+                entry["item"].as_str().unwrap_or("?"),
+                entry["outcome"].as_str().unwrap_or("?"),
+                entry["detail"].as_str().unwrap_or(""),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod machine_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn machine_view_names_state_accepts_and_pending() {
+        let text = render_machine(&json!({
+            "state": "review", "status": "active", "visit": 2, "transitions": 5,
+            "turnInFlight": true, "data": {"round": 2},
+            "accepts": [{"kind": "signal", "name": "approved", "to": "merge"}, {"kind": "message"}],
+            "pending": [{"seq": 9, "kind": "signal", "name": "later", "sender": "user:a", "authorKind": "user"}],
+            "timers": [{"name": "@timeout", "kind": "timeout", "dueAt": "2026-12-17T10:00:00Z"}],
+            "journal": [{"seq": 5, "from": "build", "to": "review"}],
+        }));
+        assert!(text.contains("state review (active), visit 2, 5 transitions, turn running"));
+        assert!(text.contains("accepts signal:approved -> merge, message"));
+        assert!(text.contains("#9 signal:later from user:a (user)"));
+        assert!(text.contains("timer @timeout (timeout)"));
+        assert!(text.contains("decision 5: build -> review"));
+    }
+
+    #[test]
+    fn explain_view_says_whether_the_probe_wakes() {
+        let text = render_machine_explain(&json!({
+            "state": "idle", "finalState": "idle", "wakes": false,
+            "probe": {"status": "rejected", "reason": "state idle rejects messages"},
+            "decisions": [{"trace": [{"item": "probe", "outcome": "rejected", "detail": "messages: reject"}]}],
+        }));
+        assert!(text.starts_with("does not wake: rejected (state idle rejects messages)"));
+        assert!(text.contains("probe rejected: messages: reject"));
+    }
+
+    #[test]
+    fn input_is_json_or_text() {
+        assert_eq!(json_or_text(Some("{\"a\":1}")), json!({"a": 1}));
+        assert_eq!(json_or_text(Some("hello there")), json!("hello there"));
+        assert_eq!(json_or_text(None), serde_json::Value::Null);
+    }
+}
+
+/// Reads a JSON argument, or stdin for `-`.
+fn json_arg(raw: &str, what: &str) -> Result<Value> {
+    let text = if raw == "-" {
+        std::io::read_to_string(std::io::stdin()).context("stdin could not be read")?
+    } else {
+        raw.to_owned()
+    };
+    serde_json::from_str(&text).with_context(|| format!("{what} is not valid JSON"))
+}
+
+/// One `field:op:value` filter: the value is JSON when it parses, else text.
+pub fn parse_filter(raw: &str) -> Result<Value> {
+    let mut parts = raw.splitn(3, ':');
+    let (Some(field), Some(op)) = (parts.next(), parts.next()) else {
+        bail!("a filter is field:op:value, got {raw}");
+    };
+    if field.is_empty() {
+        bail!("a filter names a field, got {raw}");
+    }
+    let value = parts
+        .next()
+        .map(|v| serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_owned())))
+        .unwrap_or(Value::Null);
+    Ok(json!({"field": field, "op": op, "value": value}))
+}
+
+/// A `resource:fencingToken` fence; the resource may itself hold `:`.
+pub fn parse_fence(raw: &str) -> Result<Value> {
+    let Some((resource, token)) = raw.rsplit_once(':') else {
+        bail!("a fence is resource:fencingToken, got {raw}");
+    };
+    let token: i64 = token
+        .parse()
+        .with_context(|| format!("the fencing token in {raw} is not an integer"))?;
+    if resource.is_empty() {
+        bail!("a fence names a resource, got {raw}");
+    }
+    Ok(json!({"resource": resource, "fencingToken": token}))
+}
+
+/// The body of `stores write`.
+#[allow(clippy::too_many_arguments)]
+pub fn state_write_body(
+    op: Option<String>,
+    data: Option<Value>,
+    expected_version: Option<i64>,
+    restore_version: Option<i64>,
+    field: Option<String>,
+    by: Option<i64>,
+    min: Option<i64>,
+    max: Option<i64>,
+    request_id: Option<String>,
+    ttl_secs: Option<u64>,
+    fence: Option<Value>,
+) -> Value {
+    let mut body = serde_json::Map::new();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            body.insert(k.to_owned(), v);
+        }
+    };
+    put("op", op.map(Value::String));
+    put("data", data);
+    put("expectedVersion", expected_version.map(Value::from));
+    put("restoreVersion", restore_version.map(Value::from));
+    put("field", field.map(Value::String));
+    put("by", by.map(Value::from));
+    put("min", min.map(Value::from));
+    put("max", max.map(Value::from));
+    put("requestId", request_id.map(Value::String));
+    put("ttlSecs", ttl_secs.map(Value::from));
+    put("fence", fence);
+    Value::Object(body)
+}
+
+/// Runs `daimyoctl stores` (#21-#23).
+pub async fn stores(
+    client: &Client,
+    action: StoresAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    let store_path = |store: &str| format!("/v1/data-stores/{}", url_encode_component(store));
+    let record_path = |store: &str, collection: &str, id: &str| {
+        format!(
+            "{}/records/{}/{}",
+            store_path(store),
+            url_encode_component(collection),
+            url_encode_component(id)
+        )
+    };
+    let answer: Value = match action {
+        StoresAction::Ls {
+            org: action,
+            project,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            client
+                .get(&format!(
+                    "/v1/data-stores?org={}&project={}",
+                    url_encode_component(&org),
+                    url_encode_component(&project)
+                ))
+                .await?
+        }
+        StoresAction::Get { store } => client.get(&store_path(&store)).await?,
+        StoresAction::Read {
+            store,
+            collection,
+            id,
+        } => client.get(&record_path(&store, &collection, &id)).await?,
+        StoresAction::Write {
+            store,
+            collection,
+            id,
+            op,
+            data,
+            expected_version,
+            restore_version,
+            field,
+            by,
+            min,
+            max,
+            request_id,
+            ttl_secs,
+            fence,
+        } => {
+            let data = data.map(|d| json_arg(&d, "--data")).transpose()?;
+            let fence = fence.map(|f| parse_fence(&f)).transpose()?;
+            let body = state_write_body(
+                op,
+                data,
+                expected_version,
+                restore_version,
+                field,
+                by,
+                min,
+                max,
+                request_id,
+                ttl_secs,
+                fence,
+            );
+            client
+                .put(&record_path(&store, &collection, &id), &body)
+                .await?
+        }
+        StoresAction::History {
+            store,
+            collection,
+            id,
+        } => {
+            client
+                .get(&format!(
+                    "{}/history",
+                    record_path(&store, &collection, &id)
+                ))
+                .await?
+        }
+        StoresAction::Query {
+            store,
+            projection,
+            filters,
+            sort,
+            desc,
+            limit,
+            cursor,
+        } => {
+            let filter = filters
+                .iter()
+                .map(|f| parse_filter(f))
+                .collect::<Result<Vec<_>>>()?;
+            let body = json!({"filter": filter, "sort": sort, "desc": desc,
+                              "limit": limit, "cursor": cursor});
+            client
+                .post(
+                    &format!(
+                        "{}/projections/{}/query",
+                        store_path(&store),
+                        url_encode_component(&projection)
+                    ),
+                    Some(&body),
+                )
+                .await?
+        }
+        StoresAction::DocGet { store, doc } => {
+            client
+                .get(&format!(
+                    "{}/docs/{}",
+                    store_path(&store),
+                    url_encode_component(&doc)
+                ))
+                .await?
+        }
+        StoresAction::DocPatch {
+            store,
+            doc,
+            ops,
+            read_version,
+            on_stale,
+            message,
+        } => {
+            let ops = json_arg(&ops, "--ops")?;
+            if !ops.is_array() {
+                bail!("--ops must be a JSON array of ops");
+            }
+            let body = json!({"ops": ops, "readVersion": read_version,
+                              "onStale": on_stale, "message": message});
+            client
+                .post(
+                    &format!(
+                        "{}/docs/{}/patch",
+                        store_path(&store),
+                        url_encode_component(&doc)
+                    ),
+                    Some(&body),
+                )
+                .await?
+        }
+    };
+    print_json(&answer, format);
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn filters_parse_json_values_and_fall_back_to_text() {
+        assert_eq!(
+            parse_filter("price:gte:20").unwrap(),
+            json!({"field": "price", "op": "gte", "value": 20})
+        );
+        assert_eq!(
+            parse_filter("vendor:eq:acme:west").unwrap(),
+            json!({"field": "vendor", "op": "eq", "value": "acme:west"})
+        );
+        assert_eq!(
+            parse_filter("vendor:exists").unwrap(),
+            json!({"field": "vendor", "op": "exists", "value": null})
+        );
+        assert!(parse_filter("price").is_err());
+        assert!(parse_filter(":eq:1").is_err());
+        assert!(parse_fence("env:prod").is_err(), "the token is an integer");
+        assert!(parse_fence(":3").is_err());
+    }
+
+    #[test]
+    fn a_counter_write_sends_only_what_was_given() {
+        let body = state_write_body(
+            Some("dec".into()),
+            None,
+            None,
+            None,
+            Some("stock.left".into()),
+            Some(2),
+            Some(0),
+            None,
+            Some("r1".into()),
+            None,
+            Some(parse_fence("env:prod:42").unwrap()),
+        );
+        assert_eq!(
+            body,
+            json!({"op": "dec", "field": "stock.left", "by": 2, "min": 0, "requestId": "r1",
+                   "fence": {"resource": "env:prod", "fencingToken": 42}})
+        );
+    }
 }
