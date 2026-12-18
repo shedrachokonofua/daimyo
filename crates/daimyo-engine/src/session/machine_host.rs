@@ -961,6 +961,7 @@ async fn run_turn(
             None,
             None,
             operation,
+            Some(capabilities),
         )
         .await
     }

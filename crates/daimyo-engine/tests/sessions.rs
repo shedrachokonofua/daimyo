@@ -13898,3 +13898,74 @@ async fn machine_to_machine_signals_carry_machine_provenance() {
         task.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_machine_states_capabilities_narrow_the_grants_of_the_turns_it_runs() {
+    let jira: GrantSpec = serde_json::from_value(json!({
+        "name": "jira",
+        "mcp": {"url": "https://jira.example/mcp", "tools": ["issue_*", "admin_delete"]}
+    }))
+    .unwrap();
+    let wiki: GrantSpec = serde_json::from_value(json!({
+        "name": "wiki", "mcp": {"url": "https://wiki.example/mcp"}
+    }))
+    .unwrap();
+    let harness = Harness::with_grants(
+        Duration::from_secs(600),
+        Duration::from_secs(86_400),
+        5,
+        vec![jira, wiki],
+    )
+    .await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "triage",
+            "states": {
+                "triage": {
+                    "capabilities": {"grants": ["models", "jira"], "tools": ["jira.issue_get"]},
+                    "on": [{"event": {"kind": "turnEnded"}, "to": "done"}]
+                },
+                "done": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let created = harness
+        .sessions()
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let turns = harness.turns(&created.id).await;
+    assert_eq!(turns.len(), 1);
+    let task = TaskId::new(turns[0].id.clone()).unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let state = daimyo_store::grant_state::get_task(&mut conn, &task)
+        .await
+        .unwrap()
+        .expect("task grants");
+    let grants = state
+        .effective_grants
+        .expect("the turn's grants were narrowed");
+    let names: Vec<&str> = grants.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["models", "jira"],
+        "wiki is not named, so it is gone"
+    );
+    let tools: Vec<&str> = grants[1]
+        .mcp
+        .as_ref()
+        .unwrap()
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|t| t.name())
+        .collect();
+    assert_eq!(
+        tools,
+        vec!["issue_get"],
+        "only the named tool, under the server's own glob"
+    );
+}

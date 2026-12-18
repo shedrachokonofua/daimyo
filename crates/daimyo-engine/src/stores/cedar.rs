@@ -276,6 +276,13 @@ pub fn claims_for(
     }
 }
 
+/// Logs a refused database authorization step, then answers as an
+/// invisible store does (no detail reaches the caller).
+fn logged(step: &str, err: sqlx::Error) -> Problem {
+    tracing::warn!(step, error = %err, "pg_cedar refused");
+    denied()
+}
+
 fn denied() -> Problem {
     Problem::new(ProblemKind::NotFound).with_detail("the data store is unavailable")
 }
@@ -295,7 +302,7 @@ pub async fn bind_and_require(
     let challenge: Vec<u8> = sqlx::query_scalar("SELECT cedar.challenge()")
         .fetch_one(&mut *conn)
         .await
-        .map_err(|_| denied())?;
+        .map_err(|err| logged("challenge", err))?;
     let token = issuer
         .mint(&claims_for(issuer, principal, &challenge, grant))
         .map_err(|err| {
@@ -307,7 +314,7 @@ pub async fn bind_and_require(
         .bind(&token)
         .execute(&mut *conn)
         .await
-        .map_err(|_| denied())?;
+        .map_err(|err| logged("bind", err))?;
     sqlx::query("SELECT cedar.require($1, $2, $3)")
         .bind(action)
         .bind(org)
@@ -315,9 +322,12 @@ pub async fn bind_and_require(
         .execute(&mut *conn)
         .await
         .map_err(|err| match err.as_database_error().and_then(|d| d.code()) {
-            Some(code) if code == "42501" => Problem::new(ProblemKind::PolicyDenied)
-                .with_detail(format!("{action} is not permitted")),
-            _ => denied(),
+            Some(code) if code == "42501" => {
+                tracing::info!(action, store, "pg_cedar denied");
+                Problem::new(ProblemKind::PolicyDenied)
+                    .with_detail(format!("{action} is not permitted"))
+            }
+            _ => logged("require", err),
         })?;
     Ok(())
 }
@@ -338,11 +348,12 @@ pub async fn issue_grant(
         "recipient_kinds": ["task", "user", "service"], "can_delegate": can_delegate,
     });
     let id: String = sqlx::query_scalar(
-        "SELECT cedar.issue(NULL, $1::uuid, $2, now() + interval '30 days', NULL, $3)::text",
+        "SELECT cedar.issue(NULL, $1::uuid, $2, now() + make_interval(days => $4::int), NULL, $3)::text",
     )
     .bind(opaque_uuid(recipient))
     .bind(&scope)
     .bind(epoch)
+    .bind(GRANT_TTL_DAYS as i32)
     .fetch_one(conn)
     .await
     .map_err(|err| {
@@ -352,9 +363,31 @@ pub async fn issue_grant(
     Ok((id, 1))
 }
 
-/// The grant `recipient` holds on `store`, issued on first use with the
-/// actions `access` allows (a grant for read access is reissued when the
-/// recipient now writes).
+/// How long an issued grant lives (`cedar.issue` expiry).
+pub const GRANT_TTL_DAYS: i64 = 30;
+/// A grant this close to expiry is reissued rather than reused.
+pub const GRANT_REFRESH_DAYS: i64 = 1;
+
+/// Whether a held grant may serve a call: the same access exactly (a write
+/// grant never serves a read: authority only narrows by reissue, never by
+/// reuse), issued at the store's current authority epoch, and not about to
+/// lapse.
+pub fn reusable(
+    held_access: &str,
+    held_epoch: i64,
+    expires_at: chrono::DateTime<Utc>,
+    access: &str,
+    epoch: i64,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    held_access == access
+        && held_epoch == epoch
+        && expires_at - chrono::TimeDelta::days(GRANT_REFRESH_DAYS) > now
+}
+
+/// The grant `recipient` holds on `store` for exactly `access`, issued on
+/// first use and reissued when the access, the authority epoch or the
+/// expiry no longer fit.
 pub async fn ensure_grant(
     conn: &mut PgConnection,
     org: &str,
@@ -363,26 +396,31 @@ pub async fn ensure_grant(
     access: &str,
     epoch: i64,
 ) -> Result<Grant, Problem> {
-    let held: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT grant_id, revision, access FROM cedar_grants \
-         WHERE org_id = $1 AND store = $2 AND recipient = $3",
+    let held: Option<(String, i64, String, i64, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT grant_id, revision, access, epoch, expires_at FROM cedar_grants \
+         WHERE org_id = $1 AND store = $2 AND recipient = $3 FOR UPDATE",
     )
     .bind(org)
     .bind(store)
     .bind(recipient)
     .fetch_optional(&mut *conn)
     .await
-    .map_err(|_| denied())?;
-    if let Some((id, revision, held_access)) = &held
-        && (held_access == access || held_access == "write")
-    {
-        return Ok(Grant {
-            id: id.clone(),
-            revision: *revision,
+    .map_err(|err| logged("read grant", err))?;
+    if let Some((id, revision, held_access, held_epoch, expires_at)) = &held {
+        if reusable(
+            held_access,
+            *held_epoch,
+            *expires_at,
+            access,
             epoch,
-        });
-    }
-    if let Some((id, revision, _)) = &held {
+            Utc::now(),
+        ) {
+            return Ok(Grant {
+                id: id.clone(),
+                revision: *revision,
+                epoch,
+            });
+        }
         revoke_grant(conn, id, *revision).await?;
     }
     let (id, revision) = issue_grant(
@@ -396,10 +434,11 @@ pub async fn ensure_grant(
     )
     .await?;
     sqlx::query(
-        "INSERT INTO cedar_grants (org_id, store, recipient, access, grant_id, revision) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (org_id, store, recipient) DO UPDATE SET \
-         access = EXCLUDED.access, grant_id = EXCLUDED.grant_id, revision = EXCLUDED.revision, \
-         issued_at = now()",
+        "INSERT INTO cedar_grants (org_id, store, recipient, access, grant_id, revision, epoch, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(days => $8::int)) \
+         ON CONFLICT (org_id, store, recipient) DO UPDATE SET access = EXCLUDED.access, \
+         grant_id = EXCLUDED.grant_id, revision = EXCLUDED.revision, epoch = EXCLUDED.epoch, \
+         expires_at = EXCLUDED.expires_at, issued_at = now()",
     )
     .bind(org)
     .bind(store)
@@ -407,9 +446,11 @@ pub async fn ensure_grant(
     .bind(access)
     .bind(&id)
     .bind(revision)
+    .bind(epoch)
+    .bind(GRANT_TTL_DAYS as i32)
     .execute(&mut *conn)
     .await
-    .map_err(|_| denied())?;
+    .map_err(|err| logged("record grant", err))?;
     Ok(Grant {
         id,
         revision,
@@ -447,7 +488,7 @@ pub async fn revoke_store(
     .bind(recipient)
     .fetch_all(&mut *conn)
     .await
-    .map_err(|_| denied())?;
+    .map_err(|err| logged("revoke grants", err))?;
     for (id, revision) in grants {
         revoke_grant(conn, &id, revision).await?;
     }
@@ -683,6 +724,33 @@ sczfYardUpvoA+Fow+3pqJptPhjN1jrj3dCtrNDeC5Buw2YezPfJTOgL
         );
         let sig = issuer().sign(&a.0);
         assert!(!sig.is_empty());
+    }
+
+    #[test]
+    fn a_grant_is_reused_only_for_the_same_access_epoch_and_lifetime() {
+        let now = Utc::now();
+        let fresh = now + chrono::TimeDelta::days(20);
+        assert!(reusable("read", 3, fresh, "read", 3, now));
+        assert!(
+            !reusable("write", 3, fresh, "read", 3, now),
+            "write never serves read"
+        );
+        assert!(!reusable("read", 3, fresh, "write", 3, now));
+        assert!(
+            !reusable("read", 2, fresh, "read", 3, now),
+            "an epoch bump reissues"
+        );
+        assert!(
+            !reusable(
+                "read",
+                3,
+                now + chrono::TimeDelta::hours(12),
+                "read",
+                3,
+                now
+            ),
+            "a grant near expiry is refreshed"
+        );
     }
 
     #[test]

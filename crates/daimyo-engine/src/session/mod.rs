@@ -2469,7 +2469,7 @@ async fn queue_turn(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None, 0, None,
-        None, None, None, None, None,
+        None, None, None, None, None, None,
     )
     .await
 }
@@ -2511,6 +2511,7 @@ async fn queue_turn_with_overrides(
         accounting,
         assignment,
         None,
+        None,
     )
     .await
 }
@@ -2531,7 +2532,7 @@ pub(crate) async fn queue_turn_with_hop(
 ) -> Result<TurnView, Problem> {
     queue_turn_inner(
         deps, conn, principal, row, input, interrupt, key, trigger, files, outcome, None,
-        swarm_hop, None, None, None, None, None, None,
+        swarm_hop, None, None, None, None, None, None, None,
     )
     .await
 }
@@ -2556,6 +2557,7 @@ async fn queue_turn_inner(
     accounting: Option<&daimyo_types::budget::AccountingBinding>,
     assignment: Option<&str>,
     operation_override: Option<&OperationName>,
+    machine_caps: Option<&daimyo_types::machine::Capabilities>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -2664,6 +2666,23 @@ async fn queue_turn_inner(
             Some(narrowed)
         }
         None => session_grant_state.and_then(|s| s.effective_grants),
+    };
+    // A machine state's capabilities (#7) keep only the grants and MCP tools
+    // it names: the turn is admitted with exactly that set, never wider.
+    let turn_effective_grants = match machine_caps {
+        Some(caps) if caps.grants.is_some() || caps.tools.is_some() => {
+            let base = turn_effective_grants
+                .as_deref()
+                .unwrap_or(compiled.grants.as_slice());
+            Some(
+                daimyo_machine::caps::apply_to_grants(caps, base).map_err(|detail| {
+                    Problem::new(ProblemKind::PolicyDenied)
+                        .with_detail(detail)
+                        .with_extra("code", json!("capabilities_denied"))
+                })?,
+            )
+        }
+        _ => turn_effective_grants,
     };
     let turn_grant_digest = daimyo_types::grant_scope::effective_grant_digest(
         turn_effective_grants

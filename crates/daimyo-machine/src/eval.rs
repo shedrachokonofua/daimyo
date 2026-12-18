@@ -552,7 +552,14 @@ fn name_matches(pattern: &str, name: Option<&str>) -> bool {
 
 /// Why `item` does not match `m`, or `None` when it does. A filter that
 /// cannot be evaluated is `Err`: the item is dead-lettered (#5).
-fn match_item(m: &EventMatch, item: &InboxItem) -> Result<Option<(String, String)>, String> {
+/// Whether `item` matches `m`. `base` is the machine scope (`data`,
+/// `input`, `state`, host projections): a filter may read it as well as
+/// `event`.
+fn match_item(
+    m: &EventMatch,
+    item: &InboxItem,
+    base: &Scope,
+) -> Result<Option<(String, String)>, String> {
     if m.kind != item.kind {
         return Ok(Some((
             "kind".into(),
@@ -584,7 +591,7 @@ fn match_item(m: &EventMatch, item: &InboxItem) -> Result<Option<(String, String
         )));
     }
     if let Some(filter) = &m.filter {
-        let scope = Scope::new().with_event(item.as_event());
+        let scope = base.clone().with_event(item.as_event());
         if !eval_bool(filter, &scope, "event.filter")? {
             return Ok(Some(("filter".into(), format!("`{filter}` is false"))));
         }
@@ -604,7 +611,37 @@ fn compare(a: &Value, b: &Value) -> Option<Ordering> {
 }
 
 /// Evaluates one step of the machine against its pending inbox.
+///
+/// A turn end clears `turnInFlight` in the decision that sees it, so it is
+/// settled in that same decision even when nothing handles it (a timeout or
+/// another handler won): left pending, it would clear the flag again for a
+/// turn a later state starts.
 pub fn evaluate(
+    def: &MachineDef,
+    snap: &Snapshot,
+    pending: &[InboxItem],
+    host: &HostContext,
+) -> Result<Decision, String> {
+    let mut decision = evaluate_step(def, snap, pending, host)?;
+    for item in pending.iter().filter(|i| i.kind == EventKind::TurnEnded) {
+        if !decision.settled.iter().any(|s| s.id == item.id) {
+            decision.settle(
+                &item.id,
+                Settlement::Ignored,
+                Some("the turn ended; nothing in this step handled it".into()),
+            );
+            decision.trace(
+                &item.id,
+                None,
+                "turnEnded",
+                "settled with the flag it cleared",
+            );
+        }
+    }
+    Ok(decision)
+}
+
+fn evaluate_step(
     def: &MachineDef,
     snap: &Snapshot,
     pending: &[InboxItem],
@@ -679,13 +716,14 @@ pub fn evaluate(
         .filter(|i| !decision.settled.iter().any(|s| s.id == i.id))
         .collect();
 
+    let base = scope_of(def, &decision.snapshot);
     for (index, handler) in state.on.iter().enumerate() {
         let mut candidates = vec![];
         for item in &items {
             if decision.settled.iter().any(|s| s.id == item.id) {
                 continue;
             }
-            match match_item(&handler.event, item) {
+            match match_item(&handler.event, item, &base) {
                 Ok(None) => candidates.push(*item),
                 Ok(Some((outcome, detail))) => {
                     if outcome != "kind" {
@@ -840,7 +878,11 @@ fn select<'a>(
 ) -> Result<Option<Vec<&'a InboxItem>>, String> {
     let order_of = |item: &InboxItem| -> Result<Value, String> {
         match &handler.order_by {
-            Some(expr) => eval(expr, &Scope::new().with_event(item.as_event()), "orderBy"),
+            Some(expr) => eval(
+                expr,
+                &scope_of(def, snap).with_event(item.as_event()),
+                "orderBy",
+            ),
             None => Ok(json!(item.seq)),
         }
     };

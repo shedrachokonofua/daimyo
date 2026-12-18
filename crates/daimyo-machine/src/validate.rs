@@ -415,6 +415,42 @@ fn check_action(
     }
 }
 
+/// Declarations the kernel accepts but no host enforces yet. A host refuses
+/// a machine that uses them at admission instead of running it with a
+/// capability or context promise it would silently not keep.
+///
+/// - `context: compact|isolated`: the harness keeps one transcript per
+///   session and has no reset or summarize call.
+/// - `capabilities.dbProfiles`: pg_cedar disclosure profiles are not bound
+///   to turn assertions; disclosure is set per attachment (`fields`).
+pub fn host_gaps(def: &MachineDef) -> Vec<String> {
+    let mut gaps = Vec::new();
+    let profiles = |caps: &Option<daimyo_types::machine::Capabilities>| {
+        caps.as_ref().is_some_and(|c| c.db_profiles.is_some())
+    };
+    if profiles(&def.capabilities) {
+        gaps.push(
+            "capabilities.dbProfiles: not enforced by this host; narrow store disclosure with \
+             attachment fields instead"
+                .to_owned(),
+        );
+    }
+    for (name, state) in &def.states {
+        if state.context != daimyo_types::machine::ContextPolicy::Carry {
+            gaps.push(format!(
+                "states.{name}.context: {:?} is not supported by this host (only carry)",
+                state.context
+            ));
+        }
+        if profiles(&state.capabilities) {
+            gaps.push(format!(
+                "states.{name}.capabilities.dbProfiles: not enforced by this host"
+            ));
+        }
+    }
+    gaps
+}
+
 /// The errors only, joined for a problem detail.
 pub fn errors(issues: &[Issue]) -> Vec<String> {
     issues

@@ -689,6 +689,7 @@ fn validate_session_machine(agent: &AgentSpec) -> Vec<Condition> {
     };
     daimyo_machine::validate::errors(&daimyo_machine::validate(def, &env))
         .into_iter()
+        .chain(daimyo_machine::validate::host_gaps(def))
         .map(|error| {
             Condition::new(
                 "Ready",

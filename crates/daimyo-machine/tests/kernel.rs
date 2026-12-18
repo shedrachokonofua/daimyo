@@ -463,3 +463,113 @@ fn validation_finds_every_static_mistake() {
             .all(|i| i.severity != Severity::Error)
     );
 }
+
+#[test]
+fn an_event_filter_reads_data_and_input_and_filters_instead_of_dead_lettering() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "watching",
+        "data": {"initial": {"threshold": "input.threshold"}},
+        "states": {
+            "watching": {
+                "on": [{"event": {"kind": "signal", "name": "reading",
+                                  "filter": "event.payload.v > data.threshold && event.payload.v < input.ceiling"},
+                        "consume": "latest", "to": "alarmed"}]
+            },
+            "alarmed": {"terminal": true}
+        }
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, json!({"threshold": 5, "ceiling": 100})).unwrap();
+    let reading = |v: i64| {
+        let mut it = item(EventKind::Signal, Some("reading"), json!({"v": v}));
+        it.author_kind = AuthorKind::Service;
+        it
+    };
+    h.send(reading(3)).unwrap();
+    assert_eq!(h.state(), "watching", "below the threshold: filtered out");
+    let dead: Vec<_> = h
+        .decisions
+        .iter()
+        .flat_map(|d| d.settled.iter())
+        .filter(|s| s.status == Settlement::DeadLetter)
+        .collect();
+    assert!(
+        dead.is_empty(),
+        "a filter over data is not an error: {dead:?}"
+    );
+    h.send(reading(9)).unwrap();
+    assert_eq!(h.state(), "alarmed");
+}
+
+#[test]
+fn a_turn_end_beaten_by_a_timeout_cannot_clear_the_next_states_turn() {
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "working",
+        "capabilities": {"operations": ["work", "retry"]},
+        "states": {
+            "working": {
+                "operation": "work",
+                "enter": [{"runTurn": {"input": "'go'"}}],
+                "timeout": {"after": "1m", "to": "retrying"},
+                "on": [{"event": {"kind": "turnEnded"}, "to": "done"}]
+            },
+            "retrying": {
+                "operation": "retry",
+                "enter": [{"runTurn": {"input": "'again'"}}],
+                "on": [{"event": {"kind": "turnEnded"}, "to": "done"}]
+            },
+            "done": {"terminal": true}
+        }
+    }))
+    .unwrap();
+    let mut h = Harness::start(def, json!({})).unwrap();
+    assert!(h.snapshot.turn_in_flight);
+    // The first turn's end and the state timeout land in the same step; the
+    // timeout wins and `retrying` starts a new turn.
+    let visit = h.snapshot.visit;
+    let mut timeout = item(
+        EventKind::Timeout,
+        None,
+        json!({"state": "working", "visit": visit}),
+    );
+    timeout.author_kind = AuthorKind::Engine;
+    let mut ended = item(
+        EventKind::TurnEnded,
+        Some("succeeded"),
+        json!({"outcome": "succeeded"}),
+    );
+    ended.author_kind = AuthorKind::Engine;
+    h.burst(vec![timeout, ended]).unwrap();
+    assert_eq!(
+        h.state(),
+        "retrying",
+        "the stale turn end does not finish the new turn"
+    );
+    assert!(h.snapshot.turn_in_flight, "the new turn is still in flight");
+    assert!(
+        h.inbox.iter().all(|i| i.kind != EventKind::TurnEnded),
+        "the old turn end was settled"
+    );
+    h.end_turn("succeeded", json!(null)).unwrap();
+    assert_eq!(h.state(), "done");
+}
+
+#[test]
+fn hosts_refuse_context_and_db_profile_promises_they_cannot_keep() {
+    // The builder machine compacts in `diagnosing`: no host can do that yet.
+    let gaps = daimyo_machine::validate::host_gaps(&builder());
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert!(gaps[0].contains("states.diagnosing.context"));
+    let def: MachineDef = serde_json::from_value(json!({
+        "initial": "a",
+        "capabilities": {"dbProfiles": ["support"]},
+        "states": {"a": {"capabilities": {"dbProfiles": ["support"]}, "terminal": true}}
+    }))
+    .unwrap();
+    assert_eq!(daimyo_machine::validate::host_gaps(&def).len(), 2);
+    let carry: MachineDef = serde_json::from_value(json!({
+        "initial": "a", "states": {"a": {"terminal": true}}
+    }))
+    .unwrap();
+    assert!(daimyo_machine::validate::host_gaps(&carry).is_empty());
+}

@@ -4114,3 +4114,84 @@ async fn dream_turns(h: &SwarmHarness, conn: &mut PgConnection) -> Vec<String> {
     ids.sort();
     ids
 }
+
+#[tokio::test]
+async fn concurrent_lease_release_and_acquire_never_strand_a_waiter() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "idle", "states": {"idle": {}}}
+    }))
+    .unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attach");
+    let instance = machine.instance_id.clone();
+    let mut tasks = Vec::new();
+    for i in 0..24 {
+        let deps = h.deps.clone();
+        let instance = instance.clone();
+        let org = h.org.to_string();
+        tasks.push(tokio::spawn(async move {
+            let name = format!("n{i}");
+            let mut tx = deps.store.engine_tx().await.expect("tx");
+            let row = daimyo_store::leases::acquire(
+                &mut tx,
+                &daimyo_store::leases::Request {
+                    id: format!("lease-{i}"),
+                    org_id: org.clone(),
+                    scope_kind: "org".into(),
+                    scope_id: org.clone(),
+                    resource: "env/staging".into(),
+                    mode: "exclusive".into(),
+                    capacity: None,
+                    holder_instance: instance.clone(),
+                    holder_name: name.clone(),
+                    release_on: "run".into(),
+                    ttl_secs: None,
+                },
+            )
+            .await
+            .expect("acquire");
+            tx.commit().await.expect("commit");
+            let mut status = row.status;
+            // A waiter is promoted by whoever releases before it.
+            for _ in 0..400 {
+                if status == "held" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let mut conn = deps.store.engine_conn().await.expect("conn");
+                status = sqlx::query_scalar::<_, String>("SELECT status FROM leases WHERE id = $1")
+                    .bind(format!("lease-{i}"))
+                    .fetch_one(&mut *conn)
+                    .await
+                    .expect("status");
+            }
+            assert_eq!(
+                status, "held",
+                "lease-{i} was stranded behind an empty scope"
+            );
+            let mut tx = deps.store.engine_tx().await.expect("tx");
+            daimyo_store::leases::release(&mut tx, &instance, Some(&name), None)
+                .await
+                .expect("release");
+            daimyo_store::leases::promote(&mut tx, &org, "org", &org)
+                .await
+                .expect("promote");
+            tx.commit().await.expect("commit");
+        }));
+    }
+    for task in tasks {
+        task.await.expect("no stranded waiter");
+    }
+    let mut conn = PgConnection::connect(&h.owner_url).await.expect("connect");
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM leases WHERE resource = 'env/staging'")
+            .fetch_one(&mut conn)
+            .await
+            .expect("count");
+    assert_eq!(left, 0);
+}

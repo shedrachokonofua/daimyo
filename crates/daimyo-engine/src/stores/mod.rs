@@ -1104,10 +1104,11 @@ async fn attach_projections(
     Ok(())
 }
 
-/// With pg_cedar installed and an issuer configured, the database decides
-/// the same call again inside this transaction (#21): sync the org's policy
-/// bundle, hold a grant, bind an assertion, `cedar.require`. Without them
-/// the application decision stands alone (plain PostgreSQL, PG17 tests).
+/// With pg_cedar installed the database decides the same call again inside
+/// this transaction (#21): sync the org's policy bundle, hold a grant, bind
+/// an assertion, `cedar.require`. Installed but without a configured issuer
+/// it fails closed. Without the extension the application decision stands
+/// alone (plain PostgreSQL, PG17 tests).
 pub(crate) async fn db_gate(
     conn: &mut PgConnection,
     principal: &Principal,
@@ -1115,12 +1116,20 @@ pub(crate) async fn db_gate(
     context: &AuthzContext,
     action: Action,
 ) -> Result<(), Problem> {
-    let Some(issuer) = cedar::Issuer::from_env() else {
-        return Ok(());
-    };
     if !cedar::detect(conn).await.cedar {
         return Ok(());
     }
+    // pg_cedar is installed: the database must decide too. Without an
+    // issuer the engine cannot bind an assertion, so the call fails closed
+    // rather than skipping the second decision.
+    let Some(issuer) = cedar::Issuer::from_env() else {
+        tracing::error!(
+            store = %row.name,
+            "pg_cedar is installed but DAIMYO_PG_CEDAR_KEY_FILE is missing or unusable; refusing"
+        );
+        return Err(Problem::new(ProblemKind::Unavailable)
+            .with_detail("database authorization is installed but not configured"));
+    };
     cedar::sync_policies(conn, issuer, &row.org_id).await?;
     let access = if principal.workload().is_none() || context.stores_write.contains(&row.name) {
         "write"

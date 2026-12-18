@@ -128,19 +128,29 @@ pub fn grantable(
         "exclusive" => conflicting.is_empty(),
         "shared" => conflicting.iter().all(|h| h.mode == "shared"),
         "capacity" => {
-            let same: usize = conflicting
-                .iter()
-                .filter(|h| h.mode == "capacity" && h.resource == want_resource)
-                .count();
-            conflicting
+            if !conflicting
                 .iter()
                 .all(|h| h.mode == "capacity" && h.resource == want_resource)
-                && i32::try_from(same).unwrap_or(i32::MAX) < want_capacity.unwrap_or(1).max(1)
+            {
+                return false;
+            }
+            // The tightest cap anyone declared holds: a later caller asking
+            // for more slots cannot widen a pool a holder sized smaller.
+            let cap = conflicting
+                .iter()
+                .filter_map(|h| h.capacity)
+                .chain(std::iter::once(want_capacity.unwrap_or(1)))
+                .map(|c| c.max(1))
+                .min()
+                .unwrap_or(1);
+            i32::try_from(conflicting.len()).unwrap_or(i32::MAX) < cap
         }
         _ => false,
     }
 }
 
+/// Serializes every change to one scope's leases (acquire, promote,
+/// release, expiry) for the rest of the transaction. Re-entrant within it.
 async fn lock_scope(conn: &mut PgConnection, org: &str, kind: &str, id: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 16))")
         .bind(format!("lease:{org}:{kind}:{id}"))
@@ -244,6 +254,7 @@ pub async fn promote(
     kind: &str,
     id: &str,
 ) -> Result<Vec<LeaseRow>> {
+    lock_scope(conn, org, kind, id).await?;
     let mut held = held_in(conn, org, kind, id).await?;
     let waiting: Vec<LeaseRow> = sqlx::query(concat!(
         "SELECT ",
@@ -282,6 +293,16 @@ pub async fn release(
     name: Option<&str>,
     release_on: Option<&str>,
 ) -> Result<Vec<LeaseRow>> {
+    let scopes: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT org_id, scope_kind, scope_id FROM leases WHERE holder_instance = $1 \
+         AND ($2::text IS NULL OR holder_name = $2) AND ($3::text IS NULL OR release_on = $3)",
+    )
+    .bind(instance)
+    .bind(name)
+    .bind(release_on)
+    .fetch_all(&mut *conn)
+    .await?;
+    lock_scopes(conn, scopes).await?;
     sqlx::query(concat!(
         "DELETE FROM leases WHERE holder_instance = $1 AND ($2::text IS NULL OR holder_name = $2) \
          AND ($3::text IS NULL OR release_on = $3) RETURNING ",
@@ -295,6 +316,20 @@ pub async fn release(
     .into_iter()
     .map(lease)
     .collect()
+}
+
+/// Locks several scopes in one global order, so two releases that touch
+/// the same scopes cannot deadlock.
+async fn lock_scopes(
+    conn: &mut PgConnection,
+    mut scopes: Vec<(String, String, String)>,
+) -> Result<()> {
+    scopes.sort();
+    scopes.dedup();
+    for (org, kind, id) in &scopes {
+        lock_scope(conn, org, kind, id).await?;
+    }
+    Ok(())
 }
 
 /// Leases (held and waiting) of an instance.
@@ -349,6 +384,14 @@ pub async fn heartbeat_and_expire(
     .bind(now)
     .execute(&mut *conn)
     .await?;
+    let scopes: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT org_id, scope_kind, scope_id FROM leases WHERE status = 'held' \
+         AND expires_at IS NOT NULL AND expires_at <= $1",
+    )
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    lock_scopes(conn, scopes).await?;
     sqlx::query(concat!(
         "DELETE FROM leases WHERE status = 'held' AND expires_at IS NOT NULL AND expires_at <= $1 RETURNING ",
         lease_columns!()
@@ -432,5 +475,35 @@ mod tests {
         let two = [held("pool", "capacity"), held("pool", "capacity")];
         assert!(!grantable("capacity", "pool", Some(2), &two));
         assert!(!grantable("capacity", "pool/a", Some(2), &one));
+    }
+
+    #[test]
+    fn a_larger_capacity_request_cannot_widen_a_smaller_pool() {
+        let mut one = held("pool", "capacity");
+        one.capacity = Some(1);
+        // Held with capacity 1: a caller asking for 5 slots still waits.
+        assert!(!grantable(
+            "capacity",
+            "pool",
+            Some(5),
+            std::slice::from_ref(&one)
+        ));
+        // An empty pool takes the request's own size.
+        assert!(grantable("capacity", "pool", Some(5), &[]));
+        // The request's smaller cap binds too.
+        let mut big = held("pool", "capacity");
+        big.capacity = Some(5);
+        assert!(!grantable(
+            "capacity",
+            "pool",
+            Some(1),
+            std::slice::from_ref(&big)
+        ));
+        assert!(grantable(
+            "capacity",
+            "pool",
+            Some(3),
+            std::slice::from_ref(&big)
+        ));
     }
 }

@@ -115,6 +115,189 @@ pub fn is_narrowing(from: &Capabilities, to: &Capabilities) -> bool {
         .all(|(f, t)| f.is_none() || t.is_some())
 }
 
+/// Applies a turn's capabilities to the grants its session holds (roadmap
+/// #7): `grants` keeps the named grants; `tools` keeps, per MCP grant, only
+/// the tools named `<grant>.<tool>` (or `<grant>.*`, or `*` for all). A tool
+/// entry that names no MCP grant is refused: it would allow nothing, and
+/// harness-native tools are governed by the operation, not by grants, so
+/// silently ignoring it would be a capability that fails open.
+pub fn apply_to_grants(
+    caps: &Capabilities,
+    grants: &[daimyo_types::crd::GrantSpec],
+) -> Result<Vec<daimyo_types::crd::GrantSpec>, String> {
+    use daimyo_types::tool_policy::McpTool;
+    let mut kept: Vec<daimyo_types::crd::GrantSpec> = grants
+        .iter()
+        .filter(|g| allows(&caps.grants, &g.name))
+        .cloned()
+        .collect();
+    let Some(tools) = &caps.tools else {
+        return Ok(kept);
+    };
+    for entry in tools {
+        let names_a_grant = entry == "*"
+            || kept.iter().any(|g| {
+                g.mcp.is_some()
+                    && entry
+                        .strip_prefix(g.name.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+            });
+        if !names_a_grant {
+            return Err(format!(
+                "tool capability `{entry}` names no MCP grant this turn holds (use `<grant>.<tool>`)"
+            ));
+        }
+    }
+    let all = tools.iter().any(|t| t == "*");
+    let mut out = Vec::with_capacity(kept.len());
+    for mut grant in kept.drain(..) {
+        let Some(mcp) = grant.mcp.as_mut() else {
+            out.push(grant);
+            continue;
+        };
+        let prefix = format!("{}.", grant.name);
+        let wanted: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t.strip_prefix(prefix.as_str()))
+            .collect();
+        if all || wanted.contains(&"*") {
+            out.push(grant);
+            continue;
+        }
+        if wanted.is_empty() {
+            // None of this server's tools are allowed: drop the grant.
+            continue;
+        }
+        let narrowed: Vec<McpTool> = match &mcp.tools {
+            // The server allowed everything: allow exactly the named tools.
+            None => wanted
+                .iter()
+                .map(|w| McpTool::Plain((*w).to_owned()))
+                .collect(),
+            Some(existing) => {
+                let mut out: Vec<McpTool> = Vec::new();
+                for w in &wanted {
+                    // Each wanted tool keeps the policy of the entry covering it.
+                    if let Some(entry) = existing.iter().find(|e| covers(e.name(), w)) {
+                        let mut entry = entry.entry();
+                        entry.name = (*w).to_owned();
+                        out.push(McpTool::Entry(entry));
+                    }
+                }
+                // Existing entries a wanted prefix covers stay as they are.
+                for e in existing {
+                    if wanted
+                        .iter()
+                        .any(|w| w.ends_with('*') && covers(w, e.name()))
+                        && !out.iter().any(|o| o.name() == e.name())
+                    {
+                        out.push(e.clone());
+                    }
+                }
+                out
+            }
+        };
+        if narrowed.is_empty() {
+            continue;
+        }
+        mcp.tools = Some(narrowed);
+        out.push(grant);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+    use daimyo_types::crd::GrantSpec;
+    use serde_json::json;
+
+    fn grants() -> Vec<GrantSpec> {
+        serde_json::from_value(json!([
+            {"name": "gitlab", "mcp": {"url": "https://gl.example/mcp"}},
+            {"name": "jira", "mcp": {"url": "https://jira.example/mcp",
+                                     "tools": ["issue_*", {"name": "admin_delete", "policy": "deny"}]}},
+            {"name": "llm", "model": {"models": ["m"]}}
+        ]))
+        .expect("grants")
+    }
+
+    fn names(gs: &[GrantSpec]) -> Vec<&str> {
+        gs.iter().map(|g| g.name.as_str()).collect()
+    }
+
+    #[test]
+    fn grant_names_filter_and_tools_narrow_mcp_servers() {
+        let caps = Capabilities {
+            grants: Some(vec!["gitlab".into(), "jira".into(), "llm".into()]),
+            tools: Some(vec!["gitlab.read_file".into(), "jira.issue_get".into()]),
+            ..Default::default()
+        };
+        let out = apply_to_grants(&caps, &grants()).expect("narrowed");
+        assert_eq!(
+            names(&out),
+            vec!["gitlab", "jira", "llm"],
+            "non-MCP grants are untouched"
+        );
+        let gl: Vec<String> = out[0]
+            .mcp
+            .as_ref()
+            .unwrap()
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t.name().to_owned())
+            .collect();
+        assert_eq!(gl, vec!["read_file"]);
+        let jira: Vec<String> = out[1]
+            .mcp
+            .as_ref()
+            .unwrap()
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|t| t.name().to_owned())
+            .collect();
+        assert_eq!(
+            jira,
+            vec!["issue_get"],
+            "narrowed under the server's own glob"
+        );
+    }
+
+    #[test]
+    fn a_server_with_no_named_tool_is_dropped_and_unknown_entries_refuse() {
+        let caps = Capabilities {
+            tools: Some(vec!["gitlab.*".into()]),
+            ..Default::default()
+        };
+        let out = apply_to_grants(&caps, &grants()).expect("narrowed");
+        assert_eq!(names(&out), vec!["gitlab", "llm"]);
+        assert!(
+            out[0].mcp.as_ref().unwrap().tools.is_none(),
+            "gitlab.* keeps everything"
+        );
+        let bad = Capabilities {
+            tools: Some(vec!["bash".into()]),
+            ..Default::default()
+        };
+        assert!(
+            apply_to_grants(&bad, &grants()).is_err(),
+            "a harness tool is not a grant"
+        );
+        let only_llm = Capabilities {
+            grants: Some(vec!["llm".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&apply_to_grants(&only_llm, &grants()).unwrap()),
+            vec!["llm"]
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

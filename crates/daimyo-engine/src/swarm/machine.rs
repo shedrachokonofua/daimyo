@@ -724,10 +724,11 @@ impl Swarms {
             &daimyo_machine::Environment::default(),
         ));
         let turn_actions = swarm_turn_actions(&spec.machine);
-        if !issues.is_empty() || !turn_actions.is_empty() {
+        let gaps = daimyo_machine::validate::host_gaps(&spec.machine);
+        if !issues.is_empty() || !turn_actions.is_empty() || !gaps.is_empty() {
             return Err(Problem::new(ProblemKind::InvalidInput)
                 .with_detail("the swarm machine is invalid")
-                .with_extra("issues", json!([issues, turn_actions].concat())));
+                .with_extra("issues", json!([issues, turn_actions, gaps].concat())));
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = crate::admission::caller_context(&mut tx, principal).await;
