@@ -18,7 +18,7 @@ High-level roadmap for evolving Daimyo from a task/session/workflow control plan
 
 ## Implementation status
 
-The 42 features below describe the target architecture. **P0 (`#1–#10`), P1a (`#11–#20`), P1b (`#21–#26`), and Layered Verification (`V1–V5`)** are merged on `main` (`5e6875d9`). See the [implementation plan](plans/2026-12-17-p0-p1-build.md) and [invariant registry](invariants.md) for details.
+The 43 features below describe the target architecture. **P0 (`#1–#10`), P1a (`#11–#20`), P1b (`#21–#26`), and Layered Verification (`V1–V5`)** are merged on `main` (`5e6875d9`). See the [implementation plan](plans/2026-12-17-p0-p1-build.md) and [invariant registry](invariants.md) for details.
 
 | Phase | Landed on `main` | What remains to verify or finish |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ The 42 features below describe the target architecture. **P0 (`#1–#10`), P1a (
 | P1a · #11–20 | Swarm machines, polymorphic workflow/session members, reactive boards, scaled role pools, fenced leases, sandbox attachment, rolling budgets, persistent swarms, and deadlock detection ([swarms.rs](../crates/daimyo-engine/tests/swarms.rs)). | Exercise a full Cicada build and Metatron campaign under member replacement, cancellation, and lease loss; decouple compute-only `#17` sandboxes from durable workspaces in `#42`. |
 | P1b · #21–26 | [Store APIs](../crates/daimyo-engine/src/stores/mod.rs), attachments, subscriptions, same-TX writes, Helm `cnpg.aether`, and live `aether-postgres:19.0` (`pg_cedar`, `pg_lattice`, `pg_loro`) tests. | Cluster PG-19 cutover on rebuilt `aether-postgres:19.0` (picking up verified `pg-cedar`, `pg-lattice`, and `pg-loro` `cf9d448` fixing the returning-peer `stale_paths` bug); enable `PG19_IMAGE` and nightly `DAIMYO_NIGHTLY=1` in GitLab CI. |
 | V1–V5 | [docs/invariants.md](invariants.md), zero-dep [daimyo-kernel](../crates/daimyo-kernel), 5 Stateright models in [daimyo-models](../crates/daimyo-models) (531k states, 7 defects fixed & pinned), PG17/PG-19 fault injection, and 5/5 Kani proofs in [verification/kani](../verification/kani). | Run first GitLab CI MR + nightly verification pipelines. |
-| P1c–P3 · #27–42 | Existing session checkpoints, S3/PVC workspace rewinds, interrupted-tool replay guards, and pooled Molecule execution provide the base. | Build P1c Execution History (`#40–#41`), recovery/migration/chaos (`#27–#29`), P2 `daimyo-vfs` workspaces + SDKs + `daimyo dev` + Pop UI (`#42`, `#30–#32`), and P3 (`#33–#39`). |
+| P1c–P3 · #27–43 | Existing session checkpoints, S3/PVC workspace rewinds, interrupted-tool replay guards, and pooled Molecule execution provide the base. | Build P1c Execution History (`#40–#41`), recovery/migration/chaos (`#27–#29`), P2 `daimyo-vfs` workspaces + external runtimes + SDKs + `daimyo dev` + Pop UI (`#42–#43`, `#30–#32`), and P3 (`#33–#39`). |
 
 ## Locked Architectural Decisions
 
@@ -46,7 +46,8 @@ The 42 features below describe the target architecture. **P0 (`#1–#10`), P1a (
 | **D12** | **Flat introspection, `"why didn't this event wake my machine?"` diagnostics, static validation, and deterministic testing are P0—not P2.** | Avoids UI endpoint stitching and NATS/inbox guesswork from day one. Visual UIs live in Pop/apps on top of these flat APIs. |
 | **D13** | **Git stays the source of truth for code, specs, schemas, and fixtures; SDKs compile to declarative machine IR.** | Never transcribe code specs into ad-hoc `StateStore` JSON blobs—store operational records and `{ repo, branch, sha, paths }` pointers. Keep TS/Python SDKs compiling to the declarative machine IR to preserve 0-LLM Rust execution, static validation, and TLA+ formal checks. |
 | **D14** | **Unified internal Execution History (`Machine Journal` + `Turn Journal` + `Effect Ledger` → `Checkpoints` & `Epochs` → one `Restoration` engine).** | Keeps physical storage separated by transactional boundary (no monolithic GateLog service, no user-facing `Effect` CRUD resource) while powering `recover`, `rewind`, `fork`, `upgrade`, `simulate`, and `replay` through one restoration mechanism. Uses event-tiered persistence (buffer streaming deltas, durable boundaries for model results and external writes, compressed turn segments + blob offload, bounded O(1) recovery cost), three independent effect dimensions (`scope × retry × reversal`), four undo verbs (`restore` / `cancel` / `compensate` / `acknowledge`), and 12 timeline/authority invariants (`INV-REWIND-1..12`). |
-| **D15** | **Storage-agnostic dynamic `Workspace` via internal `crates/daimyo-vfs`; agents own durable workspaces and borrow compute.** | Separates durable files (`Workspace`, dynamic authorized mount table) from replaceable execution (`Molecule` Wasm or on-demand `Kata` Sandbox). Agents decide *what* to mount within grants/machine-state ceilings; Daimyo decides *how* to materialize it through capability-aware `WorkspaceBackend` implementations (`journal`, `pvc`, `ephemeral`, and `layerfs` pending K8s/Kata/compile qualification). Git stays the repository publication protocol (D13); build caches stay disposable; no separate VFS daemon or user-facing CRD. |
+| **D15** | **Storage-agnostic dynamic `Workspace` via internal `crates/daimyo-vfs`; agents own durable workspaces and borrow compute.** | Separates durable files (`Workspace`, dynamic authorized mount table) from replaceable execution (`Molecule` Wasm or on-demand `Kata` Sandbox). Agents decide *what* to mount within grants/machine-state ceilings; Daimyo decides *how* to materialize it through `WorkspaceBackend` profiles (D16) and implementations (`journal`, `pvc`, `ephemeral`, and `layerfs` pending K8s/Kata/compile qualification). Git stays the repository publication protocol (D13); build caches stay disposable; no separate VFS daemon or user-facing CRD. |
+| **D16** | **Portable execution.** Place model inference, the agent loop, workspace storage and command execution independently. | A session keeps its identity and history across worker changes. Tasks bind operations to eligible backends. Match execution `requirements` against `BackendProfile { features, guarantees }`. Grants and machine-state capabilities govern authority separately. See the [portable execution contract](#portable-execution-contract). |
 
 ### Target Session Anatomy
 
@@ -132,7 +133,7 @@ flowchart TB
 | 14 | **Collective coordination primitives** | Support barriers, quorum, voting, collective guards, and completion conditions over member states, board items, and stores. |
 | 15 | **Dynamic swarm composition & scaled role pools** | Board-by-role dispatch with declarative role pools (`min`/`max`, `scaleOn: board`, `idleTtl` hibernate → `idleRetire` close) plus programmatic recruit, replace, and retire. |
 | 16 | **Capability-bound fenced `Lease`s** | General `org \| project \| swarm` leases (`exclusive \| shared \| capacity: K`, prefix conflict, monotonic `fencing_token`, turn/state/run auto-release, auto-heartbeat, optional proxy/grant enforcement, 0-LLM `await`). |
-| 17 | **Swarm-attached shared `Sandbox`es** | Attach `SandboxClass` compute environments to a Swarm (shared live integration env or native build VM) with scoped member `exec`. As `#42` lands, `Sandbox` narrows to compute + isolation + lifecycle attached to a `Workspace` (independent sandbox storage remains optional only for long-running stateful services). |
+| 17 | **Portable sandbox execution** | Swarm sandbox attachment and scoped member `exec` are available. Extend `SandboxClass` placement with a `SandboxBackend` profile for Kata. Use `sandbox.exec` for interactive commands and command tasks with authorized workspace references (#42) for durable jobs. Keep shared integration environments and disposable build caches separate from durable files. Qualify paired devices in P2 (#43). |
 | 18 | **Hierarchical & rolling resource governance** | Allocate and enforce nested budgets, rolling/epoch caps, concurrency, and permissions across Swarm → Session / Workflow trees. |
 | 19 | **Persistent swarms** | Support indefinitely addressable teams with independently sleeping Molecule/cold members. |
 | 20 | **Coordinated cancellation, deadlock detection & flat Swarm view** | Safe recursive `:close` and compensating transitions, wait-graph circular-wait detection across boards/leases/approvals/members, and a single-screen Swarm read API. |
@@ -163,6 +164,34 @@ flowchart TB
 | 28 | **In-place machine versioning & migration** | Upgrade long-lived sleeping sessions and persistent swarms safely across state-graph and schema changes, built on `#41`'s Restoration Engine — enabling the primary real workflow of **restarting or forking from checkpoint X on a new compatible revision**. |
 | 29 | **Recovery & fault-injection testing** | Continuous chaos suite verifying correctness across crashes, retries, concurrent inbox races, lease expiry, interrupted restoration (`INV-REWIND-12`), and rolling deployments. |
 
+### Portable execution contract
+
+Design target for #17, #18, #27 and #40–43. A builder can edit files in Molecule, start a native build through a command task, and resume on another compatible worker when the build finishes. The model provider, agent loop, workspace storage and command executor can each live in a different place.
+
+Use one internal `BackendProfile { features, guarantees }` shape across three roles. `AgentBackend` runs operations, `SandboxBackend` runs commands and `WorkspaceBackend` materializes files. These are internal interfaces. Keep the existing launcher and sandbox adapters where they fit.
+
+| Term | Meaning | Examples |
+| --- | --- | --- |
+| `features` | Functions a backend supports | Streaming, steering, command execution, snapshots, incremental sync |
+| `guarantees` | Properties Daimyo can rely on for a particular configuration | Isolation, egress controls, persistence, cancellation, accounting and recovery boundary |
+| `requirements` | Placement constraints for an execution, including mandatory policy limits | Needs command execution, microVM isolation and mediated egress |
+| `grants` and `capabilities` | Delegated authority and the restrictions imposed by the current machine state (D10) | Read one repository, with publication disabled during review |
+
+Check required features and guarantees on admission, dispatch and reassignment. Use trusted configuration to establish guarantees. A provider's self-report cannot raise them. Reject a missing or unknown required guarantee and report the mismatch. Check grants, state restrictions, leases and budget independently. Supporting a feature never authorizes its use.
+
+For example, a paired device may support `exec` under a logged-in user. Even with explicit Cedar approval for that device, a build requiring microVM isolation cannot run there. Record isolation and egress separately in #40. Mark `unmediated_egress` when network access bypasses mediation.
+
+| Existing primitive | Contract |
+| --- | --- |
+| Agent, operation and task | Select a compatible runtime for the operation. Check required isolation, data locality, tools and recovery support before dispatch. An incompatible placement fails explicitly. |
+| Session and turn | Keep identity, pinned revision and committed progress in Daimyo. A worker may cache context. A replacement must be able to resume from the advertised recovery boundary without that cache. |
+| Sandbox and command task | Use sandbox exec for interactive work and a durable command task for work that must outlive the caller. Persist the task handle before suspending. A durable wait releases active compute and retains the completion subscription. |
+| Workspace | Pass authorized mount versions and artifact references. Check the current writer fence and expected base version before publishing edits. A local path alone cannot identify remote inputs. |
+| Grants, leases and budgets | Bind each attempt to short-lived, scoped authority. Recheck authority on resume and before privileged dispatch. Preserve charges and reservations across retries. |
+| Journal, inbox and checkpoint | Correlate progress, cancellation and results by task, epoch and attempt. Keep the logical operation ID stable across retries. Reject stale completions and reconcile uncertain external writes before retrying. |
+
+Keep transport details inside adapters. Today's [launcher backend](../crates/daimyo-launcher/src/backend.rs) returns an A2A URL for a running agent and a durable handle for a command. The engine must be able to recover work by identity even when the original connection disappears. A pod address, permanent callback connection or particular tunnel cannot be a prerequisite for a durable result.
+
 ### Recovery acceptance tests (#27–29)
 
 Publish a matrix for each supported harness covering three independent recovery points.
@@ -172,6 +201,8 @@ Publish a matrix for each supported harness covering three independent recovery 
 | Machine | Stop the engine after a board assignment commits and before delivery is acknowledged. | The assignment remains recoverable and only one logical result settles it. |
 | Turn | Stop the agent after a recorded model result or during a tool call. | Reuse durable results where supported. Surface interrupted operations with uncertain outcomes and reconcile them before any unsafe retry. |
 | Workspace | Replace a sandbox after checkpointing a file and then modifying it. | Recover the promised version and report the checkpoint boundary. Never infer file durability from transcript recovery. |
+| Eligibility | Remove the only microVM worker while a pending task requires microVM isolation. Leave an authorized host-user device online. | No command runs on the device. The placement diagnostic identifies the unmet isolation requirement. |
+| Placement | Start a command from worker A, disconnect A, then resume on worker B with an empty cache. Deliver the completion twice and a late write from A. | B resumes against the pinned workspace with one logical result and one charge for the completed command. Reject A's stale write. Exercise this with local test backends. |
 
 Run these tests together on a Cicada build with concurrent builders and reviewers. Kill workers mid-turn, expire a lease and restart the controller. Compare assignments, accepted results, model usage, workspace versions and budget charges with a failure-free run.
 
@@ -181,7 +212,8 @@ Run these tests together on a Cicada build with concurrent builders and reviewer
 
 | # | Feature | Purpose |
 |---|---|---|
-| 42 | **Dynamic versioned workspaces & lazy compute (`crates/daimyo-vfs`)** | Internal shared workspace crate (filesystem counterpart to `daimyo-machine`; no separate daemon or user-facing CRD) with a capability-aware `WorkspaceBackend` trait (`snapshots`, `branching`, `incremental_sync`, `lazy_reads`, `native_mounting`) over `backends/{journal, pvc, ephemeral, layerfs}` and pure mount-narrowing/fencing rules in `daimyo-kernel`. Agents dynamically compose authorized mounts (`workspace_mount/unmount/list/fork/diff/checkpoint`, `shell(..., { compute })`), edit in Molecule Wasm, and attach on-demand Kata compute to the same logical workspace while keeping build caches disposable and Git as repository publication protocol (D13, D15). Qualify LayerFS (including Postgres-backed multi-machine mode) against zero-copy S3 journals and PVCs on K8s + Kata + concurrent Rust/TS builds before adoption. **Legacy consolidation & retirement:** unify session and sandbox filesystem access behind `daimyo-vfs`, replace manual tar-sync, agent-managed `git clone`, worktree bookkeeping, and compute-bound persistence with compatibility adapters during Cicada/Metatron migration, then retire superseded implementations. |
+| 42 | **Dynamic versioned workspaces & lazy compute (`crates/daimyo-vfs`)** | Internal shared workspace crate (filesystem counterpart to `daimyo-machine`; no separate daemon or user-facing CRD) with a `WorkspaceBackend` profile declaring supported features (`snapshots`, `branching`, `incremental_sync`, `lazy_reads`, `native_mounting`) over `backends/{journal, pvc, ephemeral, layerfs}` and pure mount-narrowing/fencing rules in `daimyo-kernel`. Agents dynamically compose authorized mounts (`workspace_mount/unmount/list/fork/diff/checkpoint`, `shell(..., { compute })`), edit in Molecule Wasm, and attach on-demand Kata compute to the same logical workspace while keeping build caches disposable and Git as repository publication protocol (D13, D15). Qualify LayerFS (including Postgres-backed multi-machine mode) against zero-copy S3 journals and PVCs on K8s + Kata + concurrent Rust/TS builds before adoption. **Legacy consolidation & retirement:** unify session and sandbox filesystem access behind `daimyo-vfs`, replace manual tar-sync, agent-managed `git clone`, worktree bookkeeping, and compute-bound persistence with compatibility adapters during Cicada/Metatron migration, then retire superseded implementations. |
+| 43 | **External agent runtimes and paired devices** | Use A2A to delegate objectives to externally hosted agents. Add endpoint registration, routing, availability checks and feature negotiation. Default to `trust: external` and require explicit delegation within existing trust limits. Use Deskplane for explicitly authorized device commands through `SandboxBackend`. Local agents can call Daimyo tools over MCP without registering as A2A agents. Apply D16 to each placement. |
 | 30 | **Typed machine SDKs (TS & Python)** | Author machines, events, operations, leases, and store bindings in TypeScript and Python compiling down to Daimyo's declarative machine IR. |
 | 31 | **Lightweight local dev runtime (`daimyo dev`)** | Single-process local execution with Molecule, mock LLMs, and simulated clocks without a full K8s deployment. |
 | 32 | **Visual statechart, Swarm, Store & History inspectors (Pop UI)** | Live statechart viewer, Swarm board/member/lease inspector, unified Execution History (`#40` Effect Ledger + `#41` Checkpoints), and live `StateStore` / collaborative `DocStore` explorer built on P0/P1's flat APIs. |
@@ -220,6 +252,7 @@ Non-goal: proving the SQL. Statements are covered by integration tests against t
 
 ## Non-Goals
 
+- **No provider-specific infrastructure in P1 (D16).** Use existing backends and local test doubles. External A2A and Deskplane placement are P2 work. Cloudflare deployment, tunnels, edge databases and new public compute resources remain out of scope.
 - **No user-facing `Effect` resource, VFS CRD, or separate `MachineInstance` identity:** `Session`, `Swarm`, and `Workflow` remain the only actor/process identities (D1); Effect Ledger (`#40`) and `daimyo-vfs` (`#42`) are internal runtime subsystems exposed via existing `Session`/`Workspace` APIs (D14, D15).
 - **No separate GateLog or VFS daemon:** Execution history and workspace management live inside Daimyo's runtime over existing Postgres/S3/PVC (and evaluated embedded/PG-backed LayerFS) rather than introducing new cluster control-plane services (D14, D15).
 - **No automatic external compensation saga engine in P1c:** P1c implements `restore` (owned state), `cancel` (in-flight Daimyo work), `acknowledge` (completed external effects), and reconciliation for `uncertain` effects; optional external `compensate:` hooks stay opt-in and freshly authorized (`#34`).
