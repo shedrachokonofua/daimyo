@@ -416,6 +416,11 @@ impl SessionEngine {
         if let Err(err) = crate::swarm::sweep_board(&self.deps).await {
             warn!(?err, "board lease sweep failed");
         }
+        // Catch-up for owned swarms whose run ended while the engine was
+        // down between that end and the close (INV-SWARM-OWN-1).
+        if let Err(err) = crate::swarm::close_owned(&self.deps, None).await {
+            warn!(?err, "owned swarm sweep failed");
+        }
         let expired = match self.deps.store.engine_tx().await {
             Ok(mut tx) => {
                 let rows = daimyo_store::swarms::expired_open(&mut tx, Utc::now())

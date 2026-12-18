@@ -1304,6 +1304,7 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             idempotency_key: format!("{}/create", req.idempotency_key),
             key: req.key,
             on_closed: req.on_closed,
+            ..Default::default()
         };
         let swarm = match swarms
             .create_with_missing_policy(principal, &create_req, req.on_missing)
@@ -1392,6 +1393,12 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
             items,
             settled_spend_usd: info.settled_spend_usd,
         })
+    }
+
+    async fn close_owned_swarms(&self, run: &str) -> Result<(), daimyo_types::problem::Problem> {
+        daimyo_engine::swarm::close_owned(&self.deps, Some(run))
+            .await
+            .map(drop)
     }
 
     async fn close_swarm_step(

@@ -3111,6 +3111,9 @@ async fn finish_one(
     {
         return Ok(Vec::new());
     }
+    orphans.push(Orphan::OwnerEnded {
+        run: run.id.clone(),
+    });
     daimyo_store::board::close(conn, &run.id)
         .await
         .map_err(into_problem)?;
@@ -3220,6 +3223,11 @@ pub(crate) enum Orphan {
         principal: Principal,
         swarm: SwarmId,
     },
+    /// A run ended: its `cancel` swarms close (INV-SWARM-OWN-1). The
+    /// engine's sweep closes any this misses.
+    OwnerEnded {
+        run: String,
+    },
 }
 
 /// Cancels orphaned agent tasks and closes finished/canceled ephemeral swarms.
@@ -3232,6 +3240,15 @@ async fn cancel_orphans(deps: &WorkflowDeps, orphans: Vec<Orphan>) {
                         task = %task,
                         error = %err.detail.unwrap_or(err.title),
                         "workflow step task cancel failed"
+                    );
+                }
+            }
+            Orphan::OwnerEnded { run } => {
+                if let Err(err) = deps.tasks.close_owned_swarms(&run).await {
+                    warn!(
+                        run = %run,
+                        error = %err.detail.unwrap_or(err.title),
+                        "closing the swarms of an ended run failed"
                     );
                 }
             }

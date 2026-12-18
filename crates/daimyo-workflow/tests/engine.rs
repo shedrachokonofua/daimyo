@@ -115,6 +115,8 @@ struct FakeInner {
     missing_swarm_keys: std::collections::HashSet<String>,
     /// Swarm ids closed via `close_swarm_step`.
     closed_swarms: Vec<String>,
+    /// Runs whose end asked the engine to close their owned swarms.
+    owners_ended: Vec<String>,
 }
 
 struct FakeSwarm {
@@ -157,6 +159,7 @@ impl FakeLauncher {
                 closed_swarm_keys: std::collections::HashSet::new(),
                 missing_swarm_keys: std::collections::HashSet::new(),
                 closed_swarms: Vec::new(),
+                owners_ended: Vec::new(),
             }),
         })
     }
@@ -584,6 +587,15 @@ impl TaskLauncher for FakeLauncher {
             existing.state = daimyo_types::swarm::SwarmState::Closed;
         }
         inner.closed_swarms.push(swarm.to_string());
+        Ok(())
+    }
+
+    async fn close_owned_swarms(&self, run: &str) -> Result<(), Problem> {
+        self.inner
+            .lock()
+            .expect("lock")
+            .owners_ended
+            .push(run.to_owned());
         Ok(())
     }
 }
@@ -5831,4 +5843,51 @@ async fn a_workflow_accepts_board_work_after_an_approval() {
         WorkflowRunState::Succeeded
     );
     assert_eq!(accepted_by().await, Some(format!("workflow:{id}")));
+}
+
+// INV-SWARM-OWN-1: a swarm owned by a run follows its continuation (the
+// successor owns it in the same transaction) and is closed only when the
+// chain really ends.
+#[tokio::test]
+async fn an_owned_swarm_follows_the_continuation_and_closes_at_the_real_end() {
+    let w = World::new(&[]).await;
+    w.mirror("chain", checkpoint("pin")).await;
+    let first = w.start("chain", json!({"start":"first","value":1})).await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at,owner_run_id,close_policy) VALUES($1,$2,$3,'owner','open',3600,now()+interval '1 hour',$4,'cancel')").bind(&swarm).bind(ORG).bind(PROJECT).bind(&first).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let owner = || {
+        let store = w.store.share();
+        let swarm = swarm.clone();
+        async move {
+            let mut tx = store.engine_tx().await.unwrap();
+            sqlx::query_scalar::<_, Option<String>>("SELECT owner_run_id FROM swarms WHERE id=$1")
+                .bind(&swarm)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(w.drain(&first, 6).await, WorkflowRunState::Continued);
+    let next = w.run_row(&first).await.successor_run_id.unwrap();
+    assert_eq!(
+        owner().await,
+        Some(next.clone()),
+        "the successor owns the swarm"
+    );
+    assert!(
+        w.launcher.inner.lock().unwrap().owners_ended.is_empty(),
+        "a continuation is not an end"
+    );
+    w.admission()
+        .signal(&user(), &first, "ready", &json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(w.drain(&next, 4).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        w.launcher.inner.lock().unwrap().owners_ended,
+        vec![next.clone()],
+        "the chain's real end closes its swarms, once"
+    );
 }

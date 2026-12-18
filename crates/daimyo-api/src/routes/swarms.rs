@@ -119,6 +119,19 @@ pub struct CreateSwarmRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// A pending or running workflow run in this project that owns the
+    /// swarm. The run continuing hands the swarm to its successor; the run
+    /// ending (succeeded, failed, canceled, timed out) applies
+    /// `onParentClose`.
+    #[serde(default)]
+    pub owner_run_id: Option<String>,
+    /// `cancel` (the default with `ownerRunId`): the swarm closes with its
+    /// owner, and with it its members, machine, `scope: swarm` stores and
+    /// their grants, sandboxes and `cancel` workflow members. `abandon`:
+    /// it stays open to its TTL. Refused without `ownerRunId`.
+    #[serde(default)]
+    #[schema(value_type = Option<String>)]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
 }
 
 /// Query parameters of `GET /v1/orgs/{org}/projects/{project}/swarms`.
@@ -388,6 +401,13 @@ pub struct SwarmDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// The workflow run that owns the swarm, when one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_run_id: Option<String>,
+    /// What the owner's end does (`cancel` or `abandon`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<String>)]
+    pub on_parent_close: Option<daimyo_types::crd::ClosePolicy>,
     /// Member roster.
     pub members: Vec<SwarmMemberDoc>,
 }
@@ -562,6 +582,8 @@ pub async fn create_swarm(
         key: body.key,
         on_closed: body.on_closed.unwrap_or(SessionClosedPolicy::Recreate),
         accounting: body.accounting,
+        owner_run_id: body.owner_run_id,
+        on_parent_close: body.on_parent_close,
     };
     match state.swarms().create(&principal, &req).await {
         Ok(view) => (StatusCode::CREATED, Json(swarm_doc(&view))).into_response(),
@@ -1350,6 +1372,8 @@ pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
         ended_at: view.ended_at,
         key: view.key.clone(),
         accounting: view.accounting.clone(),
+        owner_run_id: view.owner_run_id.clone(),
+        on_parent_close: view.on_parent_close,
         members: view.members.iter().map(member_doc).collect(),
     }
 }

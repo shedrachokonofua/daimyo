@@ -7169,6 +7169,7 @@ async fn idempotency_hardening_and_admission_lookup() {
         key: None,
         on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
         accounting: None,
+        ..Default::default()
     };
     let swarm_first = swarms
         .create(&principal, &swarm_req)
@@ -8961,6 +8962,7 @@ async fn revocation_reconciler_one_way_latch_no_pool_deadlock_and_real_fork_impo
                 idempotency_key: "r3-real-swarm".into(),
                 key: None,
                 on_closed: Default::default(),
+                ..Default::default()
             },
         )
         .await
