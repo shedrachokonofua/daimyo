@@ -2190,6 +2190,9 @@ async fn close_swarm_in(
     }
 
     crate::session::machine_host::close_host(conn, machine::HOST, id.as_str()).await?;
+    daimyo_store::swarm_sandboxes::detach_all(conn, id.as_str())
+        .await
+        .map_err(unavailable)?;
     swarms::transition(conn, &id, SwarmState::Closing, SwarmState::Closed)
         .await
         .map_err(unavailable)?;

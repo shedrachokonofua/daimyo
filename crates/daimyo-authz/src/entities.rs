@@ -377,15 +377,19 @@ fn resource_entities(resource: &Resource) -> Vec<Entity> {
             id,
             owner,
             class,
-        } => vec![
-            org_entity(org.as_str()),
-            with_attrs(
-                "Sandbox",
-                id,
-                &[("owner", str_expr(owner)), ("class", str_expr(class))],
-                &[("Org", org.as_str())],
-            ),
-        ],
+            swarm,
+            swarm_members,
+        } => {
+            let mut attrs = vec![("owner", str_expr(owner)), ("class", str_expr(class))];
+            if let Some(swarm) = swarm {
+                attrs.push(("swarm", str_expr(swarm)));
+                attrs.push(("swarm_members", set_expr(swarm_members)));
+            }
+            vec![
+                org_entity(org.as_str()),
+                with_attrs("Sandbox", id, &attrs, &[("Org", org.as_str())]),
+            ]
+        }
         Resource::SandboxClass { org, class } => vec![
             org_entity(org.as_str()),
             child("SandboxClass", class, org.as_str(), "Org", org.as_str()),

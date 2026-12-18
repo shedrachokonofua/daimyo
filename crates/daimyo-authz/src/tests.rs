@@ -1152,6 +1152,8 @@ fn task_principal_sandbox_rules() {
         id: "sb-1".to_owned(),
         owner: owner.to_owned(),
         class: "siege".to_owned(),
+        swarm: None,
+        swarm_members: Vec::new(),
     };
     // A task-owned sandbox records the bare task id as its owner.
     let own = authz.evaluate(&request(
@@ -2581,4 +2583,79 @@ fn workflow_run_inherits_project_membership_in_cedar() {
             ))
             .allowed
     );
+}
+
+#[test]
+fn swarm_members_may_use_but_not_delete_a_sandbox_attached_to_their_swarm() {
+    // Even an org that permits every sandbox delete cannot widen past the owner.
+    let authz = authorizer(&[(
+        "org-sandbox-delete",
+        r#"permit(principal is Task, action == Action::"sandbox::delete", resource is Sandbox);"#,
+    )]);
+    let member = |alias: &str, swarm: &str| match task_principal("seven30") {
+        Principal::Workload {
+            trust,
+            org,
+            project,
+            agent,
+            workload,
+            revision,
+            act,
+            ..
+        } => Principal::Workload {
+            trust,
+            org,
+            project,
+            agent,
+            workload,
+            revision,
+            act,
+            swarm: Some(daimyo_types::swarm::SwarmIdentity {
+                id: swarm.parse().expect("swarm id"),
+                alias: alias.to_owned(),
+            }),
+        },
+        _ => unreachable!(),
+    };
+    let shared = |members: &[&str]| Resource::Sandbox {
+        org: org("seven30"),
+        id: "sb-1".to_owned(),
+        owner: "user:shdrch".to_owned(),
+        class: "siege".to_owned(),
+        swarm: Some("01J00000000000000000000SW1".to_owned()),
+        swarm_members: members.iter().map(|m| (*m).to_owned()).collect(),
+    };
+    let swarm = "01J00000000000000000000SW1";
+    let allowed =
+        |p: Principal, action: Action, r: Resource| authz.evaluate(&request(p, action, r)).allowed;
+    assert!(allowed(
+        member("builder-1", swarm),
+        Action::SandboxUse,
+        shared(&["*"])
+    ));
+    assert!(allowed(
+        member("builder-1", swarm),
+        Action::SandboxUse,
+        shared(&["builder-1"])
+    ));
+    assert!(!allowed(
+        member("builder-2", swarm),
+        Action::SandboxUse,
+        shared(&["builder-1"])
+    ));
+    assert!(!allowed(
+        member("builder-1", "01J00000000000000000000SW2"),
+        Action::SandboxUse,
+        shared(&["*"])
+    ));
+    assert!(!allowed(
+        member("builder-1", swarm),
+        Action::SandboxDelete,
+        shared(&["*"])
+    ));
+    assert!(!allowed(
+        task_principal("seven30"),
+        Action::SandboxUse,
+        shared(&["*"])
+    ));
 }

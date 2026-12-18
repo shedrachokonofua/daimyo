@@ -102,6 +102,10 @@ pub enum Resource {
         owner: String,
         /// The sandbox class the sandbox was created from.
         class: String,
+        /// The swarm the sandbox is attached to, if any (roadmap #17).
+        swarm: Option<String>,
+        /// The member aliases of `swarm` that may use it (`*` for all).
+        swarm_members: Vec<String>,
     },
     /// A sandbox class an org offers.
     SandboxClass {

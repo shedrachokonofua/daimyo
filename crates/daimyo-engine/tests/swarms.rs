@@ -2922,3 +2922,75 @@ async fn closing_a_swarm_lets_its_machine_wind_down_and_releases_its_leases() {
         .unwrap();
     assert!(left.is_empty(), "{left:#?}");
 }
+
+#[tokio::test]
+async fn a_sandbox_the_owner_attaches_is_listed_scoped_and_detached_on_close() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let sandbox = |owner: String| daimyo_store::sandboxes::NewSandbox {
+        id: ulid::Ulid::generate().to_string(),
+        org: h.org.clone(),
+        class: "build".to_owned(),
+        owner_kind: daimyo_store::sandboxes::OwnerKind::Principal,
+        owner,
+        image: "registry.example/build@sha256:1".to_owned(),
+        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+        labels: json!({}),
+        pod: "sb-pod".to_owned(),
+    };
+    let mine = sandbox(h.owner().sub());
+    let theirs = sandbox("user:someone-else".to_owned());
+    for s in [&mine, &theirs] {
+        let mut s = s.clone();
+        s.pod = format!("pod-{}", s.id.to_lowercase());
+        daimyo_store::sandboxes::insert(&mut conn, &s)
+            .await
+            .unwrap();
+    }
+    let swarms = h.swarms();
+    let refused = swarms
+        .attach_sandbox(&h.owner(), &swarm.id, "env", &theirs.id, &["*".to_owned()])
+        .await
+        .expect_err("only the owner's own sandbox may be shared");
+    assert_eq!(refused.kind, ProblemKind::PolicyDenied);
+    let attached = swarms
+        .attach_sandbox(
+            &h.owner(),
+            &swarm.id,
+            "env",
+            &mine.id,
+            &["recon".to_owned()],
+        )
+        .await
+        .expect("attached");
+    assert_eq!(attached.members, vec!["recon".to_owned()]);
+    // Re-scoping keeps the attachment; a second name for it is refused.
+    swarms
+        .attach_sandbox(&h.owner(), &swarm.id, "env", &mine.id, &["*".to_owned()])
+        .await
+        .expect("re-scoped");
+    let twice = swarms
+        .attach_sandbox(&h.owner(), &swarm.id, "other", &mine.id, &["*".to_owned()])
+        .await
+        .expect_err("one attachment per sandbox");
+    assert_eq!(twice.kind, ProblemKind::Conflict);
+    let view = swarms.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(view.sandboxes.len(), 1);
+    assert_eq!(view.sandboxes[0].members, vec!["*".to_owned()]);
+    // Authorization sees the attachment.
+    let found = daimyo_store::swarm_sandboxes::of_sandbox(&mut conn, &mine.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.swarm_id, swarm.id.as_str());
+
+    swarms.close(&h.owner(), &swarm.id).await.expect("closed");
+    assert!(
+        daimyo_store::swarm_sandboxes::of_sandbox(&mut conn, &mine.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "closing the swarm detaches its sandboxes"
+    );
+}

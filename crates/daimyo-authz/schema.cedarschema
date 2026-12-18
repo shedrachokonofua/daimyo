@@ -73,6 +73,8 @@ entity Sandbox in [Org] = {
   "name": String,
   "owner": String,
   "class": String,
+  "swarm"?: String,
+  "swarm_members"?: Set<String>,
   "org": String,
 };
 

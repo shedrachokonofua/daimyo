@@ -1627,3 +1627,84 @@ pub async fn delete_workflow_member(
         Err(problem) => crate::problem_response(problem),
     }
 }
+
+/// Body of `PUT /v1/swarms/{id}/sandboxes/{name}`.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmSandboxRequest {
+    /// A sandbox the caller owns.
+    pub sandbox: String,
+    /// Member aliases that may use it; `["*"]` for every member.
+    pub members: Vec<String>,
+}
+
+/// `PUT /v1/swarms/{id}/sandboxes/{name}`: attaches a sandbox.
+///
+/// The named members use it with their own task identity: exec, file read
+/// and write. Only its owner may delete it. Re-putting the same sandbox
+/// under the same name changes `members`. Closing the swarm detaches it.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/sandboxes/{name}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("name" = String, Path, description = "Attachment name")),
+    request_body = SwarmSandboxRequest,
+    responses(
+        (status = 200, description = "The attachment.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied, or the caller does not own the sandbox.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or sandbox.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Already attached elsewhere, or the swarm or sandbox ended.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_sandbox(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, name)): Path<(String, String)>,
+    Json(body): Json<SwarmSandboxRequest>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state
+        .swarms()
+        .attach_sandbox(&principal, &id, &name, &body.sandbox, &body.members)
+        .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/swarms/{id}/sandboxes/{name}`: detaches a sandbox.
+#[utoipa::path(
+    delete,
+    path = "/v1/swarms/{id}/sandboxes/{name}",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id"),
+           ("name" = String, Path, description = "Attachment name")),
+    responses(
+        (status = 204, description = "Detached; the sandbox itself remains."),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or attachment.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn delete_swarm_sandbox(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().detach_sandbox(&principal, &id, &name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

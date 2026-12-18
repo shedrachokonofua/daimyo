@@ -150,6 +150,19 @@ pub(crate) async fn project(
         *counts.entry(item.status.clone()).or_default() += 1;
     }
     world.insert("members".to_owned(), Value::Object(by_alias));
+    let sandboxes: serde_json::Map<String, Value> =
+        daimyo_store::swarm_sandboxes::list(conn, swarm)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    json!({"id": s.sandbox_id, "state": s.state, "members": s.members}),
+                )
+            })
+            .collect();
+    world.insert("sandboxes".to_owned(), Value::Object(sandboxes));
     world.insert(
         "board".to_owned(),
         json!({
@@ -635,6 +648,8 @@ pub struct SwarmFlatView {
     pub members: Vec<machines::MemberProjection>,
     /// Workflow members (#12).
     pub workflow_members: Vec<daimyo_store::board_members::WorkflowMember>,
+    /// Attached sandboxes (#17).
+    pub sandboxes: Vec<daimyo_store::swarm_sandboxes::SwarmSandbox>,
     /// Board items.
     pub board: Vec<machines::BoardBrief>,
     /// Leases held or awaited in the swarm's scope.
@@ -769,6 +784,104 @@ impl Swarms {
         Ok(())
     }
 
+    /// `PUT /v1/swarms/{id}/sandboxes/{name}`: attaches a sandbox the caller
+    /// owns to the swarm, usable by `members` (`*` for every member) with
+    /// their own task identity (#17): a shared integration environment, or
+    /// a per-builder VM attached for one alias. Members may exec, read and
+    /// write files; only the owner may delete it.
+    pub async fn attach_sandbox(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        name: &str,
+        sandbox: &str,
+        members: &[String],
+    ) -> Result<daimyo_store::swarm_sandboxes::SwarmSandbox, Problem> {
+        super::validate_swarm_alias(name).map_err(super::invalid)?;
+        if members.is_empty() {
+            return Err(super::invalid(
+                "members must name at least one alias or `*`",
+            ));
+        }
+        for member in members.iter().filter(|m| m.as_str() != "*") {
+            super::validate_swarm_alias(member).map_err(super::invalid)?;
+        }
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if swarm.state.is_terminal() {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("swarm {id} is {}", swarm.state)));
+        }
+        let row = daimyo_store::sandboxes::get(&mut tx, sandbox)
+            .await
+            .map_err(unavailable)?
+            .filter(|row| row.org_id == swarm.org_id)
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::NotFound)
+                    .with_detail(format!("sandbox {sandbox} not found"))
+            })?;
+        // Only what the caller could use itself may be shared.
+        if row.owner != principal.sub() {
+            return Err(Problem::new(ProblemKind::PolicyDenied)
+                .with_detail(format!("sandbox {sandbox} is not owned by the caller")));
+        }
+        if !matches!(
+            row.state,
+            daimyo_store::sandboxes::SandboxState::Creating
+                | daimyo_store::sandboxes::SandboxState::Ready
+        ) {
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(format!("sandbox {sandbox} is {}", row.state)));
+        }
+        let attached = daimyo_store::swarm_sandboxes::attach(
+            &mut tx,
+            &swarm.org_id,
+            id.as_str(),
+            name,
+            sandbox,
+            members,
+            &principal.sub(),
+        )
+        .await
+        .map_err(unavailable)?;
+        if !attached {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
+                "{name} or sandbox {sandbox} is already attached elsewhere"
+            )));
+        }
+        let view = daimyo_store::swarm_sandboxes::of_sandbox(&mut tx, sandbox)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| unavailable("attachment vanished"))?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    /// `DELETE /v1/swarms/{id}/sandboxes/{name}`: detaches; the sandbox
+    /// itself lives on until its owner deletes it or its TTL passes.
+    pub async fn detach_sandbox(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        name: &str,
+    ) -> Result<(), Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        if !daimyo_store::swarm_sandboxes::detach(&mut tx, id.as_str(), name)
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::NotFound)
+                .with_detail(format!("swarm {id} has no sandbox {name}")));
+        }
+        tx.commit().await.map_err(unavailable)?;
+        Ok(())
+    }
+
     /// `GET /v1/swarms/{id}/machine`.
     pub async fn machine(
         &self,
@@ -836,6 +949,9 @@ impl Swarms {
         let workflow_members = daimyo_store::board_members::list(&mut conn, id.as_str())
             .await
             .map_err(unavailable)?;
+        let sandboxes = daimyo_store::swarm_sandboxes::list(&mut conn, id.as_str())
+            .await
+            .map_err(unavailable)?;
         let leases = daimyo_store::leases::in_scope(
             &mut conn,
             swarm_view.org.as_str(),
@@ -861,6 +977,7 @@ impl Swarms {
             machine,
             members,
             workflow_members,
+            sandboxes,
             board,
             leases,
             deadlocks: cycles(&edges),
