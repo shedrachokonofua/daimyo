@@ -54,6 +54,13 @@ const EXPECTED_TOOLS: &[&str] = &[
     "recall_list",
     "recall_read",
     "recall_query",
+    "data_stores_list",
+    "state_read",
+    "state_write",
+    "state_history",
+    "state_query",
+    "doc_get",
+    "doc_patch",
     "files_upload",
     "files_list",
     "files_get",
@@ -1197,5 +1204,102 @@ async fn an_inline_upload_up_to_the_cap_fits_the_mcp_body_limit() {
     )
     .await;
     assert_eq!(oversized.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+    client.cancel().await.expect("the client closes");
+}
+
+#[tokio::test]
+async fn state_and_doc_store_tools_read_write_count_query_and_patch() {
+    let fixture = Fixture::new().await;
+    let token = fixture.token("alice");
+    let http = reqwest::Client::new();
+    let base = fixture.base.as_str().trim_end_matches('/').to_owned();
+    for body in [
+        json!({"org": ORG, "project": PROJECT, "name": "quotes", "kind": "state",
+               "spec": {"projections": {"byPrice": {"collection": "q",
+                   "fields": {"price": "price"}, "filter": ["price"], "sort": ["price"]}}}}),
+        json!({"org": ORG, "project": PROJECT, "name": "notes", "kind": "doc"}),
+    ] {
+        let created = http
+            .post(format!("{base}/v1/data-stores"))
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .expect("create answers");
+        assert!(
+            created.status().is_success(),
+            "{}",
+            created.text().await.unwrap_or_default()
+        );
+    }
+    let client = mcp_client(&fixture, &token).await;
+    let listed = call_tool(&client, "data_stores_list", json!({"project": PROJECT})).await;
+    assert_eq!(listed["items"].as_array().map(Vec::len), Some(2));
+
+    for (id, price) in [("a", 30), ("b", 10), ("c", 20)] {
+        let w = call_tool(
+            &client,
+            "state_write",
+            json!({"store": "quotes", "collection": "q", "id": id,
+                   "data": {"price": price, "left": 1}, "expectedVersion": 0}),
+        )
+        .await;
+        assert_eq!(w["version"], json!(1));
+    }
+    call_tool(
+        &client,
+        "state_write",
+        json!({"store": "quotes", "collection": "q", "id": "a", "op": "dec",
+               "field": "left", "min": 0}),
+    )
+    .await;
+    let floor = client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("state_write").with_arguments(
+                serde_json::from_value(json!({"store": "quotes", "collection": "q", "id": "a",
+                                              "op": "dec", "field": "left", "min": 0}))
+                .unwrap(),
+            ),
+        )
+        .await
+        .expect("answers");
+    assert!(floor.is_error.unwrap_or(false), "the floor holds");
+    let a = call_tool(
+        &client,
+        "state_read",
+        json!({"store": "quotes", "collection": "q", "id": "a"}),
+    )
+    .await;
+    assert_eq!(a["data"]["left"], json!(0));
+    let history = call_tool(
+        &client,
+        "state_history",
+        json!({"store": "quotes", "collection": "q", "id": "a"}),
+    )
+    .await;
+    assert_eq!(history["items"].as_array().map(Vec::len), Some(2));
+    let page = call_tool(
+        &client,
+        "state_query",
+        json!({"store": "quotes", "projection": "byPrice",
+               "filter": [{"field": "price", "op": "gte", "value": 20}], "sort": "price"}),
+    )
+    .await;
+    let ids: Vec<&str> = page["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["c", "a"]);
+
+    call_tool(
+        &client,
+        "doc_patch",
+        json!({"store": "notes", "doc": "plan", "ops": [{"op": "set", "path": "title", "value": "v1"}]}),
+    )
+    .await;
+    let doc = call_tool(&client, "doc_get", json!({"store": "notes", "doc": "plan"})).await;
+    assert_eq!(doc["value"]["title"], json!("v1"), "{doc}");
     client.cancel().await.expect("the client closes");
 }

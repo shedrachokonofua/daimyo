@@ -4195,3 +4195,173 @@ async fn concurrent_lease_release_and_acquire_never_strand_a_waiter() {
             .expect("count");
     assert_eq!(left, 0);
 }
+
+#[tokio::test]
+async fn a_machine_counts_with_bounded_inc_and_dec_and_hears_the_floor() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(
+        &owner,
+        &new_store(
+            &h,
+            "quota",
+            "state",
+            json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+        ),
+    )
+    .await
+    .expect("swarm store");
+    let write = |op: &str, extra: serde_json::Value| {
+        let mut w = json!({"store": "quota", "collection": "slots", "key": "'q'", "op": op});
+        w.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!([{"storeWrite": w}])
+    };
+    let step = |enter: serde_json::Value, written: &str, refused: &str| {
+        json!({"enter": enter, "on": [
+            {"event": {"kind": "store", "name": "written"}, "to": written},
+            {"event": {"kind": "store", "name": "refused"}, "to": refused}
+        ]})
+    };
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "seed",
+            "states": {
+                "seed": step(write("put", json!({"value": "{'left': 1}"})), "bump", "failed"),
+                "bump": step(write("inc", json!({"field": "left", "by": "1 + 1", "max": 3})), "take", "failed"),
+                "take": step(write("dec", json!({"field": "left", "by": "3", "min": 0})), "over", "failed"),
+                "over": step(write("dec", json!({"field": "left", "min": 0})), "failed", "exhausted"),
+                "exhausted": {"terminal": true},
+                "failed": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach");
+    until_swarm(&h, &swarm.id, "exhausted", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.state == "exhausted" || m.state == "failed")
+    })
+    .await;
+    let view = h.swarms().flat_view(&owner, &swarm.id).await.expect("view");
+    assert_eq!(
+        view.machine.unwrap().state,
+        "exhausted",
+        "the floor refused the last dec"
+    );
+    let q = ds
+        .read(&owner, "quota", "slots", "q")
+        .await
+        .expect("record");
+    assert_eq!(q["data"], json!({"left": 0}), "1 + 2 - 3, and no lower");
+    assert_eq!(q["version"], json!(3), "the refused dec wrote nothing");
+
+    // A counter op without its field is refused before the machine runs.
+    let bad: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "a", "states": {"a": {"enter": [{"storeWrite": {
+            "store": "quota", "collection": "c", "key": "'k'", "op": "inc"}}], "terminal": true}}}
+    }))
+    .unwrap();
+    let refused = h
+        .swarms()
+        .attach_machine(&owner, &board_swarm(&h, false).await.id, &bad)
+        .await
+        .expect_err("inc without field is invalid");
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn a_fenced_write_commits_only_while_its_lease_is_held() {
+    let h = SwarmHarness::new().await;
+    let ds = data_stores(&h);
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    ds.create(
+        &owner,
+        &new_store(
+            &h,
+            "ledger",
+            "state",
+            json!({"scope": "swarm", "scopeId": swarm.id.to_string()}),
+        ),
+    )
+    .await
+    .expect("swarm store");
+    let write = |n: i64| {
+        json!({"storeWrite": {"store": "ledger", "collection": "c", "key": "'k'",
+                              "value": format!("{{'n': {n}}}"), "fence": "w"}})
+    };
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "hold",
+            "states": {
+                "hold": {
+                    "enter": [{"acquireLease": {"name": "w", "resource": "ledger/k", "scope": "swarm",
+                                                "releaseOn": "run"}}, write(1)],
+                    "on": [{"event": {"kind": "store", "name": "written"}, "to": "dropped"},
+                           {"event": {"kind": "store", "name": "refused"}, "to": "failed"}]
+                },
+                "dropped": {
+                    "enter": [{"releaseLease": {"name": "w"}}, write(2)],
+                    "on": [{"event": {"kind": "store", "name": "written"}, "to": "failed"},
+                           {"event": {"kind": "store", "name": "refused"}, "to": "fenced"}]
+                },
+                "fenced": {"terminal": true},
+                "failed": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&owner, &swarm.id, &spec)
+        .await
+        .expect("attach");
+    until_swarm(&h, &swarm.id, "settled", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.state == "fenced" || m.state == "failed")
+    })
+    .await;
+    let view = h.swarms().flat_view(&owner, &swarm.id).await.expect("view");
+    assert_eq!(view.machine.unwrap().state, "fenced");
+    let k = ds.read(&owner, "ledger", "c", "k").await.expect("record");
+    assert_eq!(
+        k["data"],
+        json!({"n": 1}),
+        "only the write under the held lease"
+    );
+
+    // A caller presenting a token no held lease carries is refused.
+    let stale = ds
+        .write(
+            &owner,
+            "ledger",
+            "c",
+            "k",
+            &state_write(json!({"data": {"n": 3},
+                                "fence": {"resource": "ledger/k", "fencingToken": 1}})),
+        )
+        .await
+        .expect_err("fenced");
+    assert_eq!(stale.kind, ProblemKind::Conflict);
+    assert_eq!(stale.extra.get("code"), Some(&json!("fenced")));
+
+    // A machine fencing with a lease it never acquires is invalid.
+    let bad: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "a", "states": {"a": {"enter": [write(1)], "terminal": true}}}
+    }))
+    .unwrap();
+    let refused = h
+        .swarms()
+        .attach_machine(&owner, &board_swarm(&h, false).await.id, &bad)
+        .await
+        .expect_err("no such lease");
+    assert_eq!(refused.kind, ProblemKind::InvalidInput);
+}

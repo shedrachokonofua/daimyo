@@ -512,7 +512,10 @@ pub struct Commit {
     pub trace: Value,
     /// Trace entries dropped.
     pub trace_dropped: i32,
-    /// Whether work remains (more pending items, or a further step).
+    /// Whether work remains (more pending items, or a further step). A
+    /// commit only raises the flag: an item an earlier decision of the same
+    /// pump delivered must not be stranded by a later commit. A pump that
+    /// finds nothing to do clears it.
     pub needs_pump: bool,
 }
 
@@ -522,7 +525,7 @@ pub struct Commit {
 pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit) -> Result<i64> {
     let seq: Option<i64> = sqlx::query_scalar(
         "UPDATE machine_instances SET snapshot = $3, state = $4, status = $5, version = version + 1, \
-         journal_seq = journal_seq + 1, needs_pump = $6, updated_at = now() \
+         journal_seq = journal_seq + 1, needs_pump = needs_pump OR $6, updated_at = now() \
          WHERE id = $1 AND version = $2 RETURNING journal_seq",
     )
     .bind(&instance.id)

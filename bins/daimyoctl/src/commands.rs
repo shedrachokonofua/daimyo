@@ -11,7 +11,7 @@ use crate::output::{Format, Page, print, print_json};
 use crate::{
     AgentsAction, ApprovalsAction, AttestationsAction, AuditAction, BundlesAction, FilesAction,
     MemoryAction, ProjectsAction, SandboxAction, SchedulesAction, SessionAlarmsAction,
-    SessionsAction, SwarmsAction, TasksAction, WorkflowsAction,
+    SessionsAction, StoresAction, SwarmsAction, TasksAction, WorkflowsAction,
 };
 
 /// An agent as the API returns it.
@@ -4011,5 +4011,275 @@ mod machine_tests {
         assert_eq!(json_or_text(Some("{\"a\":1}")), json!({"a": 1}));
         assert_eq!(json_or_text(Some("hello there")), json!("hello there"));
         assert_eq!(json_or_text(None), serde_json::Value::Null);
+    }
+}
+
+/// Reads a JSON argument, or stdin for `-`.
+fn json_arg(raw: &str, what: &str) -> Result<Value> {
+    let text = if raw == "-" {
+        std::io::read_to_string(std::io::stdin()).context("stdin could not be read")?
+    } else {
+        raw.to_owned()
+    };
+    serde_json::from_str(&text).with_context(|| format!("{what} is not valid JSON"))
+}
+
+/// One `field:op:value` filter: the value is JSON when it parses, else text.
+pub fn parse_filter(raw: &str) -> Result<Value> {
+    let mut parts = raw.splitn(3, ':');
+    let (Some(field), Some(op)) = (parts.next(), parts.next()) else {
+        bail!("a filter is field:op:value, got {raw}");
+    };
+    if field.is_empty() {
+        bail!("a filter names a field, got {raw}");
+    }
+    let value = parts
+        .next()
+        .map(|v| serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_owned())))
+        .unwrap_or(Value::Null);
+    Ok(json!({"field": field, "op": op, "value": value}))
+}
+
+/// A `resource:fencingToken` fence; the resource may itself hold `:`.
+pub fn parse_fence(raw: &str) -> Result<Value> {
+    let Some((resource, token)) = raw.rsplit_once(':') else {
+        bail!("a fence is resource:fencingToken, got {raw}");
+    };
+    let token: i64 = token
+        .parse()
+        .with_context(|| format!("the fencing token in {raw} is not an integer"))?;
+    if resource.is_empty() {
+        bail!("a fence names a resource, got {raw}");
+    }
+    Ok(json!({"resource": resource, "fencingToken": token}))
+}
+
+/// The body of `stores write`.
+#[allow(clippy::too_many_arguments)]
+pub fn state_write_body(
+    op: Option<String>,
+    data: Option<Value>,
+    expected_version: Option<i64>,
+    restore_version: Option<i64>,
+    field: Option<String>,
+    by: Option<i64>,
+    min: Option<i64>,
+    max: Option<i64>,
+    request_id: Option<String>,
+    ttl_secs: Option<u64>,
+    fence: Option<Value>,
+) -> Value {
+    let mut body = serde_json::Map::new();
+    let mut put = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            body.insert(k.to_owned(), v);
+        }
+    };
+    put("op", op.map(Value::String));
+    put("data", data);
+    put("expectedVersion", expected_version.map(Value::from));
+    put("restoreVersion", restore_version.map(Value::from));
+    put("field", field.map(Value::String));
+    put("by", by.map(Value::from));
+    put("min", min.map(Value::from));
+    put("max", max.map(Value::from));
+    put("requestId", request_id.map(Value::String));
+    put("ttlSecs", ttl_secs.map(Value::from));
+    put("fence", fence);
+    Value::Object(body)
+}
+
+/// Runs `daimyoctl stores` (#21-#23).
+pub async fn stores(
+    client: &Client,
+    action: StoresAction,
+    org: Option<&str>,
+    format: Format,
+) -> Result<ExitCode> {
+    let store_path = |store: &str| format!("/v1/data-stores/{}", url_encode_component(store));
+    let record_path = |store: &str, collection: &str, id: &str| {
+        format!(
+            "{}/records/{}/{}",
+            store_path(store),
+            url_encode_component(collection),
+            url_encode_component(id)
+        )
+    };
+    let answer: Value = match action {
+        StoresAction::Ls {
+            org: action,
+            project,
+        } => {
+            let org = crate::resolve_org(action, org)?;
+            client
+                .get(&format!(
+                    "/v1/data-stores?org={}&project={}",
+                    url_encode_component(&org),
+                    url_encode_component(&project)
+                ))
+                .await?
+        }
+        StoresAction::Get { store } => client.get(&store_path(&store)).await?,
+        StoresAction::Read {
+            store,
+            collection,
+            id,
+        } => client.get(&record_path(&store, &collection, &id)).await?,
+        StoresAction::Write {
+            store,
+            collection,
+            id,
+            op,
+            data,
+            expected_version,
+            restore_version,
+            field,
+            by,
+            min,
+            max,
+            request_id,
+            ttl_secs,
+            fence,
+        } => {
+            let data = data.map(|d| json_arg(&d, "--data")).transpose()?;
+            let fence = fence.map(|f| parse_fence(&f)).transpose()?;
+            let body = state_write_body(
+                op,
+                data,
+                expected_version,
+                restore_version,
+                field,
+                by,
+                min,
+                max,
+                request_id,
+                ttl_secs,
+                fence,
+            );
+            client
+                .put(&record_path(&store, &collection, &id), &body)
+                .await?
+        }
+        StoresAction::History {
+            store,
+            collection,
+            id,
+        } => {
+            client
+                .get(&format!(
+                    "{}/history",
+                    record_path(&store, &collection, &id)
+                ))
+                .await?
+        }
+        StoresAction::Query {
+            store,
+            projection,
+            filters,
+            sort,
+            desc,
+            limit,
+            cursor,
+        } => {
+            let filter = filters
+                .iter()
+                .map(|f| parse_filter(f))
+                .collect::<Result<Vec<_>>>()?;
+            let body = json!({"filter": filter, "sort": sort, "desc": desc,
+                              "limit": limit, "cursor": cursor});
+            client
+                .post(
+                    &format!(
+                        "{}/projections/{}/query",
+                        store_path(&store),
+                        url_encode_component(&projection)
+                    ),
+                    Some(&body),
+                )
+                .await?
+        }
+        StoresAction::DocGet { store, doc } => {
+            client
+                .get(&format!(
+                    "{}/docs/{}",
+                    store_path(&store),
+                    url_encode_component(&doc)
+                ))
+                .await?
+        }
+        StoresAction::DocPatch {
+            store,
+            doc,
+            ops,
+            read_version,
+            on_stale,
+            message,
+        } => {
+            let ops = json_arg(&ops, "--ops")?;
+            if !ops.is_array() {
+                bail!("--ops must be a JSON array of ops");
+            }
+            let body = json!({"ops": ops, "readVersion": read_version,
+                              "onStale": on_stale, "message": message});
+            client
+                .post(
+                    &format!(
+                        "{}/docs/{}/patch",
+                        store_path(&store),
+                        url_encode_component(&doc)
+                    ),
+                    Some(&body),
+                )
+                .await?
+        }
+    };
+    print_json(&answer, format);
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn filters_parse_json_values_and_fall_back_to_text() {
+        assert_eq!(
+            parse_filter("price:gte:20").unwrap(),
+            json!({"field": "price", "op": "gte", "value": 20})
+        );
+        assert_eq!(
+            parse_filter("vendor:eq:acme:west").unwrap(),
+            json!({"field": "vendor", "op": "eq", "value": "acme:west"})
+        );
+        assert_eq!(
+            parse_filter("vendor:exists").unwrap(),
+            json!({"field": "vendor", "op": "exists", "value": null})
+        );
+        assert!(parse_filter("price").is_err());
+        assert!(parse_filter(":eq:1").is_err());
+        assert!(parse_fence("env:prod").is_err(), "the token is an integer");
+        assert!(parse_fence(":3").is_err());
+    }
+
+    #[test]
+    fn a_counter_write_sends_only_what_was_given() {
+        let body = state_write_body(
+            Some("dec".into()),
+            None,
+            None,
+            None,
+            Some("stock.left".into()),
+            Some(2),
+            Some(0),
+            None,
+            Some("r1".into()),
+            None,
+            Some(parse_fence("env:prod:42").unwrap()),
+        );
+        assert_eq!(
+            body,
+            json!({"op": "dec", "field": "stock.left", "by": 2, "min": 0, "requestId": "r1",
+                   "fence": {"resource": "env:prod", "fencingToken": 42}})
+        );
     }
 }

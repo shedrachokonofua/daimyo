@@ -2537,6 +2537,14 @@ pub(crate) async fn queue_turn_with_hop(
     .await
 }
 
+/// What a session machine adds to a turn it queues (#7, D7).
+pub(crate) struct MachineTurn<'a> {
+    /// The state's effective capabilities.
+    pub caps: &'a daimyo_types::machine::Capabilities,
+    /// Lease-bound grants whose binding lease is not held.
+    pub withheld: Vec<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn queue_turn_inner(
     deps: &EngineDeps,
@@ -2557,7 +2565,7 @@ async fn queue_turn_inner(
     accounting: Option<&daimyo_types::budget::AccountingBinding>,
     assignment: Option<&str>,
     operation_override: Option<&OperationName>,
-    machine_caps: Option<&daimyo_types::machine::Capabilities>,
+    machine: Option<&MachineTurn<'_>>,
 ) -> Result<TurnView, Problem> {
     let org = row.org().map_err(row_unreadable)?;
     let project = parse::<ProjectName>("project", &row.project)?;
@@ -2669,18 +2677,21 @@ async fn queue_turn_inner(
     };
     // A machine state's capabilities (#7) keep only the grants and MCP tools
     // it names: the turn is admitted with exactly that set, never wider.
-    let turn_effective_grants = match machine_caps {
-        Some(caps) if caps.grants.is_some() || caps.tools.is_some() => {
+    // Lease-bound grants (D7) the machine does not hold a binding lease for
+    // are withheld from the turn.
+    let turn_effective_grants = match machine {
+        Some(m) if m.caps.grants.is_some() || m.caps.tools.is_some() || !m.withheld.is_empty() => {
             let base = turn_effective_grants
                 .as_deref()
                 .unwrap_or(compiled.grants.as_slice());
-            Some(
-                daimyo_machine::caps::apply_to_grants(caps, base).map_err(|detail| {
+            let mut kept =
+                daimyo_machine::caps::apply_to_grants(m.caps, base).map_err(|detail| {
                     Problem::new(ProblemKind::PolicyDenied)
                         .with_detail(detail)
                         .with_extra("code", json!("capabilities_denied"))
-                })?,
-            )
+                })?;
+            kept.retain(|g| !m.withheld.contains(&g.name));
+            Some(kept)
         }
         _ => turn_effective_grants,
     };

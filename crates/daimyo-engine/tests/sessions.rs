@@ -13969,3 +13969,86 @@ async fn a_machine_states_capabilities_narrow_the_grants_of_the_turns_it_runs() 
         "only the named tool, under the server's own glob"
     );
 }
+
+#[tokio::test]
+async fn a_lease_bound_grant_reaches_only_turns_run_while_the_lease_is_held() {
+    let jira: GrantSpec = serde_json::from_value(json!({
+        "name": "jira", "mcp": {"url": "https://jira.example/mcp"}
+    }))
+    .unwrap();
+    let harness = Harness::with_grants(
+        Duration::from_secs(600),
+        Duration::from_secs(86_400),
+        5,
+        vec![jira],
+    )
+    .await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "triage",
+            "states": {
+                "triage": {
+                    "on": [{"event": {"kind": "signal", "name": "deploy"}, "to": "deploying",
+                            "actions": [
+                                {"acquireLease": {"name": "deploy", "resource": "env/prod",
+                                                  "grants": ["jira"]}},
+                                {"runTurn": {"input": "{'go': true}"}}
+                            ]}]
+                },
+                "deploying": {"on": [{"event": {"kind": "turnEnded"}, "to": "done"}]},
+                "done": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let grants_of = |task: &str| {
+        let url = harness.owner_url.clone();
+        let task = TaskId::new(task.to_owned()).unwrap();
+        async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            daimyo_store::grant_state::get_task(&mut conn, &task)
+                .await
+                .unwrap()
+                .and_then(|s| s.effective_grants)
+                .map(|g| g.into_iter().map(|g| g.name).collect::<Vec<_>>())
+        }
+    };
+    let first = harness.turns(&created.id).await;
+    assert_eq!(
+        grants_of(&first[0].id).await,
+        Some(vec!["models".to_owned()]),
+        "no lease is held: the bound grant is withheld"
+    );
+    let (tasks, shutdown) = start_with_machines(harness.deps.clone());
+    until_machine(&harness, &created.id, "idle", |v| !v.turn_in_flight).await;
+    let delivered = sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::session::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("deploy".into()),
+                input: json!({}),
+                idempotency_key: "deploy-1".into(),
+            },
+        )
+        .await
+        .expect("delivered");
+    let turn = delivered.turn.expect("the deploy started a turn");
+    assert_eq!(
+        grants_of(turn.task.id.as_str()).await,
+        Some(vec!["models".to_owned(), "jira".to_owned()]),
+        "the binding lease is held: the turn holds jira"
+    );
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
+}

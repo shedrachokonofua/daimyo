@@ -16,6 +16,17 @@ High-level roadmap for evolving Daimyo from a task/session/workflow control plan
 
 ---
 
+## Implementation status
+
+The 39 features below describe the target behavior. This snapshot covers the local `feat/p0-explain-event` branch at `c7f1a47d` plus work in progress. The main branch was at `8ed6e932`. See the [implementation plan](plans/2026-12-17-p0-p1-build.md) for individual changes.
+
+| Phase | Implemented on the branch | What remains to verify or finish |
+| --- | --- | --- |
+| P0 · #1–10 | [Machine kernel](../crates/daimyo-machine/src/eval.rs), [session and swarm host](../crates/daimyo-engine/src/session/machine_host.rs), durable inbox, turn dispatch, grant narrowing and event diagnostics. Workflows reuse guard selection and transition limits. | Verify compatibility with existing workflows. The kernel records `compact` and `isolated` requests. Enforce them in the harness and test what the next turn can see before relying on them for isolation. |
+| P1a · #11–20 | Swarm controllers, workflow members, reactive boards, pools, fenced leases, sandbox attachment, rolling budgets and persistent membership have implementation paths. See [swarm scenarios](../crates/daimyo-engine/tests/swarms.rs). | Exercise a complete Cicada build and Metatron campaign under member replacement, cancellation and lease loss. Check that late results cannot settle reassigned work. |
+| P1b · #21–26 | [Store APIs](../crates/daimyo-engine/src/stores/mod.rs), attachments, subscriptions, transactional writes and extension integration are present. | Verify the actual Daimyo cluster cutover separately. Test disclosure, revocation, concurrent updates and restart recovery with the target extensions enabled. |
+| P1c–P3 · #27–39 | Existing checkpoints, replay guards, forks and pooled Molecule execution provide a starting point. | Qualify each harness, then extend recovery, migrations, local development, simulation and performance testing. |
+
 ## Locked Architectural Decisions
 
 | # | Decision | Rationale |
@@ -81,7 +92,14 @@ flowchart TB
 | 9 | **Static validation & deterministic machine tests** | Reject unreachable states, bad CEL/schemas, and invalid grant subsets at admission; test pure machines headlessly with mock operations, simulated clocks, and concurrent event races. |
 | 10 | **Flat introspection, event diagnostics & continuation** *(splittable)* | Single-query read model (`state`, `blockedOn`, pending inbox, folded loops/retries, active work), **`explain-event` ("why didn't event X wake waiter Y?")** live/dry-run diagnostics (shippable early on existing `waitEvent`/`await`), and revision pinning / continuation rollover. |
 
-**P0 delivery order:** `#10a` (`explain-event` on existing waits) can ship immediately; then `#1` kernel → `#6` atomic transitions/journal → `#4` typed `data` + `#5` unified inbox → `#2` session machines → `#3` multi-op + `#7` narrowed grants + `#8` zero-LLM execution, with `#9` static validation/tests and `#10b` flat introspection landing alongside each slice.
+**P0 dependencies.** Event diagnostics (#10a) can ship independently. The kernel (#1) and transactional journal (#6) support typed data and inbox processing (#4–5). Session machines (#2) build on these for multi-operation turns (#3), grant narrowing (#7) and deterministic execution (#8). Validate and inspect each step with #9 and #10b.
+
+### Session execution contract (#2, #5, #6, #10)
+
+- **One writer per session.** Serialize committed machine decisions. Queue ordinary messages. Deliver authorized steering to the active turn. An interrupt requests cancellation, and a late completion from that turn cannot advance its replacement.
+- **Responsive reads.** Serve queries from committed state without queuing behind a running model call. Show the active turn, pending work and last committed transition so callers can distinguish progress from completion.
+- **Durable dispatch.** Commit the decision and the intent to start a task, workflow or board item together. Retry delivery with the same identity. Deduplicate results against the originating visit and attempt. Never assume an external mutation succeeded or failed solely because its acknowledgement was lost.
+- **Bounded execution.** Limit transitions and inbox scans per pass, then yield and resume from durable state. Test that a busy session cannot starve unrelated sessions or timers.
 
 **P0 exit criteria:** A keyed multi-op Session Machine (e.g., Cicada `builder`) runs end-to-end across `studying` (read-only) → `implementing` (narrowed branch write, live-steerable) → `waiting_ci` (0-LLM dormant) → `diagnosing_ci` (same warm `/workspace`), survives pod/server restarts and concurrent inbox bursts cleanly, passes `explain-event` and static validation checks, and keeps all existing Metatron/Cicada workflow specs and REST/MCP `2026-07-28`/A2A `0.3.0` contracts backward-compatible.
 
@@ -93,12 +111,12 @@ flowchart TB
 | # | Feature | Purpose |
 |---|---|---|
 | 11 | **Swarm state machines** | Give swarms a 0-LLM collective controller and first-class `members.<alias>.state` projections (eliminating workflow↔swarm lifecycle races). |
-| 12 | **Polymorphic Swarm members & Board bindings** | Let Swarm `members` and the **Swarm Board** dispatch, heartbeat, cancel, and auto-settle both `Session`s and `Workflow`s uniformly. |
+| 12 | **Polymorphic Swarm members & Board bindings** | Let Swarm `members` and the **Swarm Board** dispatch, heartbeat, cancel, and auto-settle both `Session`s and `Workflow`s uniformly. Correlate asynchronous results with the current board assignment so neither side must hold a worker while waiting. |
 | 13 | **Reactive Swarm Boards & typed Swarm signals** | Trigger member machines from board transitions and alias/role/topic signals under unified cross-vector causal hop caps. |
 | 14 | **Collective coordination primitives** | Support barriers, quorum, voting, collective guards, and completion conditions over member states, board items, and stores. |
 | 15 | **Dynamic swarm composition & scaled role pools** | Board-by-role dispatch with declarative role pools (`min`/`max`, `scaleOn: board`, `idleTtl` hibernate → `idleRetire` close) plus programmatic recruit, replace, and retire. |
 | 16 | **Capability-bound fenced `Lease`s** | General `org \| project \| swarm` leases (`exclusive \| shared \| capacity: K`, prefix conflict, monotonic `fencing_token`, turn/state/run auto-release, auto-heartbeat, optional proxy/grant enforcement, 0-LLM `await`). |
-| 17 | **Swarm-attached shared `Sandbox`es** | Attach `SandboxClass` VMs to a Swarm (shared live integration env or per-builder `git worktree` + `sccache` build VM) with scoped member `exec`. |
+| 17 | **Swarm-attached shared `Sandbox`es** | Attach `SandboxClass` VMs to a Swarm (shared live integration env or per-builder `git worktree` + `sccache` build VM) with scoped member `exec`. Declare which files survive VM replacement and how to restore them independently of the conversation. |
 | 18 | **Hierarchical & rolling resource governance** | Allocate and enforce nested budgets, rolling/epoch caps, concurrency, and permissions across Swarm → Session / Workflow trees. |
 | 19 | **Persistent swarms** | Support indefinitely addressable teams with independently sleeping Molecule/cold members. |
 | 20 | **Coordinated cancellation, deadlock detection & flat Swarm view** | Safe recursive `:close` and compensating transitions, wait-graph circular-wait detection across boards/leases/approvals/members, and a single-screen Swarm read API. |
@@ -127,6 +145,18 @@ flowchart TB
 | 28 | **In-place machine versioning & migration** | Upgrade long-lived sleeping sessions and persistent swarms safely across state-graph and schema changes. |
 | 29 | **Recovery & fault-injection testing** | Continuous chaos suite verifying correctness across crashes, retries, concurrent inbox races, lease expiry, and rolling deployments. |
 
+### Recovery acceptance tests (#27–29)
+
+Publish a matrix for each supported harness covering three independent recovery points.
+
+| Layer | Crash test | Expected result |
+| --- | --- | --- |
+| Machine | Stop the engine after a board assignment commits and before delivery is acknowledged. | The assignment remains recoverable and only one logical result settles it. |
+| Turn | Stop the agent after a recorded model result or during a tool call. | Reuse durable results where supported. Surface interrupted operations with uncertain outcomes and reconcile them before any unsafe retry. |
+| Workspace | Replace a sandbox after checkpointing a file and then modifying it. | Recover the promised version and report the checkpoint boundary. Never infer file durability from transcript recovery. |
+
+Run these tests together on a Cicada build with concurrent builders and reviewers. Kill workers mid-turn, expire a lease and restart the controller. Compare assignments, accepted results, model usage, workspace versions and budget charges with a failure-free run.
+
 ---
 
 ## P2 — Developer & Operator Experience
@@ -149,7 +179,7 @@ flowchart TB
 | 36 | **Multi-agent swarm simulation** | Test emergent interactions and convergence across multiple autonomous Session Machines before deploying. |
 | 37 | **Formal machine verification** | Compile declarative machines + grant-narrowing rules to bounded TLA+ (via Molecule's bundled `everystate.wasm`) to verify safety and deadlock invariants. |
 | 38 | **Behavioral revision evaluation** | Compare machine revisions, models, prompts, and swarm configurations against equivalent scenarios. |
-| 39 | **Runtime performance optimization** | Benchmark and hill-climb toward concrete targets: zero server RAM per dormant machine, sub-50 ms 0-LLM wake/transition p99, high Molecule dormant density, and bounded storage per sleeping session. |
+| 39 | **Runtime performance optimization** | Compare engine-only transitions, the existing shared Molecule pool, dedicated Kata pods and attached sandboxes on equivalent eligible work. Measure cold and warm latency, throughput, cost, memory and storage. Target sub-50 ms p99 for zero-LLM wake and transition, no resident worker per dormant machine and bounded storage per sleeping session. |
 
 ---
 
@@ -167,7 +197,7 @@ flowchart TB
 
 1. **Backward compatibility during `daimyo-machine` extraction (D1):** Extracting the shared kernel from `daimyo-workflow` touches live code running Metatron and Cicada today. Gate the cutover behind golden regression tests covering existing workflow YAML specs, REST `/v1/*` OpenAPI routes, MCP `2026-07-28`, and A2A `0.3.0` before switching workflow execution onto `daimyo-machine`.
 2. **Hot-pod MCP tool-list refresh under `#7` (State-dependent capabilities):** `daimyo-sidecar install-grants --wait-drain` already swaps grants atomically on Kata pods, but external CLI harnesses (`claude-code`, `omp`) may cache `tools/list` across turns—verify whether state-induced tool narrowing requires an explicit MCP `tools/list_changed` notification or harness reconnect.
-3. **Single-source Cedar policy sync (`daimyo-authz` ↔ `pg_cedar`, `#21`):** Define the exact compilation/reconciliation loop and schema versioning so org `Policy` CRDs never drift between Rust app-layer checks and Postgres RLS/cell disclosure.
+3. **Single-source Cedar policy sync (`daimyo-authz` ↔ `pg_cedar`, `#21`):** Verify policy reconciliation across schema upgrades, failed activation and revocation. Compare Rust authorization decisions with Postgres row and field disclosure under the same policy revision.
 4. **External `so/gnomon` PG-19 dependency (`#35`):** `so/gnomon` currently ships PG 16/18 CNPG images while `aether-postgres` is on PG-19; keep `#35` isolated in P3 until `so/gnomon` supports PG-19.
 
 ---

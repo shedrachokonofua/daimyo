@@ -274,8 +274,11 @@ pub enum Effect {
         key: String,
         /// Value.
         value: Value,
-        /// `put`, `patch` or `delete`.
+        /// `put`, `patch`, `delete`, `inc` or `dec` (value is then
+        /// `{field, by, min, max}`).
         op: String,
+        /// The held lease whose fencing token guards the write.
+        fence: Option<String>,
     },
     /// The instance left a state visit: release state-bound leases and
     /// cancel its timeout.
@@ -1313,9 +1316,29 @@ fn resolve(
         },
         Action::StoreWrite(a) => {
             let op = a.op.clone().unwrap_or_else(|| "put".into());
-            if !["put", "patch", "delete"].contains(&op.as_str()) {
-                return Err(format!("storeWrite op `{op}` is not put, patch or delete"));
-            }
+            let value = match op.as_str() {
+                "delete" => Value::Null,
+                "put" | "patch" => eval(&a.value, scope, "storeWrite.value")?,
+                "inc" | "dec" => {
+                    let field = a
+                        .field
+                        .clone()
+                        .ok_or_else(|| format!("storeWrite {op} needs field"))?;
+                    let by = match &a.by {
+                        Some(by) => eval(by, scope, "storeWrite.by")?
+                            .as_i64()
+                            .filter(|n| *n >= 0)
+                            .ok_or("storeWrite.by is not a non-negative integer")?,
+                        None => 1,
+                    };
+                    serde_json::json!({"field": field, "by": by, "min": a.min, "max": a.max})
+                }
+                _ => {
+                    return Err(format!(
+                        "storeWrite op `{op}` is not put, patch, delete, inc or dec"
+                    ));
+                }
+            };
             Effect::StoreWrite {
                 store: a.store.clone(),
                 collection: a.collection.clone(),
@@ -1323,12 +1346,9 @@ fn resolve(
                     Value::String(s) => s,
                     other => other.to_string(),
                 },
-                value: if op == "delete" {
-                    Value::Null
-                } else {
-                    eval(&a.value, scope, "storeWrite.value")?
-                },
+                value,
                 op,
+                fence: a.fence.clone(),
             }
         }
     }))

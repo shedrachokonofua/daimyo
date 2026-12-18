@@ -168,7 +168,7 @@ pub struct AttachDataStore {
 }
 
 /// A record write.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StateWrite {
     /// `put` (default), `patch`, `delete` or `restore`.
@@ -204,6 +204,49 @@ pub struct StateWrite {
     /// Why.
     #[serde(default)]
     pub reason: Option<String>,
+    /// A fencing token (D7): the write commits only while the lease that
+    /// issued it is still held, so a holder whose lease lapsed cannot write.
+    #[serde(default)]
+    pub fence: Option<Fence>,
+}
+
+/// A lease's fencing token, as a writer presents it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Fence {
+    /// The leased resource key.
+    pub resource: String,
+    /// The token the grant carried.
+    pub fencing_token: i64,
+}
+
+/// Refuses a write whose fence names a lease that is no longer held. The
+/// lease row is share-locked, so a release or expiry waits for this write's
+/// transaction and the check holds until commit.
+pub(crate) async fn check_fence(
+    conn: &mut PgConnection,
+    org: &str,
+    fence: &Fence,
+) -> Result<(), Problem> {
+    let held: Option<i64> = sqlx::query_scalar(
+        "SELECT fencing_token FROM leases WHERE org_id = $1 AND resource = $2 \
+         AND fencing_token = $3 AND status = 'held' FOR SHARE",
+    )
+    .bind(org)
+    .bind(&fence.resource)
+    .bind(fence.fencing_token)
+    .fetch_optional(conn)
+    .await
+    .map_err(unavailable)?;
+    if held.is_none() {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail(format!(
+                "the lease on {} with fencing token {} is no longer held",
+                fence.resource, fence.fencing_token
+            ))
+            .with_extra("code", json!("fenced")));
+    }
+    Ok(())
 }
 
 /// One filter in a projection query.
@@ -749,6 +792,9 @@ impl DataStores {
             )
             .await?;
         }
+        if let Some(fence) = &req.fence {
+            check_fence(&mut tx, &row.org_id, fence).await?;
+        }
         let digest = digest(collection, id, req);
         let actor = principal.sub();
         let expires_at = req
@@ -1170,6 +1216,29 @@ pub(crate) fn resource_of(row: &StoreRow) -> Result<Resource, Problem> {
     })
 }
 
+/// A machine `storeWrite` effect as the API's write request: `put` and
+/// `patch` carry the value; `inc`/`dec` carry `{field, by, min, max}`.
+fn machine_state_write(op: &str, value: &Value) -> StateWrite {
+    let int = |k: &str| value.get(k).and_then(Value::as_i64);
+    let counter = matches!(op, "inc" | "dec");
+    StateWrite {
+        op: Some(op.to_owned()),
+        data: if counter { Value::Null } else { value.clone() },
+        field: counter
+            .then(|| {
+                value
+                    .get("field")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten(),
+        by: counter.then(|| int("by")).flatten(),
+        min: counter.then(|| int("min")).flatten(),
+        max: counter.then(|| int("max")).flatten(),
+        ..Default::default()
+    }
+}
+
 fn op_of(req: &StateWrite) -> Result<Op, Problem> {
     Ok(match req.op.as_deref().unwrap_or("put") {
         "put" => Op::Put(req.data.clone()),
@@ -1264,6 +1333,7 @@ pub(crate) async fn machine_write(
     key: &str,
     value: &Value,
     op: &str,
+    fence: Option<&str>,
     request: &str,
 ) -> Result<Committed, Problem> {
     let principal: Principal =
@@ -1300,11 +1370,14 @@ pub(crate) async fn machine_write(
         context.stores_write.push(row.name.clone());
         context.stores.push(row.name.clone());
     }
-    let op = match op {
-        "patch" => Op::Patch(value.clone()),
-        "delete" => Op::Delete,
-        _ => Op::Put(value.clone()),
-    };
+    if row.kind == "doc" {
+        // A DocStore changes through patch ops (pg_loro CRDT or keyed
+        // stale-read checks); a raw record write would bypass both.
+        return Err(invalid(format!(
+            "{store} is a DocStore: machines write StateStores only"
+        )));
+    }
+    let op = op_of(&machine_state_write(op, value))?;
     // A machine put is an upsert against the version it sees now.
     let expected = match &op {
         Op::Put(_) => Some(
@@ -1319,9 +1392,35 @@ pub(crate) async fn machine_write(
     let action = match (&op, expected) {
         (Op::Put(_), Some(0)) => Action::StateCreate,
         (Op::Delete, _) => Action::StateDelete,
+        (Op::Restore(_), _) => return Err(invalid("machines do not restore")),
         _ => Action::StateUpdate,
     };
     authorize(deps, &principal, action, resource_of(&row)?, &context).await?;
+    if let Some(name) = fence {
+        // The machine fences with a lease it holds, by its local name.
+        let lease = daimyo_store::leases::of_instance(conn, &instance.id)
+            .await
+            .map_err(unavailable)?
+            .into_iter()
+            .find(|l| l.holder_name == name && l.status == "held")
+            .ok_or_else(|| {
+                Problem::new(ProblemKind::Conflict)
+                    .with_detail(format!("lease {name} is not held"))
+                    .with_extra("code", json!("fenced"))
+            })?;
+        let token = lease.fencing_token.ok_or_else(|| {
+            Problem::new(ProblemKind::Conflict).with_detail(format!("lease {name} has no token"))
+        })?;
+        check_fence(
+            conn,
+            &row.org_id,
+            &Fence {
+                resource: lease.resource,
+                fencing_token: token,
+            },
+        )
+        .await?;
+    }
     let actor = format!("machine:{}", instance.id);
     let digest = hex::encode(Sha256::digest(
         json!({"collection": collection, "id": key, "op": format!("{op:?}")})

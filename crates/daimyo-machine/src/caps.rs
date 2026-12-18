@@ -115,6 +115,56 @@ pub fn is_narrowing(from: &Capabilities, to: &Capabilities) -> bool {
         .all(|(f, t)| f.is_none() || t.is_some())
 }
 
+/// Every action a definition can take: state entries and handler actions.
+pub fn all_actions(
+    def: &daimyo_types::machine::MachineDef,
+) -> impl Iterator<Item = &daimyo_types::machine::Action> {
+    def.states.values().flat_map(|state| {
+        state
+            .enter
+            .iter()
+            .chain(state.on.iter().flat_map(|h| h.actions.iter()))
+    })
+}
+
+/// Grants bound to leases (D7), by lease name.
+pub fn lease_bound_grants(
+    def: &daimyo_types::machine::MachineDef,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeSet<String>> =
+        Default::default();
+    for action in all_actions(def) {
+        if let daimyo_types::machine::Action::AcquireLease(a) = action
+            && let Some(grants) = &a.grants
+        {
+            out.entry(a.name.clone())
+                .or_default()
+                .extend(grants.iter().cloned());
+        }
+    }
+    out
+}
+
+/// The lease-bound grants a turn may not hold: those bound to some lease and
+/// not to any lease the machine holds now (by name).
+pub fn withheld_grants(def: &daimyo_types::machine::MachineDef, held: &[String]) -> Vec<String> {
+    let bound = lease_bound_grants(def);
+    let granted: std::collections::BTreeSet<&String> = bound
+        .iter()
+        .filter(|(lease, _)| held.contains(lease))
+        .flat_map(|(_, grants)| grants)
+        .collect();
+    let mut out: Vec<String> = bound
+        .values()
+        .flatten()
+        .filter(|g| !granted.contains(g))
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Applies a turn's capabilities to the grants its session holds (roadmap
 /// #7): `grants` keeps the named grants; `tools` keeps, per MCP grant, only
 /// the tools named `<grant>.<tool>` (or `<grant>.*`, or `*` for all). A tool
@@ -211,6 +261,25 @@ mod grant_tests {
     use super::*;
     use daimyo_types::crd::GrantSpec;
     use serde_json::json;
+
+    #[test]
+    fn lease_bound_grants_are_withheld_until_a_binding_lease_is_held() {
+        let def: daimyo_types::machine::MachineDef = serde_json::from_value(json!({
+            "initial": "a",
+            "states": {
+                "a": {"enter": [{"acquireLease": {"name": "deploy", "resource": "env/prod",
+                                                  "grants": ["prod-kube", "pager"]}}],
+                      "on": [{"event": {"kind": "signal", "name": "x"}, "to": "b",
+                              "actions": [{"acquireLease": {"name": "page", "resource": "oncall",
+                                                            "grants": ["pager"]}}]}]},
+                "b": {"terminal": true}
+            }
+        }))
+        .unwrap();
+        assert_eq!(withheld_grants(&def, &[]), vec!["pager", "prod-kube"]);
+        assert_eq!(withheld_grants(&def, &["page".into()]), vec!["prod-kube"]);
+        assert!(withheld_grants(&def, &["deploy".into()]).is_empty());
+    }
 
     fn grants() -> Vec<GrantSpec> {
         serde_json::from_value(json!([

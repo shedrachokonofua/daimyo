@@ -827,6 +827,7 @@ async fn apply_decision(
                     }
                     None => None,
                 };
+                let withheld = withheld_grants(conn, instance).await?;
                 let turn = run_turn(
                     deps,
                     conn,
@@ -839,6 +840,7 @@ async fn apply_decision(
                     model.as_deref(),
                     reasoning_effort.as_deref(),
                     capabilities,
+                    withheld,
                 )
                 .await;
                 settle_turn(conn, instance, row, &key, turn, out).await?;
@@ -865,8 +867,10 @@ async fn apply_decision(
                         daimyo_machine::eval::state_capabilities(&def, state, &host).ok()
                     })
                     .unwrap_or_default();
+                let withheld = withheld_grants(conn, instance).await?;
                 let turn = run_turn(
                     deps, conn, principal, row, input, arrival, &key, None, None, None, &caps,
+                    withheld,
                 )
                 .await;
                 settle_turn(conn, instance, row, &key, turn, out).await?;
@@ -891,10 +895,20 @@ async fn apply_decision(
                 key: record,
                 value,
                 op,
+                fence,
             } => {
                 let Some(deps) = deps else { continue };
                 store_write(
-                    deps, conn, instance, store, collection, record, value, op, &key,
+                    deps,
+                    conn,
+                    instance,
+                    store,
+                    collection,
+                    record,
+                    value,
+                    op,
+                    fence.as_deref(),
+                    &key,
                 )
                 .await?;
             }
@@ -902,6 +916,26 @@ async fn apply_decision(
         }
     }
     Ok(())
+}
+
+/// The lease-bound grants (D7) a turn of `instance` may not hold now: bound
+/// to some lease in its definition and to none it holds.
+async fn withheld_grants(
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+) -> Result<Vec<String>, Problem> {
+    let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
+    if daimyo_machine::caps::lease_bound_grants(&def).is_empty() {
+        return Ok(Vec::new());
+    }
+    let held: Vec<String> = daimyo_store::leases::of_instance(conn, &instance.id)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .filter(|l| l.status == "held")
+        .map(|l| l.holder_name)
+        .collect();
+    Ok(daimyo_machine::caps::withheld_grants(&def, &held))
 }
 
 /// Queues, steers or interrupts with a turn in a savepoint, so a refused
@@ -919,6 +953,7 @@ async fn run_turn(
     model: Option<&str>,
     reasoning_effort: Option<&str>,
     capabilities: &Capabilities,
+    withheld: Vec<String>,
 ) -> Result<TurnView, Problem> {
     let mut sp = conn.begin().await.map_err(unavailable)?;
     let result = async {
@@ -961,7 +996,10 @@ async fn run_turn(
             None,
             None,
             operation,
-            Some(capabilities),
+            Some(&super::MachineTurn {
+                caps: capabilities,
+                withheld,
+            }),
         )
         .await
     }
@@ -1025,11 +1063,12 @@ async fn store_write(
     record: &str,
     value: &Value,
     op: &str,
+    fence: Option<&str>,
     key: &str,
 ) -> Result<(), Problem> {
     let mut sp = conn.begin().await.map_err(unavailable)?;
     let result = crate::stores::machine_write(
-        deps, &mut sp, instance, store, collection, record, value, op, key,
+        deps, &mut sp, instance, store, collection, record, value, op, fence, key,
     )
     .await;
     let (name, payload) = match result {

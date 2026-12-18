@@ -136,6 +136,37 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
                 env.ceiling.clone()
             }
         };
+    // A lease binds only grants the machine may hold at all (D7).
+    for (lease, grants) in caps::lease_bound_grants(def) {
+        for grant in grants {
+            if !caps::allows(&machine_caps.grants, &grant) {
+                f.error(
+                    "capabilities",
+                    format!(
+                        "lease `{lease}` binds grant `{grant}`, which the machine does not hold"
+                    ),
+                );
+            }
+        }
+    }
+    // A fenced write names a lease the machine acquires somewhere.
+    let leases: BTreeSet<&str> = caps::all_actions(def)
+        .filter_map(|a| match a {
+            Action::AcquireLease(l) => Some(l.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for action in caps::all_actions(def) {
+        if let Action::StoreWrite(w) = action
+            && let Some(fence) = &w.fence
+            && !leases.contains(fence.as_str())
+        {
+            f.error(
+                "storeWrite.fence",
+                format!("fence `{fence}` names no lease this machine acquires"),
+            );
+        }
+    }
     let mut edges: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (name, state) in &def.states {
         let at = format!("states.{name}");
@@ -400,16 +431,26 @@ fn check_action(
         }
         Action::StoreWrite(a) => {
             f.cel(&format!("{at}.storeWrite.key"), &a.key);
-            if a.op.as_deref() != Some("delete") {
-                f.cel(&format!("{at}.storeWrite.value"), &a.value);
-            }
-            if let Some(op) = &a.op
-                && !["put", "patch", "delete"].contains(&op.as_str())
-            {
-                f.error(
+            match a.op.as_deref().unwrap_or("put") {
+                "put" | "patch" => f.cel(&format!("{at}.storeWrite.value"), &a.value),
+                "delete" => {}
+                "inc" | "dec" => {
+                    if a.field.as_deref().is_none_or(str::is_empty) {
+                        f.error(format!("{at}.storeWrite.field"), "inc and dec need field");
+                    }
+                    if let Some(by) = &a.by {
+                        f.cel(&format!("{at}.storeWrite.by"), by);
+                    }
+                    if let (Some(min), Some(max)) = (a.min, a.max)
+                        && min > max
+                    {
+                        f.error(format!("{at}.storeWrite.min"), "min is above max");
+                    }
+                }
+                _ => f.error(
                     format!("{at}.storeWrite.op"),
-                    "must be put, patch or delete",
-                );
+                    "must be put, patch, delete, inc or dec",
+                ),
             }
         }
     }

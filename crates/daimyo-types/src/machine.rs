@@ -570,6 +570,10 @@ pub struct LeaseAction {
     /// Lease TTL; heartbeated while held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<Duration>,
+    /// Grants bound to this lease (capability-bound, D7): a turn the machine
+    /// runs holds them only while this lease is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<Vec<String>>,
 }
 
 /// `recruit`.
@@ -587,17 +591,36 @@ pub struct RecruitAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreWriteAction {
-    /// Attached store name.
+    /// Attached StateStore name (a DocStore changes through patch ops, not
+    /// machine writes).
     pub store: String,
-    /// Collection (StateStore) or doc path (DocStore).
+    /// Collection.
     pub collection: String,
     /// CEL for the record key.
     pub key: String,
-    /// CEL for the record value (or patch).
+    /// CEL for the record value (put) or merge patch (patch); unused by
+    /// `delete`, `inc` and `dec`.
+    #[serde(default)]
     pub value: String,
-    /// `put` (default), `patch` or `delete`.
+    /// `put` (default), `patch`, `delete`, `inc` or `dec`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub op: Option<String>,
+    /// `inc` / `dec`: the dotted counter field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// `inc` / `dec`: CEL for the positive amount (default 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// `inc` / `dec`: the floor the counter may not pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    /// `inc` / `dec`: the ceiling the counter may not pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    /// A lease the machine holds, by name: the write carries its fencing
+    /// token and is refused once the lease is no longer held (D7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<String>,
 }
 
 #[cfg(test)]
