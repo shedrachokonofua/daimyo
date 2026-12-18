@@ -288,7 +288,7 @@ pub struct PostSwarmMessage {
 }
 
 /// Request to create one work item in `swarm_items`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CreateSwarmItem {
     /// Short summary title.
     pub title: String,
@@ -305,6 +305,8 @@ pub struct CreateSwarmItem {
     /// Structured input for the assignee (<= 64 KiB): a workflow member's
     /// run receives it as `input.input`.
     pub input: Option<Value>,
+    /// JSON Schema the item's `done` result must satisfy.
+    pub result_schema: Option<Value>,
 }
 
 /// Request to optimistically update one work item in `swarm_items`.
@@ -1767,6 +1769,11 @@ impl Swarms {
         let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
         validate_metadata(&metadata).map_err(invalid)?;
         let input = req.input.clone().filter(|input| !input.is_null());
+        let result_schema = req.result_schema.clone().filter(|s| !s.is_null());
+        if let Some(schema) = &result_schema {
+            jsonschema::validator_for(schema)
+                .map_err(|e| invalid(format!("resultSchema does not compile: {e}")))?;
+        }
         if let Some(input) = &input {
             daimyo_types::swarm::validate_item_input(input).map_err(invalid)?;
         }
@@ -1815,6 +1822,7 @@ impl Swarms {
                 wake_on_unblock,
                 metadata,
                 input,
+                result_schema,
             },
         )
         .await

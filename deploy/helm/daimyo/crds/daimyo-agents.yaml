@@ -2479,6 +2479,14 @@ spec:
                                         description: CEL input.
                                         nullable: true
                                         type: string
+                                      resultSchema:
+                                        description: |-
+                                          JSON Schema the item's `done` result must satisfy (a literal schema,
+                                          checked when the machine is validated, as on a workflow board
+                                          request).
+                                        nullable: true
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
                                       title:
                                         description: Item title.
                                         type: string
@@ -2802,6 +2810,14 @@ spec:
                                               description: CEL input.
                                               nullable: true
                                               type: string
+                                            resultSchema:
+                                              description: |-
+                                                JSON Schema the item's `done` result must satisfy (a literal schema,
+                                                checked when the machine is validated, as on a workflow board
+                                                request).
+                                              nullable: true
+                                              type: object
+                                              x-kubernetes-preserve-unknown-fields: true
                                             title:
                                               description: Item title.
                                               type: string

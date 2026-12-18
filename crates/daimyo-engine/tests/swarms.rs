@@ -797,6 +797,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 wake_on_unblock: Some(true),
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -815,6 +816,7 @@ async fn swarm_items_cas_cycles_unblock_and_spend_tail_safety() {
                 wake_on_unblock: Some(true),
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -1156,6 +1158,7 @@ async fn swarm_item_leases_expiry_release_and_verified_authors() {
                 wake_on_unblock: Some(true),
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -2765,6 +2768,7 @@ async fn board_input_reaches_a_workflow_member_from_a_machine_and_the_api() {
                 wake_on_unblock: None,
                 metadata: None,
                 input: Some(json!({"sha": "abc", "checks": ["fmt"]})),
+                ..Default::default()
             },
         )
         .await
@@ -2829,6 +2833,7 @@ async fn post_role_item(
                 wake_on_unblock: None,
                 metadata: Some(json!({"role": role})),
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -3602,6 +3607,7 @@ async fn member_machines_hear_their_board_items_and_role_and_topic_signals() {
                 wake_on_unblock: None,
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -4516,6 +4522,7 @@ async fn reviewers_and_the_swarm_machine_accept_work_the_worker_cannot() {
                         wake_on_unblock: Some(false),
                         metadata: None,
                         input: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -4552,6 +4559,7 @@ async fn reviewers_and_the_swarm_machine_accept_work_the_worker_cannot() {
                 wake_on_unblock: None,
                 metadata: None,
                 input: None,
+                ..Default::default()
             },
         )
         .await
@@ -5715,4 +5723,73 @@ async fn standalone_roles_scale_a_swarm_without_a_machine() {
             .kind,
         ProblemKind::Conflict
     );
+}
+
+// `requestBoard.resultSchema` reaches the item like a workflow board
+// request's: a `done` result must satisfy it; a schema that does not
+// compile is refused when the machine is attached.
+#[tokio::test]
+async fn request_board_result_schema_gates_the_items_done_result() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let machine = |schema: serde_json::Value| -> daimyo_engine::swarm::machine::SwarmMachineSpec {
+        serde_json::from_value(
+            json!({"machine": {"initial": "planning", "states": {"planning": {
+            "enter": [{"requestBoard": {"title": "report", "assignee": "recon",
+                                        "resultSchema": schema, "bind": "report"}}],
+            "on": []}}}}),
+        )
+        .unwrap()
+    };
+    let bad = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(json!({"type": 7})))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.kind, ProblemKind::InvalidInput, "{bad:?}");
+    let schema = json!({"type": "object", "required": ["url"]});
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &machine(schema.clone()))
+        .await
+        .expect("attached");
+    let v = until_swarm(&h, &swarm.id, "report requested", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("report").is_some())
+    })
+    .await;
+    let id: daimyo_types::ids::SwarmItemId = v.machine.unwrap().data["report"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let item = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &id)
+        .await
+        .unwrap();
+    assert_eq!(item.result_schema, Some(schema));
+    let done = |version, result| PatchSwarmItemReq {
+        version,
+        status: Some(SwarmItemStatus::Done),
+        result: Some(Some(result)),
+        ..Default::default()
+    };
+    let err = h
+        .swarms()
+        .patch_item(&h.owner(), &swarm.id, &id, &done(item.version, json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::InvalidInput, "{err:?}");
+    let settled = h
+        .swarms()
+        .patch_item(
+            &h.owner(),
+            &swarm.id,
+            &id,
+            &done(item.version, json!({"url": "https://x"})),
+        )
+        .await
+        .expect("a conforming result settles");
+    assert_eq!(settled.status, SwarmItemStatus::Done);
 }

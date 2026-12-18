@@ -252,6 +252,10 @@ pub struct CreateSwarmItemRequest {
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
     pub input: Option<Value>,
+    /// JSON Schema the item's `done` result must satisfy.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub result_schema: Option<Value>,
 }
 
 /// Request body of `PATCH /v1/swarms/{id}/items/{item_id}`.
@@ -969,6 +973,7 @@ pub async fn create_item(
         wake_on_unblock: body.wake_on_unblock,
         metadata: body.metadata,
         input: body.input,
+        result_schema: body.result_schema,
     };
     match state.swarms().create_item(&principal, &id, &req).await {
         Ok(item) => (StatusCode::CREATED, Json(item_doc(&item))).into_response(),

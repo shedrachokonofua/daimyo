@@ -353,6 +353,10 @@ pub(crate) async fn apply_effect(
                                 wake_on_unblock: None,
                                 metadata: Some(json!({"machineEffect": key, "role": role})),
                                 input: Some(body["input"].clone()),
+                                result_schema: body
+                                    .get("resultSchema")
+                                    .filter(|s| !s.is_null())
+                                    .cloned(),
                             },
                         )
                         .await
