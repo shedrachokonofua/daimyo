@@ -41,6 +41,8 @@ include:
       source_tag: main
       images: "daimyo-server daimyo-sidecar daimyoctl daimyo-molecule daimyo-nix echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-strands daimyo-harness-workflow-runner"
       rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
     inputs:
@@ -803,6 +805,8 @@ build:daimyo-nix:
     KUBERNETES_CPU_REQUEST: "2"
     KUBERNETES_MEMORY_REQUEST: "2Gi"
     KUBERNETES_MEMORY_LIMIT: "6Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "8Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "12Gi"
   cache:
     policy: pull-push
 
@@ -817,6 +821,7 @@ build:daimyo-nix:
     - if: $DAIMYO_NIGHTLY == "1" && $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/
 
 verify:kernel:
+  stage: test
   extends: [.verify, .verify-change]
   variables:
     PROPTEST_CASES: "2048"
@@ -829,6 +834,7 @@ verify:kernel:
 
 # Each `*-head` run must still find the defect it pins (D1-D7).
 verify:models:
+  stage: test
   extends: [.verify, .verify-change]
   variables:
     DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
@@ -891,6 +897,8 @@ verify:pg19:
     PG19_HOST: pg19
     PG19_PORT: "5432"
     RUST_TEST_THREADS: "2"
+    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "20Gi"
   script:
     - for i in $(seq 1 60); do pg_isready -h pg19 -U postgres && break || sleep 2; done
     - eval "$(bash deploy/dev/pg19-live.sh)"
@@ -905,11 +913,16 @@ verify:kani:
   extends: [.verify, .verify-nightly]
   allow_failure: true
   timeout: 3h
+  # Kani uses its own custom rustc/CBMC backend and does not need Molecule
+  # or the mold RUSTFLAGS set by `.cargo-job`'s before_script.
+  before_script: []
   variables:
     KANI_HOME: $CI_PROJECT_DIR/.kani-home
     KUBERNETES_CPU_REQUEST: "4"
     KUBERNETES_MEMORY_REQUEST: "8Gi"
     KUBERNETES_MEMORY_LIMIT: "16Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "10Gi"
+    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "16Gi"
   cache:
     key: kani-v1
     paths:
