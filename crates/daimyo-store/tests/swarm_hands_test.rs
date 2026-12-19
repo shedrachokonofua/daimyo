@@ -347,6 +347,29 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
     let holders: BTreeSet<_> = found.iter().filter_map(|s| s.session_id.clone()).collect();
     assert_eq!(holders, BTreeSet::from([closed.clone(), stuck.clone()]));
 
+    // A failed pod goes, but not at once: a call meanwhile is refused
+    // rather than starting another pod.
+    let set_state = |state: &'static str| {
+        sqlx::query("UPDATE sandboxes SET state = $2, updated_at = now() WHERE id = $1")
+            .bind(sandbox.clone())
+            .bind(state)
+    };
+    set_state("failed").execute(&mut conn).await.unwrap();
+    assert!(
+        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        swarm_hands::to_retire(&mut conn, Utc::now() + ChronoDuration::minutes(1), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    set_state("ready").execute(&mut conn).await.unwrap();
+
     // Held slots keep the pod; past its idle time with every slot free it goes.
     assert!(
         swarm_hands::to_retire(&mut conn, now + ChronoDuration::hours(1), 10)

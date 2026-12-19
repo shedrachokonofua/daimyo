@@ -42,6 +42,8 @@ use crate::manifest::{self, EXEC_BIN, HandsLayout};
 pub const MAX_HANDS_CONTAINERS: u32 = 32;
 /// How long a slot may sit `releasing` before the sweeper resets it again.
 const RELEASE_STUCK: TimeDelta = TimeDelta::minutes(2);
+/// How long after a hands pod failed the next call may start another.
+const RELAUNCH_AFTER: TimeDelta = TimeDelta::seconds(30);
 /// How often a caller waiting for the pod looks again.
 const POD_POLL: Duration = Duration::from_millis(500);
 /// How long a file operation may run.
@@ -481,6 +483,26 @@ impl SandboxService {
                     }
                     tokio::time::sleep(POD_POLL).await;
                     continue;
+                }
+                // A pod that failed lately is not relaunched on every call:
+                // a bad image or an unschedulable pod would otherwise start
+                // one pod per call.
+                Some(row)
+                    if row.state == SandboxState::Failed
+                        && Utc::now() - row.updated_at < RELAUNCH_AFTER =>
+                {
+                    return Err(retry(
+                        ProblemKind::Unavailable,
+                        format!(
+                            "the swarm's hands pod {} failed to start{}",
+                            row.id,
+                            row.failure_message
+                                .as_deref()
+                                .map(|m| format!(": {m}"))
+                                .unwrap_or_default()
+                        ),
+                        30,
+                    ));
                 }
                 Some(row) => {
                     swarm_hands::clear_pod(&mut tx, &member.swarm, &row.id).await?;

@@ -445,7 +445,8 @@ pub async fn retry_release(
 }
 
 /// Hands pods to take down: their swarm is no longer open or has dropped
-/// its hands, the pod failed or is gone, the hands now name another class,
+/// its hands, the pod is gone or failed over 30 seconds ago (so a failing
+/// pod is not relaunched on every call), the hands now name another class,
 /// or no slot has been held for the pod's idle time. `(swarm, org, sandbox)`, across orgs.
 pub async fn to_retire(
     conn: &mut PgConnection,
@@ -457,7 +458,8 @@ pub async fn to_retire(
          WHERE w.hands_sandbox IS NOT NULL AND ( \
              w.state <> 'open' OR w.hands IS NULL \
              OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = w.hands_sandbox \
-                        AND (s.state IN ('failed', 'deleted') OR s.class <> w.hands->>'class')) \
+                        AND (s.state = 'deleted' OR s.class <> w.hands->>'class' \
+                             OR (s.state = 'failed' AND s.updated_at < $1 - interval '30 seconds'))) \
              OR ( \
                NOT EXISTS (SELECT 1 FROM swarm_hands h \
                            WHERE h.sandbox_id = w.hands_sandbox AND h.state <> 'free') \
