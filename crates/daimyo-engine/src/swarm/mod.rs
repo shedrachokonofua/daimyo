@@ -1679,6 +1679,19 @@ impl Swarms {
                 });
                 continue;
             }
+            // Session machines already receive `message` events in their durable inbox via
+            // `deliver_swarm_event` and own dispatching their own `runTurn`; enqueuing a
+            // `JobKind::SwarmMessage` delivery too would double-dispatch every message.
+            if has_active_session_machine(&mut tx, &sid).await? {
+                deliveries.push(SwarmDeliveryView {
+                    alias,
+                    session_id: Some(sid),
+                    status: "queued".to_owned(),
+                    delivery_id: None,
+                    hop: next_hop,
+                });
+                continue;
+            }
             let native_id = format!("swarm-{}-msg-{}-{}", id, event_row.seq, alias);
             let delivery_id = session_jobs::enqueue_swarm_delivery(
                 &mut tx,
@@ -2939,6 +2952,9 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &tasks::TaskRow, se
                 } else if let Ok(Some(target)) =
                     swarms::find_member_by_alias(&mut tx, &swarm_id, &reply_to).await
                     && let Ok(target_sid) = target.session_id()
+                    && !has_active_session_machine(&mut tx, &target_sid)
+                        .await
+                        .unwrap_or(false)
                 {
                     let xml = format_untrusted_swarm_message(
                         &swarm_id, &alias, ev.seq, next_hop, None, &body,
@@ -3319,6 +3335,23 @@ async fn insert_member_in_tx(
     member_view_of(&row)
 }
 
+/// Returns true when `sid` is governed by an active Session Machine.
+///
+/// Active Session Machines already receive `board` and `message` events in
+/// `machine_inbox` via `deliver_swarm_event` and own dispatching their own
+/// `runTurn`; enqueuing legacy `session_jobs` swarm deliveries in parallel
+/// causes double-dispatch on every board item and message.
+async fn has_active_session_machine(
+    conn: &mut PgConnection,
+    sid: &SessionId,
+) -> Result<bool, Problem> {
+    Ok(
+        crate::machine_host::instance_of_host(conn, "session", sid.as_str())
+            .await?
+            .is_some_and(|inst| inst.status == "active"),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_item_wake(
     conn: &mut PgConnection,
@@ -3333,6 +3366,9 @@ async fn enqueue_item_wake(
 ) -> Result<(), Problem> {
     let swarm_id = swarm.swarm_id().map_err(row_unreadable)?;
     let sid = member.session_id().map_err(row_unreadable)?;
+    if has_active_session_machine(conn, &sid).await? {
+        return Ok(());
+    }
     let alias = member
         .swarm_alias
         .as_deref()
