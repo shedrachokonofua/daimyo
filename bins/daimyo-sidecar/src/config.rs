@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use daimyo_types::contract::ports;
 use daimyo_types::crd::GitAccess;
-use daimyo_types::git_pattern::{RefPattern, RepoPattern, split_git_path};
+use daimyo_types::git_pattern::{RefPattern, RepoPattern};
 use daimyo_types::grants::{GrantCredential, GrantsFile, IssuedGrant, SecretString};
 use daimyo_types::tool_files::McpFileRule;
 use http::{HeaderMap, HeaderName};
@@ -204,19 +204,7 @@ impl PathRule {
             PathRule::Git {
                 pattern, access, ..
             } => {
-                let (repo, service) = split_git_path(path)?;
-                if !pattern.matches_repo(repo) {
-                    return None;
-                }
-                if service != "info/refs"
-                    && service != "git-upload-pack"
-                    && service != "git-receive-pack"
-                {
-                    return None;
-                }
-                if matches!(access, GitAccess::Read)
-                    && (service == "git-receive-pack" || query.is_some_and(requests_push))
-                {
+                if !daimyo_types::git_route::route_allows(pattern, *access, path, query) {
                     return None;
                 }
                 path.to_owned()
@@ -247,16 +235,6 @@ impl PathRule {
             None => target,
         })
     }
-}
-
-/// Whether a git query asks for anything but the fetch service.
-///
-/// `git http-backend` reads `service` wherever it sits in the query and
-/// percent-decodes it, so every `service` parameter is decoded and checked;
-/// only `git-upload-pack` is a read.
-fn requests_push(query: &str) -> bool {
-    url::form_urlencoded::parse(query.as_bytes())
-        .any(|(key, value)| key == "service" && value != "git-upload-pack")
 }
 
 /// `path` with empty and `.` segments dropped, or `None` when any segment is
@@ -509,66 +487,37 @@ impl SidecarConfig {
                     expected_old_sha,
                     fast_forward_only,
                 } => {
-                    // Compile and admission validate the pattern; a grants
-                    // file that still carries a bad one serves no route.
-                    let Ok(pattern) = RepoPattern::parse(repo) else {
-                        tracing::warn!(
-                            grant = %name,
-                            repo = %repo,
-                            "git grant repository pattern is invalid; not routing it"
-                        );
-                        continue;
-                    };
-                    let parsed_refs = match refs {
-                        Some(list) => {
-                            if *access != GitAccess::Write
-                                || list.is_empty()
-                                || pattern.is_wildcard()
-                            {
-                                tracing::warn!(
-                                    grant = %name,
-                                    "git grant has invalid ref scope; not routing it"
-                                );
-                                continue;
-                            }
-                            let Ok(parsed) = list
-                                .iter()
-                                .map(|raw| RefPattern::parse(raw))
-                                .collect::<Result<Vec<_>, _>>()
-                            else {
-                                tracing::warn!(
-                                    grant = %name,
-                                    "git grant ref pattern is invalid; not routing it"
-                                );
-                                continue;
-                            };
-                            Some(parsed)
+                    // Compile and admission validate the grant; a grants file
+                    // that still carries a bad one serves no route.
+                    let rule = match daimyo_types::git_route::GitGrantRule::parse(
+                        repo,
+                        *access,
+                        refs.as_deref(),
+                        expected_old_sha.as_deref(),
+                        *fast_forward_only,
+                    ) {
+                        Ok(rule) => rule,
+                        Err(reason) => {
+                            tracing::warn!(
+                                grant = %name,
+                                repo = %repo,
+                                %reason,
+                                "git grant is invalid; not routing it"
+                            );
+                            continue;
                         }
-                        None => None,
                     };
-                    if let Some(sha) = expected_old_sha
-                        && (daimyo_types::git_pattern::validate_expected_old_sha(sha).is_err()
-                            || !parsed_refs
-                                .as_ref()
-                                .is_some_and(|r| r.len() == 1 && r[0].is_literal()))
-                    {
-                        tracing::warn!(
-                            grant = %name,
-                            "git grant has invalid expectedOldSha; not routing it"
-                        );
-                        continue;
-                    }
                     route(
                         ports::GIT,
                         name,
                         upstream,
                         Credential::basic("oauth2", token),
                         PathRule::Git {
-                            pattern,
-                            access: *access,
-                            refs: parsed_refs,
-                            expected_old_sha: expected_old_sha.clone(),
-                            fast_forward_only: *fast_forward_only,
+                            pattern: rule.pattern,
+                            access: rule.access,
+                            refs: rule.refs,
+                            expected_old_sha: rule.expected_old_sha,
+                            fast_forward_only: rule.fast_forward_only,
                         },
                         None,
                     )?
