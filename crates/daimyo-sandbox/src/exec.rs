@@ -82,12 +82,16 @@ impl Site {
 
 /// Runs `req` in the sandbox and returns the stream of its output events (S3).
 ///
-/// `stdin` is forwarded only when the caller supplied one; the command is
-/// killed once `timeout` elapses, which the caller has already clamped to the
-/// sandbox's remaining TTL.
+/// `hidden_env` (server-minted credentials such as the git proxy token,
+/// §10.3) never reaches the exec's argv, which `/proc/<pid>/cmdline` and the
+/// Kubernetes API audit log both record: the guest shell reads each value
+/// from the first lines of stdin ([`ExecCommand`]) before the caller's own
+/// stdin, if any, follows. The command is killed once `timeout` elapses,
+/// which the caller has already clamped to the sandbox's remaining TTL.
 pub async fn exec(
     target: Target<'_>,
     req: &ExecRequest,
+    hidden_env: &[(String, String)],
     stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
     timeout: std::time::Duration,
 ) -> Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>> {
@@ -96,11 +100,70 @@ pub async fn exec(
             detail: "command is empty".to_owned(),
         });
     }
+    let ExecCommand {
+        argv,
+        stdin_prelude,
+    } = exec_command(req, hidden_env)?;
+    let stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>> =
+        match (stdin_prelude, stdin) {
+            (None, stdin) => stdin,
+            (Some(prelude), None) => Some(Box::pin(futures::stream::iter([Ok(prelude)]))),
+            (Some(prelude), Some(rest)) => {
+                use futures::StreamExt;
+                Some(Box::pin(futures::stream::iter([Ok(prelude)]).chain(rest)))
+            }
+        };
     let site = target.site("exec");
-    let attached = target
-        .attach(&site, build_command(req), stdin.is_some())
-        .await?;
+    let attached = target.attach(&site, argv, stdin.is_some()).await?;
     Ok(Box::pin(drive(site, attached, stdin, timeout)))
+}
+
+/// What an exec sends the pod: the argv `pods/exec` carries (and the API
+/// server audits) and the bytes written to the command's stdin ahead of the
+/// caller's own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecCommand {
+    /// The `sh -c` command vector; never holds a hidden value.
+    pub argv: Vec<String>,
+    /// One line per hidden variable, in order, when there are any.
+    pub stdin_prelude: Option<Bytes>,
+}
+
+/// Builds the command for `req`, carrying `hidden_env` on stdin instead of
+/// argv: the guest script runs `IFS= read -r NAME && export NAME` for each
+/// hidden variable after the caller's `export`, so a hidden variable wins
+/// over a caller's of the same name. `read` consumes exactly one line of a
+/// pipe, leaving the rest of stdin to the command.
+///
+/// A hidden name must be a shell identifier and a value must not hold a
+/// newline; either is refused as `Invalid`.
+pub fn exec_command(req: &ExecRequest, hidden_env: &[(String, String)]) -> Result<ExecCommand> {
+    let mut prelude = Vec::new();
+    let mut names = Vec::with_capacity(hidden_env.len());
+    for (name, value) in hidden_env {
+        let identifier = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !identifier {
+            return Err(SandboxError::Invalid {
+                detail: format!("hidden exec variable {name:?} is not a shell identifier"),
+            });
+        }
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(SandboxError::Invalid {
+                detail: format!("hidden exec variable {name} holds a line break"),
+            });
+        }
+        prelude.extend_from_slice(value.as_bytes());
+        prelude.push(b'\n');
+        names.push(name.as_str());
+    }
+    Ok(ExecCommand {
+        argv: build_command(req, &names),
+        stdin_prelude: (!names.is_empty()).then(|| Bytes::from(prelude)),
+    })
 }
 
 /// Copies one file out of the sandbox (S4).
@@ -189,9 +252,10 @@ pub async fn put_archive(
 
 /// The command as the guest runs it: put a Nix sandbox's `nix` on the image's
 /// own `PATH` (a no-op elsewhere: [`NIX_BIN_ENV`] is unset), `cd` into the
-/// requested directory, export the requested environment, then `exec` the
-/// caller's argv so the exit code is the command's own.
-fn build_command(req: &ExecRequest) -> Vec<String> {
+/// requested directory, export the requested environment, read and export
+/// each of `hidden` from a stdin line, then `exec` the caller's argv so the
+/// exit code is the command's own.
+fn build_command(req: &ExecRequest, hidden: &[&str]) -> Vec<String> {
     let mut script = format!("PATH=\"$PATH${{{NIX_BIN_ENV}:+:${NIX_BIN_ENV}}}\" && ");
     if let Some(cwd) = &req.cwd {
         script.push_str("cd -- ");
@@ -204,6 +268,14 @@ fn build_command(req: &ExecRequest) -> Vec<String> {
             script.push(' ');
             script.push_str(&shell_quote(&format!("{name}={value}")));
         }
+        script.push_str(" && ");
+    }
+    for name in hidden {
+        // `name` is a checked identifier: nothing here needs quoting.
+        script.push_str("IFS= read -r ");
+        script.push_str(name);
+        script.push_str(" && export ");
+        script.push_str(name);
         script.push_str(" && ");
     }
     script.push_str("exec");
@@ -724,11 +796,10 @@ mod tests {
 
     #[test]
     fn the_command_is_quoted_and_scoped_to_the_workspace() {
-        let command = build_command(&request(
-            vec!["echo", "a b"],
-            Some("dir"),
-            vec![("A", "x y")],
-        ));
+        let command = build_command(
+            &request(vec!["echo", "a b"], Some("dir"), vec![("A", "x y")]),
+            &[],
+        );
         assert_eq!(
             command,
             vec![
@@ -742,7 +813,7 @@ mod tests {
 
     #[test]
     fn a_quote_in_an_argument_cannot_break_out() {
-        let command = build_command(&request(vec!["echo", "a'b"], None, vec![]));
+        let command = build_command(&request(vec!["echo", "a'b"], None, vec![]), &[]);
         assert!(
             command[2].ends_with(" && exec 'echo' 'a'\\''b'"),
             "{}",
@@ -754,7 +825,7 @@ mod tests {
     /// prefix expands to the unchanged `PATH`.
     #[test]
     fn execs_append_the_nix_bin_directory_only_when_the_pod_names_one() {
-        let script = &build_command(&request(vec!["nix", "--version"], None, vec![]))[2];
+        let script = &build_command(&request(vec!["nix", "--version"], None, vec![]), &[])[2];
         let run = |nix_bin: Option<&str>| {
             let mut sh = std::process::Command::new("sh");
             sh.env_clear().env("PATH", "/usr/bin:/bin");
@@ -770,6 +841,98 @@ mod tests {
             run(Some("/opt/daimyo/nix/bin")),
             "/usr/bin:/bin:/opt/daimyo/nix/bin"
         );
+    }
+
+    /// The git proxy's bearer token (§10.3) must stay out of the argv that
+    /// `/proc/<pid>/cmdline` shows and the API server's audit log records.
+    #[test]
+    fn hidden_values_never_reach_the_command_vector() {
+        let token = "eyJhbGciOiJFUzI1NiJ9.c2VjcmV0.c2ln";
+        let header = format!("Authorization: Bearer {token}");
+        let hidden = vec![
+            (
+                "GIT_CONFIG_KEY_0".to_owned(),
+                "http.https://daimyo.example/v1/git/.extraHeader".to_owned(),
+            ),
+            ("GIT_CONFIG_VALUE_0".to_owned(), header.clone()),
+            ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+        ];
+        let req = request(vec!["git", "fetch"], Some("repo"), vec![("A", "b")]);
+        let built = exec_command(&req, &hidden).expect("valid hidden env");
+        for arg in &built.argv {
+            assert!(!arg.contains(token), "token in argv: {arg}");
+        }
+        assert!(
+            built.argv[2]
+                .contains("IFS= read -r GIT_CONFIG_VALUE_0 && export GIT_CONFIG_VALUE_0 && ")
+        );
+        let prelude = built.stdin_prelude.expect("a prelude");
+        assert_eq!(
+            prelude,
+            Bytes::from(format!(
+                "http.https://daimyo.example/v1/git/.extraHeader\n{header}\n1\n"
+            ))
+        );
+        let plain = exec_command(&req, &[]).expect("no hidden env");
+        assert_eq!(plain.stdin_prelude, None);
+        assert_eq!(plain.argv, build_command(&req, &[]));
+    }
+
+    /// Run by a real `sh`: the hidden variables are exported (over a
+    /// caller's of the same name) and the command still reads the caller's
+    /// stdin, byte for byte, after the prelude.
+    #[test]
+    fn hidden_values_reach_the_command_and_leave_its_stdin_intact() {
+        use std::io::Write;
+        let hidden = vec![
+            ("SECRET".to_owned(), " spaced \\ value ".to_owned()),
+            ("A".to_owned(), "hidden".to_owned()),
+        ];
+        let req = request(
+            vec!["sh", "-c", "printf '[%s][%s]' \"$SECRET\" \"$A\"; cat"],
+            None,
+            vec![("A", "caller")],
+        );
+        let built = exec_command(&req, &hidden).expect("valid hidden env");
+        let mut child = std::process::Command::new(&built.argv[0])
+            .args(&built.argv[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("sh runs");
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(&built.stdin_prelude.expect("a prelude"))
+            .expect("prelude written");
+        stdin.write_all(b"caller\nstdin").expect("stdin written");
+        drop(stdin);
+        let out = child.wait_with_output().expect("sh exits");
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("utf-8"),
+            "[ spaced \\ value ][hidden]caller\nstdin"
+        );
+    }
+
+    #[test]
+    fn hidden_values_with_line_breaks_or_odd_names_are_refused() {
+        let req = request(vec!["true"], None, vec![]);
+        for hidden in [
+            vec![("A".to_owned(), "two\nlines".to_owned())],
+            vec![("NOT-AN-IDENT".to_owned(), "x".to_owned())],
+            vec![("1A".to_owned(), "x".to_owned())],
+            vec![("A;rm".to_owned(), "x".to_owned())],
+        ] {
+            assert!(
+                matches!(
+                    exec_command(&req, &hidden),
+                    Err(SandboxError::Invalid { .. })
+                ),
+                "{hidden:?}"
+            );
+        }
     }
 
     #[test]

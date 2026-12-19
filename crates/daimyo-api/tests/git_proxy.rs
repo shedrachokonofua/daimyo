@@ -24,7 +24,7 @@ use daimyo_api::git_proxy::{
 use daimyo_identity::{
     Authenticator, GitFenceClaim, LocalSigner, Signer, TaskTokenIssuer, TaskTokenVerifier,
 };
-use daimyo_sandbox::{ExecEnv, ExecEnvContext, ExecFence};
+use daimyo_sandbox::{ExecEnv, ExecEnvContext, ExecFence, ExecRequest, exec_command};
 use daimyo_types::crd::GitAccess;
 use daimyo_types::grants::{IssuedGrant, SecretString};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
@@ -574,6 +574,82 @@ async fn clone_fetch_and_push_through_the_proxy_with_only_an_exec_token() {
     // Without the exec's environment, the same clone has no access at all.
     let stderr = git_fails(&app, &[], &["fetch", "origin"]).await;
     assert_unauthenticated(&stderr);
+}
+
+/// The exec token must never ride in the `pods/exec` command vector, which
+/// `/proc/<pid>/cmdline` shows every process in the sandbox and the API
+/// server's audit log records: the guest shell reads it from stdin. Run the
+/// exact command a sandbox exec sends through a real `sh`, feeding the stdin
+/// prelude, and clone through the proxy with it.
+#[tokio::test]
+async fn the_exec_token_travels_on_stdin_never_in_the_exec_command() {
+    use tokio::io::AsyncWriteExt;
+    let h = Harness::start("argv").await;
+    let bare = h.backend.repo("so/app");
+    seed(&bare, &h.scratch.0);
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![git_grant(&h.upstream, "so/*", GitAccess::Read, None, None)],
+    );
+    let env = h.exec_env(&principal, None).await.unwrap();
+    let token = env[1]
+        .1
+        .strip_prefix("Authorization: Bearer ")
+        .unwrap()
+        .to_owned();
+    let remote = h.remote("so/app");
+    let req = ExecRequest {
+        command: vec![
+            "git".to_owned(),
+            "clone".to_owned(),
+            remote.clone(),
+            "app".to_owned(),
+        ],
+        cwd: None,
+        env: vec![("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())],
+        timeout_seconds: None,
+        git_fence: None,
+    };
+    let built = exec_command(&req, &env).unwrap();
+    for arg in &built.argv {
+        assert!(!arg.contains(&token), "the exec token is in argv: {arg}");
+        assert!(!arg.contains("Bearer"), "a bearer header is in argv: {arg}");
+    }
+    let prelude = built.stdin_prelude.expect("the token rides on stdin");
+    assert!(String::from_utf8_lossy(&prelude).contains(&token));
+
+    let work = h.dir("work");
+    let home = work.join(".home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = TokioCommand::new(&built.argv[0])
+        .args(&built.argv[1..])
+        .current_dir(&work)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&prelude).await.unwrap();
+    drop(stdin);
+    let output = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("git finished in time")
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "clone through the exec command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("app/README")).unwrap(),
+        "hello\n"
+    );
 }
 
 #[tokio::test]

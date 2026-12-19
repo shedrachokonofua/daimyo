@@ -238,7 +238,10 @@ pub struct ExecEnvContext<'a> {
 /// is authorized, such as the exec-scoped git proxy credential (§10.3).
 ///
 /// The variables reach only the one command; nothing is written to the
-/// sandbox. An error refuses the exec before anything runs.
+/// sandbox. They travel on the exec's stdin, never its argv
+/// ([`crate::exec_command`]), so a credential shows up in neither
+/// `/proc/<pid>/cmdline` nor the Kubernetes API audit log. Values must be
+/// single lines. An error refuses the exec before anything runs.
 #[async_trait]
 pub trait ExecEnv: Send + Sync {
     /// The variables to set, in order; later ones win over earlier ones and
@@ -903,9 +906,10 @@ impl SandboxService {
             message: None,
         })?;
         req.timeout_seconds = Some(timeout.as_secs());
+        let mut hidden_env = Vec::new();
         if let Some(hook) = &self.exec_env {
             let exec_id = ulid::Ulid::generate().to_string();
-            let extra = hook
+            hidden_env = hook
                 .env(ExecEnvContext {
                     principal,
                     sandbox: &row.id,
@@ -915,10 +919,10 @@ impl SandboxService {
                     env: &req.env,
                 })
                 .await?;
-            req.env.extend(extra);
         }
         let pods = self.pods(principal.org());
-        let result = crate::exec::exec(target(&pods, &row), &req, stdin, timeout).await;
+        let result =
+            crate::exec::exec(target(&pods, &row), &req, &hidden_env, stdin, timeout).await;
         self.on_pod(&row, result).await
     }
 

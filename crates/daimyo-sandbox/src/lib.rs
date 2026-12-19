@@ -26,7 +26,7 @@ pub use backend::{
     resolve_warm_pool, sandbox_claim_manifest,
 };
 pub use error::{Result, SandboxError};
-pub use exec::{BoxStream, EntryKind as PodEntryKind, ListingEntry};
+pub use exec::{BoxStream, EntryKind as PodEntryKind, ExecCommand, ListingEntry, exec_command};
 pub use manifest::{
     LABEL_SANDBOX_CLASS, PodRequest, WARMPOOL_SENTINEL, pod_name, sandbox_labels, sandbox_pod,
 };

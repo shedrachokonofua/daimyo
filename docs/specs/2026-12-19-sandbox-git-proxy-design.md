@@ -87,10 +87,15 @@ future with no clock-skew leeway, then that `sub` names a task or session
 of the org. Its audience keeps it from being an API bearer, and its
 `purpose` keeps the token endpoint (§7.6) from exchanging it.
 
-The variables travel in the exec's `sh -c` argument like every exec
-environment variable (§10.1), so the token is visible to the Kubernetes
-`pods/exec` request and, until `exec` replaces it, to the guest's process
-list. It names one exec and expires with it.
+Unlike a caller's own exec environment (§10.1), these variables never
+travel in the exec's `sh -c` argument, which the Kubernetes API audit log
+records with the `pods/exec` request and `/proc/<pid>/cmdline` shows every
+process in the sandbox. The server writes one line per variable to the
+exec's stdin ahead of the caller's own stdin, and the guest script runs
+`IFS= read -r <NAME> && export <NAME>` for each before `exec`ing the command
+(`daimyo_sandbox::exec_command`); `read` takes exactly one line of the pipe,
+so the command still sees the caller's stdin intact. The token lives only in
+the command's environment, names one exec and expires with it.
 
 ### 2.3 Principal → grants
 
