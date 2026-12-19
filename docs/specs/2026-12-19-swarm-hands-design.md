@@ -1,0 +1,196 @@
+---
+created: 2026-12-19
+status: implemented (vfs materialization pending)
+roadmap: "#17"
+---
+
+# Swarm hands
+
+Molecule agents run as wasm. A swarm member that builds software needs a
+native shell and native file tools: a compiler, a test runner, `git`. Swarm
+hands give each member of chosen roles its own Linux container. The containers
+belong to one pod per swarm, and that pod runs in a shared Kata VM.
+
+The brain (the molecule agent loop) stays where it runs. Only the stock
+`bash`, `read_file`, `write_file`, `edit_file`, `glob` and `grep` tools
+move to the hands, through molecule's `RemoteWorkspace` hook.
+
+Each layer knows only its own concerns:
+
+- Molecule knows a remote workspace, not Kata.
+- Daimyo knows a sandbox class, its pod and its containers, not Cargo.
+- Cicada declares the class and the roles, not cgroups.
+
+Nothing infers a toolchain from pin files. A class declares what its image
+offers; the only environment switch is `nix develop`. A command runs inside
+`nix develop` when the class enables Nix and the command's directory (or a
+parent within the work directory) has a `flake.nix`.
+
+## Declaring it
+
+### The SandboxClass
+
+A SandboxClass with `swarm` set is swarm-shared. A plain
+`POST /v1/sandboxes` refuses it.
+
+```yaml
+apiVersion: daimyo.shdr.ch/v1
+kind: SandboxClass
+metadata: {name: cicada-builder, namespace: org-seven30}
+spec:
+  image: registry.example/cicada/builder@sha256:…
+  resources:              # the pod's budget, shared by its containers
+    cpu: "4"
+    memory: 8Gi
+    workspace: 20Gi       # each container's own work volume
+    requests: {cpu: "2", memory: 4Gi}
+  defaultTtl: 4h
+  maxTtl: 24h             # the pod's lifetime cap; the swarm's expiry also caps it
+  nix: true               # optional: shared /nix store and `nix develop`
+  runtimeClassName: kata-swarm
+  swarm:
+    description: Debian trixie, rust 1.99, node 22   # shown to the agents
+    commands: [cargo, rustc, node, rg, git]
+    caches:                                          # shared by all members
+      - {name: cargo, path: /cache/cargo, size: 20Gi}
+    idleTtl: 15m          # pod goes after this long with no member bound
+```
+
+Any class may now set `runtimeClassName`; without it the class uses the
+server's runtime class. Cache names are DNS labels. Cache paths are absolute
+and must lie outside `/workspace`, `/nix` and `/opt/daimyo`.
+
+### The swarm
+
+Declare hands at create time or later. Either way the caller needs
+`swarm::manage` on the swarm and `sandbox::create` on the class.
+
+```json
+POST /v1/orgs/{org}/projects/{project}/swarms
+{ "roles": {"builder": {"agent": "molecule", "operation": "chat", "max": 4}},
+  "hands": {"class": "cicada-builder", "roles": ["builder"]} }
+
+PUT    /v1/swarms/{id}/hands   {"class": "cicada-builder", "roles": ["builder"]}
+GET    /v1/swarms/{id}/hands   → {swarm, hands, sandbox?, slots?: [{slot, state, alias}]}
+DELETE /v1/swarms/{id}/hands
+```
+
+A member gets hands when its alias is one of the roles, or `<role>-<n>`.
+The declarer's principal is stored with the declaration and owns the pod.
+At pod creation the server checks again that this principal may still
+create sandboxes of the class.
+
+## The pod
+
+The pod is created lazily, on the first call of a member with hands. It is
+an ordinary `sandboxes` row labelled `{swarm, hands: true}`, and it counts
+once against the org's sandbox quota.
+
+- **Container count.** Sum, over the hands roles, of each role pool's
+  `max`. A pool with no `max` counts its `min`, and every role counts at
+  least 1. A role with no pool counts 1. Swarm pools and the swarm machine's
+  pools both count. One pod holds at most 32 containers.
+- **Pod spec.** The class's `runtimeClassName`, with the class resources as
+  pod-level `spec.resources`. `restartPolicy: Always`, PSA restricted
+  (uid 10001), no service links.
+- **Init containers.** `install-exec` copies the static `daimyo-exec`
+  binary from `[sandbox] execImage` (default: the sidecar image) into
+  `/opt/daimyo/bin`. With Nix, `install-nix` also runs. Neither states any
+  resources.
+- **`hand-<n>` containers.** Each runs the class image with
+  `daimyo-exec init` as PID 1, a reaping init. It states no resources and
+  has its own `emptyDir` at `/workspace`, with `HOME=/workspace/home`.
+  Every cache mounts read-write at its path, and the shared `/nix` mounts
+  when the class has Nix.
+- **Expiry.** `min(swarm expiry, now + maxTtl)`.
+
+The sandbox reaper's sweep (every 15 s) deletes the pod in any of these cases:
+
+- the swarm is no longer open;
+- the swarm drops its hands;
+- the hands now name another class;
+- the pod failed or is gone;
+- no slot has been held for `idleTtl`.
+
+The next call creates a fresh pod.
+
+## Binding
+
+Each container is a `swarm_hands` slot:
+`free → bound → releasing → free`.
+
+- **Bind.** A member's first call binds the lowest free slot
+  (`FOR UPDATE SKIP LOCKED`), and later calls reuse that slot. Two binds of
+  one session serialize on an advisory lock, and a unique index backs that up.
+- **Generation.** Every bind and every release start bumps the slot's
+  `generation`. A stale release cannot start or finish (fencing).
+- **All slots held.** The call answers 409 with the count and
+  `retry_after: 30`. The member's container is never shared.
+- **Release.** Once the member session is closed (or gone, or moved to
+  another swarm), the sweeper fences the slot `releasing`. It then runs
+  `daimyo-exec reset` in the container, which kills every process but init
+  and empties `/workspace`, `/tmp` and `/var/tmp`. Then it frees the slot.
+  A reset that stalls for 2 minutes is retried under a new generation.
+
+## Calls
+
+Two routes, both for the swarm's own member sessions only (workload token
+with a matching swarm identity):
+
+- **`GET /v1/swarms/{id}/hands/me`** returns `{enabled, description, commands}`.
+  The description is built from the class's declarations only.
+- **`POST /v1/swarms/{id}/hands/calls`** takes one call:
+  - `{op: "exec", command, cwd, env, stdin, timeoutMs, maxOutputBytes, readOnly}`
+  - `{op: "read", path, maxBytes}`
+  - `{op: "write", path, content, expect?}`
+  - `{op: "glob", pattern}`
+  - `{op: "grep", pattern, path, maxMatches}`
+
+  The reply is tagged by `result`:
+  - `exec` (`exitCode`, `stdout`, `stderr`, `truncated`, `timedOut`)
+  - `content`
+  - `written`
+  - `paths`
+  - `matches`
+  - `notFound`, `tooLarge`, `conflict`, `failed`
+
+  Byte fields are base64. A pod that is starting answers 503 with
+  `retry_after`, and a member whose container is being reset gets 409 with
+  `retry_after: 2`.
+
+Each call is a `pods/exec` of `daimyo-exec` in the member's container:
+
+- `exec` runs `daimyo-exec shell --work /workspace/work --rw …`, with
+  `--read-only`, `--nix-develop` and `--timeout-ms` as needed, and the
+  script after `--`. `daimyo-exec` then:
+  - sets `no_new_privs`;
+  - applies Landlock: read everywhere; write only to the work directory
+    (unless read-only), `HOME`, `/tmp`, `/var/tmp`, `/dev`, the caches and
+    `/nix`;
+  - scopes abstract unix sockets, because the containers share the pod's
+    network namespace;
+  - runs `bash -c` in its own process group, killed on timeout.
+- File operations run `daimyo-exec op` under the same policy. Paths
+  resolve within the work directory after symlinks. A write with `expect`
+  is an in-place compare-and-write under `flock`.
+- **Git.** The server's `ExecEnv` hook mints the §10.3 git proxy token for
+  the member's own workload principal, so pushes and fetches are scoped to
+  the member's grants. The token travels on stdin, never in argv.
+
+## Molecule
+
+`daimyo-molecule` checks `hands/me` at the start of every run of a swarm
+member. When it is enabled, the run sets `HostConfig::remote_workspace` to
+an adapter over `hands/calls`, which carries the run's own Daimyo API grant.
+The adapter retries for up to 5 minutes while the pod starts or the
+member's container resets. It fails clearly when every slot is held.
+Other runs keep the local `/work`.
+
+## Not yet
+
+- **vfs.** The member's mount is not yet materialized into its work
+  directory at bind, nor synced at sync points. This waits for
+  `daimyo-vfs` on main. Until then a member's container starts empty and
+  the agent clones what it needs through the git proxy.
+- **Shared `/nix`.** The store is writable by every member, so one member
+  can affect another member's store paths.
