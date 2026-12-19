@@ -158,7 +158,8 @@ pub async fn end_turn(c: &mut PgConnection, task: &str, reason: &str) -> Result<
         .bind(task).execute(&mut *c).await?;
     let ids=sqlx::query_scalar::<_,String>("SELECT b.id FROM board_items b JOIN sessions s ON s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee JOIN tasks t ON t.session_id=s.id
  WHERE t.id=$1 AND b.status IN ('open','in_progress') AND (b.status='in_progress' OR EXISTS(SELECT FROM session_job_deliveries d JOIN session_jobs j ON j.id=d.job_id WHERE d.claimed_by=t.id AND j.result->>'itemId'=b.id))
- AND NOT EXISTS(SELECT FROM approvals a WHERE (a.session_id=s.id OR a.task_id=t.id) AND a.state='open') FOR UPDATE OF b")
+ AND NOT EXISTS(SELECT FROM approvals a WHERE (a.session_id=s.id OR a.task_id=t.id) AND a.state='open')
+ AND NOT EXISTS(SELECT FROM machine_instances mi WHERE mi.host_kind='session' AND mi.host_id=s.id AND mi.status='active') FOR UPDATE OF b")
  .bind(task).fetch_all(&mut *c).await?;
     settle(c, ids, reason).await
 }
