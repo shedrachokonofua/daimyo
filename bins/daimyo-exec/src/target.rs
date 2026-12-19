@@ -1,4 +1,4 @@
-//! The server's materialization target in a hands container (roadmap #42):
+//! The server's materialization target in a member container (roadmap #42):
 //! scan, put, remove and pull files under one directory of the work root,
 //! with the semantics of `daimyo_vfs::LocalDir` (links are content and are
 //! never followed; a file or link in the way of a parent is replaced).

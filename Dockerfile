@@ -107,7 +107,7 @@ FROM scratch AS native-binaries
 COPY --from=native-compiler /out/ /src/target/release/
 
 # Direct docker builds still compile just the requested binary.
-# The sidecar image also carries the static daimyo-exec that swarm hands
+# The sidecar image also carries the static daimyo-exec that swarm sandbox
 # pods install into their containers (any class image, any libc).
 FROM native-sources AS builder-sidecar
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

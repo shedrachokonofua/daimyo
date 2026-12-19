@@ -273,19 +273,22 @@ fn authenticated_routes(
             axum::routing::put(swarms::put_swarm_roles),
         )
         .route(
-            "/v1/swarms/{id}/hands",
-            get(swarms::get_swarm_hands)
-                .put(swarms::put_swarm_hands)
-                .delete(swarms::delete_swarm_hands),
-        )
-        .route("/v1/swarms/{id}/hands/me", get(swarms::get_swarm_hands_me))
-        .route(
-            "/v1/swarms/{id}/hands/calls",
-            post(swarms::post_swarm_hands_call),
+            "/v1/swarms/{id}/sandbox",
+            get(swarms::get_swarm_sandbox_declaration)
+                .put(swarms::put_swarm_sandbox_declaration)
+                .delete(swarms::delete_swarm_sandbox_declaration),
         )
         .route(
-            "/v1/swarms/{id}/hands/sync",
-            post(swarms::post_swarm_hands_sync),
+            "/v1/swarms/{id}/sandbox/me",
+            get(swarms::get_swarm_sandbox_me),
+        )
+        .route(
+            "/v1/swarms/{id}/sandbox/calls",
+            post(swarms::post_swarm_sandbox_call),
+        )
+        .route(
+            "/v1/swarms/{id}/sandbox/sync",
+            post(swarms::post_swarm_sandbox_sync),
         )
         .route(
             "/v1/swarms/{id}/memory-upkeep/{store}",

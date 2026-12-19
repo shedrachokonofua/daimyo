@@ -1,7 +1,7 @@
-//! `daimyo-exec`: the per-exec wrapper of swarm hands containers.
+//! `daimyo-exec`: the per-exec wrapper of member containers.
 //!
-//! A swarm's hands pod runs one container per member with hands (see
-//! `daimyo-sandbox`'s hands module). An init container copies this static
+//! A swarm sandbox pod runs one container per member of its roles (see
+//! `daimyo-sandbox`'s swarm_sandbox module). An init container copies this static
 //! binary into a read-only shared volume, so it works in any class image.
 //! Every member command and file primitive runs through it:
 //!
@@ -50,7 +50,7 @@ pub const TIMEOUT_MARKER: &str = "daimyo-exec: timed out";
 /// The line prefix `shell` writes to stderr before [`EXIT_SIGNALED`].
 pub const SIGNAL_MARKER: &str = "daimyo-exec: killed by signal";
 
-/// The work root of a hands container: the member's tree.
+/// The work root of a member container: the member's tree.
 pub const WORK_DIR: &str = "/workspace/work";
 /// `HOME` of every member command.
 pub const HOME_DIR: &str = "/workspace/home";

@@ -1,9 +1,9 @@
-//! Swarm hands (roadmap #17): the declaration on the swarm, its one pod,
+//! Swarm sandbox (roadmap #17): the declaration on the swarm, its one pod,
 //! and the durable, fenced bindings of member sessions to the pod's slots.
 //!
 //! A slot moves `free → bound → releasing → free`. Every bind and every
 //! release start bumps `generation`, so a caller that checked a binding at
-//! one generation can tell (and is refused) when the slot changed hands.
+//! one generation can tell (and is refused) when the slot changed holders.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -33,13 +33,13 @@ impl SlotState {
     }
 }
 
-/// One container of a swarm's hands pod.
+/// One container of a swarm's sandbox pod.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Slot {
     /// The pod's sandbox.
     pub sandbox_id: String,
-    /// The slot number (container `hand-<slot>`).
+    /// The slot number (container `slot-<slot>`).
     pub slot: i32,
     /// The swarm.
     pub swarm_id: String,
@@ -81,9 +81,9 @@ fn slot(row: sqlx::postgres::PgRow) -> Result<Slot> {
     })
 }
 
-/// A swarm's hands as its row holds them.
+/// A swarm's sandbox as its row holds them.
 #[derive(Clone, Debug, PartialEq)]
-pub struct HandsHead {
+pub struct SandboxHead {
     /// The swarm.
     pub swarm_id: String,
     /// The owning org.
@@ -93,7 +93,7 @@ pub struct HandsHead {
     /// When the swarm expires.
     pub expires_at: DateTime<Utc>,
     /// The declaration (`{class, roles}`), if any.
-    pub hands: Option<Value>,
+    pub sandbox: Option<Value>,
     /// The principal that declared it, which owns the pod.
     pub principal: Option<Value>,
     /// The current pod's sandbox, if any.
@@ -104,28 +104,28 @@ pub struct HandsHead {
     pub roles: Value,
 }
 
-fn head(row: sqlx::postgres::PgRow) -> Result<HandsHead> {
-    Ok(HandsHead {
+fn head(row: sqlx::postgres::PgRow) -> Result<SandboxHead> {
+    Ok(SandboxHead {
         swarm_id: row.try_get("id")?,
         org_id: row.try_get("org_id")?,
         swarm_state: row.try_get("state")?,
         expires_at: row.try_get("expires_at")?,
-        hands: row.try_get("hands")?,
-        principal: row.try_get("hands_principal")?,
-        sandbox_id: row.try_get("hands_sandbox")?,
-        idle_s: row.try_get("hands_idle_s")?,
+        sandbox: row.try_get("sandbox")?,
+        principal: row.try_get("sandbox_principal")?,
+        sandbox_id: row.try_get("sandbox_pod")?,
+        idle_s: row.try_get("sandbox_idle_s")?,
         roles: row.try_get("roles")?,
     })
 }
 
 macro_rules! head_columns {
     () => {
-        "id, org_id, state, expires_at, hands, hands_principal, hands_sandbox, hands_idle_s, roles"
+        "id, org_id, state, expires_at, sandbox, sandbox_principal, sandbox_pod, sandbox_idle_s, roles"
     };
 }
 
-/// The swarm's hands head.
-pub async fn get(conn: &mut PgConnection, swarm: &str) -> Result<Option<HandsHead>> {
+/// The swarm's sandbox head.
+pub async fn get(conn: &mut PgConnection, swarm: &str) -> Result<Option<SandboxHead>> {
     sqlx::query(concat!(
         "SELECT ",
         head_columns!(),
@@ -138,9 +138,9 @@ pub async fn get(conn: &mut PgConnection, swarm: &str) -> Result<Option<HandsHea
     .transpose()
 }
 
-/// The swarm's hands head, locking the swarm row (`FOR UPDATE`): pod
+/// The swarm's sandbox head, locking the swarm row (`FOR UPDATE`): pod
 /// creation is serialized on it.
-pub async fn lock(conn: &mut PgConnection, swarm: &str) -> Result<Option<HandsHead>> {
+pub async fn lock(conn: &mut PgConnection, swarm: &str) -> Result<Option<SandboxHead>> {
     sqlx::query(concat!(
         "SELECT ",
         head_columns!(),
@@ -157,14 +157,14 @@ pub async fn lock(conn: &mut PgConnection, swarm: &str) -> Result<Option<HandsHe
 pub async fn declare(
     conn: &mut PgConnection,
     swarm: &str,
-    hands: Option<&Value>,
+    sandbox: Option<&Value>,
     principal: Option<&Value>,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE swarms SET hands = $2, hands_principal = $3, updated_at = now() WHERE id = $1",
+        "UPDATE swarms SET sandbox = $2, sandbox_principal = $3, updated_at = now() WHERE id = $1",
     )
     .bind(swarm)
-    .bind(hands)
+    .bind(sandbox)
     .bind(principal)
     .execute(conn)
     .await?;
@@ -172,7 +172,7 @@ pub async fn declare(
 }
 
 /// Machine role pools of a swarm (`roles` of its active swarm machines),
-/// beside the swarm's own in [`HandsHead::roles`].
+/// beside the swarm's own in [`SandboxHead::roles`].
 pub async fn machine_roles(conn: &mut PgConnection, swarm: &str) -> Result<Vec<Value>> {
     Ok(sqlx::query_scalar(
         "SELECT roles FROM machine_instances \
@@ -193,12 +193,12 @@ pub async fn set_pod(
     containers: i32,
     idle_s: i32,
 ) -> Result<()> {
-    sqlx::query("DELETE FROM swarm_hands WHERE swarm_id = $1")
+    sqlx::query("DELETE FROM swarm_sandbox_slots WHERE swarm_id = $1")
         .bind(swarm)
         .execute(&mut *conn)
         .await?;
     sqlx::query(
-        "UPDATE swarms SET hands_sandbox = $2, hands_idle_s = $3, updated_at = now() WHERE id = $1",
+        "UPDATE swarms SET sandbox_pod = $2, sandbox_idle_s = $3, updated_at = now() WHERE id = $1",
     )
     .bind(swarm)
     .bind(sandbox)
@@ -206,7 +206,7 @@ pub async fn set_pod(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
-        "INSERT INTO swarm_hands (sandbox_id, slot, swarm_id, org_id) \
+        "INSERT INTO swarm_sandbox_slots (sandbox_id, slot, swarm_id, org_id) \
          SELECT $1, s, $2, $3 FROM generate_series(0, $4 - 1) AS s",
     )
     .bind(sandbox)
@@ -220,14 +220,14 @@ pub async fn set_pod(
 
 /// Forgets `sandbox` as the swarm's pod (and its slots), if it still is.
 pub async fn clear_pod(conn: &mut PgConnection, swarm: &str, sandbox: &str) -> Result<bool> {
-    sqlx::query("DELETE FROM swarm_hands WHERE swarm_id = $1 AND sandbox_id = $2")
+    sqlx::query("DELETE FROM swarm_sandbox_slots WHERE swarm_id = $1 AND sandbox_id = $2")
         .bind(swarm)
         .bind(sandbox)
         .execute(&mut *conn)
         .await?;
     Ok(sqlx::query(
-        "UPDATE swarms SET hands_sandbox = NULL, updated_at = now() \
-         WHERE id = $1 AND hands_sandbox = $2",
+        "UPDATE swarms SET sandbox_pod = NULL, updated_at = now() \
+         WHERE id = $1 AND sandbox_pod = $2",
     )
     .bind(swarm)
     .bind(sandbox)
@@ -242,7 +242,7 @@ pub async fn slots(conn: &mut PgConnection, sandbox: &str) -> Result<Vec<Slot>> 
     sqlx::query(concat!(
         "SELECT ",
         slot_columns!(),
-        " FROM swarm_hands WHERE sandbox_id = $1 ORDER BY slot"
+        " FROM swarm_sandbox_slots WHERE sandbox_id = $1 ORDER BY slot"
     ))
     .bind(sandbox)
     .fetch_all(conn)
@@ -257,7 +257,7 @@ pub async fn held_by(conn: &mut PgConnection, swarm: &str, session: &str) -> Res
     sqlx::query(concat!(
         "SELECT ",
         slot_columns!(),
-        " FROM swarm_hands WHERE swarm_id = $1 AND session_id = $2"
+        " FROM swarm_sandbox_slots WHERE swarm_id = $1 AND session_id = $2"
     ))
     .bind(swarm)
     .bind(session)
@@ -299,7 +299,7 @@ pub async fn bind(
     // locked.
     let mut attempt = sqlx::Connection::begin(&mut *conn).await?;
     sqlx::query(
-        "SELECT pg_advisory_xact_lock(hashtextextended('swarm-hands/' || $1 || '/' || $2, 0))",
+        "SELECT pg_advisory_xact_lock(hashtextextended('swarm-sandbox/' || $1 || '/' || $2, 0))",
     )
     .bind(swarm)
     .bind(session)
@@ -313,10 +313,10 @@ pub async fn bind(
         });
     }
     let bound = sqlx::query(concat!(
-        "UPDATE swarm_hands SET state = 'bound', session_id = $3, alias = $4, \
+        "UPDATE swarm_sandbox_slots SET state = 'bound', session_id = $3, alias = $4, \
                 generation = generation + 1, prepared = false, updated_at = now() \
          WHERE (sandbox_id, slot) = ( \
-             SELECT sandbox_id, slot FROM swarm_hands \
+             SELECT sandbox_id, slot FROM swarm_sandbox_slots \
              WHERE sandbox_id = $1 AND swarm_id = $2 AND state = 'free' \
              ORDER BY slot LIMIT 1 FOR UPDATE SKIP LOCKED) \
          RETURNING ",
@@ -335,11 +335,12 @@ pub async fn bind(
         }
         Ok(None) => {
             attempt.commit().await?;
-            let slots: i64 =
-                sqlx::query_scalar("SELECT count(*) FROM swarm_hands WHERE sandbox_id = $1")
-                    .bind(sandbox)
-                    .fetch_one(conn)
-                    .await?;
+            let slots: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM swarm_sandbox_slots WHERE sandbox_id = $1",
+            )
+            .bind(sandbox)
+            .fetch_one(conn)
+            .await?;
             Ok(Bind::Full { slots })
         }
         // The same session bound concurrently: answer with its slot.
@@ -367,7 +368,7 @@ pub async fn mark_prepared(
     generation: i64,
 ) -> Result<bool> {
     Ok(sqlx::query(
-        "UPDATE swarm_hands SET prepared = true, updated_at = now() \
+        "UPDATE swarm_sandbox_slots SET prepared = true, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound'",
     )
     .bind(sandbox)
@@ -388,7 +389,7 @@ pub async fn begin_release(
     slot_no: i32,
     generation: i64,
 ) -> Result<Option<Slot>> {
-    sqlx::query(concat!("UPDATE swarm_hands SET state = 'releasing', generation = generation + 1, updated_at = now() \
+    sqlx::query(concat!("UPDATE swarm_sandbox_slots SET state = 'releasing', generation = generation + 1, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
          RETURNING ", slot_columns!()))
     .bind(sandbox)
@@ -408,7 +409,7 @@ pub async fn finish_release(
     generation: i64,
 ) -> Result<bool> {
     Ok(sqlx::query(
-        "UPDATE swarm_hands SET state = 'free', session_id = NULL, alias = NULL, updated_at = now() \
+        "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing'",
     )
     .bind(sandbox)
@@ -431,7 +432,7 @@ pub async fn to_release(
     sqlx::query(
         "SELECT h.sandbox_id, h.slot, h.swarm_id, h.org_id, h.state, h.session_id, h.alias, \
                 h.generation, h.prepared, h.updated_at \
-         FROM swarm_hands h LEFT JOIN sessions s ON s.id = h.session_id \
+         FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
          WHERE (h.state = 'bound' AND (s.id IS NULL OR s.state = 'closed' \
                                        OR s.swarm_id IS DISTINCT FROM h.swarm_id)) \
             OR (h.state = 'releasing' AND h.updated_at < $1) \
@@ -455,7 +456,7 @@ pub async fn retry_release(
     generation: i64,
 ) -> Result<Option<Slot>> {
     sqlx::query(concat!(
-        "UPDATE swarm_hands SET generation = generation + 1, updated_at = now() \
+        "UPDATE swarm_sandbox_slots SET generation = generation + 1, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' \
          RETURNING ",
         slot_columns!()
@@ -469,9 +470,9 @@ pub async fn retry_release(
     .transpose()
 }
 
-/// Hands pods to take down: their swarm is no longer open or has dropped
-/// its hands, the pod is gone or failed over 30 seconds ago (so a failing
-/// pod is not relaunched on every call), the hands now name another class,
+/// Swarm sandbox pods to take down: their swarm is no longer open or has dropped
+/// its sandbox, the pod is gone or failed over 30 seconds ago (so a failing
+/// pod is not relaunched on every call), the declaration now names another class,
 /// or no slot has been held for the pod's idle time. `(swarm, org, sandbox)`, across orgs.
 pub async fn to_retire(
     conn: &mut PgConnection,
@@ -479,18 +480,18 @@ pub async fn to_retire(
     limit: i64,
 ) -> Result<Vec<(String, String, String)>> {
     Ok(sqlx::query_as(
-        "SELECT w.id, w.org_id, w.hands_sandbox FROM swarms w \
-         WHERE w.hands_sandbox IS NOT NULL AND ( \
-             w.state <> 'open' OR w.hands IS NULL \
-             OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = w.hands_sandbox \
-                        AND (s.state = 'deleted' OR s.class <> w.hands->>'class' \
+        "SELECT w.id, w.org_id, w.sandbox_pod FROM swarms w \
+         WHERE w.sandbox_pod IS NOT NULL AND ( \
+             w.state <> 'open' OR w.sandbox IS NULL \
+             OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = w.sandbox_pod \
+                        AND (s.state = 'deleted' OR s.class <> w.sandbox->>'class' \
                              OR (s.state = 'failed' AND s.updated_at < $1 - interval '30 seconds'))) \
              OR ( \
-               NOT EXISTS (SELECT 1 FROM swarm_hands h \
-                           WHERE h.sandbox_id = w.hands_sandbox AND h.state <> 'free') \
-               AND coalesce((SELECT max(h.updated_at) FROM swarm_hands h \
-                             WHERE h.sandbox_id = w.hands_sandbox), w.updated_at) \
-                   < $1 - make_interval(secs => coalesce(w.hands_idle_s, 900)))) \
+               NOT EXISTS (SELECT 1 FROM swarm_sandbox_slots h \
+                           WHERE h.sandbox_id = w.sandbox_pod AND h.state <> 'free') \
+               AND coalesce((SELECT max(h.updated_at) FROM swarm_sandbox_slots h \
+                             WHERE h.sandbox_id = w.sandbox_pod), w.updated_at) \
+                   < $1 - make_interval(secs => coalesce(w.sandbox_idle_s, 900)))) \
          ORDER BY w.id LIMIT $2",
     )
     .bind(now)

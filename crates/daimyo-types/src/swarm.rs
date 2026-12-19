@@ -293,21 +293,21 @@ pub struct SwarmIdentity {
     pub alias: String,
 }
 
-/// A swarm's hands (roadmap #17): members whose alias is in one of `roles`
+/// A swarm's `sandbox` declaration (roadmap #17): members whose alias is in one of `roles`
 /// get a container of the swarm's one pod of the swarm-shared sandbox
 /// `class` for their shell and file tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SwarmHands {
+pub struct SwarmSandboxSpec {
     /// A SandboxClass with `swarm` set.
     pub class: String,
-    /// The roles whose members get hands: a member's alias is the role or
+    /// The roles whose members get a container: a member's alias is the role or
     /// `<role>-<n>`.
     pub roles: Vec<String>,
 }
 
-impl SwarmHands {
-    /// Whether a member with `alias` gets hands.
+impl SwarmSandboxSpec {
+    /// Whether a member with `alias` gets a container.
     pub fn covers(&self, alias: &str) -> bool {
         self.roles.iter().any(|role| alias_in_role(alias, role))
     }

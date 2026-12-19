@@ -1,7 +1,7 @@
-//! Swarm hands (roadmap #17): one pod of a swarm-shared SandboxClass per
-//! swarm, one container per member that may hold hands at once.
+//! Swarm sandbox (roadmap #17): one pod of a swarm-shared SandboxClass per
+//! swarm, one container per member that may hold one at once.
 //!
-//! A member session of a role the swarm's `hands` names binds a free
+//! A member session of a role the swarm's `sandbox` names binds a free
 //! container on its first call and keeps it until it closes; the sweeper
 //! then kills everything in the container, wipes its work volume and frees
 //! the slot. Every call runs through `daimyo-exec` in the container, which
@@ -23,26 +23,26 @@ use daimyo_exec::{
     WORK_DIR,
 };
 use daimyo_store::sandboxes::{self, OwnerKind, SandboxRow, SandboxState};
-use daimyo_store::swarm_hands::{self, Bind, HandsHead, Slot, SlotState};
+use daimyo_store::swarm_sandbox_slots::{self, Bind, SandboxHead, Slot, SlotState};
 use daimyo_types::crd::SandboxClassSpec;
 use daimyo_types::ids::OrgName;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::SessionState;
-use daimyo_types::swarm::SwarmHands;
+use daimyo_types::swarm::SwarmSandboxSpec;
 use daimyo_types::workload::Workload;
 
 use super::{ExecEnvContext, ExecEvent, ExecRequest, SandboxService, resolve_image};
 use crate::backend::SandboxLaunchRequest;
 use crate::error::{Result, SandboxError};
 use crate::exec::{BoxStream, Target};
-use crate::manifest::{self, EXEC_BIN, HandsLayout};
+use crate::manifest::{self, EXEC_BIN, SwarmPodLayout};
 
-/// The most containers one hands pod holds.
-pub const MAX_HANDS_CONTAINERS: u32 = 32;
+/// The most containers one swarm pod holds.
+pub const MAX_MEMBER_CONTAINERS: u32 = 32;
 /// How long a slot may sit `releasing` before the sweeper resets it again.
 const RELEASE_STUCK: TimeDelta = TimeDelta::minutes(2);
-/// How long after a hands pod failed the next call may start another.
+/// How long after a swarm pod failed the next call may start another.
 const RELAUNCH_AFTER: TimeDelta = TimeDelta::seconds(30);
 /// How often a caller waiting for the pod looks again.
 const POD_POLL: Duration = Duration::from_millis(500);
@@ -58,13 +58,13 @@ const SHELL_MAX: Duration = Duration::from_secs(4 * 3600);
 /// Slots and pods the sweeper handles per pass.
 const SWEEP_BATCH: i64 = 64;
 
-/// A member session entitled to hands, as [`SandboxService::member`] found it.
+/// A member session entitled to a member container, as [`SandboxService::member`] found it.
 struct Member {
     org: OrgName,
     swarm: String,
     session: String,
     alias: String,
-    hands: SwarmHands,
+    spec: SwarmSandboxSpec,
     class: SandboxClassSpec,
 }
 
@@ -80,12 +80,11 @@ fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) -> SandboxErr
     ))
 }
 
-/// How many containers the pod gets: the sum, over the hands roles, of each
+/// How many containers the pod gets: the sum, over the sandbox roles, of each
 /// role pool's `max` (its `min` when unbounded, at least 1); a role with no
 /// pool is one standalone member.
-pub fn container_count(hands: &SwarmHands, pools: &[&Value]) -> u32 {
-    hands
-        .roles
+pub fn container_count(spec: &SwarmSandboxSpec, pools: &[&Value]) -> u32 {
+    spec.roles
         .iter()
         .map(|role| {
             pools
@@ -177,13 +176,13 @@ pub fn reset_argv() -> Vec<String> {
 
 /// What the shell tool says about the environment: declared by the class,
 /// never inferred from the image.
-pub fn describe(hands: &SwarmHands, class: &SandboxClassSpec, nix: bool) -> Describe {
+pub fn describe(spec: &SwarmSandboxSpec, class: &SandboxClassSpec, nix: bool) -> Describe {
     let shared = class.swarm.clone().unwrap_or_default();
     let mut text = format!(
         "A Linux container of this swarm's shared pod (sandbox class {}), yours alone while you \
          are a member. The working directory is {WORK_DIR} and HOME is {HOME_DIR}; both are \
          wiped when you leave the swarm.",
-        hands.class
+        spec.class
     );
     if let Some(description) = shared.description.as_deref().filter(|d| !d.is_empty()) {
         text.push_str(" Image: ");
@@ -282,17 +281,17 @@ fn shell_reply(mut out: Collected) -> Result<Reply> {
 
 impl SandboxService {
     /// What the shell and file tools of `principal` run against, or
-    /// `enabled: false` when it gets no hands (not a swarm member session,
+    /// `enabled: false` when it gets no member container (not a swarm member session,
     /// or its role has none).
-    pub async fn hands_describe(
+    pub async fn swarm_sandbox_describe(
         &self,
         principal: &Principal,
     ) -> std::result::Result<Describe, Problem> {
         match self.member(principal).await {
             Ok(Some(member)) => Ok(describe(
-                &member.hands,
+                &member.spec,
                 &member.class,
-                self.hands_nix(&member.class),
+                self.member_nix(&member.class),
             )),
             Ok(None) => Ok(Describe {
                 enabled: false,
@@ -305,21 +304,21 @@ impl SandboxService {
 
     /// Runs one call of `principal`'s shell or file tools in its container,
     /// binding one (and starting the pod) on first use.
-    pub async fn hands_call(
+    pub async fn swarm_sandbox_call(
         &self,
         principal: &Principal,
         req: Request,
     ) -> std::result::Result<Reply, Problem> {
-        self.hands_call_inner(principal, req)
+        self.swarm_sandbox_call_inner(principal, req)
             .await
             .map_err(Into::into)
     }
 
-    fn hands_nix(&self, class: &SandboxClassSpec) -> bool {
+    fn member_nix(&self, class: &SandboxClassSpec) -> bool {
         class.nix && self.nix
     }
 
-    /// The member `principal` is, when it gets hands.
+    /// The member `principal` is, when it gets a member container.
     async fn member(&self, principal: &Principal) -> Result<Option<Member>> {
         let Principal::Workload {
             workload: Workload::Session(session),
@@ -341,23 +340,23 @@ impl SandboxService {
         {
             return Ok(None);
         }
-        let Some(head) = swarm_hands::get(&mut tx, &swarm).await? else {
+        let Some(head) = swarm_sandbox_slots::get(&mut tx, &swarm).await? else {
             return Ok(None);
         };
-        let Some(hands) = head
-            .hands
+        let Some(spec) = head
+            .sandbox
             .as_ref()
-            .and_then(|v| serde_json::from_value::<SwarmHands>(v.clone()).ok())
+            .and_then(|v| serde_json::from_value::<SwarmSandboxSpec>(v.clone()).ok())
         else {
             return Ok(None);
         };
-        if head.swarm_state != "open" || !hands.covers(&identity.alias) {
+        if head.swarm_state != "open" || !spec.covers(&identity.alias) {
             return Ok(None);
         }
-        let class = self.class_of(&mut tx, &org, &hands.class).await?;
+        let class = self.class_of(&mut tx, &org, &spec.class).await?;
         if class.swarm.is_none() {
             return Err(SandboxError::Invalid {
-                detail: format!("sandbox class {} is not swarm-shared", hands.class),
+                detail: format!("sandbox class {} is not swarm-shared", spec.class),
             });
         }
         Ok(Some(Member {
@@ -365,21 +364,21 @@ impl SandboxService {
             swarm,
             session: session.to_string(),
             alias: identity.alias.clone(),
-            hands,
+            spec,
             class,
         }))
     }
 
-    async fn hands_call_inner(&self, principal: &Principal, req: Request) -> Result<Reply> {
+    async fn swarm_sandbox_call_inner(&self, principal: &Principal, req: Request) -> Result<Reply> {
         let member = self.member(principal).await?.ok_or_else(|| {
             refused(
                 ProblemKind::PolicyDenied,
-                "hands are for member sessions of a swarm role that its hands name",
+                "swarm sandbox calls are for member sessions of a role its `sandbox` names",
             )
         })?;
-        let pod = self.hands_pod(&member).await?;
+        let pod = self.swarm_pod(&member).await?;
         let slot = self.bind(&member, &pod).await?;
-        let nix = self.hands_nix(&member.class);
+        let nix = self.member_nix(&member.class);
         self.prepare(&member, &pod, &slot).await?;
         match req {
             Request::Exec {
@@ -396,7 +395,7 @@ impl SandboxService {
                 if remaining.is_zero() {
                     return Err(retry(
                         ProblemKind::Conflict,
-                        "the swarm's hands pod is expiring; retry",
+                        "the swarm's swarm pod is expiring; retry",
                         5,
                     ));
                 }
@@ -460,31 +459,37 @@ impl SandboxService {
             .prepare_mounts(&member.org, &member.session, pod, slot)
             .await?;
         let mut tx = self.store.org_tx(&member.org).await?;
-        swarm_hands::mark_prepared(&mut tx, &slot.sandbox_id, slot.slot, slot.generation).await?;
+        swarm_sandbox_slots::mark_prepared(&mut tx, &slot.sandbox_id, slot.slot, slot.generation)
+            .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         if mounts > 0 {
             tracing::info!(
                 org = %member.org, swarm = %member.swarm, session = %member.session,
                 sandbox = %pod.id, slot = slot.slot, mounts,
-                "materialized a member's workspace in its hands"
+                "materialized a member's workspace in its container"
             );
         }
         Ok(())
     }
 
-    /// A sync point of `principal`'s hands: commits what changed in its
+    /// A sync point of `principal`'s member container: commits what changed in its
     /// writable mounts as new versions. Returns how many changed; zero
-    /// without hands or a bound container.
-    pub async fn hands_sync(&self, principal: &Principal) -> std::result::Result<usize, Problem> {
-        self.hands_sync_inner(principal).await.map_err(Into::into)
+    /// without a bound container.
+    pub async fn swarm_sandbox_sync(
+        &self,
+        principal: &Principal,
+    ) -> std::result::Result<usize, Problem> {
+        self.swarm_sandbox_sync_inner(principal)
+            .await
+            .map_err(Into::into)
     }
 
-    async fn hands_sync_inner(&self, principal: &Principal) -> Result<usize> {
+    async fn swarm_sandbox_sync_inner(&self, principal: &Principal) -> Result<usize> {
         let Some(member) = self.member(principal).await? else {
             return Ok(0);
         };
         let mut tx = self.store.org_tx(&member.org).await?;
-        let held = swarm_hands::held_by(&mut tx, &member.swarm, &member.session).await?;
+        let held = swarm_sandbox_slots::held_by(&mut tx, &member.swarm, &member.session).await?;
         let pod = match &held {
             Some(slot) => sandboxes::get(&mut tx, &slot.sandbox_id).await?,
             None => None,
@@ -500,13 +505,13 @@ impl SandboxService {
             .await
     }
 
-    /// The swarm's ready hands pod, creating it (and waiting for it) when
+    /// The swarm's ready swarm pod, creating it (and waiting for it) when
     /// it has none, or only a failed or deleted one.
-    async fn hands_pod(&self, member: &Member) -> Result<SandboxRow> {
+    async fn swarm_pod(&self, member: &Member) -> Result<SandboxRow> {
         let deadline = tokio::time::Instant::now() + self.launch_timeout + Duration::from_secs(30);
         loop {
             let mut tx = self.store.org_tx(&member.org).await?;
-            let head = swarm_hands::lock(&mut tx, &member.swarm)
+            let head = swarm_sandbox_slots::lock(&mut tx, &member.swarm)
                 .await?
                 .ok_or_else(|| SandboxError::NotFound {
                     id: member.swarm.clone(),
@@ -528,7 +533,7 @@ impl SandboxService {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(retry(
                             ProblemKind::Unavailable,
-                            format!("the swarm's hands pod {} is still starting", row.id),
+                            format!("the swarm's swarm pod {} is still starting", row.id),
                             10,
                         ));
                     }
@@ -545,7 +550,7 @@ impl SandboxService {
                     return Err(retry(
                         ProblemKind::Unavailable,
                         format!(
-                            "the swarm's hands pod {} failed to start{}",
+                            "the swarm's swarm pod {} failed to start{}",
                             row.id,
                             row.failure_message
                                 .as_deref()
@@ -556,28 +561,28 @@ impl SandboxService {
                     ));
                 }
                 Some(row) => {
-                    swarm_hands::clear_pod(&mut tx, &member.swarm, &row.id).await?;
+                    swarm_sandbox_slots::clear_pod(&mut tx, &member.swarm, &row.id).await?;
                 }
                 None => {}
             }
-            self.start_hands_pod(tx, member, &head).await?;
+            self.start_swarm_pod(tx, member, &head).await?;
         }
     }
 
     /// Inserts the pod's sandbox row and slots, commits, and launches it in
     /// a task of its own (a caller going away must not strand it).
-    async fn start_hands_pod(
+    async fn start_swarm_pod(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         member: &Member,
-        head: &HandsHead,
+        head: &SandboxHead,
     ) -> Result<()> {
         let owner: Principal = head
             .principal
             .clone()
             .and_then(|p| serde_json::from_value(p).ok())
             .ok_or_else(|| SandboxError::Invalid {
-                detail: format!("swarm {} has no hands principal", member.swarm),
+                detail: format!("swarm {} has no sandbox principal", member.swarm),
             })?;
         // The declarer must still be allowed to create the class's sandboxes.
         self.authorize(
@@ -585,22 +590,22 @@ impl SandboxService {
             Action::SandboxCreate,
             Resource::SandboxClass {
                 org: member.org.clone(),
-                class: member.hands.class.clone(),
+                class: member.spec.class.clone(),
             },
         )
         .await?;
         let class = &member.class;
         let shared = class.swarm.clone().unwrap_or_default();
         let image = resolve_image(class, None)?;
-        let machine_roles = swarm_hands::machine_roles(&mut tx, &member.swarm).await?;
+        let machine_roles = swarm_sandbox_slots::machine_roles(&mut tx, &member.swarm).await?;
         let mut pools: Vec<&Value> = vec![&head.roles];
         pools.extend(machine_roles.iter());
-        let containers = container_count(&member.hands, &pools);
-        if containers > MAX_HANDS_CONTAINERS {
+        let containers = container_count(&member.spec, &pools);
+        if containers > MAX_MEMBER_CONTAINERS {
             return Err(SandboxError::Invalid {
                 detail: format!(
-                    "the hands roles of swarm {} add up to {containers} containers; at most \
-                     {MAX_HANDS_CONTAINERS} fit one pod",
+                    "the sandbox roles of swarm {} add up to {containers} containers; at most \
+                     {MAX_MEMBER_CONTAINERS} fit one pod",
                     member.swarm
                 ),
             });
@@ -621,12 +626,12 @@ impl SandboxService {
             &sandboxes::NewSandbox {
                 id: id.clone(),
                 org: member.org.clone(),
-                class: member.hands.class.clone(),
+                class: member.spec.class.clone(),
                 owner_kind: OwnerKind::Principal,
                 owner: owner.sub(),
                 image: image.clone(),
                 expires_at,
-                labels: json!({"swarm": member.swarm, "hands": true}),
+                labels: json!({"swarm": member.swarm, "swarmSandbox": true}),
                 pod: manifest::pod_name(&id),
             },
         )
@@ -634,7 +639,7 @@ impl SandboxService {
         self.emit(&mut tx, &member.org, &id, SandboxState::Creating, None)
             .await?;
         let idle_s = i32::try_from(shared.idle_ttl().as_secs()).unwrap_or(i32::MAX);
-        swarm_hands::set_pod(
+        swarm_sandbox_slots::set_pod(
             &mut tx,
             &member.swarm,
             member.org.as_str(),
@@ -646,14 +651,14 @@ impl SandboxService {
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         tracing::info!(
             org = %member.org, swarm = %member.swarm, sandbox = %id, containers,
-            "starting a swarm hands pod"
+            "starting a swarm pod"
         );
 
         let service = self.clone();
         let (org, swarm, class_name, class) = (
             member.org.clone(),
             member.swarm.clone(),
-            member.hands.class.clone(),
+            member.spec.class.clone(),
             class.clone(),
         );
         tokio::spawn(async move {
@@ -670,7 +675,7 @@ impl SandboxService {
                 env: &class.env,
                 nix: class.nix,
                 runtime_class: class.runtime_class_name.as_deref(),
-                hands: Some(HandsLayout {
+                swarm_pod: Some(SwarmPodLayout {
                     swarm: &swarm,
                     containers,
                     shared: &shared,
@@ -681,7 +686,7 @@ impl SandboxService {
                 Err(err) => Err(err),
             };
             if let Err(err) = result {
-                tracing::warn!(%org, %swarm, sandbox = %id, error = %err, "the swarm hands pod did not start");
+                tracing::warn!(%org, %swarm, sandbox = %id, error = %err, "the swarm pod did not start");
                 service.fail(&id, &org).await;
             }
         });
@@ -691,7 +696,7 @@ impl SandboxService {
     /// The slot the member holds, binding a free one on first use.
     async fn bind(&self, member: &Member, pod: &SandboxRow) -> Result<Slot> {
         let mut tx = self.store.org_tx(&member.org).await?;
-        let bind = swarm_hands::bind(
+        let bind = swarm_sandbox_slots::bind(
             &mut tx,
             &member.swarm,
             &pod.id,
@@ -704,13 +709,13 @@ impl SandboxService {
             Bind::Bound(slot) => Ok(slot),
             Bind::Releasing(_) => Err(retry(
                 ProblemKind::Conflict,
-                "this session's hands container is being reset; retry shortly",
+                "this session's member container is being reset; retry shortly",
                 2,
             )),
             Bind::Full { slots } => Err(retry(
                 ProblemKind::Conflict,
                 format!(
-                    "all {slots} hands containers of swarm {} are held by other members; one \
+                    "all {slots} member containers of swarm {} are held by other members; one \
                      frees when its member closes",
                     member.swarm
                 ),
@@ -742,7 +747,7 @@ impl SandboxService {
             git_fence: None,
         };
         let mut hidden_env = Vec::new();
-        if hidden && let Some(hook) = &self.hands_exec_env {
+        if hidden && let Some(hook) = &self.member_exec_env {
             let exec_id = ulid::Ulid::generate().to_string();
             hidden_env = hook
                 .env(ExecEnvContext {
@@ -759,7 +764,7 @@ impl SandboxService {
             .is_empty())
         .then(|| Box::pin(futures::stream::iter([Ok(Bytes::from(stdin))])) as _);
         let pods = self.pods(&member_org(pod)?);
-        let container = manifest::hand_container(u32::try_from(slot.slot).unwrap_or(0));
+        let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
         let target = Target {
             pods: &pods,
             sandbox: &pod.id,
@@ -801,23 +806,24 @@ impl SandboxService {
 
     /// One sweep: reset and free the slots of members that are gone, and
     /// take down the pods of closed or idle swarms.
-    pub(crate) async fn sweep_hands(&self) -> Result<()> {
+    pub(crate) async fn sweep_swarm_pods(&self) -> Result<()> {
         let mut conn = self.store.engine_conn().await?;
         let now = Utc::now();
-        let slots = swarm_hands::to_release(&mut conn, now - RELEASE_STUCK, SWEEP_BATCH).await?;
-        let retire = swarm_hands::to_retire(&mut conn, now, SWEEP_BATCH).await?;
+        let slots =
+            swarm_sandbox_slots::to_release(&mut conn, now - RELEASE_STUCK, SWEEP_BATCH).await?;
+        let retire = swarm_sandbox_slots::to_retire(&mut conn, now, SWEEP_BATCH).await?;
         drop(conn);
         for slot in slots {
             if let Err(err) = self.release(&slot).await {
                 tracing::warn!(
                     sandbox = %slot.sandbox_id, slot = slot.slot, error = %err,
-                    "releasing a swarm hands container failed"
+                    "releasing a member container failed"
                 );
             }
         }
         for (swarm, org, sandbox) in retire {
-            if let Err(err) = self.retire_hands_pod(&swarm, &org, &sandbox).await {
-                tracing::warn!(%swarm, %sandbox, error = %err, "retiring a swarm hands pod failed");
+            if let Err(err) = self.retire_swarm_pod(&swarm, &org, &sandbox).await {
+                tracing::warn!(%swarm, %sandbox, error = %err, "retiring a swarm pod failed");
             }
         }
         Ok(())
@@ -831,12 +837,22 @@ impl SandboxService {
         let mut tx = self.store.org_tx(&org).await?;
         let fenced = match slot.state {
             SlotState::Bound => {
-                swarm_hands::begin_release(&mut tx, &slot.sandbox_id, slot.slot, slot.generation)
-                    .await?
+                swarm_sandbox_slots::begin_release(
+                    &mut tx,
+                    &slot.sandbox_id,
+                    slot.slot,
+                    slot.generation,
+                )
+                .await?
             }
             SlotState::Releasing => {
-                swarm_hands::retry_release(&mut tx, &slot.sandbox_id, slot.slot, slot.generation)
-                    .await?
+                swarm_sandbox_slots::retry_release(
+                    &mut tx,
+                    &slot.sandbox_id,
+                    slot.slot,
+                    slot.generation,
+                )
+                .await?
             }
             SlotState::Free => None,
         };
@@ -871,7 +887,7 @@ impl SandboxService {
                 );
             }
             let pods = self.pods(&org);
-            let container = manifest::hand_container(u32::try_from(slot.slot).unwrap_or(0));
+            let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
             let req = ExecRequest {
                 command: reset_argv(),
                 cwd: None,
@@ -907,18 +923,23 @@ impl SandboxService {
             }
         }
         let mut tx = self.store.org_tx(&org).await?;
-        swarm_hands::finish_release(&mut tx, &slot.sandbox_id, slot.slot, fenced.generation)
-            .await?;
+        swarm_sandbox_slots::finish_release(
+            &mut tx,
+            &slot.sandbox_id,
+            slot.slot,
+            fenced.generation,
+        )
+        .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         tracing::info!(
             %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id, slot = slot.slot,
-            "released a swarm hands container"
+            "released a member container"
         );
         Ok(())
     }
 
     /// Deletes the pod of a closed or idle swarm and forgets it.
-    async fn retire_hands_pod(&self, swarm: &str, org: &str, sandbox: &str) -> Result<()> {
+    async fn retire_swarm_pod(&self, swarm: &str, org: &str, sandbox: &str) -> Result<()> {
         let org = OrgName::new(org).map_err(|source| {
             daimyo_store::StoreError::invalid_id("org", org.to_owned(), source)
         })?;
@@ -931,9 +952,9 @@ impl SandboxService {
             self.destroy(row).await?;
         }
         let mut tx = self.store.org_tx(&org).await?;
-        swarm_hands::clear_pod(&mut tx, swarm, sandbox).await?;
+        swarm_sandbox_slots::clear_pod(&mut tx, swarm, sandbox).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        tracing::info!(%org, %swarm, %sandbox, "retired a swarm hands pod");
+        tracing::info!(%org, %swarm, %sandbox, "retired a swarm pod");
         Ok(())
     }
 }
@@ -948,24 +969,24 @@ fn member_org(pod: &SandboxRow) -> Result<OrgName> {
 mod tests {
     use super::*;
 
-    fn hands(roles: &[&str]) -> SwarmHands {
-        SwarmHands {
+    fn spec(roles: &[&str]) -> SwarmSandboxSpec {
+        SwarmSandboxSpec {
             class: "swarm-vm".to_owned(),
             roles: roles.iter().map(|r| (*r).to_owned()).collect(),
         }
     }
 
     #[test]
-    fn containers_add_up_the_hands_roles_pools() {
+    fn containers_add_up_the_sandbox_roles_pools() {
         let swarm = json!({"builder": {"agent": "a", "operation": "o", "max": 3}, "scout": {"agent": "a", "operation": "o", "min": 2}});
         let machine = json!({"reviewer": {"agent": "a", "operation": "o", "min": 1, "max": 2}});
         assert_eq!(
-            container_count(&hands(&["builder", "reviewer"]), &[&swarm, &machine]),
+            container_count(&spec(&["builder", "reviewer"]), &[&swarm, &machine]),
             5
         );
         // An unbounded pool counts its min; a role with no pool is one member.
         assert_eq!(
-            container_count(&hands(&["scout", "lead"]), &[&swarm, &machine]),
+            container_count(&spec(&["scout", "lead"]), &[&swarm, &machine]),
             3
         );
     }
@@ -1119,7 +1140,7 @@ mod tests {
                       "caches": [{"name": "build", "path": "/cache", "size": "20Gi"}]}
         }))
         .unwrap();
-        let info = describe(&hands(&["builder"]), &class, true);
+        let info = describe(&spec(&["builder"]), &class, true);
         assert!(info.enabled);
         assert_eq!(info.commands, ["cargo", "rg"]);
         for part in [
@@ -1134,7 +1155,7 @@ mod tests {
                 info.description
             );
         }
-        let info = describe(&hands(&["builder"]), &class, false);
+        let info = describe(&spec(&["builder"]), &class, false);
         assert!(!info.description.contains("nix"), "{}", info.description);
     }
 }

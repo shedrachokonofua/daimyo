@@ -25,10 +25,10 @@ pub use backend::{
     AgentSandboxBackend, KataPodSandboxBackend, SandboxBackend, SandboxLaunchRequest, WarmPoolSpec,
     resolve_warm_pool, sandbox_claim_manifest,
 };
-/// The wire types of a swarm member's hands calls (`daimyo-exec`'s own).
+/// The wire types of a swarm member's member calls (`daimyo-exec`'s own).
 pub use daimyo_exec::proto::{
-    Describe as HandsDescribe, GrepMatch as HandsGrepMatch, Reply as HandsReply,
-    Request as HandsRequest,
+    Describe as SwarmSandboxDescribe, GrepMatch as SwarmSandboxGrepMatch,
+    Reply as SwarmSandboxReply, Request as SwarmSandboxRequest,
 };
 pub use error::{Result, SandboxError};
 pub use exec::{BoxStream, EntryKind as PodEntryKind, ExecCommand, ListingEntry, exec_command};
@@ -39,7 +39,7 @@ pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
 pub use readiness::{DEFAULT_IMAGE_PULL_TIMEOUT, DEFAULT_READY_TIMEOUT};
 pub use service::{
     CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEnv, ExecEnvContext, ExecEvent, ExecFence,
-    ExecRequest, MAX_HANDS_CONTAINERS, PolicySource, SandboxConfig, SandboxService, SandboxView,
+    ExecRequest, MAX_MEMBER_CONTAINERS, PolicySource, SandboxConfig, SandboxService, SandboxView,
     StaticPolicies, container_count,
 };
 pub use ttl::clamp_ttl;

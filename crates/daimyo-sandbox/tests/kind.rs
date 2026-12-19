@@ -489,7 +489,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
                 env: &spec.env,
                 nix: false,
                 runtime_class: None,
-                hands: None,
+                swarm_pod: None,
             },
             &SandboxConfig::default(),
         ),

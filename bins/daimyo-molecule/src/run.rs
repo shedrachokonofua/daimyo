@@ -3050,11 +3050,11 @@ impl Turn {
         if run.mcp.any() {
             config = config.tool_provider(Arc::new(SharedMcpTools(run.mcp.clone())));
         }
-        // A swarm member whose role has hands works in its container of the
-        // swarm's hands pod (roadmap #17).
-        let hands = crate::hands::for_run(run.grants.clone()).await;
-        if let Some(hands) = &hands {
-            config = config.remote_workspace(hands.clone());
+        // A swarm member of a role in the swarm sandbox works in its own
+        // container of the swarm's pod (roadmap #17).
+        let swarm_sandbox = crate::swarm_sandbox::for_run(run.grants.clone()).await;
+        if let Some(member) = &swarm_sandbox {
+            config = config.remote_workspace(member.clone());
         }
         if let Some(router) =
             crate::decision::router(&run.doc, &run.grants, cooldowns.decision.clone())
@@ -3173,12 +3173,12 @@ impl Turn {
             let _ = run.sync_memory().await;
         }
         // The end of a turn is a sync point of the member's workspace in
-        // its hands.
-        if let Some(hands) = &hands
+        // its container.
+        if let Some(member) = &swarm_sandbox
             && !run.retired()
-            && let Err(error) = hands.sync().await
+            && let Err(error) = member.sync().await
         {
-            tracing::warn!(%error, "syncing the member's workspace from its hands failed");
+            tracing::warn!(%error, "syncing the member's workspace from its container failed");
         }
         if !admission.seen.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(jobs) = &run.jobs

@@ -55,7 +55,7 @@ fn task_pod() -> Value {
             env: &class.env,
             nix: false,
             runtime_class: None,
-            hands: None,
+            swarm_pod: None,
         },
         &SandboxConfig::default(),
     ))
@@ -77,7 +77,7 @@ fn principal_pod() -> Value {
             env: &class.env,
             nix: false,
             runtime_class: None,
-            hands: None,
+            swarm_pod: None,
         },
         &SandboxConfig {
             runtime_class: "runc".to_owned(),
@@ -154,7 +154,7 @@ fn class_env_lands_on_the_sandbox_container_without_secret_refs() {
             env: &class.env,
             nix: false,
             runtime_class: None,
-            hands: None,
+            swarm_pod: None,
         },
         &SandboxConfig::default(),
     ))
@@ -221,7 +221,7 @@ fn a_zero_ttl_still_produces_a_live_pod() {
             env: &class.env,
             nix: false,
             runtime_class: None,
-            hands: None,
+            swarm_pod: None,
         },
         &SandboxConfig::default(),
     );
@@ -503,7 +503,7 @@ async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back
         env: &class.env,
         nix: false,
         runtime_class: None,
-        hands: None,
+        swarm_pod: None,
     };
     let pool = backend
         .match_warm_pool(&fixed_req)
@@ -722,7 +722,7 @@ async fn agent_sandbox_backend_claims_warmpool_pod_and_falls_back_for_custom_ima
         env: &class.env,
         nix: false,
         runtime_class: None,
-        hands: None,
+        swarm_pod: None,
     };
     let resolved = backend.launch(&warm_req).await.unwrap();
     assert_eq!(resolved, claimed_pod_name);
@@ -781,7 +781,7 @@ fn nix_pod(
             env: &class.env,
             nix: class.nix,
             runtime_class: None,
-            hands: None,
+            swarm_pod: None,
         },
         &SandboxConfig {
             nix: server_nix,
@@ -981,7 +981,7 @@ async fn a_nix_class_bypasses_warm_pools_only_while_nix_is_configured() {
         env: &class.env,
         nix: true,
         runtime_class: None,
-        hands: None,
+        swarm_pod: None,
     };
     assert!(backend(Some(nix_config())).match_warm_pool(&req).is_none());
     assert!(backend(None).match_warm_pool(&req).is_some());
@@ -1116,7 +1116,7 @@ async fn launch_direct(backend: &crate::backend::KataPodSandboxBackend) -> crate
             env: &class.env,
             nix: false,
             runtime_class: None,
-            hands: None,
+            swarm_pod: None,
         })
         .await
 }
@@ -1341,7 +1341,7 @@ async fn the_claim_wait_retries_transient_errors_and_fails_fast_when_unschedulab
         env: &class.env,
         nix: false,
         runtime_class: None,
-        hands: None,
+        swarm_pod: None,
     };
     assert_eq!(
         backend(false).launch(&req).await.expect("claimed pod runs"),
@@ -1380,7 +1380,7 @@ fn swarm_class() -> SandboxClassSpec {
     }
 }
 
-fn hands_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> Value {
+fn swarm_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> Value {
     serde_json::to_value(manifest::sandbox_pod(
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
@@ -1393,7 +1393,7 @@ fn hands_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> 
             env: &class.env,
             nix: class.nix,
             runtime_class: class.runtime_class_name.as_deref(),
-            hands: Some(manifest::HandsLayout {
+            swarm_pod: Some(manifest::SwarmPodLayout {
                 swarm: "01JSWARMAAAAAAAAAAAAAAAAAA",
                 containers,
                 shared: class.swarm.as_ref().unwrap(),
@@ -1412,8 +1412,8 @@ fn exec_cfg() -> SandboxConfig {
 }
 
 #[test]
-fn the_hands_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
-    let pod = hands_pod(&swarm_class(), 3, &exec_cfg());
+fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
+    let pod = swarm_pod(&swarm_class(), 3, &exec_cfg());
     let spec = &pod["spec"];
     // The class's runtime class wins over the server's `kata`.
     assert_eq!(spec["runtimeClassName"], "kata-swarm");
@@ -1436,12 +1436,12 @@ fn the_hands_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["hand-0", "hand-1", "hand-2"]);
+    assert_eq!(names, ["slot-0", "slot-1", "slot-2"]);
     for (slot, container) in containers.iter().enumerate() {
         assert_eq!(container["image"], IMAGE);
         assert!(
             container.get("resources").is_none(),
-            "a hand states no resources of its own: {container}"
+            "a member container states no resources of its own: {container}"
         );
         assert_eq!(
             container["command"],
@@ -1499,7 +1499,7 @@ fn the_hands_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
 }
 
 #[test]
-fn a_nix_hands_pod_shares_one_store_and_installs_nix_without_resources() {
+fn a_nix_swarm_pod_shares_one_store_and_installs_nix_without_resources() {
     let mut class = swarm_class();
     class.nix = true;
     let cfg = SandboxConfig {
@@ -1508,7 +1508,7 @@ fn a_nix_hands_pod_shares_one_store_and_installs_nix_without_resources() {
         )),
         ..exec_cfg()
     };
-    let pod = hands_pod(&class, 2, &cfg);
+    let pod = swarm_pod(&class, 2, &cfg);
     let spec = &pod["spec"];
     let init: Vec<&str> = spec["initContainers"]
         .as_array()
@@ -1551,7 +1551,7 @@ fn a_standalone_class_can_name_its_runtime_class() {
             env: &class.env,
             nix: false,
             runtime_class: class.runtime_class_name.as_deref(),
-            hands: None,
+            swarm_pod: None,
         },
         &SandboxConfig::default(),
     ))

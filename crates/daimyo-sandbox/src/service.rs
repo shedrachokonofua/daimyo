@@ -31,9 +31,9 @@ use crate::error::{Result, SandboxError};
 use crate::exec::{BoxStream, Target};
 use crate::manifest;
 
-mod hands;
-mod hands_vfs;
-pub use hands::{MAX_HANDS_CONTAINERS, container_count};
+mod swarm_sandbox;
+mod swarm_sandbox_vfs;
+pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, container_count};
 
 /// How long an exec runs unless the caller asks for less (S3).
 pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -120,7 +120,7 @@ pub struct SandboxConfig {
     pub nix: Option<NixConfig>,
     /// The image holding the static `daimyo-exec` at
     /// [`crate::manifest::EXEC_IMAGE_BIN`] (the sidecar image), which a
-    /// swarm's hands pod installs; empty leaves swarms without hands.
+    /// swarm sandbox pod installs; empty leaves swarms without one.
     pub exec_image: String,
     /// How long a launch waits for its pod to run when no image is pulling.
     pub ready_timeout: std::time::Duration,
@@ -312,13 +312,13 @@ pub struct SandboxService {
     /// a `creating` row older than this (plus a margin) has no live launch.
     launch_timeout: std::time::Duration,
     exec_env: Option<Arc<dyn ExecEnv>>,
-    /// The hook of swarm hands calls: [`Self::exec_env`], or one only hands
-    /// get ([`Self::with_hands_exec_env`]).
-    hands_exec_env: Option<Arc<dyn ExecEnv>>,
+    /// The hook of member calls: [`Self::exec_env`], or one only member calls
+    /// get ([`Self::with_member_exec_env`]).
+    member_exec_env: Option<Arc<dyn ExecEnv>>,
     /// The server runs Nix ([`SandboxConfig::nix`]), so a Nix class's
-    /// hands commands may enter `nix develop`.
+    /// member commands may enter `nix develop`.
     nix: bool,
-    /// Where the orgs' session workspaces (roadmap #42) live, so a hands
+    /// Where the orgs' session workspaces (roadmap #42) live, so a swarm sandbox
     /// member's mounts can be materialized in its container
     /// ([`Self::with_workspace_stores`]).
     workspace_stores: Option<Arc<daimyo_archive::ObjectStores>>,
@@ -351,7 +351,7 @@ impl SandboxService {
             policies,
             launch_timeout,
             exec_env: None,
-            hands_exec_env: None,
+            member_exec_env: None,
             nix,
             workspace_stores: None,
         }
@@ -360,18 +360,18 @@ impl SandboxService {
     /// Adds `hook`'s variables to every exec this service runs (§10.3).
     pub fn with_exec_env(mut self, hook: Arc<dyn ExecEnv>) -> Self {
         self.exec_env = Some(hook.clone());
-        self.hands_exec_env = Some(hook);
+        self.member_exec_env = Some(hook);
         self
     }
 
-    /// Adds `hook`'s variables to swarm hands calls only, leaving plain
+    /// Adds `hook`'s variables to member calls only, leaving plain
     /// sandbox execs without them.
-    pub fn with_hands_exec_env(mut self, hook: Arc<dyn ExecEnv>) -> Self {
-        self.hands_exec_env = Some(hook);
+    pub fn with_member_exec_env(mut self, hook: Arc<dyn ExecEnv>) -> Self {
+        self.member_exec_env = Some(hook);
         self
     }
 
-    /// Materializes swarm hands members' session mounts from the orgs'
+    /// Materializes swarm sandbox members' session mounts from the orgs'
     /// buckets in `stores`.
     pub fn with_workspace_stores(mut self, stores: Arc<daimyo_archive::ObjectStores>) -> Self {
         self.workspace_stores = Some(stores);
@@ -392,7 +392,7 @@ impl SandboxService {
             policies,
             launch_timeout: SandboxConfig::default().launch_timeout(),
             exec_env: None,
-            hands_exec_env: None,
+            member_exec_env: None,
             nix: false,
             workspace_stores: None,
         }
@@ -819,7 +819,7 @@ impl SandboxService {
         if class.swarm.is_some() {
             return Err(SandboxError::Invalid {
                 detail: format!(
-                    "sandbox class {} is swarm-shared: declare it as a swarm's hands instead",
+                    "sandbox class {} is swarm-shared: declare it as a swarm's `sandbox` instead",
                     req.class
                 ),
             });
@@ -878,7 +878,7 @@ impl SandboxService {
                 env: &launch_env,
                 nix: launch_nix,
                 runtime_class: launch_runtime_class.as_deref(),
-                hands: None,
+                swarm_pod: None,
             };
             let result = match service.backend.launch(&req).await {
                 Ok(pod_name) => service
@@ -1392,8 +1392,8 @@ impl SandboxService {
             if let Err(err) = self.reap_orphans().await {
                 tracing::warn!(error = %err, "orphan sandbox pod pass failed");
             }
-            if let Err(err) = self.sweep_hands().await {
-                tracing::warn!(error = %err, "swarm hands sweep failed");
+            if let Err(err) = self.sweep_swarm_pods().await {
+                tracing::warn!(error = %err, "swarm sandbox sweep failed");
             }
         }
     }

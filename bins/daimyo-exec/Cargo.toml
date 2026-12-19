@@ -1,6 +1,6 @@
 [package]
 name = "daimyo-exec"
-description = "Per-exec confinement wrapper and file primitives for swarm hands containers."
+description = "Per-exec confinement wrapper and file primitives for member containers."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

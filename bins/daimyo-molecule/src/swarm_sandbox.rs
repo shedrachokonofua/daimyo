@@ -1,8 +1,8 @@
-//! Swarm hands (roadmap #17): the stock agent's `bash`, `read_file`,
+//! Swarm sandbox (roadmap #17): the stock agent's `bash`, `read_file`,
 //! `write_file`, `edit_file`, `glob` and `grep` act on the member's own
-//! container of its swarm's hands pod instead of the local `/work`.
+//! container of its swarm's swarm pod instead of the local `/work`.
 //!
-//! Each call is one `POST /v1/swarms/{id}/hands/calls` with the run's
+//! Each call is one `POST /v1/swarms/{id}/sandbox/calls` with the run's
 //! Daimyo API grant (the member's workload token, renewed with the grants);
 //! the server binds the container on first use, starts the pod when the
 //! swarm has none, and runs the call confined to the member's work
@@ -36,12 +36,12 @@ const OP_TIMEOUT: Duration = Duration::from_secs(180);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Where the calls go and with which token.
-pub trait HandsAuth: Send + Sync {
+pub trait SandboxAuth: Send + Sync {
     /// The API base URL and bearer token to use now.
     fn endpoint(&self) -> anyhow::Result<(Url, String)>;
 }
 
-impl HandsAuth for GrantsCell {
+impl SandboxAuth for GrantsCell {
     fn endpoint(&self) -> anyhow::Result<(Url, String)> {
         let current = self.current();
         let (url, token) = current
@@ -51,36 +51,36 @@ impl HandsAuth for GrantsCell {
     }
 }
 
-/// A member's hands, as a molecule [`RemoteWorkspace`].
-pub struct SwarmHands {
-    auth: Arc<dyn HandsAuth>,
+/// A member's container in its swarm sandbox, as a molecule [`RemoteWorkspace`].
+pub struct SwarmSandbox {
+    auth: Arc<dyn SandboxAuth>,
     swarm: String,
     info: RemoteWorkspaceInfo,
     client: reqwest::Client,
 }
 
-/// The run's hands when the run is a swarm member session whose role has
-/// them, else `None` (also when the server cannot say: the run then keeps
+/// The run's member container when the run is a swarm member session of a
+/// role in the swarm's `sandbox`, else `None` (also when the server cannot say: the run then keeps
 /// its local workspace).
-pub async fn for_run(grants: Arc<GrantsCell>) -> Option<Arc<SwarmHands>> {
+pub async fn for_run(grants: Arc<GrantsCell>) -> Option<Arc<SwarmSandbox>> {
     let swarm = grants.current().file.swarm.as_ref()?.id.to_string();
-    match SwarmHands::probe(grants, swarm.clone()).await {
-        Ok(hands) => hands.map(Arc::new),
+    match SwarmSandbox::probe(grants, swarm.clone()).await {
+        Ok(member) => member.map(Arc::new),
         Err(error) => {
-            tracing::warn!(%swarm, %error, "could not ask for the member's swarm hands");
+            tracing::warn!(%swarm, %error, "could not ask for the member's swarm sandbox");
             None
         }
     }
 }
 
-impl SwarmHands {
-    /// Asks the server whether the member has hands in `swarm`.
-    pub async fn probe(auth: Arc<dyn HandsAuth>, swarm: String) -> anyhow::Result<Option<Self>> {
+impl SwarmSandbox {
+    /// Asks the server whether the member has a container in `swarm`.
+    pub async fn probe(auth: Arc<dyn SandboxAuth>, swarm: String) -> anyhow::Result<Option<Self>> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()?;
         let (base, token) = auth.endpoint()?;
-        let url = base.join(&format!("v1/swarms/{swarm}/hands/me"))?;
+        let url = base.join(&format!("v1/swarms/{swarm}/sandbox/me"))?;
         let response = client
             .get(url)
             .bearer_auth(token)
@@ -90,7 +90,7 @@ impl SwarmHands {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("hands/me answered {status}: {body}");
+            anyhow::bail!("sandbox/me answered {status}: {body}");
         }
         let describe: Describe = response.json().await?;
         if !describe.enabled {
@@ -113,7 +113,7 @@ impl SwarmHands {
         let started = Instant::now();
         loop {
             let (base, token) = self.auth.endpoint()?;
-            let url = base.join(&format!("v1/swarms/{}/hands/calls", self.swarm))?;
+            let url = base.join(&format!("v1/swarms/{}/sandbox/calls", self.swarm))?;
             let response = self
                 .client
                 .post(url)
@@ -139,7 +139,7 @@ impl SwarmHands {
                 Some(after) if transient && started.elapsed() < RETRY_FOR => {
                     tokio::time::sleep(Duration::from_secs(after.clamp(1, 10))).await;
                 }
-                _ => anyhow::bail!("swarm hands: {detail} ({status})"),
+                _ => anyhow::bail!("swarm sandbox: {detail} ({status})"),
             }
         }
     }
@@ -148,7 +148,7 @@ impl SwarmHands {
     /// writable workspace mounts in its container. Returns how many did.
     pub async fn sync(&self) -> anyhow::Result<u64> {
         let (base, token) = self.auth.endpoint()?;
-        let url = base.join(&format!("v1/swarms/{}/hands/sync", self.swarm))?;
+        let url = base.join(&format!("v1/swarms/{}/sandbox/sync", self.swarm))?;
         let response = self
             .client
             .post(url)
@@ -159,7 +159,7 @@ impl SwarmHands {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("hands/sync answered {status}: {body}");
+            anyhow::bail!("sandbox/sync answered {status}: {body}");
         }
         let body: Value = response.json().await?;
         Ok(body["committed"].as_u64().unwrap_or(0))
@@ -178,11 +178,11 @@ impl SwarmHands {
 }
 
 fn unexpected(reply: &Reply) -> String {
-    format!("swarm hands answered an unexpected {reply:?}")
+    format!("swarm sandbox answered an unexpected {reply:?}")
 }
 
 #[async_trait]
-impl RemoteWorkspace for SwarmHands {
+impl RemoteWorkspace for SwarmSandbox {
     async fn describe(&self) -> anyhow::Result<RemoteWorkspaceInfo> {
         Ok(self.info.clone())
     }
@@ -216,7 +216,7 @@ impl RemoteWorkspace for SwarmHands {
                 truncated,
                 timed_out,
             }),
-            Reply::Failed { message } => anyhow::bail!("swarm hands: {message}"),
+            Reply::Failed { message } => anyhow::bail!("swarm sandbox: {message}"),
             other => anyhow::bail!(unexpected(&other)),
         }
     }
@@ -319,7 +319,7 @@ mod tests {
 
     const SWARM: &str = "01JA0EXK2CHVARG90P8QW3S7D5";
 
-    /// A fake hands server: files in memory, `exec` echoes its request,
+    /// A fake swarm sandbox server: files in memory, `exec` echoes its request,
     /// the first call answers 503 (the pod is starting).
     #[derive(Default)]
     struct Fake {
@@ -332,7 +332,7 @@ mod tests {
 
     struct Auth(Url);
 
-    impl HandsAuth for Auth {
+    impl SandboxAuth for Auth {
         fn endpoint(&self) -> anyhow::Result<(Url, String)> {
             Ok((self.0.clone(), "member-token".to_owned()))
         }
@@ -384,7 +384,7 @@ mod tests {
                 let _ = timeout_ms;
                 return (
                     StatusCode::CONFLICT,
-                    Json(json!({"detail": "all 2 hands containers are held", "retry_after": 30})),
+                    Json(json!({"detail": "all 2 member containers are held", "retry_after": 30})),
                 )
                     .into_response();
             }
@@ -452,9 +452,9 @@ mod tests {
 
     async fn serve(fake: Arc<Fake>) -> Url {
         let app = Router::new()
-            .route("/v1/swarms/{id}/hands/me", get(me))
-            .route("/v1/swarms/{id}/hands/calls", post(calls))
-            .route("/v1/swarms/{id}/hands/sync", post(sync))
+            .route("/v1/swarms/{id}/sandbox/me", get(me))
+            .route("/v1/swarms/{id}/sandbox/calls", post(calls))
+            .route("/v1/swarms/{id}/sandbox/sync", post(sync))
             .with_state(fake);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -471,34 +471,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_member_without_hands_keeps_its_local_workspace() {
+    async fn a_member_without_a_container_keeps_its_local_workspace() {
         let url = serve(Arc::new(Fake::default())).await;
-        let hands = SwarmHands::probe(Arc::new(Auth(url)), SWARM.into())
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
             .await
             .unwrap();
-        assert!(hands.is_none());
+        assert!(member.is_none());
     }
 
     #[tokio::test]
-    async fn the_tools_map_onto_hands_calls_and_back() {
+    async fn the_tools_map_onto_member_calls_and_back() {
         let fake = Arc::new(Fake {
             enabled: true,
             ..Fake::default()
         });
         let url = serve(fake.clone()).await;
-        let hands = SwarmHands::probe(Arc::new(Auth(url)), SWARM.into())
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
             .await
             .unwrap()
-            .expect("the member has hands");
-        let info = hands.describe().await.unwrap();
+            .expect("the member has a container");
+        let info = member.describe().await.unwrap();
         assert_eq!(info.description, "a container");
         assert_eq!(info.commands, ["cargo"]);
         // A sync point reports how many mounts the server committed.
-        assert_eq!(hands.sync().await.unwrap(), 1);
+        assert_eq!(member.sync().await.unwrap(), 1);
         assert_eq!(fake.syncs.load(Ordering::SeqCst), 1);
 
         // The first call meets a starting pod and is retried.
-        let out = hands
+        let out = member
             .exec(
                 &ctx(),
                 RemoteExecRequest {
@@ -530,7 +530,7 @@ mod tests {
                    "stdin": "PGluPg==", "timeoutMs": 5000, "maxOutputBytes": 1024, "readOnly": true})
         );
 
-        let timed_out = hands
+        let timed_out = member
             .exec(
                 &ctx(),
                 RemoteExecRequest {
@@ -549,7 +549,7 @@ mod tests {
         assert_eq!(timed_out.exit_code, None);
 
         // Every slot held: a clear error, not an endless retry.
-        let full = hands
+        let full = member
             .exec(
                 &ctx(),
                 RemoteExecRequest {
@@ -565,31 +565,31 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(full.contains("all 2 hands containers are held"), "{full}");
+        assert!(full.contains("all 2 member containers are held"), "{full}");
 
         assert_eq!(
-            hands.read_file(&ctx(), "a.txt", 10).await,
+            member.read_file(&ctx(), "a.txt", 10).await,
             Err(RemoteFsError::NotFound)
         );
-        hands
+        member
             .write_file(&ctx(), "a.txt", b"hello world".to_vec(), None)
             .await
             .unwrap();
         assert_eq!(
-            hands.read_file(&ctx(), "a.txt", 5).await,
+            member.read_file(&ctx(), "a.txt", 5).await,
             Err(RemoteFsError::TooLarge(11))
         );
         assert_eq!(
-            hands.read_file(&ctx(), "a.txt", 64).await.unwrap(),
+            member.read_file(&ctx(), "a.txt", 64).await.unwrap(),
             b"hello world"
         );
         assert_eq!(
-            hands
+            member
                 .write_file(&ctx(), "a.txt", b"x".to_vec(), Some(b"stale".to_vec()))
                 .await,
             Err(RemoteFsError::Conflict)
         );
-        hands
+        member
             .write_file(
                 &ctx(),
                 "a.txt",
@@ -598,8 +598,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(hands.glob(&ctx(), "**").await.unwrap(), ["a.txt"]);
-        let matches = hands.grep(&ctx(), "bye", "", 10).await.unwrap();
+        assert_eq!(member.glob(&ctx(), "**").await.unwrap(), ["a.txt"]);
+        let matches = member.grep(&ctx(), "bye", "", 10).await.unwrap();
         assert_eq!(
             matches,
             [RemoteGrepMatch {
@@ -608,6 +608,6 @@ mod tests {
                 text: "bye".into()
             }]
         );
-        assert!(hands.grep(&ctx(), "bye", "missing", 10).await.is_err());
+        assert!(member.grep(&ctx(), "bye", "missing", 10).await.is_err());
     }
 }

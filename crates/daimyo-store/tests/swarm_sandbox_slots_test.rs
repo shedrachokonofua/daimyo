@@ -1,4 +1,4 @@
-//! Swarm hands bindings on a real Postgres: two member sessions never share
+//! Swarm sandbox bindings on a real Postgres: two member sessions never share
 //! a slot, a bind is idempotent, a release is fenced by generation, and
 //! the sweeper finds slots whose holder is gone and pods to retire.
 //!
@@ -13,7 +13,7 @@ use sqlx::postgres::PgConnection;
 
 use daimyo_store::sandboxes::{self, NewSandbox, OwnerKind};
 use daimyo_store::sessions::{self, NewSession};
-use daimyo_store::swarm_hands::{self, Bind, SlotState};
+use daimyo_store::swarm_sandbox_slots::{self, Bind, SlotState};
 use daimyo_store::swarms::{self, NewSwarm};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SwarmId};
 use daimyo_types::session::SessionState;
@@ -80,7 +80,7 @@ async fn pod(conn: &mut PgConnection, swarm: &str, containers: i32) -> String {
     )
     .await
     .unwrap();
-    swarm_hands::set_pod(conn, swarm, ORG, &id, containers, 900)
+    swarm_sandbox_slots::set_pod(conn, swarm, ORG, &id, containers, 900)
         .await
         .unwrap();
     id
@@ -116,7 +116,7 @@ async fn member(conn: &mut PgConnection, swarm: &str, alias: &str) -> String {
     id
 }
 
-fn bound(bind: Bind) -> swarm_hands::Slot {
+fn bound(bind: Bind) -> swarm_sandbox_slots::Slot {
     match bind {
         Bind::Bound(slot) => slot,
         other => panic!("not bound: {other:?}"),
@@ -143,7 +143,7 @@ async fn concurrent_members_never_share_a_slot_and_a_retry_keeps_it() {
         tasks.push(tokio::spawn(async move {
             let mut conn = PgConnection::connect(&url).await.unwrap();
             let mut tx = conn.begin().await.unwrap();
-            let bind = swarm_hands::bind(
+            let bind = swarm_sandbox_slots::bind(
                 &mut tx,
                 &swarm,
                 &sandbox,
@@ -177,11 +177,13 @@ async fn concurrent_members_never_share_a_slot_and_a_retry_keeps_it() {
     assert_eq!(full, 2);
 
     // A bound member binding again (a retried request) gets its own slot back.
-    let rows = swarm_hands::slots(&mut setup, &sandbox).await.unwrap();
+    let rows = swarm_sandbox_slots::slots(&mut setup, &sandbox)
+        .await
+        .unwrap();
     let first = rows.iter().find(|s| s.slot == 0).unwrap().clone();
     let holder = first.session_id.clone().unwrap();
     let again = bound(
-        swarm_hands::bind(&mut setup, &swarm, &sandbox, &holder, "x")
+        swarm_sandbox_slots::bind(&mut setup, &swarm, &sandbox, &holder, "x")
             .await
             .unwrap(),
     );
@@ -205,7 +207,7 @@ async fn the_same_session_binding_twice_at_once_gets_one_slot() {
         tasks.push(tokio::spawn(async move {
             let mut conn = PgConnection::connect(&url).await.unwrap();
             let mut tx = conn.begin().await.unwrap();
-            let bind = swarm_hands::bind(&mut tx, &swarm, &sandbox, &session, "builder-1")
+            let bind = swarm_sandbox_slots::bind(&mut tx, &swarm, &sandbox, &session, "builder-1")
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
@@ -217,7 +219,7 @@ async fn the_same_session_binding_twice_at_once_gets_one_slot() {
         seen.insert(task.await.unwrap());
     }
     assert_eq!(seen.len(), 1, "one session, one slot: {seen:?}");
-    let held: Vec<_> = swarm_hands::slots(&mut setup, &sandbox)
+    let held: Vec<_> = swarm_sandbox_slots::slots(&mut setup, &sandbox)
         .await
         .unwrap()
         .into_iter()
@@ -235,12 +237,12 @@ async fn release_is_fenced_by_generation_and_frees_the_slot_for_the_next_member(
     let a = member(&mut conn, &swarm, "builder-1").await;
     let b = member(&mut conn, &swarm, "builder-2").await;
     let slot = bound(
-        swarm_hands::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
             .await
             .unwrap(),
     );
     assert_eq!(
-        swarm_hands::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
             .await
             .unwrap(),
         Bind::Full { slots: 1 }
@@ -248,43 +250,44 @@ async fn release_is_fenced_by_generation_and_frees_the_slot_for_the_next_member(
 
     // A stale generation cannot start a release.
     assert!(
-        swarm_hands::begin_release(&mut conn, &sandbox, slot.slot, slot.generation - 1)
+        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, slot.slot, slot.generation - 1)
             .await
             .unwrap()
             .is_none()
     );
-    let releasing = swarm_hands::begin_release(&mut conn, &sandbox, slot.slot, slot.generation)
-        .await
-        .unwrap()
-        .expect("release starts");
+    let releasing =
+        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, slot.slot, slot.generation)
+            .await
+            .unwrap()
+            .expect("release starts");
     assert_eq!(releasing.state, SlotState::Releasing);
     assert!(releasing.generation > slot.generation);
     // While it resets, its holder cannot rebind and nobody else gets it.
     assert!(matches!(
-        swarm_hands::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
             .await
             .unwrap(),
         Bind::Releasing(_)
     ));
     assert_eq!(
-        swarm_hands::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
             .await
             .unwrap(),
         Bind::Full { slots: 1 }
     );
     // The earlier generation cannot finish it, the release's own can.
     assert!(
-        !swarm_hands::finish_release(&mut conn, &sandbox, slot.slot, slot.generation)
+        !swarm_sandbox_slots::finish_release(&mut conn, &sandbox, slot.slot, slot.generation)
             .await
             .unwrap()
     );
     assert!(
-        swarm_hands::finish_release(&mut conn, &sandbox, slot.slot, releasing.generation)
+        swarm_sandbox_slots::finish_release(&mut conn, &sandbox, slot.slot, releasing.generation)
             .await
             .unwrap()
     );
     let next = bound(
-        swarm_hands::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
             .await
             .unwrap(),
     );
@@ -292,17 +295,17 @@ async fn release_is_fenced_by_generation_and_frees_the_slot_for_the_next_member(
     // marks it prepared.
     assert!(!next.prepared);
     assert!(
-        !swarm_hands::mark_prepared(&mut conn, &sandbox, next.slot, next.generation - 1)
+        !swarm_sandbox_slots::mark_prepared(&mut conn, &sandbox, next.slot, next.generation - 1)
             .await
             .unwrap()
     );
     assert!(
-        swarm_hands::mark_prepared(&mut conn, &sandbox, next.slot, next.generation)
+        swarm_sandbox_slots::mark_prepared(&mut conn, &sandbox, next.slot, next.generation)
             .await
             .unwrap()
     );
     assert!(
-        swarm_hands::held_by(&mut conn, &swarm, &b)
+        swarm_sandbox_slots::held_by(&mut conn, &swarm, &b)
             .await
             .unwrap()
             .unwrap()
@@ -318,7 +321,7 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
     let (_db, url) = fresh().await;
     let mut conn = PgConnection::connect(&url).await.unwrap();
     let swarm = swarm(&mut conn).await;
-    swarm_hands::declare(
+    swarm_sandbox_slots::declare(
         &mut conn,
         &swarm,
         Some(&json!({"class": "swarm-vm", "roles": ["builder"]})),
@@ -336,7 +339,7 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
         (&stuck, "builder-3"),
     ] {
         bound(
-            swarm_hands::bind(&mut conn, &swarm, &sandbox, session, alias)
+            swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, session, alias)
                 .await
                 .unwrap(),
         );
@@ -346,22 +349,22 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
         .execute(&mut conn)
         .await
         .unwrap();
-    let stuck_slot = swarm_hands::held_by(&mut conn, &swarm, &stuck)
+    let stuck_slot = swarm_sandbox_slots::held_by(&mut conn, &swarm, &stuck)
         .await
         .unwrap()
         .unwrap();
-    swarm_hands::begin_release(&mut conn, &sandbox, stuck_slot.slot, stuck_slot.generation)
+    swarm_sandbox_slots::begin_release(&mut conn, &sandbox, stuck_slot.slot, stuck_slot.generation)
         .await
         .unwrap()
         .unwrap();
 
     let now = Utc::now();
-    let found = swarm_hands::to_release(&mut conn, now - ChronoDuration::minutes(5), 10)
+    let found = swarm_sandbox_slots::to_release(&mut conn, now - ChronoDuration::minutes(5), 10)
         .await
         .unwrap();
     let holders: Vec<_> = found.iter().filter_map(|s| s.session_id.clone()).collect();
     assert_eq!(holders, vec![closed.clone()], "a fresh reset is not stuck");
-    let found = swarm_hands::to_release(&mut conn, now + ChronoDuration::minutes(1), 10)
+    let found = swarm_sandbox_slots::to_release(&mut conn, now + ChronoDuration::minutes(1), 10)
         .await
         .unwrap();
     let holders: BTreeSet<_> = found.iter().filter_map(|s| s.session_id.clone()).collect();
@@ -376,13 +379,13 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
     };
     set_state("failed").execute(&mut conn).await.unwrap();
     assert!(
-        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now(), 10)
             .await
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        swarm_hands::to_retire(&mut conn, Utc::now() + ChronoDuration::minutes(1), 10)
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now() + ChronoDuration::minutes(1), 10)
             .await
             .unwrap()
             .len(),
@@ -392,32 +395,33 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
 
     // Held slots keep the pod; past its idle time with every slot free it goes.
     assert!(
-        swarm_hands::to_retire(&mut conn, now + ChronoDuration::hours(1), 10)
+        swarm_sandbox_slots::to_retire(&mut conn, now + ChronoDuration::hours(1), 10)
             .await
             .unwrap()
             .is_empty()
     );
-    sqlx::query("UPDATE swarm_hands SET state = 'free', session_id = NULL, alias = NULL")
+    sqlx::query("UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL")
         .execute(&mut conn)
         .await
         .unwrap();
     assert!(
-        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now(), 10)
             .await
             .unwrap()
             .is_empty(),
         "just freed: not idle yet"
     );
-    let retire = swarm_hands::to_retire(&mut conn, Utc::now() + ChronoDuration::minutes(16), 10)
-        .await
-        .unwrap();
+    let retire =
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now() + ChronoDuration::minutes(16), 10)
+            .await
+            .unwrap();
     assert_eq!(
         retire,
         vec![(swarm.clone(), ORG.to_owned(), sandbox.clone())]
     );
     // A closed swarm's pod goes at once.
     bound(
-        swarm_hands::bind(&mut conn, &swarm, &sandbox, &alive, "builder-1")
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &alive, "builder-1")
             .await
             .unwrap(),
     );
@@ -427,25 +431,25 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
         .await
         .unwrap();
     assert_eq!(
-        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now(), 10)
             .await
             .unwrap()
             .len(),
         1
     );
     assert!(
-        swarm_hands::clear_pod(&mut conn, &swarm, &sandbox)
+        swarm_sandbox_slots::clear_pod(&mut conn, &swarm, &sandbox)
             .await
             .unwrap()
     );
     assert!(
-        swarm_hands::slots(&mut conn, &sandbox)
+        swarm_sandbox_slots::slots(&mut conn, &sandbox)
             .await
             .unwrap()
             .is_empty()
     );
     assert!(
-        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now(), 10)
             .await
             .unwrap()
             .is_empty()

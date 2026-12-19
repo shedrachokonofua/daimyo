@@ -1,15 +1,15 @@
-//! A hands member's session workspace (roadmap #42) in its container.
+//! A swarm sandbox member's session workspace (roadmap #42) in its container.
 //!
 //! When a member binds a container, the mounts of its session under `/work`
 //! are materialized into the container's work directory: a read-only mount
 //! is synced to its version, and the live copy of a writable mount is
 //! claimed (under a fresh epoch from the lease fencing sequence) and synced.
-//! At each sync point (the end of a member's turn, `hands/sync`, and its
+//! At each sync point (the end of a member's turn, `sandbox/sync`, and its
 //! release) the writable mounts whose live copy is still this container are
 //! snapshotted and committed, fenced by that epoch. Local-only mounts
 //! (scratch, caches) and mounts outside `/work` are not materialized.
 //!
-//! [`HandsTarget`] is the `daimyo_vfs` materialization target of one mount
+//! [`MemberTarget`] is the `daimyo_vfs` materialization target of one mount
 //! in one container: `daimyo-exec target` scans, puts, removes and pulls
 //! files there under the member's own Landlock policy.
 
@@ -25,7 +25,7 @@ use daimyo_exec::WORK_DIR;
 use daimyo_exec::proto::{Entry, TargetReply, TargetRequest};
 use daimyo_store::Store;
 use daimyo_store::sandboxes::SandboxRow;
-use daimyo_store::swarm_hands::Slot;
+use daimyo_store::swarm_sandbox_slots::Slot;
 use daimyo_store::vfs::{self, Decided, MountRow};
 use daimyo_types::ids::OrgName;
 use daimyo_vfs::backends::journal::JournalBackend;
@@ -41,7 +41,7 @@ use crate::error::{Result, SandboxError};
 use crate::exec::{BoxStream, Target};
 use crate::manifest::{self, EXEC_BIN};
 
-/// The agent's view of the work root, where hands mounts live.
+/// The agent's view of the work root, where member mounts live.
 const WORK_MOUNT: &str = "/work";
 /// The most bytes of file bodies one `put` carries.
 const PUT_BATCH: usize = 16 * 1024 * 1024;
@@ -66,7 +66,7 @@ pub fn work_relative(path: &str) -> Option<String> {
 /// The live-copy location of mount `path` in a member's container: unique
 /// per tenancy (a session binds one container once).
 pub fn location(sandbox: &str, slot: i32, session: &str, path: &str) -> String {
-    format!("hands:{sandbox}/{slot}/{session}:{path}")
+    format!("swarm-sandbox:{sandbox}/{slot}/{session}:{path}")
 }
 
 /// What `daimyo-exec target` skips while scanning a mount with `filter`;
@@ -105,13 +105,13 @@ pub trait TargetRunner: Send + Sync {
 }
 
 /// One mount's directory in one container, as a `daimyo_vfs` target.
-pub struct HandsTarget {
+pub struct MemberTarget {
     runner: Arc<dyn TargetRunner>,
     root: String,
     location: String,
 }
 
-impl HandsTarget {
+impl MemberTarget {
     /// The directory `root` (work-relative) reached through `runner`.
     pub fn new(runner: Arc<dyn TargetRunner>, root: String, location: String) -> Self {
         Self {
@@ -131,7 +131,7 @@ impl HandsTarget {
 }
 
 #[async_trait]
-impl MaterializationTarget for HandsTarget {
+impl MaterializationTarget for MemberTarget {
     fn location(&self) -> &str {
         &self.location
     }
@@ -240,7 +240,7 @@ impl MaterializationTarget for HandsTarget {
     }
 }
 
-/// `daimyo-exec target` in one hands container, over `pods/exec`, under
+/// `daimyo-exec target` in one member container, over `pods/exec`, under
 /// Landlock with the work directory alone writable.
 struct ExecRunner {
     service: SandboxService,
@@ -287,7 +287,7 @@ impl SandboxService {
             daimyo_store::StoreError::invalid_id("org", pod.org_id.clone(), source)
         })?;
         let pods = self.pods(&org);
-        let container = manifest::hand_container(u32::try_from(slot).unwrap_or(0));
+        let container = manifest::slot_container(u32::try_from(slot).unwrap_or(0));
         let req = ExecRequest {
             command: argv,
             cwd: None,
@@ -310,18 +310,18 @@ impl SandboxService {
         while let Some(event) = events.next().await {
             match event? {
                 ExecEvent::Stdout { data, encoding } => {
-                    super::hands::push_capped(
+                    super::swarm_sandbox::push_capped(
                         &mut stdout,
-                        &super::hands::chunk(data, encoding),
+                        &super::swarm_sandbox::chunk(data, encoding),
                         cap,
                         &mut over,
                     );
                 }
                 ExecEvent::Stderr { data, encoding } => {
                     let mut ignored = false;
-                    super::hands::push_capped(
+                    super::swarm_sandbox::push_capped(
                         &mut stderr,
-                        &super::hands::chunk(data, encoding),
+                        &super::swarm_sandbox::chunk(data, encoding),
                         8192,
                         &mut ignored,
                     );
@@ -375,8 +375,8 @@ impl SandboxService {
         session: &str,
         mount: &MountRow,
         root: String,
-    ) -> HandsTarget {
-        HandsTarget::new(
+    ) -> MemberTarget {
+        MemberTarget::new(
             Arc::new(ExecRunner {
                 service: self.clone(),
                 pod: pod.clone(),
@@ -405,7 +405,7 @@ impl SandboxService {
             .await?
             .ok_or_else(|| SandboxError::Invalid {
                 detail: "this server keeps no workspace storage, so the session's mounts cannot \
-                         be materialized in its hands"
+                         be materialized in its container"
                     .to_owned(),
             })?;
         materialize(
@@ -457,7 +457,7 @@ async fn session_mounts(store: &Store, org: &OrgName, session: &str) -> Result<V
     Ok(vfs::mounts(&mut tx, org.as_str(), session).await?)
 }
 
-/// Whether a mount is materialized in hands: under `/work` and not
+/// Whether a mount is materialized in a member container: under `/work` and not
 /// local-only (scratch and caches stay wherever they are).
 fn materialized(row: &MountRow) -> bool {
     !matches!(row.source_kind.as_str(), "scratch" | "cache") && work_relative(&row.path).is_some()
@@ -469,7 +469,7 @@ fn live_here(row: &MountRow, location: &str) -> bool {
 }
 
 /// The target of one mount at its work-relative directory.
-type TargetOf<'a> = dyn Fn(&MountRow, String) -> HandsTarget + Send + Sync + 'a;
+type TargetOf<'a> = dyn Fn(&MountRow, String) -> MemberTarget + Send + Sync + 'a;
 
 /// Syncs every materialized mount of `rows` into its target, claiming the
 /// live copy of each writable one first.
@@ -691,10 +691,10 @@ mod tests {
         }
     }
 
-    /// The hands target and a local directory agree on what a sync writes
+    /// The member target and a local directory agree on what a sync writes
     /// and what a snapshot reads, through a real journal backend.
     #[tokio::test]
-    async fn a_hands_target_round_trips_a_version_like_a_local_directory() {
+    async fn a_member_target_round_trips_a_version_like_a_local_directory() {
         let store = Arc::new(object_store::memory::InMemory::new());
         let backend = JournalBackend::new(store, "ws/");
         let dir = tempfile::tempdir().unwrap();
@@ -717,8 +717,8 @@ mod tests {
             .version;
 
         let memory = Arc::new(Memory::default());
-        let hands = HandsTarget::new(memory.clone(), "app".into(), "hands:x".into());
-        let report = backend.sync(&hands, Some(&v1), &filter).await.unwrap();
+        let member = MemberTarget::new(memory.clone(), "app".into(), "swarm-sandbox:x".into());
+        let report = backend.sync(&member, Some(&v1), &filter).await.unwrap();
         assert_eq!(report.written.len(), 3, "{report:?}");
         let files = memory.files.lock().unwrap().clone();
         assert_eq!(
@@ -729,12 +729,12 @@ mod tests {
         assert_eq!(files["latest"].link.as_deref(), Some("app/main.rs"));
         assert!(!files.contains_key("app/target/debug/out"), "excluded");
 
-        // Unchanged, a snapshot of the hands copy is the same version.
-        let same = backend.snapshot(Some(&v1), &hands, &filter).await.unwrap();
+        // Unchanged, a snapshot of the member copy is the same version.
+        let same = backend.snapshot(Some(&v1), &member, &filter).await.unwrap();
         assert_eq!(same.version, v1);
         // A change there becomes a new version a local sync reproduces;
         // build outputs in the container stay out of it.
-        hands
+        member
             .write({
                 let mut tar = TarWriter::new();
                 tar.append(&TarFile {
@@ -755,9 +755,9 @@ mod tests {
             })
             .await
             .unwrap();
-        hands.remove(vec!["run.sh".into()]).await.unwrap();
+        member.remove(vec!["run.sh".into()]).await.unwrap();
         let v2 = backend
-            .snapshot(Some(&v1), &hands, &filter)
+            .snapshot(Some(&v1), &member, &filter)
             .await
             .unwrap()
             .version;
@@ -865,7 +865,7 @@ mod tests {
         let at = |n: u32| {
             let disks = disks.clone();
             move |row: &MountRow, rel: String| {
-                HandsTarget::new(
+                MemberTarget::new(
                     disks[&row.path].clone(),
                     rel,
                     location("hp", n as i32, "s1", &row.path),

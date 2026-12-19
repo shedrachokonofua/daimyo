@@ -31,9 +31,9 @@ pub const LABEL_OWNER_TASK: &str = "daimyo.shdr.ch/owner-task";
 /// The single container of a sandbox pod.
 pub const CONTAINER: &str = "sandbox";
 
-/// Label carrying the swarm id on a swarm's hands pod.
+/// Label carrying the swarm id on a swarm's swarm pod.
 pub const LABEL_SWARM: &str = "daimyo.shdr.ch/swarm";
-/// Where every hands container sees `daimyo-exec` (a read-only volume).
+/// Where every member container sees `daimyo-exec` (a read-only volume).
 pub const EXEC_BIN: &str = "/opt/daimyo/bin/daimyo-exec";
 /// The directory of [`EXEC_BIN`].
 const EXEC_BIN_DIR: &str = "/opt/daimyo/bin";
@@ -44,9 +44,9 @@ pub const EXEC_IMAGE_BIN: &str = "/daimyo-exec";
 /// The init container copying `daimyo-exec` into [`EXEC_BIN_VOLUME`].
 const INSTALL_EXEC_CONTAINER: &str = "install-exec";
 
-/// The container of hands slot `slot`.
-pub fn hand_container(slot: u32) -> String {
-    format!("hand-{slot}")
+/// The container of member slot `slot`.
+pub fn slot_container(slot: u32) -> String {
+    format!("slot-{slot}")
 }
 
 /// Where the guest sees its scratch volume.
@@ -87,16 +87,16 @@ pub struct PodRequest<'a> {
     pub nix: bool,
     /// `SandboxClassSpec.runtimeClassName`; the server's when absent.
     pub runtime_class: Option<&'a str>,
-    /// A swarm's hands pod instead of a single-container sandbox.
-    pub hands: Option<HandsLayout<'a>>,
+    /// A swarm's swarm pod instead of a single-container sandbox.
+    pub swarm_pod: Option<SwarmPodLayout<'a>>,
 }
 
-/// The shape of a swarm's hands pod ([`hands_pod`]).
+/// The shape of a swarm's swarm pod ([`swarm_pod`]).
 #[derive(Clone, Copy, Debug)]
-pub struct HandsLayout<'a> {
+pub struct SwarmPodLayout<'a> {
     /// The swarm the pod serves.
     pub swarm: &'a str,
-    /// One container per member that may hold hands at once.
+    /// One container per member that may hold one at once.
     pub containers: u32,
     /// The class's swarm-shared settings.
     pub shared: &'a SwarmSharedSpec,
@@ -122,8 +122,8 @@ const NIX_CONFIG_SIZE: &str = "1Mi";
 /// container, a writable `/nix` store outside `/workspace` owned by the
 /// sandbox uid, `/etc/nix/nix.conf` and the Nix environment.
 pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
-    if let Some(hands) = req.hands {
-        return hands_pod(req, hands, cfg);
+    if let Some(layout) = req.swarm_pod {
+        return swarm_pod(req, layout, cfg);
     }
     let nix_cfg = cfg.nix.as_ref().filter(|_| req.nix);
     let pull_secrets = if cfg.image_pull_secrets.is_empty() {
@@ -178,8 +178,8 @@ fn pull_secrets(cfg: &SandboxConfig) -> Option<Vec<LocalObjectReference>> {
     })
 }
 
-/// Builds a swarm's hands pod: one pod per swarm, `hands.containers`
-/// containers named [`hand_container`], each the class image with
+/// Builds a swarm's swarm pod: one pod per swarm, `layout.containers`
+/// containers named [`slot_container`], each the class image with
 /// `daimyo-exec init` as its reaping PID 1, the restricted security
 /// profile, its own work volume at `/workspace` and no resources of its
 /// own. The class's CPU and memory are the pod's (`spec.resources`), so any
@@ -190,10 +190,10 @@ fn pull_secrets(cfg: &SandboxConfig) -> Option<Vec<LocalObjectReference>> {
 /// exec image into a volume every container mounts read-only, so any class
 /// image works. The class's shared caches are emptyDirs mounted read-write
 /// in every container; a Nix class shares one `/nix` store.
-pub fn hands_pod(req: &PodRequest<'_>, hands: HandsLayout<'_>, cfg: &SandboxConfig) -> Pod {
+pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &SandboxConfig) -> Pod {
     let nix_cfg = cfg.nix.as_ref().filter(|_| req.nix);
     let mut labels = labels(req);
-    labels.insert(LABEL_SWARM.to_owned(), hands.swarm.to_owned());
+    labels.insert(LABEL_SWARM.to_owned(), layout.swarm.to_owned());
     let mut init = vec![Container {
         name: INSTALL_EXEC_CONTAINER.to_owned(),
         image: Some(cfg.exec_image.clone()),
@@ -217,8 +217,8 @@ pub fn hands_pod(req: &PodRequest<'_>, hands: HandsLayout<'_>, cfg: &SandboxConf
         install.resources = None;
         init.push(install);
     }
-    let containers = (0..hands.containers)
-        .map(|slot| hand(req, cfg, hands, slot, nix_cfg.is_some()))
+    let containers = (0..layout.containers)
+        .map(|slot| slot_spec(req, cfg, layout, slot, nix_cfg.is_some()))
         .collect();
     let mut volumes = vec![Volume {
         name: EXEC_BIN_VOLUME.to_owned(),
@@ -228,7 +228,7 @@ pub fn hands_pod(req: &PodRequest<'_>, hands: HandsLayout<'_>, cfg: &SandboxConf
         }),
         ..Volume::default()
     }];
-    for slot in 0..hands.containers {
+    for slot in 0..layout.containers {
         volumes.push(Volume {
             name: work_volume(slot),
             empty_dir: Some(EmptyDirVolumeSource {
@@ -238,7 +238,7 @@ pub fn hands_pod(req: &PodRequest<'_>, hands: HandsLayout<'_>, cfg: &SandboxConf
             ..Volume::default()
         });
     }
-    for cache in &hands.shared.caches {
+    for cache in &layout.shared.caches {
         volumes.push(Volume {
             name: cache_volume(&cache.name),
             empty_dir: Some(EmptyDirVolumeSource {
@@ -290,7 +290,7 @@ pub fn hands_pod(req: &PodRequest<'_>, hands: HandsLayout<'_>, cfg: &SandboxConf
     }
 }
 
-/// The work volume of hands slot `slot`.
+/// The work volume of member slot `slot`.
 fn work_volume(slot: u32) -> String {
     format!("work-{slot}")
 }
@@ -300,14 +300,14 @@ fn cache_volume(name: &str) -> String {
     format!("cache-{name}")
 }
 
-/// `HOME` of every hands container: inside its own work volume, so a
+/// `HOME` of every member container: inside its own work volume, so a
 /// member's release wipes it.
-pub const HANDS_HOME: &str = "/workspace/home";
+pub const SLOT_HOME: &str = "/workspace/home";
 
-fn hand(
+fn slot_spec(
     req: &PodRequest<'_>,
     cfg: &SandboxConfig,
-    hands: HandsLayout<'_>,
+    layout: SwarmPodLayout<'_>,
     slot: u32,
     has_nix: bool,
 ) -> Container {
@@ -323,7 +323,7 @@ fn hand(
         .collect();
     env.push(EnvVar {
         name: "HOME".to_owned(),
-        value: Some(HANDS_HOME.to_owned()),
+        value: Some(SLOT_HOME.to_owned()),
         ..EnvVar::default()
     });
     let mut mounts = vec![
@@ -339,7 +339,7 @@ fn hand(
             ..VolumeMount::default()
         },
     ];
-    for cache in &hands.shared.caches {
+    for cache in &layout.shared.caches {
         mounts.push(VolumeMount {
             name: cache_volume(&cache.name),
             mount_path: cache.path.clone(),
@@ -359,7 +359,7 @@ fn hand(
         mounts.extend(nix::runtime_mounts());
     }
     Container {
-        name: hand_container(slot),
+        name: slot_container(slot),
         image: Some(req.image.to_owned()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
         command: Some(vec![EXEC_BIN.to_owned(), "init".to_owned()]),

@@ -92,8 +92,8 @@ spec:
                 type: string
               swarm:
                 description: |-
-                  Swarm-shared mode: the class backs a swarm's hands (one pod per
-                  swarm, one container per member with hands); `resources` become
+                  Swarm-shared mode: the class backs a swarm sandbox (one pod per
+                  swarm, one container per member of its roles); `resources` become
                   pod-level and containers state none.
                 nullable: true
                 properties:

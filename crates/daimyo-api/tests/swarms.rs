@@ -1001,11 +1001,11 @@ async fn stage2_keyed_sessions_swarms_and_alarms_http_roundtrip() {
     assert_eq!(listed_swarms["items"][0]["id"], wid);
 }
 
-/// Swarm hands (roadmap #17): a declaration needs a swarm-shared class the
-/// caller may create sandboxes of; members of a named role see their hands
-/// described, others see none, and only the swarm's own members may call.
+/// Swarm sandbox (roadmap #17): a declaration needs a swarm-shared class the
+/// caller may create sandboxes of; members of a named role get a member
+/// container described, others see none, and only the swarm's own members may call.
 #[tokio::test]
-async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
+async fn swarm_sandboxes_are_declared_on_a_swarm_shared_class_for_named_roles() {
     let fx = Fixture::new().await;
     let image = "registry.example/vm@sha256:0000000000000000000000000000000000000000000000000000000000000000";
     {
@@ -1057,10 +1057,10 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
             "POST",
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
             &metatron,
-            Some("hands-create-solo"),
+            Some("swarm-sandbox-create-solo"),
             Some(json!({
                 "members": [{ "agent": AGENT, "operation": OPERATION, "alias": "builder-1" }],
-                "hands": { "class": "solo", "roles": ["builder"] },
+                "sandbox": { "class": "solo", "roles": ["builder"] },
             })),
         )
         .await;
@@ -1071,13 +1071,13 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
             "POST",
             &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
             &metatron,
-            Some("hands-create"),
+            Some("swarm-sandbox-create"),
             Some(json!({
                 "members": [
                     { "agent": AGENT, "operation": OPERATION, "alias": "builder-1" },
                     { "agent": AGENT, "operation": OPERATION, "alias": "scout" }
                 ],
-                "hands": { "class": "swarm-vm", "roles": ["builder"] },
+                "sandbox": { "class": "swarm-vm", "roles": ["builder"] },
             })),
         )
         .await;
@@ -1092,28 +1092,28 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
         .unwrap()
         .to_owned();
 
-    let (status, hands) = fx
+    let (status, decl) = fx
         .json_req(
             "GET",
-            &format!("/v1/swarms/{swarm}/hands"),
+            &format!("/v1/swarms/{swarm}/sandbox"),
             &metatron,
             None,
             None,
         )
         .await;
-    assert_eq!(status, StatusCode::OK, "{hands}");
+    assert_eq!(status, StatusCode::OK, "{decl}");
     assert_eq!(
-        hands["hands"],
+        decl["sandbox"],
         json!({ "class": "swarm-vm", "roles": ["builder"] })
     );
     assert!(
-        hands.get("sandbox").is_none(),
-        "no pod before the first call: {hands}"
+        decl.get("pod").is_none(),
+        "no pod before the first call: {decl}"
     );
     let (status, _) = fx
         .json_req(
             "GET",
-            &format!("/v1/swarms/{swarm}/hands"),
+            &format!("/v1/swarms/{swarm}/sandbox"),
             &stranger,
             None,
             None,
@@ -1143,7 +1143,7 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
         let (status, problem) = fx
             .json_req(
                 "PUT",
-                &format!("/v1/swarms/{swarm}/hands"),
+                &format!("/v1/swarms/{swarm}/sandbox"),
                 &metatron,
                 None,
                 Some(body.clone()),
@@ -1152,13 +1152,13 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
         assert_eq!(status, want, "{body}: {problem}");
     }
 
-    // The builder sees its hands; the scout has none.
+    // The builder sees its container; the scout has none.
     let builder = fx.member_token(&swarm, "builder-1", &builder_sid).await;
     let scout = fx.member_token(&swarm, "scout", &scout_sid).await;
     let (status, me) = fx
         .json_req(
             "GET",
-            &format!("/v1/swarms/{swarm}/hands/me"),
+            &format!("/v1/swarms/{swarm}/sandbox/me"),
             &builder,
             None,
             None,
@@ -1176,7 +1176,7 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
     let (status, me) = fx
         .json_req(
             "GET",
-            &format!("/v1/swarms/{swarm}/hands/me"),
+            &format!("/v1/swarms/{swarm}/sandbox/me"),
             &scout,
             None,
             None,
@@ -1187,7 +1187,7 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
     let (status, refused) = fx
         .json_req(
             "POST",
-            &format!("/v1/swarms/{swarm}/hands/calls"),
+            &format!("/v1/swarms/{swarm}/sandbox/calls"),
             &scout,
             None,
             Some(json!({ "op": "glob", "pattern": "**" })),
@@ -1198,7 +1198,7 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
     let (status, _) = fx
         .json_req(
             "POST",
-            &format!("/v1/swarms/{swarm}/hands/calls"),
+            &format!("/v1/swarms/{swarm}/sandbox/calls"),
             &metatron,
             None,
             Some(json!({ "op": "glob", "pattern": "**" })),
@@ -1206,11 +1206,11 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Dropping the hands turns the builder's off.
+    // Dropping the declaration turns the builder's off.
     let (status, _) = fx
         .json_req(
             "DELETE",
-            &format!("/v1/swarms/{swarm}/hands"),
+            &format!("/v1/swarms/{swarm}/sandbox"),
             &metatron,
             None,
             None,
@@ -1220,7 +1220,7 @@ async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
     let (_, me) = fx
         .json_req(
             "GET",
-            &format!("/v1/swarms/{swarm}/hands/me"),
+            &format!("/v1/swarms/{swarm}/sandbox/me"),
             &builder,
             None,
             None,

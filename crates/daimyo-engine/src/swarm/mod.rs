@@ -9,8 +9,8 @@
 #![allow(clippy::result_large_err)]
 
 pub mod governance;
-pub mod hands;
 pub mod machine;
+pub mod sandbox;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -156,7 +156,7 @@ pub struct SwarmBootstrap {
     /// Native shell and file tools for the members of some roles, in
     /// containers of one pod of a swarm-shared sandbox class (roadmap #17).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hands: Option<daimyo_types::swarm::SwarmHands>,
+    pub sandbox: Option<daimyo_types::swarm::SwarmSandboxSpec>,
     /// Data stores attached to the swarm (its members use them).
     #[serde(default, alias = "attachments", skip_serializing_if = "Vec::is_empty")]
     pub stores: Vec<BootstrapStore>,
@@ -974,9 +974,9 @@ impl Swarms {
             self.put_roles_in(tx, principal, caller, &row, &b.roles)
                 .await?;
         }
-        if let Some(hands) = &b.hands {
+        if let Some(sandbox) = &b.sandbox {
             let row = load_swarm(tx, id).await?;
-            self.put_hands_in(tx, principal, caller, &row, hands)
+            self.put_sandbox_in(tx, principal, caller, &row, sandbox)
                 .await?;
         }
         for (alias, member) in &b.workflow_members {

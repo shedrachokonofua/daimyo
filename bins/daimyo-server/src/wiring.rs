@@ -1034,7 +1034,7 @@ async fn sandbox_service(
         cfg,
         Arc::new(StorePolicies::new(store.share())),
     )
-    // A swarm hands member's session mounts (roadmap #42) are materialized
+    // A swarm sandbox member's session mounts (roadmap #42) are materialized
     // in its container from the org's bucket.
     .with_workspace_stores(Arc::new(daimyo_archive::ObjectStores::new(
         &daimyo_archive::StorageConfig {
@@ -1060,7 +1060,7 @@ async fn sandbox_service(
         .unwrap_or_default();
     Arc::new(match scope {
         crate::config::GitProxyScope::All => service.with_exec_env(hook),
-        crate::config::GitProxyScope::Hands => service.with_hands_exec_env(hook),
+        crate::config::GitProxyScope::SwarmSandbox => service.with_member_exec_env(hook),
     })
 }
 

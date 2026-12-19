@@ -1,6 +1,6 @@
-//! The hands protocol: one JSON [`Request`] in, one JSON [`Reply`] out.
+//! The member protocol of a swarm sandbox: one JSON [`Request`] in, one JSON [`Reply`] out.
 //!
-//! The server's `POST /v1/swarms/{id}/hands/calls` takes a [`Request`] from a
+//! The server's `POST /v1/swarms/{id}/sandbox/calls` takes a [`Request`] from a
 //! member and answers a [`Reply`]. It runs [`Request::Exec`] itself through
 //! `daimyo-exec shell`, and hands every other request to `daimyo-exec op` on
 //! stdin, whose stdout is the reply. Paths are relative to the member's work
@@ -194,12 +194,12 @@ impl Reply {
     }
 }
 
-/// What a member learns about its hands before using them
-/// (`GET /v1/swarms/{id}/hands/me`).
+/// What a member learns about its container before using it
+/// (`GET /v1/swarms/{id}/sandbox/me`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Describe {
-    /// Whether the caller's role has hands at all.
+    /// Whether the caller's role has a member container at all.
     pub enabled: bool,
     /// Free text about the environment, for the model.
     #[serde(default)]

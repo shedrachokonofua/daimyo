@@ -463,17 +463,17 @@ config:
     # -- Seconds, from the same start, a launch waits while the pod's image is
     # still pulling (cold multi-hundred-MB images); empty uses 600.
     imagePullTimeoutSecs: ""
-    # -- Image holding the static `/daimyo-exec` that swarm hands pods install
+    # -- Image holding the static `/daimyo-exec` that swarm pods install
     # (roadmap #17); empty uses the launcher's sidecar image, which carries it.
     execImage: ""
     # -- The `/v1/git/` proxy (§10.3): git inside a sandbox exec gets an
-    # exec-scoped token for the workload's own grants. Swarm hands need it;
-    # `scope: hands` keeps plain sandbox execs without a token (`all` gives
-    # every workload sandbox exec one). Sandbox pods must be allowed egress
+    # exec-scoped token for the workload's own grants. Swarm sandbox members
+    # need it; `scope: swarm-sandbox` keeps plain sandbox execs without a
+    # token (`all` gives every workload sandbox exec one). Sandbox pods must be allowed egress
     # to `baseUrl` (empty: `<publicBaseUrl>/v1/git/`).
     gitProxy:
       enabled: true
-      scope: hands
+      scope: swarm-sandbox
       baseUrl: ""
     # -- Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
     # by `agent-sandbox` `SandboxTemplate` / `SandboxWarmPool` resources in `<org>-tasks`.

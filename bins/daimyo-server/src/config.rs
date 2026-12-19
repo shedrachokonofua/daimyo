@@ -765,7 +765,7 @@ pub struct SandboxSection {
     /// absent: sandbox execs then get no git credential at all.
     #[serde(default)]
     pub git_proxy: Option<SandboxGitProxySection>,
-    /// The image holding the static `/daimyo-exec` that swarm hands pods
+    /// The image holding the static `/daimyo-exec` that swarm pods
     /// install (the sidecar image carries it); the launcher's sidecar image
     /// when absent.
     #[serde(default)]
@@ -791,7 +791,7 @@ pub struct SandboxGitProxySection {
     #[serde(default)]
     pub ca_file: Option<std::path::PathBuf>,
     /// Which execs get a token: `all` sandbox execs of workloads (the
-    /// default), or only swarm hands calls (`hands`).
+    /// default), or only swarm sandbox member calls (`swarm-sandbox`).
     #[serde(default)]
     pub scope: GitProxyScope,
 }
@@ -800,11 +800,12 @@ pub struct SandboxGitProxySection {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum GitProxyScope {
-    /// Every workload sandbox exec and every swarm hands call.
+    /// Every workload sandbox exec and every member call.
     #[default]
     All,
-    /// Swarm hands calls only.
-    Hands,
+    /// Swarm sandbox member calls only.
+    #[serde(rename = "swarm-sandbox")]
+    SwarmSandbox,
 }
 
 /// One warm-pool entry under `[sandbox.warmPools]`.
@@ -1455,9 +1456,12 @@ mod tests {
             "http://daimyo.daimyo.svc:8080/v1/git/"
         );
         assert!(toml::from_str::<SandboxSection>("[gitProxy]\nenable = true").is_err());
-        let hands: SandboxSection =
-            toml::from_str("[gitProxy]\nenabled = true\nscope = 'hands'").unwrap();
-        assert_eq!(hands.git_proxy.unwrap().scope, GitProxyScope::Hands);
+        let members: SandboxSection =
+            toml::from_str("[gitProxy]\nenabled = true\nscope = 'swarm-sandbox'").unwrap();
+        assert_eq!(
+            members.git_proxy.unwrap().scope,
+            GitProxyScope::SwarmSandbox
+        );
         assert!(toml::from_str::<SandboxSection>("[gitProxy]\nscope = 'some'").is_err());
     }
 
@@ -1887,13 +1891,13 @@ mod tests {
     }
 
     #[test]
-    fn chart_serves_the_git_proxy_to_swarm_hands_only_by_default() {
+    fn chart_serves_the_git_proxy_to_swarm_sandbox_members_only_by_default() {
         let proxy = rendered_config(&render_chart(&[]))
             .sandbox
             .git_proxy
             .expect("the chart enables the git proxy");
         assert!(proxy.enabled);
-        assert_eq!(proxy.scope, GitProxyScope::Hands);
+        assert_eq!(proxy.scope, GitProxyScope::SwarmSandbox);
         assert!(proxy.base_url.is_none());
         let all = rendered_config(&render_chart(&[
             "--set",

@@ -2426,8 +2426,8 @@ pub struct SandboxClassSpec {
     /// `[sandbox] runtimeClass` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_class_name: Option<String>,
-    /// Swarm-shared mode: the class backs a swarm's hands (one pod per
-    /// swarm, one container per member with hands) instead of standalone
+    /// Swarm-shared mode: the class backs a swarm sandbox (one pod per
+    /// swarm, one container per member of its roles) instead of standalone
     /// sandboxes. See [`SwarmSharedSpec`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm: Option<SwarmSharedSpec>,
@@ -2598,8 +2598,8 @@ struct SandboxClassSpecSchema {
     /// `[sandbox] runtimeClass` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_class_name: Option<String>,
-    /// Swarm-shared mode: the class backs a swarm's hands (one pod per
-    /// swarm, one container per member with hands); `resources` become
+    /// Swarm-shared mode: the class backs a swarm sandbox (one pod per
+    /// swarm, one container per member of its roles); `resources` become
     /// pod-level and containers state none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     swarm: Option<SwarmSharedSpec>,

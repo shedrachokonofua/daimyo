@@ -267,7 +267,7 @@ data:
 
     [sandbox.gitProxy]
     enabled = true
-    scope = {{ .scope | default "hands" | quote }}
+    scope = {{ .scope | default "swarm-sandbox" | quote }}
     {{- with .baseUrl }}
     baseUrl = {{ . | quote }}
     {{- end }}

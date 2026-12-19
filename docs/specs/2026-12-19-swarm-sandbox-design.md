@@ -4,16 +4,23 @@ status: implemented
 roadmap: "#17"
 ---
 
-# Swarm hands
+# Swarm sandbox
 
 Molecule agents run as wasm. A swarm member that builds software needs a
-native shell and native file tools: a compiler, a test runner, `git`. Swarm
-hands give each member of chosen roles its own Linux container. The containers
-belong to one pod per swarm, and that pod runs in a shared Kata VM.
+native shell and native file tools: a compiler, a test runner, `git`. A swarm
+sandbox gives each member of chosen roles its own Linux container. The
+containers belong to one pod per swarm, and that pod runs in a shared Kata VM.
 
-The brain (the molecule agent loop) stays where it runs. Only the stock
-`bash`, `read_file`, `write_file`, `edit_file`, `glob` and `grep` tools
-move to the hands, through molecule's `RemoteWorkspace` hook.
+This extends the swarm-attached sandbox (roadmap D8/#17). An attached
+sandbox (`/v1/swarms/{id}/sandboxes/{name}`, `swarm_sandboxes`) is one
+named sandbox that members share. The swarm sandbox here
+(`/v1/swarms/{id}/sandbox`, `swarm_sandbox_slots`) gives each member its
+own slot: one container of the swarm's one pod, bound to the member.
+
+In brains-and-hands terms, the brain (the molecule agent loop) stays where
+it runs. Only the hands move: the stock `bash`, `read_file`, `write_file`,
+`edit_file`, `glob` and `grep` tools run in the member's container,
+through molecule's `RemoteWorkspace` hook.
 
 Each layer knows only its own concerns:
 
@@ -62,31 +69,31 @@ and must lie outside `/workspace`, `/nix` and `/opt/daimyo`.
 
 ### The swarm
 
-Declare hands at create time or later. Either way the caller needs
+Declare the swarm's `sandbox` at create time or later. Either way the caller needs
 `swarm::manage` on the swarm and `sandbox::create` on the class.
 
 ```json
 POST /v1/orgs/{org}/projects/{project}/swarms
 { "roles": {"builder": {"agent": "molecule", "operation": "chat", "max": 4}},
-  "hands": {"class": "cicada-builder", "roles": ["builder"]} }
+  "sandbox": {"class": "cicada-builder", "roles": ["builder"]} }
 
-PUT    /v1/swarms/{id}/hands   {"class": "cicada-builder", "roles": ["builder"]}
-GET    /v1/swarms/{id}/hands   → {swarm, hands, sandbox?, slots?: [{slot, state, alias}]}
-DELETE /v1/swarms/{id}/hands
+PUT    /v1/swarms/{id}/sandbox   {"class": "cicada-builder", "roles": ["builder"]}
+GET    /v1/swarms/{id}/sandbox   → {swarm, sandbox, pod?, slots?: [{slot, state, alias}]}
+DELETE /v1/swarms/{id}/sandbox
 ```
 
-A member gets hands when its alias is one of the roles, or `<role>-<n>`.
+A member gets a container when its alias is one of the roles, or `<role>-<n>`.
 The declarer's principal is stored with the declaration and owns the pod.
 At pod creation the server checks again that this principal may still
 create sandboxes of the class.
 
 ## The pod
 
-The pod is created lazily, on the first call of a member with hands. It is
-an ordinary `sandboxes` row labelled `{swarm, hands: true}`, and it counts
+The pod is created lazily, on the first call of a member. It is
+an ordinary `sandboxes` row labelled `{swarm, swarmSandbox: true}`, and it counts
 once against the org's sandbox quota.
 
-- **Container count.** Sum, over the hands roles, of each role pool's
+- **Container count.** Sum, over the sandbox roles, of each role pool's
   `max`. A pool with no `max` counts its `min`, and every role counts at
   least 1. A role with no pool counts 1. Swarm pools and the swarm machine's
   pools both count. One pod holds at most 32 containers.
@@ -97,7 +104,7 @@ once against the org's sandbox quota.
   binary from `[sandbox] execImage` (default: the sidecar image) into
   `/opt/daimyo/bin`. With Nix, `install-nix` also runs. Neither states any
   resources.
-- **`hand-<n>` containers.** Each runs the class image with
+- **`slot-<n>` containers.** Each runs the class image with
   `daimyo-exec init` as PID 1, a reaping init. It states no resources and
   has its own `emptyDir` at `/workspace`, with `HOME=/workspace/home`.
   Every cache mounts read-write at its path, and the shared `/nix` mounts
@@ -107,8 +114,8 @@ once against the org's sandbox quota.
 The sandbox reaper's sweep (every 15 s) deletes the pod in any of these cases:
 
 - the swarm is no longer open;
-- the swarm drops its hands;
-- the hands now name another class;
+- the swarm drops its `sandbox`;
+- the declaration now names another class;
 - the pod failed or is gone;
 - no slot has been held for `idleTtl`.
 
@@ -116,7 +123,7 @@ The next call creates a fresh pod.
 
 ## Binding
 
-Each container is a `swarm_hands` slot:
+Each container is a `swarm_sandbox_slots` slot:
 `free → bound → releasing → free`.
 
 - **Bind.** A member's first call binds the lowest free slot
@@ -143,11 +150,11 @@ materialized there.
   `prepared` flag; every bind starts unprepared). A read-only mount is
   synced to its version. A writable mount's live copy is claimed first
   (`claim_live`, a fresh epoch from the lease fencing sequence) at the
-  location `hands:<sandbox>/<slot>/<session>:<path>`, then synced. The
+  location `swarm-sandbox:<sandbox>/<slot>/<session>:<path>`, then synced. The
   org's journal backend (`JournalBackend::for_org_bucket`) holds the
   versions.
 - **Sync points.** At the end of each member turn `daimyo-molecule` calls
-  **`POST /v1/swarms/{id}/hands/sync`** (`{committed: n}`). Release is the
+  **`POST /v1/swarms/{id}/sandbox/sync`** (`{committed: n}`). Release is the
   last sync point. Each writable mount whose live copy is still this
   container is snapshotted. When it changed, the new version is recorded
   and committed, fenced by the epoch. A container whose live copy was
@@ -156,7 +163,7 @@ materialized there.
   retried. A retry that fails again logs the loss and resets anyway, so a
   broken store never holds a container forever.
 - **The target.** The server is the `daimyo_vfs::MaterializationTarget`
-  (`HandsTarget`). It runs `daimyo-exec target` in the container under
+  (`MemberTarget`). It runs `daimyo-exec target` in the container under
   Landlock, with only the work directory writable. The ops are `scan`
   (hashes; it skips the workspace exclusions, and the server's filter still
   decides what is covered), `put`, `remove` and `pull`. Links are content
@@ -167,9 +174,9 @@ materialized there.
 Two routes, both for the swarm's own member sessions only (workload token
 with a matching swarm identity):
 
-- **`GET /v1/swarms/{id}/hands/me`** returns `{enabled, description, commands}`.
+- **`GET /v1/swarms/{id}/sandbox/me`** returns `{enabled, description, commands}`.
   The description is built from the class's declarations only.
-- **`POST /v1/swarms/{id}/hands/calls`** takes one call:
+- **`POST /v1/swarms/{id}/sandbox/calls`** takes one call:
   - `{op: "exec", command, cwd, env, stdin, timeoutMs, maxOutputBytes, readOnly}`
   - `{op: "read", path, maxBytes}`
   - `{op: "write", path, content, expect?}`
@@ -207,15 +214,15 @@ Each call is a `pods/exec` of `daimyo-exec` in the member's container:
   the member's own workload principal, so pushes and fetches are scoped to
   the member's grants. The token travels on stdin, never in argv.
   This needs `[sandbox.gitProxy] enabled = true`. The chart sets it with
-  `scope = "hands"`, so only hands calls get a token and plain sandbox
-  execs get none (`scope = "all"` gives them one too). Hands pods must be
-  allowed egress to the proxy's `baseUrl`.
+  `scope = "swarm-sandbox"`, so only member calls get a token and plain
+  sandbox execs get none (`scope = "all"` gives them one too). Swarm
+  sandbox pods must be allowed egress to the proxy's `baseUrl`.
 
 ## Molecule
 
-`daimyo-molecule` checks `hands/me` at the start of every run of a swarm
+`daimyo-molecule` checks `sandbox/me` at the start of every run of a swarm
 member. When it is enabled, the run sets `HostConfig::remote_workspace` to
-an adapter over `hands/calls`, which carries the run's own Daimyo API grant.
+an adapter over `sandbox/calls`, which carries the run's own Daimyo API grant.
 The adapter retries for up to 5 minutes while the pod starts or the
 member's container resets. It fails clearly when every slot is held.
 Other runs keep the local `/work`.

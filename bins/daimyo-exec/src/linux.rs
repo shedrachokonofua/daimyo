@@ -516,7 +516,7 @@ fn kill_group(group: libc::pid_t) {
     }
 }
 
-/// PID 1 of a hands container: reaps every child, exits 0 on `SIGTERM` or
+/// PID 1 of a member container: reaps every child, exits 0 on `SIGTERM` or
 /// `SIGINT`, never on anything else.
 pub fn init() -> ! {
     // SAFETY: plain signal-mask manipulation and waits on this process.
