@@ -542,6 +542,7 @@ build:daimyo-molecule:
           - .sqlx/**/*
           - bins/*/Cargo.toml
           - crates/*/Cargo.toml
+          - bins/daimyo-exec/**/*
           - bins/daimyo-molecule/**/*
           - bins/daimyo-sidecar/**/*
           - crates/daimyo-a2a/**/*

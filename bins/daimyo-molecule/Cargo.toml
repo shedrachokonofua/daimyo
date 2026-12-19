@@ -15,6 +15,7 @@ test = false
 
 [dependencies]
 daimyo-types.workspace = true
+daimyo-exec.workspace = true
 daimyo-launcher.workspace = true
 daimyo-sidecar.workspace = true
 daimyo-a2a.workspace = true

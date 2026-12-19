@@ -3050,6 +3050,11 @@ impl Turn {
         if run.mcp.any() {
             config = config.tool_provider(Arc::new(SharedMcpTools(run.mcp.clone())));
         }
+        // A swarm member whose role has hands works in its container of the
+        // swarm's hands pod (roadmap #17).
+        if let Some(hands) = crate::hands::for_run(run.grants.clone()).await {
+            config = config.remote_workspace(hands);
+        }
         if let Some(router) =
             crate::decision::router(&run.doc, &run.grants, cooldowns.decision.clone())
         {

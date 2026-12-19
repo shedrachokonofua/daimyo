@@ -20,6 +20,7 @@ pub mod config;
 mod decision;
 pub mod files;
 pub mod grants;
+pub mod hands;
 pub mod harness;
 pub mod http_egress;
 pub mod mcp_cache;
