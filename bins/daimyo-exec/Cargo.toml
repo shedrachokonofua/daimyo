@@ -1,0 +1,30 @@
+[package]
+name = "daimyo-exec"
+description = "Per-exec confinement wrapper and file primitives for swarm hands containers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "daimyo-exec"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+glob.workspace = true
+landlock.workspace = true
+libc.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

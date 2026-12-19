@@ -93,8 +93,11 @@ ARG DAIMYO_GIT_SHA
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --locked --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar \
+    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
+       -p daimyo-exec --target x86_64-unknown-linux-gnu \
     && mkdir /out \
     && mv target/release/daimyo-server target/release/daimyoctl target/release/daimyo-sidecar /out/ \
+    && mv target/x86_64-unknown-linux-gnu/release/daimyo-exec /out/ \
     && strip /out/* \
     && rm -rf target
 
@@ -104,12 +107,18 @@ FROM scratch AS native-binaries
 COPY --from=native-compiler /out/ /src/target/release/
 
 # Direct docker builds still compile just the requested binary.
+# The sidecar image also carries the static daimyo-exec that swarm hands
+# pods install into their containers (any class image, any libc).
 FROM native-sources AS builder-sidecar
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     cargo build --release --bin daimyo-sidecar \
     && strip target/release/daimyo-sidecar \
-    && ls -la target/release/daimyo-sidecar
+    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release \
+       -p daimyo-exec --target x86_64-unknown-linux-gnu \
+    && mv target/x86_64-unknown-linux-gnu/release/daimyo-exec target/release/daimyo-exec \
+    && strip target/release/daimyo-exec \
+    && ls -la target/release/daimyo-sidecar target/release/daimyo-exec
 
 FROM native-sources AS builder-server
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -207,6 +216,7 @@ ENTRYPOINT ["/daimyo-server"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot AS sidecar
 COPY --from=builder-sidecar /src/target/release/daimyo-sidecar /daimyo-sidecar
+COPY --from=builder-sidecar /src/target/release/daimyo-exec /daimyo-exec
 USER nonroot
 ENTRYPOINT ["/daimyo-sidecar"]
 

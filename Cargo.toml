@@ -48,6 +48,7 @@ daimyo-conformance = { path = "crates/daimyo-conformance", version = "0.1.0" }
 daimyo-telemetry = { path = "crates/daimyo-telemetry", version = "0.1.0" }
 daimyo-workload = { path = "crates/daimyo-workload", version = "0.1.0" }
 daimyo-sidecar = { path = "bins/daimyo-sidecar", version = "0.1.0" }
+daimyo-exec = { path = "bins/daimyo-exec", version = "0.1.0" }
 
 # --- molecule (SPEC-0003): the wasm agent host the molecule runner embeds ---
 # Pinned by revision: the runner and its component registry must agree on the
@@ -192,6 +193,11 @@ sha2 = "0.11.0"
 # Directory-relative file operations for the sidecar's tool files (§9.6):
 # a path is opened component by component without following symlinks.
 rustix = { version = "1.1.5", features = ["fs"] }
+# daimyo-exec (swarm hands): Landlock confinement and its file primitives.
+landlock = "0.4.8"
+libc = "0.2.190"
+regex = "1.13.1"
+glob = "0.3.3"
 hmac = "0.13.0"
 hex = "0.4.3"
 similar = "2.7.0"
@@ -218,4 +224,5 @@ insta = { version = "1.49.0", features = ["json", "yaml"] }
 wiremock = "0.6.5"
 tower-test = "0.4.0"
 tar = "0.4.44"
+tempfile = "3.27.0"
 zstd = "0.13"
