@@ -37,6 +37,7 @@ use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::workload::Workload;
 use futures::{StreamExt, TryStreamExt};
 use serde_json::json;
+use tracing::Instrument;
 use url::Url;
 
 /// The path prefix the proxy serves under.
@@ -229,48 +230,51 @@ impl GitProxy {
             repo = %request.repo,
             push = request.push,
         );
-        let _entered = span.enter();
+        async move {
+            let body = if request.endpoint == GitEndpoint::ReceivePack {
+                self.checked_push(&identity, &rule, &headers, body).await?
+            } else {
+                if request.push {
+                    self.check_fence(&identity).await?;
+                }
+                reqwest::Body::wrap_stream(body.into_data_stream())
+            };
 
-        let body = if request.endpoint == GitEndpoint::ReceivePack {
-            self.checked_push(&identity, &rule, &headers, body).await?
-        } else {
-            if request.push {
-                self.check_fence(&identity).await?;
+            let base = upstream.as_str().trim_end_matches('/');
+            let target = match query {
+                Some(query) => format!("{base}{path}?{query}"),
+                None => format!("{base}{path}"),
+            };
+            let mut upstream_headers = reqwest::header::HeaderMap::new();
+            for name in &FORWARDED_REQUEST_HEADERS {
+                for value in headers.get_all(name) {
+                    upstream_headers.append(name.clone(), value.clone());
+                }
             }
-            reqwest::Body::wrap_stream(body.into_data_stream())
-        };
-
-        let base = upstream.as_str().trim_end_matches('/');
-        let target = match query {
-            Some(query) => format!("{base}{path}?{query}"),
-            None => format!("{base}{path}"),
-        };
-        let mut upstream_headers = reqwest::header::HeaderMap::new();
-        for name in &FORWARDED_REQUEST_HEADERS {
-            for value in headers.get_all(name) {
-                upstream_headers.append(name.clone(), value.clone());
-            }
-        }
-        let basic =
-            base64::engine::general_purpose::STANDARD.encode(format!("oauth2:{}", token.expose()));
-        let mut credential = HeaderValue::try_from(format!("Basic {basic}")).map_err(|_| {
-            Problem::new(ProblemKind::Internal).with_detail("the git grant token is not a header")
-        })?;
-        credential.set_sensitive(true);
-        upstream_headers.insert(header::AUTHORIZATION, credential);
-
-        let response = self
-            .client
-            .request(method, &target)
-            .headers(upstream_headers)
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err.without_url(), "git upstream request failed");
-                bad_gateway("the git upstream could not be reached")
+            let basic = base64::engine::general_purpose::STANDARD
+                .encode(format!("oauth2:{}", token.expose()));
+            let mut credential = HeaderValue::try_from(format!("Basic {basic}")).map_err(|_| {
+                Problem::new(ProblemKind::Internal)
+                    .with_detail("the git grant token is not a header")
             })?;
-        relay(response)
+            credential.set_sensitive(true);
+            upstream_headers.insert(header::AUTHORIZATION, credential);
+
+            let response = self
+                .client
+                .request(method, &target)
+                .headers(upstream_headers)
+                .body(body)
+                .send()
+                .await
+                .map_err(|err| {
+                    tracing::warn!(error = %err.without_url(), "git upstream request failed");
+                    bad_gateway("the git upstream could not be reached")
+                })?;
+            relay(response)
+        }
+        .instrument(span)
+        .await
     }
 
     /// Verifies the `Authorization: Bearer` exec token.
