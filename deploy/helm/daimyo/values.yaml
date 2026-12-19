@@ -469,11 +469,17 @@ config:
     # -- The `/v1/git/` proxy (§10.3): git inside a sandbox exec gets an
     # exec-scoped token for the workload's own grants. Swarm sandbox members
     # need it; `scope: swarm-sandbox` keeps plain sandbox execs without a
-    # token (`all` gives every workload sandbox exec one). Sandbox pods must be allowed egress
-    # to `baseUrl` (empty: `<publicBaseUrl>/v1/git/`).
+    # token (`all` gives every workload sandbox exec one). The proxy has its
+    # own listener (`port`), so the cluster can let swarm sandbox pods
+    # (label `daimyo.shdr.ch/swarm-sandbox: "true"`) reach that port alone.
     gitProxy:
       enabled: true
       scope: swarm-sandbox
+      # -- Port of the git-only listener (`/v1/git/` and nothing else), on
+      # the server container and the API Service as port `git`.
+      port: 8082
+      # -- Where sandboxes reach the proxy; empty uses the in-cluster
+      # Service: `http://<fullname>-api.<namespace>.svc.cluster.local:<port>/v1/git/`.
       baseUrl: ""
     # -- Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
     # by `agent-sandbox` `SandboxTemplate` / `SandboxWarmPool` resources in `<org>-tasks`.

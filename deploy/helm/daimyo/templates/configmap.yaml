@@ -268,9 +268,8 @@ data:
     [sandbox.gitProxy]
     enabled = true
     scope = {{ .scope | default "swarm-sandbox" | quote }}
-    {{- with .baseUrl }}
-    baseUrl = {{ . | quote }}
-    {{- end }}
+    listen = {{ printf "0.0.0.0:%d" (.port | default 8082 | int) | quote }}
+    baseUrl = {{ .baseUrl | default (printf "http://%s-api.%s.svc.cluster.local:%d/v1/git/" (include "daimyo.fullname" $) $.Release.Namespace (.port | default 8082 | int)) | quote }}
     {{- end }}
     {{- end }}
     {{- range $key, $pool := $sb.warmPools }}

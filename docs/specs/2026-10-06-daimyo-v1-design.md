@@ -798,7 +798,7 @@ Quota refusals return `quota-exceeded` with `retry_after` so callers can wait (t
 
 ### 10.3 Git through the server proxy
 
-A sandbox still holds no credentials. When a task or session runs an exec, the exec's environment gets a git config entry (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`) setting `http.<proxy base>.extraHeader` to an exec-scoped bearer token, plus `DAIMYO_GIT_URL`. The token is signed by the org's task-token key with `aud: daimyo-git` and `purpose: git-proxy`, names the workload, the sandbox and the exec, and expires with the exec's timeout plus 30 s. `daimyo-server` serves `/v1/git/<repo>.git/{info/refs,git-upload-pack,git-receive-pack}`: it verifies the token, reads the workload's live git grants back from its sidecar, applies the sidecar's git rules (§9.1, decision 137), checks an optional lease fence bound with `gitFence` on the exec body, injects the grant's credential and streams both bodies to the forge. Off unless `[sandbox.gitProxy] enabled = true`; sandboxes need network egress to the proxy. Details: `docs/specs/2026-12-19-sandbox-git-proxy-design.md`.
+A sandbox still holds no credentials. When a task or session runs an exec, the exec's environment gets a git config entry (`GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`) setting `http.<proxy base>.extraHeader` to an exec-scoped bearer token, plus `DAIMYO_GIT_URL`. The token is signed by the org's task-token key with `aud: daimyo-git` and `purpose: git-proxy`, names the workload, the sandbox and the exec, and expires with the exec's timeout plus 30 s. `daimyo-server` serves `/v1/git/<repo>.git/{info/refs,git-upload-pack,git-receive-pack}` on a git-only listener (port 8082, nothing else served there; the API listener does not serve it): it verifies the token, reads the workload's live git grants back from its sidecar, applies the sidecar's git rules (§9.1, decision 137), checks an optional lease fence bound with `gitFence` on the exec body, injects the grant's credential and streams both bodies to the forge. Off unless `[sandbox.gitProxy] enabled = true`; sandboxes need network egress to the proxy. Details: `docs/specs/2026-12-19-sandbox-git-proxy-design.md`.
 
 ## 11. Workflows
 
@@ -1697,7 +1697,7 @@ An org-scoped CR (every kind but `Org`) is refused unless its org is one this in
 | LiteLLM | An admin key for the broker scoped to key management |
 | S3 | Buckets `daimyo-<org>` with lifecycle rules per §17 |
 | Caddy / vcluster | Route `daimyo.home.shdr.ch`; add it to `seven30-egress-external` SNI allowlist |
-| Sandbox network policy | Egress from sandbox pods (`daimyo.shdr.ch/sandbox`) in each `<org>-tasks` to the git proxy base (`[sandbox.gitProxy]`, §10.3) |
+| Sandbox network policy | Egress from swarm sandbox pods (`daimyo.shdr.ch/swarm-sandbox: "true"`) in each `<org>-tasks` to the git listener only (`daimyo-api` Service port `git`, 8082; `[sandbox.gitProxy]`, §10.3); other sandbox pods get none |
 | OTel / Grafana | OTLP endpoint; dashboards for §15.4 metrics |
 
 **OpenBao authentication.** The Transit signer (`[signer] kind = "transit"`) and the KV secret store (`[secrets] kind = "openbao"`) share one OpenBao client per address and auth method, so they log in and renew once. Each section sets exactly one of:

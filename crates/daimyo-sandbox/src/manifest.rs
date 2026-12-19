@@ -33,6 +33,9 @@ pub const CONTAINER: &str = "sandbox";
 
 /// Label carrying the swarm id on a swarm's swarm pod.
 pub const LABEL_SWARM: &str = "daimyo.shdr.ch/swarm";
+/// `"true"` on a swarm sandbox pod, beside [`LABEL_SANDBOX`]: the one kind
+/// of sandbox a cluster may let reach the git proxy's own port (§10.3).
+pub const LABEL_SWARM_SANDBOX: &str = "daimyo.shdr.ch/swarm-sandbox";
 /// Where every member container sees `daimyo-exec` (a read-only volume).
 pub const EXEC_BIN: &str = "/opt/daimyo/bin/daimyo-exec";
 /// The directory of [`EXEC_BIN`].
@@ -194,6 +197,7 @@ pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &Sandbox
     let nix_cfg = cfg.nix.as_ref().filter(|_| req.nix);
     let mut labels = labels(req);
     labels.insert(LABEL_SWARM.to_owned(), layout.swarm.to_owned());
+    labels.insert(LABEL_SWARM_SANDBOX.to_owned(), "true".to_owned());
     let mut init = vec![Container {
         name: INSTALL_EXEC_CONTAINER.to_owned(),
         image: Some(cfg.exec_image.clone()),

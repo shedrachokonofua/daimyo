@@ -744,7 +744,6 @@ pub fn router_with_session_ping(
     session_ping: std::time::Duration,
     session_backstop: std::time::Duration,
 ) -> Router {
-    let git_proxy = state.git_proxy.clone();
     let shared = Arc::new(state);
     let api = authenticated_routes(session_ping, session_backstop)
         .router
@@ -759,17 +758,14 @@ pub fn router_with_session_ping(
         .merge(public_routes().router)
         .fallback(no_route)
         .with_state(shared);
-    // The git proxy authenticates by its exec token, never the API bearer
-    // (§10.3), so it is merged outside the authentication layer.
-    let routes = match git_proxy {
-        Some(proxy) => routes.merge(crate::git_proxy::router(proxy)),
-        None => routes,
-    };
     catch_panics(routes)
 }
 
 /// Answers a request no route matches with a 404 problem, not a bare status.
-async fn no_route(method: axum::http::Method, uri: axum::http::Uri) -> axum::response::Response {
+pub(crate) async fn no_route(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
     crate::problem_response(
         Problem::new(ProblemKind::NotFound)
             .with_detail(format!("no route for {method} {}", uri.path())),
@@ -777,7 +773,7 @@ async fn no_route(method: axum::http::Method, uri: axum::http::Uri) -> axum::res
 }
 
 /// Turns a handler panic into a 500 `internal` problem.
-fn catch_panics(routes: Router) -> Router {
+pub(crate) fn catch_panics(routes: Router) -> Router {
     routes.layer(CatchPanicLayer::custom(panic_problem))
 }
 

@@ -772,11 +772,13 @@ pub struct SandboxSection {
     pub exec_image: Option<String>,
 }
 
-/// `[sandbox.gitProxy]`: serve `/v1/git/` and hand every workload's sandbox
-/// exec an exec-scoped token for it (§10.3).
+/// `[sandbox.gitProxy]`: serve `/v1/git/` on its own listener and hand every
+/// workload's sandbox exec an exec-scoped token for it (§10.3).
 ///
-/// Sandboxes reach the proxy at `baseUrl`, so their network policy must
-/// allow egress to that host; that is a cluster change, not a setting here.
+/// The git listener serves the proxy and nothing else, so a cluster can let
+/// sandboxes reach it while denying them the API. Sandboxes reach it at
+/// `baseUrl`; their network policy must allow egress to that port, which is
+/// a cluster change, not a setting here.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SandboxGitProxySection {
@@ -784,9 +786,14 @@ pub struct SandboxGitProxySection {
     #[serde(default)]
     pub enabled: bool,
     /// The URL sandboxes reach the proxy at, ending in `/v1/git/`; absent
-    /// means `<publicBaseUrl>/v1/git/`.
+    /// means `http://<publicBaseUrl host>:<listen port>/v1/git/`. The chart
+    /// sets the in-cluster Service.
     #[serde(default)]
     pub base_url: Option<Url>,
+    /// The git listener's socket address; absent means
+    /// [`DEFAULT_GIT_LISTEN`].
+    #[serde(default)]
+    pub listen: Option<String>,
     /// Extra PEM CA bundle trusted for git upstreams beside the system roots.
     #[serde(default)]
     pub ca_file: Option<std::path::PathBuf>,
@@ -794,6 +801,16 @@ pub struct SandboxGitProxySection {
     /// default), or only swarm sandbox member calls (`swarm-sandbox`).
     #[serde(default)]
     pub scope: GitProxyScope,
+}
+
+/// Where the git listener binds without `[sandbox.gitProxy] listen`.
+pub const DEFAULT_GIT_LISTEN: &str = "0.0.0.0:8082";
+
+impl SandboxGitProxySection {
+    /// The git listener's socket address.
+    pub fn listen(&self) -> &str {
+        self.listen.as_deref().unwrap_or(DEFAULT_GIT_LISTEN)
+    }
 }
 
 /// The execs `[sandbox.gitProxy]` mints tokens for.
@@ -1892,13 +1909,55 @@ mod tests {
 
     #[test]
     fn chart_serves_the_git_proxy_to_swarm_sandbox_members_only_by_default() {
-        let proxy = rendered_config(&render_chart(&[]))
+        let docs = render_chart(&[]);
+        let proxy = rendered_config(&docs)
             .sandbox
             .git_proxy
             .expect("the chart enables the git proxy");
         assert!(proxy.enabled);
         assert_eq!(proxy.scope, GitProxyScope::SwarmSandbox);
-        assert!(proxy.base_url.is_none());
+        // Sandboxes reach the git-only listener through the API Service.
+        assert_eq!(proxy.listen(), "0.0.0.0:8082");
+        assert_eq!(
+            proxy.base_url.unwrap().as_str(),
+            "http://daimyo-api.daimyo-system.svc.cluster.local:8082/v1/git/"
+        );
+        let git_port = |docs: &[serde_yaml::Value]| {
+            let service = find(docs, "Service", "daimyo-api")["spec"]["ports"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == "git")
+                .cloned();
+            let container =
+                find(docs, "Deployment", "daimyo-server")["spec"]["template"]["spec"]["containers"]
+                    .as_sequence()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|c| c["ports"].as_sequence().cloned().unwrap_or_default())
+                    .find(|p| p["name"] == "git");
+            (service, container)
+        };
+        let (service, container) = git_port(&docs);
+        let service = service.expect("the API Service has a git port");
+        assert_eq!(service["port"], 8082);
+        assert_eq!(service["targetPort"], "git");
+        assert_eq!(
+            container.expect("the server has a git port")["containerPort"],
+            8082
+        );
+        let moved = rendered_config(&render_chart(&[
+            "--set",
+            "config.sandbox.gitProxy.port=9443",
+        ]))
+        .sandbox
+        .git_proxy
+        .unwrap();
+        assert_eq!(moved.listen(), "0.0.0.0:9443");
+        assert_eq!(
+            moved.base_url.unwrap().as_str(),
+            "http://daimyo-api.daimyo-system.svc.cluster.local:9443/v1/git/"
+        );
         let all = rendered_config(&render_chart(&[
             "--set",
             "config.sandbox.gitProxy.scope=all",
@@ -1910,11 +1969,9 @@ mod tests {
         .unwrap();
         assert_eq!(all.scope, GitProxyScope::All);
         assert!(all.base_url.is_some());
-        let off = rendered_config(&render_chart(&[
-            "--set",
-            "config.sandbox.gitProxy.enabled=false",
-        ]));
-        assert!(off.sandbox.git_proxy.is_none());
+        let off_docs = render_chart(&["--set", "config.sandbox.gitProxy.enabled=false"]);
+        assert!(rendered_config(&off_docs).sandbox.git_proxy.is_none());
+        assert_eq!(git_port(&off_docs), (None, None), "no git port when off");
     }
 
     #[test]

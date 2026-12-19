@@ -198,6 +198,14 @@ fn the_labels_identify_the_org_sandbox_and_owning_task() {
             .is_none(),
         "a principal-owned sandbox carries no owner-task label"
     );
+    for pod in [task_pod(), principal_pod()] {
+        assert!(
+            pod["metadata"]["labels"]
+                .get("daimyo.shdr.ch/swarm-sandbox")
+                .is_none(),
+            "only a swarm sandbox pod may reach the git port"
+        );
+    }
     let _ = (
         LABEL_ORG,
         LABEL_SANDBOX,
@@ -1430,6 +1438,15 @@ fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
         "01JSWARMAAAAAAAAAAAAAAAAAA"
     );
     assert_eq!(pod["metadata"]["labels"][LABEL_SANDBOX], SANDBOX);
+    // The label a cluster's git-port allow selects; only swarm pods carry it.
+    assert_eq!(
+        pod["metadata"]["labels"]["daimyo.shdr.ch/swarm-sandbox"],
+        "true"
+    );
+    assert_eq!(
+        manifest::LABEL_SWARM_SANDBOX,
+        "daimyo.shdr.ch/swarm-sandbox"
+    );
 
     let containers = spec["containers"].as_array().unwrap();
     let names: Vec<&str> = containers

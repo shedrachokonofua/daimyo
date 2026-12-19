@@ -162,6 +162,14 @@ pub fn router(proxy: Arc<GitProxy>) -> Router {
         .with_state(proxy)
 }
 
+/// Everything the git listener serves: the `/v1/git/{*path}` route and,
+/// for every other path, a 404 problem. Sandboxes reach only this listener
+/// (`[sandbox.gitProxy] listen`, port 8082 in the chart), never the API's.
+pub fn listener_router(proxy: Arc<GitProxy>) -> Router {
+    crate::routes::catch_panics(router(proxy).fallback(crate::routes::no_route))
+        .layer(axum::middleware::from_fn(crate::request_context))
+}
+
 async fn serve(
     State(proxy): State<Arc<GitProxy>>,
     method: Method,

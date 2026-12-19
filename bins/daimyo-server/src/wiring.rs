@@ -304,13 +304,34 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         .with_mcp_allowed_hosts(config.mcp_hosts())
         .with_mcp_webhooks(mcp_webhooks.clone())
         .with_nats_health(nats_health);
-        let api_state = match git_proxy(&config, &deps, &store, &signer)? {
-            Some(proxy) => {
-                tracing::info!("git proxy serving /v1/git/");
-                api_state.with_git_proxy(proxy)
-            }
-            None => api_state,
-        };
+        // The git proxy has a listener of its own, serving `/v1/git/` and
+        // nothing else: sandboxes may reach it while the API stays closed
+        // to them (§10.3).
+        if let Some(proxy) = git_proxy(&config, &deps, &store, &signer)? {
+            let addr = config
+                .sandbox
+                .git_proxy
+                .as_ref()
+                .map(|section| section.listen().to_owned())
+                .unwrap_or_default();
+            let git_listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .map_err(|source| Error::Listen {
+                    addr: addr.clone(),
+                    source,
+                })?;
+            tracing::info!(%addr, "git proxy listening on /v1/git/");
+            let git_shutdown = shutdown.clone();
+            tasks.spawn(async move {
+                axum::serve(git_listener, daimyo_api::git_proxy::listener_router(proxy))
+                    .with_graceful_shutdown(async move { git_shutdown.cancelled().await })
+                    .await
+                    .map_err(|err| Error::Listen {
+                        addr: String::new(),
+                        source: std::io::Error::other(err),
+                    })
+            });
+        }
         let router = daimyo_api::router_with_logging(api_state);
         let listener = tokio::net::TcpListener::bind(&config.listen)
             .await
@@ -915,7 +936,7 @@ fn git_proxy_base(config: &Config) -> Result<Option<Url>, Error> {
     };
     let base = match &section.base_url {
         Some(url) => url.clone(),
-        None => daimyo_api::git_proxy::git_proxy_base(&config.public_base_url),
+        None => default_git_proxy_base(&config.public_base_url, section.listen())?,
     };
     if !base.path().ends_with(daimyo_api::git_proxy::GIT_PROXY_PATH) {
         return Err(Error::Usage(format!(
@@ -926,7 +947,22 @@ fn git_proxy_base(config: &Config) -> Result<Option<Url>, Error> {
     Ok(Some(base))
 }
 
-/// The `/v1/git/` proxy the API serves, when enabled (§10.3).
+/// `http://<publicBaseUrl host>:<git listener port>/v1/git/`: the git
+/// listener on the server's own host, for configs that name no `baseUrl`.
+fn default_git_proxy_base(public: &Url, listen: &str) -> Result<Url, Error> {
+    let port = listen
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .ok_or_else(|| Error::Usage(format!("sandbox.gitProxy.listen {listen:?} names no port")))?;
+    let host = public.host_str().unwrap_or("127.0.0.1");
+    Url::parse(&format!(
+        "http://{host}:{port}{}",
+        daimyo_api::git_proxy::GIT_PROXY_PATH
+    ))
+    .map_err(|err| Error::Usage(format!("the git proxy base URL: {err}")))
+}
+
+/// The `/v1/git/` proxy the git listener serves, when enabled (§10.3).
 fn git_proxy(
     config: &Config,
     deps: &Arc<daimyo_engine::EngineDeps>,
@@ -1857,6 +1893,41 @@ mod tests {
             "{dev}\n[launcher]\nkind = \"fake\"\nsidecarImage = \"sidecar\"\n"
         ))
         .expect("the dev config parses")
+    }
+
+    /// Without a `baseUrl`, sandboxes are told the git listener on the
+    /// server's own host, never the API's `/v1/git/` (which it no longer
+    /// serves); a `baseUrl` wins, and one not ending in `/v1/git/` is refused.
+    #[test]
+    fn the_git_proxy_base_defaults_to_the_git_listener() {
+        let mut config = dev();
+        config.public_base_url = Url::parse("https://daimyo.example/").unwrap();
+        assert_eq!(git_proxy_base(&config).unwrap(), None, "off by default");
+        config.sandbox.git_proxy =
+            Some(toml::from_str("enabled = true").expect("a git proxy section"));
+        assert_eq!(
+            git_proxy_base(&config).unwrap().unwrap().as_str(),
+            "http://daimyo.example:8082/v1/git/"
+        );
+        config.sandbox.git_proxy =
+            Some(toml::from_str("enabled = true\nlisten = '127.0.0.1:9000'").unwrap());
+        assert_eq!(
+            git_proxy_base(&config).unwrap().unwrap().as_str(),
+            "http://daimyo.example:9000/v1/git/"
+        );
+        config.sandbox.git_proxy = Some(
+            toml::from_str(
+                "enabled = true\nbaseUrl = 'http://daimyo-api.daimyo-system.svc.cluster.local:8082/v1/git/'",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            git_proxy_base(&config).unwrap().unwrap().as_str(),
+            "http://daimyo-api.daimyo-system.svc.cluster.local:8082/v1/git/"
+        );
+        config.sandbox.git_proxy =
+            Some(toml::from_str("enabled = true\nbaseUrl = 'http://h:8082/'").unwrap());
+        assert!(git_proxy_base(&config).is_err());
     }
 
     #[test]

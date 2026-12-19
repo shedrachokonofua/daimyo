@@ -19,7 +19,7 @@ separate Kata pod with no sidecar.
 ## 2. Shape
 
 ```
-sandbox: git ──(Authorization: Bearer <exec token>)──▶ daimyo-server /v1/git/<repo>.git/…
+sandbox: git ──(Authorization: Bearer <exec token>)──▶ daimyo-server :8082 /v1/git/<repo>.git/…
                                                          │ verify token, resolve grants,
                                                          │ check route + refs + fence
                                                          ▼
@@ -29,7 +29,7 @@ sandbox: git ──(Authorization: Bearer <exec token>)──▶ daimyo-server /
 ### 2.1 Route
 
 `/v1/git/<repo>.git/{info/refs, git-upload-pack, git-receive-pack}` on
-`daimyo-server`, outside the API's bearer layer. `info/refs` is `GET`, the
+`daimyo-server`'s git listener (§3), never the API listener. `info/refs` is `GET`, the
 two services `POST`; anything else is `404`. The path is matched raw: an
 escaped or malformed repository path is refused exactly as the sidecar
 refuses it (`daimyo_types::git_route::classify`). The repository path names
@@ -58,7 +58,7 @@ command's environment only:
 | `GIT_CONFIG_KEY_<n>` | `http.<proxy base>.extraHeader` |
 | `GIT_CONFIG_VALUE_<n>` | `Authorization: Bearer <token>` |
 | `GIT_CONFIG_COUNT` | `n + 1` |
-| `DAIMYO_GIT_URL` | the proxy base, e.g. `https://daimyo.home.shdr.ch/v1/git/` |
+| `DAIMYO_GIT_URL` | the proxy base, e.g. `http://daimyo-api.daimyo-system.svc.cluster.local:8082/v1/git/` |
 
 `n` follows any `GIT_CONFIG_COUNT` the caller set, so its entries are kept.
 Nothing is written to the sandbox, and git sends the header only to URLs
@@ -152,22 +152,43 @@ The proxy is off unless the server config enables it:
 ```toml
 [sandbox.gitProxy]
 enabled = true
-# Where sandboxes reach the proxy; defaults to <publicBaseUrl>/v1/git/.
-baseUrl = "https://daimyo.home.shdr.ch/v1/git/"
+# The git listener: /v1/git/ and nothing else. Default 0.0.0.0:8082.
+listen = "0.0.0.0:8082"
+# Where sandboxes reach it. Default http://<publicBaseUrl host>:<listen port>/v1/git/;
+# the chart sets the in-cluster Service.
+baseUrl = "http://daimyo-api.daimyo-system.svc.cluster.local:8082/v1/git/"
 # Extra CA bundle for forge TLS, beside the system roots.
 # caFile = "/etc/daimyo/forge-ca.pem"
 ```
 
-Sandboxes need an egress rule allowing the proxy's host and port. Sandbox
-pods (label `daimyo.shdr.ch/sandbox`) get their own network policy, separate
-from task pods': in this repository's e2e policies
-(`deploy/e2e/networkpolicies.yaml`, `daimyo-e2e-sandboxes`) they reach only
-DNS and the test page, and on aether the `<org>-tasks` policies live in the
-infrastructure repository. Allowing sandbox egress to `daimyo-server` (the
-in-cluster Service, or the public ingress and its SNI allowlist) is that
-infrastructure change, not something this repository can make. Choose
-`baseUrl` to match what the rule allows. Until it lands, an enabled proxy
-mints tokens that a sandbox cannot use.
+### 3.1 The git port and egress
+
+Agent code in a sandbox must not reach the API, so the proxy is not served
+on the API listener (8080) at all. It has a listener of its own, which
+answers `/v1/git/` and gives `404` to every other path, health and metrics
+included. Sandboxes are its only client.
+
+The chart (`config.sandbox.gitProxy`, on by default) adds:
+
+- container port `git` (8082) on `daimyo-server`;
+- port `git` (8082 → `git`) on the API Service `<fullname>-api`;
+- `baseUrl` defaulting to
+  `http://<fullname>-api.<release namespace>.svc.cluster.local:8082/v1/git/`
+  (`http://daimyo-api.daimyo-system.svc.cluster.local:8082/v1/git/` on
+  aether). `config.sandbox.gitProxy.port` and `baseUrl` override it.
+
+None of these render when the proxy is disabled.
+
+Swarm sandbox pods carry `daimyo.shdr.ch/swarm-sandbox: "true"` beside the
+`daimyo.shdr.ch/sandbox` every sandbox pod has, so a cluster can open the git
+port to them alone. On aether (infrastructure repository) the Cilium policy
+`daimyo-sandbox-egress-deny` denies `daimyo.shdr.ch/sandbox` pods egress to
+`daimyo-server` on ports 8080 and 9090 only, and a separate allow admits
+`daimyo.shdr.ch/swarm-sandbox` pods to `daimyo-server:8082` and nothing more
+there. A Cilium deny beats any allow, so the deny must not cover 8082.
+Plain sandboxes keep no route to the proxy. In this repository's e2e
+policies (`deploy/e2e/networkpolicies.yaml`, `daimyo-e2e-sandboxes`) sandboxes
+reach only DNS and the test page.
 
 ## 4. Molecule
 

@@ -19,7 +19,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{TimeDelta, Utc};
 use daimyo_api::git_proxy::{
-    GitExecEnv, GitGrantSource, GitProxy, LeaseFence, git_proxy_base, router,
+    GitExecEnv, GitGrantSource, GitProxy, LeaseFence, git_proxy_base, listener_router,
 };
 use daimyo_identity::{
     Authenticator, GitFenceClaim, LocalSigner, Signer, TaskTokenIssuer, TaskTokenVerifier,
@@ -305,7 +305,8 @@ impl Harness {
         let proxy = Arc::new(
             GitProxy::new(authenticator.clone(), grants.clone(), fence.clone(), None).unwrap(),
         );
-        let server = serve(router(proxy)).await;
+        // Served as the server serves it: the git listener alone.
+        let server = serve(listener_router(proxy)).await;
         let proxy_base = git_proxy_base(&Url::parse(&server).unwrap());
         let exec_env = GitExecEnv::new(issuer.clone(), proxy_base.clone(), fence.clone());
         Self {
@@ -319,6 +320,13 @@ impl Harness {
             exec_env,
             authenticator,
         }
+    }
+
+    /// The listener's own address (`http://host:port/`).
+    fn listener(&self) -> String {
+        let mut base = self.proxy_base.clone();
+        base.set_path("/");
+        base.to_string()
     }
 
     fn remote(&self, repo: &str) -> String {
@@ -1048,4 +1056,53 @@ fn the_proxy_base_and_fence_hosts() {
     assert!(fence_host_matches(&principal, "session", session.as_str()));
     assert!(!fence_host_matches(&principal, "session", "another"));
     assert!(!fence_host_matches(&principal, "swarm", session.as_str()));
+}
+
+/// The git listener is all sandboxes can reach: it answers `/v1/git/` and
+/// 404s every API path, health included, with or without a token.
+#[tokio::test]
+async fn the_git_listener_serves_only_the_git_proxy() {
+    let h = Harness::start("listener").await;
+    let client = reqwest::Client::new();
+    let refs = client
+        .get(format!(
+            "{}so/app.git/info/refs?service=git-upload-pack",
+            h.proxy_base
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        refs.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "the proxy answers, and wants its exec token"
+    );
+    let principal = session_principal();
+    let env = h.exec_env(&principal, None).await.unwrap();
+    let token = env[1].1.strip_prefix("Authorization: Bearer ").unwrap();
+    for path in [
+        "healthz",
+        "readyz",
+        "metrics",
+        "v1/sessions",
+        "v1/swarms/s1/sandbox/calls",
+        "v1/sandboxes/sb-1/exec",
+        "v1/orgs/seven30/projects",
+        ".well-known/openid-configuration",
+        "v1/gitx/so/app.git/info/refs",
+    ] {
+        for request in [
+            client.get(format!("{}{path}", h.listener())),
+            client
+                .post(format!("{}{path}", h.listener()))
+                .bearer_auth(token),
+        ] {
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "{path} must not be served on the git listener"
+            );
+        }
+    }
 }

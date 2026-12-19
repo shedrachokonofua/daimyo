@@ -215,8 +215,10 @@ Each call is a `pods/exec` of `daimyo-exec` in the member's container:
   the member's grants. The token travels on stdin, never in argv.
   This needs `[sandbox.gitProxy] enabled = true`. The chart sets it with
   `scope = "swarm-sandbox"`, so only member calls get a token and plain
-  sandbox execs get none (`scope = "all"` gives them one too). Swarm
-  sandbox pods must be allowed egress to the proxy's `baseUrl`.
+  sandbox execs get none (`scope = "all"` gives them one too). The proxy
+  has its own git-only port (8082, Service `<fullname>-api` port `git`),
+  and the pod carries `daimyo.shdr.ch/swarm-sandbox: "true"` so the cluster
+  can allow it that port alone (git proxy spec §3.1).
 
 ## Molecule
 

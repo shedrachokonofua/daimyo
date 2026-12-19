@@ -77,6 +77,13 @@ spec:
             - name: metrics
               containerPort: 9090
               protocol: TCP
+            {{- with .Values.config.sandbox.gitProxy }}
+            {{- if .enabled }}
+            - name: git
+              containerPort: {{ .port | default 8082 | int }}
+              protocol: TCP
+            {{- end }}
+            {{- end }}
           env:
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
