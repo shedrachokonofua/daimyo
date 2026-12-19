@@ -32,6 +32,7 @@ use crate::exec::{BoxStream, Target};
 use crate::manifest;
 
 mod hands;
+mod hands_vfs;
 pub use hands::{MAX_HANDS_CONTAINERS, container_count};
 
 /// How long an exec runs unless the caller asks for less (S3).
@@ -317,6 +318,10 @@ pub struct SandboxService {
     /// The server runs Nix ([`SandboxConfig::nix`]), so a Nix class's
     /// hands commands may enter `nix develop`.
     nix: bool,
+    /// Where the orgs' session workspaces (roadmap #42) live, so a hands
+    /// member's mounts can be materialized in its container
+    /// ([`Self::with_workspace_stores`]).
+    workspace_stores: Option<Arc<daimyo_archive::ObjectStores>>,
 }
 
 impl SandboxService {
@@ -348,6 +353,7 @@ impl SandboxService {
             exec_env: None,
             hands_exec_env: None,
             nix,
+            workspace_stores: None,
         }
     }
 
@@ -362,6 +368,13 @@ impl SandboxService {
     /// sandbox execs without them.
     pub fn with_hands_exec_env(mut self, hook: Arc<dyn ExecEnv>) -> Self {
         self.hands_exec_env = Some(hook);
+        self
+    }
+
+    /// Materializes swarm hands members' session mounts from the orgs'
+    /// buckets in `stores`.
+    pub fn with_workspace_stores(mut self, stores: Arc<daimyo_archive::ObjectStores>) -> Self {
+        self.workspace_stores = Some(stores);
         self
     }
 
@@ -381,6 +394,7 @@ impl SandboxService {
             exec_env: None,
             hands_exec_env: None,
             nix: false,
+            workspace_stores: None,
         }
     }
 

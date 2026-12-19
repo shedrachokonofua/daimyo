@@ -3052,8 +3052,9 @@ impl Turn {
         }
         // A swarm member whose role has hands works in its container of the
         // swarm's hands pod (roadmap #17).
-        if let Some(hands) = crate::hands::for_run(run.grants.clone()).await {
-            config = config.remote_workspace(hands);
+        let hands = crate::hands::for_run(run.grants.clone()).await;
+        if let Some(hands) = &hands {
+            config = config.remote_workspace(hands.clone());
         }
         if let Some(router) =
             crate::decision::router(&run.doc, &run.grants, cooldowns.decision.clone())
@@ -3170,6 +3171,14 @@ impl Turn {
         run.mcp.clear_turn_context();
         if !mem_mounts.is_empty() && !run.retired() {
             let _ = run.sync_memory().await;
+        }
+        // The end of a turn is a sync point of the member's workspace in
+        // its hands.
+        if let Some(hands) = &hands
+            && !run.retired()
+            && let Err(error) = hands.sync().await
+        {
+            tracing::warn!(%error, "syncing the member's workspace from its hands failed");
         }
         if !admission.seen.load(std::sync::atomic::Ordering::SeqCst)
             && let Some(jobs) = &run.jobs

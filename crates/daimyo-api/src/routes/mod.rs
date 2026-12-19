@@ -284,6 +284,10 @@ fn authenticated_routes(
             post(swarms::post_swarm_hands_call),
         )
         .route(
+            "/v1/swarms/{id}/hands/sync",
+            post(swarms::post_swarm_hands_sync),
+        )
+        .route(
             "/v1/swarms/{id}/memory-upkeep/{store}",
             axum::routing::put(data_stores::put_swarm_memory_upkeep),
         )

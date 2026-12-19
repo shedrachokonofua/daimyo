@@ -1,6 +1,6 @@
 ---
 created: 2026-12-19
-status: implemented (vfs materialization pending)
+status: implemented
 roadmap: "#17"
 ---
 
@@ -132,6 +132,36 @@ Each container is a `swarm_hands` slot:
   and empties `/workspace`, `/tmp` and `/var/tmp`. Then it frees the slot.
   A reset that stalls for 2 minutes is retried under a new generation.
 
+## The member's workspace (vfs)
+
+A member's session mounts (roadmap #42, `vfs_mounts`) under `/work` live
+in its container's work directory: `/work/app` is `/workspace/work/app`.
+Local-only mounts (scratch, caches) and mounts outside `/work` are not
+materialized there.
+
+- **At bind.** The first call after a bind prepares the slot (the
+  `prepared` flag; every bind starts unprepared). A read-only mount is
+  synced to its version. A writable mount's live copy is claimed first
+  (`claim_live`, a fresh epoch from the lease fencing sequence) at the
+  location `hands:<sandbox>/<slot>/<session>:<path>`, then synced. The
+  org's journal backend (`JournalBackend::for_org_bucket`) holds the
+  versions.
+- **Sync points.** At the end of each member turn `daimyo-molecule` calls
+  **`POST /v1/swarms/{id}/hands/sync`** (`{committed: n}`). Release is the
+  last sync point. Each writable mount whose live copy is still this
+  container is snapshotted. When it changed, the new version is recorded
+  and committed, fenced by the epoch. A container whose live copy was
+  claimed elsewhere since cannot commit. At release the live copy is also
+  given up. A first release whose sync fails stays `releasing` and is
+  retried. A retry that fails again logs the loss and resets anyway, so a
+  broken store never holds a container forever.
+- **The target.** The server is the `daimyo_vfs::MaterializationTarget`
+  (`HandsTarget`). It runs `daimyo-exec target` in the container under
+  Landlock, with only the work directory writable. The ops are `scan`
+  (hashes; it skips the workspace exclusions, and the server's filter still
+  decides what is covered), `put`, `remove` and `pull`. Links are content
+  and are never followed, as with `LocalDir`.
+
 ## Calls
 
 Two routes, both for the swarm's own member sessions only (workload token
@@ -192,9 +222,8 @@ Other runs keep the local `/work`.
 
 ## Not yet
 
-- **vfs.** The member's mount is not yet materialized into its work
-  directory at bind, nor synced at sync points. This waits for
-  `daimyo-vfs` on main. Until then a member's container starts empty and
-  the agent clones what it needs through the git proxy.
+- **A mount producer.** Nothing in the server creates `vfs_mounts` rows
+  yet, so in practice a container starts empty and the agent clones what
+  it needs through the git proxy.
 - **Shared `/nix`.** The store is writable by every member, so one member
   can affect another member's store paths.

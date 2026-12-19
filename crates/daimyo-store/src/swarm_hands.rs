@@ -53,13 +53,16 @@ pub struct Slot {
     pub alias: Option<String>,
     /// Bumped on every bind and release.
     pub generation: i64,
+    /// The holder's mounts are materialized in the container.
+    pub prepared: bool,
     /// The last change.
     pub updated_at: DateTime<Utc>,
 }
 
 macro_rules! slot_columns {
     () => {
-        "sandbox_id, slot, swarm_id, org_id, state, session_id, alias, generation, updated_at"
+        "sandbox_id, slot, swarm_id, org_id, state, session_id, alias, generation, prepared, \
+         updated_at"
     };
 }
 
@@ -73,6 +76,7 @@ fn slot(row: sqlx::postgres::PgRow) -> Result<Slot> {
         session_id: row.try_get("session_id")?,
         alias: row.try_get("alias")?,
         generation: row.try_get("generation")?,
+        prepared: row.try_get("prepared")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -310,7 +314,7 @@ pub async fn bind(
     }
     let bound = sqlx::query(concat!(
         "UPDATE swarm_hands SET state = 'bound', session_id = $3, alias = $4, \
-                generation = generation + 1, updated_at = now() \
+                generation = generation + 1, prepared = false, updated_at = now() \
          WHERE (sandbox_id, slot) = ( \
              SELECT sandbox_id, slot FROM swarm_hands \
              WHERE sandbox_id = $1 AND swarm_id = $2 AND state = 'free' \
@@ -352,6 +356,27 @@ pub async fn bind(
             Err(e.into())
         }
     }
+}
+
+/// Records that the holder's mounts are in the container, if the slot is
+/// still bound at `generation`.
+pub async fn mark_prepared(
+    conn: &mut PgConnection,
+    sandbox: &str,
+    slot_no: i32,
+    generation: i64,
+) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE swarm_hands SET prepared = true, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound'",
+    )
+    .bind(sandbox)
+    .bind(slot_no)
+    .bind(generation)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// Starts releasing a bound slot, if it is still at `generation`: the slot
@@ -405,7 +430,7 @@ pub async fn to_release(
 ) -> Result<Vec<Slot>> {
     sqlx::query(
         "SELECT h.sandbox_id, h.slot, h.swarm_id, h.org_id, h.state, h.session_id, h.alias, \
-                h.generation, h.updated_at \
+                h.generation, h.prepared, h.updated_at \
          FROM swarm_hands h LEFT JOIN sessions s ON s.id = h.session_id \
          WHERE (h.state = 'bound' AND (s.id IS NULL OR s.state = 'closed' \
                                        OR s.swarm_id IS DISTINCT FROM h.swarm_id)) \

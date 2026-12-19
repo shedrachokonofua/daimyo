@@ -2339,3 +2339,33 @@ pub async fn post_swarm_hands_call(
         Err(problem) => crate::problem_response(problem),
     }
 }
+
+/// `POST /v1/swarms/{id}/hands/sync`: a sync point of the calling member's
+/// hands. What changed in its writable workspace mounts there is committed
+/// as their next versions; `{committed: n}`.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/hands/sync",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "`{committed}`: how many mounts got a new version.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not a member session of this swarm.", body = crate::dto::ProblemDoc),
+        (status = 503, description = "Storage or the pod is unreachable.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn post_swarm_hands_sync(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    match state.sandbox().hands_sync(&principal).await {
+        Ok(committed) => Json(serde_json::json!({ "committed": committed })).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

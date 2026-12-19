@@ -220,7 +220,7 @@ struct Collected {
     timed_out: bool,
 }
 
-fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, truncated: &mut bool) {
+pub(super) fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, truncated: &mut bool) {
     let room = cap.saturating_sub(buf.len());
     if chunk.len() > room {
         *truncated = true;
@@ -228,7 +228,7 @@ fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, truncated: &mut bool
     buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
 }
 
-fn chunk(data: String, encoding: Option<String>) -> Vec<u8> {
+pub(super) fn chunk(data: String, encoding: Option<String>) -> Vec<u8> {
     use base64::Engine;
     match encoding.as_deref() {
         Some("base64") => base64::engine::general_purpose::STANDARD
@@ -380,6 +380,7 @@ impl SandboxService {
         let pod = self.hands_pod(&member).await?;
         let slot = self.bind(&member, &pod).await?;
         let nix = self.hands_nix(&member.class);
+        self.prepare(&member, &pod, &slot).await?;
         match req {
             Request::Exec {
                 command,
@@ -447,6 +448,56 @@ impl SandboxService {
                 })
             }
         }
+    }
+
+    /// Materializes the member's mounts in its container once per bind.
+    /// Calls racing the first one may each sync; syncing is idempotent.
+    async fn prepare(&self, member: &Member, pod: &SandboxRow, slot: &Slot) -> Result<()> {
+        if slot.prepared {
+            return Ok(());
+        }
+        let mounts = self
+            .prepare_mounts(&member.org, &member.session, pod, slot)
+            .await?;
+        let mut tx = self.store.org_tx(&member.org).await?;
+        swarm_hands::mark_prepared(&mut tx, &slot.sandbox_id, slot.slot, slot.generation).await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        if mounts > 0 {
+            tracing::info!(
+                org = %member.org, swarm = %member.swarm, session = %member.session,
+                sandbox = %pod.id, slot = slot.slot, mounts,
+                "materialized a member's workspace in its hands"
+            );
+        }
+        Ok(())
+    }
+
+    /// A sync point of `principal`'s hands: commits what changed in its
+    /// writable mounts as new versions. Returns how many changed; zero
+    /// without hands or a bound container.
+    pub async fn hands_sync(&self, principal: &Principal) -> std::result::Result<usize, Problem> {
+        self.hands_sync_inner(principal).await.map_err(Into::into)
+    }
+
+    async fn hands_sync_inner(&self, principal: &Principal) -> Result<usize> {
+        let Some(member) = self.member(principal).await? else {
+            return Ok(0);
+        };
+        let mut tx = self.store.org_tx(&member.org).await?;
+        let held = swarm_hands::held_by(&mut tx, &member.swarm, &member.session).await?;
+        let pod = match &held {
+            Some(slot) => sandboxes::get(&mut tx, &slot.sandbox_id).await?,
+            None => None,
+        };
+        drop(tx);
+        let (Some(slot), Some(pod)) = (held, pod) else {
+            return Ok(0);
+        };
+        if slot.state != SlotState::Bound || pod.state != SandboxState::Ready {
+            return Ok(0);
+        }
+        self.sync_mounts(&member.org, &member.session, &pod, &slot, false)
+            .await
     }
 
     /// The swarm's ready hands pod, creating it (and waiting for it) when
@@ -797,6 +848,28 @@ impl SandboxService {
         // A pod that is not serving holds nothing to reset: it is replaced
         // whole before anyone binds again.
         if let Some(pod) = pod.filter(|pod| pod.state == SandboxState::Ready) {
+            // The last sync point: what the member left in its writable
+            // mounts becomes their next version. A first failure keeps the
+            // slot releasing for a retry; a retry that fails too gives the
+            // work up rather than the container.
+            if let Err(err) = self
+                .sync_mounts(
+                    &org,
+                    slot.session_id.as_deref().unwrap_or(""),
+                    &pod,
+                    slot,
+                    true,
+                )
+                .await
+            {
+                if slot.state == SlotState::Bound {
+                    return Err(err);
+                }
+                tracing::error!(
+                    %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id, slot = slot.slot,
+                    error = %err, "a released member's workspace changes are lost"
+                );
+            }
             let pods = self.pods(&org);
             let container = manifest::hand_container(u32::try_from(slot.slot).unwrap_or(0));
             let req = ExecRequest {

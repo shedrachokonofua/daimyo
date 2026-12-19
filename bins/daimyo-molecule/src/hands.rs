@@ -31,6 +31,9 @@ const RETRY_FOR: Duration = Duration::from_secs(300);
 const ROUND_TRIP: Duration = Duration::from_secs(60);
 /// The timeout of a file operation's request.
 const OP_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a sync point may take: a large workspace is hashed and its
+/// changes uploaded.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Where the calls go and with which token.
 pub trait HandsAuth: Send + Sync {
@@ -139,6 +142,27 @@ impl SwarmHands {
                 _ => anyhow::bail!("swarm hands: {detail} ({status})"),
             }
         }
+    }
+
+    /// A sync point: the server commits what changed in the member's
+    /// writable workspace mounts in its container. Returns how many did.
+    pub async fn sync(&self) -> anyhow::Result<u64> {
+        let (base, token) = self.auth.endpoint()?;
+        let url = base.join(&format!("v1/swarms/{}/hands/sync", self.swarm))?;
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(token)
+            .timeout(SYNC_TIMEOUT)
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!("hands/sync answered {status}: {body}");
+        }
+        let body: Value = response.json().await?;
+        Ok(body["committed"].as_u64().unwrap_or(0))
     }
 
     async fn fs_call(&self, req: Request) -> Result<Reply, RemoteFsError> {
@@ -303,6 +327,7 @@ mod tests {
         calls: AtomicUsize,
         seen: Mutex<Vec<Value>>,
         enabled: bool,
+        syncs: AtomicUsize,
     }
 
     struct Auth(Url);
@@ -419,10 +444,17 @@ mod tests {
         Json(reply).into_response()
     }
 
+    async fn sync(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+        assert!(authorized(&headers));
+        let n = fake.syncs.fetch_add(1, Ordering::SeqCst);
+        Json(json!({"committed": n + 1})).into_response()
+    }
+
     async fn serve(fake: Arc<Fake>) -> Url {
         let app = Router::new()
             .route("/v1/swarms/{id}/hands/me", get(me))
             .route("/v1/swarms/{id}/hands/calls", post(calls))
+            .route("/v1/swarms/{id}/hands/sync", post(sync))
             .with_state(fake);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -461,6 +493,9 @@ mod tests {
         let info = hands.describe().await.unwrap();
         assert_eq!(info.description, "a container");
         assert_eq!(info.commands, ["cargo"]);
+        // A sync point reports how many mounts the server committed.
+        assert_eq!(hands.sync().await.unwrap(), 1);
+        assert_eq!(fake.syncs.load(Ordering::SeqCst), 1);
 
         // The first call meets a starting pod and is retried.
         let out = hands

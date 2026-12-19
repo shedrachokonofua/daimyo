@@ -1033,7 +1033,17 @@ async fn sandbox_service(
         store.share(),
         cfg,
         Arc::new(StorePolicies::new(store.share())),
-    );
+    )
+    // A swarm hands member's session mounts (roadmap #42) are materialized
+    // in its container from the org's bucket.
+    .with_workspace_stores(Arc::new(daimyo_archive::ObjectStores::new(
+        &daimyo_archive::StorageConfig {
+            endpoint: config.storage.endpoint.clone(),
+            access_key_id: config.storage.access_key_id.clone(),
+            secret_access_key: config.storage.secret_access_key.clone(),
+            region: config.storage.region.clone(),
+        },
+    )));
     let Some(base) = git_proxy_base else {
         return Arc::new(service);
     };

@@ -113,6 +113,7 @@ use crate::state::ApiState;
         crate::routes::swarms::delete_swarm_hands,
         crate::routes::swarms::get_swarm_hands_me,
         crate::routes::swarms::post_swarm_hands_call,
+        crate::routes::swarms::post_swarm_hands_sync,
         crate::routes::swarms::put_swarm_governance,
         crate::routes::swarms::get_swarm_governance,
         crate::routes::data_stores::put_swarm_memory_upkeep,

@@ -288,6 +288,26 @@ async fn release_is_fenced_by_generation_and_frees_the_slot_for_the_next_member(
             .await
             .unwrap(),
     );
+    // Every bind starts unprepared; only the binding's own generation
+    // marks it prepared.
+    assert!(!next.prepared);
+    assert!(
+        !swarm_hands::mark_prepared(&mut conn, &sandbox, next.slot, next.generation - 1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        swarm_hands::mark_prepared(&mut conn, &sandbox, next.slot, next.generation)
+            .await
+            .unwrap()
+    );
+    assert!(
+        swarm_hands::held_by(&mut conn, &swarm, &b)
+            .await
+            .unwrap()
+            .unwrap()
+            .prepared
+    );
     assert_eq!(next.slot, slot.slot);
     assert!(next.generation > releasing.generation);
     assert_eq!(next.alias.as_deref(), Some("builder-2"));
