@@ -13,8 +13,8 @@ use daimyo_sidecar::files::{Broker, FileRoots, FilesClient, Plan};
 use daimyo_sidecar::journal::{BatchVerdict, Journal, ToolAnnotationStore};
 use daimyo_sidecar::mcp::{ParkStart, Parked, audit, park_start, park_wait};
 use daimyo_types::contract::{AgentEvent, DeltaKind as ContractDeltaKind};
-use daimyo_types::crd::GitAccess;
-use daimyo_types::git_pattern::RepoPattern;
+use daimyo_types::git_receive::{MAX_GIT_COMMAND_BLOCK_BYTES, ScanOutcome, scan_command_block};
+use daimyo_types::git_route::{GitEndpoint, GitGrantRule, GitRequest};
 use daimyo_types::grants::IssuedGrant;
 use daimyo_types::tool_files::{FILE_KEY, McpFileRule, OUT_KEY};
 use daimyo_types::tool_policy::ToolDecision;
@@ -1374,12 +1374,18 @@ impl GrantGit {
 }
 
 /// The repository a remote URL names on a git grant's host, and the grant
-/// that allows it: `(canonical url, token)`.
+/// that allows it: `(canonical url, token, scope)`.
+///
+/// `scope` is the grant's rule when a push must have its ref updates checked
+/// (a scoped write grant: `refs`, `expectedOldSha` or `fastForwardOnly`), so
+/// the caller can enforce it on the `git-receive-pack` command block exactly
+/// as the sidecar does (§8.6, decision 137). Grants that do not parse are
+/// skipped, as the sidecar skips them.
 pub fn select_git_grant(
     grants: &[IssuedGrant],
     url: &str,
     service: GitService,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, Option<GitGrantRule>)> {
     let parsed = url::Url::parse(url)?;
     anyhow::ensure!(
         parsed.username().is_empty() && parsed.password().is_none(),
@@ -1404,17 +1410,18 @@ pub fn select_git_grant(
         parsed_path.strip_suffix(".git").unwrap_or(parsed_path) == repo,
         "git remote {url} names no valid repository path"
     );
+    let request = GitRequest {
+        repo,
+        endpoint: match service {
+            GitService::UploadPack => GitEndpoint::UploadPack,
+            GitService::ReceivePack => GitEndpoint::ReceivePack,
+        },
+        push: service == GitService::ReceivePack,
+    };
     let mut found_repo = false;
     for grant in grants {
         let IssuedGrant::Git {
-            upstream,
-            repo: pattern,
-            access,
-            token,
-            refs,
-            expected_old_sha,
-            fast_forward_only,
-            ..
+            upstream, token, ..
         } = grant
         else {
             continue;
@@ -1422,27 +1429,23 @@ pub fn select_git_grant(
         if upstream.origin() != parsed.origin() {
             continue;
         }
-        let Ok(pattern) = RepoPattern::parse(pattern) else {
+        let Some(Ok(rule)) = GitGrantRule::from_issued(grant) else {
             continue;
         };
-        if !pattern.matches_repo(repo) {
+        if !rule.pattern.matches_repo(repo) {
             continue;
         }
         found_repo = true;
-        if service == GitService::ReceivePack {
-            if *access != GitAccess::Write {
-                continue;
-            }
-            // Molecule runs without a sidecar proxy to enforce ref scopes;
-            // never hand out raw push credentials for a scoped Git grant (§8.6, 1.5).
-            if refs.is_some() || expected_old_sha.is_some() || *fast_forward_only {
-                anyhow::bail!(
-                    "git remote {url} carries a scoped write grant which is unsupported on molecule"
-                );
-            }
+        if !rule.allows(&request) {
+            continue;
         }
         let base = upstream.as_str().trim_end_matches('/');
-        return Ok((format!("{base}/{repo}.git"), token.expose().to_owned()));
+        let scope = (request.push && rule.is_scoped()).then_some(rule);
+        return Ok((
+            format!("{base}/{repo}.git"),
+            token.expose().to_owned(),
+            scope,
+        ));
     }
     if found_repo {
         anyhow::bail!("git remote {url} is granted read-only: push is refused")
@@ -1458,7 +1461,7 @@ impl GitRemote for GrantGit {
         service: GitService,
     ) -> anyhow::Result<Box<dyn GitConnection>> {
         let current = self.grants.current();
-        let (repo_url, token) = select_git_grant(&current.file.grants, url, service)?;
+        let (repo_url, token, scope) = select_git_grant(&current.file.grants, url, service)?;
         let remote = molecule_cli::git::HttpGitRemote::new(
             self.client.clone(),
             vec![molecule_cli::git::GitRemotePolicy {
@@ -1466,7 +1469,91 @@ impl GitRemote for GrantGit {
                 token: Some(token),
             }],
         );
-        remote.connect(&repo_url, service).await
+        let connection = remote.connect(&repo_url, service).await?;
+        Ok(match scope {
+            Some(rule) => Box::new(ScopedPush::new(connection, rule)),
+            None => connection,
+        })
+    }
+}
+
+/// A `git-receive-pack` connection under a scoped write grant: the command
+/// block (the pkt-lines up to the first flush) is held back until it has
+/// been parsed and checked against the grant's refs and `expectedOldSha`,
+/// exactly as the sidecar and the server git route check it, then passed on
+/// with the pack that follows. Any disallowed, malformed or truncated block
+/// fails the push before a byte reaches the forge.
+pub struct ScopedPush {
+    inner: Box<dyn GitConnection>,
+    rule: GitGrantRule,
+    /// Bytes written before the command block was checked.
+    held: Vec<u8>,
+    checked: bool,
+}
+
+impl ScopedPush {
+    /// Wraps `inner`, enforcing `rule` on its ref updates.
+    pub fn new(inner: Box<dyn GitConnection>, rule: GitGrantRule) -> Self {
+        Self {
+            inner,
+            rule,
+            held: Vec::new(),
+            checked: false,
+        }
+    }
+
+    /// Scans what is held; `Ok(true)` once the block is complete and allowed.
+    fn scan(&self, eof: bool) -> anyhow::Result<bool> {
+        let updates = match scan_command_block(&self.held, eof) {
+            ScanOutcome::NeedMore if eof => {
+                anyhow::bail!("git push refused: git-receive-pack command list incomplete")
+            }
+            ScanOutcome::NeedMore if self.held.len() > MAX_GIT_COMMAND_BLOCK_BYTES => {
+                anyhow::bail!("git push refused: command block exceeds validation limit")
+            }
+            ScanOutcome::NeedMore => return Ok(false),
+            ScanOutcome::EmptyProbe => Vec::new(),
+            ScanOutcome::Complete(updates) => updates,
+            ScanOutcome::Invalid(reason) => anyhow::bail!("git push refused: {reason}"),
+        };
+        self.rule
+            .check_updates(&updates)
+            .map_err(|reason| anyhow::anyhow!("git push refused: {reason}"))?;
+        Ok(true)
+    }
+
+    async fn release(&mut self) -> anyhow::Result<()> {
+        self.checked = true;
+        let held = std::mem::take(&mut self.held);
+        self.inner.write(held).await
+    }
+}
+
+#[async_trait::async_trait]
+impl GitConnection for ScopedPush {
+    async fn write(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+        if self.checked {
+            return self.inner.write(data).await;
+        }
+        self.held.extend_from_slice(&data);
+        if self.scan(false)? {
+            self.release().await?;
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+        // A read before any write is the ref advertisement; a read after
+        // writes ends the request, so what is held must be whole by now.
+        if !self.checked && !self.held.is_empty() {
+            self.scan(true)?;
+            self.release().await?;
+        }
+        self.inner.read().await
+    }
+
+    async fn finish(&mut self) -> anyhow::Result<()> {
+        self.inner.finish().await
     }
 }
 
@@ -1823,6 +1910,7 @@ fn truncate(text: &str, max: usize) -> String {
 mod tests {
     use std::time::Duration;
 
+    use daimyo_types::crd::GitAccess;
     use daimyo_types::grants::GrantCredential;
     use molecule_mcp::{GrantedTool, MCP_SEARCH_MAX, search_tools as search};
 
@@ -2779,12 +2867,13 @@ mod tests {
             git("so/*", GitAccess::Read),
             git("so/app", GitAccess::Write),
         ];
-        let (url, token) = select_git_grant(
+        let (url, token, scope) = select_git_grant(
             &grants,
             "https://git.example/so/sub/lib.git",
             GitService::UploadPack,
         )
         .unwrap();
+        assert!(scope.is_none());
         assert_eq!(url, "https://git.example/so/sub/lib.git");
         assert_eq!(token, "t0k");
         // The write grant covers the push; the read-only group grant does not.
@@ -2816,24 +2905,137 @@ mod tests {
             );
         }
 
-        // 1.5: scoped Git write grants must be refused on Molecule ReceivePack.
-        let scoped = vec![IssuedGrant::Git {
+        // Scoped write grants are served with their rule attached, so the
+        // push's ref updates are checked (§8.6, decision 137).
+        let scoped = vec![scoped_git(Some("refs/heads/cicada/*"), None)];
+        let (_, _, scope) = select_git_grant(
+            &scoped,
+            "https://git.example/so/app.git",
+            GitService::ReceivePack,
+        )
+        .unwrap();
+        assert!(scope.is_some_and(|rule| rule.is_scoped()));
+        // A fetch under the same grant needs no check.
+        let (_, _, scope) = select_git_grant(
+            &scoped,
+            "https://git.example/so/app.git",
+            GitService::UploadPack,
+        )
+        .unwrap();
+        assert!(scope.is_none());
+    }
+
+    fn scoped_git(refs: Option<&str>, expected_old_sha: Option<&str>) -> IssuedGrant {
+        IssuedGrant::Git {
             name: "scoped".to_owned(),
             upstream: url::Url::parse("https://git.example").unwrap(),
             repo: "so/app".to_owned(),
             access: GitAccess::Write,
             token: SecretString::new("tok".to_owned()),
-            refs: Some(vec!["refs/heads/cicada/*".to_owned()]),
-            expected_old_sha: None,
+            refs: refs.map(|r| vec![r.to_owned()]),
+            expected_old_sha: expected_old_sha.map(str::to_owned),
             fast_forward_only: false,
-        }];
-        let err = select_git_grant(
-            &scoped,
-            "https://git.example/so/app.git",
-            GitService::ReceivePack,
+        }
+    }
+
+    /// Records what reaches the forge.
+    #[derive(Default, Clone)]
+    struct Recorder(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[async_trait::async_trait]
+    impl GitConnection for Recorder {
+        async fn write(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+            self.0.lock().unwrap().extend_from_slice(&data);
+            Ok(())
+        }
+        async fn read(&mut self) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(Some(b"0000".to_vec()))
+        }
+        async fn finish(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn pkt(payload: &str) -> Vec<u8> {
+        let mut out = format!("{:04x}", payload.len() + 4).into_bytes();
+        out.extend_from_slice(payload.as_bytes());
+        out
+    }
+
+    const OLD: &str = "1111111111111111111111111111111111111111";
+    const NEW: &str = "2222222222222222222222222222222222222222";
+
+    /// Pushes `refname` through a [`ScopedPush`] under `rule`, the command
+    /// block split across writes, and returns what reached the forge.
+    async fn scoped_push(rule: GitGrantRule, old: &str, refname: &str) -> anyhow::Result<Vec<u8>> {
+        let recorder = Recorder::default();
+        let mut push = ScopedPush::new(Box::new(recorder.clone()), rule);
+        // The advertisement read passes through untouched.
+        push.read().await?;
+        let mut body = pkt(&format!("{old} {NEW} {refname}\0report-status\n"));
+        body.extend_from_slice(b"0000PACK-bytes-follow");
+        let (head, tail) = body.split_at(10);
+        push.write(head.to_vec()).await?;
+        assert!(recorder.0.lock().unwrap().is_empty(), "held until checked");
+        push.write(tail.to_vec()).await?;
+        push.read().await?;
+        let sent = recorder.0.lock().unwrap().clone();
+        Ok(sent)
+    }
+
+    #[tokio::test]
+    async fn scoped_pushes_are_checked_before_anything_reaches_the_forge() {
+        let rule = |refs: &str, sha: Option<&str>| {
+            GitGrantRule::from_issued(&scoped_git(Some(refs), sha))
+                .unwrap()
+                .unwrap()
+        };
+        let sent = scoped_push(
+            rule("refs/heads/cicada/a-1", None),
+            OLD,
+            "refs/heads/cicada/a-1",
         )
-        .expect_err("molecule must refuse scoped git push");
-        assert!(err.to_string().contains("scoped write grant"), "{err}");
+        .await
+        .unwrap();
+        assert!(sent.ends_with(b"0000PACK-bytes-follow"));
+
+        let err = scoped_push(
+            rule("refs/heads/cicada/a-1", None),
+            OLD,
+            "refs/heads/cicada/a-2",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("outside the granted git refs"),
+            "{err}"
+        );
+
+        let ok = scoped_push(
+            rule("refs/heads/cicada/a-1", Some(OLD)),
+            OLD,
+            "refs/heads/cicada/a-1",
+        )
+        .await;
+        assert!(ok.is_ok());
+        let stale = scoped_push(
+            rule("refs/heads/cicada/a-1", Some(OLD)),
+            NEW,
+            "refs/heads/cicada/a-1",
+        )
+        .await
+        .unwrap_err();
+        assert!(stale.to_string().contains("expectedOldSha"), "{stale}");
+
+        // A truncated command block is refused when the request ends.
+        let recorder = Recorder::default();
+        let mut push = ScopedPush::new(
+            Box::new(recorder.clone()),
+            rule("refs/heads/cicada/a-1", None),
+        );
+        push.write(b"00a0abc".to_vec()).await.unwrap();
+        assert!(push.read().await.is_err());
+        assert!(recorder.0.lock().unwrap().is_empty());
     }
 
     #[test]
