@@ -3012,6 +3012,7 @@ async fn sandbox_exec(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value,
                 cwd: args.cwd,
                 env: args.env.unwrap_or_default().into_iter().collect(),
                 timeout_seconds: args.timeout_seconds,
+                git_fence: None,
             },
             None,
         )

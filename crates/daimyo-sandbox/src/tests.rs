@@ -269,6 +269,7 @@ fn an_exec_request_round_trips_through_json() {
         cwd: Some("dir".to_owned()),
         env: vec![("A".to_owned(), "1".to_owned())],
         timeout_seconds: Some(30),
+        git_fence: None,
     };
     let json = serde_json::to_value(&request).unwrap();
     assert_eq!(json["command"][0], "bash");

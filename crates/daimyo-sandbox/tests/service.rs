@@ -1681,6 +1681,7 @@ async fn an_exec_into_a_vanished_pod_fails_the_sandbox() {
         cwd: None,
         env: vec![],
         timeout_seconds: None,
+        git_fence: None,
     };
 
     let Err(problem) = service.exec(&user(), TASK, exec(), None).await else {

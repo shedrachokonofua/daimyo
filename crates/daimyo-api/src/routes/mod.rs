@@ -726,6 +726,7 @@ pub fn router_with_session_ping(
     session_ping: std::time::Duration,
     session_backstop: std::time::Duration,
 ) -> Router {
+    let git_proxy = state.git_proxy.clone();
     let shared = Arc::new(state);
     let api = authenticated_routes(session_ping, session_backstop)
         .router
@@ -740,6 +741,12 @@ pub fn router_with_session_ping(
         .merge(public_routes().router)
         .fallback(no_route)
         .with_state(shared);
+    // The git proxy authenticates by its exec token, never the API bearer
+    // (§10.3), so it is merged outside the authentication layer.
+    let routes = match git_proxy {
+        Some(proxy) => routes.merge(crate::git_proxy::router(proxy)),
+        None => routes,
+    };
     catch_panics(routes)
 }
 

@@ -90,6 +90,8 @@ pub struct ApiState {
     /// Live configuration writes; absent only in read-only test setups.
     pub(crate) managed_store: Option<Arc<dyn crate::routes::managed::ManagedCrStore>>,
     pub(crate) managed_harness_images: daimyo_config::HarnessImages,
+    /// The `/v1/git/` proxy (§10.3); `None` leaves the route unmounted.
+    pub(crate) git_proxy: Option<Arc<crate::git_proxy::GitProxy>>,
 }
 
 /// Configuration for MCP SEP-3415 webhook event subscriptions and delivery.
@@ -265,7 +267,14 @@ impl ApiState {
             nats_health: Arc::new(crate::NatsHealth::new()),
             managed_store: None,
             managed_harness_images: Default::default(),
+            git_proxy: None,
         })
+    }
+
+    /// Serves the `/v1/git/` proxy (§10.3) beside the API.
+    pub fn with_git_proxy(mut self, proxy: Arc<crate::git_proxy::GitProxy>) -> Self {
+        self.git_proxy = Some(proxy);
+        self
     }
 
     /// Configures live CR writes without changing the controller's publication gate.

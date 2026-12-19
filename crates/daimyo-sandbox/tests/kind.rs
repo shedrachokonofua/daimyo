@@ -297,6 +297,7 @@ async fn exec_streams_stdout_stderr_and_the_exit_code() {
                     cwd: None,
                     env: vec![("GREETING".to_owned(), "hello".to_owned())],
                     timeout_seconds: Some(30),
+                    git_fence: None,
                 },
                 None,
             )

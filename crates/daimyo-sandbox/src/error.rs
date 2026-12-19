@@ -88,6 +88,9 @@ pub enum SandboxError {
         /// The scheduler's message, e.g. `0/8 nodes are available: ...`.
         message: String,
     },
+    /// The exec environment hook ([`crate::ExecEnv`]) refused the exec.
+    #[error("exec environment refused")]
+    Refused(Box<Problem>),
 }
 
 impl SandboxError {
@@ -136,6 +139,7 @@ impl SandboxError {
                     "pod {pod} cannot be scheduled: {message}"
                 )))
                 .with_extra("retry_after", json!(UNSCHEDULABLE_RETRY_AFTER)),
+            SandboxError::Refused(problem) => (**problem).clone(),
         }
     }
 }

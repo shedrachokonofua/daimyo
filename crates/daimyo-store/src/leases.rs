@@ -339,6 +339,33 @@ pub async fn lock_fence(
     Ok(held.is_some())
 }
 
+/// The host of the machine instance holding the lease on `resource` with
+/// exactly `token`: `("session", <session id>)` or `("swarm", <swarm id>)`,
+/// or `None` when no unexpired lease is held with that token. The lease row
+/// is share-locked like [`lock_fence`], so a release or expiry waits for
+/// the caller's transaction.
+pub async fn fence_holder(
+    conn: &mut PgConnection,
+    org: &str,
+    resource: &str,
+    token: i64,
+) -> Result<Option<(String, String)>> {
+    let row = sqlx::query(
+        "SELECT m.host_kind, m.host_id FROM leases l \
+         JOIN machine_instances m ON m.id = l.holder_instance \
+         WHERE l.org_id = $1 AND l.resource = $2 AND l.fencing_token = $3 \
+         AND l.status = 'held' AND (l.expires_at IS NULL OR l.expires_at > now()) \
+         FOR SHARE OF l",
+    )
+    .bind(org)
+    .bind(resource)
+    .bind(token)
+    .fetch_optional(conn)
+    .await?;
+    row.map(|row| Ok((row.try_get("host_kind")?, row.try_get("host_id")?)))
+        .transpose()
+}
+
 /// Locks several scopes in one global order, so two releases that touch
 /// the same scopes cannot deadlock.
 async fn lock_scopes(

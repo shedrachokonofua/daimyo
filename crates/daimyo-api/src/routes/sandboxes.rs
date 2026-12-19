@@ -94,6 +94,12 @@ pub struct ExecBody {
     /// body bytes).
     #[serde(default)]
     pub stdin: bool,
+    /// A lease fence to bind into the exec's git proxy token (§10.3):
+    /// pushes through `/v1/git/` are refused once the lease is no longer
+    /// held with this fencing token. Task and session callers only.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub git_fence: Option<daimyo_sandbox::ExecFence>,
 }
 
 /// Query parameters of the archive routes.
@@ -203,6 +209,12 @@ pub struct ExecRequestDoc {
     /// Whether to attach stdin (immediately EOF when no body bytes).
     #[serde(default)]
     pub stdin: bool,
+    /// A lease fence (`{resource, fencingToken}`) bound into the exec's git
+    /// proxy token: pushes through `/v1/git/` are refused once the lease is
+    /// no longer held with that token (§10.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub git_fence: Option<serde_json::Value>,
 }
 
 /// One exec event the SSE stream carries (S3).
@@ -426,6 +438,7 @@ pub async fn exec_sandbox(
         cwd: exec.cwd,
         env: exec.env.into_iter().collect(),
         timeout_seconds: exec.timeout_seconds,
+        git_fence: exec.git_fence,
     };
     match state
         .sandbox()
@@ -677,6 +690,7 @@ async fn exec_octet_stream(
         cwd: query.cwd,
         env: Vec::new(),
         timeout_seconds: query.timeout_seconds,
+        git_fence: None,
     };
     match state.sandbox().exec(&principal, &id, request, stdin).await {
         Ok(stream) => exec_response(stream),

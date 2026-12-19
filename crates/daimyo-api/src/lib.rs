@@ -13,6 +13,7 @@
 mod auth;
 mod dto;
 mod extract;
+pub mod git_proxy;
 mod health;
 mod outcome;
 pub mod routes;

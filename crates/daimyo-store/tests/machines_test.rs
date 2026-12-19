@@ -558,3 +558,59 @@ async fn a_fenced_write_and_a_release_race_without_a_zombie_write() {
         "a write behind a release is refused"
     );
 }
+
+/// The git proxy's lease fence (§10.3): a held lease names its holder's
+/// host; a stale token, a released lease or another resource names none.
+#[tokio::test]
+async fn a_fence_names_the_host_of_the_instance_holding_it() {
+    use daimyo_store::leases;
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m1").await;
+    let ask = |id: &str| leases::Request {
+        id: id.into(),
+        org_id: "acme".into(),
+        scope_kind: "org".into(),
+        scope_id: "acme".into(),
+        resource: "git/so/app/cicada/a-1".into(),
+        mode: "exclusive".into(),
+        capacity: None,
+        holder_instance: "m1".into(),
+        holder_name: id.into(),
+        release_on: "run".into(),
+        ttl_secs: None,
+    };
+    let token = leases::acquire(&mut conn, &ask("l1"))
+        .await
+        .unwrap()
+        .fencing_token
+        .unwrap();
+    assert_eq!(
+        leases::fence_holder(&mut conn, "acme", "git/so/app/cicada/a-1", token)
+            .await
+            .unwrap(),
+        Some(("session".to_owned(), "s-m1".to_owned()))
+    );
+    for (org, resource, fence) in [
+        ("acme", "git/so/app/cicada/a-1", token + 1),
+        ("acme", "git/so/app/cicada/a-2", token),
+        ("other", "git/so/app/cicada/a-1", token),
+    ] {
+        assert_eq!(
+            leases::fence_holder(&mut conn, org, resource, fence)
+                .await
+                .unwrap(),
+            None,
+            "{org} {resource} {fence}"
+        );
+    }
+    leases::release(&mut conn, "m1", Some("l1"), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        leases::fence_holder(&mut conn, "acme", "git/so/app/cicada/a-1", token)
+            .await
+            .unwrap(),
+        None
+    );
+}

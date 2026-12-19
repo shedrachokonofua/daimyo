@@ -1,0 +1,975 @@
+//! The server git proxy against a real `git` client and a real
+//! `git http-backend` upstream (§10.3).
+//!
+//! Every test runs `git` with only the environment a sandbox exec would
+//! get from [`GitExecEnv`] (plus a scratch `HOME`), so these exercise the
+//! exec-scoped token, the `/v1/git/` route rules, the scoped-ref and
+//! `expectedOldSha` push checks, the lease fence, and the upstream
+//! credential the proxy injects in the sandbox's place.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use chrono::{TimeDelta, Utc};
+use daimyo_api::git_proxy::{
+    GitExecEnv, GitGrantSource, GitProxy, LeaseFence, git_proxy_base, router,
+};
+use daimyo_identity::{
+    Authenticator, GitFenceClaim, LocalSigner, Signer, TaskTokenIssuer, TaskTokenVerifier,
+};
+use daimyo_sandbox::{ExecEnv, ExecEnvContext, ExecFence};
+use daimyo_types::crd::GitAccess;
+use daimyo_types::grants::{IssuedGrant, SecretString};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, SessionId, TaskId};
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::Problem;
+use daimyo_types::workload::Workload;
+use tokio::process::Command as TokioCommand;
+use url::Url;
+
+/// The forge credential only the proxy holds.
+const UPSTREAM_TOKEN: &str = "glpat-upstream-only-secret";
+
+/// How long any one `git` invocation may take before the test fails.
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn org() -> OrgName {
+    OrgName::new("seven30").unwrap()
+}
+
+fn issuer_base() -> Url {
+    Url::parse("https://daimyo.example").unwrap()
+}
+
+fn session_principal() -> Principal {
+    Principal::Workload {
+        trust: Default::default(),
+        org: org(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("coder").unwrap(),
+        workload: Workload::Session(SessionId::generate()),
+        revision: RevisionId::new("r-1").unwrap(),
+        act: None,
+        swarm: None,
+    }
+}
+
+/// A `git http-backend` speaking CGI over HTTP, backed by `root/<repo>.git`,
+/// that demands the proxy's injected Basic credential and records what the
+/// proxy sent it.
+struct GitBackend {
+    root: PathBuf,
+    seen: Mutex<Vec<HeaderMap>>,
+}
+
+impl GitBackend {
+    fn repo(&self, repo: &str) -> PathBuf {
+        let path = self.root.join(format!("{repo}.git"));
+        std::fs::create_dir_all(&path).unwrap();
+        git_sync(&path, &["init", "--bare", "--initial-branch=main"]);
+        git_sync(&path, &["config", "http.receivepack", "true"]);
+        git_sync(&path, &["config", "http.uploadpack", "true"]);
+        path
+    }
+
+    async fn handle(
+        &self,
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, HeaderMap, Bytes) {
+        self.seen.lock().unwrap().push(headers.clone());
+        let expected = format!(
+            "Basic {}",
+            base64_encode(format!("oauth2:{UPSTREAM_TOKEN}").as_bytes())
+        );
+        let authorization = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok());
+        if authorization != Some(expected.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                HeaderMap::new(),
+                Bytes::from_static(b"no credential"),
+            );
+        }
+        let mut command = TokioCommand::new("git");
+        command
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", &self.root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", path)
+            .env("QUERY_STRING", query)
+            .env("REQUEST_METHOD", method)
+            .env("REMOTE_USER", "oauth2")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        if let Some(value) = headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+        {
+            command.env("CONTENT_TYPE", value);
+        }
+        if let Some(value) = headers
+            .get("git-protocol")
+            .and_then(|value| value.to_str().ok())
+        {
+            command.env("GIT_PROTOCOL", value);
+        }
+        if let Some(value) = headers
+            .get(axum::http::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+        {
+            command.env("HTTP_CONTENT_ENCODING", value);
+        }
+        command.env("CONTENT_LENGTH", body.len().to_string());
+        let mut child = command.spawn().expect("git http-backend starts");
+        {
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(&body).await.expect("write request body");
+            stdin.shutdown().await.expect("close request body");
+        }
+        let output = child.wait_with_output().await.expect("backend output");
+        let split = output
+            .stdout
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|at| at + 4)
+            .unwrap_or(output.stdout.len());
+        let (head, body) = output.stdout.split_at(split);
+        let mut status = StatusCode::OK;
+        let mut out = HeaderMap::new();
+        for line in String::from_utf8_lossy(head).lines() {
+            if let Some((name, value)) = line.split_once(':') {
+                let (name, value) = (name.trim(), value.trim());
+                if name.eq_ignore_ascii_case("status") {
+                    status = value
+                        .split(' ')
+                        .next()
+                        .and_then(|code| code.parse::<u16>().ok())
+                        .and_then(|code| StatusCode::from_u16(code).ok())
+                        .unwrap_or(StatusCode::OK);
+                } else if let (Ok(name), Ok(value)) = (
+                    name.parse::<axum::http::HeaderName>(),
+                    value.parse::<axum::http::HeaderValue>(),
+                ) {
+                    out.insert(name, value);
+                }
+            }
+        }
+        (status, out, Bytes::from(body.to_vec()))
+    }
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+async fn serve(app: axum::Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+async fn spawn_backend(backend: Arc<GitBackend>) -> String {
+    let app = axum::Router::new()
+        .route(
+            "/{*path}",
+            axum::routing::any(
+                |State(backend): State<Arc<GitBackend>>,
+                 method: axum::http::Method,
+                 uri: axum::http::Uri,
+                 headers: HeaderMap,
+                 body: Bytes| async move {
+                    let path = uri.path().to_owned();
+                    let query = uri.query().unwrap_or_default().to_owned();
+                    backend
+                        .handle(method.as_str(), &path, &query, &headers, body)
+                        .await
+                },
+            ),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .with_state(backend);
+    serve(app).await
+}
+
+/// The grants a test hands its workload; swapped mid-test to revoke.
+#[derive(Default)]
+struct StaticGrants {
+    by_sub: Mutex<std::collections::HashMap<String, Vec<IssuedGrant>>>,
+}
+
+impl StaticGrants {
+    fn set(&self, principal: &Principal, grants: Vec<IssuedGrant>) {
+        self.by_sub.lock().unwrap().insert(principal.sub(), grants);
+    }
+}
+
+#[async_trait]
+impl GitGrantSource for StaticGrants {
+    async fn git_grants(&self, principal: &Principal) -> Result<Vec<IssuedGrant>, Problem> {
+        Ok(self
+            .by_sub
+            .lock()
+            .unwrap()
+            .get(&principal.sub())
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+/// A fence that holds until a test lets it lapse.
+struct Fence {
+    held: AtomicBool,
+    resource: String,
+    token: i64,
+}
+
+#[async_trait]
+impl LeaseFence for Fence {
+    async fn holds(&self, _: &Principal, fence: &GitFenceClaim) -> Result<bool, Problem> {
+        Ok(self.held.load(Ordering::SeqCst)
+            && fence.resource == self.resource
+            && fence.fencing_token == self.token)
+    }
+}
+
+fn git_grant(
+    upstream: &str,
+    repo: &str,
+    access: GitAccess,
+    refs: Option<Vec<&str>>,
+    expected_old_sha: Option<String>,
+) -> IssuedGrant {
+    IssuedGrant::Git {
+        name: format!("git-{repo}"),
+        upstream: upstream.parse().unwrap(),
+        repo: repo.into(),
+        access,
+        token: SecretString::new(UPSTREAM_TOKEN),
+        refs: refs.map(|refs| refs.into_iter().map(str::to_owned).collect()),
+        expected_old_sha,
+        fast_forward_only: false,
+    }
+}
+
+/// One proxy, one upstream, one signer.
+struct Harness {
+    scratch: TempDir,
+    backend: Arc<GitBackend>,
+    upstream: String,
+    proxy_base: Url,
+    grants: Arc<StaticGrants>,
+    fence: Arc<Fence>,
+    issuer: Arc<TaskTokenIssuer>,
+    exec_env: GitExecEnv,
+    authenticator: Arc<Authenticator>,
+}
+
+impl Harness {
+    async fn start(tag: &str) -> Self {
+        let scratch = TempDir::new(tag);
+        let backend = Arc::new(GitBackend {
+            root: scratch.0.join("upstream"),
+            seen: Mutex::new(Vec::new()),
+        });
+        let upstream = spawn_backend(backend.clone()).await;
+        let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([org()]));
+        let authenticator = Arc::new(Authenticator::new(
+            reqwest::Client::new(),
+            TaskTokenVerifier::new(issuer_base(), signer.clone()),
+        ));
+        let issuer = Arc::new(TaskTokenIssuer::new(issuer_base(), signer));
+        let grants = Arc::new(StaticGrants::default());
+        let fence = Arc::new(Fence {
+            held: AtomicBool::new(true),
+            resource: "git/so/app/cicada/a-1".into(),
+            token: 7,
+        });
+        let proxy = Arc::new(
+            GitProxy::new(authenticator.clone(), grants.clone(), fence.clone(), None).unwrap(),
+        );
+        let server = serve(router(proxy)).await;
+        let proxy_base = git_proxy_base(&Url::parse(&server).unwrap());
+        let exec_env = GitExecEnv::new(issuer.clone(), proxy_base.clone(), fence.clone());
+        Self {
+            scratch,
+            backend,
+            upstream,
+            proxy_base,
+            grants,
+            fence,
+            issuer,
+            exec_env,
+            authenticator,
+        }
+    }
+
+    fn remote(&self, repo: &str) -> String {
+        format!("{}{repo}.git", self.proxy_base)
+    }
+
+    /// The environment one sandbox exec of `principal` gets.
+    async fn exec_env(
+        &self,
+        principal: &Principal,
+        fence: Option<ExecFence>,
+    ) -> Result<Vec<(String, String)>, daimyo_sandbox::SandboxError> {
+        self.exec_env
+            .env(ExecEnvContext {
+                principal,
+                sandbox: "sb-1",
+                exec: TaskId::generate().as_ref(),
+                timeout: Duration::from_secs(120),
+                git_fence: fence.as_ref(),
+                env: &[],
+            })
+            .await
+    }
+
+    fn dir(&self, name: &str) -> PathBuf {
+        let path = self.scratch.0.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+}
+
+/// A temporary directory removed when the test ends.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("daimyo-gitproxy-{tag}-{}", TaskId::generate()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs `git` in `dir` with only `env` (a sandbox exec's), a scratch HOME
+/// and no system config.
+async fn git_in(dir: &Path, env: &[(String, String)], args: &[&str]) -> std::process::Output {
+    let home = dir.join(".home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = TokioCommand::new("git");
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_AUTHOR_NAME", "agent")
+        .env("GIT_AUTHOR_EMAIL", "agent@daimyo.invalid")
+        .env("GIT_COMMITTER_NAME", "agent")
+        .env("GIT_COMMITTER_EMAIL", "agent@daimyo.invalid")
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = tokio::time::timeout(GIT_TIMEOUT, command.output())
+        .await
+        .expect("git finished in time")
+        .expect("git ran");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !all.contains(UPSTREAM_TOKEN),
+        "the upstream credential reached the sandbox: {all}"
+    );
+    output
+}
+
+async fn git_ok(dir: &Path, env: &[(String, String)], args: &[&str]) -> String {
+    let output = git_in(dir, env, args).await;
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+async fn git_fails(dir: &Path, env: &[(String, String)], args: &[&str]) -> String {
+    let output = git_in(dir, env, args).await;
+    assert!(
+        !output.status.success(),
+        "git {args:?} unexpectedly succeeded"
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Whether git's stderr says the proxy refused to authenticate it.
+fn assert_unauthenticated(stderr: &str) {
+    assert!(
+        stderr.contains("401")
+            || stderr.contains("Authentication failed")
+            || stderr.contains("could not read Username"),
+        "{stderr}"
+    );
+}
+
+fn git_sync(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// Seeds `bare` with one commit on `main` and returns its sha.
+fn seed(bare: &Path, scratch: &Path) -> String {
+    let work = scratch.join(format!("seed-{}", TaskId::generate()));
+    std::fs::create_dir_all(&work).unwrap();
+    git_sync(&work, &["init", "--initial-branch=main"]);
+    std::fs::write(work.join("README"), "hello\n").unwrap();
+    git_sync(&work, &["add", "README"]);
+    git_sync(
+        &work,
+        &[
+            "-c",
+            "user.name=seed",
+            "-c",
+            "user.email=seed@x",
+            "commit",
+            "-m",
+            "seed",
+        ],
+    );
+    git_sync(&work, &["push", bare.to_str().unwrap(), "main"]);
+    git_sync(&work, &["rev-parse", "HEAD"])
+}
+
+fn upstream_ref(bare: &Path, name: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .current_dir(bare)
+        .output()
+        .unwrap();
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+async fn commit(dir: &Path, env: &[(String, String)], file: &str) -> String {
+    std::fs::write(dir.join(file), format!("{file}\n")).unwrap();
+    git_ok(dir, env, &["add", file]).await;
+    git_ok(dir, env, &["commit", "-m", file]).await;
+    git_ok(dir, env, &["rev-parse", "HEAD"]).await
+}
+
+#[tokio::test]
+async fn clone_fetch_and_push_through_the_proxy_with_only_an_exec_token() {
+    let h = Harness::start("rw").await;
+    let bare = h.backend.repo("so/app");
+    seed(&bare, &h.scratch.0);
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![git_grant(&h.upstream, "so/*", GitAccess::Write, None, None)],
+    );
+    let env = h.exec_env(&principal, None).await.unwrap();
+
+    // The exec's environment is git config plus the proxy base: no upstream
+    // credential, and the only secret is a token for this one exec.
+    let names: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_COUNT",
+            "DAIMYO_GIT_URL"
+        ]
+    );
+    for (_, value) in &env {
+        assert!(!value.contains(UPSTREAM_TOKEN));
+    }
+    assert_eq!(env[0].1, format!("http.{}.extraHeader", h.proxy_base));
+    let token = env[1].1.strip_prefix("Authorization: Bearer ").unwrap();
+    let identity = h.authenticator.verify_git_proxy_token(token).await.unwrap();
+    assert_eq!(identity.principal, principal);
+    assert_eq!(identity.sandbox, "sb-1");
+
+    // Clone (protocol v2), commit, push, fetch.
+    let work = h.dir("work");
+    git_ok(
+        &work,
+        &env,
+        &[
+            "-c",
+            "protocol.version=2",
+            "clone",
+            &h.remote("so/app"),
+            "app",
+        ],
+    )
+    .await;
+    let app = work.join("app");
+    assert_eq!(
+        std::fs::read_to_string(app.join("README")).unwrap(),
+        "hello\n"
+    );
+    let head = commit(&app, &env, "one").await;
+    git_ok(&app, &env, &["push", "origin", "HEAD:refs/heads/feature"]).await;
+    assert_eq!(upstream_ref(&bare, "refs/heads/feature"), Some(head));
+    git_ok(&app, &env, &["-c", "protocol.version=2", "fetch", "origin"]).await;
+
+    // Protocol v2 reached the upstream, and the sandbox's bearer never did.
+    let seen = h.backend.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter().any(|headers| headers
+            .get("git-protocol")
+            .is_some_and(|v| v == "version=2")),
+        "protocol v2 was passed through"
+    );
+    for headers in &seen {
+        let auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(auth.starts_with("Basic "), "{auth}");
+        assert!(!auth.contains(token));
+    }
+
+    // Nothing about the credential was persisted in the clone.
+    let config = std::fs::read_to_string(app.join(".git/config")).unwrap();
+    assert!(!config.contains("Bearer") && !config.contains(UPSTREAM_TOKEN));
+    // Without the exec's environment, the same clone has no access at all.
+    let stderr = git_fails(&app, &[], &["fetch", "origin"]).await;
+    assert_unauthenticated(&stderr);
+}
+
+#[tokio::test]
+async fn a_scoped_grant_admits_its_ref_and_refuses_a_sibling() {
+    let h = Harness::start("scoped").await;
+    let bare = h.backend.repo("so/app");
+    let base = seed(&bare, &h.scratch.0);
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![
+            git_grant(
+                &h.upstream,
+                "so/app",
+                GitAccess::Write,
+                Some(vec!["refs/heads/cicada/a-1"]),
+                None,
+            ),
+            // A later read grant cannot widen what the first grant allows:
+            // reads still work, pushes stay scoped.
+            git_grant(&h.upstream, "so/*", GitAccess::Read, None, None),
+        ],
+    );
+    let env = h.exec_env(&principal, None).await.unwrap();
+    let work = h.dir("work");
+    git_ok(&work, &env, &["clone", &h.remote("so/app"), "app"]).await;
+    let app = work.join("app");
+    let head = commit(&app, &env, "change").await;
+
+    git_ok(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/a-1"],
+    )
+    .await;
+    assert_eq!(
+        upstream_ref(&bare, "refs/heads/cicada/a-1"),
+        Some(head.clone())
+    );
+
+    let stderr = git_fails(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/a-2"],
+    )
+    .await;
+    assert!(stderr.contains("403"), "{stderr}");
+    assert_eq!(upstream_ref(&bare, "refs/heads/cicada/a-2"), None);
+    let stderr = git_fails(&app, &env, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(stderr.contains("403"), "{stderr}");
+    assert_eq!(upstream_ref(&bare, "refs/heads/main"), Some(base));
+    // A mixed push is refused whole.
+    let stderr = git_fails(
+        &app,
+        &env,
+        &[
+            "push",
+            "origin",
+            "HEAD:refs/heads/cicada/a-1",
+            "HEAD:refs/heads/other",
+        ],
+    )
+    .await;
+    assert!(stderr.contains("403"), "{stderr}");
+    assert_eq!(upstream_ref(&bare, "refs/heads/other"), None);
+    // Deleting the scoped ref is refused.
+    let stderr = git_fails(&app, &env, &["push", "origin", ":refs/heads/cicada/a-1"]).await;
+    assert!(stderr.contains("403"), "{stderr}");
+    assert_eq!(upstream_ref(&bare, "refs/heads/cicada/a-1"), Some(head));
+}
+
+#[tokio::test]
+async fn expected_old_sha_admits_the_named_base_and_refuses_a_stale_one() {
+    let h = Harness::start("cas").await;
+    let bare = h.backend.repo("so/app");
+    let base = seed(&bare, &h.scratch.0);
+    git_sync(&bare, &["update-ref", "refs/heads/cicada/a-1", &base]);
+    let principal = session_principal();
+    let grant = |sha: &str| {
+        git_grant(
+            &h.upstream,
+            "so/app",
+            GitAccess::Write,
+            Some(vec!["refs/heads/cicada/a-1"]),
+            Some(sha.to_owned()),
+        )
+    };
+    h.grants.set(&principal, vec![grant(&base)]);
+    let env = h.exec_env(&principal, None).await.unwrap();
+    let work = h.dir("work");
+    git_ok(&work, &env, &["clone", &h.remote("so/app"), "app"]).await;
+    let app = work.join("app");
+    let first = commit(&app, &env, "first").await;
+    git_ok(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/a-1"],
+    )
+    .await;
+    assert_eq!(
+        upstream_ref(&bare, "refs/heads/cicada/a-1"),
+        Some(first.clone())
+    );
+
+    // The grant still names the old base: the ref has moved past it, so
+    // the next update (old = first) is refused before it reaches the forge.
+    let second = commit(&app, &env, "second").await;
+    let stderr = git_fails(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/a-1"],
+    )
+    .await;
+    assert!(stderr.contains("403"), "{stderr}");
+    assert_eq!(
+        upstream_ref(&bare, "refs/heads/cicada/a-1"),
+        Some(first.clone())
+    );
+
+    // A grant renewed with the current base admits it.
+    h.grants.set(&principal, vec![grant(&first)]);
+    git_ok(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/a-1"],
+    )
+    .await;
+    assert_eq!(upstream_ref(&bare, "refs/heads/cicada/a-1"), Some(second));
+}
+
+#[tokio::test]
+async fn read_grants_missing_grants_and_bad_tokens_are_refused() {
+    let h = Harness::start("deny").await;
+    let bare = h.backend.repo("so/app");
+    h.backend.repo("other/app");
+    let base = seed(&bare, &h.scratch.0);
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![git_grant(
+            &h.upstream,
+            "so/app",
+            GitAccess::Read,
+            None,
+            None,
+        )],
+    );
+    let env = h.exec_env(&principal, None).await.unwrap();
+    let work = h.dir("work");
+    git_ok(&work, &env, &["clone", &h.remote("so/app"), "app"]).await;
+    let app = work.join("app");
+    commit(&app, &env, "change").await;
+    let stderr = git_fails(&app, &env, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(stderr.contains("403"), "{stderr}");
+    assert_eq!(upstream_ref(&bare, "refs/heads/main"), Some(base));
+
+    // A repository no grant covers.
+    let stderr = git_fails(&work, &env, &["clone", &h.remote("other/app"), "other"]).await;
+    assert!(stderr.contains("403"), "{stderr}");
+
+    // Another workload's token sees only that workload's grants (none).
+    let stranger = h.exec_env(&session_principal(), None).await.unwrap();
+    let stderr = git_fails(&work, &stranger, &["clone", &h.remote("so/app"), "s"]).await;
+    assert!(stderr.contains("403"), "{stderr}");
+
+    let with_token = |token: &str| {
+        let mut env = env.clone();
+        env[1].1 = format!("Authorization: Bearer {token}");
+        env
+    };
+    // Expired.
+    let expired = h
+        .issuer
+        .issue_git_proxy(
+            &principal,
+            "sb-1",
+            "ex-old",
+            None,
+            Utc::now() - TimeDelta::seconds(1),
+        )
+        .await
+        .unwrap();
+    let stderr = git_fails(
+        &work,
+        &with_token(&expired),
+        &["clone", &h.remote("so/app"), "e"],
+    )
+    .await;
+    assert_unauthenticated(&stderr);
+    // Forged: same claims, signed by a key the org never published.
+    let rogue = TaskTokenIssuer::new(issuer_base(), Arc::new(LocalSigner::generate([org()])));
+    let forged = rogue
+        .issue_git_proxy(
+            &principal,
+            "sb-1",
+            "ex-forged",
+            None,
+            Utc::now() + TimeDelta::minutes(5),
+        )
+        .await
+        .unwrap();
+    let stderr = git_fails(
+        &work,
+        &with_token(&forged),
+        &["clone", &h.remote("so/app"), "f"],
+    )
+    .await;
+    assert_unauthenticated(&stderr);
+    // No token at all.
+    let stderr = git_fails(&work, &[], &["clone", &h.remote("so/app"), "n"]).await;
+    assert_unauthenticated(&stderr);
+    // Paths outside the three smart-HTTP endpoints.
+    let client = reqwest::Client::new();
+    let token = env[1].1.strip_prefix("Authorization: Bearer ").unwrap();
+    for path in [
+        "so/app.git/HEAD",
+        "so/app.git/objects/info/packs",
+        "so/%61pp.git/info/refs",
+    ] {
+        let status = client
+            .get(format!("{}{path}", h.proxy_base))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, reqwest::StatusCode::NOT_FOUND, "{path}");
+    }
+    // The upstream was never asked for anything it should not have been.
+    assert!(
+        h.backend
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|headers| headers.get(axum::http::header::AUTHORIZATION).is_some())
+    );
+}
+
+#[tokio::test]
+async fn a_fenced_push_needs_the_lease_still_held() {
+    let h = Harness::start("fence").await;
+    let bare = h.backend.repo("so/app");
+    seed(&bare, &h.scratch.0);
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![git_grant(
+            &h.upstream,
+            "so/app",
+            GitAccess::Write,
+            Some(vec!["refs/heads/cicada/a-1"]),
+            None,
+        )],
+    );
+    let fence = ExecFence {
+        resource: h.fence.resource.clone(),
+        fencing_token: h.fence.token,
+    };
+    // A stale fencing token is refused before any token is minted.
+    let stale = ExecFence {
+        fencing_token: h.fence.token - 1,
+        ..fence.clone()
+    };
+    assert!(h.exec_env(&principal, Some(stale)).await.is_err());
+
+    let env = h.exec_env(&principal, Some(fence)).await.unwrap();
+    let work = h.dir("work");
+    git_ok(&work, &env, &["clone", &h.remote("so/app"), "app"]).await;
+    let app = work.join("app");
+    let head = commit(&app, &env, "a").await;
+    git_ok(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/a-1"],
+    )
+    .await;
+    assert_eq!(
+        upstream_ref(&bare, "refs/heads/cicada/a-1"),
+        Some(head.clone())
+    );
+
+    // The lease lapses: fetches still work, the next push is fenced off.
+    h.fence.held.store(false, Ordering::SeqCst);
+    git_ok(&app, &env, &["fetch", "origin"]).await;
+    commit(&app, &env, "b").await;
+    let stderr = git_fails(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/a-1"],
+    )
+    .await;
+    assert!(stderr.contains("409"), "{stderr}");
+    assert_eq!(upstream_ref(&bare, "refs/heads/cicada/a-1"), Some(head));
+}
+
+#[tokio::test]
+async fn users_get_no_git_credential_and_caller_git_config_is_kept() {
+    let h = Harness::start("env").await;
+    let user = Principal::User {
+        org: org(),
+        id: "shdrch".into(),
+        groups: vec![],
+    };
+    assert!(h.exec_env(&user, None).await.unwrap().is_empty());
+    let fence = ExecFence {
+        resource: "x".into(),
+        fencing_token: 1,
+    };
+    assert!(h.exec_env(&user, Some(fence)).await.is_err());
+
+    // A caller's own GIT_CONFIG_* entries keep their indexes.
+    let principal = session_principal();
+    let caller = vec![
+        ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+        ("GIT_CONFIG_KEY_0".to_owned(), "core.autocrlf".to_owned()),
+        ("GIT_CONFIG_VALUE_0".to_owned(), "false".to_owned()),
+    ];
+    let env = h
+        .exec_env
+        .env(ExecEnvContext {
+            principal: &principal,
+            sandbox: "sb",
+            exec: "ex",
+            timeout: Duration::from_secs(10),
+            git_fence: None,
+            env: &caller,
+        })
+        .await
+        .unwrap();
+    assert_eq!(env[0].0, "GIT_CONFIG_KEY_1");
+    assert_eq!(env[1].0, "GIT_CONFIG_VALUE_1");
+    assert_eq!(env[2], ("GIT_CONFIG_COUNT".to_owned(), "2".to_owned()));
+}
+
+#[tokio::test]
+async fn a_large_scoped_push_streams_through_after_its_command_block() {
+    let h = Harness::start("large").await;
+    let bare = h.backend.repo("so/app");
+    seed(&bare, &h.scratch.0);
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![git_grant(
+            &h.upstream,
+            "so/app",
+            GitAccess::Write,
+            Some(vec!["refs/heads/cicada/*"]),
+            None,
+        )],
+    );
+    let env = h.exec_env(&principal, None).await.unwrap();
+    let work = h.dir("work");
+    git_ok(&work, &env, &["clone", &h.remote("so/app"), "app"]).await;
+    let app = work.join("app");
+    // Incompressible, and far past git's 1 MiB `http.postBuffer`: git sends
+    // a flush-only probe first, then the pack as a chunked stream.
+    let mut noise = Vec::with_capacity(12 * 1024 * 1024);
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    while noise.len() < 12 * 1024 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        noise.extend_from_slice(&state.to_le_bytes());
+    }
+    std::fs::write(app.join("blob.bin"), &noise).unwrap();
+    git_ok(&app, &env, &["add", "blob.bin"]).await;
+    git_ok(&app, &env, &["commit", "-m", "large"]).await;
+    let head = git_ok(&app, &env, &["rev-parse", "HEAD"]).await;
+    git_ok(
+        &app,
+        &env,
+        &["push", "origin", "HEAD:refs/heads/cicada/big"],
+    )
+    .await;
+    assert_eq!(upstream_ref(&bare, "refs/heads/cicada/big"), Some(head));
+    let stderr = git_fails(&app, &env, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(stderr.contains("403"), "{stderr}");
+}
+
+#[test]
+fn the_proxy_base_and_fence_hosts() {
+    use daimyo_api::git_proxy::fence_host_matches;
+    assert_eq!(
+        git_proxy_base(&Url::parse("https://daimyo.example").unwrap()).as_str(),
+        "https://daimyo.example/v1/git/"
+    );
+    assert_eq!(
+        git_proxy_base(&Url::parse("https://example.com/daimyo/").unwrap()).as_str(),
+        "https://example.com/daimyo/v1/git/"
+    );
+    let principal = session_principal();
+    let Some(Workload::Session(session)) = principal.workload() else {
+        unreachable!()
+    };
+    assert!(fence_host_matches(&principal, "session", session.as_str()));
+    assert!(!fence_host_matches(&principal, "session", "another"));
+    assert!(!fence_host_matches(&principal, "swarm", session.as_str()));
+}

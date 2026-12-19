@@ -33,7 +33,7 @@ pub use manifest::{
 pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
 pub use readiness::{DEFAULT_IMAGE_PULL_TIMEOUT, DEFAULT_READY_TIMEOUT};
 pub use service::{
-    CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEvent, ExecRequest, PolicySource, SandboxConfig,
-    SandboxService, SandboxView, StaticPolicies,
+    CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEnv, ExecEnvContext, ExecEvent, ExecFence,
+    ExecRequest, PolicySource, SandboxConfig, SandboxService, SandboxView, StaticPolicies,
 };
 pub use ttl::clamp_ttl;

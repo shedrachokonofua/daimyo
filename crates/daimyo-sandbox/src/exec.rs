@@ -718,6 +718,7 @@ mod tests {
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
             timeout_seconds: None,
+            git_fence: None,
         }
     }
 

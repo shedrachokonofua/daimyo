@@ -207,7 +207,8 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     // `[sandbox]`, falling back to the launcher's values field by field.
     // Without a cluster the loopback client fails every pod call as 503
     // `unavailable` through the service's Problems, so the API still serves.
-    let sandbox = sandbox_service(&config, &store).await;
+    let git_proxy_base = git_proxy_base(&config)?;
+    let sandbox = sandbox_service(&config, &store, &issuer, git_proxy_base.as_ref()).await;
     let deps = Arc::new(EngineDeps {
         store: store.share(),
         live: Some(nats.clone()),
@@ -303,6 +304,13 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         .with_mcp_allowed_hosts(config.mcp_hosts())
         .with_mcp_webhooks(mcp_webhooks.clone())
         .with_nats_health(nats_health);
+        let api_state = match git_proxy(&config, &deps, &store, &signer)? {
+            Some(proxy) => {
+                tracing::info!("git proxy serving /v1/git/");
+                api_state.with_git_proxy(proxy)
+            }
+            None => api_state,
+        };
         let router = daimyo_api::router_with_logging(api_state);
         let listener = tokio::net::TcpListener::bind(&config.listen)
             .await
@@ -899,7 +907,67 @@ async fn backend(
 /// field by field so existing configs keep working. Without a cluster the
 /// loopback client fails every pod call as 503 `unavailable` through the
 /// service's Problems, so the API still serves.
-async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::SandboxService> {
+/// The `/v1/git/` URL sandboxes reach, when `[sandbox.gitProxy]` enables
+/// the proxy (§10.3).
+fn git_proxy_base(config: &Config) -> Result<Option<Url>, Error> {
+    let Some(section) = config.sandbox.git_proxy.as_ref().filter(|s| s.enabled) else {
+        return Ok(None);
+    };
+    let base = match &section.base_url {
+        Some(url) => url.clone(),
+        None => daimyo_api::git_proxy::git_proxy_base(&config.public_base_url),
+    };
+    if !base.path().ends_with(daimyo_api::git_proxy::GIT_PROXY_PATH) {
+        return Err(Error::Usage(format!(
+            "sandbox.gitProxy.baseUrl must end in {}",
+            daimyo_api::git_proxy::GIT_PROXY_PATH
+        )));
+    }
+    Ok(Some(base))
+}
+
+/// The `/v1/git/` proxy the API serves, when enabled (§10.3).
+fn git_proxy(
+    config: &Config,
+    deps: &Arc<daimyo_engine::EngineDeps>,
+    store: &Store,
+    signer: &Arc<dyn Signer>,
+) -> Result<Option<Arc<daimyo_api::git_proxy::GitProxy>>, Error> {
+    let Some(section) = config.sandbox.git_proxy.as_ref().filter(|s| s.enabled) else {
+        return Ok(None);
+    };
+    let ca = section
+        .ca_file
+        .as_ref()
+        .map(|path| {
+            std::fs::read(path).map_err(|err| {
+                Error::Usage(format!(
+                    "sandbox.gitProxy.caFile {} is unreadable: {err}",
+                    path.display()
+                ))
+            })
+        })
+        .transpose()?;
+    let authenticator = Arc::new(daimyo_identity::Authenticator::new(
+        reqwest::Client::new(),
+        daimyo_identity::TaskTokenVerifier::new(config.public_base_url.clone(), signer.clone()),
+    ));
+    let proxy = daimyo_api::git_proxy::GitProxy::new(
+        authenticator,
+        Arc::new(daimyo_api::git_proxy::WorkloadGitGrants::new(deps.clone())),
+        Arc::new(daimyo_api::git_proxy::StoreLeaseFence::new(store.share())),
+        ca.as_deref(),
+    )
+    .map_err(Error::Usage)?;
+    Ok(Some(Arc::new(proxy)))
+}
+
+async fn sandbox_service(
+    config: &Config,
+    store: &Store,
+    issuer: &Arc<TaskTokenIssuer>,
+    git_proxy_base: Option<&Url>,
+) -> Arc<daimyo_sandbox::SandboxService> {
     let kube = kube::Client::try_default().await.unwrap_or_else(|err| {
         tracing::warn!(error = %err, "no kubernetes cluster reachable; sandbox pods are unavailable");
         kube::Client::try_from(kube::Config::new(
@@ -955,12 +1023,20 @@ async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::
             .map(std::time::Duration::from_secs)
             .unwrap_or(daimyo_sandbox::DEFAULT_IMAGE_PULL_TIMEOUT),
     };
-    Arc::new(daimyo_sandbox::SandboxService::with_policies(
+    let service = daimyo_sandbox::SandboxService::with_policies(
         kube,
         store.share(),
         cfg,
         Arc::new(StorePolicies::new(store.share())),
-    ))
+    );
+    Arc::new(match git_proxy_base {
+        Some(base) => service.with_exec_env(Arc::new(daimyo_api::git_proxy::GitExecEnv::new(
+            issuer.clone(),
+            base.clone(),
+            Arc::new(daimyo_api::git_proxy::StoreLeaseFence::new(store.share())),
+        ))),
+        None => service,
+    })
 }
 
 /// The authorizer built from each org's mirrored `Policy` rows plus the baseline.

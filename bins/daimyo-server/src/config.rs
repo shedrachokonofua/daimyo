@@ -761,6 +761,30 @@ pub struct SandboxSection {
     /// still pulling; 600 when absent, never below `readyTimeoutSecs`.
     #[serde(default)]
     pub image_pull_timeout_secs: Option<u64>,
+    /// The `/v1/git/` proxy for git inside sandboxes (§10.3). Off when
+    /// absent: sandbox execs then get no git credential at all.
+    #[serde(default)]
+    pub git_proxy: Option<SandboxGitProxySection>,
+}
+
+/// `[sandbox.gitProxy]`: serve `/v1/git/` and hand every workload's sandbox
+/// exec an exec-scoped token for it (§10.3).
+///
+/// Sandboxes reach the proxy at `baseUrl`, so their network policy must
+/// allow egress to that host; that is a cluster change, not a setting here.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SandboxGitProxySection {
+    /// Whether the proxy is served and tokens are minted.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The URL sandboxes reach the proxy at, ending in `/v1/git/`; absent
+    /// means `<publicBaseUrl>/v1/git/`.
+    #[serde(default)]
+    pub base_url: Option<Url>,
+    /// Extra PEM CA bundle trusted for git upstreams beside the system roots.
+    #[serde(default)]
+    pub ca_file: Option<std::path::PathBuf>,
 }
 
 /// One warm-pool entry under `[sandbox.warmPools]`.
@@ -1393,6 +1417,24 @@ mod tests {
         let secret = configured.admin_token_secret.unwrap();
         assert_eq!(secret.path, "kv/daimyo/gitlab-admin");
         assert_eq!(secret.key, "token");
+    }
+
+    #[test]
+    fn the_git_proxy_is_off_unless_enabled_and_defaults_its_base() {
+        let none: SandboxSection = toml::from_str("").unwrap();
+        assert!(none.git_proxy.is_none());
+        let on: SandboxSection = toml::from_str("[gitProxy]\nenabled = true").unwrap();
+        let section = on.git_proxy.unwrap();
+        assert!(section.enabled && section.base_url.is_none() && section.ca_file.is_none());
+        let custom: SandboxSection = toml::from_str(
+            "[gitProxy]\nenabled = true\nbaseUrl = 'http://daimyo.daimyo.svc:8080/v1/git/'",
+        )
+        .unwrap();
+        assert_eq!(
+            custom.git_proxy.unwrap().base_url.unwrap().as_str(),
+            "http://daimyo.daimyo.svc:8080/v1/git/"
+        );
+        assert!(toml::from_str::<SandboxSection>("[gitProxy]\nenable = true").is_err());
     }
 
     /// The dev config plus the `[launcher]` section `scripts/dev-native.sh` supplies.

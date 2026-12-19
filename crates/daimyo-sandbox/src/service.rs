@@ -200,6 +200,50 @@ pub struct ExecRequest {
     /// How long the command may run, in seconds; clamped to the remaining TTL (S3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_seconds: Option<u64>,
+    /// A lease fence to bind into the exec's git proxy token (§10.3): pushes
+    /// through the server git route are refused once the lease is no longer
+    /// held with this fencing token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_fence: Option<ExecFence>,
+}
+
+/// A lease's fencing token, as an exec caller presents it (roadmap #16, D7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecFence {
+    /// The leased resource key.
+    pub resource: String,
+    /// The token the lease grant carried.
+    pub fencing_token: i64,
+}
+
+/// What an [`ExecEnv`] hook is told about one exec it may add variables to.
+#[derive(Clone, Copy, Debug)]
+pub struct ExecEnvContext<'a> {
+    /// The authorized caller.
+    pub principal: &'a Principal,
+    /// The sandbox the command runs in.
+    pub sandbox: &'a str,
+    /// A fresh id naming this one exec.
+    pub exec: &'a str,
+    /// How long the command may run, already clamped to the sandbox's TTL.
+    pub timeout: std::time::Duration,
+    /// The lease fence the caller asked to bind, if any.
+    pub git_fence: Option<&'a ExecFence>,
+    /// The environment the caller asked for.
+    pub env: &'a [(String, String)],
+}
+
+/// Adds server-minted variables to an exec's environment after the exec
+/// is authorized, such as the exec-scoped git proxy credential (§10.3).
+///
+/// The variables reach only the one command; nothing is written to the
+/// sandbox. An error refuses the exec before anything runs.
+#[async_trait]
+pub trait ExecEnv: Send + Sync {
+    /// The variables to set, in order; later ones win over earlier ones and
+    /// over the caller's.
+    async fn env(&self, ctx: ExecEnvContext<'_>) -> Result<Vec<(String, String)>>;
 }
 
 /// One event of an exec stream (S3).
@@ -255,6 +299,7 @@ pub struct SandboxService {
     /// The longest a launch waits for its pod ([`SandboxConfig::launch_timeout`]):
     /// a `creating` row older than this (plus a margin) has no live launch.
     launch_timeout: std::time::Duration,
+    exec_env: Option<Arc<dyn ExecEnv>>,
 }
 
 impl SandboxService {
@@ -282,7 +327,14 @@ impl SandboxService {
             backend,
             policies,
             launch_timeout,
+            exec_env: None,
         }
+    }
+
+    /// Adds `hook`'s variables to every exec this service runs (§10.3).
+    pub fn with_exec_env(mut self, hook: Arc<dyn ExecEnv>) -> Self {
+        self.exec_env = Some(hook);
+        self
     }
 
     /// Builds a service backed by a caller-supplied [`SandboxBackend`].
@@ -298,6 +350,7 @@ impl SandboxService {
             backend,
             policies,
             launch_timeout: SandboxConfig::default().launch_timeout(),
+            exec_env: None,
         }
     }
 
@@ -850,6 +903,20 @@ impl SandboxService {
             message: None,
         })?;
         req.timeout_seconds = Some(timeout.as_secs());
+        if let Some(hook) = &self.exec_env {
+            let exec_id = ulid::Ulid::generate().to_string();
+            let extra = hook
+                .env(ExecEnvContext {
+                    principal,
+                    sandbox: &row.id,
+                    exec: &exec_id,
+                    timeout,
+                    git_fence: req.git_fence.as_ref(),
+                    env: &req.env,
+                })
+                .await?;
+            req.env.extend(extra);
+        }
         let pods = self.pods(principal.org());
         let result = crate::exec::exec(target(&pods, &row), &req, stdin, timeout).await;
         self.on_pod(&row, result).await
