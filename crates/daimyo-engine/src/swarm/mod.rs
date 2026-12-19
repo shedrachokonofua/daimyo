@@ -1931,14 +1931,25 @@ async fn insert_item_locked(
     edges: &mut Vec<(String, Vec<String>, SwarmItemStatus)>,
 ) -> Result<SwarmItemView, Problem> {
     let id: &SwarmId = &parse("swarm", &swarm.id)?;
-    let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
+    let mut metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
+    let role = req
+        .assignee
+        .as_deref()
+        .and_then(|a| a.strip_prefix("role:"));
+    if let Some(role) = role {
+        validate_swarm_alias(role).map_err(invalid)?;
+        if let Some(obj) = metadata.as_object_mut() {
+            obj.insert("role".to_owned(), json!(role));
+        }
+    }
+    let assignee = req.assignee.clone().filter(|_| role.is_none());
     let input = req.input.clone().filter(|input| !input.is_null());
     let result_schema = req.result_schema.clone().filter(|s| !s.is_null());
     let org = swarm.org().map_err(row_unreadable)?;
     let project = swarm.project_name().map_err(row_unreadable)?;
     let (actor, next_hop, _) = resolve_actor_and_hop(&mut *tx, principal, swarm).await?;
 
-    let assignee_row = match &req.assignee {
+    let assignee_row = match &assignee {
         Some(alias) => session_assignee(&mut *tx, id, alias).await?,
         None => None,
     };
@@ -1963,7 +1974,7 @@ async fn insert_item_locked(
             title: req.title.clone(),
             description: req.description.clone(),
             status,
-            assignee: req.assignee.clone(),
+            assignee: assignee.clone(),
             created_by: actor.clone(),
             blocked_by,
             wake_on_unblock,
@@ -2000,7 +2011,7 @@ async fn insert_item_locked(
 
     if let Some(member) = assignee_row
         && all_blockers_done
-        && req.assignee.as_deref() != Some(actor.as_str())
+        && assignee.as_deref() != Some(actor.as_str())
     {
         enqueue_item_wake(
             &mut *tx, swarm, &org, &project, &member, &stored, "assigned", &actor, next_hop,
@@ -3352,15 +3363,15 @@ async fn enqueue_item_wake(
         .map_err(unavailable)?;
         return Ok(());
     }
-    let xml = format_untrusted_swarm_item(
-        &swarm_id,
-        &item.id,
-        reason,
-        actor,
-        hop,
-        &item.title,
-        &item.description,
-    );
+    let body = if !item.description.is_empty() {
+        item.description.clone()
+    } else if let Some(input) = &item.input {
+        serde_json::to_string(input).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let xml =
+        format_untrusted_swarm_item(&swarm_id, &item.id, reason, actor, hop, &item.title, &body);
     let native_id = format!(
         "swarm-{}-item-{}-v{}-{}",
         swarm_id, item.id, item.version, reason
@@ -3381,7 +3392,8 @@ async fn enqueue_item_wake(
             "to": alias,
             "hop": hop,
             "title": item.title,
-            "description": item.description,
+            "description": body,
+            "input": item.input,
             "xml": xml,
         }),
     )

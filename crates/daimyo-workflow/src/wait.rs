@@ -108,6 +108,16 @@ pub(crate) async fn start(
                     if let Some(schema) = &r.result_schema {
                         jsonschema::validator_for(schema).map_err(|e| Step(e.to_string()))?;
                     }
+                    let role = r.assignee.as_deref().and_then(|a| a.strip_prefix("role:"));
+                    if let Some(role) = role {
+                        daimyo_types::swarm::validate_swarm_alias(role)
+                            .map_err(|e| Step(e.to_owned()))?;
+                    }
+                    let assignee = r.assignee.as_deref().filter(|_| role.is_none());
+                    let metadata = match role {
+                        Some(role) => json!({"role": role}),
+                        None => json!({}),
+                    };
                     let input = r
                         .input
                         .as_ref()
@@ -115,9 +125,9 @@ pub(crate) async fn start(
                         .transpose()
                         .map_err(Step)?;
                     let id = SwarmItemId::generate();
-                    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,input,result_schema,max_attempts,owner_run_id,close_policy) VALUES($1,$2,$3,$4,'open',$5,'owner',$6,$7,$8,$9,$10)")
- .bind(id.as_str()).bind(swarm.as_str()).bind(&run.org_id).bind(&r.title).bind(&r.assignee).bind(input).bind(&r.result_schema).bind(r.max_attempts.unwrap_or(1)).bind(&run.id).bind(json!(r.on_run_close).as_str().unwrap_or("abandon")).execute(&mut *c).await.map_err(into_problem)?;
-                    if r.assignee.is_some() {
+                    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,metadata,input,result_schema,max_attempts,owner_run_id,close_policy) VALUES($1,$2,$3,$4,'open',$5,'owner',$6,$7,$8,$9,$10,$11)")
+ .bind(id.as_str()).bind(swarm.as_str()).bind(&run.org_id).bind(&r.title).bind(assignee).bind(metadata).bind(input).bind(&r.result_schema).bind(r.max_attempts.unwrap_or(1)).bind(&run.id).bind(json!(r.on_run_close).as_str().unwrap_or("abandon")).execute(&mut *c).await.map_err(into_problem)?;
+                    if assignee.is_some() {
                         board::wake(c, id.as_str()).await.map_err(into_problem)?;
                     }
                     return Ok(json!({"immediate":{"id":id,"swarm":swarm}}));

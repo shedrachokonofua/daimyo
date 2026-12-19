@@ -536,7 +536,7 @@ pub(crate) async fn apply_effect(
                     next_alias(role, &taken)
                 }
             };
-            recruit(&swarms_api, &principal, &swarm, spec, &alias, &key)
+            recruit(&swarms_api, &principal, &swarm, spec, &alias, Some(&key))
                 .await
                 .map_err(problem)
         }
@@ -559,7 +559,7 @@ async fn recruit(
     swarm: &SwarmId,
     spec: &RoleSpec,
     alias: &str,
-    key: &str,
+    idempotency_key: Option<&str>,
 ) -> Result<Value, Problem> {
     let member = swarms_api
         .add_member(
@@ -576,7 +576,7 @@ async fn recruit(
                 reply_to: None,
                 memory: Vec::new(),
                 declared_memory: Vec::new(),
-                idempotency_key: Some(format!("recruit:{key}")),
+                idempotency_key: idempotency_key.map(|key| format!("recruit:{key}")),
             },
         )
         .await?;
@@ -602,7 +602,6 @@ pub(crate) async fn reconcile(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
         let pool = Pool {
             principal: &instance.principal,
             swarm: &instance.host_id,
-            tag: &instance.id,
         };
         match reconcile_pools(deps, pool, &roles).await {
             Ok(changed) => worked |= changed,
@@ -618,11 +617,9 @@ pub(crate) async fn reconcile(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     };
     for (swarm, roles, principal) in standalone {
         let roles: BTreeMap<String, RoleSpec> = serde_json::from_value(roles).unwrap_or_default();
-        let tag = format!("swarm:{swarm}");
         let pool = Pool {
             principal: &principal,
             swarm: &swarm,
-            tag: &tag,
         };
         match reconcile_pools(deps, pool, &roles).await {
             Ok(changed) => worked |= changed,
@@ -670,13 +667,11 @@ async fn renew_members(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     Ok(renewed)
 }
 
-/// Who reconciles a set of role pools, on which swarm, keyed by `tag`
-/// (the machine instance, or `swarm:<id>` for the swarm's own pools).
+/// Who reconciles a set of role pools, and on which swarm.
 #[derive(Clone, Copy)]
 struct Pool<'a> {
     principal: &'a Value,
     swarm: &'a str,
-    tag: &'a str,
 }
 
 /// Keeps each role between `min` and `max`, dispatches `role:<name>` items
@@ -723,11 +718,14 @@ async fn reconcile_pools(
         // `min`: always this many.
         while size < spec.min {
             let alias = next_alias(role, &taken);
-            let key = format!("pool:{}:{alias}", pool_of.tag);
-            recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
+            match recruit(&swarms_api, &principal, &swarm, spec, &alias, None).await {
+                Ok(_) => changed = true,
+                // Another engine replica recruited this alias concurrently.
+                Err(p) if p.kind == ProblemKind::Conflict => {}
+                Err(p) => return Err(p),
+            }
             taken.insert(alias);
             size += 1;
-            changed = true;
         }
         // Board-by-role dispatch to idle members. A member still booting
         // (recruited on an earlier pass, its session not yet hot) holds no
@@ -781,11 +779,13 @@ async fn reconcile_pools(
         if grow > 0 {
             for _ in 0..grow {
                 let alias = next_alias(role, &taken);
-                let key = format!("pool:{}:{alias}", pool_of.tag);
-                recruit(&swarms_api, &principal, &swarm, spec, &alias, &key).await?;
+                match recruit(&swarms_api, &principal, &swarm, spec, &alias, None).await {
+                    Ok(_) => changed = true,
+                    Err(p) if p.kind == ProblemKind::Conflict => {}
+                    Err(p) => return Err(p),
+                }
                 taken.insert(alias);
             }
-            changed = true;
         } else if let Some(after) = spec.idle_retire {
             // Idle retirement past `min`, longest idle first.
             let cutoff = Utc::now() - chrono::TimeDelta::seconds(after.as_secs() as i64);

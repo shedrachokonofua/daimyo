@@ -5891,3 +5891,90 @@ async fn an_owned_swarm_follows_the_continuation_and_closes_at_the_real_end() {
         "the chain's real end closes its swarms, once"
     );
 }
+
+#[tokio::test]
+async fn role_assignee_request_queues_for_pool_and_retries_unassigned() {
+    let w = World::new(&[]).await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    w.mirror(
+        "role-pool",
+        spec(json!([
+            {"id":"req","board":{"swarm":"input.s","request":{
+                "title":"AppSec shard A",
+                "assignee":"role:appsec",
+                "input":"{\"shard\":\"A\"}",
+                "maxAttempts":2
+            }}},
+            {"id":"done","board":{"swarm":"input.s","await":{"item":"steps.req.output.id"}}}
+        ])),
+    )
+    .await;
+    let run = w.start("role-pool", json!({"s":swarm})).await;
+    assert_eq!(w.drain(&run, 4).await, WorkflowRunState::Running);
+    let item = step_output(&w.store, &run, "steps.req").await.unwrap();
+    let id = item["id"].as_str().unwrap();
+
+    let mut tx = w.store.engine_tx().await.unwrap();
+    // Sweep must leave the queued role item open (not member_unavailable).
+    daimyo_store::board::sweep(&mut tx).await.unwrap();
+    let (status, assignee, role, input): (String, Option<String>, Option<String>, Option<Value>) =
+        sqlx::query_as(
+            "SELECT status, assignee, metadata->>'role', input FROM board_items WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(status, "open");
+    assert_eq!(assignee, None);
+    assert_eq!(role.as_deref(), Some("appsec"));
+    assert_eq!(input, Some(json!({"shard": "A"})));
+
+    // Simulate a pool worker claiming the item and letting its lease expire:
+    // retry returns the item unassigned to the role pool.
+    sqlx::query("UPDATE board_items SET status='in_progress', assignee='appsec-1', lease_expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    daimyo_store::board::sweep(&mut tx).await.unwrap();
+    let (status, assignee, role, attempts): (String, Option<String>, Option<String>, i32) =
+        sqlx::query_as(
+            "SELECT status, assignee, metadata->>'role', attempts FROM board_items WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(status, "open");
+    assert_eq!(assignee, None, "role retry returns unassigned to the pool");
+    assert_eq!(role.as_deref(), Some("appsec"));
+    assert_eq!(attempts, 1);
+
+    // Completing the item unblocks the workflow await.
+    sqlx::query("UPDATE board_items SET status='done', assignee='appsec-2', result='{\"ok\":true}' WHERE id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(w.drain(&run, 4).await, WorkflowRunState::Succeeded);
+    assert_eq!(
+        step_output(&w.store, &run, "steps.done").await.unwrap()["result"],
+        json!({"ok": true})
+    );
+
+    // Malformed role assignee fails cleanly at step start.
+    w.mirror(
+        "bad-role",
+        spec(json!([
+            {"id":"req","board":{"swarm":"input.s","request":{"title":"Bad","assignee":"role:BAD"}}}
+        ])),
+    )
+    .await;
+    let bad = w.start("bad-role", json!({"s":swarm})).await;
+    assert_eq!(w.drain(&bad, 3).await, WorkflowRunState::Failed);
+}

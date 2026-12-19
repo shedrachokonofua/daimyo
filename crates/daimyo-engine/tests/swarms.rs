@@ -6334,3 +6334,120 @@ async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
         "nothing is delivered"
     );
 }
+
+#[tokio::test]
+async fn role_assignee_via_api_delivers_input_and_re_recruits_after_retire() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let roles = serde_json::from_value(json!({
+        "builder": {"agent": "recon", "operation": "say", "min": 0, "max": 2, "scaleOn": "board"}
+    }))
+    .unwrap();
+    h.swarms()
+        .put_roles(&h.owner(), &swarm.id, &roles)
+        .await
+        .expect("roles");
+
+    let first = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "shard A".into(),
+                description: String::new(),
+                assignee: Some("role:builder".into()),
+                input: Some(json!({"shard": "A", "targets": ["https://a.example"]})),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("created role item");
+    assert_eq!(first.assignee, None);
+    assert_eq!(first.metadata["role"], json!("builder"));
+
+    let v = until_swarm(&h, &swarm.id, "first shard dispatched to builder-1", |v| {
+        assignee_of(v, first.id.as_str()).as_deref() == Some("builder-1")
+    })
+    .await;
+    let sid = v
+        .members
+        .iter()
+        .find(|m| m.alias == "builder-1")
+        .unwrap()
+        .session_id
+        .clone();
+
+    // The wake delivery includes structured `input` even when `description` was empty.
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    let (summary, payload): (String, serde_json::Value) = sqlx::query_as(
+        "SELECT summary, result FROM session_jobs WHERE session_id = $1 ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&sid)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    assert!(summary.contains("\"shard\":\"A\""), "summary: {summary}");
+    assert_eq!(
+        payload["input"],
+        json!({"shard": "A", "targets": ["https://a.example"]})
+    );
+
+    // Finish item 1 and retire builder-1 (simulating idleRetire).
+    let item1 = h
+        .swarms()
+        .get_item(&h.owner(), &swarm.id, &first.id)
+        .await
+        .unwrap();
+    h.swarms()
+        .patch_item(
+            &h.owner(),
+            &swarm.id,
+            &first.id,
+            &daimyo_engine::swarm::PatchSwarmItemReq {
+                version: item1.version,
+                status: Some(daimyo_types::swarm::SwarmItemStatus::Done),
+                result: Some(Some(json!({"ok": true}))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    h.swarms()
+        .remove_member(&h.owner(), &swarm.id, "builder-1")
+        .await
+        .unwrap();
+
+    // A second role item must cleanly re-recruit `builder-1` (not replay the closed session).
+    let second = h
+        .swarms()
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "shard B".into(),
+                description: String::new(),
+                assignee: Some("role:builder".into()),
+                input: Some(json!({"shard": "B"})),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("created second role item");
+    let v2 = until_swarm(
+        &h,
+        &swarm.id,
+        "second shard dispatched to re-recruited builder-1",
+        |v| assignee_of(v, second.id.as_str()).as_deref() == Some("builder-1"),
+    )
+    .await;
+    let sid2 = v2
+        .members
+        .iter()
+        .find(|m| m.alias == "builder-1")
+        .unwrap()
+        .session_id
+        .clone();
+    assert_ne!(sid2, sid, "retired pool alias must get a fresh session");
+}

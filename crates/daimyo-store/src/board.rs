@@ -117,13 +117,36 @@ pub async fn close(c: &mut PgConnection, run: &str) -> Result<()> {
 }
 
 /// Retry only recoverable stops, with one attempt consumed per settlement.
+/// Role-pooled items (`metadata->>'role' IS NOT NULL`) return unassigned so the
+/// pool reconciler dispatches the retry to any healthy idle member.
 async fn settle(c: &mut PgConnection, ids: Vec<String>, reason: &str) -> Result<()> {
     for id in ids {
         let retry = daimyo_kernel::board::retryable(reason);
-        if retry && sqlx::query("UPDATE board_items SET status='open',attempts=attempts+1,lease_expires_at=NULL,version=version+1 WHERE id=$1 AND attempts+1<max_attempts AND completion IS NULL")
- .bind(&id).execute(&mut *c).await?.rows_affected()>0{
- wake(c,&id).await?;
- }else{fail(c,&id,reason).await?;}
+        let retried: Option<Option<String>> = if retry {
+            sqlx::query_scalar(
+                "UPDATE board_items \
+                 SET status='open', \
+                     assignee=CASE WHEN metadata->>'role' IS NOT NULL THEN NULL ELSE assignee END, \
+                     attempts=attempts+1, \
+                     lease_expires_at=NULL, \
+                     version=version+1, \
+                     updated_at=now() \
+                 WHERE id=$1 AND attempts+1<max_attempts AND completion IS NULL \
+                 RETURNING assignee",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *c)
+            .await?
+        } else {
+            None
+        };
+        if let Some(assignee) = retried {
+            if assignee.is_some() {
+                wake(c, &id).await?;
+            }
+        } else {
+            fail(c, &id, reason).await?;
+        }
     }
     Ok(())
 }
