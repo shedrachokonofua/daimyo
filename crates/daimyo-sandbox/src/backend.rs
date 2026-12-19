@@ -13,17 +13,15 @@ use kube::api::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time::Instant;
 
 use daimyo_types::crd::Resources;
 use daimyo_types::ids::OrgName;
 
-use crate::error::{Result, SandboxError};
+use crate::error::Result;
 use crate::manifest::{self, PodRequest};
-use crate::service::{SandboxConfig, pod_failed, pod_running};
+use crate::readiness::{self, Probe, Timings};
+use crate::service::SandboxConfig;
 
-/// How long `launch` waits for a sandbox Pod to reach `Running`.
-pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Polling cadence for direct Kata sandbox Pods.
 const KATA_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Polling cadence for `agent-sandbox` `SandboxClaim` readiness + Pod resolution.
@@ -121,26 +119,25 @@ pub trait SandboxBackend: Send + Sync {
 pub struct KataPodSandboxBackend {
     kube: kube::Client,
     cfg: SandboxConfig,
-    ready_timeout: Duration,
-    poll_interval: Duration,
+    timings: Timings,
 }
 
 impl KataPodSandboxBackend {
     /// Creates a direct-Pod backend targeting `kube` with `cfg`.
     pub fn new(kube: kube::Client, cfg: SandboxConfig) -> Self {
-        Self {
-            kube,
-            cfg,
-            ready_timeout: READY_TIMEOUT,
-            poll_interval: KATA_POLL_INTERVAL,
-        }
+        let timings = Timings {
+            ready: cfg.ready_timeout,
+            image_pull: cfg.image_pull_timeout,
+            poll: KATA_POLL_INTERVAL,
+        };
+        Self { kube, cfg, timings }
     }
 
     /// Overrides the readiness timeout and poll cadence (used in tests).
     #[cfg(test)]
     pub(crate) fn with_timings(mut self, ready_timeout: Duration, poll_interval: Duration) -> Self {
-        self.ready_timeout = ready_timeout;
-        self.poll_interval = poll_interval;
+        self.timings.ready = ready_timeout;
+        self.timings.poll = poll_interval;
         self
     }
 
@@ -173,21 +170,10 @@ impl SandboxBackend for KataPodSandboxBackend {
             Err(kube::Error::Api(status)) if status.code == 409 => {}
             Err(err) => return Err(err.into()),
         }
-        let deadline = Instant::now() + self.ready_timeout;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(SandboxError::Exec(format!("pod {name} did not start")));
-            }
-            match pods.get(&name).await {
-                Ok(pod) if pod_running(&pod) => return Ok(name),
-                Ok(pod) if pod_failed(&pod) => {
-                    return Err(SandboxError::Exec(format!("pod {name} failed to start")));
-                }
-                Ok(_) => {}
-                Err(err) => return Err(err.into()),
-            }
-            tokio::time::sleep(self.poll_interval).await;
-        }
+        readiness::wait_ready(self.timings, &format!("pod {name}"), || async {
+            readiness::classify(&pods.get(&name).await?)
+        })
+        .await
     }
 
     async fn delete(&self, org: &OrgName, id: &str, pod_name: Option<&str>) -> Result<()> {
@@ -215,8 +201,7 @@ pub struct AgentSandboxBackend {
     warm_pools: BTreeMap<String, WarmPoolSpec>,
     nix_configured: bool,
     fallback: KataPodSandboxBackend,
-    ready_timeout: Duration,
-    poll_interval: Duration,
+    timings: Timings,
 }
 
 impl AgentSandboxBackend {
@@ -225,22 +210,26 @@ impl AgentSandboxBackend {
     pub fn new(kube: kube::Client, cfg: SandboxConfig) -> Self {
         let warm_pools = cfg.warm_pools.clone();
         let nix_configured = cfg.nix.is_some();
+        let timings = Timings {
+            ready: cfg.ready_timeout,
+            image_pull: cfg.image_pull_timeout,
+            poll: AGENT_SANDBOX_POLL_INTERVAL,
+        };
         let fallback = KataPodSandboxBackend::new(kube.clone(), cfg);
         Self {
             kube,
             warm_pools,
             nix_configured,
             fallback,
-            ready_timeout: READY_TIMEOUT,
-            poll_interval: AGENT_SANDBOX_POLL_INTERVAL,
+            timings,
         }
     }
 
     /// Overrides readiness timeout and poll intervals (used in tests).
     #[cfg(test)]
     pub(crate) fn with_timings(mut self, ready_timeout: Duration, poll_interval: Duration) -> Self {
-        self.ready_timeout = ready_timeout;
-        self.poll_interval = poll_interval;
+        self.timings.ready = ready_timeout;
+        self.timings.poll = poll_interval;
         self.fallback = self.fallback.with_timings(ready_timeout, poll_interval);
         self
     }
@@ -285,14 +274,26 @@ impl AgentSandboxBackend {
         Api::namespaced(self.kube.clone(), &daimyo_types::crd::tasks_namespace(org))
     }
 
-    /// Resolves the running Pod name backing `sandbox_name` / `sandbox_id`.
-    async fn resolve_running_pod(
+    /// Probes the Pod backing `sandbox_name` / `sandbox_id`: ready when one
+    /// runs, pending (pulling when any candidate pulls) otherwise; a failed or
+    /// unschedulable candidate fails the launch.
+    async fn probe_claimed_pod(
         &self,
         org: &OrgName,
         sandbox_id: &str,
         sandbox_name: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Probe> {
         let pods = self.pods(org);
+        let mut pulling = false;
+        let mut seen = |pod: &Pod| -> Result<Option<String>> {
+            match readiness::classify(pod)? {
+                Probe::Ready(name) => Ok(Some(name)),
+                Probe::Pending { pulling: now } => {
+                    pulling |= now;
+                    Ok(None)
+                }
+            }
+        };
         // Primary path: `SandboxClaim.spec.additionalPodMetadata.labels` stamps
         // `daimyo.shdr.ch/sandbox=<id>` onto the claimed Pod (including adopted
         // warm-pool pods whose generated names differ from `sandbox_name`).
@@ -302,28 +303,16 @@ impl AgentSandboxBackend {
             )
             .await?;
         for pod in &by_label.items {
-            if pod_running(pod) {
-                return Ok(Some(pod.name_any()));
-            }
-            if pod_failed(pod) {
-                return Err(SandboxError::Exec(format!(
-                    "pod {} failed to start",
-                    pod.name_any()
-                )));
+            if let Some(name) = seen(pod)? {
+                return Ok(Probe::Ready(name));
             }
         }
 
         // Fallback 1: direct Pod named after `status.sandbox.name`.
-        if let Some(pod) = pods.get_opt(sandbox_name).await? {
-            if pod_running(&pod) {
-                return Ok(Some(pod.name_any()));
-            }
-            if pod_failed(&pod) {
-                return Err(SandboxError::Exec(format!(
-                    "pod {} failed to start",
-                    pod.name_any()
-                )));
-            }
+        if let Some(pod) = pods.get_opt(sandbox_name).await?
+            && let Some(name) = seen(&pod)?
+        {
+            return Ok(Probe::Ready(name));
         }
 
         // Fallback 2: read `Sandbox.status.selector` from `agents.x-k8s.io/v1alpha1`.
@@ -337,19 +326,13 @@ impl AgentSandboxBackend {
         {
             let matched = pods.list(&ListParams::default().labels(selector)).await?;
             for pod in &matched.items {
-                if pod_running(pod) {
-                    return Ok(Some(pod.name_any()));
-                }
-                if pod_failed(pod) {
-                    return Err(SandboxError::Exec(format!(
-                        "pod {} failed to start",
-                        pod.name_any()
-                    )));
+                if let Some(name) = seen(pod)? {
+                    return Ok(Probe::Ready(name));
                 }
             }
         }
 
-        Ok(None)
+        Ok(Probe::Pending { pulling })
     }
 }
 
@@ -419,23 +402,15 @@ impl SandboxBackend for AgentSandboxBackend {
             Err(err) => return Err(err.into()),
         }
 
-        let deadline = Instant::now() + self.ready_timeout;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(SandboxError::Exec(format!(
-                    "sandbox claim {claim_name} did not become ready"
-                )));
-            }
+        let what = format!("sandbox claim {claim_name}");
+        readiness::wait_ready(self.timings, &what, || async {
             let current = claims.get(&claim_name).await?;
-            if let Some(sandbox_name) = claim_sandbox_name(&current)
-                && let Some(pod_name) = self
-                    .resolve_running_pod(req.org, req.id, sandbox_name)
-                    .await?
-            {
-                return Ok(pod_name);
+            match claim_sandbox_name(&current) {
+                Some(sandbox_name) => self.probe_claimed_pod(req.org, req.id, sandbox_name).await,
+                None => Ok(Probe::Pending { pulling: false }),
             }
-            tokio::time::sleep(self.poll_interval).await;
-        }
+        })
+        .await
     }
 
     async fn delete(&self, org: &OrgName, id: &str, pod_name: Option<&str>) -> Result<()> {

@@ -79,6 +79,15 @@ pub enum SandboxError {
     /// An exec finished without a usable exit status.
     #[error("exec failed: {0}")]
     Exec(String),
+    /// The scheduler cannot place the sandbox's pod (`PodScheduled=False`,
+    /// `Unschedulable`): no node has the room or matches its constraints.
+    #[error("pod {pod} cannot be scheduled: {message}")]
+    Unschedulable {
+        /// The pod name.
+        pod: String,
+        /// The scheduler's message, e.g. `0/8 nodes are available: ...`.
+        message: String,
+    },
 }
 
 impl SandboxError {
@@ -122,9 +131,18 @@ impl SandboxError {
             SandboxError::Exec(cause) => Problem::new(ProblemKind::Unavailable)
                 .with_detail(truncate(cause))
                 .with_extra("retry_after", json!(DEFAULT_RETRY_AFTER)),
+            SandboxError::Unschedulable { pod, message } => Problem::new(ProblemKind::Unavailable)
+                .with_detail(truncate(&format!(
+                    "pod {pod} cannot be scheduled: {message}"
+                )))
+                .with_extra("retry_after", json!(UNSCHEDULABLE_RETRY_AFTER)),
         }
     }
 }
+
+/// `retry_after` for an unschedulable sandbox: capacity frees as other
+/// sandboxes and tasks finish, which takes longer than a transient fault.
+const UNSCHEDULABLE_RETRY_AFTER: u64 = 60;
 
 /// Longest cause a problem detail quotes.
 const DETAIL_MAX: usize = 512;

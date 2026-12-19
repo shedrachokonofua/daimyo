@@ -753,6 +753,14 @@ pub struct SandboxSection {
     /// `[sandbox.warmPools."*/<class>"]`) backed by `agent-sandbox`.
     #[serde(default)]
     pub warm_pools: BTreeMap<String, SandboxWarmPoolSection>,
+    /// Seconds a sandbox launch waits for its pod to run when no image is
+    /// pulling; 120 when absent.
+    #[serde(default)]
+    pub ready_timeout_secs: Option<u64>,
+    /// Seconds, from the same start, a launch waits while the pod's image is
+    /// still pulling; 600 when absent, never below `readyTimeoutSecs`.
+    #[serde(default)]
+    pub image_pull_timeout_secs: Option<u64>,
 }
 
 /// One warm-pool entry under `[sandbox.warmPools]`.

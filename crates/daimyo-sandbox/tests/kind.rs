@@ -209,6 +209,8 @@ fn service(store: Store) -> SandboxService {
             image_pull_secrets: Vec::new(),
             warm_pools: std::collections::BTreeMap::new(),
             nix: None,
+            ready_timeout: daimyo_sandbox::DEFAULT_READY_TIMEOUT,
+            image_pull_timeout: daimyo_sandbox::DEFAULT_IMAGE_PULL_TIMEOUT,
         },
         Arc::new(permitting()),
     )

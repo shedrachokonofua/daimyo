@@ -38,6 +38,7 @@ thiserror.workspace = true
 http.workspace = true
 insta.workspace = true
 tar.workspace = true
+tower = { workspace = true, features = ["util"] }
 wiremock.workspace = true
 
 [[test]]

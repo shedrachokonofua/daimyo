@@ -1,6 +1,9 @@
 //! Unit tests for the sandbox service: the pod manifest, the wire shapes and
 //! the problem mapping. Tests that need PostgreSQL live in `tests/`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use chrono::TimeDelta;
 use serde_json::{Value, json};
 
@@ -77,6 +80,8 @@ fn principal_pod() -> Value {
             image_pull_secrets: vec!["gitlab-registry".to_owned()],
             warm_pools: std::collections::BTreeMap::new(),
             nix: None,
+            ready_timeout: crate::DEFAULT_READY_TIMEOUT,
+            image_pull_timeout: crate::DEFAULT_IMAGE_PULL_TIMEOUT,
         },
     ))
     .unwrap()
@@ -551,7 +556,6 @@ async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back
 #[tokio::test]
 async fn agent_sandbox_backend_claims_warmpool_pod_and_falls_back_for_custom_images() {
     use std::collections::BTreeMap;
-    use std::time::Duration;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -967,4 +971,360 @@ async fn a_nix_class_bypasses_warm_pools_only_while_nix_is_configured() {
             .match_warm_pool(&plain)
             .is_some()
     );
+}
+
+/// One scripted answer of the fake Kubernetes API.
+#[derive(Clone)]
+enum Reply {
+    /// An HTTP answer with this status and JSON body.
+    Json(u16, Value),
+    /// The connection fails before an answer, as hyper's
+    /// `client error (SendRequest)` does.
+    Drop,
+}
+
+/// A kube client whose every request is answered by `script(method, path)`.
+fn scripted_kube(
+    script: impl Fn(&http::Method, &str) -> Reply + Send + Sync + 'static,
+) -> kube::Client {
+    let script = std::sync::Arc::new(script);
+    let service = tower::service_fn(move |req: http::Request<kube::client::Body>| {
+        let reply = script(req.method(), req.uri().path());
+        async move {
+            match reply {
+                Reply::Drop => Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "client error (SendRequest)",
+                )),
+                Reply::Json(code, body) => Ok(http::Response::builder()
+                    .status(code)
+                    .header("content-type", "application/json")
+                    .body(kube::client::Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap()),
+            }
+        }
+    });
+    kube::Client::new(service, "default")
+}
+
+/// A sandbox pod in `phase`, with `conditions` and its container waiting
+/// for `waiting` when given.
+fn pod_status(phase: &str, conditions: Value, waiting: Option<&str>) -> Value {
+    let mut status = json!({ "phase": phase, "conditions": conditions });
+    if let Some(reason) = waiting {
+        status["containerStatuses"] = json!([{
+            "name": CONTAINER,
+            "image": IMAGE,
+            "imageID": "",
+            "ready": false,
+            "restartCount": 0,
+            "state": { "waiting": { "reason": reason } },
+        }]);
+    }
+    json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": manifest::pod_name(SANDBOX), "namespace": "seven30-tasks" },
+        "status": status,
+    })
+}
+
+fn scheduled() -> Value {
+    json!([{ "type": "PodScheduled", "status": "True" }])
+}
+
+fn running_pod() -> Value {
+    pod_status("Running", scheduled(), None)
+}
+
+fn api_status(code: u16) -> Value {
+    json!({
+        "apiVersion": "v1",
+        "kind": "Status",
+        "status": "Failure",
+        "message": "etcdserver: request timed out",
+        "reason": "ServiceUnavailable",
+        "code": code,
+    })
+}
+
+/// A direct-Pod backend over `script` for pod `GET`s (the create always
+/// succeeds), waiting `ready` normally and `image_pull` while pulling.
+fn kata_backend(
+    ready: Duration,
+    image_pull: Duration,
+    gets: impl Fn(usize) -> Reply + Send + Sync + 'static,
+) -> (
+    crate::backend::KataPodSandboxBackend,
+    std::sync::Arc<AtomicUsize>,
+) {
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let kube = scripted_kube(move |method, _path| {
+        if method == http::Method::POST {
+            Reply::Json(201, pod_status("Pending", json!([]), None))
+        } else {
+            gets(counted.fetch_add(1, Ordering::SeqCst))
+        }
+    });
+    let backend = crate::backend::KataPodSandboxBackend::new(
+        kube,
+        SandboxConfig {
+            image_pull_timeout: image_pull,
+            ..SandboxConfig::default()
+        },
+    )
+    .with_timings(ready, Duration::from_millis(5));
+    (backend, calls)
+}
+
+async fn launch_direct(backend: &crate::backend::KataPodSandboxBackend) -> crate::Result<String> {
+    use crate::backend::{SandboxBackend, SandboxLaunchRequest};
+    let class = class();
+    let org = OrgName::new("seven30").unwrap();
+    backend
+        .launch(&SandboxLaunchRequest {
+            org: &org,
+            id: SANDBOX,
+            class: CLASS,
+            image: IMAGE,
+            custom_image: false,
+            resources: &class.resources,
+            ttl_seconds: 3600,
+            expires_at: "2026-12-08T18:00:00Z".parse().unwrap(),
+            owner_task: None,
+            env: &class.env,
+            nix: false,
+        })
+        .await
+}
+
+#[tokio::test]
+async fn transient_api_errors_while_waiting_are_retried_until_the_pod_runs() {
+    let (backend, calls) = kata_backend(Duration::from_secs(5), Duration::ZERO, |n| match n {
+        0 | 2 => Reply::Drop,
+        1 => Reply::Json(503, api_status(503)),
+        3 => Reply::Json(200, pod_status("Pending", scheduled(), None)),
+        _ => Reply::Json(200, running_pod()),
+    });
+    assert_eq!(
+        launch_direct(&backend)
+            .await
+            .expect("the launch rides out the errors"),
+        manifest::pod_name(SANDBOX)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn a_lasting_connection_failure_surfaces_at_the_deadline() {
+    let (backend, calls) =
+        kata_backend(Duration::from_millis(100), Duration::ZERO, |_| Reply::Drop);
+    let err = launch_direct(&backend).await.expect_err("never reachable");
+    assert!(
+        matches!(err, SandboxError::Kube(kube::Error::Service(_))),
+        "{err:?}"
+    );
+    assert!(calls.load(Ordering::SeqCst) > 1, "retried before giving up");
+    assert_eq!(
+        err.problem().detail.as_deref(),
+        Some("kubernetes api connection failed")
+    );
+}
+
+#[tokio::test]
+async fn a_non_transient_api_error_still_fails_at_once() {
+    let (backend, calls) = kata_backend(Duration::from_secs(5), Duration::ZERO, |_| {
+        Reply::Json(
+            403,
+            json!({
+                "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                "message": "forbidden", "reason": "Forbidden", "code": 403,
+            }),
+        )
+    });
+    let started = std::time::Instant::now();
+    let err = launch_direct(&backend).await.expect_err("forbidden");
+    assert!(
+        matches!(err, SandboxError::Kube(kube::Error::Api(_))),
+        "{err:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn an_unschedulable_pod_fails_fast_with_the_schedulers_message() {
+    let message = "0/8 nodes are available: 2 Insufficient cpu, 2 Insufficient memory, 5 node(s) didn't match Pod's node affinity/selector.";
+    let (backend, calls) = kata_backend(Duration::from_secs(30), Duration::ZERO, move |_| {
+        Reply::Json(
+            200,
+            pod_status(
+                "Pending",
+                json!([{
+                    "type": "PodScheduled",
+                    "status": "False",
+                    "reason": "Unschedulable",
+                    "message": message,
+                }]),
+                None,
+            ),
+        )
+    });
+    let started = std::time::Instant::now();
+    let err = launch_direct(&backend).await.expect_err("unschedulable");
+    assert!(started.elapsed() < Duration::from_secs(1), "failed fast");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let SandboxError::Unschedulable { pod, message: got } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(pod, &manifest::pod_name(SANDBOX));
+    assert_eq!(got, message);
+    let problem = err.problem();
+    assert_eq!(
+        problem.kind,
+        daimyo_types::problem::ProblemKind::Unavailable
+    );
+    assert!(
+        problem
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("Insufficient cpu")
+    );
+    assert_eq!(problem.extra["retry_after"], 60);
+}
+
+#[tokio::test]
+async fn an_image_pull_extends_the_deadline_up_to_the_pull_allowance() {
+    // Pulling for ~20 polls (~100 ms) against a 30 ms base deadline.
+    let (backend, _) = kata_backend(Duration::from_millis(30), Duration::from_secs(5), |n| {
+        if n < 20 {
+            Reply::Json(
+                200,
+                pod_status("Pending", scheduled(), Some("ContainerCreating")),
+            )
+        } else {
+            Reply::Json(200, running_pod())
+        }
+    });
+    assert_eq!(
+        launch_direct(&backend)
+            .await
+            .expect("the pull finishes in its allowance"),
+        manifest::pod_name(SANDBOX)
+    );
+
+    // A pull that outlasts the allowance still fails, naming the pull.
+    let (backend, _) = kata_backend(Duration::from_millis(20), Duration::from_millis(80), |_| {
+        Reply::Json(
+            200,
+            pod_status("Pending", scheduled(), Some("ContainerCreating")),
+        )
+    });
+    let started = std::time::Instant::now();
+    let err = launch_direct(&backend).await.expect_err("pull too slow");
+    assert!(started.elapsed() >= Duration::from_millis(80));
+    assert!(err.to_string().contains("image still pulling"), "{err}");
+}
+
+#[tokio::test]
+async fn a_pending_pod_that_is_not_pulling_keeps_the_base_deadline() {
+    let (backend, _) = kata_backend(Duration::from_millis(50), Duration::from_secs(30), |_| {
+        // Scheduled but no container being created yet (e.g. a stuck volume).
+        Reply::Json(200, pod_status("Pending", scheduled(), None))
+    });
+    let started = std::time::Instant::now();
+    let err = launch_direct(&backend).await.expect_err("never runs");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "no pull extension"
+    );
+    assert!(err.to_string().contains("did not start within 0s"), "{err}");
+}
+
+#[tokio::test]
+async fn the_claim_wait_retries_transient_errors_and_fails_fast_when_unschedulable() {
+    use crate::backend::{AgentSandboxBackend, SandboxBackend, SandboxLaunchRequest, WarmPoolSpec};
+    let claim = |status: Value| {
+        json!({
+            "apiVersion": "extensions.agents.x-k8s.io/v1alpha1",
+            "kind": "SandboxClaim",
+            "metadata": { "name": manifest::pod_name(SANDBOX), "namespace": "seven30-tasks" },
+            "spec": { "sandboxTemplateRef": { "name": "dev-sandbox" } },
+            "status": status,
+        })
+    };
+    let pod_list = |pod: Value| json!({ "apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [pod] });
+    let backend = |unschedulable: bool| {
+        let claim_gets = std::sync::Arc::new(AtomicUsize::new(0));
+        let kube = scripted_kube(move |method, path| {
+            if method == http::Method::POST {
+                return Reply::Json(201, claim(json!({})));
+            }
+            if path.contains("/sandboxclaims/") {
+                return match claim_gets.fetch_add(1, Ordering::SeqCst) {
+                    0 => Reply::Drop,
+                    1 => Reply::Json(503, api_status(503)),
+                    _ => Reply::Json(
+                        200,
+                        claim(json!({ "sandbox": { "name": manifest::pod_name(SANDBOX) } })),
+                    ),
+                };
+            }
+            if path.ends_with("/pods") {
+                let pod = if unschedulable {
+                    pod_status(
+                        "Pending",
+                        json!([{ "type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "0/8 nodes are available" }]),
+                        None,
+                    )
+                } else {
+                    running_pod()
+                };
+                return Reply::Json(200, pod_list(pod));
+            }
+            Reply::Json(
+                404,
+                json!({ "apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404 }),
+            )
+        });
+        AgentSandboxBackend::new(
+            kube,
+            SandboxConfig {
+                warm_pools: std::collections::BTreeMap::from([(
+                    "*/dev".to_owned(),
+                    WarmPoolSpec {
+                        template: "dev-sandbox".to_owned(),
+                        warmpool: None,
+                    },
+                )]),
+                ..SandboxConfig::default()
+            },
+        )
+        .with_timings(Duration::from_secs(5), Duration::from_millis(5))
+    };
+    let class = class();
+    let org = OrgName::new("seven30").unwrap();
+    let req = SandboxLaunchRequest {
+        org: &org,
+        id: SANDBOX,
+        class: "dev",
+        image: IMAGE,
+        custom_image: false,
+        resources: &class.resources,
+        ttl_seconds: 3600,
+        expires_at: "2026-12-08T18:00:00Z".parse().unwrap(),
+        owner_task: None,
+        env: &class.env,
+        nix: false,
+    };
+    assert_eq!(
+        backend(false).launch(&req).await.expect("claimed pod runs"),
+        manifest::pod_name(SANDBOX)
+    );
+    let started = std::time::Instant::now();
+    let err = backend(true).launch(&req).await.expect_err("unschedulable");
+    assert!(matches!(err, SandboxError::Unschedulable { .. }), "{err:?}");
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

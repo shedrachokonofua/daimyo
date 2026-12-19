@@ -238,7 +238,7 @@ data:
     {{- end }}
     {{- end }}
     {{- $sb := .Values.config.sandbox | default dict }}
-    {{- if or $sb.runtimeClass $sb.priorityClass $sb.imagePullPolicy $sb.imagePullSecrets $sb.warmPools }}
+    {{- if or $sb.runtimeClass $sb.priorityClass $sb.imagePullPolicy $sb.imagePullSecrets $sb.warmPools $sb.readyTimeoutSecs $sb.imagePullTimeoutSecs }}
 
     [sandbox]
     {{- with $sb.runtimeClass }}
@@ -252,6 +252,12 @@ data:
     {{- end }}
     {{- with $sb.imagePullSecrets }}
     imagePullSecrets = {{ . | toJson }}
+    {{- end }}
+    {{- with $sb.readyTimeoutSecs }}
+    readyTimeoutSecs = {{ . | int }}
+    {{- end }}
+    {{- with $sb.imagePullTimeoutSecs }}
+    imagePullTimeoutSecs = {{ . | int }}
     {{- end }}
     {{- range $key, $pool := $sb.warmPools }}
 

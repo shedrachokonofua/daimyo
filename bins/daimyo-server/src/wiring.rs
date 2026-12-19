@@ -944,6 +944,16 @@ async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::
             .collect(),
         // Only classes with `nix: true` use it.
         nix: config.nix.to_launcher_config(),
+        ready_timeout: config
+            .sandbox
+            .ready_timeout_secs
+            .map(|secs| std::time::Duration::from_secs(secs.max(1)))
+            .unwrap_or(daimyo_sandbox::DEFAULT_READY_TIMEOUT),
+        image_pull_timeout: config
+            .sandbox
+            .image_pull_timeout_secs
+            .map(std::time::Duration::from_secs)
+            .unwrap_or(daimyo_sandbox::DEFAULT_IMAGE_PULL_TIMEOUT),
     };
     Arc::new(daimyo_sandbox::SandboxService::with_policies(
         kube,

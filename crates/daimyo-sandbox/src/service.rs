@@ -25,8 +25,7 @@ use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 
 use crate::backend::{
-    AgentSandboxBackend, KataPodSandboxBackend, READY_TIMEOUT, SandboxBackend,
-    SandboxLaunchRequest, WarmPoolSpec,
+    AgentSandboxBackend, KataPodSandboxBackend, SandboxBackend, SandboxLaunchRequest, WarmPoolSpec,
 };
 use crate::error::{Result, SandboxError};
 use crate::exec::{BoxStream, Target};
@@ -38,7 +37,7 @@ pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_
 pub const REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long past its launch timeout a `creating` sandbox waits before the
 /// reaper resolves it: a launch still alive fails its own row at
-/// `READY_TIMEOUT`, so the margin only covers that failure (G18).
+/// its launch timeout, so the margin only covers that failure (G18).
 const STALE_CREATE_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
 /// Fallback `retry_after` when nothing more specific is known (§16).
 pub const DEFAULT_RETRY_AFTER: u64 = 30;
@@ -115,6 +114,19 @@ pub struct SandboxConfig {
     /// The server's static Nix runtime (`[nix]`), given to pods of classes
     /// with `nix: true`; `None` leaves every sandbox without Nix.
     pub nix: Option<NixConfig>,
+    /// How long a launch waits for its pod to run when no image is pulling.
+    pub ready_timeout: std::time::Duration,
+    /// How long, from the same start, a launch waits while the pod's image is
+    /// still pulling (a cold multi-hundred-MB image). Never below
+    /// `ready_timeout`.
+    pub image_pull_timeout: std::time::Duration,
+}
+
+impl SandboxConfig {
+    /// The longest a launch may wait for its pod.
+    pub fn launch_timeout(&self) -> std::time::Duration {
+        self.ready_timeout.max(self.image_pull_timeout)
+    }
 }
 
 impl Default for SandboxConfig {
@@ -126,6 +138,8 @@ impl Default for SandboxConfig {
             image_pull_secrets: Vec::new(),
             warm_pools: BTreeMap::new(),
             nix: None,
+            ready_timeout: crate::readiness::DEFAULT_READY_TIMEOUT,
+            image_pull_timeout: crate::readiness::DEFAULT_IMAGE_PULL_TIMEOUT,
         }
     }
 }
@@ -238,6 +252,9 @@ pub struct SandboxService {
     store: Store,
     backend: Arc<dyn SandboxBackend>,
     policies: Arc<dyn PolicySource>,
+    /// The longest a launch waits for its pod ([`SandboxConfig::launch_timeout`]):
+    /// a `creating` row older than this (plus a margin) has no live launch.
+    launch_timeout: std::time::Duration,
 }
 
 impl SandboxService {
@@ -253,6 +270,7 @@ impl SandboxService {
         cfg: SandboxConfig,
         policies: Arc<dyn PolicySource>,
     ) -> Self {
+        let launch_timeout = cfg.launch_timeout();
         let backend: Arc<dyn SandboxBackend> = if cfg.warm_pools.is_empty() {
             Arc::new(KataPodSandboxBackend::new(kube.clone(), cfg))
         } else {
@@ -263,6 +281,7 @@ impl SandboxService {
             store,
             backend,
             policies,
+            launch_timeout,
         }
     }
 
@@ -278,6 +297,7 @@ impl SandboxService {
             store,
             backend,
             policies,
+            launch_timeout: SandboxConfig::default().launch_timeout(),
         }
     }
 
@@ -525,7 +545,7 @@ impl SandboxService {
     /// Resolves `creating` sandboxes no live launch owns and returns how many
     /// (G18).
     ///
-    /// A launch gives up `READY_TIMEOUT` after it starts and fails its own
+    /// A launch gives up its launch timeout after it starts and fails its own
     /// row, so a row still `creating` a margin later belonged to a replica that
     /// died mid-create: nothing would ever move it, and its quota slot, CPU and
     /// pod would stay held. A pod that is genuinely running makes the sandbox
@@ -536,8 +556,8 @@ impl SandboxService {
     /// [`SandboxService::task_reaper`] runs this on every pass, so replicas do
     /// not race on it: it holds [`LockKey::SandboxReaper`] while it runs.
     pub async fn resolve_stale_creating(&self) -> Result<usize> {
-        let stale_before =
-            Utc::now() - TimeDelta::seconds((READY_TIMEOUT + STALE_CREATE_MARGIN).as_secs() as i64);
+        let stale_before = Utc::now()
+            - TimeDelta::seconds((self.launch_timeout + STALE_CREATE_MARGIN).as_secs() as i64);
         let mut tx = self.store.engine_tx().await?;
         let stale = sandboxes::list_creating_before(&mut tx, stale_before).await?;
         drop(tx);
@@ -906,6 +926,7 @@ impl SandboxService {
         let authorizer = Authorizer::for_org(&policies).map_err(|err| SandboxError::Invalid {
             detail: format!("org policies failed to load: {err}"),
         })?;
+        let resource_name = resource.to_string();
         let decision = authorizer
             .authorize(
                 &self.store,
@@ -921,6 +942,14 @@ impl SandboxService {
         if decision.allowed {
             Ok(decision)
         } else {
+            tracing::warn!(
+                org = %principal.org(),
+                principal = %principal.sub(),
+                action = %action,
+                resource = %resource_name,
+                policies = ?decision.policy_ids,
+                "sandbox action denied by policy"
+            );
             Err(SandboxError::Denied {
                 policies: decision.policy_ids,
             })
@@ -1353,7 +1382,8 @@ impl SandboxService {
     /// is never that old). Each org's pods are listed once.
     /// [`SandboxService::task_reaper`] runs this on every pass.
     pub async fn reconcile_lost(&self) -> Result<usize> {
-        let creating_before = Utc::now() - TimeDelta::seconds(2 * READY_TIMEOUT.as_secs() as i64);
+        let creating_before =
+            Utc::now() - TimeDelta::seconds(2 * self.launch_timeout.as_secs() as i64);
         let mut tx = self.store.engine_tx().await?;
         let candidates = sandboxes::list_unreconciled(&mut tx, creating_before).await?;
         drop(tx);
@@ -1596,15 +1626,6 @@ pub(crate) fn pod_running(pod: &Pod) -> bool {
         .as_ref()
         .and_then(|status| status.phase.as_deref())
         == Some("Running")
-}
-
-pub(crate) fn pod_failed(pod: &Pod) -> bool {
-    matches!(
-        pod.status
-            .as_ref()
-            .and_then(|status| status.phase.as_deref()),
-        Some("Failed" | "Succeeded")
-    )
 }
 
 /// The pod a sandbox row names, or the name its id derives for a row that

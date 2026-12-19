@@ -454,6 +454,12 @@ config:
   sandbox:
     # -- `runtimeClassName` for sandbox pods; empty uses `launcher.runtimeClass`.
     runtimeClass: ""
+    # -- Seconds a sandbox launch waits for its pod to run when no image is
+    # pulling; empty uses 120. An unschedulable pod fails at once.
+    readyTimeoutSecs: ""
+    # -- Seconds, from the same start, a launch waits while the pod's image is
+    # still pulling (cold multi-hundred-MB images); empty uses 600.
+    imagePullTimeoutSecs: ""
     # -- Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
     # by `agent-sandbox` `SandboxTemplate` / `SandboxWarmPool` resources in `<org>-tasks`.
     # Example:
