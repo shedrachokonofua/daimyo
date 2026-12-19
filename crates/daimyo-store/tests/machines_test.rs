@@ -614,3 +614,79 @@ async fn a_fence_names_the_host_of_the_instance_holding_it() {
         None
     );
 }
+
+/// The board window a machine and the pool scaler read keeps every unsettled
+/// item however long the board's settled history grows; only history is
+/// bounded, newest kept.
+#[tokio::test]
+async fn the_board_window_keeps_every_unsettled_item() {
+    use daimyo_store::swarms::{self, NewSwarm, NewSwarmItem};
+    use daimyo_types::ids::{OrgName, ProjectName, SwarmId, SwarmItemId};
+    use daimyo_types::swarm::SwarmItemStatus;
+
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm: SwarmId = ulid::Ulid::generate().to_string().parse().unwrap();
+    swarms::insert(
+        &mut conn,
+        &NewSwarm {
+            id: swarm.clone(),
+            org: OrgName::new("acme").unwrap(),
+            project: ProjectName::new("default").unwrap(),
+            owner: "user:u".to_owned(),
+            ttl_s: None,
+            expires_at: None,
+            budget_usd: None,
+            member_turn_budget_usd: None,
+            max_hops: 6,
+            max_members: 8,
+            max_concurrent_sessions: None,
+            approvers: Vec::new(),
+            metadata: json!({}),
+            swarm_key: None,
+        },
+    )
+    .await
+    .unwrap();
+    let mut add = async |title: &str, status: SwarmItemStatus| {
+        let id: SwarmItemId = ulid::Ulid::generate().to_string().parse().unwrap();
+        swarms::insert_item(
+            &mut conn,
+            &NewSwarmItem {
+                id: id.clone(),
+                swarm_id: swarm.clone(),
+                org: OrgName::new("acme").unwrap(),
+                title: title.to_owned(),
+                description: String::new(),
+                status,
+                assignee: None,
+                created_by: "owner".to_owned(),
+                blocked_by: vec![],
+                wake_on_unblock: true,
+                metadata: json!({}),
+                input: None,
+                result_schema: None,
+                item_key: None,
+                item_group: Some("g".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        id.to_string()
+    };
+    // The oldest item is still being worked on; history piles up after it.
+    let oldest_open = add("oldest open", SwarmItemStatus::InProgress).await;
+    for n in 0..5 {
+        add(&format!("done {n}"), SwarmItemStatus::Done).await;
+    }
+    let newest_open = add("newest open", SwarmItemStatus::Open).await;
+
+    let window = machines::board_brief(&mut conn, swarm.as_str(), 2)
+        .await
+        .unwrap();
+    let titles: Vec<&str> = window.iter().map(|i| i.title.as_str()).collect();
+    assert_eq!(titles, ["oldest open", "done 3", "done 4", "newest open"]);
+    assert_eq!(window.first().unwrap().id, oldest_open);
+    assert_eq!(window.last().unwrap().id, newest_open);
+}

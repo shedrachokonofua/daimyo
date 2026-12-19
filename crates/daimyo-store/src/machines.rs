@@ -1427,7 +1427,10 @@ pub async fn board_groups(
     Ok(rows.into_iter().collect())
 }
 
-/// A swarm's board items, newest last (bounded).
+/// A swarm's board items, newest last: every unsettled item, plus the
+/// newest `limit` settled ones. Unsettled items are what machines and the
+/// pool scaler act on, so a long-lived board never pushes them out of view
+/// (the swarm's item cap bounds them); settled history is what is bounded.
 pub async fn board_brief(
     conn: &mut PgConnection,
     swarm: &str,
@@ -1437,7 +1440,12 @@ pub async fn board_brief(
         "SELECT id, title, status, assignee, version, blocked_by, metadata->>'role' AS role, \
                 item_key, item_group \
          FROM board_items \
-         WHERE swarm_id = $1 ORDER BY created_at LIMIT $2",
+         WHERE swarm_id = $1 \
+           AND (status NOT IN ('done', 'failed', 'canceled') \
+                OR id IN (SELECT id FROM board_items \
+                          WHERE swarm_id = $1 AND status IN ('done', 'failed', 'canceled') \
+                          ORDER BY created_at DESC, id DESC LIMIT $2)) \
+         ORDER BY created_at, id",
     )
     .bind(swarm)
     .bind(limit)
