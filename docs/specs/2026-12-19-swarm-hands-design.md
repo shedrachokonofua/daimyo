@@ -176,6 +176,10 @@ Each call is a `pods/exec` of `daimyo-exec` in the member's container:
 - **Git.** The server's `ExecEnv` hook mints the §10.3 git proxy token for
   the member's own workload principal, so pushes and fetches are scoped to
   the member's grants. The token travels on stdin, never in argv.
+  This needs `[sandbox.gitProxy] enabled = true`. The chart sets it with
+  `scope = "hands"`, so only hands calls get a token and plain sandbox
+  execs get none (`scope = "all"` gives them one too). Hands pods must be
+  allowed egress to the proxy's `baseUrl`.
 
 ## Molecule
 

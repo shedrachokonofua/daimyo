@@ -311,6 +311,9 @@ pub struct SandboxService {
     /// a `creating` row older than this (plus a margin) has no live launch.
     launch_timeout: std::time::Duration,
     exec_env: Option<Arc<dyn ExecEnv>>,
+    /// The hook of swarm hands calls: [`Self::exec_env`], or one only hands
+    /// get ([`Self::with_hands_exec_env`]).
+    hands_exec_env: Option<Arc<dyn ExecEnv>>,
     /// The server runs Nix ([`SandboxConfig::nix`]), so a Nix class's
     /// hands commands may enter `nix develop`.
     nix: bool,
@@ -343,13 +346,22 @@ impl SandboxService {
             policies,
             launch_timeout,
             exec_env: None,
+            hands_exec_env: None,
             nix,
         }
     }
 
     /// Adds `hook`'s variables to every exec this service runs (§10.3).
     pub fn with_exec_env(mut self, hook: Arc<dyn ExecEnv>) -> Self {
-        self.exec_env = Some(hook);
+        self.exec_env = Some(hook.clone());
+        self.hands_exec_env = Some(hook);
+        self
+    }
+
+    /// Adds `hook`'s variables to swarm hands calls only, leaving plain
+    /// sandbox execs without them.
+    pub fn with_hands_exec_env(mut self, hook: Arc<dyn ExecEnv>) -> Self {
+        self.hands_exec_env = Some(hook);
         self
     }
 
@@ -367,6 +379,7 @@ impl SandboxService {
             policies,
             launch_timeout: SandboxConfig::default().launch_timeout(),
             exec_env: None,
+            hands_exec_env: None,
             nix: false,
         }
     }

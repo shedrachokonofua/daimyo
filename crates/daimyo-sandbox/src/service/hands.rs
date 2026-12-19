@@ -691,7 +691,7 @@ impl SandboxService {
             git_fence: None,
         };
         let mut hidden_env = Vec::new();
-        if hidden && let Some(hook) = &self.exec_env {
+        if hidden && let Some(hook) = &self.hands_exec_env {
             let exec_id = ulid::Ulid::generate().to_string();
             hidden_env = hook
                 .env(ExecEnvContext {

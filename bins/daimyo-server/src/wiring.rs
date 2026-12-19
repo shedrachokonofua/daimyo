@@ -1034,13 +1034,23 @@ async fn sandbox_service(
         cfg,
         Arc::new(StorePolicies::new(store.share())),
     );
-    Arc::new(match git_proxy_base {
-        Some(base) => service.with_exec_env(Arc::new(daimyo_api::git_proxy::GitExecEnv::new(
-            issuer.clone(),
-            base.clone(),
-            Arc::new(daimyo_api::git_proxy::StoreLeaseFence::new(store.share())),
-        ))),
-        None => service,
+    let Some(base) = git_proxy_base else {
+        return Arc::new(service);
+    };
+    let hook: Arc<dyn daimyo_sandbox::ExecEnv> = Arc::new(daimyo_api::git_proxy::GitExecEnv::new(
+        issuer.clone(),
+        base.clone(),
+        Arc::new(daimyo_api::git_proxy::StoreLeaseFence::new(store.share())),
+    ));
+    let scope = config
+        .sandbox
+        .git_proxy
+        .as_ref()
+        .map(|section| section.scope)
+        .unwrap_or_default();
+    Arc::new(match scope {
+        crate::config::GitProxyScope::All => service.with_exec_env(hook),
+        crate::config::GitProxyScope::Hands => service.with_hands_exec_env(hook),
     })
 }
 

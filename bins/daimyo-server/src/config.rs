@@ -790,6 +790,21 @@ pub struct SandboxGitProxySection {
     /// Extra PEM CA bundle trusted for git upstreams beside the system roots.
     #[serde(default)]
     pub ca_file: Option<std::path::PathBuf>,
+    /// Which execs get a token: `all` sandbox execs of workloads (the
+    /// default), or only swarm hands calls (`hands`).
+    #[serde(default)]
+    pub scope: GitProxyScope,
+}
+
+/// The execs `[sandbox.gitProxy]` mints tokens for.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GitProxyScope {
+    /// Every workload sandbox exec and every swarm hands call.
+    #[default]
+    All,
+    /// Swarm hands calls only.
+    Hands,
 }
 
 /// One warm-pool entry under `[sandbox.warmPools]`.
@@ -1440,6 +1455,10 @@ mod tests {
             "http://daimyo.daimyo.svc:8080/v1/git/"
         );
         assert!(toml::from_str::<SandboxSection>("[gitProxy]\nenable = true").is_err());
+        let hands: SandboxSection =
+            toml::from_str("[gitProxy]\nenabled = true\nscope = 'hands'").unwrap();
+        assert_eq!(hands.git_proxy.unwrap().scope, GitProxyScope::Hands);
+        assert!(toml::from_str::<SandboxSection>("[gitProxy]\nscope = 'some'").is_err());
     }
 
     /// The dev config plus the `[launcher]` section `scripts/dev-native.sh` supplies.
@@ -1865,6 +1884,33 @@ mod tests {
                 .as_secs(),
             60
         );
+    }
+
+    #[test]
+    fn chart_serves_the_git_proxy_to_swarm_hands_only_by_default() {
+        let proxy = rendered_config(&render_chart(&[]))
+            .sandbox
+            .git_proxy
+            .expect("the chart enables the git proxy");
+        assert!(proxy.enabled);
+        assert_eq!(proxy.scope, GitProxyScope::Hands);
+        assert!(proxy.base_url.is_none());
+        let all = rendered_config(&render_chart(&[
+            "--set",
+            "config.sandbox.gitProxy.scope=all",
+            "--set",
+            "config.sandbox.gitProxy.baseUrl=http://daimyo.daimyo.svc:8080/v1/git/",
+        ]))
+        .sandbox
+        .git_proxy
+        .unwrap();
+        assert_eq!(all.scope, GitProxyScope::All);
+        assert!(all.base_url.is_some());
+        let off = rendered_config(&render_chart(&[
+            "--set",
+            "config.sandbox.gitProxy.enabled=false",
+        ]));
+        assert!(off.sandbox.git_proxy.is_none());
     }
 
     #[test]
