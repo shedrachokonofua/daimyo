@@ -180,6 +180,28 @@ All amounts are integer micro-USD (`i64`).
 | INV-STORE-4 | — | — | `swarms.rs` `a_doc_store_refuses_stale_reads_counts_and_forks_diffs_and_merges` | same (live; see *Unverified boundaries*) | — | `test` |
 | INV-STORE-5 | — | `leases` "fenced writes are ordered" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held` | same (live) | — | `test` |
 
+## Workspaces (`INV-VFS-*`)
+
+Session workspace mount tables (roadmap #42, D15): `crates/daimyo-vfs` over the pure rules in `daimyo-kernel/src/vfs.rs`, persisted by `daimyo-store/src/vfs.rs` (migration `0128_vfs_mounts.sql`).
+
+| ID | Kind | Statement | Implementation |
+|---|---|---|---|
+| INV-VFS-1 | S | Mount narrowing: a mount is admitted only when some ceiling contains it (path within the ceiling's root by whole `/` segments, source covered by the ceiling's pattern, access no wider); narrowing ceilings never admits a mount the wider list refused. | `daimyo-kernel/src/vfs.rs` `contains`, `admitted`, `narrows`; applied by `daimyo-vfs/src/mount.rs` `MountTable::mount`, `fork` |
+| INV-VFS-2 | S | Single live copy: a writable mount names at most one live copy (`live_at`, `live_epoch`); a claim needs a strictly larger epoch (in Postgres a fresh `lease_fencing_tokens` value) and supersedes the previous copy wherever it is; read-only and local-only (`scratch`, `cache`) mounts never have one. Read-only materializations of a version are unlimited. | `vfs.rs` `claim`, `releasable`; `daimyo-store/src/vfs.rs` `claim_live`, `release_live`; table checks in `0128_vfs_mounts.sql` |
+| INV-VFS-3 | S | Fenced publish: a version becomes a mount's current version only from the live location, at the live epoch, on the base version it read; a superseded copy, a stale epoch or a racing publish is refused. | `vfs.rs` `check_write`; `daimyo-store/src/vfs.rs` `commit_version` (under the table's advisory lock and row lock); `daimyo-vfs/src/workspace.rs` `Workspace::snapshot` (checked before the upload and at the commit) |
+| INV-VFS-4 | S | A mount table restored from a checkpoint or inherited by a forked session keeps its mounts and versions and has no live copy, so no writer from before the restore can publish into it (after `INV-REWIND-3`); epochs keep increasing across the restore (`INV-REWIND-4`). | `vfs.rs` `restored`; `MountTable::restored`; `daimyo-store/src/vfs.rs` `replace_table` |
+| INV-VFS-5 | S | A table holds at most one mount per valid path and at most 64 mounts; a mount nested in another is excluded from the outer mount's snapshots and syncs. | `vfs.rs` `valid_path`, `mountable`, `nested`; `MountTable::filter` |
+| INV-VFS-6 | S | Content: syncing or materializing version `v` leaves a target's covered files exactly `v`'s index (written only where content, mode or link differ; deletions applied), never touches an uncovered path (build outputs, nested mounts), and the version's journal chain replayed by `restore-journal` yields the same files. | `daimyo-vfs/src/backends/journal.rs` `snapshot`, `sync`; `daimyo-vfs/src/target.rs` `LocalDir` |
+
+| ID | K | T | P | P19 | V | CI |
+|---|---|---|---|---|---|---|
+| INV-VFS-1 | `vfs.rs` `containment_never_widens`, `narrowed_ceilings_admit_nothing_new`, `within_is_a_segment_prefix` | — | — | — | — | `test` |
+| INV-VFS-2 | `vfs.rs` `claims_keep_one_live_copy_with_growing_epochs` | — | `vfs_test.rs` `only_the_newest_live_copy_publishes_and_a_restore_drops_it`, `constraints_hold_and_orgs_are_isolated` | — | — | `test` |
+| INV-VFS-3 | `vfs.rs` `only_the_current_live_copy_writes` | — | `vfs_test.rs` `racing_publishes_from_one_copy_commit_once`, `a_claim_fences_a_publish_racing_it`; `daimyo-vfs/tests/pg.rs` `a_persisted_mount_publishes_only_from_its_live_copy`; `daimyo-vfs/tests/journal.rs` `only_the_live_copy_publishes_and_forks_copy_nothing` | — | — | `test` |
+| INV-VFS-4 | `vfs.rs` `a_restore_fences_every_prior_writer` | — | `vfs_test.rs` `only_the_newest_live_copy_publishes_and_a_restore_drops_it` | — | — | `test` |
+| INV-VFS-5 | `vfs.rs` `tables_hold_each_path_once`, `valid_paths_are_absolute_and_clean` | — | `vfs_test.rs` (admission refusals) | — | — | `test` |
+| INV-VFS-6 | `daimyo-vfs/tests/journal.rs` `every_path_to_a_version_reaches_the_same_files` (proptest over generated edits: sync, fresh materialization and chain replay agree with the source) | — | — | — | — | `test` |
+
 ## Restoration & Timeline Safety (`INV-REWIND-*`, planned P1c `#40–#41`)
 
 Permanent invariants specified ahead of P1c implementation (Execution History, Effect Ledger, Checkpoints, Epochs, and Unified Restoration). All 12 are safety (`S`) properties to be enforced in `daimyo-kernel`, Stateright models, and PG integration tests as `#40–#41` land.

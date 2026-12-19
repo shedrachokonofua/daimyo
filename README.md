@@ -489,6 +489,7 @@ Use the [Helm chart](deploy/helm/daimyo).
 | `crates/daimyo-config` | Kubernetes CRD controller and immutable revision compiler. |
 | `crates/daimyo-events` | NATS JetStream publisher/consumer and CloudEvents streams. |
 | `crates/daimyo-archive` | S3 task archives and zstd JSONL storage. |
+| `crates/daimyo-vfs` | Session workspace mount tables: versioned, fenced snapshots, materialization and incremental sync over journal state archives (#42). |
 | `crates/daimyo-conformance` | Black-box agent contract checks and conformance reports. |
 | `crates/daimyo-a2a` | A2A `0.3.0` JSON-RPC client/server types. |
 | `crates/daimyo-supervise` | Panic-isolating loop supervisor with exponential backoff. |
