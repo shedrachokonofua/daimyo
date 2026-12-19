@@ -438,7 +438,8 @@ config:
       pvcGraceSecs: 86400
       compactionIntervalSecs: 300
   # -- Always-on static Nix runtime injected into every Kata task and session
-  # pod (strictly outside `/workspace` so it never enters the session journal).
+  # pod (strictly outside `/workspace` so it never enters the session journal),
+  # and into sandbox pods whose SandboxClass sets `nix: true`.
   # Empty `image` leaves Nix injection disabled.
   nix:
     # -- OCI image carrying the static `nix` binary, CA certs, and `/install-nix`

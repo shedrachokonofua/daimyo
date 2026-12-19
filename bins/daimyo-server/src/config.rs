@@ -671,7 +671,8 @@ pub enum WorkspaceKind {
     Pvc,
 }
 
-/// Always-on static Nix configuration for Kata task and session pods.
+/// Always-on static Nix configuration for Kata task and session pods, and for
+/// sandbox pods whose `SandboxClass` sets `nix: true`.
 ///
 /// When `image` is set (non-empty), every pod-backed task/session pod receives
 /// an `install-nix` init container, a writable `/nix` emptyDir outside

@@ -48,6 +48,12 @@ spec:
                 description: The longest TTL a caller may request.
                 pattern: ^[0-9]+(s|m|h|d)$
                 type: string
+              nix:
+                description: |-
+                  Opt in to the server's static Nix runtime (`[nix]` with an `image`):
+                  a writable `/nix` store outside `/workspace`, `/etc/nix/nix.conf` and
+                  `nix` on `PATH`. Ignored when the server has no Nix image configured.
+                type: boolean
               resources:
                 description: CPU, memory and `/workspace` size for the sandbox pod.
                 properties:

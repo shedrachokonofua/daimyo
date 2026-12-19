@@ -11,7 +11,7 @@ use kube::api::{AttachParams, AttachedProcess};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::{Result, SandboxError};
-use crate::manifest::CONTAINER;
+use crate::manifest::{CONTAINER, NIX_BIN_ENV};
 use crate::path::{self, WORKSPACE};
 use crate::service::{ExecEvent, ExecRequest};
 
@@ -187,11 +187,12 @@ pub async fn put_archive(
         .map_err(|err| site.fail(err))
 }
 
-/// The command as the guest runs it: `cd` into the requested directory, export
-/// the requested environment, then `exec` the caller's argv so the exit code is
-/// the command's own.
+/// The command as the guest runs it: put a Nix sandbox's `nix` on the image's
+/// own `PATH` (a no-op elsewhere: [`NIX_BIN_ENV`] is unset), `cd` into the
+/// requested directory, export the requested environment, then `exec` the
+/// caller's argv so the exit code is the command's own.
 fn build_command(req: &ExecRequest) -> Vec<String> {
-    let mut script = String::new();
+    let mut script = format!("PATH=\"$PATH${{{NIX_BIN_ENV}:+:${NIX_BIN_ENV}}}\" && ");
     if let Some(cwd) = &req.cwd {
         script.push_str("cd -- ");
         script.push_str(&shell_quote(&path::guest_path(cwd)));
@@ -732,7 +733,8 @@ mod tests {
             vec![
                 "sh",
                 "-c",
-                "cd -- '/workspace/dir' && export 'A=x y' && exec 'echo' 'a b'"
+                "PATH=\"$PATH${DAIMYO_NIX_BIN:+:$DAIMYO_NIX_BIN}\" && \
+                 cd -- '/workspace/dir' && export 'A=x y' && exec 'echo' 'a b'"
             ]
         );
     }
@@ -740,7 +742,33 @@ mod tests {
     #[test]
     fn a_quote_in_an_argument_cannot_break_out() {
         let command = build_command(&request(vec!["echo", "a'b"], None, vec![]));
-        assert_eq!(command[2], "exec 'echo' 'a'\\''b'");
+        assert!(
+            command[2].ends_with(" && exec 'echo' 'a'\\''b'"),
+            "{}",
+            command[2]
+        );
+    }
+
+    /// A Nix sandbox's `nix` lands on the image's own `PATH`; elsewhere the
+    /// prefix expands to the unchanged `PATH`.
+    #[test]
+    fn execs_append_the_nix_bin_directory_only_when_the_pod_names_one() {
+        let script = &build_command(&request(vec!["nix", "--version"], None, vec![]))[2];
+        let run = |nix_bin: Option<&str>| {
+            let mut sh = std::process::Command::new("sh");
+            sh.env_clear().env("PATH", "/usr/bin:/bin");
+            if let Some(dir) = nix_bin {
+                sh.env(NIX_BIN_ENV, dir);
+            }
+            let probe = script.replace("exec 'nix' '--version'", "printf %s \"$PATH\"");
+            let out = sh.arg("-c").arg(probe).output().expect("sh runs");
+            String::from_utf8(out.stdout).expect("utf-8")
+        };
+        assert_eq!(run(None), "/usr/bin:/bin");
+        assert_eq!(
+            run(Some("/opt/daimyo/nix/bin")),
+            "/usr/bin:/bin:/opt/daimyo/nix/bin"
+        );
     }
 
     #[test]

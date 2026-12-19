@@ -194,6 +194,7 @@ fn class() -> SandboxClassSpec {
         default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
         max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
         env: std::collections::BTreeMap::new(),
+        nix: false,
     }
 }
 
@@ -207,6 +208,7 @@ fn service(store: Store) -> SandboxService {
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),
             warm_pools: std::collections::BTreeMap::new(),
+            nix: None,
         },
         Arc::new(permitting()),
     )
@@ -479,6 +481,7 @@ async fn the_reaper_deletes_an_expired_sandbox() {
                 ttl_seconds: 60,
                 owner_task: None,
                 env: &spec.env,
+                nix: false,
             },
             &SandboxConfig::default(),
         ),

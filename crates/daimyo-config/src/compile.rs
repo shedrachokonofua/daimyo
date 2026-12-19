@@ -2629,6 +2629,7 @@ mod tests {
             default_ttl: Duration::parse(default_ttl).unwrap(),
             max_ttl: Duration::parse(max_ttl).unwrap(),
             env: BTreeMap::new(),
+            nix: false,
         }
     }
 

@@ -22,6 +22,7 @@ pub mod jobs;
 pub mod machine;
 pub mod memory;
 pub mod mounts;
+pub mod nix;
 pub mod outcome;
 pub mod principal;
 pub mod problem;

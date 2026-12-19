@@ -2417,6 +2417,11 @@ pub struct SandboxClassSpec {
     /// `HTTPS_PROXY`, `NO_PROXY`, or `SSL_CERT_FILE` for generic images).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    /// Opt in to the server's static Nix runtime (`[nix]` with an `image`):
+    /// a writable `/nix` store outside `/workspace`, `/etc/nix/nix.conf` and
+    /// `nix` on `PATH`. Ignored when the server has no Nix image configured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nix: bool,
 }
 
 impl schemars::JsonSchema for SandboxClassSpec {
@@ -2470,6 +2475,11 @@ struct SandboxClassSpecSchema {
     /// sandbox container created from this class.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     env: BTreeMap<String, String>,
+    /// Opt in to the server's static Nix runtime (`[nix]` with an `image`):
+    /// a writable `/nix` store outside `/workspace`, `/etc/nix/nix.conf` and
+    /// `nix` on `PATH`. Ignored when the server has no Nix image configured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    nix: bool,
 }
 
 impl SandboxClassSpec {

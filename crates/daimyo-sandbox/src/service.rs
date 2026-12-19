@@ -20,6 +20,7 @@ use daimyo_store::{LockKey, Store};
 use daimyo_types::crd::{Quotas, SandboxClassSpec};
 use daimyo_types::events::{CloudEvent, SANDBOX_V1, sandbox_subject};
 use daimyo_types::ids::OrgName;
+use daimyo_types::nix::NixConfig;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
 
@@ -111,6 +112,9 @@ pub struct SandboxConfig {
     /// Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
     /// by `agent-sandbox` `SandboxClaim` + `SandboxWarmPool`.
     pub warm_pools: BTreeMap<String, WarmPoolSpec>,
+    /// The server's static Nix runtime (`[nix]`), given to pods of classes
+    /// with `nix: true`; `None` leaves every sandbox without Nix.
+    pub nix: Option<NixConfig>,
 }
 
 impl Default for SandboxConfig {
@@ -121,6 +125,7 @@ impl Default for SandboxConfig {
             image_pull_policy: "IfNotPresent".to_owned(),
             image_pull_secrets: Vec::new(),
             warm_pools: BTreeMap::new(),
+            nix: None,
         }
     }
 }
@@ -725,6 +730,7 @@ impl SandboxService {
         let launch_image = image.clone();
         let launch_resources = class.resources.clone();
         let launch_env = class.env.clone();
+        let launch_nix = class.nix;
         let ttl_seconds = ttl.num_seconds();
         // The launch runs in its own task: a caller that goes away (an MCP
         // client timing out, a proxy closing the request) drops this future,
@@ -744,6 +750,7 @@ impl SandboxService {
                 expires_at,
                 owner_task: owner_task.as_deref(),
                 env: &launch_env,
+                nix: launch_nix,
             };
             let result = match service.backend.launch(&req).await {
                 Ok(pod_name) => service

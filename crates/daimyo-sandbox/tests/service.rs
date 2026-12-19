@@ -128,6 +128,7 @@ async fn seed(store: &Store, ready: bool) {
             default_ttl: CrdDuration::parse("1h").unwrap(),
             max_ttl: CrdDuration::parse("24h").unwrap(),
             env: std::collections::BTreeMap::new(),
+            nix: false,
         })
         .unwrap(),
         1,
@@ -170,6 +171,7 @@ async fn seed_image_repository_class(store: &Store, name: &str, repository: &str
             default_ttl: CrdDuration::parse("1h").unwrap(),
             max_ttl: CrdDuration::parse("24h").unwrap(),
             env: std::collections::BTreeMap::new(),
+            nix: false,
         })
         .unwrap(),
         1,
@@ -1786,6 +1788,7 @@ async fn class_env_is_forwarded_to_created_sandbox_pod() {
             default_ttl: CrdDuration::parse("1h").unwrap(),
             max_ttl: CrdDuration::parse("24h").unwrap(),
             env,
+            nix: false,
         })
         .unwrap(),
         1,

@@ -89,6 +89,8 @@ pub struct SandboxLaunchRequest<'a> {
     pub owner_task: Option<&'a str>,
     /// Optional non-secret static environment variables from `SandboxClassSpec.env`.
     pub env: &'a BTreeMap<String, String>,
+    /// `SandboxClassSpec.nix`: the class opted in to the server's Nix runtime.
+    pub nix: bool,
 }
 
 /// Launches and cleans up sandbox compute in `<org>-tasks`.
@@ -160,6 +162,7 @@ impl SandboxBackend for KataPodSandboxBackend {
                 ttl_seconds: req.ttl_seconds,
                 owner_task: req.owner_task,
                 env: req.env,
+                nix: req.nix,
             },
             &self.cfg,
         );
@@ -203,12 +206,14 @@ impl SandboxBackend for KataPodSandboxBackend {
 /// Claims a pre-warmed Pod via `extensions.agents.x-k8s.io/v1alpha1`
 /// `SandboxClaim` for mapped fixed-image classes, polling at 100 ms until
 /// `status.sandbox.name` is assigned and the backing Pod is `Running`. Falls
-/// back to [`KataPodSandboxBackend`] for unmapped classes or custom `req.image`
-/// requests (`imageRepository` classes).
+/// back to [`KataPodSandboxBackend`] for unmapped classes, custom `req.image`
+/// requests (`imageRepository` classes) and Nix classes while the server has
+/// Nix configured (a warm-pool template's pod carries no Nix runtime).
 #[derive(Clone)]
 pub struct AgentSandboxBackend {
     kube: kube::Client,
     warm_pools: BTreeMap<String, WarmPoolSpec>,
+    nix_configured: bool,
     fallback: KataPodSandboxBackend,
     ready_timeout: Duration,
     poll_interval: Duration,
@@ -219,10 +224,12 @@ impl AgentSandboxBackend {
     /// back to direct Kata pods for unmapped classes or custom images.
     pub fn new(kube: kube::Client, cfg: SandboxConfig) -> Self {
         let warm_pools = cfg.warm_pools.clone();
+        let nix_configured = cfg.nix.is_some();
         let fallback = KataPodSandboxBackend::new(kube.clone(), cfg);
         Self {
             kube,
             warm_pools,
+            nix_configured,
             fallback,
             ready_timeout: READY_TIMEOUT,
             poll_interval: AGENT_SANDBOX_POLL_INTERVAL,
@@ -239,10 +246,10 @@ impl AgentSandboxBackend {
     }
 
     /// Resolves the configured warm pool for `req`, returning `None` when the
-    /// request must fall back to direct Pod creation (custom `image` or
-    /// unmapped class).
+    /// request must fall back to direct Pod creation (custom `image`, a Nix
+    /// class while Nix is configured, or an unmapped class).
     pub fn match_warm_pool(&self, req: &SandboxLaunchRequest<'_>) -> Option<&WarmPoolSpec> {
-        if req.custom_image {
+        if req.custom_image || (req.nix && self.nix_configured) {
             return None;
         }
         resolve_warm_pool(&self.warm_pools, req.org, req.class)

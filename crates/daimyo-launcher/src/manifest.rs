@@ -21,10 +21,9 @@ use daimyo_types::crd::Resources;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
 use daimyo_types::memory::MEMORY_ROOT;
 
-use crate::spec::{
-    DEFAULT_NIX_STORE_SIZE_LIMIT, JournalRestore, KataConfig, LaunchSpec, LaunchTarget, NixConfig,
-    WorkspaceVolume,
-};
+use daimyo_types::nix;
+
+use crate::spec::{JournalRestore, KataConfig, LaunchSpec, LaunchTarget, WorkspaceVolume};
 
 /// Label carrying the org name.
 pub const LABEL_ORG: &str = "daimyo.shdr.ch/org";
@@ -126,32 +125,9 @@ pub const MEMORY_CONTAINER: &str = "fetch-memory";
 /// Name of the combined init container that runs workspace restore, memory
 /// fetch (in parallel) and input fetch in a single Kata container lifecycle.
 pub const BOOTSTRAP_CONTAINER: &str = "bootstrap";
-/// Name of the init container that copies the static `nix` binary and
-/// initializes `/nix` when `config.nix.image` is configured.
-pub const INSTALL_NIX_CONTAINER: &str = "install-nix";
-/// Command run inside [`INSTALL_NIX_CONTAINER`].
-const INSTALL_NIX_BIN: &str = "/install-nix";
-/// Shared emptyDir holding the static `nix` binary and CA bundle.
-const NIX_BIN_VOLUME: &str = "nix-bin";
-/// Mount point of [`NIX_BIN_VOLUME`] in both `install-nix` (RW) and `agent` (RO).
-const NIX_OPT_MOUNT: &str = "/opt/daimyo/nix";
-/// Directory appended to `PATH` inside the `agent` container.
-const NIX_BIN_PATH: &str = "/opt/daimyo/nix/bin";
-/// CA bundle copied by `install-nix` for the static `nix` binary's TLS stack.
-const NIX_SSL_CERT_FILE: &str = "/opt/daimyo/nix/etc/ssl/certs/ca-certificates.crt";
-/// Size cap of [`NIX_BIN_VOLUME`]: static `nix` (~40 MiB) + symlinks + CA bundle.
-const NIX_BIN_SIZE: &str = "128Mi";
-/// Writable emptyDir mounted at `/nix` outside `/workspace` so it never enters
-/// the session journal.
-const NIX_STORE_VOLUME: &str = "nix-store";
-/// Mount point of [`NIX_STORE_VOLUME`].
-const NIX_STORE_MOUNT: &str = "/nix";
-/// Volume projecting `nix.conf` from the per-task ConfigMap into `/etc/nix`.
-const NIX_CONFIG_VOLUME: &str = "nix-config";
-/// Directory mounted read-only holding `nix.conf`.
-const NIX_CONFIG_MOUNT: &str = "/etc/nix";
-/// Key of `nix.conf` inside the per-task ConfigMap.
-pub(crate) const NIX_CONFIG_KEY: &str = "nix.conf";
+pub use daimyo_types::nix::INSTALL_NIX_CONTAINER;
+#[cfg(test)]
+pub(crate) use daimyo_types::nix::NIX_CONFIG_KEY;
 /// Baseline `PATH` used when the agent container's `LaunchSpec.env` does not
 /// declare `PATH`, preserving Python venvs (`/opt/venv/bin`), Rust toolchains
 /// (`/opt/cargo/bin`), and standard Debian/Alpine system paths alongside Nix.
@@ -438,45 +414,16 @@ fn config_map(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> ConfigM
         });
         data.insert(KUBECONFIG_KEY.to_owned(), kubeconfig.to_string());
     }
-    if let Some(nix) = &cfg.nix {
-        data.insert(NIX_CONFIG_KEY.to_owned(), render_nix_conf(nix));
+    if let Some(nix_cfg) = &cfg.nix {
+        data.insert(
+            nix::NIX_CONFIG_KEY.to_owned(),
+            nix::render_nix_conf(nix_cfg),
+        );
     }
     ConfigMap {
         metadata: meta.clone(),
         data: Some(data),
         ..ConfigMap::default()
-    }
-}
-
-/// Renders single-user `/etc/nix/nix.conf` for ephemeral Kata pods.
-fn render_nix_conf(nix: &NixConfig) -> String {
-    let mut lines = vec![
-        "experimental-features = nix-command flakes".to_owned(),
-        "sandbox = false".to_owned(),
-        "build-users-group =".to_owned(),
-        "auto-optimise-store = false".to_owned(),
-        "connect-timeout = 5".to_owned(),
-        "fallback = true".to_owned(),
-    ];
-    if !nix.substituters.is_empty() {
-        lines.push(format!("substituters = {}", nix.substituters.join(" ")));
-    }
-    if !nix.trusted_public_keys.is_empty() {
-        lines.push(format!(
-            "trusted-public-keys = {}",
-            nix.trusted_public_keys.join(" ")
-        ));
-    }
-    lines.push(String::new());
-    lines.join("\n")
-}
-
-/// Returns `PATH` with [`NIX_BIN_PATH`] guaranteed present.
-fn path_with_nix(existing: Option<&str>) -> String {
-    match existing.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(path) if path.split(':').any(|segment| segment == NIX_BIN_PATH) => path.to_owned(),
-        Some(path) => format!("{path}:{NIX_BIN_PATH}"),
-        None => format!("{DEFAULT_AGENT_PATH}:{NIX_BIN_PATH}"),
     }
 }
 
@@ -518,8 +465,13 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
             init.push(fetch_inputs(cfg, &sidecar_image, spec));
         }
     }
-    if let Some(nix) = &cfg.nix {
-        init.push(install_nix(cfg, spec, nix));
+    if let Some(nix_cfg) = &cfg.nix {
+        init.push(nix::install_container(
+            nix_cfg,
+            &cfg.image_pull_policy,
+            restricted_security_context(),
+            init_resources(&spec.resources),
+        ));
     }
     init.push(sidecar(cfg, &sidecar_image, spec, &memory));
     let mut volumes = vec![
@@ -546,9 +498,9 @@ fn pod(meta: &ObjectMeta, spec: &LaunchSpec, cfg: &KataConfig) -> Pod {
     {
         volumes.push(spool_volume());
     }
-    if let Some(nix) = &cfg.nix {
-        volumes.push(nix_bin_volume());
-        volumes.push(nix_store_volume(nix));
+    if let Some(nix_cfg) = &cfg.nix {
+        volumes.push(nix::bin_volume());
+        volumes.push(nix::store_volume(nix_cfg));
         volumes.push(nix_config_volume(spec));
     }
     Pod {
@@ -982,35 +934,6 @@ fn fetch_inputs(cfg: &KataConfig, image: &str, spec: &LaunchSpec) -> Container {
     }
 }
 
-/// Init container that copies the static `nix` binary + CA bundle into
-/// `/opt/daimyo/nix` and initializes the writable single-user `/nix` store
-/// under uid/gid 65534 before the agent container starts.
-fn install_nix(cfg: &KataConfig, spec: &LaunchSpec, nix: &NixConfig) -> Container {
-    Container {
-        name: INSTALL_NIX_CONTAINER.to_owned(),
-        image: Some(nix.image.clone()),
-        image_pull_policy: Some(cfg.image_pull_policy.clone()),
-        command: Some(vec![INSTALL_NIX_BIN.to_owned()]),
-        security_context: Some(restricted_security_context()),
-        volume_mounts: Some(vec![
-            VolumeMount {
-                name: NIX_BIN_VOLUME.to_owned(),
-                mount_path: NIX_OPT_MOUNT.to_owned(),
-                read_only: Some(false),
-                ..VolumeMount::default()
-            },
-            VolumeMount {
-                name: NIX_STORE_VOLUME.to_owned(),
-                mount_path: NIX_STORE_MOUNT.to_owned(),
-                read_only: Some(false),
-                ..VolumeMount::default()
-            },
-        ]),
-        resources: Some(init_resources(&spec.resources)),
-        ..Container::default()
-    }
-}
-
 fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Container {
     let kubernetes = has_kubernetes_grant(spec);
     let has_nix = cfg.nix.is_some();
@@ -1022,7 +945,7 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
             if kubernetes && key == env::KUBECONFIG {
                 return false;
             }
-            if has_nix && matches!(key, "NIX_CONF_DIR" | "NIX_REMOTE" | "PATH") {
+            if has_nix && nix::is_managed_env(key) {
                 return false;
             }
             true
@@ -1042,28 +965,7 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
         });
     }
     if has_nix {
-        env.push(EnvVar {
-            name: "NIX_CONF_DIR".to_owned(),
-            value: Some(NIX_CONFIG_MOUNT.to_owned()),
-            value_from: None,
-        });
-        env.push(EnvVar {
-            name: "NIX_REMOTE".to_owned(),
-            value: Some("local".to_owned()),
-            value_from: None,
-        });
-        if !spec.env.contains_key("NIX_SSL_CERT_FILE") {
-            env.push(EnvVar {
-                name: "NIX_SSL_CERT_FILE".to_owned(),
-                value: Some(NIX_SSL_CERT_FILE.to_owned()),
-                value_from: None,
-            });
-        }
-        env.push(EnvVar {
-            name: "PATH".to_owned(),
-            value: Some(path_with_nix(spec.env.get("PATH").map(String::as_str))),
-            value_from: None,
-        });
+        env.extend(nix::runtime_env(&spec.env, Some(DEFAULT_AGENT_PATH)));
     }
     let mut mounts = vec![
         VolumeMount {
@@ -1094,24 +996,7 @@ fn agent(spec: &LaunchSpec, cfg: &KataConfig, memory: &[MemoryVolume]) -> Contai
         });
     }
     if has_nix {
-        mounts.push(VolumeMount {
-            name: NIX_BIN_VOLUME.to_owned(),
-            mount_path: NIX_OPT_MOUNT.to_owned(),
-            read_only: Some(true),
-            ..VolumeMount::default()
-        });
-        mounts.push(VolumeMount {
-            name: NIX_STORE_VOLUME.to_owned(),
-            mount_path: NIX_STORE_MOUNT.to_owned(),
-            read_only: Some(false),
-            ..VolumeMount::default()
-        });
-        mounts.push(VolumeMount {
-            name: NIX_CONFIG_VOLUME.to_owned(),
-            mount_path: NIX_CONFIG_MOUNT.to_owned(),
-            read_only: Some(true),
-            ..VolumeMount::default()
-        });
+        mounts.extend(nix::runtime_mounts());
     }
     for volume in memory {
         mounts.push(VolumeMount {
@@ -1511,46 +1396,16 @@ fn grants_live_volume() -> Volume {
     }
 }
 
-/// EmptyDir holding the static `nix` binary and CA bundle copied by `install-nix`.
-fn nix_bin_volume() -> Volume {
-    Volume {
-        name: NIX_BIN_VOLUME.to_owned(),
-        empty_dir: Some(EmptyDirVolumeSource {
-            size_limit: Some(Quantity(NIX_BIN_SIZE.to_owned())),
-            ..EmptyDirVolumeSource::default()
-        }),
-        ..Volume::default()
-    }
-}
-
-/// Writable emptyDir mounted at `/nix`, outside `/workspace` so the session
-/// journal never captures the Nix store.
-fn nix_store_volume(nix: &NixConfig) -> Volume {
-    let limit = if nix.store_size_limit.trim().is_empty() {
-        DEFAULT_NIX_STORE_SIZE_LIMIT.to_owned()
-    } else {
-        nix.store_size_limit.clone()
-    };
-    Volume {
-        name: NIX_STORE_VOLUME.to_owned(),
-        empty_dir: Some(EmptyDirVolumeSource {
-            size_limit: Some(Quantity(limit)),
-            ..EmptyDirVolumeSource::default()
-        }),
-        ..Volume::default()
-    }
-}
-
 /// Read-only ConfigMap volume projecting `nix.conf` from the per-task ConfigMap
 /// into `/etc/nix`.
 fn nix_config_volume(spec: &LaunchSpec) -> Volume {
     Volume {
-        name: NIX_CONFIG_VOLUME.to_owned(),
+        name: nix::NIX_CONFIG_VOLUME.to_owned(),
         config_map: Some(ConfigMapVolumeSource {
             name: object_name(&spec.target.workload, "-config"),
             items: Some(vec![KeyToPath {
-                key: NIX_CONFIG_KEY.to_owned(),
-                path: NIX_CONFIG_KEY.to_owned(),
+                key: nix::NIX_CONFIG_KEY.to_owned(),
+                path: nix::NIX_CONFIG_KEY.to_owned(),
                 ..KeyToPath::default()
             }]),
             ..ConfigMapVolumeSource::default()

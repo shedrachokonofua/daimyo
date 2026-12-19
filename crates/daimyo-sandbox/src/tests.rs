@@ -31,6 +31,7 @@ fn class() -> SandboxClassSpec {
         default_ttl: daimyo_types::crd::Duration::parse("1h").unwrap(),
         max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
         env: std::collections::BTreeMap::new(),
+        nix: false,
     }
 }
 
@@ -47,6 +48,7 @@ fn task_pod() -> Value {
             ttl_seconds: 3600,
             owner_task: Some(TASK),
             env: &class.env,
+            nix: false,
         },
         &SandboxConfig::default(),
     ))
@@ -66,6 +68,7 @@ fn principal_pod() -> Value {
             ttl_seconds: 1800,
             owner_task: None,
             env: &class.env,
+            nix: false,
         },
         &SandboxConfig {
             runtime_class: "runc".to_owned(),
@@ -73,6 +76,7 @@ fn principal_pod() -> Value {
             image_pull_policy: "Always".to_owned(),
             image_pull_secrets: vec!["gitlab-registry".to_owned()],
             warm_pools: std::collections::BTreeMap::new(),
+            nix: None,
         },
     ))
     .unwrap()
@@ -136,6 +140,7 @@ fn class_env_lands_on_the_sandbox_container_without_secret_refs() {
             ttl_seconds: 3600,
             owner_task: None,
             env: &class.env,
+            nix: false,
         },
         &SandboxConfig::default(),
     ))
@@ -200,6 +205,7 @@ fn a_zero_ttl_still_produces_a_live_pod() {
             ttl_seconds: 0,
             owner_task: None,
             env: &class.env,
+            nix: false,
         },
         &SandboxConfig::default(),
     );
@@ -478,6 +484,7 @@ async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back
         expires_at,
         owner_task: Some(TASK),
         env: &class.env,
+        nix: false,
     };
     let pool = backend
         .match_warm_pool(&fixed_req)
@@ -695,6 +702,7 @@ async fn agent_sandbox_backend_claims_warmpool_pod_and_falls_back_for_custom_ima
         expires_at,
         owner_task: None,
         env: &class.env,
+        nix: false,
     };
     let resolved = backend.launch(&warm_req).await.unwrap();
     assert_eq!(resolved, claimed_pod_name);
@@ -710,4 +718,253 @@ async fn agent_sandbox_backend_claims_warmpool_pod_and_falls_back_for_custom_ima
     };
     let fallback_resolved = backend.launch(&custom_req).await.unwrap();
     assert_eq!(fallback_resolved, fallback_pod);
+}
+
+/// The server's Nix runtime, as `[nix]` configures it.
+fn nix_config() -> daimyo_types::nix::NixConfig {
+    daimyo_types::nix::NixConfig {
+        image: "registry.example/daimyo-nix@sha256:1234567890abcdef".to_owned(),
+        substituters: vec![
+            "http://ncps.nix-cache.svc.cluster.local:8501".to_owned(),
+            "https://cache.nixos.org".to_owned(),
+        ],
+        trusted_public_keys: vec![
+            "nix-cache.home.shdr.ch:AAA=".to_owned(),
+            "cache.nixos.org-1:CCC=".to_owned(),
+        ],
+        store_size_limit: "20Gi".to_owned(),
+    }
+}
+
+/// Renders the pod of a class with `nix` and `env` on a server whose `[nix]`
+/// is `server_nix`.
+fn nix_pod(
+    class_nix: bool,
+    server_nix: Option<daimyo_types::nix::NixConfig>,
+    env: &[(&str, &str)],
+) -> Value {
+    let mut class = class();
+    class.nix = class_nix;
+    class.env = env
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    serde_json::to_value(manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            class: CLASS,
+            image: class.image.as_deref().unwrap(),
+            resources: &class.resources,
+            ttl_seconds: 3600,
+            owner_task: Some(TASK),
+            env: &class.env,
+            nix: class.nix,
+        },
+        &SandboxConfig {
+            nix: server_nix,
+            ..SandboxConfig::default()
+        },
+    ))
+    .unwrap()
+}
+
+fn env_of(container: &Value) -> std::collections::BTreeMap<String, String> {
+    container["env"]
+        .as_array()
+        .map(|vars| {
+            vars.iter()
+                .map(|var| {
+                    (
+                        var["name"].as_str().unwrap().to_owned(),
+                        var["value"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn has_mount(container: &Value, name: &str, path: &str, read_only: bool) -> bool {
+    container["volumeMounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|mount| {
+            mount["name"] == name
+                && mount["mountPath"] == path
+                && mount["readOnly"].as_bool().unwrap_or(false) == read_only
+        })
+}
+
+#[test]
+fn an_opted_in_class_gets_the_nix_init_container_store_conf_and_env() {
+    let pod = nix_pod(true, Some(nix_config()), &[]);
+    let spec = &pod["spec"];
+
+    // install-nix runs as the sandbox uid, so the /nix it initializes is the sandbox's.
+    let init = spec["initContainers"].as_array().expect("init containers");
+    assert_eq!(init.len(), 1);
+    let install = &init[0];
+    assert_eq!(install["name"], "install-nix");
+    assert_eq!(install["image"], nix_config().image);
+    let script = install["command"][2].as_str().unwrap();
+    assert_eq!(install["command"][0], "/bin/sh");
+    assert!(script.starts_with("/install-nix && "), "{script}");
+    assert!(script.ends_with("> /etc/nix/nix.conf"), "{script}");
+    let conf = env_of(install)["DAIMYO_NIX_CONF"].clone();
+    assert!(conf.contains("experimental-features = nix-command flakes"));
+    assert!(conf.contains("sandbox = false"));
+    assert!(conf.contains("build-users-group =\n"));
+    assert!(conf.contains(
+        "substituters = http://ncps.nix-cache.svc.cluster.local:8501 https://cache.nixos.org"
+    ));
+    assert!(
+        conf.contains("trusted-public-keys = nix-cache.home.shdr.ch:AAA= cache.nixos.org-1:CCC=")
+    );
+    assert_eq!(install["securityContext"]["runAsUser"], 10001);
+    assert_eq!(install["securityContext"]["runAsNonRoot"], true);
+    assert_eq!(
+        install["securityContext"]["allowPrivilegeEscalation"],
+        false
+    );
+    assert!(has_mount(install, "nix-bin", "/opt/daimyo/nix", false));
+    assert!(has_mount(install, "nix-store", "/nix", false));
+    assert!(has_mount(install, "nix-config", "/etc/nix", false));
+    assert_eq!(install["resources"], spec["containers"][0]["resources"]);
+
+    // Volumes: /workspace plus the three Nix emptyDirs; /nix is never under /workspace.
+    let volumes = spec["volumes"].as_array().unwrap();
+    let names: Vec<&str> = volumes
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["workspace", "nix-bin", "nix-store", "nix-config"]);
+    assert_eq!(volumes[1]["emptyDir"]["sizeLimit"], "128Mi");
+    assert_eq!(volumes[2]["emptyDir"]["sizeLimit"], "20Gi");
+    assert!(volumes[3]["emptyDir"].is_object());
+    assert!(!pod.to_string().contains("configMap"));
+    assert_eq!(spec["securityContext"]["fsGroup"], 10001);
+
+    // The sandbox container: binary RO, store RW, conf RO, and the Nix env.
+    let container = &spec["containers"][0];
+    assert!(has_mount(container, "workspace", "/workspace", false));
+    assert!(has_mount(container, "nix-bin", "/opt/daimyo/nix", true));
+    assert!(has_mount(container, "nix-store", "/nix", false));
+    assert!(has_mount(container, "nix-config", "/etc/nix", true));
+    let env = env_of(container);
+    assert_eq!(env["NIX_CONF_DIR"], "/etc/nix");
+    assert_eq!(env["NIX_REMOTE"], "local");
+    assert_eq!(
+        env["NIX_SSL_CERT_FILE"],
+        "/opt/daimyo/nix/etc/ssl/certs/ca-certificates.crt"
+    );
+    // The image's own PATH survives: execs append the Nix directory to it.
+    assert!(!env.contains_key("PATH"));
+    assert_eq!(env[manifest::NIX_BIN_ENV], "/opt/daimyo/nix/bin");
+    assert!(!pod.to_string().contains("valueFrom"));
+}
+
+#[test]
+fn a_class_path_gets_the_nix_directory_and_its_own_cert_bundle_is_kept() {
+    let pod = nix_pod(
+        true,
+        Some(nix_config()),
+        &[
+            ("PATH", "/usr/local/cargo/bin:/usr/bin:/bin"),
+            ("NIX_SSL_CERT_FILE", "/etc/ssl/certs/ca.pem"),
+            ("NIX_CONF_DIR", "/elsewhere"),
+            ("HTTPS_PROXY", "http://egress.internal:3128"),
+        ],
+    );
+    let container = &pod["spec"]["containers"][0];
+    let env = env_of(container);
+    assert_eq!(
+        env["PATH"],
+        "/usr/local/cargo/bin:/usr/bin:/bin:/opt/daimyo/nix/bin"
+    );
+    assert_eq!(env["NIX_SSL_CERT_FILE"], "/etc/ssl/certs/ca.pem");
+    assert_eq!(env["NIX_CONF_DIR"], "/etc/nix");
+    assert_eq!(env["HTTPS_PROXY"], "http://egress.internal:3128");
+    assert!(!env.contains_key(manifest::NIX_BIN_ENV));
+    // Each name appears once.
+    let names: Vec<&str> = container["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|var| var["name"].as_str().unwrap())
+        .collect();
+    let unique: std::collections::BTreeSet<&str> = names.iter().copied().collect();
+    assert_eq!(names.len(), unique.len(), "{names:?}");
+}
+
+#[test]
+fn without_server_nix_or_the_class_opt_in_the_pod_is_unchanged() {
+    let plain = nix_pod(false, None, &[]);
+    assert_eq!(plain, task_pod(), "nix off renders the ordinary pod");
+    assert_eq!(
+        nix_pod(false, Some(nix_config()), &[]),
+        plain,
+        "class not opted in"
+    );
+    assert_eq!(nix_pod(true, None, &[]), plain, "server has no [nix] image");
+    let text = plain.to_string();
+    for forbidden in [
+        "install-nix",
+        "nix-bin",
+        "nix-store",
+        "nix-config",
+        "NIX_",
+        "/nix",
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden} in {text}");
+    }
+    assert!(plain["spec"].get("initContainers").is_none());
+}
+
+#[tokio::test]
+async fn a_nix_class_bypasses_warm_pools_only_while_nix_is_configured() {
+    use crate::backend::{AgentSandboxBackend, SandboxLaunchRequest, WarmPoolSpec};
+    let warm_pools = std::collections::BTreeMap::from([(
+        "*/dev".to_owned(),
+        WarmPoolSpec {
+            template: "dev-sandbox".to_owned(),
+            warmpool: None,
+        },
+    )]);
+    let kube =
+        kube::Client::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap())).unwrap();
+    let backend = |nix: Option<daimyo_types::nix::NixConfig>| {
+        AgentSandboxBackend::new(
+            kube.clone(),
+            SandboxConfig {
+                warm_pools: warm_pools.clone(),
+                nix,
+                ..SandboxConfig::default()
+            },
+        )
+    };
+    let class = class();
+    let org = OrgName::new("personal").unwrap();
+    let req = SandboxLaunchRequest {
+        org: &org,
+        id: SANDBOX,
+        class: "dev",
+        image: IMAGE,
+        custom_image: false,
+        resources: &class.resources,
+        ttl_seconds: 3600,
+        expires_at: "2026-12-08T18:00:00Z".parse().unwrap(),
+        owner_task: None,
+        env: &class.env,
+        nix: true,
+    };
+    assert!(backend(Some(nix_config())).match_warm_pool(&req).is_none());
+    assert!(backend(None).match_warm_pool(&req).is_some());
+    let plain = SandboxLaunchRequest { nix: false, ..req };
+    assert!(
+        backend(Some(nix_config()))
+            .match_warm_pool(&plain)
+            .is_some()
+    );
 }

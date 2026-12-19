@@ -942,6 +942,8 @@ async fn sandbox_service(config: &Config, store: &Store) -> Arc<daimyo_sandbox::
                 )
             })
             .collect(),
+        // Only classes with `nix: true` use it.
+        nix: config.nix.to_launcher_config(),
     };
     Arc::new(daimyo_sandbox::SandboxService::with_policies(
         kube,

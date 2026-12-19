@@ -11,6 +11,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
 use daimyo_types::crd::Resources;
 use daimyo_types::ids::OrgName;
+use daimyo_types::nix::{self, NixConfig};
 
 use crate::service::SandboxConfig;
 
@@ -64,12 +65,31 @@ pub struct PodRequest<'a> {
     pub owner_task: Option<&'a str>,
     /// Optional non-secret static environment variables from `SandboxClassSpec.env`.
     pub env: &'a BTreeMap<String, String>,
+    /// `SandboxClassSpec.nix`: the class opted in to the server's Nix runtime.
+    pub nix: bool,
 }
+
+/// Environment variable naming the Nix binary directory on a Nix sandbox
+/// whose class leaves `PATH` to the image: every exec appends it to the
+/// image's own `PATH` (see `exec::build_command`), which a container-level
+/// `PATH` would otherwise replace.
+pub const NIX_BIN_ENV: &str = "DAIMYO_NIX_BIN";
+
+/// Env var the `install-nix` init container of a sandbox reads `nix.conf` from.
+const NIX_CONF_ENV: &str = "DAIMYO_NIX_CONF";
+/// Size cap of the emptyDir holding a sandbox's `nix.conf`.
+const NIX_CONFIG_SIZE: &str = "1Mi";
 
 /// Builds the sandbox pod (§10.1): the class image, `sleep infinity`, no
 /// service-account token, no credentials, `runtimeClassName` from config and
 /// `activeDeadlineSeconds` equal to the TTL.
+///
+/// A class with `nix: true` on a server with `[nix]` configured also gets the
+/// launcher's static Nix runtime (`daimyo_types::nix`): an `install-nix` init
+/// container, a writable `/nix` store outside `/workspace` owned by the
+/// sandbox uid, `/etc/nix/nix.conf` and the Nix environment.
 pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
+    let nix_cfg = cfg.nix.as_ref().filter(|_| req.nix);
     let pull_secrets = if cfg.image_pull_secrets.is_empty() {
         None
     } else {
@@ -98,8 +118,9 @@ pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
             service_account_name: Some("".to_owned()),
             image_pull_secrets: pull_secrets,
             security_context: Some(pod_security_context()),
-            containers: vec![container(req, cfg)],
-            volumes: Some(vec![workspace_volume(req.resources)]),
+            init_containers: nix_cfg.map(|nix_cfg| vec![install_nix(req, cfg, nix_cfg)]),
+            containers: vec![container(req, cfg, nix_cfg.is_some())],
+            volumes: Some(volumes(req.resources, nix_cfg)),
             ..PodSpec::default()
         }),
         ..Pod::default()
@@ -142,39 +163,116 @@ fn pod_security_context() -> PodSecurityContext {
     }
 }
 
-fn container(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Container {
-    let env = (!req.env.is_empty()).then(|| {
-        req.env
-            .iter()
-            .map(|(name, value)| EnvVar {
-                name: name.clone(),
-                value: Some(value.clone()),
+fn container(req: &PodRequest<'_>, cfg: &SandboxConfig, has_nix: bool) -> Container {
+    let mut env: Vec<EnvVar> = req
+        .env
+        .iter()
+        .filter(|(name, _)| !(has_nix && nix::is_managed_env(name)))
+        .map(|(name, value)| EnvVar {
+            name: name.clone(),
+            value: Some(value.clone()),
+            ..EnvVar::default()
+        })
+        .collect();
+    let mut mounts = vec![VolumeMount {
+        name: WORKSPACE_VOLUME.to_owned(),
+        mount_path: WORKSPACE_MOUNT.to_owned(),
+        ..VolumeMount::default()
+    }];
+    if has_nix {
+        // No default `PATH`: unlike an agent image, a sandbox image's own
+        // `PATH` is unknown here and must survive, so execs append the Nix
+        // directory to it instead (`NIX_BIN_ENV`).
+        let nix_env = nix::runtime_env(req.env, None);
+        if !nix_env.iter().any(|var| var.name == "PATH") {
+            env.push(EnvVar {
+                name: NIX_BIN_ENV.to_owned(),
+                value: Some(nix::NIX_BIN_PATH.to_owned()),
                 ..EnvVar::default()
-            })
-            .collect()
-    });
+            });
+        }
+        env.extend(nix_env);
+        mounts.extend(nix::runtime_mounts());
+    }
     Container {
         name: CONTAINER.to_owned(),
         image: Some(req.image.to_owned()),
         image_pull_policy: Some(cfg.image_pull_policy.clone()),
         command: Some(vec!["sleep".to_owned(), "infinity".to_owned()]),
-        env,
+        env: (!env.is_empty()).then_some(env),
         security_context: Some(restricted_security_context()),
-        volume_mounts: Some(vec![VolumeMount {
-            name: WORKSPACE_VOLUME.to_owned(),
-            mount_path: WORKSPACE_MOUNT.to_owned(),
-            ..VolumeMount::default()
-        }]),
-        resources: Some(ResourceRequirements {
-            requests: Some(quantities(
-                req.resources.cpu_request(),
-                req.resources.memory_request(),
-            )),
-            limits: Some(quantities(&req.resources.cpu, &req.resources.memory)),
-            ..ResourceRequirements::default()
-        }),
+        volume_mounts: Some(mounts),
+        resources: Some(resources(req.resources)),
         ..Container::default()
     }
+}
+
+/// The shared `install-nix` init container, run as the sandbox uid so the
+/// `/nix` store it initializes is writable by the sandbox, extended to write
+/// `nix.conf` into the `nix-config` emptyDir: a sandbox has no per-pod
+/// ConfigMap to project it from, as a task pod does.
+fn install_nix(req: &PodRequest<'_>, cfg: &SandboxConfig, nix_cfg: &NixConfig) -> Container {
+    let mut install = nix::install_container(
+        nix_cfg,
+        &cfg.image_pull_policy,
+        restricted_security_context(),
+        // An init container's resources count as max(init, app), not on top:
+        // the class's own resources cost no extra quota.
+        resources(req.resources),
+    );
+    install.command = Some(vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "{} && printf '%s' \"${NIX_CONF_ENV}\" > {}/{}",
+            nix::INSTALL_NIX_BIN,
+            nix::NIX_CONFIG_MOUNT,
+            nix::NIX_CONFIG_KEY,
+        ),
+    ]);
+    install.env = Some(vec![EnvVar {
+        name: NIX_CONF_ENV.to_owned(),
+        value: Some(nix::render_nix_conf(nix_cfg)),
+        ..EnvVar::default()
+    }]);
+    install
+        .volume_mounts
+        .get_or_insert_with(Vec::new)
+        .push(VolumeMount {
+            name: nix::NIX_CONFIG_VOLUME.to_owned(),
+            mount_path: nix::NIX_CONFIG_MOUNT.to_owned(),
+            read_only: Some(false),
+            ..VolumeMount::default()
+        });
+    install
+}
+
+fn resources(resources: &Resources) -> ResourceRequirements {
+    ResourceRequirements {
+        requests: Some(quantities(
+            resources.cpu_request(),
+            resources.memory_request(),
+        )),
+        limits: Some(quantities(&resources.cpu, &resources.memory)),
+        ..ResourceRequirements::default()
+    }
+}
+
+fn volumes(resources: &Resources, nix_cfg: Option<&NixConfig>) -> Vec<Volume> {
+    let mut volumes = vec![workspace_volume(resources)];
+    if let Some(nix_cfg) = nix_cfg {
+        volumes.push(nix::bin_volume());
+        volumes.push(nix::store_volume(nix_cfg));
+        volumes.push(Volume {
+            name: nix::NIX_CONFIG_VOLUME.to_owned(),
+            empty_dir: Some(EmptyDirVolumeSource {
+                size_limit: Some(Quantity(NIX_CONFIG_SIZE.to_owned())),
+                ..EmptyDirVolumeSource::default()
+            }),
+            ..Volume::default()
+        });
+    }
+    volumes
 }
 
 /// The restricted profile: non-root, no privilege escalation, no capabilities.
