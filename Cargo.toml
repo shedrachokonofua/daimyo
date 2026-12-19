@@ -47,6 +47,7 @@ daimyo-archive = { path = "crates/daimyo-archive", version = "0.1.0" }
 daimyo-conformance = { path = "crates/daimyo-conformance", version = "0.1.0" }
 daimyo-telemetry = { path = "crates/daimyo-telemetry", version = "0.1.0" }
 daimyo-workload = { path = "crates/daimyo-workload", version = "0.1.0" }
+daimyo-vfs = { path = "crates/daimyo-vfs", version = "0.1.0" }
 daimyo-sidecar = { path = "bins/daimyo-sidecar", version = "0.1.0" }
 daimyo-exec = { path = "bins/daimyo-exec", version = "0.1.0" }
 

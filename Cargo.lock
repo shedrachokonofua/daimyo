@@ -2052,6 +2052,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "daimyo-vfs"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "daimyo-archive",
+ "daimyo-kernel",
+ "daimyo-store",
+ "futures",
+ "hex",
+ "object_store",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
 name = "daimyo-workflow"
 version = "0.1.0"
 dependencies = [
