@@ -463,6 +463,9 @@ config:
     # -- Seconds, from the same start, a launch waits while the pod's image is
     # still pulling (cold multi-hundred-MB images); empty uses 600.
     imagePullTimeoutSecs: ""
+    # -- Image holding the static `/daimyo-exec` that swarm hands pods install
+    # (roadmap #17); empty uses the launcher's sidecar image, which carries it.
+    execImage: ""
     # -- Operator warm-pool mappings (`"<org>/<class>"` or `"*/<class>"`) backed
     # by `agent-sandbox` `SandboxTemplate` / `SandboxWarmPool` resources in `<org>-tasks`.
     # Example:

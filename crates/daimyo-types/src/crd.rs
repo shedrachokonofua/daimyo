@@ -2452,6 +2452,15 @@ pub struct SwarmSharedSpec {
     /// How long the pod stays up with no member bound to it (default 15m).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_ttl: Option<Duration>,
+    /// What the image offers, in a line, as the agents' shell tool
+    /// describes it (for example `Debian trixie, rust 1.99, node 22`).
+    /// Declared by whoever builds the image; nothing is inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Commands the image is known to provide (`cargo`, `rg`, `jq`), shown
+    /// with the description.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
 }
 
 /// One shared cache volume of a swarm-shared class.

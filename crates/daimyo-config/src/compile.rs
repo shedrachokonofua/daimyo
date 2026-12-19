@@ -2710,6 +2710,7 @@ mod tests {
         shared.swarm = Some(SwarmSharedSpec {
             caches: vec![cache("cargo", "/cache/cargo", "20Gi")],
             idle_ttl: Some(Duration::parse("30m").unwrap()),
+            ..Default::default()
         });
         assert_eq!(class_reason(&shared), None);
 
@@ -2732,6 +2733,7 @@ mod tests {
             class.swarm = Some(SwarmSharedSpec {
                 caches: vec![bad.clone()],
                 idle_ttl: None,
+                ..Default::default()
             });
             assert_eq!(
                 class_reason(&class).as_deref(),
@@ -2743,6 +2745,7 @@ mod tests {
         repeated.swarm = Some(SwarmSharedSpec {
             caches: vec![cache("a", "/a", "1Gi"), cache("a", "/b", "1Gi")],
             idle_ttl: None,
+            ..Default::default()
         });
         assert_eq!(
             class_reason(&repeated).as_deref(),

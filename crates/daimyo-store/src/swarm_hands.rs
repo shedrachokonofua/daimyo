@@ -444,8 +444,9 @@ pub async fn retry_release(
     .transpose()
 }
 
-/// Hands pods to take down: their swarm is no longer open, or no slot has
-/// been held for the pod's idle time. `(swarm, org, sandbox)`, across orgs.
+/// Hands pods to take down: their swarm is no longer open or has dropped
+/// its hands, the pod failed or is gone, the hands now name another class,
+/// or no slot has been held for the pod's idle time. `(swarm, org, sandbox)`, across orgs.
 pub async fn to_retire(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
@@ -454,7 +455,10 @@ pub async fn to_retire(
     Ok(sqlx::query_as(
         "SELECT w.id, w.org_id, w.hands_sandbox FROM swarms w \
          WHERE w.hands_sandbox IS NOT NULL AND ( \
-             w.state <> 'open' OR w.hands IS NULL OR ( \
+             w.state <> 'open' OR w.hands IS NULL \
+             OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = w.hands_sandbox \
+                        AND (s.state IN ('failed', 'deleted') OR s.class <> w.hands->>'class')) \
+             OR ( \
                NOT EXISTS (SELECT 1 FROM swarm_hands h \
                            WHERE h.sandbox_id = w.hands_sandbox AND h.state <> 'free') \
                AND coalesce((SELECT max(h.updated_at) FROM swarm_hands h \

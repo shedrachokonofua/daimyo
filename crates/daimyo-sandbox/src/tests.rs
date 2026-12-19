@@ -1374,6 +1374,7 @@ fn swarm_class() -> SandboxClassSpec {
                 size: "20Gi".to_owned(),
             }],
             idle_ttl: None,
+            ..Default::default()
         }),
         ..class()
     }

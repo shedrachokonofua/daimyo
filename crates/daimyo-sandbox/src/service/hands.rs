@@ -1,0 +1,1045 @@
+//! Swarm hands (roadmap #17): one pod of a swarm-shared SandboxClass per
+//! swarm, one container per member that may hold hands at once.
+//!
+//! A member session of a role the swarm's `hands` names binds a free
+//! container on its first call and keeps it until it closes; the sweeper
+//! then kills everything in the container, wipes its work volume and frees
+//! the slot. Every call runs through `daimyo-exec` in the container, which
+//! confines the command to the member's work directory (Landlock) before it
+//! runs. The pod comes up on the first bind and goes when the swarm closes
+//! or no slot has been held for the class's idle TTL.
+
+use std::time::Duration;
+
+use bytes::Bytes;
+use chrono::{TimeDelta, Utc};
+use futures::StreamExt;
+use serde_json::{Value, json};
+
+use daimyo_authz::{Action, Resource};
+use daimyo_exec::proto::{Describe, Reply, Request};
+use daimyo_exec::{
+    EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, HOME_DIR, SIGNAL_MARKER, TIMEOUT_MARKER, VOLUME_DIR,
+    WORK_DIR,
+};
+use daimyo_store::sandboxes::{self, OwnerKind, SandboxRow, SandboxState};
+use daimyo_store::swarm_hands::{self, Bind, HandsHead, Slot, SlotState};
+use daimyo_types::crd::SandboxClassSpec;
+use daimyo_types::ids::OrgName;
+use daimyo_types::principal::Principal;
+use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::session::SessionState;
+use daimyo_types::swarm::SwarmHands;
+use daimyo_types::workload::Workload;
+
+use super::{ExecEnvContext, ExecEvent, ExecRequest, SandboxService, resolve_image};
+use crate::backend::SandboxLaunchRequest;
+use crate::error::{Result, SandboxError};
+use crate::exec::{BoxStream, Target};
+use crate::manifest::{self, EXEC_BIN, HandsLayout};
+
+/// The most containers one hands pod holds.
+pub const MAX_HANDS_CONTAINERS: u32 = 32;
+/// How long a slot may sit `releasing` before the sweeper resets it again.
+const RELEASE_STUCK: TimeDelta = TimeDelta::minutes(2);
+/// How often a caller waiting for the pod looks again.
+const POD_POLL: Duration = Duration::from_millis(500);
+/// How long a file operation may run.
+const OP_TIMEOUT: Duration = Duration::from_secs(120);
+/// The most bytes a file operation's reply may hold.
+const OP_REPLY_CAP: usize = 192 * 1024 * 1024;
+/// How much longer than its own timeout a shell command is given before the
+/// exec is cut from outside: `daimyo-exec` reports its own timeout first.
+const SHELL_GRACE: Duration = Duration::from_secs(15);
+/// The longest a shell command may run.
+const SHELL_MAX: Duration = Duration::from_secs(4 * 3600);
+/// Slots and pods the sweeper handles per pass.
+const SWEEP_BATCH: i64 = 64;
+
+/// A member session entitled to hands, as [`SandboxService::member`] found it.
+struct Member {
+    org: OrgName,
+    swarm: String,
+    session: String,
+    alias: String,
+    hands: SwarmHands,
+    class: SandboxClassSpec,
+}
+
+fn refused(kind: ProblemKind, detail: impl Into<String>) -> SandboxError {
+    SandboxError::Refused(Box::new(Problem::new(kind).with_detail(detail.into())))
+}
+
+fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) -> SandboxError {
+    SandboxError::Refused(Box::new(
+        Problem::new(kind)
+            .with_detail(detail.into())
+            .with_extra("retry_after", json!(after)),
+    ))
+}
+
+/// How many containers the pod gets: the sum, over the hands roles, of each
+/// role pool's `max` (its `min` when unbounded, at least 1); a role with no
+/// pool is one standalone member.
+pub fn container_count(hands: &SwarmHands, pools: &[&Value]) -> u32 {
+    hands
+        .roles
+        .iter()
+        .map(|role| {
+            pools
+                .iter()
+                .find_map(|pool| pool.get(role))
+                .map_or(1, |spec| {
+                    let max = spec.get("max").and_then(Value::as_u64);
+                    let min = spec.get("min").and_then(Value::as_u64).unwrap_or(0);
+                    u32::try_from(max.unwrap_or(min).max(1)).unwrap_or(u32::MAX)
+                })
+        })
+        .fold(0u32, u32::saturating_add)
+}
+
+/// The directories a member's commands may write besides its work
+/// directory: its home, the temporary directories, `/dev` (for
+/// `/dev/null` and terminals), the shared caches and the Nix store.
+fn writable(class: &SandboxClassSpec, nix: bool) -> Vec<String> {
+    let mut out = vec![
+        HOME_DIR.to_owned(),
+        "/tmp".to_owned(),
+        "/var/tmp".to_owned(),
+        "/dev".to_owned(),
+    ];
+    if let Some(shared) = &class.swarm {
+        out.extend(shared.caches.iter().map(|cache| cache.path.clone()));
+    }
+    if nix {
+        out.push(daimyo_types::nix::NIX_STORE_MOUNT.to_owned());
+    }
+    out
+}
+
+fn policy_args(class: &SandboxClassSpec, nix: bool, read_only: bool) -> Vec<String> {
+    let mut args = vec!["--work".to_owned(), WORK_DIR.to_owned()];
+    for dir in writable(class, nix) {
+        args.push("--rw".to_owned());
+        args.push(dir);
+    }
+    if read_only {
+        args.push("--read-only".to_owned());
+    }
+    args
+}
+
+/// The `daimyo-exec shell` argv of one command.
+pub fn shell_argv(
+    class: &SandboxClassSpec,
+    nix: bool,
+    cwd: &str,
+    read_only: bool,
+    timeout: Duration,
+    script: &str,
+) -> Vec<String> {
+    let mut argv = vec![EXEC_BIN.to_owned(), "shell".to_owned()];
+    argv.extend(policy_args(class, nix, read_only));
+    argv.extend(["--home".to_owned(), HOME_DIR.to_owned()]);
+    if !cwd.is_empty() {
+        argv.extend(["--cwd".to_owned(), cwd.to_owned()]);
+    }
+    if nix {
+        argv.push("--nix-develop".to_owned());
+    }
+    argv.extend([
+        "--timeout-ms".to_owned(),
+        timeout.as_millis().to_string(),
+        "--".to_owned(),
+        script.to_owned(),
+    ]);
+    argv
+}
+
+/// The `daimyo-exec op` argv of one file operation.
+pub fn op_argv(class: &SandboxClassSpec, nix: bool, read_only: bool) -> Vec<String> {
+    let mut argv = vec![EXEC_BIN.to_owned(), "op".to_owned()];
+    argv.extend(policy_args(class, nix, read_only));
+    argv
+}
+
+/// The argv that ends a member's tenancy of a container: kill every
+/// process but init, then empty its volume and temporary directories.
+pub fn reset_argv() -> Vec<String> {
+    let mut argv = vec![EXEC_BIN.to_owned(), "reset".to_owned()];
+    for dir in [VOLUME_DIR, "/tmp", "/var/tmp"] {
+        argv.extend(["--clean".to_owned(), dir.to_owned()]);
+    }
+    argv
+}
+
+/// What the shell tool says about the environment: declared by the class,
+/// never inferred from the image.
+pub fn describe(hands: &SwarmHands, class: &SandboxClassSpec, nix: bool) -> Describe {
+    let shared = class.swarm.clone().unwrap_or_default();
+    let mut text = format!(
+        "A Linux container of this swarm's shared pod (sandbox class {}), yours alone while you \
+         are a member. The working directory is {WORK_DIR} and HOME is {HOME_DIR}; both are \
+         wiped when you leave the swarm.",
+        hands.class
+    );
+    if let Some(description) = shared.description.as_deref().filter(|d| !d.is_empty()) {
+        text.push_str(" Image: ");
+        text.push_str(description.trim_end_matches('.'));
+        text.push('.');
+    }
+    if !shared.caches.is_empty() {
+        let paths: Vec<&str> = shared.caches.iter().map(|c| c.path.as_str()).collect();
+        text.push_str(&format!(
+            " Shared caches other members also use: {}.",
+            paths.join(", ")
+        ));
+    }
+    if nix {
+        text.push_str(
+            " Nix is available; a command whose working directory (or a parent within the \
+             workspace) has a flake.nix runs inside `nix develop`.",
+        );
+    }
+    Describe {
+        enabled: true,
+        description: text,
+        commands: shared.commands,
+    }
+}
+
+/// What came out of one exec.
+#[derive(Debug, Default)]
+struct Collected {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    truncated: bool,
+    exit_code: Option<i32>,
+    timed_out: bool,
+}
+
+fn push_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, truncated: &mut bool) {
+    let room = cap.saturating_sub(buf.len());
+    if chunk.len() > room {
+        *truncated = true;
+    }
+    buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+}
+
+fn chunk(data: String, encoding: Option<String>) -> Vec<u8> {
+    use base64::Engine;
+    match encoding.as_deref() {
+        Some("base64") => base64::engine::general_purpose::STANDARD
+            .decode(data.as_bytes())
+            .unwrap_or_default(),
+        _ => data.into_bytes(),
+    }
+}
+
+/// Strips `marker` (and the line break before it) from the end of `stderr`.
+fn strip_marker(stderr: &mut Vec<u8>, marker: &str) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    let Some(at) = text.rfind(marker) else {
+        return false;
+    };
+    if !text[at..]
+        .lines()
+        .next()
+        .is_some_and(|l| l.starts_with(marker))
+    {
+        return false;
+    }
+    let cut = text[..at].trim_end_matches('\n').len();
+    stderr.truncate(cut);
+    true
+}
+
+/// The reply of a shell command from its exec.
+fn shell_reply(mut out: Collected) -> Result<Reply> {
+    let exit_code = match out.exit_code {
+        Some(EXIT_TIMED_OUT) if strip_marker(&mut out.stderr, TIMEOUT_MARKER) => {
+            out.timed_out = true;
+            None
+        }
+        Some(EXIT_SIGNALED) if strip_marker(&mut out.stderr, SIGNAL_MARKER) => None,
+        Some(EXIT_SETUP) if out.stderr.starts_with(b"daimyo-exec: ") => {
+            return Err(SandboxError::Exec(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ));
+        }
+        code => code,
+    };
+    Ok(Reply::Exec {
+        exit_code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        truncated: out.truncated,
+        timed_out: out.timed_out,
+    })
+}
+
+impl SandboxService {
+    /// What the shell and file tools of `principal` run against, or
+    /// `enabled: false` when it gets no hands (not a swarm member session,
+    /// or its role has none).
+    pub async fn hands_describe(
+        &self,
+        principal: &Principal,
+    ) -> std::result::Result<Describe, Problem> {
+        match self.member(principal).await {
+            Ok(Some(member)) => Ok(describe(
+                &member.hands,
+                &member.class,
+                self.hands_nix(&member.class),
+            )),
+            Ok(None) => Ok(Describe {
+                enabled: false,
+                description: String::new(),
+                commands: Vec::new(),
+            }),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Runs one call of `principal`'s shell or file tools in its container,
+    /// binding one (and starting the pod) on first use.
+    pub async fn hands_call(
+        &self,
+        principal: &Principal,
+        req: Request,
+    ) -> std::result::Result<Reply, Problem> {
+        self.hands_call_inner(principal, req)
+            .await
+            .map_err(Into::into)
+    }
+
+    fn hands_nix(&self, class: &SandboxClassSpec) -> bool {
+        class.nix && self.nix
+    }
+
+    /// The member `principal` is, when it gets hands.
+    async fn member(&self, principal: &Principal) -> Result<Option<Member>> {
+        let Principal::Workload {
+            workload: Workload::Session(session),
+            swarm: Some(identity),
+            ..
+        } = principal
+        else {
+            return Ok(None);
+        };
+        let org = principal.org().clone();
+        let mut tx = self.store.org_tx(&org).await?;
+        let Some(row) = daimyo_store::sessions::get(&mut tx, session).await? else {
+            return Ok(None);
+        };
+        let swarm = identity.id.to_string();
+        if row.state == SessionState::Closed
+            || row.swarm_id.as_deref() != Some(swarm.as_str())
+            || row.swarm_alias.as_deref() != Some(identity.alias.as_str())
+        {
+            return Ok(None);
+        }
+        let Some(head) = swarm_hands::get(&mut tx, &swarm).await? else {
+            return Ok(None);
+        };
+        let Some(hands) = head
+            .hands
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<SwarmHands>(v.clone()).ok())
+        else {
+            return Ok(None);
+        };
+        if head.swarm_state != "open" || !hands.covers(&identity.alias) {
+            return Ok(None);
+        }
+        let class = self.class_of(&mut tx, &org, &hands.class).await?;
+        if class.swarm.is_none() {
+            return Err(SandboxError::Invalid {
+                detail: format!("sandbox class {} is not swarm-shared", hands.class),
+            });
+        }
+        Ok(Some(Member {
+            org,
+            swarm,
+            session: session.to_string(),
+            alias: identity.alias.clone(),
+            hands,
+            class,
+        }))
+    }
+
+    async fn hands_call_inner(&self, principal: &Principal, req: Request) -> Result<Reply> {
+        let member = self.member(principal).await?.ok_or_else(|| {
+            refused(
+                ProblemKind::PolicyDenied,
+                "hands are for member sessions of a swarm role that its hands name",
+            )
+        })?;
+        let pod = self.hands_pod(&member).await?;
+        let slot = self.bind(&member, &pod).await?;
+        let nix = self.hands_nix(&member.class);
+        match req {
+            Request::Exec {
+                command,
+                cwd,
+                env,
+                stdin,
+                timeout_ms,
+                max_output_bytes,
+                read_only,
+            } => {
+                let timeout = Duration::from_millis(timeout_ms).min(SHELL_MAX);
+                let remaining = (pod.expires_at - Utc::now()).to_std().unwrap_or_default();
+                if remaining.is_zero() {
+                    return Err(retry(
+                        ProblemKind::Conflict,
+                        "the swarm's hands pod is expiring; retry",
+                        5,
+                    ));
+                }
+                let timeout = timeout.min(remaining);
+                let argv = shell_argv(&member.class, nix, &cwd, read_only, timeout, &command);
+                let out = self
+                    .run_in(
+                        principal,
+                        &pod,
+                        &slot,
+                        argv,
+                        env,
+                        stdin,
+                        timeout + SHELL_GRACE,
+                        usize::try_from(max_output_bytes).unwrap_or(usize::MAX),
+                        true,
+                    )
+                    .await?;
+                shell_reply(out)
+            }
+            op => {
+                let read_only = false;
+                let input = serde_json::to_vec(&op).map_err(|err| SandboxError::Invalid {
+                    detail: err.to_string(),
+                })?;
+                let out = self
+                    .run_in(
+                        principal,
+                        &pod,
+                        &slot,
+                        op_argv(&member.class, nix, read_only),
+                        Vec::new(),
+                        input,
+                        OP_TIMEOUT,
+                        OP_REPLY_CAP,
+                        false,
+                    )
+                    .await?;
+                if out.truncated {
+                    return Err(SandboxError::Exec(
+                        "the file operation's reply is too large".into(),
+                    ));
+                }
+                serde_json::from_slice(&out.stdout).map_err(|err| {
+                    SandboxError::Exec(format!(
+                        "daimyo-exec op answered {err}: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ))
+                })
+            }
+        }
+    }
+
+    /// The swarm's ready hands pod, creating it (and waiting for it) when
+    /// it has none, or only a failed or deleted one.
+    async fn hands_pod(&self, member: &Member) -> Result<SandboxRow> {
+        let deadline = tokio::time::Instant::now() + self.launch_timeout + Duration::from_secs(30);
+        loop {
+            let mut tx = self.store.org_tx(&member.org).await?;
+            let head = swarm_hands::lock(&mut tx, &member.swarm)
+                .await?
+                .ok_or_else(|| SandboxError::NotFound {
+                    id: member.swarm.clone(),
+                })?;
+            if head.swarm_state != "open" {
+                return Err(refused(
+                    ProblemKind::Conflict,
+                    format!("swarm {} is {}", member.swarm, head.swarm_state),
+                ));
+            }
+            let current = match &head.sandbox_id {
+                Some(id) => sandboxes::get(&mut tx, id).await?,
+                None => None,
+            };
+            match current {
+                Some(row) if row.state == SandboxState::Ready => return Ok(row),
+                Some(row) if row.state == SandboxState::Creating => {
+                    drop(tx);
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(retry(
+                            ProblemKind::Unavailable,
+                            format!("the swarm's hands pod {} is still starting", row.id),
+                            10,
+                        ));
+                    }
+                    tokio::time::sleep(POD_POLL).await;
+                    continue;
+                }
+                Some(row) => {
+                    swarm_hands::clear_pod(&mut tx, &member.swarm, &row.id).await?;
+                }
+                None => {}
+            }
+            self.start_hands_pod(tx, member, &head).await?;
+        }
+    }
+
+    /// Inserts the pod's sandbox row and slots, commits, and launches it in
+    /// a task of its own (a caller going away must not strand it).
+    async fn start_hands_pod(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        member: &Member,
+        head: &HandsHead,
+    ) -> Result<()> {
+        let owner: Principal = head
+            .principal
+            .clone()
+            .and_then(|p| serde_json::from_value(p).ok())
+            .ok_or_else(|| SandboxError::Invalid {
+                detail: format!("swarm {} has no hands principal", member.swarm),
+            })?;
+        // The declarer must still be allowed to create the class's sandboxes.
+        self.authorize(
+            &owner,
+            Action::SandboxCreate,
+            Resource::SandboxClass {
+                org: member.org.clone(),
+                class: member.hands.class.clone(),
+            },
+        )
+        .await?;
+        let class = &member.class;
+        let shared = class.swarm.clone().unwrap_or_default();
+        let image = resolve_image(class, None)?;
+        let machine_roles = swarm_hands::machine_roles(&mut tx, &member.swarm).await?;
+        let mut pools: Vec<&Value> = vec![&head.roles];
+        pools.extend(machine_roles.iter());
+        let containers = container_count(&member.hands, &pools);
+        if containers > MAX_HANDS_CONTAINERS {
+            return Err(SandboxError::Invalid {
+                detail: format!(
+                    "the hands roles of swarm {} add up to {containers} containers; at most \
+                     {MAX_HANDS_CONTAINERS} fit one pod",
+                    member.swarm
+                ),
+            });
+        }
+        self.enforce_quota(&mut tx, &member.org).await?;
+        let max_ttl = TimeDelta::from_std(class.max_ttl.to_std()).unwrap_or(TimeDelta::MAX);
+        let expires_at = head.expires_at.min(Utc::now() + max_ttl);
+        let ttl = expires_at - Utc::now();
+        if ttl <= TimeDelta::zero() {
+            return Err(refused(
+                ProblemKind::Conflict,
+                format!("swarm {} has no time left", member.swarm),
+            ));
+        }
+        let id = ulid::Ulid::generate().to_string();
+        sandboxes::insert(
+            &mut tx,
+            &sandboxes::NewSandbox {
+                id: id.clone(),
+                org: member.org.clone(),
+                class: member.hands.class.clone(),
+                owner_kind: OwnerKind::Principal,
+                owner: owner.sub(),
+                image: image.clone(),
+                expires_at,
+                labels: json!({"swarm": member.swarm, "hands": true}),
+                pod: manifest::pod_name(&id),
+            },
+        )
+        .await?;
+        self.emit(&mut tx, &member.org, &id, SandboxState::Creating, None)
+            .await?;
+        let idle_s = i32::try_from(shared.idle_ttl().as_secs()).unwrap_or(i32::MAX);
+        swarm_hands::set_pod(
+            &mut tx,
+            &member.swarm,
+            member.org.as_str(),
+            &id,
+            i32::try_from(containers).unwrap_or(i32::MAX),
+            idle_s,
+        )
+        .await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        tracing::info!(
+            org = %member.org, swarm = %member.swarm, sandbox = %id, containers,
+            "starting a swarm hands pod"
+        );
+
+        let service = self.clone();
+        let (org, swarm, class_name, class) = (
+            member.org.clone(),
+            member.swarm.clone(),
+            member.hands.class.clone(),
+            class.clone(),
+        );
+        tokio::spawn(async move {
+            let req = SandboxLaunchRequest {
+                org: &org,
+                id: &id,
+                class: &class_name,
+                image: &image,
+                custom_image: false,
+                resources: &class.resources,
+                ttl_seconds: ttl.num_seconds(),
+                expires_at,
+                owner_task: None,
+                env: &class.env,
+                nix: class.nix,
+                runtime_class: class.runtime_class_name.as_deref(),
+                hands: Some(HandsLayout {
+                    swarm: &swarm,
+                    containers,
+                    shared: &shared,
+                }),
+            };
+            let result = match service.backend.launch(&req).await {
+                Ok(pod) => service.mark_ready(&id, &org, &pod).await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = result {
+                tracing::warn!(%org, %swarm, sandbox = %id, error = %err, "the swarm hands pod did not start");
+                service.fail(&id, &org).await;
+            }
+        });
+        Ok(())
+    }
+
+    /// The slot the member holds, binding a free one on first use.
+    async fn bind(&self, member: &Member, pod: &SandboxRow) -> Result<Slot> {
+        let mut tx = self.store.org_tx(&member.org).await?;
+        let bind = swarm_hands::bind(
+            &mut tx,
+            &member.swarm,
+            &pod.id,
+            &member.session,
+            &member.alias,
+        )
+        .await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        match bind {
+            Bind::Bound(slot) => Ok(slot),
+            Bind::Releasing(_) => Err(retry(
+                ProblemKind::Conflict,
+                "this session's hands container is being reset; retry shortly",
+                2,
+            )),
+            Bind::Full { slots } => Err(retry(
+                ProblemKind::Conflict,
+                format!(
+                    "all {slots} hands containers of swarm {} are held by other members; one \
+                     frees when its member closes",
+                    member.swarm
+                ),
+                30,
+            )),
+        }
+    }
+
+    /// Runs `argv` in the slot's container and collects its output, each
+    /// stream capped at `cap` bytes.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_in(
+        &self,
+        principal: &Principal,
+        pod: &SandboxRow,
+        slot: &Slot,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        stdin: Vec<u8>,
+        timeout: Duration,
+        cap: usize,
+        hidden: bool,
+    ) -> Result<Collected> {
+        let req = ExecRequest {
+            command: argv,
+            cwd: None,
+            env,
+            timeout_seconds: Some(timeout.as_secs()),
+            git_fence: None,
+        };
+        let mut hidden_env = Vec::new();
+        if hidden && let Some(hook) = &self.exec_env {
+            let exec_id = ulid::Ulid::generate().to_string();
+            hidden_env = hook
+                .env(ExecEnvContext {
+                    principal,
+                    sandbox: &pod.id,
+                    exec: &exec_id,
+                    timeout,
+                    git_fence: None,
+                    env: &req.env,
+                })
+                .await?;
+        }
+        let stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>> = (!stdin
+            .is_empty())
+        .then(|| Box::pin(futures::stream::iter([Ok(Bytes::from(stdin))])) as _);
+        let pods = self.pods(&member_org(pod)?);
+        let container = manifest::hand_container(u32::try_from(slot.slot).unwrap_or(0));
+        let target = Target {
+            pods: &pods,
+            sandbox: &pod.id,
+            pod: pod.pod.as_deref().unwrap_or(""),
+            container: &container,
+        };
+        let result = crate::exec::exec(target, &req, &hidden_env, stdin, timeout).await;
+        let mut events = self.on_pod(pod, result).await?;
+        let mut out = Collected::default();
+        while let Some(event) = events.next().await {
+            match event? {
+                ExecEvent::Stdout { data, encoding } => {
+                    push_capped(
+                        &mut out.stdout,
+                        &chunk(data, encoding),
+                        cap,
+                        &mut out.truncated,
+                    );
+                }
+                ExecEvent::Stderr { data, encoding } => {
+                    push_capped(
+                        &mut out.stderr,
+                        &chunk(data, encoding),
+                        cap,
+                        &mut out.truncated,
+                    );
+                }
+                ExecEvent::Exit {
+                    exit_code,
+                    timed_out,
+                } => {
+                    out.exit_code = exit_code;
+                    out.timed_out = timed_out;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// One sweep: reset and free the slots of members that are gone, and
+    /// take down the pods of closed or idle swarms.
+    pub(crate) async fn sweep_hands(&self) -> Result<()> {
+        let mut conn = self.store.engine_conn().await?;
+        let now = Utc::now();
+        let slots = swarm_hands::to_release(&mut conn, now - RELEASE_STUCK, SWEEP_BATCH).await?;
+        let retire = swarm_hands::to_retire(&mut conn, now, SWEEP_BATCH).await?;
+        drop(conn);
+        for slot in slots {
+            if let Err(err) = self.release(&slot).await {
+                tracing::warn!(
+                    sandbox = %slot.sandbox_id, slot = slot.slot, error = %err,
+                    "releasing a swarm hands container failed"
+                );
+            }
+        }
+        for (swarm, org, sandbox) in retire {
+            if let Err(err) = self.retire_hands_pod(&swarm, &org, &sandbox).await {
+                tracing::warn!(%swarm, %sandbox, error = %err, "retiring a swarm hands pod failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// Fences the slot `releasing`, resets its container, then frees it.
+    async fn release(&self, slot: &Slot) -> Result<()> {
+        let org = OrgName::new(&slot.org_id).map_err(|source| {
+            daimyo_store::StoreError::invalid_id("org", slot.org_id.clone(), source)
+        })?;
+        let mut tx = self.store.org_tx(&org).await?;
+        let fenced = match slot.state {
+            SlotState::Bound => {
+                swarm_hands::begin_release(&mut tx, &slot.sandbox_id, slot.slot, slot.generation)
+                    .await?
+            }
+            SlotState::Releasing => {
+                swarm_hands::retry_release(&mut tx, &slot.sandbox_id, slot.slot, slot.generation)
+                    .await?
+            }
+            SlotState::Free => None,
+        };
+        let pod = sandboxes::get(&mut tx, &slot.sandbox_id).await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        let Some(fenced) = fenced else {
+            return Ok(());
+        };
+        // A pod that is not serving holds nothing to reset: it is replaced
+        // whole before anyone binds again.
+        if let Some(pod) = pod.filter(|pod| pod.state == SandboxState::Ready) {
+            let pods = self.pods(&org);
+            let container = manifest::hand_container(u32::try_from(slot.slot).unwrap_or(0));
+            let req = ExecRequest {
+                command: reset_argv(),
+                cwd: None,
+                env: Vec::new(),
+                timeout_seconds: Some(120),
+                git_fence: None,
+            };
+            let target = Target {
+                pods: &pods,
+                sandbox: &pod.id,
+                pod: pod.pod.as_deref().unwrap_or(""),
+                container: &container,
+            };
+            let mut events =
+                crate::exec::exec(target, &req, &[], None, Duration::from_secs(120)).await?;
+            let mut exit = None;
+            let mut stderr = Vec::new();
+            while let Some(event) = events.next().await {
+                match event? {
+                    ExecEvent::Exit { exit_code, .. } => exit = exit_code,
+                    ExecEvent::Stderr { data, encoding } => {
+                        let mut t = false;
+                        push_capped(&mut stderr, &chunk(data, encoding), 4096, &mut t);
+                    }
+                    ExecEvent::Stdout { .. } => {}
+                }
+            }
+            if exit != Some(0) {
+                return Err(SandboxError::Exec(format!(
+                    "daimyo-exec reset exited {exit:?}: {}",
+                    String::from_utf8_lossy(&stderr).trim()
+                )));
+            }
+        }
+        let mut tx = self.store.org_tx(&org).await?;
+        swarm_hands::finish_release(&mut tx, &slot.sandbox_id, slot.slot, fenced.generation)
+            .await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        tracing::info!(
+            %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id, slot = slot.slot,
+            "released a swarm hands container"
+        );
+        Ok(())
+    }
+
+    /// Deletes the pod of a closed or idle swarm and forgets it.
+    async fn retire_hands_pod(&self, swarm: &str, org: &str, sandbox: &str) -> Result<()> {
+        let org = OrgName::new(org).map_err(|source| {
+            daimyo_store::StoreError::invalid_id("org", org.to_owned(), source)
+        })?;
+        let mut tx = self.store.org_tx(&org).await?;
+        let row = sandboxes::get(&mut tx, sandbox).await?;
+        drop(tx);
+        if let Some(row) = &row
+            && row.state != SandboxState::Deleted
+        {
+            self.destroy(row).await?;
+        }
+        let mut tx = self.store.org_tx(&org).await?;
+        swarm_hands::clear_pod(&mut tx, swarm, sandbox).await?;
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        tracing::info!(%org, %swarm, %sandbox, "retired a swarm hands pod");
+        Ok(())
+    }
+}
+
+fn member_org(pod: &SandboxRow) -> Result<OrgName> {
+    OrgName::new(&pod.org_id).map_err(|source| {
+        daimyo_store::StoreError::invalid_id("org", pod.org_id.clone(), source).into()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hands(roles: &[&str]) -> SwarmHands {
+        SwarmHands {
+            class: "swarm-vm".to_owned(),
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn containers_add_up_the_hands_roles_pools() {
+        let swarm = json!({"builder": {"agent": "a", "operation": "o", "max": 3}, "scout": {"agent": "a", "operation": "o", "min": 2}});
+        let machine = json!({"reviewer": {"agent": "a", "operation": "o", "min": 1, "max": 2}});
+        assert_eq!(
+            container_count(&hands(&["builder", "reviewer"]), &[&swarm, &machine]),
+            5
+        );
+        // An unbounded pool counts its min; a role with no pool is one member.
+        assert_eq!(
+            container_count(&hands(&["scout", "lead"]), &[&swarm, &machine]),
+            3
+        );
+    }
+
+    #[test]
+    fn a_shell_command_is_confined_to_the_work_directory_and_its_writable_dirs() {
+        let mut class: SandboxClassSpec = serde_json::from_value(json!({
+            "image": "registry.example/vm@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "resources": {"cpu": "4", "memory": "8Gi", "workspace": "20Gi"},
+            "defaultTtl": "1h", "maxTtl": "24h",
+            "swarm": {"caches": [{"name": "build", "path": "/cache", "size": "20Gi"}]}
+        }))
+        .unwrap();
+        let argv = shell_argv(
+            &class,
+            true,
+            "crates/x",
+            false,
+            Duration::from_secs(90),
+            "cargo test",
+        );
+        assert_eq!(
+            argv,
+            [
+                EXEC_BIN,
+                "shell",
+                "--work",
+                "/workspace/work",
+                "--rw",
+                "/workspace/home",
+                "--rw",
+                "/tmp",
+                "--rw",
+                "/var/tmp",
+                "--rw",
+                "/dev",
+                "--rw",
+                "/cache",
+                "--rw",
+                "/nix",
+                "--home",
+                "/workspace/home",
+                "--cwd",
+                "crates/x",
+                "--nix-develop",
+                "--timeout-ms",
+                "90000",
+                "--",
+                "cargo test"
+            ]
+        );
+        class.swarm = None;
+        let argv = op_argv(&class, false, true);
+        assert_eq!(
+            argv,
+            [
+                EXEC_BIN,
+                "op",
+                "--work",
+                "/workspace/work",
+                "--rw",
+                "/workspace/home",
+                "--rw",
+                "/tmp",
+                "--rw",
+                "/var/tmp",
+                "--rw",
+                "/dev",
+                "--read-only"
+            ]
+        );
+        assert_eq!(
+            reset_argv(),
+            [
+                EXEC_BIN,
+                "reset",
+                "--clean",
+                "/workspace",
+                "--clean",
+                "/tmp",
+                "--clean",
+                "/var/tmp"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_exec_markers_become_timeouts_and_kills() {
+        let timed_out = shell_reply(Collected {
+            stdout: b"partial".to_vec(),
+            stderr: format!("warn\n\n{TIMEOUT_MARKER}\n").into_bytes(),
+            exit_code: Some(EXIT_TIMED_OUT),
+            ..Collected::default()
+        })
+        .unwrap();
+        assert_eq!(
+            timed_out,
+            Reply::Exec {
+                exit_code: None,
+                stdout: b"partial".to_vec(),
+                stderr: b"warn".to_vec(),
+                truncated: false,
+                timed_out: true
+            }
+        );
+        // A script's own exit 197 without the marker stays an exit code.
+        let own = shell_reply(Collected {
+            exit_code: Some(EXIT_TIMED_OUT),
+            ..Collected::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            own,
+            Reply::Exec {
+                exit_code: Some(197),
+                timed_out: false,
+                ..
+            }
+        ));
+        let killed = shell_reply(Collected {
+            stderr: format!("\n{SIGNAL_MARKER} 9\n").into_bytes(),
+            exit_code: Some(EXIT_SIGNALED),
+            ..Collected::default()
+        })
+        .unwrap();
+        assert!(matches!(
+            killed,
+            Reply::Exec {
+                exit_code: None,
+                timed_out: false,
+                ..
+            }
+        ));
+        assert!(
+            shell_reply(Collected {
+                stderr: b"daimyo-exec: landlock is not enforced".to_vec(),
+                exit_code: Some(EXIT_SETUP),
+                ..Collected::default()
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn describe_reports_the_declared_environment_only() {
+        let class: SandboxClassSpec = serde_json::from_value(json!({
+            "image": "registry.example/vm@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "resources": {"cpu": "4", "memory": "8Gi", "workspace": "20Gi"},
+            "defaultTtl": "1h", "maxTtl": "24h", "nix": true,
+            "swarm": {"description": "Debian trixie, rust 1.99", "commands": ["cargo", "rg"],
+                      "caches": [{"name": "build", "path": "/cache", "size": "20Gi"}]}
+        }))
+        .unwrap();
+        let info = describe(&hands(&["builder"]), &class, true);
+        assert!(info.enabled);
+        assert_eq!(info.commands, ["cargo", "rg"]);
+        for part in [
+            "/workspace/work",
+            "Debian trixie, rust 1.99.",
+            "/cache",
+            "nix develop",
+        ] {
+            assert!(
+                info.description.contains(part),
+                "{part}: {}",
+                info.description
+            );
+        }
+        let info = describe(&hands(&["builder"]), &class, false);
+        assert!(!info.description.contains("nix"), "{}", info.description);
+    }
+}

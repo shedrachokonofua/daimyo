@@ -150,11 +150,7 @@ pub(crate) async fn standalone_roles(
 
 /// Whether a member alias belongs to `role` (`<role>` or `<role>-<n>`).
 pub fn alias_in_role(alias: &str, role: &str) -> bool {
-    alias == role
-        || alias
-            .strip_prefix(role)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    daimyo_types::swarm::alias_in_role(alias, role)
 }
 
 /// The next free alias of a role: `<role>-1`, `<role>-2`, ….

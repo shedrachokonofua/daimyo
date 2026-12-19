@@ -1000,3 +1000,231 @@ async fn stage2_keyed_sessions_swarms_and_alarms_http_roundtrip() {
     assert_eq!(listed_swarms["items"].as_array().unwrap().len(), 1);
     assert_eq!(listed_swarms["items"][0]["id"], wid);
 }
+
+/// Swarm hands (roadmap #17): a declaration needs a swarm-shared class the
+/// caller may create sandboxes of; members of a named role see their hands
+/// described, others see none, and only the swarm's own members may call.
+#[tokio::test]
+async fn swarm_hands_are_declared_on_a_swarm_shared_class_for_named_roles() {
+    let fx = Fixture::new().await;
+    let image = "registry.example/vm@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    {
+        let org = OrgName::new(ORG).unwrap();
+        let mut tx = fx.store.org_tx(&org).await.unwrap();
+        let class = |swarm: Option<Value>| {
+            let mut spec = json!({
+                "image": image,
+                "resources": { "cpu": "4", "memory": "8Gi", "workspace": "20Gi" },
+                "defaultTtl": "1h",
+                "maxTtl": "24h",
+                "runtimeClassName": "kata-swarm",
+            });
+            if let Some(swarm) = swarm {
+                spec["swarm"] = swarm;
+            }
+            spec
+        };
+        let shared = class(Some(json!({
+            "description": "Debian trixie, rust 1.99",
+            "commands": ["cargo"],
+            "caches": [{ "name": "build", "path": "/cache", "size": "20Gi" }],
+        })));
+        daimyo_store::sandboxes::upsert_class(&mut tx, ORG, "swarm-vm", &shared, 1, true)
+            .await
+            .unwrap();
+        daimyo_store::sandboxes::upsert_class(&mut tx, ORG, "solo", &class(None), 1, true)
+            .await
+            .unwrap();
+        daimyo_store::policies::upsert(
+            &mut tx,
+            ORG,
+            "metatron-sandboxes",
+            None,
+            r#"permit (principal, action == Action::"sandbox::create", resource is SandboxClass);"#,
+            chrono::Utc::now(),
+            1,
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let metatron = fx.service_token("metatron");
+    let stranger = fx.user_token("stranger");
+
+    // A create naming a class that is not swarm-shared is refused whole.
+    let (status, refused) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            &metatron,
+            Some("hands-create-solo"),
+            Some(json!({
+                "members": [{ "agent": AGENT, "operation": OPERATION, "alias": "builder-1" }],
+                "hands": { "class": "solo", "roles": ["builder"] },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+    let (status, created) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            &metatron,
+            Some("hands-create"),
+            Some(json!({
+                "members": [
+                    { "agent": AGENT, "operation": OPERATION, "alias": "builder-1" },
+                    { "agent": AGENT, "operation": OPERATION, "alias": "scout" }
+                ],
+                "hands": { "class": "swarm-vm", "roles": ["builder"] },
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let swarm = created["id"].as_str().unwrap().to_owned();
+    let builder_sid = created["members"][0]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scout_sid = created["members"][1]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (status, hands) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/swarms/{swarm}/hands"),
+            &metatron,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{hands}");
+    assert_eq!(
+        hands["hands"],
+        json!({ "class": "swarm-vm", "roles": ["builder"] })
+    );
+    assert!(
+        hands.get("sandbox").is_none(),
+        "no pod before the first call: {hands}"
+    );
+    let (status, _) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/swarms/{swarm}/hands"),
+            &stranger,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Invalid roles and a class that is not swarm-shared are refused.
+    for (body, want) in [
+        (
+            json!({ "class": "swarm-vm", "roles": [] }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "class": "solo", "roles": ["builder"] }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({ "class": "missing", "roles": ["builder"] }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            json!({ "class": "swarm-vm", "roles": ["builder"], "extra": 1 }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (status, problem) = fx
+            .json_req(
+                "PUT",
+                &format!("/v1/swarms/{swarm}/hands"),
+                &metatron,
+                None,
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(status, want, "{body}: {problem}");
+    }
+
+    // The builder sees its hands; the scout has none.
+    let builder = fx.member_token(&swarm, "builder-1", &builder_sid).await;
+    let scout = fx.member_token(&swarm, "scout", &scout_sid).await;
+    let (status, me) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/swarms/{swarm}/hands/me"),
+            &builder,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["enabled"], true);
+    assert_eq!(me["commands"], json!(["cargo"]));
+    let description = me["description"].as_str().unwrap();
+    assert!(
+        description.contains("Debian trixie, rust 1.99"),
+        "{description}"
+    );
+    assert!(description.contains("/cache"), "{description}");
+    let (status, me) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/swarms/{swarm}/hands/me"),
+            &scout,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["enabled"], false);
+    let (status, refused) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/swarms/{swarm}/hands/calls"),
+            &scout,
+            None,
+            Some(json!({ "op": "glob", "pattern": "**" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    // Not a member of this swarm: refused before anything is looked up.
+    let (status, _) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/swarms/{swarm}/hands/calls"),
+            &metatron,
+            None,
+            Some(json!({ "op": "glob", "pattern": "**" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Dropping the hands turns the builder's off.
+    let (status, _) = fx
+        .json_req(
+            "DELETE",
+            &format!("/v1/swarms/{swarm}/hands"),
+            &metatron,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, me) = fx
+        .json_req(
+            "GET",
+            &format!("/v1/swarms/{swarm}/hands/me"),
+            &builder,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(me["enabled"], false);
+}

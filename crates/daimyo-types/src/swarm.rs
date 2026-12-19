@@ -293,6 +293,35 @@ pub struct SwarmIdentity {
     pub alias: String,
 }
 
+/// A swarm's hands (roadmap #17): members whose alias is in one of `roles`
+/// get a container of the swarm's one pod of the swarm-shared sandbox
+/// `class` for their shell and file tools.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwarmHands {
+    /// A SandboxClass with `swarm` set.
+    pub class: String,
+    /// The roles whose members get hands: a member's alias is the role or
+    /// `<role>-<n>`.
+    pub roles: Vec<String>,
+}
+
+impl SwarmHands {
+    /// Whether a member with `alias` gets hands.
+    pub fn covers(&self, alias: &str) -> bool {
+        self.roles.iter().any(|role| alias_in_role(alias, role))
+    }
+}
+
+/// Whether `alias` is a member of `role`: the role itself or `<role>-<n>`.
+pub fn alias_in_role(alias: &str, role: &str) -> bool {
+    alias == role
+        || alias
+            .strip_prefix(role)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Swarm context written into `/grants/grants.json` so `daimyo-sidecar` and
 /// `daimyo-molecule` expose swarm tools on the built-in `daimyo` MCP server
 /// only for swarm member sessions.

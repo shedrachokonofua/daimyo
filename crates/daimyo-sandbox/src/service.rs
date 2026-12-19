@@ -31,6 +31,9 @@ use crate::error::{Result, SandboxError};
 use crate::exec::{BoxStream, Target};
 use crate::manifest;
 
+mod hands;
+pub use hands::{MAX_HANDS_CONTAINERS, container_count};
+
 /// How long an exec runs unless the caller asks for less (S3).
 pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// How often the reaper looks for expired sandboxes.
@@ -308,6 +311,9 @@ pub struct SandboxService {
     /// a `creating` row older than this (plus a margin) has no live launch.
     launch_timeout: std::time::Duration,
     exec_env: Option<Arc<dyn ExecEnv>>,
+    /// The server runs Nix ([`SandboxConfig::nix`]), so a Nix class's
+    /// hands commands may enter `nix develop`.
+    nix: bool,
 }
 
 impl SandboxService {
@@ -324,6 +330,7 @@ impl SandboxService {
         policies: Arc<dyn PolicySource>,
     ) -> Self {
         let launch_timeout = cfg.launch_timeout();
+        let nix = cfg.nix.is_some();
         let backend: Arc<dyn SandboxBackend> = if cfg.warm_pools.is_empty() {
             Arc::new(KataPodSandboxBackend::new(kube.clone(), cfg))
         } else {
@@ -336,6 +343,7 @@ impl SandboxService {
             policies,
             launch_timeout,
             exec_env: None,
+            nix,
         }
     }
 
@@ -359,6 +367,7 @@ impl SandboxService {
             policies,
             launch_timeout: SandboxConfig::default().launch_timeout(),
             exec_env: None,
+            nix: false,
         }
     }
 
@@ -1355,6 +1364,9 @@ impl SandboxService {
             }
             if let Err(err) = self.reap_orphans().await {
                 tracing::warn!(error = %err, "orphan sandbox pod pass failed");
+            }
+            if let Err(err) = self.sweep_hands().await {
+                tracing::warn!(error = %err, "swarm hands sweep failed");
             }
         }
     }

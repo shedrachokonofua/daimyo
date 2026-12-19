@@ -13,6 +13,7 @@ kind-tests = []
 
 [dependencies]
 daimyo-authz.workspace = true
+daimyo-exec.workspace = true
 daimyo-store.workspace = true
 daimyo-types.workspace = true
 kube.workspace = true

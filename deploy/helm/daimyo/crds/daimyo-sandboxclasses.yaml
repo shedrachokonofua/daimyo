@@ -120,6 +120,20 @@ spec:
                       - size
                       type: object
                     type: array
+                  commands:
+                    description: |-
+                      Commands the image is known to provide (`cargo`, `rg`, `jq`), shown
+                      with the description.
+                    items:
+                      type: string
+                    type: array
+                  description:
+                    description: |-
+                      What the image offers, in a line, as the agents' shell tool
+                      describes it (for example `Debian trixie, rust 1.99, node 22`).
+                      Declared by whoever builds the image; nothing is inferred.
+                    nullable: true
+                    type: string
                   idleTtl:
                     description: How long the pod stays up with no member bound to it (default 15m).
                     nullable: true

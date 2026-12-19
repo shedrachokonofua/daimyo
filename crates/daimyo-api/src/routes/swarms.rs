@@ -148,6 +148,11 @@ pub struct CreateSwarmRequest {
     /// Workflow members by alias (`PUT …/workflow-members/{alias}`).
     #[serde(default)]
     pub workflow_members: std::collections::BTreeMap<String, WorkflowMemberRequest>,
+    /// Native shell and file tools for the members of some roles
+    /// (`PUT …/hands`): `{class: <swarm-shared SandboxClass>, roles: [..]}`.
+    #[serde(default)]
+    #[schema(value_type = Option<Object>)]
+    pub hands: Option<daimyo_types::swarm::SwarmHands>,
     /// The collective machine (`PUT …/machine`).
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
@@ -657,6 +662,7 @@ pub async fn create_swarm(
                 })
                 .collect(),
             machine: body.machine,
+            hands: body.hands,
             stores: body.stores,
             subscriptions: body.subscriptions,
             triggers: body.triggers,
@@ -2154,6 +2160,182 @@ pub async fn explain_swarm_machine(
         .await
     {
         Ok(report) => Json(report).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `PUT /v1/swarms/{id}/hands`: native shell and file tools for the
+/// members of some roles (roadmap #17).
+///
+/// Each member of a named role gets its own container of one pod of the
+/// swarm-shared sandbox `class`, bound on its first call and reset when it
+/// closes. Needs `swarm::manage` on the swarm and `sandbox::create` on the
+/// class; the pod is created as the caller, lazily.
+#[utoipa::path(
+    put,
+    path = "/v1/swarms/{id}/hands",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body(content = Object, description = "`{class, roles: [..]}`"),
+    responses(
+        (status = 200, description = "The swarm's hands.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm or class.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The swarm is closed, or the class is not ready.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid hands, or a class that is not swarm-shared.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn put_swarm_hands(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<daimyo_types::swarm::SwarmHands>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().put_hands(&principal, &id, &body).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `GET /v1/swarms/{id}/hands`: the declaration, the pod and its slots.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/hands",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "`{swarm, hands, sandbox?, slots?}`.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_swarm_hands(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().get_hands(&principal, &id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `DELETE /v1/swarms/{id}/hands`: removes the hands; the pod goes with
+/// the next sweep.
+#[utoipa::path(
+    delete,
+    path = "/v1/swarms/{id}/hands",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "`{swarm, hands: null}`.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn delete_swarm_hands(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    let id = match swarm_id_or_404(id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    match state.swarms().delete_hands(&principal, &id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// The member session's own swarm, or a 403 for any other caller or swarm.
+fn own_swarm(principal: &daimyo_types::principal::Principal, id: &str) -> Result<(), Response> {
+    match principal {
+        daimyo_types::principal::Principal::Workload {
+            swarm: Some(identity),
+            ..
+        } if identity.id.as_str() == id => Ok(()),
+        _ => Err(crate::problem_response(
+            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::PolicyDenied)
+                .with_detail("hands calls are made by the swarm's own member sessions"),
+        )),
+    }
+}
+
+/// `GET /v1/swarms/{id}/hands/me`: what the calling member's shell and file
+/// tools run against, `enabled: false` when its role has no hands.
+#[utoipa::path(
+    get,
+    path = "/v1/swarms/{id}/hands/me",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    responses(
+        (status = 200, description = "`{enabled, description, commands}`.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not a member session of this swarm.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_swarm_hands_me(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    match state.sandbox().hands_describe(&principal).await {
+        Ok(info) => Json(info).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// `POST /v1/swarms/{id}/hands/calls`: one shell command or file operation
+/// of the calling member, in its own container (bound on first use).
+///
+/// The body is `{op: exec|read|write|glob|grep, ..}`; the reply is
+/// `{result: exec|content|written|paths|matches|notFound|tooLarge|conflict|failed, ..}`,
+/// byte fields base64.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/hands/calls",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body(content = Object, description = "One call"),
+    responses(
+        (status = 200, description = "The call's result.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not a member session of this swarm with hands.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Every container is held, or this member's is being reset; `retry_after` says when to retry.", body = crate::dto::ProblemDoc),
+        (status = 503, description = "The pod is starting or unreachable.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn post_swarm_hands_call(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<daimyo_sandbox::HandsRequest>,
+) -> Response {
+    if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    match state.sandbox().hands_call(&principal, body).await {
+        Ok(reply) => Json(reply).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }
