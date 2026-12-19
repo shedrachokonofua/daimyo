@@ -49,6 +49,12 @@ pub struct GitProxyIdentity {
     pub expires_at: DateTime<Utc>,
     /// The lease fence pushes must still satisfy, if one was bound.
     pub fence: Option<GitFenceClaim>,
+    /// The leases the caller held when the token was minted, derived by the
+    /// server (a swarm sandbox call): pushes need every one still held.
+    pub held_fences: Vec<GitFenceClaim>,
+    /// Pushes need a held lease: with no [`Self::held_fences`], every push
+    /// is refused (the caller held none when the token was minted).
+    pub lease_required: bool,
 }
 
 /// The extra claims of a git proxy token, beside the workload's own.
@@ -58,6 +64,10 @@ pub(crate) struct GitProxyExtra {
     pub(crate) exec: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fence: Option<GitFenceClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) held_fences: Vec<GitFenceClaim>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lease_required: bool,
 }
 
 /// Turns the verified `claims` of a token `org` signed into the identity a
@@ -94,5 +104,7 @@ pub(crate) fn identity_from_verified(
         exec: extra.exec,
         expires_at,
         fence: extra.fence,
+        held_fences: extra.held_fences,
+        lease_required: extra.lease_required,
     })
 }

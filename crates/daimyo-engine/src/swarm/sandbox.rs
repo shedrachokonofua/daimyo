@@ -188,18 +188,40 @@ mod tests {
         let ok = SwarmSandboxSpec {
             class: "swarm-vm".into(),
             roles: vec!["builder".into(), "reviewer".into()],
+            push_fence: Default::default(),
         };
         assert!(sandbox_problems(&ok).is_empty());
         let bad = SwarmSandboxSpec {
             class: String::new(),
             roles: vec!["builder".into(), "builder".into(), "Bad Role".into()],
+            push_fence: Default::default(),
         };
         let issues = sandbox_problems(&bad);
         assert_eq!(issues.len(), 3, "{issues:?}");
         let none = SwarmSandboxSpec {
             class: "swarm-vm".into(),
             roles: Vec::new(),
+            push_fence: Default::default(),
         };
         assert_eq!(sandbox_problems(&none).len(), 1);
+        // Pushes are fenced by lease unless the declaration opts out.
+        let parsed: SwarmSandboxSpec =
+            serde_json::from_value(json!({"class": "c", "roles": ["builder"]})).unwrap();
+        assert_eq!(parsed.push_fence, daimyo_types::swarm::PushFence::Lease);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            json!({"class": "c", "roles": ["builder"]})
+        );
+        let open: SwarmSandboxSpec = serde_json::from_value(
+            json!({"class": "c", "roles": ["builder"], "pushFence": "none"}),
+        )
+        .unwrap();
+        assert_eq!(open.push_fence, daimyo_types::swarm::PushFence::None);
+        assert!(
+            serde_json::from_value::<SwarmSandboxSpec>(
+                json!({"class": "c", "roles": ["b"], "pushFence": "ref"})
+            )
+            .is_err()
+        );
     }
 }

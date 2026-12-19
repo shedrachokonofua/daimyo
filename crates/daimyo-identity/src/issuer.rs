@@ -115,6 +115,54 @@ impl TaskTokenIssuer {
         fence: Option<GitFenceClaim>,
         exp: DateTime<Utc>,
     ) -> Result<String, IssueError> {
+        self.issue_git_proxy_claims(
+            principal,
+            sandbox,
+            exec,
+            GitProxyExtraFences {
+                fence,
+                held_fences: Vec::new(),
+                lease_required: false,
+            },
+            exp,
+        )
+        .await
+    }
+
+    /// [`Self::issue_git_proxy`] for an exec fenced by the leases the server
+    /// found `principal` holding (`held_fences`; a swarm sandbox call):
+    /// every push needs each still held, and with none every push is
+    /// refused. Fetches are never fenced.
+    pub async fn issue_git_proxy_held(
+        &self,
+        principal: &Principal,
+        sandbox: &str,
+        exec: &str,
+        held_fences: Vec<GitFenceClaim>,
+        exp: DateTime<Utc>,
+    ) -> Result<String, IssueError> {
+        self.issue_git_proxy_claims(
+            principal,
+            sandbox,
+            exec,
+            GitProxyExtraFences {
+                fence: None,
+                held_fences,
+                lease_required: true,
+            },
+            exp,
+        )
+        .await
+    }
+
+    async fn issue_git_proxy_claims(
+        &self,
+        principal: &Principal,
+        sandbox: &str,
+        exec: &str,
+        fences: GitProxyExtraFences,
+        exp: DateTime<Utc>,
+    ) -> Result<String, IssueError> {
         let Principal::Workload {
             trust,
             org,
@@ -154,7 +202,9 @@ impl TaskTokenIssuer {
             extra: GitProxyExtra {
                 sandbox: sandbox.to_owned(),
                 exec: exec.to_owned(),
-                fence,
+                fence: fences.fence,
+                held_fences: fences.held_fences,
+                lease_required: fences.lease_required,
             },
         };
         let payload = serde_json::to_vec(&claims).map_err(|_| IssueError::Encode)?;
@@ -324,6 +374,13 @@ impl<'a> TokenClaims<'a> {
             purpose: None,
         }
     }
+}
+
+/// The fence claims of one git proxy token.
+struct GitProxyExtraFences {
+    fence: Option<GitFenceClaim>,
+    held_fences: Vec<GitFenceClaim>,
+    lease_required: bool,
 }
 
 /// The payload of a git proxy token (§10.3).

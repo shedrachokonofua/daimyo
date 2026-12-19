@@ -133,6 +133,20 @@ with `code: fenced`. Fetches are not fenced. A fence on a user or service
 exec, or on the octet-stream and MCP exec paths (which carry no field for
 it), is not available.
 
+A swarm sandbox member's shell command (`POST /v1/swarms/{id}/sandbox/calls`,
+the daimyo-molecule remote workspace) names no fence: the server binds one.
+Unless the swarm's `sandbox` declaration sets `pushFence: none`, the token
+of each command carries every exclusive lease held, unexpired, at the
+moment the command starts by a machine instance the member's own session
+hosts (`leases::held_by_session`). The member cannot add, drop or forge
+one; a call that names a fence is refused. Every push made with the token
+needs each of those leases still held with the same fencing token, so a
+lease that lapses or is superseded mid-command fences the push off. A
+command started while the member held no lease carries `lease_required`
+with no fences, and every push made with it answers `409 fenced`. Fetches
+work either way. Swarm-hosted leases belong to no one member and are not
+bound.
+
 The check is a point-in-time one. The lease row is share-locked only for
 the check's own transaction, not for the whole streamed push, and forges
 take no fencing token. A lease lost while a pack is already streaming is

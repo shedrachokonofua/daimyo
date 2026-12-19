@@ -78,6 +78,7 @@ POST /v1/orgs/{org}/projects/{project}/swarms
   "sandbox": {"class": "cicada-builder", "roles": ["builder"]} }
 
 PUT    /v1/swarms/{id}/sandbox   {"class": "cicada-builder", "roles": ["builder"]}
+                                 # optional "pushFence": "lease" (default) | "none"
 GET    /v1/swarms/{id}/sandbox   → {swarm, sandbox, pod?, slots?: [{slot, state, alias}]}
 DELETE /v1/swarms/{id}/sandbox
 ```
@@ -212,7 +213,12 @@ Each call is a `pods/exec` of `daimyo-exec` in the member's container:
   is an in-place compare-and-write under `flock`.
 - **Git.** The server's `ExecEnv` hook mints the §10.3 git proxy token for
   the member's own workload principal, so pushes and fetches are scoped to
-  the member's grants. The token travels on stdin, never in argv.
+  the member's grants. The token travels on stdin, never in argv. Pushes
+  are fenced by lease (`pushFence`, default `lease`): each command's token
+  binds the exclusive leases the member's session holds as it starts,
+  found by the server, and a push needs them all still held. A member
+  holding none cannot push. `pushFence: none` leaves pushes to the grants
+  alone (git proxy spec §2.5).
   This needs `[sandbox.gitProxy] enabled = true`. The chart sets it with
   `scope = "swarm-sandbox"`, so only member calls get a token and plain
   sandbox execs get none (`scope = "all"` gives them one too). The proxy

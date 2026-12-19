@@ -239,6 +239,10 @@ pub struct ExecEnvContext<'a> {
     pub timeout: std::time::Duration,
     /// The lease fence the caller asked to bind, if any.
     pub git_fence: Option<&'a ExecFence>,
+    /// Bind the exclusive leases the caller holds now, found by the hook
+    /// (a swarm sandbox call whose swarm fences pushes by lease), instead of
+    /// a fence the caller names: pushes then need a held lease.
+    pub held_leases: bool,
     /// The environment the caller asked for.
     pub env: &'a [(String, String)],
 }
@@ -968,6 +972,7 @@ impl SandboxService {
                     exec: &exec_id,
                     timeout,
                     git_fence: req.git_fence.as_ref(),
+                    held_leases: false,
                     env: &req.env,
                 })
                 .await?;

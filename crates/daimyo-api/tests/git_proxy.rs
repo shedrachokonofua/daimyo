@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -234,11 +234,18 @@ impl GitGrantSource for StaticGrants {
     }
 }
 
-/// A fence that holds until a test lets it lapse.
+/// A fence that holds until a test lets it lapse, or another holder
+/// supersedes it with a new fencing token.
 struct Fence {
     held: AtomicBool,
     resource: String,
-    token: i64,
+    token: AtomicI64,
+}
+
+impl Fence {
+    fn token(&self) -> i64 {
+        self.token.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
@@ -246,7 +253,20 @@ impl LeaseFence for Fence {
     async fn holds(&self, _: &Principal, fence: &GitFenceClaim) -> Result<bool, Problem> {
         Ok(self.held.load(Ordering::SeqCst)
             && fence.resource == self.resource
-            && fence.fencing_token == self.token)
+            && fence.fencing_token == self.token())
+    }
+
+    /// A session principal holds the lease while it is held.
+    async fn held(&self, principal: &Principal) -> Result<Vec<GitFenceClaim>, Problem> {
+        let holds = self.held.load(Ordering::SeqCst)
+            && matches!(principal.workload(), Some(Workload::Session(_)));
+        Ok(holds
+            .then(|| GitFenceClaim {
+                resource: self.resource.clone(),
+                fencing_token: self.token(),
+            })
+            .into_iter()
+            .collect())
     }
 }
 
@@ -300,7 +320,7 @@ impl Harness {
         let fence = Arc::new(Fence {
             held: AtomicBool::new(true),
             resource: "git/so/app/cicada/a-1".into(),
-            token: 7,
+            token: AtomicI64::new(7),
         });
         let proxy = Arc::new(
             GitProxy::new(authenticator.clone(), grants.clone(), fence.clone(), None).unwrap(),
@@ -346,6 +366,26 @@ impl Harness {
                 exec: TaskId::generate().as_ref(),
                 timeout: Duration::from_secs(120),
                 git_fence: fence.as_ref(),
+                held_leases: false,
+                env: &[],
+            })
+            .await
+    }
+
+    /// The environment one swarm sandbox call of `principal` gets when its
+    /// swarm fences pushes by lease: the server binds what it holds.
+    async fn member_env(
+        &self,
+        principal: &Principal,
+    ) -> Result<Vec<(String, String)>, daimyo_sandbox::SandboxError> {
+        self.exec_env
+            .env(ExecEnvContext {
+                principal,
+                sandbox: "swarm-pod",
+                exec: TaskId::generate().as_ref(),
+                timeout: Duration::from_secs(120),
+                git_fence: None,
+                held_leases: true,
                 env: &[],
             })
             .await
@@ -915,11 +955,11 @@ async fn a_fenced_push_needs_the_lease_still_held() {
     );
     let fence = ExecFence {
         resource: h.fence.resource.clone(),
-        fencing_token: h.fence.token,
+        fencing_token: h.fence.token(),
     };
     // A stale fencing token is refused before any token is minted.
     let stale = ExecFence {
-        fencing_token: h.fence.token - 1,
+        fencing_token: h.fence.token() - 1,
         ..fence.clone()
     };
     assert!(h.exec_env(&principal, Some(stale)).await.is_err());
@@ -954,6 +994,111 @@ async fn a_fenced_push_needs_the_lease_still_held() {
     assert_eq!(upstream_ref(&bare, "refs/heads/cicada/a-1"), Some(head));
 }
 
+/// A swarm sandbox member's pushes are fenced by the leases its session
+/// holds, found by the server (the member names none and cannot forge one):
+/// with the lease held it pushes; once the lease lapses or is superseded the
+/// same push is refused, a command started holding no lease cannot push at
+/// all, and fetches keep working throughout.
+#[tokio::test]
+async fn a_swarm_sandbox_push_is_fenced_by_the_members_held_lease() {
+    let h = Harness::start("member-fence").await;
+    let bare = h.backend.repo("so/app");
+    seed(&bare, &h.scratch.0);
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![
+            git_grant(
+                &h.upstream,
+                "so/app",
+                GitAccess::Write,
+                Some(vec!["refs/heads/cicada/a-1"]),
+                None,
+            ),
+            git_grant(&h.upstream, "so/lib", GitAccess::Read, None, None),
+        ],
+    );
+    seed(&h.backend.repo("so/lib"), &h.scratch.0);
+    let push = ["push", "origin", "HEAD:refs/heads/cicada/a-1"];
+
+    // A caller cannot name its own fence on a server-fenced call.
+    let named = ExecFence {
+        resource: h.fence.resource.clone(),
+        fencing_token: h.fence.token(),
+    };
+    assert!(
+        h.exec_env
+            .env(ExecEnvContext {
+                principal: &principal,
+                sandbox: "swarm-pod",
+                exec: "ex-named",
+                timeout: Duration::from_secs(10),
+                git_fence: Some(&named),
+                held_leases: true,
+                env: &[],
+            })
+            .await
+            .is_err()
+    );
+
+    // Holding the lease: the push lands.
+    let env = h.member_env(&principal).await.unwrap();
+    let token = env[1].1.strip_prefix("Authorization: Bearer ").unwrap();
+    let identity = h.authenticator.verify_git_proxy_token(token).await.unwrap();
+    assert!(identity.lease_required);
+    assert_eq!(identity.fence, None);
+    assert_eq!(
+        identity.held_fences,
+        [GitFenceClaim {
+            resource: h.fence.resource.clone(),
+            fencing_token: 7,
+        }]
+    );
+    let work = h.dir("work");
+    git_ok(&work, &env, &["clone", &h.remote("so/app"), "app"]).await;
+    let app = work.join("app");
+    let first = commit(&app, &env, "a").await;
+    git_ok(&app, &env, &push).await;
+    assert_eq!(
+        upstream_ref(&bare, "refs/heads/cicada/a-1"),
+        Some(first.clone())
+    );
+
+    // Superseded: another holder took the lease under a new token. The
+    // same command's push is refused; fetch still works.
+    h.fence.token.store(8, Ordering::SeqCst);
+    let second = commit(&app, &env, "b").await;
+    let stderr = git_fails(&app, &env, &push).await;
+    assert!(stderr.contains("409"), "{stderr}");
+    assert_eq!(
+        upstream_ref(&bare, "refs/heads/cicada/a-1"),
+        Some(first.clone())
+    );
+    git_ok(&app, &env, &["fetch", "origin"]).await;
+
+    // Lost: a command started holding no lease cannot push at all, but
+    // fetches and clones under read grants still work.
+    h.fence.held.store(false, Ordering::SeqCst);
+    let lost = h.member_env(&principal).await.unwrap();
+    let token = lost[1].1.strip_prefix("Authorization: Bearer ").unwrap();
+    let identity = h.authenticator.verify_git_proxy_token(token).await.unwrap();
+    assert!(identity.lease_required && identity.held_fences.is_empty());
+    let stderr = git_fails(&app, &lost, &push).await;
+    assert!(stderr.contains("409"), "{stderr}");
+    git_ok(&app, &lost, &["fetch", "origin"]).await;
+    git_ok(&work, &lost, &["clone", &h.remote("so/lib"), "lib"]).await;
+    assert_eq!(
+        upstream_ref(&bare, "refs/heads/cicada/a-1"),
+        Some(first.clone())
+    );
+
+    // Holding the new lease again, a fresh command pushes.
+    h.fence.held.store(true, Ordering::SeqCst);
+    let renewed = h.member_env(&principal).await.unwrap();
+    git_ok(&app, &renewed, &push).await;
+    assert_eq!(upstream_ref(&bare, "refs/heads/cicada/a-1"), Some(second));
+}
+
 #[tokio::test]
 async fn users_get_no_git_credential_and_caller_git_config_is_kept() {
     let h = Harness::start("env").await;
@@ -984,6 +1129,7 @@ async fn users_get_no_git_credential_and_caller_git_config_is_kept() {
             exec: "ex",
             timeout: Duration::from_secs(10),
             git_fence: None,
+            held_leases: false,
             env: &caller,
         })
         .await

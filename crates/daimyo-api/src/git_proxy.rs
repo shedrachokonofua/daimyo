@@ -92,6 +92,12 @@ pub trait LeaseFence: Send + Sync {
     /// `fence.fencing_token` by a machine instance the principal hosts:
     /// its own session, or the swarm it is a member of.
     async fn holds(&self, principal: &Principal, fence: &GitFenceClaim) -> Result<bool, Problem>;
+
+    /// The fences of the exclusive leases held now by machine instances the
+    /// principal's own session hosts: what a swarm sandbox exec is bound to
+    /// when its swarm fences pushes by lease. Swarm-hosted leases are not
+    /// any one member's, so they are not included.
+    async fn held(&self, principal: &Principal) -> Result<Vec<GitFenceClaim>, Problem>;
 }
 
 /// A [`LeaseFence`] that knows no leases: every fence is stale. For
@@ -103,6 +109,10 @@ pub struct NoLeases;
 impl LeaseFence for NoLeases {
     async fn holds(&self, _: &Principal, _: &GitFenceClaim) -> Result<bool, Problem> {
         Ok(false)
+    }
+
+    async fn held(&self, _: &Principal) -> Result<Vec<GitFenceClaim>, Problem> {
+        Ok(Vec::new())
     }
 }
 
@@ -298,16 +308,26 @@ impl GitProxy {
             })
     }
 
-    /// Refuses the request when the token is fenced and the lease is gone.
+    /// Refuses a push when the token is fenced and a lease is gone: the
+    /// fence the caller bound, every lease the server bound for a swarm
+    /// sandbox call, and, for such a call made holding none, always.
     async fn check_fence(&self, identity: &GitProxyIdentity) -> Result<(), Problem> {
-        let Some(fence) = &identity.fence else {
-            return Ok(());
-        };
-        if self.fences.holds(&identity.principal, fence).await? {
-            return Ok(());
+        if identity.lease_required && identity.held_fences.is_empty() {
+            tracing::warn!("refused fenced git push: no lease held when the command started");
+            return Err(Problem::new(ProblemKind::Conflict)
+                .with_detail(
+                    "git push refused: this command started while the member held no lease; \
+                     acquire the lease, then run the push again",
+                )
+                .with_extra("code", json!("fenced")));
         }
-        tracing::warn!(resource = %fence.resource, token = fence.fencing_token, "refused fenced git push: lease not held");
-        Err(fenced(fence))
+        for fence in identity.fence.iter().chain(&identity.held_fences) {
+            if !self.fences.holds(&identity.principal, fence).await? {
+                tracing::warn!(resource = %fence.resource, token = fence.fencing_token, "refused fenced git push: lease not held");
+                return Err(fenced(fence));
+            }
+        }
+        Ok(())
     }
 
     /// The upstream body of a `git-receive-pack`: for a scoped grant or a
@@ -522,6 +542,11 @@ impl ExecEnv for GitExecEnv {
             }
             return Ok(Vec::new());
         }
+        if ctx.held_leases && ctx.git_fence.is_some() {
+            return Err(SandboxError::Invalid {
+                detail: "a swarm sandbox call's fence is the server's, not the caller's".to_owned(),
+            });
+        }
         let fence = ctx.git_fence.map(|fence| GitFenceClaim {
             resource: fence.resource.clone(),
             fencing_token: fence.fencing_token,
@@ -552,17 +577,29 @@ impl ExecEnv for GitExecEnv {
             .checked_add_signed(timeout)
             .and_then(|at| at.checked_add_signed(chrono::TimeDelta::seconds(TOKEN_GRACE_SECONDS)))
             .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC);
-        let token = self
-            .issuer
-            .issue_git_proxy(ctx.principal, ctx.sandbox, ctx.exec, fence, exp)
-            .await
-            .map_err(|err| {
-                SandboxError::Refused(Box::new(
-                    Problem::new(ProblemKind::Unavailable)
-                        .with_detail(format!("the git proxy token could not be issued: {err}"))
-                        .with_extra("retry_after", json!(5)),
-                ))
-            })?;
+        let token = if ctx.held_leases {
+            // Found here, never named by the caller: the leases its session
+            // holds as the command starts.
+            let held = self
+                .fences
+                .held(ctx.principal)
+                .await
+                .map_err(|problem| SandboxError::Refused(Box::new(problem)))?;
+            self.issuer
+                .issue_git_proxy_held(ctx.principal, ctx.sandbox, ctx.exec, held, exp)
+                .await
+        } else {
+            self.issuer
+                .issue_git_proxy(ctx.principal, ctx.sandbox, ctx.exec, fence, exp)
+                .await
+        };
+        let token = token.map_err(|err| {
+            SandboxError::Refused(Box::new(
+                Problem::new(ProblemKind::Unavailable)
+                    .with_detail(format!("the git proxy token could not be issued: {err}"))
+                    .with_extra("retry_after", json!(5)),
+            ))
+        })?;
         Ok(git_config_env(&self.base_url, &token, index))
     }
 }
@@ -718,6 +755,31 @@ impl LeaseFence for StoreLeaseFence {
         .map_err(store_down)?;
         tx.commit().await.map_err(|err| store_down(err.into()))?;
         Ok(holder.is_some_and(|(kind, id)| fence_host_matches(principal, &kind, &id)))
+    }
+
+    async fn held(&self, principal: &Principal) -> Result<Vec<GitFenceClaim>, Problem> {
+        let Some(Workload::Session(session)) = principal.workload() else {
+            return Ok(Vec::new());
+        };
+        let store_down = |err: daimyo_store::StoreError| {
+            tracing::warn!(error = %err, "git proxy could not list held leases");
+            Problem::new(ProblemKind::Unavailable)
+                .with_detail("the member's leases could not be read")
+                .with_extra("retry_after", json!(5))
+        };
+        let org = principal.org();
+        let mut tx = self.store.org_tx(org).await.map_err(store_down)?;
+        let held = daimyo_store::leases::held_by_session(&mut tx, org.as_str(), session.as_str())
+            .await
+            .map_err(store_down)?;
+        tx.commit().await.map_err(|err| store_down(err.into()))?;
+        Ok(held
+            .into_iter()
+            .map(|(resource, fencing_token)| GitFenceClaim {
+                resource,
+                fencing_token,
+            })
+            .collect())
     }
 }
 

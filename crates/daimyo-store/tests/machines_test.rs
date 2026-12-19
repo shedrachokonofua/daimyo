@@ -604,6 +604,42 @@ async fn a_fence_names_the_host_of_the_instance_holding_it() {
             "{org} {resource} {fence}"
         );
     }
+    // A swarm sandbox exec of the hosting session is fenced by exactly the
+    // exclusive leases its instances hold.
+    assert_eq!(
+        leases::held_by_session(&mut conn, "acme", "s-m1")
+            .await
+            .unwrap(),
+        [("git/so/app/cicada/a-1".to_owned(), token)]
+    );
+    let shared = leases::acquire(
+        &mut conn,
+        &leases::Request {
+            resource: "cache/cargo".into(),
+            mode: "shared".into(),
+            ..ask("l2")
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared.status, "held");
+    assert_eq!(
+        leases::held_by_session(&mut conn, "acme", "s-m1")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "a shared lease fences nothing"
+    );
+    for (org, session) in [("acme", "s-other"), ("other", "s-m1")] {
+        assert!(
+            leases::held_by_session(&mut conn, org, session)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{org} {session}"
+        );
+    }
     leases::release(&mut conn, "m1", Some("l1"), None)
         .await
         .unwrap();
@@ -612,6 +648,13 @@ async fn a_fence_names_the_host_of_the_instance_holding_it() {
             .await
             .unwrap(),
         None
+    );
+    assert!(
+        leases::held_by_session(&mut conn, "acme", "s-m1")
+            .await
+            .unwrap()
+            .is_empty(),
+        "a released lease fences nothing"
     );
 }
 

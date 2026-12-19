@@ -293,9 +293,9 @@ pub struct SwarmIdentity {
     pub alias: String,
 }
 
-/// A swarm's `sandbox` declaration (roadmap #17): members whose alias is in one of `roles`
-/// get a container of the swarm's one pod of the swarm-shared sandbox
-/// `class` for their shell and file tools.
+/// A swarm's `sandbox` declaration (roadmap #17): members whose alias is in
+/// one of `roles` get a container of the swarm's one pod of the
+/// swarm-shared sandbox `class` for their shell and file tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwarmSandboxSpec {
@@ -304,6 +304,30 @@ pub struct SwarmSandboxSpec {
     /// The roles whose members get a container: a member's alias is the role or
     /// `<role>-<n>`.
     pub roles: Vec<String>,
+    /// How a member's git pushes through the server's git proxy are fenced
+    /// (§10.3); `lease` unless set.
+    #[serde(default, skip_serializing_if = "PushFence::is_lease")]
+    pub push_fence: PushFence,
+}
+
+/// The fence on a swarm sandbox member's git pushes (§10.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PushFence {
+    /// Every command's git token is bound to the exclusive leases the
+    /// member's session holds when the command starts, found by the server:
+    /// a push needs each still held with the same fencing token, and a
+    /// member holding none cannot push at all. Fetches are never fenced.
+    #[default]
+    Lease,
+    /// Pushes are bounded by the member's git grants alone.
+    None,
+}
+
+impl PushFence {
+    fn is_lease(&self) -> bool {
+        *self == PushFence::Lease
+    }
 }
 
 impl SwarmSandboxSpec {

@@ -29,7 +29,7 @@ use daimyo_types::ids::OrgName;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::session::SessionState;
-use daimyo_types::swarm::SwarmSandboxSpec;
+use daimyo_types::swarm::{PushFence, SwarmSandboxSpec};
 use daimyo_types::workload::Workload;
 
 use super::{ExecEnvContext, ExecEvent, ExecRequest, SandboxService, resolve_image};
@@ -411,7 +411,7 @@ impl SandboxService {
                         stdin,
                         timeout + SHELL_GRACE,
                         usize::try_from(max_output_bytes).unwrap_or(usize::MAX),
-                        true,
+                        Some(member.spec.push_fence),
                     )
                     .await?;
                 shell_reply(out)
@@ -431,7 +431,7 @@ impl SandboxService {
                         input,
                         OP_TIMEOUT,
                         OP_REPLY_CAP,
-                        false,
+                        None,
                     )
                     .await?;
                 if out.truncated {
@@ -737,7 +737,7 @@ impl SandboxService {
         stdin: Vec<u8>,
         timeout: Duration,
         cap: usize,
-        hidden: bool,
+        git: Option<PushFence>,
     ) -> Result<Collected> {
         let req = ExecRequest {
             command: argv,
@@ -747,7 +747,11 @@ impl SandboxService {
             git_fence: None,
         };
         let mut hidden_env = Vec::new();
-        if hidden && let Some(hook) = &self.member_exec_env {
+        // A shell command gets the git proxy token (an exec of its own);
+        // file operations get nothing.
+        if let Some(push_fence) = git
+            && let Some(hook) = &self.member_exec_env
+        {
             let exec_id = ulid::Ulid::generate().to_string();
             hidden_env = hook
                 .env(ExecEnvContext {
@@ -756,6 +760,7 @@ impl SandboxService {
                     exec: &exec_id,
                     timeout,
                     git_fence: None,
+                    held_leases: push_fence == PushFence::Lease,
                     env: &req.env,
                 })
                 .await?;
@@ -973,6 +978,7 @@ mod tests {
         SwarmSandboxSpec {
             class: "swarm-vm".to_owned(),
             roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            push_fence: Default::default(),
         }
     }
 

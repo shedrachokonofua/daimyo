@@ -366,6 +366,32 @@ pub async fn fence_holder(
         .transpose()
 }
 
+/// The exclusive leases held now (unexpired) by machine instances that
+/// `session` hosts, as `(resource, fencing token)`, by resource: the fences
+/// a swarm sandbox exec of that member session is bound to (§10.3).
+pub async fn held_by_session(
+    conn: &mut PgConnection,
+    org: &str,
+    session: &str,
+) -> Result<Vec<(String, i64)>> {
+    sqlx::query(
+        "SELECT l.resource, l.fencing_token FROM leases l \
+         JOIN machine_instances m ON m.id = l.holder_instance \
+         WHERE l.org_id = $1 AND m.host_kind = 'session' AND m.host_id = $2 \
+         AND l.mode = 'exclusive' AND l.status = 'held' \
+         AND l.fencing_token IS NOT NULL \
+         AND (l.expires_at IS NULL OR l.expires_at > now()) \
+         ORDER BY l.resource, l.fencing_token",
+    )
+    .bind(org)
+    .bind(session)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| Ok((row.try_get("resource")?, row.try_get("fencing_token")?)))
+    .collect()
+}
+
 /// Locks several scopes in one global order, so two releases that touch
 /// the same scopes cannot deadlock.
 async fn lock_scopes(
