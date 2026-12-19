@@ -42,7 +42,7 @@ services:
   # MinIO is not published on Docker Hub any more, so the dev stack runs RustFS,
   # an S3-API-compatible server that speaks the same protocol on the same ports.
   minio:
-    image: rustfs/rustfs:latest@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
+    image: rustfs/rustfs:latest@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
     container_name: daimyo-minio
     command: ["/data"]
     environment:
@@ -63,7 +63,7 @@ services:
       retries: 24
 
   minio-init:
-    image: amazon/aws-cli:latest@sha256:9ebe8a39fbfab938899d029977e3ce225451d891e0c1ca2e7ac34a51d389cbc1
+    image: amazon/aws-cli:latest@sha256:ac9e777bb646806860458cb4f10d89301e3208f3c0e8d44dc20fc47af12d0835
     container_name: daimyo-minio-init
     depends_on:
       minio:
