@@ -2422,6 +2422,111 @@ pub struct SandboxClassSpec {
     /// `nix` on `PATH`. Ignored when the server has no Nix image configured.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub nix: bool,
+    /// The pod's `runtimeClassName` (for example `kata-swarm`); the server's
+    /// `[sandbox] runtimeClass` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_class_name: Option<String>,
+    /// Swarm-shared mode: the class backs a swarm's hands (one pod per
+    /// swarm, one container per member with hands) instead of standalone
+    /// sandboxes. See [`SwarmSharedSpec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<SwarmSharedSpec>,
+}
+
+/// A [`SandboxClassSpec`]'s swarm-shared mode.
+///
+/// The class's `resources.cpu`/`memory` (and `requests`) become pod-level
+/// resources (`spec.resources`), and no container states any, so each
+/// container may use the whole pod (one VM under Kata) while the scheduler
+/// and the runtime see one budget. `resources.workspace` sizes each
+/// container's own work volume. Every container runs the class image with a
+/// reaping init as PID 1 under the restricted security profile.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmSharedSpec {
+    /// Volumes every container mounts read-write, for caches members may
+    /// share (a package cache, a compiler cache). Their contents survive a
+    /// member's release; nothing else of a member's does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caches: Vec<SharedCache>,
+    /// How long the pod stays up with no member bound to it (default 15m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl: Option<Duration>,
+}
+
+/// One shared cache volume of a swarm-shared class.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedCache {
+    /// Volume name: a DNS label, unique within the class.
+    pub name: String,
+    /// Absolute mount path in every container, outside `/workspace`.
+    pub path: String,
+    /// `emptyDir` size limit, for example `20Gi`.
+    pub size: String,
+}
+
+impl SwarmSharedSpec {
+    /// The idle TTL, defaulting to 15 minutes.
+    pub fn idle_ttl(&self) -> StdDuration {
+        self.idle_ttl
+            .map_or(StdDuration::from_secs(15 * 60), |ttl| ttl.to_std())
+    }
+
+    /// What is wrong with the caches: names must be distinct DNS labels,
+    /// paths absolute, normalized and outside `/workspace`, sizes quantities.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        for cache in &self.caches {
+            let label = !cache.name.is_empty()
+                && cache.name.len() <= 40
+                && cache.name.starts_with(|c: char| c.is_ascii_lowercase())
+                && !cache.name.ends_with('-')
+                && cache
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            if !label {
+                out.push(format!(
+                    "swarm.caches name {:?} must be a DNS label of at most 40 characters",
+                    cache.name
+                ));
+            }
+            if !names.insert(cache.name.as_str()) {
+                out.push(format!("swarm.caches name {:?} is repeated", cache.name));
+            }
+            let path = &cache.path;
+            let normalized = path.starts_with('/')
+                && path.len() > 1
+                && !path.ends_with('/')
+                && path[1..]
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..");
+            if !normalized {
+                out.push(format!(
+                    "swarm.caches path {path:?} must be an absolute, normalized path"
+                ));
+            } else if path == "/workspace"
+                || path.starts_with("/workspace/")
+                || path == "/nix"
+                || path.starts_with("/nix/")
+                || path == "/opt/daimyo"
+                || path.starts_with("/opt/daimyo/")
+            {
+                out.push(format!(
+                    "swarm.caches path {path:?} overlaps /workspace, /nix or /opt/daimyo"
+                ));
+            }
+            if crate::quantity::value(&cache.size).is_none() {
+                out.push(format!(
+                    "swarm.caches size {:?} is not a Kubernetes quantity",
+                    cache.size
+                ));
+            }
+        }
+        out
+    }
 }
 
 impl schemars::JsonSchema for SandboxClassSpec {
@@ -2480,6 +2585,15 @@ struct SandboxClassSpecSchema {
     /// `nix` on `PATH`. Ignored when the server has no Nix image configured.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     nix: bool,
+    /// The pod's `runtimeClassName` (for example `kata-swarm`); the server's
+    /// `[sandbox] runtimeClass` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_class_name: Option<String>,
+    /// Swarm-shared mode: the class backs a swarm's hands (one pod per
+    /// swarm, one container per member with hands); `resources` become
+    /// pod-level and containers state none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swarm: Option<SwarmSharedSpec>,
 }
 
 impl SandboxClassSpec {

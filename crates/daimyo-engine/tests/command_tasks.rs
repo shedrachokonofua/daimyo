@@ -189,6 +189,8 @@ impl CommandHarness {
             max_ttl: CrdDuration::parse("10m").unwrap(),
             env: Default::default(),
             nix: false,
+            runtime_class_name: None,
+            swarm: None,
         })
         .unwrap();
 
@@ -205,6 +207,8 @@ impl CommandHarness {
             max_ttl: CrdDuration::parse("15m").unwrap(),
             env: Default::default(),
             nix: false,
+            runtime_class_name: None,
+            swarm: None,
         })
         .unwrap();
 
@@ -520,6 +524,8 @@ async fn command_task_validation_image_deadline_grants_and_idempotency() {
         max_ttl: CrdDuration::parse("10m").unwrap(),
         env: Default::default(),
         nix: false,
+        runtime_class_name: None,
+        swarm: None,
     })
     .unwrap();
     {
@@ -1309,6 +1315,8 @@ async fn command_task_conformance_lost_admit_class_change_restart_replay_one_zer
         max_ttl: CrdDuration::parse("10m").unwrap(),
         env: Default::default(),
         nix: false,
+        runtime_class_name: None,
+        swarm: None,
     })
     .unwrap();
     {

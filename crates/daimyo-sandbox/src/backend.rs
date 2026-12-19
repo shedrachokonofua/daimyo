@@ -89,6 +89,10 @@ pub struct SandboxLaunchRequest<'a> {
     pub env: &'a BTreeMap<String, String>,
     /// `SandboxClassSpec.nix`: the class opted in to the server's Nix runtime.
     pub nix: bool,
+    /// `SandboxClassSpec.runtimeClassName`; the server's when absent.
+    pub runtime_class: Option<&'a str>,
+    /// A swarm's hands pod instead of a single-container sandbox.
+    pub hands: Option<manifest::HandsLayout<'a>>,
 }
 
 /// Launches and cleans up sandbox compute in `<org>-tasks`.
@@ -160,6 +164,8 @@ impl SandboxBackend for KataPodSandboxBackend {
                 owner_task: req.owner_task,
                 env: req.env,
                 nix: req.nix,
+                runtime_class: req.runtime_class,
+                hands: req.hands,
             },
             &self.cfg,
         );
@@ -236,9 +242,14 @@ impl AgentSandboxBackend {
 
     /// Resolves the configured warm pool for `req`, returning `None` when the
     /// request must fall back to direct Pod creation (custom `image`, a Nix
-    /// class while Nix is configured, or an unmapped class).
+    /// class while Nix is configured, a hands pod, a class naming its own
+    /// runtime class, or an unmapped class).
     pub fn match_warm_pool(&self, req: &SandboxLaunchRequest<'_>) -> Option<&WarmPoolSpec> {
-        if req.custom_image || (req.nix && self.nix_configured) {
+        if req.custom_image
+            || (req.nix && self.nix_configured)
+            || req.hands.is_some()
+            || req.runtime_class.is_some()
+        {
             return None;
         }
         resolve_warm_pool(&self.warm_pools, req.org, req.class)

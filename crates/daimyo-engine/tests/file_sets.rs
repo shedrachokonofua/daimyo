@@ -413,6 +413,8 @@ impl Harness {
             max_ttl: CrdDuration::parse("10m").unwrap(),
             env: Default::default(),
             nix: false,
+            runtime_class_name: None,
+            swarm: None,
         })
         .unwrap();
 

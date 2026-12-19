@@ -80,6 +80,8 @@ mod tests {
             max_ttl: CrdDuration::parse("24h").unwrap(),
             env: std::collections::BTreeMap::new(),
             nix: false,
+            runtime_class_name: None,
+            swarm: None,
         }
     }
 

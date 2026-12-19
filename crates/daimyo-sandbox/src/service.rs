@@ -114,6 +114,10 @@ pub struct SandboxConfig {
     /// The server's static Nix runtime (`[nix]`), given to pods of classes
     /// with `nix: true`; `None` leaves every sandbox without Nix.
     pub nix: Option<NixConfig>,
+    /// The image holding the static `daimyo-exec` at
+    /// [`crate::manifest::EXEC_IMAGE_BIN`] (the sidecar image), which a
+    /// swarm's hands pod installs; empty leaves swarms without hands.
+    pub exec_image: String,
     /// How long a launch waits for its pod to run when no image is pulling.
     pub ready_timeout: std::time::Duration,
     /// How long, from the same start, a launch waits while the pod's image is
@@ -138,6 +142,7 @@ impl Default for SandboxConfig {
             image_pull_secrets: Vec::new(),
             warm_pools: BTreeMap::new(),
             nix: None,
+            exec_image: String::new(),
             ready_timeout: crate::readiness::DEFAULT_READY_TIMEOUT,
             image_pull_timeout: crate::readiness::DEFAULT_IMAGE_PULL_TIMEOUT,
         }
@@ -775,6 +780,14 @@ impl SandboxService {
         }
 
         let class = self.class_of(&mut tx, org, &req.class).await?;
+        if class.swarm.is_some() {
+            return Err(SandboxError::Invalid {
+                detail: format!(
+                    "sandbox class {} is swarm-shared: declare it as a swarm's hands instead",
+                    req.class
+                ),
+            });
+        }
         let image = resolve_image(&class, req.image.as_deref())?;
         let ttl = self.clamp_ttl(principal, req.ttl, &class, &mut tx).await?;
         self.enforce_quota(&mut tx, org).await?;
@@ -807,6 +820,7 @@ impl SandboxService {
         let launch_resources = class.resources.clone();
         let launch_env = class.env.clone();
         let launch_nix = class.nix;
+        let launch_runtime_class = class.runtime_class_name.clone();
         let ttl_seconds = ttl.num_seconds();
         // The launch runs in its own task: a caller that goes away (an MCP
         // client timing out, a proxy closing the request) drops this future,
@@ -827,6 +841,8 @@ impl SandboxService {
                 owner_task: owner_task.as_deref(),
                 env: &launch_env,
                 nix: launch_nix,
+                runtime_class: launch_runtime_class.as_deref(),
+                hands: None,
             };
             let result = match service.backend.launch(&req).await {
                 Ok(pod_name) => service

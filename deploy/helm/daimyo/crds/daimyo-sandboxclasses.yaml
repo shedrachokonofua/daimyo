@@ -84,6 +84,48 @@ spec:
                 - memory
                 - workspace
                 type: object
+              runtimeClassName:
+                description: |-
+                  The pod's `runtimeClassName` (for example `kata-swarm`); the server's
+                  `[sandbox] runtimeClass` when absent.
+                nullable: true
+                type: string
+              swarm:
+                description: |-
+                  Swarm-shared mode: the class backs a swarm's hands (one pod per
+                  swarm, one container per member with hands); `resources` become
+                  pod-level and containers state none.
+                nullable: true
+                properties:
+                  caches:
+                    description: |-
+                      Volumes every container mounts read-write, for caches members may
+                      share (a package cache, a compiler cache). Their contents survive a
+                      member's release; nothing else of a member's does.
+                    items:
+                      description: One shared cache volume of a swarm-shared class.
+                      properties:
+                        name:
+                          description: 'Volume name: a DNS label, unique within the class.'
+                          type: string
+                        path:
+                          description: Absolute mount path in every container, outside `/workspace`.
+                          type: string
+                        size:
+                          description: '`emptyDir` size limit, for example `20Gi`.'
+                          type: string
+                      required:
+                      - name
+                      - path
+                      - size
+                      type: object
+                    type: array
+                  idleTtl:
+                    description: How long the pod stays up with no member bound to it (default 15m).
+                    nullable: true
+                    pattern: ^[0-9]+(s|m|h|d)$
+                    type: string
+                type: object
             required:
             - defaultTtl
             - maxTtl

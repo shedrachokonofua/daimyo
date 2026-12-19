@@ -1601,6 +1601,29 @@ pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
             ));
         }
     }
+    if let Some(runtime_class) = &spec.runtime_class_name {
+        let valid = !runtime_class.is_empty()
+            && runtime_class.len() <= 253
+            && runtime_class.split('.').all(|label| {
+                !label.is_empty()
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            });
+        if !valid {
+            failures.push((
+                reason::INVALID_SPEC,
+                format!("runtimeClassName {runtime_class:?} is not a DNS subdomain"),
+            ));
+        }
+    }
+    if let Some(swarm) = &spec.swarm {
+        for problem in swarm.problems() {
+            failures.push((reason::INVALID_SPEC, problem));
+        }
+    }
     let reason = failures.first()?.0;
     let message = failures
         .into_iter()
@@ -2630,6 +2653,8 @@ mod tests {
             max_ttl: Duration::parse(max_ttl).unwrap(),
             env: BTreeMap::new(),
             nix: false,
+            runtime_class_name: None,
+            swarm: None,
         }
     }
 
@@ -2668,6 +2693,59 @@ mod tests {
         bad_val.env.insert("OK_KEY".to_owned(), "a\0b".to_owned());
         assert_eq!(
             class_reason(&bad_val).as_deref(),
+            Some(reason::INVALID_SPEC)
+        );
+    }
+
+    #[test]
+    fn swarm_shared_sandbox_class_checks_runtime_class_and_caches() {
+        use daimyo_types::crd::{SharedCache, SwarmSharedSpec};
+        let cache = |name: &str, path: &str, size: &str| SharedCache {
+            name: name.to_owned(),
+            path: path.to_owned(),
+            size: size.to_owned(),
+        };
+        let mut shared = sandbox_class("24h", "1h", "20Gi");
+        shared.runtime_class_name = Some("kata-swarm".to_owned());
+        shared.swarm = Some(SwarmSharedSpec {
+            caches: vec![cache("cargo", "/cache/cargo", "20Gi")],
+            idle_ttl: Some(Duration::parse("30m").unwrap()),
+        });
+        assert_eq!(class_reason(&shared), None);
+
+        let mut bad_runtime = shared.clone();
+        bad_runtime.runtime_class_name = Some("Kata_Swarm".to_owned());
+        assert_eq!(
+            class_reason(&bad_runtime).as_deref(),
+            Some(reason::INVALID_SPEC)
+        );
+        for bad in [
+            cache("Cargo", "/cache/cargo", "1Gi"),
+            cache("cargo", "cache/cargo", "1Gi"),
+            cache("cargo", "/cache/../etc", "1Gi"),
+            cache("cargo", "/workspace/cache", "1Gi"),
+            cache("cargo", "/nix/var", "1Gi"),
+            cache("cargo", "/opt/daimyo/bin", "1Gi"),
+            cache("cargo", "/cache/cargo", "lots"),
+        ] {
+            let mut class = shared.clone();
+            class.swarm = Some(SwarmSharedSpec {
+                caches: vec![bad.clone()],
+                idle_ttl: None,
+            });
+            assert_eq!(
+                class_reason(&class).as_deref(),
+                Some(reason::INVALID_SPEC),
+                "{bad:?}"
+            );
+        }
+        let mut repeated = shared.clone();
+        repeated.swarm = Some(SwarmSharedSpec {
+            caches: vec![cache("a", "/a", "1Gi"), cache("a", "/b", "1Gi")],
+            idle_ttl: None,
+        });
+        assert_eq!(
+            class_reason(&repeated).as_deref(),
             Some(reason::INVALID_SPEC)
         );
     }

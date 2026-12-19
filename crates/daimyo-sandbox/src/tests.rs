@@ -35,6 +35,8 @@ fn class() -> SandboxClassSpec {
         max_ttl: daimyo_types::crd::Duration::parse("24h").unwrap(),
         env: std::collections::BTreeMap::new(),
         nix: false,
+        runtime_class_name: None,
+        swarm: None,
     }
 }
 
@@ -52,6 +54,8 @@ fn task_pod() -> Value {
             owner_task: Some(TASK),
             env: &class.env,
             nix: false,
+            runtime_class: None,
+            hands: None,
         },
         &SandboxConfig::default(),
     ))
@@ -72,6 +76,8 @@ fn principal_pod() -> Value {
             owner_task: None,
             env: &class.env,
             nix: false,
+            runtime_class: None,
+            hands: None,
         },
         &SandboxConfig {
             runtime_class: "runc".to_owned(),
@@ -82,6 +88,7 @@ fn principal_pod() -> Value {
             nix: None,
             ready_timeout: crate::DEFAULT_READY_TIMEOUT,
             image_pull_timeout: crate::DEFAULT_IMAGE_PULL_TIMEOUT,
+            exec_image: String::new(),
         },
     ))
     .unwrap()
@@ -146,6 +153,8 @@ fn class_env_lands_on_the_sandbox_container_without_secret_refs() {
             owner_task: None,
             env: &class.env,
             nix: false,
+            runtime_class: None,
+            hands: None,
         },
         &SandboxConfig::default(),
     ))
@@ -211,6 +220,8 @@ fn a_zero_ttl_still_produces_a_live_pod() {
             owner_task: None,
             env: &class.env,
             nix: false,
+            runtime_class: None,
+            hands: None,
         },
         &SandboxConfig::default(),
     );
@@ -491,6 +502,8 @@ async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back
         owner_task: Some(TASK),
         env: &class.env,
         nix: false,
+        runtime_class: None,
+        hands: None,
     };
     let pool = backend
         .match_warm_pool(&fixed_req)
@@ -708,6 +721,8 @@ async fn agent_sandbox_backend_claims_warmpool_pod_and_falls_back_for_custom_ima
         owner_task: None,
         env: &class.env,
         nix: false,
+        runtime_class: None,
+        hands: None,
     };
     let resolved = backend.launch(&warm_req).await.unwrap();
     assert_eq!(resolved, claimed_pod_name);
@@ -765,6 +780,8 @@ fn nix_pod(
             owner_task: Some(TASK),
             env: &class.env,
             nix: class.nix,
+            runtime_class: None,
+            hands: None,
         },
         &SandboxConfig {
             nix: server_nix,
@@ -963,6 +980,8 @@ async fn a_nix_class_bypasses_warm_pools_only_while_nix_is_configured() {
         owner_task: None,
         env: &class.env,
         nix: true,
+        runtime_class: None,
+        hands: None,
     };
     assert!(backend(Some(nix_config())).match_warm_pool(&req).is_none());
     assert!(backend(None).match_warm_pool(&req).is_some());
@@ -1096,6 +1115,8 @@ async fn launch_direct(backend: &crate::backend::KataPodSandboxBackend) -> crate
             owner_task: None,
             env: &class.env,
             nix: false,
+            runtime_class: None,
+            hands: None,
         })
         .await
 }
@@ -1319,6 +1340,8 @@ async fn the_claim_wait_retries_transient_errors_and_fails_fast_when_unschedulab
         owner_task: None,
         env: &class.env,
         nix: false,
+        runtime_class: None,
+        hands: None,
     };
     assert_eq!(
         backend(false).launch(&req).await.expect("claimed pod runs"),
@@ -1328,4 +1351,210 @@ async fn the_claim_wait_retries_transient_errors_and_fails_fast_when_unschedulab
     let err = backend(true).launch(&req).await.expect_err("unschedulable");
     assert!(matches!(err, SandboxError::Unschedulable { .. }), "{err:?}");
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// A swarm-shared class as the owner's swarm VM uses it: pod-level 4 CPU /
+/// 8Gi limits over 2 CPU / 4Gi requests, `kata-swarm`, one shared cache.
+fn swarm_class() -> SandboxClassSpec {
+    SandboxClassSpec {
+        resources: Resources {
+            cpu: "4".to_owned(),
+            memory: "8Gi".to_owned(),
+            workspace: "10Gi".to_owned(),
+            requests: Some(daimyo_types::crd::ResourceRequests {
+                cpu: Some("2".to_owned()),
+                memory: Some("4Gi".to_owned()),
+            }),
+        },
+        runtime_class_name: Some("kata-swarm".to_owned()),
+        swarm: Some(daimyo_types::crd::SwarmSharedSpec {
+            caches: vec![daimyo_types::crd::SharedCache {
+                name: "build".to_owned(),
+                path: "/cache".to_owned(),
+                size: "20Gi".to_owned(),
+            }],
+            idle_ttl: None,
+        }),
+        ..class()
+    }
+}
+
+fn hands_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> Value {
+    serde_json::to_value(manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            class: CLASS,
+            image: class.image.as_deref().unwrap(),
+            resources: &class.resources,
+            ttl_seconds: 7200,
+            owner_task: None,
+            env: &class.env,
+            nix: class.nix,
+            runtime_class: class.runtime_class_name.as_deref(),
+            hands: Some(manifest::HandsLayout {
+                swarm: "01JSWARMAAAAAAAAAAAAAAAAAA",
+                containers,
+                shared: class.swarm.as_ref().unwrap(),
+            }),
+        },
+        cfg,
+    ))
+    .unwrap()
+}
+
+fn exec_cfg() -> SandboxConfig {
+    SandboxConfig {
+        exec_image: "registry.example/daimyo/daimyo-sidecar@sha256:feed".to_owned(),
+        ..SandboxConfig::default()
+    }
+}
+
+#[test]
+fn the_hands_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
+    let pod = hands_pod(&swarm_class(), 3, &exec_cfg());
+    let spec = &pod["spec"];
+    // The class's runtime class wins over the server's `kata`.
+    assert_eq!(spec["runtimeClassName"], "kata-swarm");
+    assert_eq!(
+        spec["resources"],
+        json!({"limits": {"cpu": "4", "memory": "8Gi"}, "requests": {"cpu": "2", "memory": "4Gi"}})
+    );
+    assert_eq!(spec["restartPolicy"], "Always");
+    assert_eq!(spec["automountServiceAccountToken"], false);
+    assert_eq!(spec["serviceAccountName"], "");
+    assert_eq!(spec["activeDeadlineSeconds"], 7200);
+    assert_eq!(
+        pod["metadata"]["labels"][manifest::LABEL_SWARM],
+        "01JSWARMAAAAAAAAAAAAAAAAAA"
+    );
+    assert_eq!(pod["metadata"]["labels"][LABEL_SANDBOX], SANDBOX);
+
+    let containers = spec["containers"].as_array().unwrap();
+    let names: Vec<&str> = containers
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["hand-0", "hand-1", "hand-2"]);
+    for (slot, container) in containers.iter().enumerate() {
+        assert_eq!(container["image"], IMAGE);
+        assert!(
+            container.get("resources").is_none(),
+            "a hand states no resources of its own: {container}"
+        );
+        assert_eq!(
+            container["command"],
+            json!([manifest::EXEC_BIN, "init"]),
+            "a reaping init is PID 1"
+        );
+        // PSA restricted.
+        let sc = &container["securityContext"];
+        assert_eq!(sc["runAsNonRoot"], true);
+        assert_eq!(sc["allowPrivilegeEscalation"], false);
+        assert_eq!(sc["capabilities"]["drop"], json!(["ALL"]));
+        assert_eq!(sc["seccompProfile"]["type"], "RuntimeDefault");
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        let mount = |path: &str| {
+            mounts
+                .iter()
+                .find(|m| m["mountPath"] == path)
+                .unwrap_or_else(|| panic!("no mount at {path}: {container}"))
+                .clone()
+        };
+        // Its own work volume, nobody else's.
+        assert_eq!(mount("/workspace")["name"], format!("work-{slot}"));
+        assert_eq!(mount("/opt/daimyo/bin")["readOnly"], true);
+        assert_eq!(mount("/cache")["name"], "cache-build");
+        assert!(mount("/cache").get("readOnly").is_none());
+        let env = container["env"].as_array().unwrap();
+        assert!(env.contains(&json!({"name": "HOME", "value": "/workspace/home"})));
+    }
+    let sc = &spec["securityContext"];
+    assert_eq!(sc["runAsNonRoot"], true);
+    assert_eq!(sc["seccompProfile"]["type"], "RuntimeDefault");
+
+    let init = spec["initContainers"].as_array().unwrap();
+    assert_eq!(init.len(), 1);
+    assert_eq!(init[0]["image"], exec_cfg().exec_image);
+    assert_eq!(
+        init[0]["command"],
+        json!([manifest::EXEC_IMAGE_BIN, "install", manifest::EXEC_BIN])
+    );
+    assert!(init[0].get("resources").is_none());
+
+    let volumes: Vec<&str> = spec["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        volumes,
+        ["daimyo-exec", "work-0", "work-1", "work-2", "cache-build"]
+    );
+    assert_eq!(spec["volumes"][1]["emptyDir"]["sizeLimit"], "10Gi");
+    assert_eq!(spec["volumes"][4]["emptyDir"]["sizeLimit"], "20Gi");
+    assert!(!pod.to_string().contains("secretKeyRef"));
+}
+
+#[test]
+fn a_nix_hands_pod_shares_one_store_and_installs_nix_without_resources() {
+    let mut class = swarm_class();
+    class.nix = true;
+    let cfg = SandboxConfig {
+        nix: Some(daimyo_types::nix::NixConfig::new(
+            "registry.example/daimyo/daimyo-nix@sha256:beef",
+        )),
+        ..exec_cfg()
+    };
+    let pod = hands_pod(&class, 2, &cfg);
+    let spec = &pod["spec"];
+    let init: Vec<&str> = spec["initContainers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        init,
+        ["install-exec", daimyo_types::nix::INSTALL_NIX_CONTAINER]
+    );
+    assert!(spec["initContainers"][1].get("resources").is_none());
+    let stores = spec["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["name"] == daimyo_types::nix::NIX_STORE_VOLUME)
+        .count();
+    assert_eq!(stores, 1);
+    for container in spec["containers"].as_array().unwrap() {
+        let mounts = container["volumeMounts"].as_array().unwrap();
+        assert!(mounts.iter().any(|m| m["mountPath"] == "/nix"));
+        assert!(container.get("resources").is_none());
+    }
+}
+
+#[test]
+fn a_standalone_class_can_name_its_runtime_class() {
+    let mut class = class();
+    class.runtime_class_name = Some("kata-reclaim".to_owned());
+    let pod = serde_json::to_value(manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            class: CLASS,
+            image: class.image.as_deref().unwrap(),
+            resources: &class.resources,
+            ttl_seconds: 60,
+            owner_task: None,
+            env: &class.env,
+            nix: false,
+            runtime_class: class.runtime_class_name.as_deref(),
+            hands: None,
+        },
+        &SandboxConfig::default(),
+    ))
+    .unwrap();
+    assert_eq!(pod["spec"]["runtimeClassName"], "kata-reclaim");
+    assert!(pod["spec"].get("resources").is_none());
 }

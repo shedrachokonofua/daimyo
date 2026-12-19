@@ -765,6 +765,11 @@ pub struct SandboxSection {
     /// absent: sandbox execs then get no git credential at all.
     #[serde(default)]
     pub git_proxy: Option<SandboxGitProxySection>,
+    /// The image holding the static `/daimyo-exec` that swarm hands pods
+    /// install (the sidecar image carries it); the launcher's sidecar image
+    /// when absent.
+    #[serde(default)]
+    pub exec_image: Option<String>,
 }
 
 /// `[sandbox.gitProxy]`: serve `/v1/git/` and hand every workload's sandbox

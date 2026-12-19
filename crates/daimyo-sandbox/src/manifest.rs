@@ -9,7 +9,7 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-use daimyo_types::crd::Resources;
+use daimyo_types::crd::{Resources, SwarmSharedSpec};
 use daimyo_types::ids::OrgName;
 use daimyo_types::nix::{self, NixConfig};
 
@@ -30,6 +30,24 @@ pub const LABEL_OWNER_TASK: &str = "daimyo.shdr.ch/owner-task";
 
 /// The single container of a sandbox pod.
 pub const CONTAINER: &str = "sandbox";
+
+/// Label carrying the swarm id on a swarm's hands pod.
+pub const LABEL_SWARM: &str = "daimyo.shdr.ch/swarm";
+/// Where every hands container sees `daimyo-exec` (a read-only volume).
+pub const EXEC_BIN: &str = "/opt/daimyo/bin/daimyo-exec";
+/// The directory of [`EXEC_BIN`].
+const EXEC_BIN_DIR: &str = "/opt/daimyo/bin";
+/// The volume holding [`EXEC_BIN`].
+const EXEC_BIN_VOLUME: &str = "daimyo-exec";
+/// Where the exec image (the sidecar image) holds the static `daimyo-exec`.
+pub const EXEC_IMAGE_BIN: &str = "/daimyo-exec";
+/// The init container copying `daimyo-exec` into [`EXEC_BIN_VOLUME`].
+const INSTALL_EXEC_CONTAINER: &str = "install-exec";
+
+/// The container of hands slot `slot`.
+pub fn hand_container(slot: u32) -> String {
+    format!("hand-{slot}")
+}
 
 /// Where the guest sees its scratch volume.
 pub const WORKSPACE_MOUNT: &str = "/workspace";
@@ -67,6 +85,21 @@ pub struct PodRequest<'a> {
     pub env: &'a BTreeMap<String, String>,
     /// `SandboxClassSpec.nix`: the class opted in to the server's Nix runtime.
     pub nix: bool,
+    /// `SandboxClassSpec.runtimeClassName`; the server's when absent.
+    pub runtime_class: Option<&'a str>,
+    /// A swarm's hands pod instead of a single-container sandbox.
+    pub hands: Option<HandsLayout<'a>>,
+}
+
+/// The shape of a swarm's hands pod ([`hands_pod`]).
+#[derive(Clone, Copy, Debug)]
+pub struct HandsLayout<'a> {
+    /// The swarm the pod serves.
+    pub swarm: &'a str,
+    /// One container per member that may hold hands at once.
+    pub containers: u32,
+    /// The class's swarm-shared settings.
+    pub shared: &'a SwarmSharedSpec,
 }
 
 /// Environment variable naming the Nix binary directory on a Nix sandbox
@@ -89,6 +122,9 @@ const NIX_CONFIG_SIZE: &str = "1Mi";
 /// container, a writable `/nix` store outside `/workspace` owned by the
 /// sandbox uid, `/etc/nix/nix.conf` and the Nix environment.
 pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
+    if let Some(hands) = req.hands {
+        return hands_pod(req, hands, cfg);
+    }
     let nix_cfg = cfg.nix.as_ref().filter(|_| req.nix);
     let pull_secrets = if cfg.image_pull_secrets.is_empty() {
         None
@@ -108,7 +144,7 @@ pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
             ..ObjectMeta::default()
         },
         spec: Some(PodSpec {
-            runtime_class_name: Some(cfg.runtime_class.clone()),
+            runtime_class_name: Some(runtime_class(req, cfg)),
             priority_class_name: (!cfg.priority_class.is_empty())
                 .then(|| cfg.priority_class.clone()),
             restart_policy: Some("Never".to_owned()),
@@ -124,6 +160,214 @@ pub fn sandbox_pod(req: &PodRequest<'_>, cfg: &SandboxConfig) -> Pod {
             ..PodSpec::default()
         }),
         ..Pod::default()
+    }
+}
+
+fn runtime_class(req: &PodRequest<'_>, cfg: &SandboxConfig) -> String {
+    req.runtime_class
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| cfg.runtime_class.clone(), str::to_owned)
+}
+
+fn pull_secrets(cfg: &SandboxConfig) -> Option<Vec<LocalObjectReference>> {
+    (!cfg.image_pull_secrets.is_empty()).then(|| {
+        cfg.image_pull_secrets
+            .iter()
+            .map(|name| LocalObjectReference { name: name.clone() })
+            .collect()
+    })
+}
+
+/// Builds a swarm's hands pod: one pod per swarm, `hands.containers`
+/// containers named [`hand_container`], each the class image with
+/// `daimyo-exec init` as its reaping PID 1, the restricted security
+/// profile, its own work volume at `/workspace` and no resources of its
+/// own. The class's CPU and memory are the pod's (`spec.resources`), so any
+/// one container may use all of it; under a statically sized Kata runtime
+/// class that is the whole VM.
+///
+/// An `install-exec` init container copies the static `daimyo-exec` from the
+/// exec image into a volume every container mounts read-only, so any class
+/// image works. The class's shared caches are emptyDirs mounted read-write
+/// in every container; a Nix class shares one `/nix` store.
+pub fn hands_pod(req: &PodRequest<'_>, hands: HandsLayout<'_>, cfg: &SandboxConfig) -> Pod {
+    let nix_cfg = cfg.nix.as_ref().filter(|_| req.nix);
+    let mut labels = labels(req);
+    labels.insert(LABEL_SWARM.to_owned(), hands.swarm.to_owned());
+    let mut init = vec![Container {
+        name: INSTALL_EXEC_CONTAINER.to_owned(),
+        image: Some(cfg.exec_image.clone()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(vec![
+            EXEC_IMAGE_BIN.to_owned(),
+            "install".to_owned(),
+            EXEC_BIN.to_owned(),
+        ]),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(vec![VolumeMount {
+            name: EXEC_BIN_VOLUME.to_owned(),
+            mount_path: EXEC_BIN_DIR.to_owned(),
+            ..VolumeMount::default()
+        }]),
+        ..Container::default()
+    }];
+    if let Some(nix_cfg) = nix_cfg {
+        let mut install = install_nix(req, cfg, nix_cfg);
+        // Pod-level resources cover init containers too.
+        install.resources = None;
+        init.push(install);
+    }
+    let containers = (0..hands.containers)
+        .map(|slot| hand(req, cfg, hands, slot, nix_cfg.is_some()))
+        .collect();
+    let mut volumes = vec![Volume {
+        name: EXEC_BIN_VOLUME.to_owned(),
+        empty_dir: Some(EmptyDirVolumeSource {
+            size_limit: Some(Quantity("64Mi".to_owned())),
+            ..EmptyDirVolumeSource::default()
+        }),
+        ..Volume::default()
+    }];
+    for slot in 0..hands.containers {
+        volumes.push(Volume {
+            name: work_volume(slot),
+            empty_dir: Some(EmptyDirVolumeSource {
+                size_limit: Some(Quantity(req.resources.workspace.clone())),
+                ..EmptyDirVolumeSource::default()
+            }),
+            ..Volume::default()
+        });
+    }
+    for cache in &hands.shared.caches {
+        volumes.push(Volume {
+            name: cache_volume(&cache.name),
+            empty_dir: Some(EmptyDirVolumeSource {
+                size_limit: Some(Quantity(cache.size.clone())),
+                ..EmptyDirVolumeSource::default()
+            }),
+            ..Volume::default()
+        });
+    }
+    if let Some(nix_cfg) = nix_cfg {
+        volumes.push(nix::bin_volume());
+        volumes.push(nix::store_volume(nix_cfg));
+        volumes.push(Volume {
+            name: nix::NIX_CONFIG_VOLUME.to_owned(),
+            empty_dir: Some(EmptyDirVolumeSource {
+                size_limit: Some(Quantity(NIX_CONFIG_SIZE.to_owned())),
+                ..EmptyDirVolumeSource::default()
+            }),
+            ..Volume::default()
+        });
+    }
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(pod_name(req.id)),
+            namespace: Some(daimyo_types::crd::tasks_namespace(req.org)),
+            labels: Some(labels),
+            ..ObjectMeta::default()
+        },
+        spec: Some(PodSpec {
+            runtime_class_name: Some(runtime_class(req, cfg)),
+            priority_class_name: (!cfg.priority_class.is_empty())
+                .then(|| cfg.priority_class.clone()),
+            // A container whose init dies comes back with a fresh root
+            // filesystem; its work volume and the pod stay.
+            restart_policy: Some("Always".to_owned()),
+            automount_service_account_token: Some(false),
+            active_deadline_seconds: Some(req.ttl_seconds.max(1)),
+            service_account_name: Some("".to_owned()),
+            enable_service_links: Some(false),
+            image_pull_secrets: pull_secrets(cfg),
+            security_context: Some(pod_security_context()),
+            resources: Some(resources(req.resources)),
+            init_containers: Some(init),
+            containers,
+            volumes: Some(volumes),
+            ..PodSpec::default()
+        }),
+        ..Pod::default()
+    }
+}
+
+/// The work volume of hands slot `slot`.
+fn work_volume(slot: u32) -> String {
+    format!("work-{slot}")
+}
+
+/// The volume of shared cache `name`.
+fn cache_volume(name: &str) -> String {
+    format!("cache-{name}")
+}
+
+/// `HOME` of every hands container: inside its own work volume, so a
+/// member's release wipes it.
+pub const HANDS_HOME: &str = "/workspace/home";
+
+fn hand(
+    req: &PodRequest<'_>,
+    cfg: &SandboxConfig,
+    hands: HandsLayout<'_>,
+    slot: u32,
+    has_nix: bool,
+) -> Container {
+    let mut env: Vec<EnvVar> = req
+        .env
+        .iter()
+        .filter(|(name, _)| !(has_nix && nix::is_managed_env(name)) && name.as_str() != "HOME")
+        .map(|(name, value)| EnvVar {
+            name: name.clone(),
+            value: Some(value.clone()),
+            ..EnvVar::default()
+        })
+        .collect();
+    env.push(EnvVar {
+        name: "HOME".to_owned(),
+        value: Some(HANDS_HOME.to_owned()),
+        ..EnvVar::default()
+    });
+    let mut mounts = vec![
+        VolumeMount {
+            name: work_volume(slot),
+            mount_path: WORKSPACE_MOUNT.to_owned(),
+            ..VolumeMount::default()
+        },
+        VolumeMount {
+            name: EXEC_BIN_VOLUME.to_owned(),
+            mount_path: EXEC_BIN_DIR.to_owned(),
+            read_only: Some(true),
+            ..VolumeMount::default()
+        },
+    ];
+    for cache in &hands.shared.caches {
+        mounts.push(VolumeMount {
+            name: cache_volume(&cache.name),
+            mount_path: cache.path.clone(),
+            ..VolumeMount::default()
+        });
+    }
+    if has_nix {
+        let nix_env = nix::runtime_env(req.env, None);
+        if !nix_env.iter().any(|var| var.name == "PATH") {
+            env.push(EnvVar {
+                name: NIX_BIN_ENV.to_owned(),
+                value: Some(nix::NIX_BIN_PATH.to_owned()),
+                ..EnvVar::default()
+            });
+        }
+        env.extend(nix_env);
+        mounts.extend(nix::runtime_mounts());
+    }
+    Container {
+        name: hand_container(slot),
+        image: Some(req.image.to_owned()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(vec![EXEC_BIN.to_owned(), "init".to_owned()]),
+        env: Some(env),
+        security_context: Some(restricted_security_context()),
+        volume_mounts: Some(mounts),
+        resources: None,
+        ..Container::default()
     }
 }
 

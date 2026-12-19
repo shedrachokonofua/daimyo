@@ -1012,6 +1012,11 @@ async fn sandbox_service(
             .collect(),
         // Only classes with `nix: true` use it.
         nix: config.nix.to_launcher_config(),
+        exec_image: config
+            .sandbox
+            .exec_image
+            .clone()
+            .unwrap_or_else(|| config.launcher.sidecar_image.clone()),
         ready_timeout: config
             .sandbox
             .ready_timeout_secs
