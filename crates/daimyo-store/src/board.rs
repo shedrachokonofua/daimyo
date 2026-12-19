@@ -175,8 +175,15 @@ pub async fn sweep(c: &mut PgConnection) -> Result<()> {
     sqlx::query("UPDATE board_items b SET status='failed',version=version+1,failure=jsonb_build_object('reason','delivery_failed')
        WHERE b.status='open' AND EXISTS (SELECT FROM session_job_deliveries d JOIN session_jobs j ON j.id=d.job_id
          WHERE j.result->>'itemId'=b.id AND d.state='refused' AND d.created_at>=b.updated_at)").execute(&mut *c).await?;
+    // A gone assignee fails a directly assigned item. A role-pooled item's
+    // holder is replaceable: a queued one goes back to the pool unassigned,
+    // and a held one returns there when its lease expires (`settle`).
     sqlx::query("UPDATE board_items b SET status='failed',version=version+1,failure=jsonb_build_object('reason','member_unavailable')
-       WHERE b.owner_run_id IS NOT NULL AND b.assignee IS NOT NULL AND b.status IN ('open','in_progress') AND NOT EXISTS (SELECT FROM sessions s
+       WHERE b.owner_run_id IS NOT NULL AND b.assignee IS NOT NULL AND b.metadata->>'role' IS NULL AND b.status IN ('open','in_progress') AND NOT EXISTS (SELECT FROM sessions s
+         WHERE s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed')
+         AND NOT EXISTS (SELECT FROM swarm_workflow_members m WHERE m.swarm_id=b.swarm_id AND m.alias=b.assignee)").execute(&mut *c).await?;
+    sqlx::query("UPDATE board_items b SET assignee=NULL,version=version+1,updated_at=now()
+       WHERE b.owner_run_id IS NOT NULL AND b.assignee IS NOT NULL AND b.metadata->>'role' IS NOT NULL AND b.status='open' AND NOT EXISTS (SELECT FROM sessions s
          WHERE s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee AND s.state<>'closed')
          AND NOT EXISTS (SELECT FROM swarm_workflow_members m WHERE m.swarm_id=b.swarm_id AND m.alias=b.assignee)").execute(&mut *c).await?;
 
