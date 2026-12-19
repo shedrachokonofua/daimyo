@@ -418,6 +418,38 @@ impl Authenticator {
         SubjectToken::from_verified(org, claims, (self.clock)())
     }
 
+    /// Verifies an exec-scoped git proxy token (§10.3).
+    ///
+    /// The org is read from the token's own `org` claim, then everything is
+    /// checked against that org alone: `iss` must be the org's issuer, the
+    /// signature must verify with one of the org's keys, `aud` must be
+    /// [`crate::GIT_PROXY_AUDIENCE`], `purpose` must be
+    /// [`crate::GIT_PROXY_PURPOSE`], `exp` must be in the future (no leeway)
+    /// and the claims must name a task or session of the org. A forged `org`
+    /// claim only selects keys that cannot verify the signature.
+    pub async fn verify_git_proxy_token(
+        &self,
+        token: &str,
+    ) -> Result<crate::GitProxyIdentity, AuthError> {
+        let unverified = jwt::unverified_claims(token)?;
+        let org = unverified
+            .get("org")
+            .and_then(Value::as_str)
+            .and_then(|org| OrgName::new(org).ok())
+            .ok_or(AuthError::InvalidClaims)?;
+        let iss = unverified
+            .get("iss")
+            .and_then(Value::as_str)
+            .ok_or(AuthError::InvalidClaims)?;
+        if !issuer_eq(iss, self.task_issuer.issuer_url(&org).as_str()) {
+            return Err(AuthError::UntrustedIssuer);
+        }
+        let claims = self
+            .task_claims(&org, token, Some(&[crate::GIT_PROXY_AUDIENCE.to_owned()]))
+            .await?;
+        crate::git_proxy::identity_from_verified(&org, claims, (self.clock)())
+    }
+
     /// The verified claims of a token signed with one of `org`'s keys.
     /// `audiences` of `None` accepts any `aud`.
     async fn task_claims(

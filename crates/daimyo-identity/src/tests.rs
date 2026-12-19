@@ -1980,3 +1980,161 @@ async fn swarm_claims_survive_issue_verify_and_token_exchange() {
     assert_eq!(after["swarm_id"], swarm_id.as_str());
     assert_eq!(after["swarm_alias"], "auth");
 }
+
+/// The workload principal a git proxy token is minted for.
+fn git_principal() -> Principal {
+    Principal::Workload {
+        trust: Default::default(),
+        org: org(),
+        project: ProjectName::new("marrow").unwrap(),
+        agent: AgentName::new("marrow").unwrap(),
+        workload: Workload::Session(SessionId::generate()),
+        revision: RevisionId::new("r-1").unwrap(),
+        act: Some(Actor {
+            sub: "user:shdrch".into(),
+            act: None,
+        }),
+        swarm: None,
+    }
+}
+
+#[tokio::test]
+async fn a_git_proxy_token_round_trips_and_is_no_runtime_identity() {
+    let signer = Arc::new(PerOrgSigner::default());
+    signer.add(&org(), "1");
+    let issuer = TaskTokenIssuer::new(base_url(), signer.clone());
+    let auth = task_authenticator(signer.clone());
+    let principal = git_principal();
+    let fence = crate::GitFenceClaim {
+        resource: "repo/so/app/cicada/a-1".into(),
+        fencing_token: 42,
+    };
+    let exp = Utc::now() + TimeDelta::minutes(5);
+    let token = issuer
+        .issue_git_proxy(&principal, "sb-1", "ex-1", Some(fence.clone()), exp)
+        .await
+        .unwrap();
+
+    let identity = auth.verify_git_proxy_token(&token).await.unwrap();
+    assert_eq!(identity.principal, principal);
+    assert_eq!(identity.sandbox, "sb-1");
+    assert_eq!(identity.exec, "ex-1");
+    assert_eq!(identity.fence, Some(fence));
+    assert_eq!(identity.expires_at.timestamp(), exp.timestamp());
+    let claims = jwt::unverified_claims(&token).unwrap();
+    assert_eq!(claims["aud"], crate::GIT_PROXY_AUDIENCE);
+    assert_eq!(claims["purpose"], crate::GIT_PROXY_PURPOSE);
+    assert_eq!(claims["jti"], "ex-1");
+
+    // Not a bearer for the API, and never exchangeable.
+    assert!(matches!(
+        auth.authenticate(&org(), &[], &token).await,
+        Err(AuthError::InvalidAudience)
+    ));
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &token).await,
+        Err(AuthError::PurposeBound)
+    ));
+
+    // A user has no workload grants to derive a token from.
+    let user = Principal::User {
+        org: org(),
+        id: "shdrch".into(),
+        groups: vec![],
+    };
+    assert!(matches!(
+        issuer.issue_git_proxy(&user, "sb", "ex", None, exp).await,
+        Err(crate::IssueError::NotAWorkload)
+    ));
+}
+
+#[tokio::test]
+async fn forged_expired_and_ordinary_tokens_are_not_git_proxy_tokens() {
+    let signer = Arc::new(PerOrgSigner::default());
+    let key = signer.add(&org(), "1");
+    let qa = OrgName::new("qa").unwrap();
+    let qa_key = signer.add(&qa, "1");
+    let issuer = TaskTokenIssuer::new(base_url(), signer.clone());
+    let auth = task_authenticator(signer.clone());
+    let principal = git_principal();
+
+    // Expired, even inside the bearer path's clock-skew leeway.
+    let past = issuer
+        .issue_git_proxy(
+            &principal,
+            "sb",
+            "ex",
+            None,
+            Utc::now() - TimeDelta::seconds(5),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.verify_git_proxy_token(&past).await,
+        Err(AuthError::Expired)
+    ));
+
+    // An ordinary task token, and one re-addressed to the git audience
+    // without the purpose, are refused.
+    let ordinary = issue_task_token(signer.clone(), &org()).await;
+    assert!(matches!(
+        auth.verify_git_proxy_token(&ordinary).await,
+        Err(AuthError::InvalidAudience)
+    ));
+    let good = issuer
+        .issue_git_proxy(
+            &principal,
+            "sb",
+            "ex",
+            None,
+            Utc::now() + TimeDelta::minutes(5),
+        )
+        .await
+        .unwrap();
+    let mut claims = jwt::unverified_claims(&good).unwrap();
+    claims["org"] = json!("qa");
+    claims["iss"] = json!("https://daimyo.example/orgs/qa");
+    // Re-signed with another org's key: the claims say `qa`, so `qa`'s key
+    // verifies, but the workload `sub` names `seven30`.
+    let cross = compact(&qa_key, "1", &claims);
+    assert!(matches!(
+        auth.verify_git_proxy_token(&cross).await,
+        Err(AuthError::InvalidTaskToken)
+    ));
+    // Claims rewritten without re-signing fail the signature.
+    let (head, _, sig) = {
+        let mut parts = good.split('.');
+        (
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+            parts.next().unwrap().to_owned(),
+        )
+    };
+    let mut tampered = jwt::unverified_claims(&good).unwrap();
+    tampered["sandbox"] = json!("another");
+    let forged = format!(
+        "{head}.{}.{sig}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&tampered).unwrap())
+    );
+    assert!(matches!(
+        auth.verify_git_proxy_token(&forged).await,
+        Err(AuthError::BadSignature)
+    ));
+    // A token claiming this org but signed with a key it never published.
+    let stranger = mint_key("1");
+    let mut unsigned = jwt::unverified_claims(&good).unwrap();
+    unsigned["exec"] = json!("ex-2");
+    assert!(matches!(
+        auth.verify_git_proxy_token(&compact(&stranger.key, "1", &unsigned))
+            .await,
+        Err(AuthError::BadSignature)
+    ));
+    // Any other purpose is refused.
+    let mut purposed = jwt::unverified_claims(&good).unwrap();
+    purposed["purpose"] = json!("deskplane-release");
+    assert!(matches!(
+        auth.verify_git_proxy_token(&compact(&key, "1", &purposed))
+            .await,
+        Err(AuthError::PurposeBound)
+    ));
+}

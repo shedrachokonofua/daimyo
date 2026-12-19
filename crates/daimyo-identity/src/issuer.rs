@@ -19,7 +19,9 @@ use crate::exchange::{
     EXCHANGED_TOKEN_TTL_SECONDS, ExchangedToken, SubjectToken, TOKEN_EXCHANGE_GRANT_TYPE,
     exchange_permitted,
 };
+use crate::git_proxy::{GIT_PROXY_AUDIENCE, GIT_PROXY_PURPOSE, GitFenceClaim, GitProxyExtra};
 use crate::signer::Signer;
+use daimyo_types::principal::Principal;
 
 /// Claims carried by a task token (§7.2).
 ///
@@ -97,6 +99,66 @@ impl TaskTokenIssuer {
         registered.purpose = purpose;
         let payload = serde_json::to_vec(&registered).map_err(|_| IssueError::Encode)?;
         self.sign(&claims.org, &kid, &payload).await
+    }
+
+    /// Signs an exec-scoped git proxy token for `principal` (§10.3): the
+    /// workload's identity claims, `aud` [`GIT_PROXY_AUDIENCE`], `purpose`
+    /// [`GIT_PROXY_PURPOSE`], the `sandbox` and `exec` it was minted for
+    /// (`jti` is the exec id), an optional lease `fence`, and `exp`.
+    ///
+    /// Refused for a user or service principal, which has no workload grants.
+    pub async fn issue_git_proxy(
+        &self,
+        principal: &Principal,
+        sandbox: &str,
+        exec: &str,
+        fence: Option<GitFenceClaim>,
+        exp: DateTime<Utc>,
+    ) -> Result<String, IssueError> {
+        let Principal::Workload {
+            trust,
+            org,
+            project,
+            agent,
+            workload,
+            revision,
+            act,
+            swarm,
+        } = principal
+        else {
+            return Err(IssueError::NotAWorkload);
+        };
+        let kid = self
+            .signer
+            .kid(org)
+            .await
+            .map_err(|err| IssueError::Signer(err.to_string()))?;
+        let issuer = self.issuer_url(org);
+        let claims = GitProxyClaims {
+            iss: issuer.as_str(),
+            sub: principal.sub(),
+            aud: GIT_PROXY_AUDIENCE,
+            purpose: GIT_PROXY_PURPOSE,
+            exp: u64::try_from(exp.timestamp()).unwrap_or(0),
+            iat: u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+            jti: exec,
+            org: org.as_str(),
+            project: project.as_str(),
+            agent: agent.as_str(),
+            run: workload.as_str(),
+            revision: revision.as_str(),
+            trust: *trust,
+            act: act.as_ref(),
+            swarm_id: swarm.as_ref().map(|s| s.id.as_str()),
+            swarm_alias: swarm.as_ref().map(|s| s.alias.as_str()),
+            extra: GitProxyExtra {
+                sandbox: sandbox.to_owned(),
+                exec: exec.to_owned(),
+                fence,
+            },
+        };
+        let payload = serde_json::to_vec(&claims).map_err(|_| IssueError::Encode)?;
+        self.sign(org, &kid, &payload).await
     }
 
     /// Exchanges `subject` for a token of the same workload addressed to
@@ -262,4 +324,30 @@ impl<'a> TokenClaims<'a> {
             purpose: None,
         }
     }
+}
+
+/// The payload of a git proxy token (§10.3).
+#[derive(Serialize)]
+struct GitProxyClaims<'a> {
+    iss: &'a str,
+    sub: String,
+    aud: &'a str,
+    purpose: &'a str,
+    exp: u64,
+    iat: u64,
+    jti: &'a str,
+    org: &'a str,
+    project: &'a str,
+    agent: &'a str,
+    run: &'a str,
+    revision: &'a str,
+    trust: daimyo_types::crd::AgentTrust,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    act: Option<&'a Actor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_alias: Option<&'a str>,
+    #[serde(flatten)]
+    extra: GitProxyExtra,
 }

@@ -63,6 +63,11 @@ pub enum IssueError {
     /// Claims could not be serialized into a JWT payload.
     #[error("task claims could not be encoded")]
     Encode,
+
+    /// The principal is not a workload: only a task or a session has a
+    /// token of its own to derive one from.
+    #[error("only a workload principal can be issued a workload token")]
+    NotAWorkload,
 }
 
 /// Why a workload token was not exchanged for another audience (§7.6).
