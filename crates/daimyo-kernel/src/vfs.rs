@@ -76,7 +76,10 @@ pub fn within(root: &str, path: &str) -> bool {
     if root == "/" {
         return path.starts_with('/');
     }
-    path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// `path` relative to `root` when strictly beneath it (`/work`, `/work/a/b`

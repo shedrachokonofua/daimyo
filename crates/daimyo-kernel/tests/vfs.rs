@@ -4,9 +4,9 @@
 //! collide; sources from a small alphabet with patterns.
 
 use daimyo_kernel::vfs::{
-    Access, Ceiling, ClaimRefusal, Live, MAX_MOUNTS, MountRefusal, WriteRefusal, admitted, claim,
-    check_write, contains, mountable, narrows, nested, relative, releasable, restored, valid_path,
-    within,
+    Access, Ceiling, ClaimRefusal, Live, MAX_MOUNTS, MountRefusal, WriteRefusal, admitted,
+    check_write, claim, contains, mountable, narrows, nested, relative, releasable, restored,
+    valid_path, within,
 };
 use proptest::prelude::*;
 
@@ -19,8 +19,18 @@ fn path() -> impl Strategy<Value = String> {
 }
 
 fn raw_path() -> impl Strategy<Value = String> {
-    prop::collection::vec(prop_oneof!["a", "", ".", "..", "/", "b\0"], 0..5)
-        .prop_map(|s| s.concat())
+    prop::collection::vec(
+        prop_oneof![
+            Just("a"),
+            Just(""),
+            Just("."),
+            Just(".."),
+            Just("/"),
+            Just("b\0")
+        ],
+        0..5,
+    )
+    .prop_map(|s| s.concat())
 }
 
 fn source() -> impl Strategy<Value = String> {
