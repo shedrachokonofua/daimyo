@@ -13,6 +13,7 @@
 //! | [`grant`] | data-store grant actions and reuse | `INV-AUTH-2, 3` |
 //! | [`member`] | workflow member runs across a swarm's close | `INV-BOARD-8` |
 //! | [`pool`] | role pool growth for `scaleOn: board` | `INV-BOARD-6` |
+//! | [`vfs`] | workspace mount narrowing, single live copy and fencing | `INV-VFS-1..5` |
 //!
 //! Rules every module keeps, so Verus can check the same source rustc
 //! builds: no dependencies, no clocks, randomness, I/O or globals; inputs
@@ -36,3 +37,4 @@ pub mod lease;
 pub mod member;
 pub mod pool;
 pub mod task;
+pub mod vfs;
