@@ -108,6 +108,10 @@ printf '%s\n' "$sts" | grep -Fqx '            sizeLimit: 20Gi' \
   || fail "runs emptyDir does not default to sizeLimit 20Gi"
 printf '%s\n' "$sts" | grep -Fqx '              mountPath: /var/lib/daimyo-molecule/runs' \
   || fail "runs emptyDir is not mounted at /var/lib/daimyo-molecule/runs"
+printf '%s\n' "$sts" | grep -Fqx '              mountPath: /tmp' \
+  || fail "molecule container has no writable /tmp (readOnlyRootFilesystem)"
+printf '%s\n' "$sts" | grep -Fqx '            sizeLimit: 1Gi' \
+  || fail "tmp emptyDir does not default to sizeLimit 1Gi"
 printf '%s\n' "$sts" | grep -Fqx '              mountPath: /var/run/daimyo/molecule' \
   || fail "token Secret is not mounted at /var/run/daimyo/molecule"
 printf '%s\n' "$sts" | grep -Fqx '            secretName: rel-daimyo-molecule-token' \
@@ -249,8 +253,11 @@ persisted="$(render --set molecule.enabled=true \
   --set molecule.cache.maxBytes=4294967296 \
   --set molecule.cache.memoryMaxBytes=536870912)"
 p_sts="$(printf '%s\n' "$persisted" | doc_of StatefulSet rel-daimyo-molecule)"
-printf '%s\n' "$p_sts" | grep -Fq 'emptyDir:' \
+# Only the runs volume moves to the claim; the /tmp emptyDir stays.
+printf '%s\n' "$p_sts" | grep -Fqx '        - name: runs' \
   && fail "molecule.runs.persistence.enabled=true still renders emptyDir"
+printf '%s\n' "$p_sts" | grep -Fqx '        - name: tmp' \
+  || fail "molecule.runs.persistence.enabled=true drops the /tmp emptyDir"
 printf '%s\n' "$p_sts" | grep -Fqx '        fsGroup: 65532' \
   || fail "molecule.runs.persistence.enabled=true lacks pod securityContext.fsGroup: 65532"
 printf '%s\n' "$p_sts" | grep -Fqx '  volumeClaimTemplates:' \

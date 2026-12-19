@@ -168,6 +168,9 @@ molecule:
       enabled: false
       storageClass: ""
       size: 20Gi
+  # -- sizeLimit of each runner's writable `/tmp` emptyDir (the root
+  # filesystem is read-only; remote skill fetches stage there).
+  tmpVolumeSize: 1Gi
   # -- Node selector for runner pods. The runner image is single-arch; on a
   # mixed-arch cluster pin the pool to it (e.g. `kubernetes.io/arch: amd64`).
   nodeSelector: {}

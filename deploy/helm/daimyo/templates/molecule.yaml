@@ -204,6 +204,8 @@ spec:
               readOnly: true
             - name: runs
               mountPath: /var/lib/daimyo-molecule/runs
+            - name: tmp
+              mountPath: /tmp
             {{- with .Values.molecule.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -225,6 +227,11 @@ spec:
           emptyDir:
             sizeLimit: {{ .Values.molecule.runs.volumeSize }}
         {{- end }}
+        - name: tmp
+          # The root filesystem is read-only; scratch files (remote skill
+          # fetches, `with_remote_skills`) need a writable /tmp.
+          emptyDir:
+            sizeLimit: {{ .Values.molecule.tmpVolumeSize | default "1Gi" }}
         {{- with .Values.molecule.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
