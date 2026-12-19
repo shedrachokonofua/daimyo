@@ -523,6 +523,20 @@ when {
   resource has owner && principal has sub && resource.owner == principal.sub
 };
 
+// Org admins may read (never use, close or rewind) any session in their own
+// org, so an operator can follow sessions owned by service principals such as
+// swarm members, which inherit the swarm owner. Rule 1 already confines this
+// to the admin's org; the condition restates it so the widening stands alone.
+@id("baseline-session-admin-read")
+permit (
+  principal is User in Group::"admin",
+  action == Action::"session::read",
+  resource is Session
+)
+when {
+  resource has org && principal has org && resource.org == principal.org
+};
+
 // Schedule definitions and controls default to org admins. Services receive
 // scoped grants from org/project policy, never an implicit org-wide permit.
 // Schedule -> Project -> Org ancestry also supports project-group policies.

@@ -1385,6 +1385,74 @@ fn session_use_read_close_are_owner_only() {
     }
 }
 
+#[test]
+fn org_admins_may_read_but_not_drive_any_session_in_their_org() {
+    let authz = authorizer(&[]);
+    let admin = || user("seven30", "operator", &["admin"]);
+    let members = || session_resource("seven30", "service:cicada", "marrow.say");
+
+    let read = authz.evaluate(&request(admin(), Action::SessionRead, members()));
+    assert!(read.allowed, "an org admin may read, got {read:?}");
+    assert_eq!(
+        read.policy_ids,
+        vec!["baseline-session-admin-read".to_owned()]
+    );
+
+    for action in [
+        Action::SessionUse,
+        Action::SessionClose,
+        Action::SessionRewind,
+    ] {
+        let denied = authz.evaluate(&request(admin(), action, members()));
+        assert!(
+            !denied.allowed,
+            "an org admin may not {action} another's session, got {denied:?}"
+        );
+    }
+
+    let cross_org = authz.evaluate(&request(
+        admin(),
+        Action::SessionRead,
+        session_resource("attaining", "service:cicada", "marrow.say"),
+    ));
+    assert!(
+        !cross_org.allowed,
+        "an admin may not read another org's sessions, got {cross_org:?}"
+    );
+
+    let other_admin = authz.evaluate(&request(
+        user("attaining", "operator", &["admin"]),
+        Action::SessionRead,
+        members(),
+    ));
+    assert!(
+        !other_admin.allowed,
+        "another org's admin may not read, got {other_admin:?}"
+    );
+
+    for groups in [&[][..], &["developers"][..]] {
+        let non_admin = authz.evaluate(&request(
+            user("seven30", "other", groups),
+            Action::SessionRead,
+            members(),
+        ));
+        assert!(
+            !non_admin.allowed,
+            "a non-admin user may not read others' sessions ({groups:?}), got {non_admin:?}"
+        );
+    }
+
+    let service_reader = authz.evaluate(&request(
+        service("seven30", "ci:seven30/marrow"),
+        Action::SessionRead,
+        members(),
+    ));
+    assert!(
+        !service_reader.allowed,
+        "services get no admin read, got {service_reader:?}"
+    );
+}
+
 fn schedule_workflow_resource(workflow: &str) -> Resource {
     Resource::Workflow {
         org: org("seven30"),
