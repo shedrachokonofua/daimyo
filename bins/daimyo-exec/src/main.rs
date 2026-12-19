@@ -18,7 +18,7 @@ mod linux_main {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use daimyo_exec::proto::{Reply, Request};
+    use daimyo_exec::proto::{Reply, Request, TargetReply, TargetRequest};
     use daimyo_exec::{EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, Outcome, Policy};
 
     const USAGE: &str = "usage:
@@ -28,6 +28,7 @@ mod linux_main {
   daimyo-exec shell --work <dir> [--rw <dir>]... [--read-only] [--home <dir>]
                     [--cwd <rel>] [--nix-develop] [--timeout-ms <n>] -- <script>
   daimyo-exec op --work <dir> [--rw <dir>]... [--read-only]   (JSON request on stdin)
+  daimyo-exec target --work <dir> [--rw <dir>]... [--read-only]   (JSON target request on stdin)
   daimyo-exec reset [--clean <dir>]...";
 
     fn fail(message: impl std::fmt::Display) -> ! {
@@ -101,6 +102,7 @@ mod linux_main {
             }
             Some("shell") => shell(parse(args)),
             Some("op") => op(parse(args)),
+            Some("target") => target(parse(args)),
             Some("reset") => {
                 let args = parse(args);
                 if let Err(e) = daimyo_exec::reset(&args.clean) {
@@ -190,6 +192,30 @@ mod linux_main {
             Ok(req) => match args.policy.apply() {
                 Err(e) => Reply::failed(e),
                 Ok(_) => daimyo_exec::serve(&args.policy.work, req),
+            },
+        };
+        let mut stdout = std::io::stdout().lock();
+        let _ = serde_json::to_writer(&mut stdout, &reply);
+        let _ = stdout.write_all(b"\n");
+    }
+
+    fn target(args: Args) {
+        require_work(&args);
+        let mut input = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut input) {
+            fail(format!("stdin: {e}"));
+        }
+        let failed = |message: String| TargetReply::Failed { message };
+        let reply = match serde_json::from_slice::<TargetRequest>(&input) {
+            Err(e) => failed(format!("invalid request: {e}")),
+            Ok(TargetRequest::Put { .. } | TargetRequest::Remove { .. })
+                if args.policy.read_only =>
+            {
+                failed("the workspace is read-only for this call".to_owned())
+            }
+            Ok(req) => match args.policy.apply() {
+                Err(e) => failed(e),
+                Ok(_) => daimyo_exec::target::serve(&args.policy.work, req),
             },
         };
         let mut stdout = std::io::stdout().lock();

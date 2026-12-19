@@ -33,6 +33,9 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
+#[cfg(target_os = "linux")]
+pub mod target;
+
 /// Exit code of `shell` when its script ran past `--timeout-ms` and was
 /// killed; stderr ends with [`TIMEOUT_MARKER`].
 pub const EXIT_TIMED_OUT: i32 = 197;

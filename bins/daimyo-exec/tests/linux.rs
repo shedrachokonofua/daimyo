@@ -471,3 +471,225 @@ fn op_serves_json_requests_under_confinement() {
         }
     );
 }
+
+mod target_ops {
+    use super::*;
+    use daimyo_exec::proto::{Entry, TargetReply, TargetRequest};
+    use daimyo_exec::target;
+
+    fn entry(path: &str, content: &str, executable: bool) -> Entry {
+        Entry {
+            path: path.into(),
+            content: content.as_bytes().to_vec(),
+            executable,
+            link: None,
+        }
+    }
+
+    fn scan(
+        work: &Path,
+        root: &str,
+        names: &[&str],
+        paths: &[&str],
+    ) -> Vec<(String, u64, bool, Option<String>)> {
+        match target::serve(
+            work,
+            TargetRequest::Scan {
+                root: root.into(),
+                skip_names: names.iter().map(|s| (*s).into()).collect(),
+                skip_paths: paths.iter().map(|s| (*s).into()).collect(),
+            },
+        ) {
+            TargetReply::Tree { entries } => entries
+                .into_iter()
+                .map(|e| (e.path, e.size, e.executable, e.link))
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn put_scan_pull_remove_follow_local_dir_semantics() {
+        let (dir, work) = tree();
+        // An absent root scans empty; a put creates it.
+        assert!(scan(&work, "app", &[], &[]).is_empty());
+        let put = target::serve(
+            &work,
+            TargetRequest::Put {
+                root: "app".into(),
+                entries: vec![
+                    entry("src/main.rs", "fn main() {}\n", false),
+                    entry("run.sh", "#!/bin/sh\n", true),
+                    entry("target/debug/out", "built", false),
+                    Entry {
+                        path: "latest".into(),
+                        content: Vec::new(),
+                        executable: false,
+                        link: Some("src/main.rs".into()),
+                    },
+                ],
+            },
+        );
+        assert_eq!(put, TargetReply::Done);
+        assert_eq!(
+            scan(&work, "app", &["target"], &[]),
+            [
+                (
+                    "latest".to_owned(),
+                    0,
+                    false,
+                    Some("src/main.rs".to_owned())
+                ),
+                ("run.sh".to_owned(), 10, true, None),
+                ("src/main.rs".to_owned(), 13, false, None),
+            ]
+        );
+        assert_eq!(scan(&work, "app", &[], &["src"]).len(), 3);
+        let TargetReply::Tree { entries } = target::serve(
+            &work,
+            TargetRequest::Scan {
+                root: "app".into(),
+                skip_names: Vec::new(),
+                skip_paths: Vec::new(),
+            },
+        ) else {
+            panic!()
+        };
+        let main = entries.iter().find(|e| e.path == "src/main.rs").unwrap();
+        // sha256("fn main() {}\n")
+        assert_eq!(
+            main.sha256,
+            "536e506bb90914c243a12b397b9a998f85ae2cbd9ba02dfd03a9e155ca5ca0f4"
+        );
+
+        // A file in the way of a parent is replaced by a directory, a
+        // directory in the way of a file by the file.
+        assert_eq!(
+            target::serve(
+                &work,
+                TargetRequest::Put {
+                    root: "app".into(),
+                    entries: vec![
+                        entry("run.sh/inner", "x", false),
+                        entry("src", "now a file", false)
+                    ],
+                },
+            ),
+            TargetReply::Done
+        );
+        assert!(work.join("app/run.sh").is_dir());
+        assert!(work.join("app/src").is_file());
+
+        let pulled = target::serve(
+            &work,
+            TargetRequest::Pull {
+                root: "app".into(),
+                paths: vec!["latest".into(), "src".into(), "missing".into()],
+            },
+        );
+        assert_eq!(
+            pulled,
+            TargetReply::Entries {
+                entries: vec![
+                    Entry {
+                        path: "latest".into(),
+                        content: Vec::new(),
+                        executable: false,
+                        link: Some("src/main.rs".into()),
+                    },
+                    entry("src", "now a file", false),
+                ]
+            }
+        );
+        assert_eq!(
+            target::serve(
+                &work,
+                TargetRequest::Remove {
+                    root: "app".into(),
+                    paths: vec![
+                        "run.sh/inner".into(),
+                        "target/debug/out".into(),
+                        "nope/x".into()
+                    ],
+                },
+            ),
+            TargetReply::Done
+        );
+        assert!(!work.join("app/run.sh").exists(), "emptied directories go");
+        assert!(!work.join("app/target").exists());
+
+        // Nothing leaves the work root.
+        symlink(dir.path().join("outside"), work.join("out")).unwrap();
+        for req in [
+            TargetRequest::Put {
+                root: "out".into(),
+                entries: vec![entry("x", "x", false)],
+            },
+            TargetRequest::Put {
+                root: "app".into(),
+                entries: vec![entry("../x", "x", false)],
+            },
+            TargetRequest::Pull {
+                root: "../outside".into(),
+                paths: vec!["secret".into()],
+            },
+        ] {
+            assert!(
+                matches!(
+                    target::serve(&work, req.clone()),
+                    TargetReply::Failed { .. }
+                ),
+                "{req:?}"
+            );
+        }
+        // A link inside the root is content: a put through it replaces it.
+        symlink(dir.path().join("outside"), work.join("app/via")).unwrap();
+        target::serve(
+            &work,
+            TargetRequest::Put {
+                root: "app".into(),
+                entries: vec![entry("via/secret", "mine", false)],
+            },
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("outside/secret")).unwrap(),
+            "secret alpha\n"
+        );
+        assert!(work.join("app/via").is_dir());
+    }
+
+    #[test]
+    fn the_target_mode_refuses_writes_when_read_only() {
+        let (_dir, work) = tree();
+        let run = |extra: &[&str], body: &str| {
+            let mut child = Command::new(BIN)
+                .args(["target", "--work"])
+                .arg(&work)
+                .args(extra)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write as _;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(body.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            serde_json::from_slice::<TargetReply>(&out.stdout).unwrap()
+        };
+        let put = r#"{"op":"put","root":"app","entries":[{"path":"a","content":"eA=="}]}"#;
+        assert!(matches!(
+            run(&["--read-only"], put),
+            TargetReply::Failed { .. }
+        ));
+        if daimyo_exec::landlock_abi().is_none() {
+            eprintln!("skipping the confined half: no Landlock");
+            return;
+        }
+        assert_eq!(run(&[], put), TargetReply::Done);
+        assert_eq!(fs::read_to_string(work.join("app/a")).unwrap(), "x");
+    }
+}

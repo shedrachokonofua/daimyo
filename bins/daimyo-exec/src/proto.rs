@@ -1,6 +1,6 @@
 //! The hands protocol: one JSON [`Request`] in, one JSON [`Reply`] out.
 //!
-//! The server's `POST /v1/swarms/{id}/hands/ops` takes a [`Request`] from a
+//! The server's `POST /v1/swarms/{id}/hands/calls` takes a [`Request`] from a
 //! member and answers a [`Reply`]. It runs [`Request::Exec`] itself through
 //! `daimyo-exec shell`, and hands every other request to `daimyo-exec op` on
 //! stdin, whose stdout is the reply. Paths are relative to the member's work
@@ -207,6 +207,110 @@ pub struct Describe {
     /// Native commands known to be available.
     #[serde(default)]
     pub commands: Vec<String>,
+}
+
+/// One operation of the server's workspace materialization (roadmap #42)
+/// on a directory `root` under the work root: never a member's request.
+/// Paths are relative to `root`. `daimyo-exec target` takes one on stdin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+pub enum TargetRequest {
+    /// Every regular file and symlink under `root`, hashed, not descending
+    /// into directories named in `skipNames` or at a path in `skipPaths`.
+    #[serde(rename_all = "camelCase")]
+    Scan {
+        /// The directory, relative to the work root.
+        root: String,
+        /// Directory names skipped at any depth.
+        #[serde(default)]
+        skip_names: Vec<String>,
+        /// Root-relative directories skipped with everything below.
+        #[serde(default)]
+        skip_paths: Vec<String>,
+    },
+    /// Writes each entry, replacing whatever is at its path; a file or
+    /// link in the way of a parent is replaced by a directory.
+    #[serde(rename_all = "camelCase")]
+    Put {
+        /// The directory, relative to the work root.
+        root: String,
+        /// The files and links.
+        entries: Vec<Entry>,
+    },
+    /// Removes the files and links at `paths`, then directories left empty.
+    #[serde(rename_all = "camelCase")]
+    Remove {
+        /// The directory, relative to the work root.
+        root: String,
+        /// The paths.
+        paths: Vec<String>,
+    },
+    /// The files and links at `paths` (missing ones left out).
+    #[serde(rename_all = "camelCase")]
+    Pull {
+        /// The directory, relative to the work root.
+        root: String,
+        /// The paths.
+        paths: Vec<String>,
+    },
+}
+
+/// A file or symlink with its bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    /// Path relative to the target root.
+    pub path: String,
+    /// The body of a file (empty for a link).
+    #[serde(default, with = "b64")]
+    pub content: Vec<u8>,
+    /// Any execute bit (files only).
+    #[serde(default)]
+    pub executable: bool,
+    /// The target of a symlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// A scanned file or symlink.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryMeta {
+    /// Path relative to the target root.
+    pub path: String,
+    /// Size in bytes (0 for a link).
+    pub size: u64,
+    /// Lowercase hex SHA-256 of the body (of the link target for a link).
+    pub sha256: String,
+    /// Any execute bit (files only).
+    #[serde(default)]
+    pub executable: bool,
+    /// The target of a symlink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+/// The answer to a [`TargetRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "camelCase")]
+pub enum TargetReply {
+    /// What a scan found.
+    Tree {
+        /// By path.
+        entries: Vec<EntryMeta>,
+    },
+    /// What a pull read.
+    Entries {
+        /// By path.
+        entries: Vec<Entry>,
+    },
+    /// A put or remove happened.
+    Done,
+    /// It failed.
+    Failed {
+        /// Why.
+        message: String,
+    },
 }
 
 #[cfg(test)]
