@@ -4259,6 +4259,7 @@ dependencies = [
 [[package]]
 name = "molecule-cli"
 version = "0.1.0"
+source = "git+https://github.com/shedrachokonofua/molecule.git?rev=288ccd964412f59b9928b2cf35d1ec2e13a1e54b#288ccd964412f59b9928b2cf35d1ec2e13a1e54b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4284,6 +4285,7 @@ dependencies = [
 [[package]]
 name = "molecule-host"
 version = "0.1.0"
+source = "git+https://github.com/shedrachokonofua/molecule.git?rev=288ccd964412f59b9928b2cf35d1ec2e13a1e54b#288ccd964412f59b9928b2cf35d1ec2e13a1e54b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4317,6 +4319,7 @@ dependencies = [
 [[package]]
 name = "molecule-mcp"
 version = "0.1.0"
+source = "git+https://github.com/shedrachokonofua/molecule.git?rev=288ccd964412f59b9928b2cf35d1ec2e13a1e54b#288ccd964412f59b9928b2cf35d1ec2e13a1e54b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4343,6 +4346,7 @@ dependencies = [
 [[package]]
 name = "molecule-skills"
 version = "0.1.0"
+source = "git+https://github.com/shedrachokonofua/molecule.git?rev=288ccd964412f59b9928b2cf35d1ec2e13a1e54b#288ccd964412f59b9928b2cf35d1ec2e13a1e54b"
 dependencies = [
  "serde_json",
  "serde_yaml",

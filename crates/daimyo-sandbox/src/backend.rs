@@ -154,6 +154,7 @@ impl SandboxBackend for KataPodSandboxBackend {
             &PodRequest {
                 org: req.org,
                 id: req.id,
+                class: req.class,
                 image: req.image,
                 resources: req.resources,
                 ttl_seconds: req.ttl_seconds,
@@ -353,7 +354,7 @@ pub fn sandbox_claim_manifest(
 ) -> DynamicObject {
     let claim_name = manifest::pod_name(req.id);
     let namespace = daimyo_types::crd::tasks_namespace(req.org);
-    let labels = manifest::sandbox_labels(req.org, req.id, req.owner_task);
+    let labels = manifest::sandbox_labels(req.org, req.id, req.class, req.owner_task);
     let shutdown_time = req.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true);
 
     let mut spec = json!({

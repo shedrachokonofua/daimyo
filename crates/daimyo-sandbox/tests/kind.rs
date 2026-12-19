@@ -473,10 +473,12 @@ async fn the_reaper_deletes_an_expired_sandbox() {
             &PodRequest {
                 org: &OrgName::new(ORG).unwrap(),
                 id: SANDBOX,
+                class: "shell",
                 image: spec.image.as_deref().unwrap(),
                 resources: &spec.resources,
                 ttl_seconds: 60,
                 owner_task: None,
+                env: &spec.env,
             },
             &SandboxConfig::default(),
         ),

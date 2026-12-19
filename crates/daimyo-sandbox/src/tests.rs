@@ -8,11 +8,14 @@ use daimyo_types::crd::{Resources, SandboxClassSpec};
 use daimyo_types::ids::OrgName;
 
 use crate::error::SandboxError;
-use crate::manifest::{self, CONTAINER, LABEL_ORG, LABEL_OWNER_TASK, LABEL_SANDBOX, PodRequest};
+use crate::manifest::{
+    self, CONTAINER, LABEL_ORG, LABEL_OWNER_TASK, LABEL_SANDBOX, LABEL_SANDBOX_CLASS, PodRequest,
+};
 use crate::service::{ExecEvent, ExecRequest, SandboxConfig, SandboxView};
 
 const IMAGE: &str = "registry.example/daimyo/shell@sha256:abc123";
 const SANDBOX: &str = "01J9Z8GYB2M3N4P5Q6R7S8T9V0";
+const CLASS: &str = "shell";
 const TASK: &str = "01JAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn class() -> SandboxClassSpec {
@@ -38,6 +41,7 @@ fn task_pod() -> Value {
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
             id: SANDBOX,
+            class: CLASS,
             image: class.image.as_deref().unwrap(),
             resources: &class.resources,
             ttl_seconds: 3600,
@@ -56,6 +60,7 @@ fn principal_pod() -> Value {
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
             id: SANDBOX,
+            class: CLASS,
             image: class.image.as_deref().unwrap(),
             resources: &class.resources,
             ttl_seconds: 1800,
@@ -125,6 +130,7 @@ fn class_env_lands_on_the_sandbox_container_without_secret_refs() {
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
             id: SANDBOX,
+            class: CLASS,
             image: class.image.as_deref().unwrap(),
             resources: &class.resources,
             ttl_seconds: 3600,
@@ -165,6 +171,7 @@ fn the_labels_identify_the_org_sandbox_and_owning_task() {
     let labels = task_pod()["metadata"]["labels"].clone();
     assert_eq!(labels["daimyo.shdr.ch/org"], "seven30");
     assert_eq!(labels["daimyo.shdr.ch/sandbox"], SANDBOX);
+    assert_eq!(labels["daimyo.shdr.ch/sandbox-class"], CLASS);
     assert_eq!(labels["daimyo.shdr.ch/owner-task"], TASK);
     assert!(
         principal_pod()["metadata"]["labels"]
@@ -172,7 +179,12 @@ fn the_labels_identify_the_org_sandbox_and_owning_task() {
             .is_none(),
         "a principal-owned sandbox carries no owner-task label"
     );
-    let _ = (LABEL_ORG, LABEL_SANDBOX, LABEL_OWNER_TASK);
+    let _ = (
+        LABEL_ORG,
+        LABEL_SANDBOX,
+        LABEL_SANDBOX_CLASS,
+        LABEL_OWNER_TASK,
+    );
 }
 
 #[test]
@@ -182,6 +194,7 @@ fn a_zero_ttl_still_produces_a_live_pod() {
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
             id: SANDBOX,
+            class: CLASS,
             image: class.image.as_deref().unwrap(),
             resources: &class.resources,
             ttl_seconds: 0,
@@ -478,12 +491,17 @@ async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back
     assert_eq!(claim["metadata"]["namespace"], "personal-tasks");
     assert_eq!(claim["metadata"]["labels"][LABEL_ORG], "personal");
     assert_eq!(claim["metadata"]["labels"][LABEL_SANDBOX], SANDBOX);
+    assert_eq!(claim["metadata"]["labels"][LABEL_SANDBOX_CLASS], "dev");
     assert_eq!(claim["metadata"]["labels"][LABEL_OWNER_TASK], TASK);
     assert_eq!(claim["spec"]["sandboxTemplateRef"]["name"], "dev-sandbox");
     assert_eq!(claim["spec"]["warmpool"], "dev-sandbox");
     assert_eq!(
         claim["spec"]["additionalPodMetadata"]["labels"][LABEL_SANDBOX],
         SANDBOX
+    );
+    assert_eq!(
+        claim["spec"]["additionalPodMetadata"]["labels"][LABEL_SANDBOX_CLASS],
+        "dev"
     );
     assert_eq!(
         claim["spec"]["additionalPodMetadata"]["labels"][LABEL_ORG],

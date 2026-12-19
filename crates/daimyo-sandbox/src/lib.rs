@@ -26,7 +26,9 @@ pub use backend::{
 };
 pub use error::{Result, SandboxError};
 pub use exec::{BoxStream, EntryKind as PodEntryKind, ListingEntry};
-pub use manifest::{PodRequest, WARMPOOL_SENTINEL, pod_name, sandbox_labels, sandbox_pod};
+pub use manifest::{
+    LABEL_SANDBOX_CLASS, PodRequest, WARMPOOL_SENTINEL, pod_name, sandbox_labels, sandbox_pod,
+};
 pub use path::{WORKSPACE, guest_path, normalize as normalize_path};
 pub use service::{
     CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEvent, ExecRequest, PolicySource, SandboxConfig,
