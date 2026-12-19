@@ -636,3 +636,170 @@ fn a_call_is_decided_whole_within_the_states_capabilities() {
         "{issues:?}"
     );
 }
+
+fn gated(request: Value) -> MachineDef {
+    serde_json::from_value(json!({"initial": "asking",
+        "data": {"initial": {"env": "'prod'"}},
+        "states": {
+        "asking": {
+            "enter": [{"requestApproval": request}],
+            "on": [
+                {"event": {"kind": "approvalResolved", "name": "deploy:prod",
+                           "filter": "event.payload.state == 'resolved'"},
+                 "when": "event.payload.decision == 'approve'",
+                 "assign": {"approvedBy": "event.payload.resolvedBy",
+                            "reason": "event.payload.values.reason"},
+                 "to": "deploying"},
+                {"event": {"kind": "approvalResolved", "name": "deploy:prod"}, "to": "stopped"}
+            ]},
+        "deploying": {"terminal": true},
+        "stopped": {"terminal": true}}}))
+    .unwrap()
+}
+
+// INV-APPROVAL-1: `requestApproval` is decided whole (key, title and message
+// evaluated; decisions defaulted; deadline fixed from the clock), and its
+// end arrives as `approvalResolved` named by the key.
+#[test]
+fn a_request_approval_is_decided_whole_and_its_end_is_an_event() {
+    let def = gated(json!({
+        "key": "='deploy:' + data.env", "title": "='Deploy to ' + data.env",
+        "message": "'Ship ' + input.sha + '?'", "timeout": "1h",
+        "form": {"type": "object", "properties": {"reason": {"type": "string"}}},
+        "assignees": ["user:alice", "group:release"], "bind": "approval"}));
+    assert!(
+        validate(&def, &Environment::default())
+            .iter()
+            .all(|i| i.severity != Severity::Error)
+    );
+    let mut h = Harness::start(def.clone(), json!({"sha": "abc123"})).unwrap();
+    let Some(Effect::RequestApproval {
+        key,
+        title,
+        message,
+        decisions,
+        form,
+        assignees,
+        expires_at,
+        bind,
+    }) = h
+        .effects
+        .iter()
+        .find(|e| matches!(e, Effect::RequestApproval { .. }))
+        .cloned()
+    else {
+        panic!("no requestApproval effect: {:?}", h.effects)
+    };
+    assert_eq!(key, "deploy:prod");
+    assert_eq!(title, "Deploy to prod");
+    assert_eq!(message.as_deref(), Some("Ship abc123?"));
+    assert_eq!(decisions, ["approve", "deny"], "the default decisions");
+    assert_eq!(form["properties"]["reason"]["type"], "string");
+    assert_eq!(assignees, ["user:alice", "group:release"]);
+    assert_eq!(expires_at, Some(h.host.now + TimeDelta::hours(1)));
+    assert_eq!(bind.as_deref(), Some("approval"));
+
+    // Another key is left for other handlers; the right one moves it.
+    let mut other = item(
+        EventKind::ApprovalResolved,
+        Some("deploy:staging"),
+        json!({}),
+    );
+    other.author_kind = AuthorKind::User;
+    h.send(other).unwrap();
+    assert_eq!(h.state(), "asking");
+    h.send(item(
+        EventKind::ApprovalResolved,
+        Some("deploy:prod"),
+        json!({"approvalId": "01J", "key": "deploy:prod", "state": "resolved",
+               "decision": "approve", "values": {"reason": "green"},
+               "resolvedBy": "user:alice"}),
+    ))
+    .unwrap();
+    assert_eq!(h.state(), "deploying");
+    assert_eq!(h.data()["approvedBy"], "user:alice");
+    assert_eq!(h.data()["reason"], "green");
+
+    // An expiry (or a denial) takes the other edge.
+    let mut h = Harness::start(def, json!({"sha": "abc123"})).unwrap();
+    h.send(item(
+        EventKind::ApprovalResolved,
+        Some("deploy:prod"),
+        json!({"state": "expired", "decision": null}),
+    ))
+    .unwrap();
+    assert_eq!(h.state(), "stopped");
+}
+
+// A key or decision that cannot be stored fails the decision; static
+// validation refuses what it can see: assignees from CEL (no event names
+// its own approver), bad keys, duplicate decisions, a form that is not an
+// object schema, a timeout past 30 days, a dotted bind.
+#[test]
+fn request_approval_validation_refuses_what_cannot_run() {
+    let host = HostContext {
+        now: chrono::Utc::now(),
+        ceiling: Capabilities::default(),
+    };
+    let bad_key = gated(json!({"key": "='bad key ' + data.env", "title": "t"}));
+    let err = daimyo_machine::eval::start(&bad_key, json!({}), &host).unwrap_err();
+    assert!(err.contains("requestApproval.key"), "{err}");
+
+    let errors = |request: Value| -> Vec<String> {
+        validate(&gated(request), &Environment::default())
+            .into_iter()
+            .filter(|i| i.severity == Severity::Error)
+            .map(|i| i.path)
+            .collect()
+    };
+    for (request, path) in [
+        (
+            json!({"key": "has space", "title": "t"}),
+            "requestApproval.key",
+        ),
+        (
+            json!({"key": "=data.", "title": "t"}),
+            "requestApproval.key",
+        ),
+        (json!({"key": "k", "title": " "}), "requestApproval.title"),
+        (
+            json!({"key": "k", "title": "t", "message": "'a' +"}),
+            "requestApproval.message",
+        ),
+        (
+            json!({"key": "k", "title": "t", "decisions": ["ok", "ok"]}),
+            "requestApproval.decisions",
+        ),
+        (
+            json!({"key": "k", "title": "t", "assignees": ["=event.payload.who"]}),
+            "requestApproval.assignees[0]",
+        ),
+        (
+            json!({"key": "k", "title": "t", "assignees": ["alice"]}),
+            "requestApproval.assignees[0]",
+        ),
+        (
+            json!({"key": "k", "title": "t", "form": {"type": "string"}}),
+            "requestApproval.form",
+        ),
+        (
+            json!({"key": "k", "title": "t", "form": {"type": 7}}),
+            "requestApproval.form",
+        ),
+        (
+            json!({"key": "k", "title": "t", "timeout": "800h"}),
+            "requestApproval.timeout",
+        ),
+        (
+            json!({"key": "k", "title": "t", "bind": "a.b"}),
+            "requestApproval.bind",
+        ),
+    ] {
+        let found = errors(request.clone());
+        assert!(
+            found.iter().any(|p| p.ends_with(path)),
+            "{request} should fail at {path}: {found:?}"
+        );
+    }
+    assert!(errors(json!({"key": "deploy:prod", "title": "Deploy"})).is_empty());
+}

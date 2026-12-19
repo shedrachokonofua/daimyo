@@ -95,6 +95,8 @@ pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
         }
         worked = true;
     }
+    // Overdue machine approvals, and any a stopped machine left open.
+    worked |= sweep(deps).await?;
     // Lease auto-heartbeat for live holders; expiry for the rest (#16).
     worked |= sweep_leases(deps).await?;
     // Swarm role pools and deadlock detection (#15, #20).
@@ -161,6 +163,8 @@ pub(super) async fn apply_outboxed(
             .map_err(|p| format!("{p:?}"))?;
             Ok(json!({"item": receipt.id, "duplicate": receipt.duplicate}))
         }
+        // INV-APPROVAL-1: opened under the instance lock, once per effect.
+        "requestApproval" => apply_request(conn, effect).await,
         "runTurn" | "steer" | "interrupt" => {
             Err(format!("{kind}: a {} has no turns", instance.host_kind))
         }

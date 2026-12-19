@@ -1,7 +1,7 @@
 ---
 status: draft
 created: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-19
 ---
 
 # Daimyo proposal — Workflow machines, swarm boards and durable signals
@@ -220,6 +220,39 @@ Giving [`workflow`](../../crates/daimyo-types/src/crd.rs#L4626) the same non-blo
 
 - **`onParentClose`:** `cancel` binds cleanup to the parent's continuation chain — unfinished children are canceled when the chain reaches a final state (`succeeded`, `failed`, `canceled` or `timed_out`), never when a run ends in `continued` (which atomically re-parents ownership of open children to `successorRunId`); `abandon` lets detached children outlive the parent (such as follow-up MR or remediation workflows).
 - **Awaiting child runs:** `await` accepts `workflow: {run: <runId>}` or `workflow: {runs: <cel-list>, mode: any | all}`, using the same snapshot and `pendingIds` semantics as Board lists. A `continued` child run transparently follows `successorRunId`; `await` only resolves when the chain reaches a final outcome (`succeeded`, `failed`, `canceled` or `timed_out`), returning it as step data rather than failing the parent's `enter` block.
+
+### Approvals from session and swarm machines
+
+*Landed (INV-APPROVAL-1).* A session or swarm machine asks a person with the `requestApproval` action and hears the answer as an `approvalResolved` event. It uses the same durable approval as a workflow `approval` step: one row in the shared `approvals` table (`kind: machine`), listed in the same inbox (`GET /v1/approvals`, the swarm's approvals, the MCP `approvals_list`), decided through the same resolve path (`POST /v1/approvals/{id}:resolve` and MCP `approval_resolve`, under Cedar `approval::resolve`, the allowed decisions and the form schema) and recorded in one audit trail and one `daimyo.approval.v1` event stream. Nothing about the caller is special-cased: a phone that resolves workflow approvals resolves these unchanged.
+
+```yaml
+states:
+  waiting_for_release:
+    enter:
+      - requestApproval:
+          key: "='deploy:' + data.env"        # correlation key (CEL after `=`); the event's name
+          title: "='Deploy ' + data.sha + ' to ' + data.env"
+          message: "'CI passed on ' + data.branch"   # CEL
+          decisions: [approve, deny]          # default
+          form: {type: object, properties: {note: {type: string}}}
+          assignees: [user:alice, group:release]     # literal only
+          timeout: 4h
+          bind: releaseApproval               # data key receiving the approval id
+    on:
+      - event: {kind: approvalResolved, name: "deploy:prod",
+                filter: "event.payload.state == 'resolved'"}
+        when: event.payload.decision == 'approve'
+        assign: {approvedBy: event.payload.resolvedBy}
+        to: deploying
+      - event: {kind: approvalResolved, name: "deploy:prod"}   # denied or expired
+        to: held
+```
+
+- **Payload.** `{approvalId, key, state, decision, values, resolvedBy, title, at}`, `state` one of `resolved`, `expired`, `canceled`. The item carries the resolver's verified provenance (`authorKind: user | service | member`, `sender: <sub>`); an expiry is `authorKind: engine`.
+- **Exactly once.** The kernel decides the request whole (key, title and message evaluated; decisions defaulted; deadline fixed) and outboxes it in the decision's transaction. The host opens the row under the machine's lock, idempotent per effect (`<instance>:<journal seq>:<ordinal>`), so a replay opens nothing twice. While a key is open, asking again keeps the open approval. Whoever moves the row out of `open` (a resolution, the expiry sweep, a too-late resolution) writes the event, the audit record and the inbox item in that transaction, deduplicated as `approval:<id>`.
+- **Scope.** The approval lives in the machine's own org and project (and its swarm, for the swarm's listing, quiescence and close); the action cannot name another. Assignees are literal `user:` or `group:` names, never CEL, so no event can choose who approves it. Without them the swarm's `approvers` apply, else the machine's owner when that is a user; an approval with no assignee is decided by org policy. Requesting an approval grants nothing.
+- **Stopping.** A machine that completes, fails or closes (with its session or swarm) cancels its open approvals in the same transaction and hears nothing more; a resolution racing the close finishes first or finds the approval canceled. The engine's sweep expires overdue approvals into active machines and cancels any a stopped machine left.
+- Workflow machines keep the graph's `approval` step and `await: {approval: …}`, which already use this primitive.
 
 ## How they compose in a document review
 

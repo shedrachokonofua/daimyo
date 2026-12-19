@@ -445,6 +445,7 @@ fn check_action(
                 f.error(format!("{at}.call.retries"), "is at most 5");
             }
         }
+        Action::RequestApproval(a) => check_request_approval(f, at, a),
         Action::RequestBoardMany(a) => {
             f.cel(&format!("{at}.requestBoardMany.items"), &a.items);
             if let Some(g) = &a.group
@@ -525,6 +526,75 @@ fn check_action(
                 ),
             }
         }
+    }
+}
+
+fn check_request_approval(
+    f: &mut Findings,
+    at: &str,
+    a: &daimyo_types::machine::RequestApprovalAction,
+) {
+    use daimyo_kernel::approval;
+    let at = format!("{at}.requestApproval");
+    if a.key.starts_with('=') {
+        f.cel(&format!("{at}.key"), &a.key);
+    } else if !approval::valid_key(&a.key) {
+        f.error(
+            format!("{at}.key"),
+            "must be 1-128 of A-Z a-z 0-9 _ . : - (or CEL after `=`)",
+        );
+    }
+    if a.title.trim().is_empty() {
+        f.error(format!("{at}.title"), "names the approval");
+    }
+    f.text(&format!("{at}.title"), &a.title);
+    if let Some(message) = &a.message {
+        f.cel(&format!("{at}.message"), message);
+    }
+    if !a.decisions.is_empty() {
+        let refs: Vec<&str> = a.decisions.iter().map(String::as_str).collect();
+        if !approval::valid_decisions(&refs) {
+            f.error(
+                format!("{at}.decisions"),
+                "must be 1-16 distinct, non-empty names",
+            );
+        }
+    }
+    if a.assignees.len() > approval::MAX_ASSIGNEES {
+        f.error(format!("{at}.assignees"), "at most 32 assignees");
+    }
+    for (i, assignee) in a.assignees.iter().enumerate() {
+        if !approval::valid_assignee(assignee) {
+            f.error(
+                format!("{at}.assignees[{i}]"),
+                "must be a literal user:<id> or group:<id> (never CEL: no event picks its approver)",
+            );
+        }
+    }
+    if let Some(form) = &a.form {
+        match jsonschema::validator_for(&form.0) {
+            Err(e) => f.error(
+                format!("{at}.form"),
+                format!("schema does not compile: {e}"),
+            ),
+            Ok(_) if form.0.get("type").is_some_and(|t| t != "object") => f.error(
+                format!("{at}.form"),
+                "the resolution's values are an object: the form's type is `object`",
+            ),
+            Ok(_) => {}
+        }
+    }
+    if let Some(timeout) = &a.timeout {
+        if timeout.as_secs() == 0 {
+            f.error(format!("{at}.timeout"), "must be positive");
+        } else if timeout.as_secs() > approval::MAX_TIMEOUT_SECS {
+            f.error(format!("{at}.timeout"), "is at most 30 days");
+        }
+    }
+    if let Some(bind) = &a.bind
+        && (bind.is_empty() || bind.contains('.'))
+    {
+        f.error(format!("{at}.bind"), "names one top-level data key");
     }
 }
 

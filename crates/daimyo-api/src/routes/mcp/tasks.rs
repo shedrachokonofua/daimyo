@@ -563,7 +563,8 @@ pub(super) fn approval_to_elicit_request(approval: &ApprovalRow) -> ElicitReques
             if !approval.step_path.is_empty() {
                 message.push_str(&format!("\nStep: {}", approval.step_path));
             }
-        }
+        } // A machine's approval says what it asks in its title and message.
+        ApprovalKind::Machine => {}
     }
 
     let decisions = if approval.decisions.is_empty() {

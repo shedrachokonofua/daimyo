@@ -120,6 +120,7 @@ pub(super) async fn pump_locked(
             machines::fail(conn, &instance.id, &err)
                 .await
                 .map_err(unavailable)?;
+            cancel_for(conn, &instance.id, "machine_failed").await?;
             return Ok(out);
         }
     };
@@ -322,6 +323,8 @@ pub(super) async fn apply_decision(
             }
             Effect::Completed { .. } | Effect::Failed { .. } => {
                 release_leases(conn, instance, &mut extra, None, None).await?;
+                // The commit above already left `active`: nothing is heard.
+                cancel_for(conn, &instance.id, "machine_stopped").await?;
             }
             Effect::RunTurn {
                 operation,

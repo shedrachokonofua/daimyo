@@ -393,6 +393,10 @@ impl Approvals {
                 self.resolve_workflow(&mut tx, &approval, &project, principal, resolution)
                     .await
             }
+            ApprovalKind::Machine => {
+                self.resolve_machine(&mut tx, &approval, principal, resolution)
+                    .await
+            }
         };
         // The expiry path writes the row and then reports a conflict; both
         // need the transaction committed, so this caller owns the commit.
@@ -466,6 +470,87 @@ impl Approvals {
             .ok_or_else(|| not_found("approval", id))?;
         let view = ApprovalView::from_row(&updated)?;
         Ok(view)
+    }
+
+    /// Resolves a machine approval (INV-APPROVAL-1): the form, the
+    /// deadline and the machine still running are checked under the
+    /// machine's lock (taken after this approval's row, before any write),
+    /// then the resolution is written and its end announced and delivered
+    /// once to the machine as `approvalResolved`. A deadline that passed
+    /// expires it instead, and a machine that stopped cancels it; both are
+    /// announced and refused as conflicts, like a workflow approval's.
+    async fn resolve_machine(
+        &self,
+        tx: &mut PgConnection,
+        approval: &ApprovalRow,
+        principal: &Principal,
+        resolution: Resolution,
+    ) -> Result<ApprovalView, Problem> {
+        use daimyo_kernel::approval::{self as kernel, State};
+        use daimyo_store::machine_approvals::{self as machine, Ender};
+        let id = &approval.id;
+        validate_values(&approval.form, &resolution.values)?;
+        let (instance, _) = machine::link(tx, id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("approval", id))?;
+        let active = daimyo_store::machines::lock(tx, &instance)
+            .await
+            .map_err(into_problem)?
+            .is_some_and(|row| kernel::keeps_open(&row.status));
+        let refused = if !active {
+            Some((State::Canceled, "machine_stopped"))
+        } else if kernel::overdue(
+            approval.expires_at.map(|at| at.timestamp()),
+            Utc::now().timestamp(),
+        ) {
+            Some((State::Expired, "expired"))
+        } else {
+            None
+        };
+        if let Some((state, cause)) = refused {
+            let moved = match state {
+                State::Expired => approvals::expire(tx, id).await,
+                _ => approvals::cancel(tx, id).await,
+            }
+            .map_err(into_problem)?;
+            if moved {
+                machine::announce(tx, id, state, &Ender::engine(), cause)
+                    .await
+                    .map_err(into_problem)?;
+            }
+            return Err(conflict(format!("approval {id} is {}", state.as_str())));
+        }
+        if !approvals::resolve(
+            tx,
+            id,
+            &resolution.decision,
+            &resolution.values,
+            &principal.sub(),
+        )
+        .await
+        .map_err(into_problem)?
+        {
+            return Err(conflict(format!("approval {id} is no longer open")));
+        }
+        let ender = Ender {
+            author_kind: match principal {
+                Principal::User { .. } => "user",
+                Principal::Service { .. } => "service",
+                Principal::Workload { swarm: Some(_), .. } => "member",
+                Principal::Workload { .. } => "service",
+            }
+            .to_owned(),
+            sub: Some(principal.sub()),
+        };
+        machine::announce(tx, id, State::Resolved, &ender, "resolved")
+            .await
+            .map_err(into_problem)?;
+        let updated = approvals::get(tx, id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("approval", id))?;
+        ApprovalView::from_row(&updated)
     }
 
     /// Resolves a tool approval (§9.4): `allow_once`, `allow_session` (which

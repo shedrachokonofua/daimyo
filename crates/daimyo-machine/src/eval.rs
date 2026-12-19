@@ -271,6 +271,31 @@ pub enum Effect {
         /// The state's capabilities, which narrow the host's grants.
         capabilities: Capabilities,
     },
+    /// Open an approval in the shared approvals table, in the decision's
+    /// transaction (INV-APPROVAL-1). Every expression is already
+    /// evaluated; the host adds the org, project and default assignees.
+    RequestApproval {
+        /// Correlation key: the `approvalResolved` event's name.
+        key: String,
+        /// Title.
+        title: String,
+        /// Longer message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        /// Allowed decisions.
+        decisions: Vec<String>,
+        /// JSON Schema of the resolution's values.
+        form: Value,
+        /// Literal assignees; empty takes the host's defaults.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assignees: Vec<String>,
+        /// When it expires unresolved.
+        #[serde(default, rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+        expires_at: Option<DateTime<Utc>>,
+        /// Data key receiving the approval id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+    },
     /// Acquire a lease.
     AcquireLease {
         /// Local name.
@@ -1337,6 +1362,7 @@ fn resolve(
             bind: a.bind.clone(),
         },
         Action::Call(a) => call(def, a, scope, host, state_name)?,
+        Action::RequestApproval(a) => request_approval(a, scope, host)?,
         Action::RequestBoardMany(a) => Effect::RequestBoardMany {
             items: fanout_items(
                 eval(&a.items, scope, "requestBoardMany.items")?,
@@ -1595,5 +1621,69 @@ fn call(
             .clamp(1, MAX_CALL_TIMEOUT_SECS),
         attempts: 1 + a.retries.unwrap_or(CALL_RETRIES).min(MAX_CALL_RETRIES),
         capabilities,
+    })
+}
+
+/// Resolves a `requestApproval` (INV-APPROVAL-1): the key, title and
+/// message evaluated now and checked, the decisions defaulted, the
+/// deadline fixed. Assignees stay literal (validated at admission), so no
+/// event can name its own approver.
+fn request_approval(
+    a: &daimyo_types::machine::RequestApprovalAction,
+    scope: &Scope,
+    host: &HostContext,
+) -> Result<Effect, String> {
+    use daimyo_kernel::approval;
+    let key = text(&a.key, scope, "requestApproval.key")?;
+    if !approval::valid_key(&key) {
+        return Err(format!(
+            "requestApproval.key {key:?} must be 1-128 of A-Z a-z 0-9 _ . : -"
+        ));
+    }
+    let title = text(&a.title, scope, "requestApproval.title")?;
+    if title.trim().is_empty() {
+        return Err("requestApproval.title is empty".into());
+    }
+    let message = match &a.message {
+        None => None,
+        Some(expr) => match eval(expr, scope, "requestApproval.message")? {
+            Value::Null => None,
+            Value::String(s) => Some(s),
+            other => Some(other.to_string()),
+        },
+    };
+    let decisions: Vec<String> = if a.decisions.is_empty() {
+        approval::DEFAULT_DECISIONS
+            .iter()
+            .map(|d| (*d).to_owned())
+            .collect()
+    } else {
+        a.decisions.clone()
+    };
+    let refs: Vec<&str> = decisions.iter().map(String::as_str).collect();
+    if !approval::valid_decisions(&refs) {
+        return Err("requestApproval.decisions must be 1-16 distinct names".into());
+    }
+    if let Some(bad) = a.assignees.iter().find(|x| !approval::valid_assignee(x)) {
+        return Err(format!(
+            "requestApproval.assignees: {bad:?} is not user:<id> or group:<id>"
+        ));
+    }
+    let expires_at = a.timeout.map(|t| {
+        host.now
+            + chrono::TimeDelta::seconds(t.as_secs().clamp(1, approval::MAX_TIMEOUT_SECS) as i64)
+    });
+    Ok(Effect::RequestApproval {
+        key,
+        title,
+        message,
+        decisions,
+        form: a
+            .form
+            .as_ref()
+            .map_or_else(|| json!({"type": "object"}), |f| f.0.clone()),
+        assignees: a.assignees.clone(),
+        expires_at,
+        bind: a.bind.clone(),
     })
 }

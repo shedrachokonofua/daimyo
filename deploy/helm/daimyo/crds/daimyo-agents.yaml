@@ -2341,6 +2341,8 @@ spec:
                                   - emit
                                 - required:
                                   - call
+                                - required:
+                                  - requestApproval
                                 properties:
                                   acquireLease:
                                     description: Acquire a lease (#16).
@@ -2515,6 +2517,59 @@ spec:
                                         type: string
                                     required:
                                     - name
+                                    type: object
+                                  requestApproval:
+                                    description: |-
+                                      Open a durable approval in the shared approvals table (the one
+                                      Workflows and tool calls use: one inbox, one audit trail, one
+                                      resolve path). Its end comes back once as an `approvalResolved`
+                                      event named by its key (INV-APPROVAL-1).
+                                    properties:
+                                      assignees:
+                                        description: |-
+                                          Who may resolve it: literal `user:<id>` or `group:<id>`, never CEL,
+                                          so no event can choose its own approver. Absent: the swarm's
+                                          `approvers`, else the machine's owner when that is a user; an
+                                          approval with no assignee is decided by org policy.
+                                        items:
+                                          type: string
+                                        type: array
+                                      bind:
+                                        description: Name under `data` that receives the approval id.
+                                        nullable: true
+                                        type: string
+                                      decisions:
+                                        description: Decisions the resolver chooses from (default `approve`, `deny`).
+                                        items:
+                                          type: string
+                                        type: array
+                                      form:
+                                        description: |-
+                                          JSON Schema the resolution's `values` must satisfy (a literal
+                                          schema, compiled when the machine is validated).
+                                        nullable: true
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      key:
+                                        description: |-
+                                          Correlation key, 1-128 of `A-Z a-z 0-9 _ . : -` (CEL when it starts
+                                          with `=`): the `approvalResolved` event's name.
+                                        type: string
+                                      message:
+                                        description: CEL for the longer message (a string).
+                                        nullable: true
+                                        type: string
+                                      timeout:
+                                        description: Expire unresolved after this long (at most 30 days).
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      title:
+                                        description: Title the inbox shows (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - key
+                                    - title
                                     type: object
                                   requestBoard:
                                     description: Request a board item.
@@ -2759,6 +2814,8 @@ spec:
                                         - emit
                                       - required:
                                         - call
+                                      - required:
+                                        - requestApproval
                                       properties:
                                         acquireLease:
                                           description: Acquire a lease (#16).
@@ -2933,6 +2990,59 @@ spec:
                                               type: string
                                           required:
                                           - name
+                                          type: object
+                                        requestApproval:
+                                          description: |-
+                                            Open a durable approval in the shared approvals table (the one
+                                            Workflows and tool calls use: one inbox, one audit trail, one
+                                            resolve path). Its end comes back once as an `approvalResolved`
+                                            event named by its key (INV-APPROVAL-1).
+                                          properties:
+                                            assignees:
+                                              description: |-
+                                                Who may resolve it: literal `user:<id>` or `group:<id>`, never CEL,
+                                                so no event can choose its own approver. Absent: the swarm's
+                                                `approvers`, else the machine's owner when that is a user; an
+                                                approval with no assignee is decided by org policy.
+                                              items:
+                                                type: string
+                                              type: array
+                                            bind:
+                                              description: Name under `data` that receives the approval id.
+                                              nullable: true
+                                              type: string
+                                            decisions:
+                                              description: Decisions the resolver chooses from (default `approve`, `deny`).
+                                              items:
+                                                type: string
+                                              type: array
+                                            form:
+                                              description: |-
+                                                JSON Schema the resolution's `values` must satisfy (a literal
+                                                schema, compiled when the machine is validated).
+                                              nullable: true
+                                              type: object
+                                              x-kubernetes-preserve-unknown-fields: true
+                                            key:
+                                              description: |-
+                                                Correlation key, 1-128 of `A-Z a-z 0-9 _ . : -` (CEL when it starts
+                                                with `=`): the `approvalResolved` event's name.
+                                              type: string
+                                            message:
+                                              description: CEL for the longer message (a string).
+                                              nullable: true
+                                              type: string
+                                            timeout:
+                                              description: Expire unresolved after this long (at most 30 days).
+                                              nullable: true
+                                              pattern: ^[0-9]+(s|m|h|d)$
+                                              type: string
+                                            title:
+                                              description: Title the inbox shows (CEL when it starts with `=`).
+                                              type: string
+                                          required:
+                                          - key
+                                          - title
                                           type: object
                                         requestBoard:
                                           description: Request a board item.
@@ -3184,6 +3294,7 @@ spec:
                                         - timeout
                                         - external
                                         - callEnded
+                                        - approvalResolved
                                         type: string
                                       name:
                                         description: The item name (`*` suffix matches a prefix).

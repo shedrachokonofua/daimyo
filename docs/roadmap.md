@@ -137,6 +137,7 @@ flowchart TB
 | 18 | **Hierarchical & rolling resource governance** | `landed` | Allocate and enforce nested budgets, rolling/epoch caps, concurrency, and permissions across Swarm → Session / Workflow trees. |
 | 19 | **Persistent swarms** | `landed` | Support indefinitely addressable teams with independently sleeping Molecule/cold members. |
 | 20 | **Coordinated cancellation, deadlock detection & flat Swarm view** | `landed` | Safe recursive `:close` and compensating transitions, wait-graph circular-wait detection across boards/leases/approvals/members, and a single-screen Swarm read API. |
+| 20a | **Native machine approvals** | `landed` | `requestApproval` action + `approvalResolved` event on session and swarm machines: the same durable approval Workflows use (one inbox, one resolve path and audit trail, no caller special-casing), delivered exactly once, cancelled when the machine stops (INV-APPROVAL-1). |
 
 ---
 

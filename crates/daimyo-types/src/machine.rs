@@ -367,6 +367,10 @@ pub enum EventKind {
     External,
     /// A `call` action's call ended (payload: ok, result, error, attempts).
     CallEnded,
+    /// An approval this machine's `requestApproval` opened ended (name: its
+    /// correlation key; payload: approvalId, key, state, decision, values,
+    /// resolvedBy, at). Delivered once (INV-APPROVAL-1).
+    ApprovalResolved,
 }
 
 impl EventKind {
@@ -385,6 +389,7 @@ impl EventKind {
             Self::Timeout => "timeout",
             Self::External => "external",
             Self::CallEnded => "callEnded",
+            Self::ApprovalResolved => "approvalResolved",
         }
     }
 
@@ -403,6 +408,7 @@ impl EventKind {
             "timeout" => Self::Timeout,
             "external" => Self::External,
             "callEnded" => Self::CallEnded,
+            "approvalResolved" => Self::ApprovalResolved,
             _ => return None,
         })
     }
@@ -469,6 +475,11 @@ pub enum Action {
     /// One deterministic HTTP or MCP call through a grant the state keeps;
     /// its outcome comes back as a `callEnded` event (INV-CALL-1).
     Call(CallAction),
+    /// Open a durable approval in the shared approvals table (the one
+    /// Workflows and tool calls use: one inbox, one audit trail, one
+    /// resolve path). Its end comes back once as an `approvalResolved`
+    /// event named by its key (INV-APPROVAL-1).
+    RequestApproval(RequestApprovalAction),
 }
 
 /// `runTurn`.
@@ -597,7 +608,8 @@ pub struct RequestBoardManyAction {
 /// out of band by the host (no turn, no LLM) with the host's credential for
 /// the grant, within the state's capabilities. The outcome arrives as
 /// `{kind: callEnded, name}` with payload `{ok, result, error, attempts}`.
-/// A single call: loops, pipelines and approvals belong in a Workflow.
+/// A single call: loops and pipelines belong in a Workflow; a person's
+/// decision is `requestApproval`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CallAction {
@@ -632,6 +644,46 @@ pub struct CallAction {
     /// backoff; every attempt carries the same `Idempotency-Key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retries: Option<u32>,
+}
+
+/// `requestApproval`: opens one approval in the machine's own org and
+/// project, resolved through the ordinary approval API and MCP tool
+/// (`approval_resolve`) under Cedar `approval::resolve`. While an approval
+/// with the same `key` is open, a repeat keeps it (nothing new is opened).
+/// It ends once, as `{kind: approvalResolved, name: <key>}` with payload
+/// `{approvalId, key, state, decision, values, resolvedBy, at}`, `state`
+/// being `resolved` or `expired` (or `canceled`, which only a stopping
+/// host does); a machine that stops cancels its open approvals.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestApprovalAction {
+    /// Correlation key, 1-128 of `A-Z a-z 0-9 _ . : -` (CEL when it starts
+    /// with `=`): the `approvalResolved` event's name.
+    pub key: String,
+    /// Title the inbox shows (CEL when it starts with `=`).
+    pub title: String,
+    /// CEL for the longer message (a string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Decisions the resolver chooses from (default `approve`, `deny`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    /// JSON Schema the resolution's `values` must satisfy (a literal
+    /// schema, compiled when the machine is validated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<crate::crd::FreeformJson>,
+    /// Who may resolve it: literal `user:<id>` or `group:<id>`, never CEL,
+    /// so no event can choose its own approver. Absent: the swarm's
+    /// `approvers`, else the machine's owner when that is a user; an
+    /// approval with no assignee is decided by org policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignees: Vec<String>,
+    /// Expire unresolved after this long (at most 30 days).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+    /// Name under `data` that receives the approval id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind: Option<String>,
 }
 
 /// `acquireLease`.

@@ -25,6 +25,7 @@
 
 #![allow(clippy::result_large_err)]
 
+mod approvals;
 mod attach;
 pub mod calls;
 mod delivery;
@@ -59,7 +60,7 @@ pub(crate) use views::{deliver_item, deliverable_item};
 // The submodules share one namespace: each reads the others through
 // `use super::*`.
 #[allow(unused_imports)]
-use {attach::*, delivery::*, pump::*, reconcile::*, swarm::*, turns::*, views::*};
+use {approvals::*, attach::*, delivery::*, pump::*, reconcile::*, swarm::*, turns::*, views::*};
 
 /// `host_kind` of a session machine.
 pub const HOST: &str = "session";

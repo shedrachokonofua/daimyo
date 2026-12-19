@@ -169,8 +169,9 @@ pub struct ApprovalView {
     pub org: OrgName,
     /// Project the workflow belongs to.
     pub project: ProjectName,
-    /// What the approval parks: `workflow` (a step) or `tool` (a tool call
-    /// parked by a tool permission policy, §9.4).
+    /// What the approval parks: `workflow` (a step), `tool` (a tool call
+    /// parked by a tool permission policy, §9.4) or `machine` (a session or
+    /// swarm machine's `requestApproval`, INV-APPROVAL-1).
     pub kind: String,
     /// The workflow run waiting on this approval; absent for tool approvals.
     #[serde(default, skip_serializing_if = "Option::is_none")]

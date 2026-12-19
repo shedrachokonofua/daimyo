@@ -6451,3 +6451,425 @@ async fn role_assignee_via_api_delivers_input_and_re_recruits_after_retire() {
         .clone();
     assert_ne!(sid2, sid, "retired pool alias must get a fresh session");
 }
+
+/// Starts no task: the approval service never starts one.
+struct NoTasks;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::TaskLauncher for NoTasks {
+    async fn start_task(
+        &self,
+        _principal: &Principal,
+        _req: daimyo_workflow::CreateTaskRequest,
+    ) -> Result<daimyo_workflow::TaskRef, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            ProblemKind::Unavailable,
+        ))
+    }
+
+    async fn task_state(
+        &self,
+        _task: &daimyo_types::ids::TaskId,
+    ) -> Result<daimyo_workflow::TaskSnapshot, daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            ProblemKind::Unavailable,
+        ))
+    }
+
+    async fn cancel_task(
+        &self,
+        _principal: &Principal,
+        _task: &daimyo_types::ids::TaskId,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        Err(daimyo_types::problem::Problem::new(
+            ProblemKind::Unavailable,
+        ))
+    }
+}
+
+/// The baseline plus an org permit to resolve approvals: Cedar's
+/// `baseline-approval-assignee` still confines an assigned one to its
+/// assignees.
+struct ResolvingAuthz;
+
+#[async_trait::async_trait]
+impl daimyo_workflow::AuthzSource for ResolvingAuthz {
+    async fn authorizer(
+        &self,
+        _org: &OrgName,
+    ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+        Ok(Arc::new(
+            Authorizer::new(&[(
+                "org-approval-resolve".to_owned(),
+                r#"permit(principal, action == Action::"approval::resolve", resource is Approval);"#
+                    .to_owned(),
+            )])
+            .expect("policies validate"),
+        ))
+    }
+}
+
+/// The approval service the API and the MCP `approval_resolve` tool call.
+fn approvals_service(h: &SwarmHarness) -> daimyo_workflow::Approvals {
+    daimyo_workflow::Approvals::new(
+        Arc::new(daimyo_workflow::WorkflowDeps {
+            store: h.deps.store.share(),
+            tasks: Arc::new(NoTasks),
+            replica_id: "test".to_owned(),
+            secrets: Arc::new(StaticSecrets::new()),
+            http: daimyo_workflow::default_call_http_client(),
+        }),
+        Arc::new(ResolvingAuthz),
+    )
+}
+
+fn person(id: &str) -> Principal {
+    Principal::User {
+        org: OrgName::new(ORG).unwrap(),
+        id: id.to_owned(),
+        groups: Vec::new(),
+    }
+}
+
+/// A swarm whose machine asks `request` on entry and moves on its end.
+async fn approval_swarm(
+    h: &SwarmHarness,
+    key: &str,
+    approvers: Vec<String>,
+    request: serde_json::Value,
+) -> (SwarmId, String) {
+    let swarm = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                approvers,
+                idempotency_key: format!("k-approval-{key}"),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {"initial": "asking", "states": {
+            "asking": {
+                "enter": [{"requestApproval": request}],
+                "on": [
+                    {"event": {"kind": "approvalResolved", "name": "deploy",
+                               "filter": "event.payload.state == 'resolved'"},
+                     "assign": {"decision": "event.payload.decision",
+                                "reason": "event.payload.values.reason",
+                                "by": "event.payload.resolvedBy",
+                                "author": "event.authorKind"},
+                     "to": "decided"},
+                    {"event": {"kind": "approvalResolved", "name": "deploy"},
+                     "assign": {"ended": "event.payload.state"}, "to": "lapsed"}
+                ]},
+            "decided": {"on": []},
+            "lapsed": {"on": []}}}}))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .expect("attached");
+    let instance = h
+        .swarms()
+        .machine(&h.owner(), &swarm.id)
+        .await
+        .unwrap()
+        .instance_id;
+    (swarm.id, instance)
+}
+
+/// The machine approvals an instance opened: `(id, state, assignees, swarm)`.
+async fn machine_approvals(
+    h: &SwarmHarness,
+    instance: &str,
+) -> Vec<(String, String, Vec<String>, Option<String>)> {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query_as(
+        "SELECT id, state, assignees, swarm_id FROM approvals \
+         WHERE kind = 'machine' AND machine_instance_id = $1 ORDER BY id",
+    )
+    .bind(instance)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap()
+}
+
+async fn until_opened(h: &SwarmHarness, instance: &str) -> String {
+    for _ in 0..80 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        if let Some((id, ..)) = machine_approvals(h, instance).await.into_iter().next() {
+            return id;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the machine never opened its approval");
+}
+
+async fn audit_actions(h: &SwarmHarness, approval: &str) -> Vec<String> {
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query_scalar(
+        "SELECT action || ':' || decision FROM audit WHERE detail->>'approvalId' = $1 \
+         OR resource LIKE '%/approvals/' || $1 ORDER BY id",
+    )
+    .bind(approval)
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap()
+}
+
+// INV-APPROVAL-1: a machine's `requestApproval` opens one row in the shared
+// approvals table (its org, project and swarm; replaying the effect opens
+// nothing twice); the ordinary resolve path decides it under Cedar, its
+// decisions and its form; and its end reaches the machine exactly once as
+// `approvalResolved`, with the resolver's verified provenance.
+#[tokio::test]
+async fn a_machine_approval_is_opened_once_resolved_by_its_assignee_and_heard_once() {
+    let h = SwarmHarness::new().await;
+    let (swarm, instance) = approval_swarm(
+        &h,
+        "deploy",
+        Vec::new(),
+        json!({"key": "deploy", "title": "Deploy?", "message": "'ship ' + 'it'",
+               "assignees": ["user:alice"], "bind": "approval",
+               "form": {"type": "object", "required": ["reason"],
+                        "properties": {"reason": {"type": "string"}}}}),
+    )
+    .await;
+    let id = until_opened(&h, &instance).await;
+    let rows = machine_approvals(&h, &instance).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, "open");
+    assert_eq!(rows[0].2, ["user:alice"]);
+    assert_eq!(
+        rows[0].3.as_deref(),
+        Some(swarm.as_str()),
+        "listed with its swarm"
+    );
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    let row = daimyo_store::approvals::get(&mut conn, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.kind, daimyo_store::approvals::ApprovalKind::Machine);
+    assert_eq!((row.org_id.as_str(), row.project.as_str()), (ORG, PROJECT));
+    assert_eq!(row.title, "Deploy?");
+    assert_eq!(row.description.as_deref(), Some("ship it"));
+    assert_eq!(row.decisions, ["approve", "deny"]);
+    // The effect applies again (a replay after a crash): nothing new opens.
+    sqlx::query(
+        "UPDATE machine_effects SET status = 'pending' \
+         WHERE instance_id = $1 AND effect->>'effect' = 'requestApproval'",
+    )
+    .bind(&instance)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(
+        machine_approvals(&h, &instance).await.len(),
+        1,
+        "opened once"
+    );
+    let v = until_swarm(&h, &swarm, "the id is bound", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data["approval"] == json!(id))
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().state, "asking");
+
+    let service = approvals_service(&h);
+    let resolution = |values: serde_json::Value| daimyo_workflow::Resolution {
+        decision: "approve".into(),
+        values,
+    };
+    let err = service
+        .resolve(
+            &person("mallory"),
+            &id,
+            resolution(json!({"reason": "mine"})),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::PolicyDenied,
+        "not an assignee: {err:?}"
+    );
+    let err = service
+        .resolve(&person("alice"), &id, resolution(json!({})))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::InvalidInput, "the form: {err:?}");
+    let err = service
+        .resolve(
+            &person("alice"),
+            &id,
+            daimyo_workflow::Resolution {
+                decision: "ship".into(),
+                values: json!({"reason": "x"}),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.kind,
+        ProblemKind::InvalidInput,
+        "the decisions: {err:?}"
+    );
+    let view = service
+        .resolve(
+            &person("alice"),
+            &id,
+            resolution(json!({"reason": "green"})),
+        )
+        .await
+        .expect("resolved");
+    assert_eq!(view.kind, "machine");
+    assert_eq!(view.state, "resolved");
+    let err = service
+        .resolve(
+            &person("alice"),
+            &id,
+            resolution(json!({"reason": "again"})),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::Conflict, "resolved once: {err:?}");
+
+    let v = until_swarm(&h, &swarm, "the machine hears the decision", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "decided")
+    })
+    .await;
+    let m = v.machine.unwrap();
+    assert_eq!(m.data["decision"], "approve");
+    assert_eq!(m.data["reason"], "green");
+    assert_eq!(m.data["by"], "user:alice");
+    assert_eq!(
+        m.data["author"], "user",
+        "the resolver's verified provenance"
+    );
+    for _ in 0..3 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let heard = inbox_items(&h, &instance, "deploy").await;
+    assert_eq!(heard.len(), 1, "heard exactly once: {heard:?}");
+    assert_eq!(
+        heard[0].0.as_deref(),
+        Some(format!("approval:{id}").as_str())
+    );
+    assert_eq!(heard[0].1["approvalId"], json!(id));
+    assert_eq!(heard[0].1["key"], "deploy");
+    assert_eq!(heard[0].1["state"], "resolved");
+    assert!(
+        audit_actions(&h, &id)
+            .await
+            .iter()
+            .any(|a| a == "approval::resolve:allow"),
+        "one audit trail"
+    );
+}
+
+// INV-APPROVAL-1: an approval past its deadline expires (the sweep, or a
+// resolution that comes too late) and the machine hears `expired` once; a
+// machine that closes cancels its open approvals, hears nothing, and they
+// can no longer be resolved. Absent assignees default to the swarm's
+// approvers.
+#[tokio::test]
+async fn machine_approvals_expire_into_the_machine_and_close_with_it() {
+    let h = SwarmHarness::new().await;
+    let (swarm, instance) = approval_swarm(
+        &h,
+        "expiry",
+        vec!["group:release".to_owned()],
+        json!({"key": "deploy", "title": "Deploy?", "timeout": "1h"}),
+    )
+    .await;
+    let id = until_opened(&h, &instance).await;
+    assert_eq!(
+        machine_approvals(&h, &instance).await[0].2,
+        ["group:release"]
+    );
+    {
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        sqlx::query("UPDATE approvals SET expires_at = now() - interval '1 second' WHERE id = $1")
+            .bind(&id)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    let v = until_swarm(&h, &swarm, "the machine hears the expiry", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "lapsed")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["ended"], "expired");
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "expired");
+    let heard = inbox_items(&h, &instance, "deploy").await;
+    assert_eq!(heard.len(), 1, "{heard:?}");
+    assert_eq!(heard[0].1["state"], "expired");
+    assert!(
+        audit_actions(&h, &id)
+            .await
+            .iter()
+            .any(|a| a.starts_with("approval::expire:"))
+    );
+    let err = approvals_service(&h)
+        .resolve(
+            &Principal::User {
+                org: OrgName::new(ORG).unwrap(),
+                id: "carol".into(),
+                groups: vec!["group:release".into()],
+            },
+            &id,
+            daimyo_workflow::Resolution {
+                decision: "approve".into(),
+                values: json!({}),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::Conflict, "{err:?}");
+
+    // Closing the swarm closes its machine, which cancels what it asked.
+    let (closing, instance) = approval_swarm(
+        &h,
+        "close",
+        Vec::new(),
+        json!({"key": "deploy", "title": "Deploy?", "assignees": ["user:alice"]}),
+    )
+    .await;
+    let id = until_opened(&h, &instance).await;
+    h.swarms().close(&h.owner(), &closing).await.unwrap();
+    assert_eq!(machine_approvals(&h, &instance).await[0].1, "canceled");
+    assert!(
+        audit_actions(&h, &id)
+            .await
+            .iter()
+            .any(|a| a.starts_with("approval::cancel:"))
+    );
+    for _ in 0..3 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    assert!(
+        inbox_items(&h, &instance, "deploy").await.is_empty(),
+        "a closed machine hears nothing"
+    );
+    let err = approvals_service(&h)
+        .resolve(
+            &person("alice"),
+            &id,
+            daimyo_workflow::Resolution {
+                decision: "approve".into(),
+                values: json!({}),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ProblemKind::Conflict, "{err:?}");
+}

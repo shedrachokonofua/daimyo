@@ -319,6 +319,8 @@ pub(crate) async fn close_host(
     machines::close(conn, host_kind, host_id)
         .await
         .map_err(unavailable)?;
+    // Closed first, so the machine hears none of its cancellations.
+    cancel_for(conn, &instance.id, "machine_closed").await?;
     Ok(())
 }
 

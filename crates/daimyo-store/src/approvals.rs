@@ -69,6 +69,9 @@ pub enum ApprovalKind {
     Workflow,
     /// A tool call parked by a tool permission policy (§9.4).
     Tool,
+    /// A machine's `requestApproval` (INV-APPROVAL-1): its end reaches the
+    /// machine as `approvalResolved` (`crate::machine_approvals`).
+    Machine,
 }
 
 impl ApprovalKind {
@@ -77,6 +80,7 @@ impl ApprovalKind {
         match self {
             Self::Workflow => "workflow",
             Self::Tool => "tool",
+            Self::Machine => "machine",
         }
     }
 }
@@ -94,6 +98,7 @@ impl std::str::FromStr for ApprovalKind {
         match value {
             "workflow" => Ok(Self::Workflow),
             "tool" => Ok(Self::Tool),
+            "machine" => Ok(Self::Machine),
             other => Err(format!("unknown approval kind {other:?}")),
         }
     }
@@ -443,7 +448,7 @@ pub async fn list_open_by_run(
 }
 
 /// Decodes one `approvals` row from a dynamic `PgRow`.
-fn decode_dynamic_approval(row: &sqlx::postgres::PgRow) -> Result<ApprovalRow> {
+pub(crate) fn decode_dynamic_approval(row: &sqlx::postgres::PgRow) -> Result<ApprovalRow> {
     use sqlx::Row;
     let kind: String = row.try_get("kind")?;
     let state: String = row.try_get("state")?;
@@ -872,7 +877,7 @@ pub async fn cancel_open_by_swarm(
         "WITH canceled AS ( \
              UPDATE approvals \
              SET state = 'canceled', resolved_at = now(), updated_at = now() \
-             WHERE swarm_id = $1 AND state = 'open' \
+             WHERE swarm_id = $1 AND state = 'open' AND kind <> 'machine' \
              RETURNING id \
          ) \
          SELECT id, org_id, project, kind, workflow_run_id, step_path, title, \

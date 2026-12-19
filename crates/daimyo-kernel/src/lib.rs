@@ -3,6 +3,7 @@
 //!
 //! | Module | Decides | Invariants (`docs/invariants.md`) |
 //! |---|---|---|
+//! | [`approval`] | a machine approval's lifecycle and its delivery | `INV-APPROVAL-1` |
 //! | [`caps`] | capability coverage and narrowing | `INV-CAPS-1..4` |
 //! | [`lease`] | resource conflicts, grantability, FIFO promotion, wait cycles | `INV-LEASE-1..4, 7` |
 //! | [`budget`] | reservation caps, turn caps, cost settlement, reporting | `INV-BUDGET-1..5` |
@@ -24,6 +25,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod approval;
 pub mod board;
 pub mod budget;
 pub mod caps;
