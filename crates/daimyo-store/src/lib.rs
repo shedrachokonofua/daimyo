@@ -45,6 +45,7 @@ pub mod session_jobs;
 pub mod session_steers;
 pub mod sessions;
 pub mod swarm_governance;
+pub mod swarm_hands;
 pub mod swarm_ownership;
 pub mod swarm_persistence;
 pub mod swarm_roles;

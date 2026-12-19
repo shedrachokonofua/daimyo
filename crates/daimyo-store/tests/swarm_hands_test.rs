@@ -1,0 +1,410 @@
+//! Swarm hands bindings on a real Postgres: two member sessions never share
+//! a slot, a bind is idempotent, a release is fenced by generation, and
+//! the sweeper finds slots whose holder is gone and pods to retire.
+//!
+//! Needs `DAIMYO_TEST_DATABASE_URL` (see `audit_ledger.rs`).
+
+use std::collections::BTreeSet;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use serde_json::json;
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+
+use daimyo_store::sandboxes::{self, NewSandbox, OwnerKind};
+use daimyo_store::sessions::{self, NewSession};
+use daimyo_store::swarm_hands::{self, Bind, SlotState};
+use daimyo_store::swarms::{self, NewSwarm};
+use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, RevisionId, SwarmId};
+use daimyo_types::session::SessionState;
+
+const ORG: &str = "seven30";
+
+fn base_url() -> String {
+    std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL is not set")
+}
+
+async fn fresh() -> (daimyo_store::TestDatabase, String) {
+    let db = daimyo_store::TestDatabase::create(&base_url())
+        .await
+        .expect("create test database");
+    let url = db.url.clone();
+    (db, url)
+}
+
+fn ulid() -> String {
+    ulid::Ulid::generate().to_string()
+}
+
+async fn swarm(conn: &mut PgConnection) -> String {
+    let id: SwarmId = ulid().parse().unwrap();
+    swarms::insert(
+        conn,
+        &NewSwarm {
+            id: id.clone(),
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new("cicada").unwrap(),
+            owner: "user:shdrch".to_owned(),
+            ttl_s: None,
+            expires_at: None,
+            budget_usd: None,
+            member_turn_budget_usd: None,
+            max_hops: 6,
+            max_members: 32,
+            max_concurrent_sessions: None,
+            approvers: Vec::new(),
+            metadata: json!({}),
+            swarm_key: None,
+        },
+    )
+    .await
+    .unwrap();
+    id.to_string()
+}
+
+async fn pod(conn: &mut PgConnection, swarm: &str, containers: i32) -> String {
+    let id = ulid();
+    sandboxes::insert(
+        conn,
+        &NewSandbox {
+            id: id.clone(),
+            org: OrgName::new(ORG).unwrap(),
+            class: "swarm-vm".to_owned(),
+            owner_kind: OwnerKind::Principal,
+            owner: "user:shdrch".to_owned(),
+            image: "registry.example/vm@sha256:abc".to_owned(),
+            expires_at: Utc::now() + ChronoDuration::hours(4),
+            labels: json!({}),
+            pod: format!("sandbox-{}", id.to_lowercase()),
+        },
+    )
+    .await
+    .unwrap();
+    swarm_hands::set_pod(conn, swarm, ORG, &id, containers, 900)
+        .await
+        .unwrap();
+    id
+}
+
+async fn member(conn: &mut PgConnection, swarm: &str, alias: &str) -> String {
+    let id = ulid();
+    sessions::insert(
+        conn,
+        &NewSession {
+            id: id.parse().unwrap(),
+            org: OrgName::new(ORG).unwrap(),
+            project: ProjectName::new("cicada").unwrap(),
+            agent: AgentName::new("builder").unwrap(),
+            revision: RevisionId::new("r-1").unwrap(),
+            turn_operation: OperationName::new("chat").unwrap(),
+            owner: "user:shdrch".to_owned(),
+            state: SessionState::Hot,
+            idle_ttl_s: 600,
+            max_lifetime_s: 86_400,
+            expires_at: Utc::now() + ChronoDuration::days(1),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sessions SET swarm_id = $2, swarm_alias = $3 WHERE id = $1")
+        .bind(&id)
+        .bind(swarm)
+        .bind(alias)
+        .execute(conn)
+        .await
+        .unwrap();
+    id
+}
+
+fn bound(bind: Bind) -> swarm_hands::Slot {
+    match bind {
+        Bind::Bound(slot) => slot,
+        other => panic!("not bound: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn concurrent_members_never_share_a_slot_and_a_retry_keeps_it() {
+    let (_db, url) = fresh().await;
+    let mut setup = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut setup).await;
+    let sandbox = pod(&mut setup, &swarm, 4).await;
+    let mut members = Vec::new();
+    for n in 1..=6 {
+        members.push(member(&mut setup, &swarm, &format!("builder-{n}")).await);
+    }
+
+    // Six members race for four slots, each from its own connection and
+    // transaction.
+    let mut tasks = Vec::new();
+    for (n, session) in members.iter().enumerate() {
+        let (url, swarm, sandbox, session) =
+            (url.clone(), swarm.clone(), sandbox.clone(), session.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            let bind = swarm_hands::bind(
+                &mut tx,
+                &swarm,
+                &sandbox,
+                &session,
+                &format!("builder-{}", n + 1),
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            (session, bind)
+        }));
+    }
+    let mut slots = BTreeSet::new();
+    let mut full = 0;
+    for task in tasks {
+        let (session, bind) = task.await.unwrap();
+        match bind {
+            Bind::Bound(slot) => {
+                assert_eq!(slot.session_id.as_deref(), Some(session.as_str()));
+                assert_eq!(slot.state, SlotState::Bound);
+                assert!(slots.insert(slot.slot), "slot {} bound twice", slot.slot);
+            }
+            Bind::Full { slots } => {
+                assert_eq!(slots, 4);
+                full += 1;
+            }
+            Bind::Releasing(slot) => panic!("unexpected releasing {slot:?}"),
+        }
+    }
+    assert_eq!(slots, BTreeSet::from([0, 1, 2, 3]));
+    assert_eq!(full, 2);
+
+    // A bound member binding again (a retried request) gets its own slot back.
+    let rows = swarm_hands::slots(&mut setup, &sandbox).await.unwrap();
+    let first = rows.iter().find(|s| s.slot == 0).unwrap().clone();
+    let holder = first.session_id.clone().unwrap();
+    let again = bound(
+        swarm_hands::bind(&mut setup, &swarm, &sandbox, &holder, "x")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        (again.slot, again.generation),
+        (first.slot, first.generation)
+    );
+}
+
+#[tokio::test]
+async fn the_same_session_binding_twice_at_once_gets_one_slot() {
+    let (_db, url) = fresh().await;
+    let mut setup = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut setup).await;
+    let sandbox = pod(&mut setup, &swarm, 3).await;
+    let session = member(&mut setup, &swarm, "builder-1").await;
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let (url, swarm, sandbox, session) =
+            (url.clone(), swarm.clone(), sandbox.clone(), session.clone());
+        tasks.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            let mut tx = conn.begin().await.unwrap();
+            let bind = swarm_hands::bind(&mut tx, &swarm, &sandbox, &session, "builder-1")
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            bound(bind).slot
+        }));
+    }
+    let mut seen = BTreeSet::new();
+    for task in tasks {
+        seen.insert(task.await.unwrap());
+    }
+    assert_eq!(seen.len(), 1, "one session, one slot: {seen:?}");
+    let held: Vec<_> = swarm_hands::slots(&mut setup, &sandbox)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.state != SlotState::Free)
+        .collect();
+    assert_eq!(held.len(), 1);
+}
+
+#[tokio::test]
+async fn release_is_fenced_by_generation_and_frees_the_slot_for_the_next_member() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut conn).await;
+    let sandbox = pod(&mut conn, &swarm, 1).await;
+    let a = member(&mut conn, &swarm, "builder-1").await;
+    let b = member(&mut conn, &swarm, "builder-2").await;
+    let slot = bound(
+        swarm_hands::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        swarm_hands::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+            .await
+            .unwrap(),
+        Bind::Full { slots: 1 }
+    );
+
+    // A stale generation cannot start a release.
+    assert!(
+        swarm_hands::begin_release(&mut conn, &sandbox, slot.slot, slot.generation - 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let releasing = swarm_hands::begin_release(&mut conn, &sandbox, slot.slot, slot.generation)
+        .await
+        .unwrap()
+        .expect("release starts");
+    assert_eq!(releasing.state, SlotState::Releasing);
+    assert!(releasing.generation > slot.generation);
+    // While it resets, its holder cannot rebind and nobody else gets it.
+    assert!(matches!(
+        swarm_hands::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
+            .await
+            .unwrap(),
+        Bind::Releasing(_)
+    ));
+    assert_eq!(
+        swarm_hands::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+            .await
+            .unwrap(),
+        Bind::Full { slots: 1 }
+    );
+    // The earlier generation cannot finish it, the release's own can.
+    assert!(
+        !swarm_hands::finish_release(&mut conn, &sandbox, slot.slot, slot.generation)
+            .await
+            .unwrap()
+    );
+    assert!(
+        swarm_hands::finish_release(&mut conn, &sandbox, slot.slot, releasing.generation)
+            .await
+            .unwrap()
+    );
+    let next = bound(
+        swarm_hands::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(next.slot, slot.slot);
+    assert!(next.generation > releasing.generation);
+    assert_eq!(next.alias.as_deref(), Some("builder-2"));
+}
+
+#[tokio::test]
+async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut conn).await;
+    swarm_hands::declare(
+        &mut conn,
+        &swarm,
+        Some(&json!({"class": "swarm-vm", "roles": ["builder"]})),
+        Some(&json!({})),
+    )
+    .await
+    .unwrap();
+    let sandbox = pod(&mut conn, &swarm, 3).await;
+    let alive = member(&mut conn, &swarm, "builder-1").await;
+    let closed = member(&mut conn, &swarm, "builder-2").await;
+    let stuck = member(&mut conn, &swarm, "builder-3").await;
+    for (session, alias) in [
+        (&alive, "builder-1"),
+        (&closed, "builder-2"),
+        (&stuck, "builder-3"),
+    ] {
+        bound(
+            swarm_hands::bind(&mut conn, &swarm, &sandbox, session, alias)
+                .await
+                .unwrap(),
+        );
+    }
+    sqlx::query("UPDATE sessions SET state = 'closed' WHERE id = $1")
+        .bind(&closed)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let stuck_slot = swarm_hands::held_by(&mut conn, &swarm, &stuck)
+        .await
+        .unwrap()
+        .unwrap();
+    swarm_hands::begin_release(&mut conn, &sandbox, stuck_slot.slot, stuck_slot.generation)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let now = Utc::now();
+    let found = swarm_hands::to_release(&mut conn, now - ChronoDuration::minutes(5), 10)
+        .await
+        .unwrap();
+    let holders: Vec<_> = found.iter().filter_map(|s| s.session_id.clone()).collect();
+    assert_eq!(holders, vec![closed.clone()], "a fresh reset is not stuck");
+    let found = swarm_hands::to_release(&mut conn, now + ChronoDuration::minutes(1), 10)
+        .await
+        .unwrap();
+    let holders: BTreeSet<_> = found.iter().filter_map(|s| s.session_id.clone()).collect();
+    assert_eq!(holders, BTreeSet::from([closed.clone(), stuck.clone()]));
+
+    // Held slots keep the pod; past its idle time with every slot free it goes.
+    assert!(
+        swarm_hands::to_retire(&mut conn, now + ChronoDuration::hours(1), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("UPDATE swarm_hands SET state = 'free', session_id = NULL, alias = NULL")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(
+        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "just freed: not idle yet"
+    );
+    let retire = swarm_hands::to_retire(&mut conn, Utc::now() + ChronoDuration::minutes(16), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        retire,
+        vec![(swarm.clone(), ORG.to_owned(), sandbox.clone())]
+    );
+    // A closed swarm's pod goes at once.
+    bound(
+        swarm_hands::bind(&mut conn, &swarm, &sandbox, &alive, "builder-1")
+            .await
+            .unwrap(),
+    );
+    sqlx::query("UPDATE swarms SET state = 'closed' WHERE id = $1")
+        .bind(&swarm)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        swarm_hands::clear_pod(&mut conn, &swarm, &sandbox)
+            .await
+            .unwrap()
+    );
+    assert!(
+        swarm_hands::slots(&mut conn, &sandbox)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        swarm_hands::to_retire(&mut conn, Utc::now(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
