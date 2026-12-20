@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 
 /// Why a step attempt failed, as stored on the step row.
 pub const TIMEOUT_ERROR: &str = "timeout";
+
+pub(crate) const CALL_OUTCOME_UNKNOWN: &str = "call outcome unknown after dispatch deadline";
 /// An approval expired before anyone resolved it (§11.4).
 pub const EXPIRED_ERROR: &str = "expired";
 /// The workflow run was cancelled while the step was running.
@@ -568,6 +570,10 @@ fn retry_ready_at(
     step: &WorkflowStep,
     row: &WorkflowStepRow,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
+    // A lost dispatch receipt is not evidence that the request failed.
+    if row.step_type == "call" && row.error.as_deref() == Some(CALL_OUTCOME_UNKNOWN) {
+        return None;
+    }
     let max = step
         .retry
         .as_ref()

@@ -6077,3 +6077,182 @@ async fn workflow_machine_bindings_are_visit_scoped_and_ephemeral() {
     assert_eq!(input["visits"][1]["state"]["input"], json!({"n":4}));
     assert!(!input.to_string().contains("local"));
 }
+
+// Keep the HTTP response gated on a second connection taking the exact lock
+// used by ownerRunId validation. NOWAIT makes regressions fail immediately.
+async fn call_fixture(
+    steps: impl FnOnce(Value) -> Value,
+) -> (World, String, tokio::net::TcpListener) {
+    let w = World::new(&[]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let step = json!({"id":"send","call":{"grant":"target","method":"POST","path":"'/start'","timeout":"4s"},
+        "retry":{"maxAttempts":2,"backoff":{"initial":"1s","max":"1s"}}});
+    let mut wf = spec(steps(step));
+    wf["grants"] = json!([{"name":"target","http":{"baseUrl":format!("http://{}",listener.local_addr().unwrap()),"pathPrefixes":["/start"]}}]);
+    w.mirror("callback", wf).await;
+    let id = w.start("callback", json!({})).await;
+    (w, id, listener)
+}
+
+async fn callback_request(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut bytes = [0; 11];
+        socket.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"POST /start");
+        socket
+    })
+    .await
+    .expect("call reached the handler")
+}
+
+async fn respond(mut socket: tokio::net::TcpStream, status: u16) {
+    use tokio::io::AsyncWriteExt;
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 {status} reply\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn call_parallel_and_map_callbacks_can_share_owner_run_before_either_replies() {
+    for parallel in [true, false] {
+        let (w, id, listener) = call_fixture(|step| {
+            if parallel {
+                json!([{"id":"both","parallel":{"branches":[[step],[step]]}}])
+            } else {
+                json!([{"id":"both","map":{"items":"[1, 2]","maxConcurrency":2,"steps":[step]}}])
+            }
+        })
+        .await;
+        let handler = async {
+            let first = callback_request(&listener).await;
+            let second = callback_request(&listener).await;
+            let mut tx = w.store.engine_tx().await.unwrap();
+            sqlx::query("SELECT id FROM workflow_runs WHERE id=$1 FOR SHARE NOWAIT")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            let steps = workflow_steps::list_by_run(&mut tx, &id).await.unwrap();
+            assert_eq!(
+                steps
+                    .iter()
+                    .filter(|s| s.step_type == "call" && s.state == WorkflowStepState::Running)
+                    .count(),
+                2
+            );
+            tx.commit().await.unwrap();
+            respond(second, 200).await;
+            respond(first, 200).await;
+        };
+        let (state, ()) = tokio::join!(w.drain(&id, 4), handler);
+        assert_eq!(state, WorkflowRunState::Succeeded);
+    }
+}
+
+#[tokio::test]
+async fn call_late_response_cannot_resurrect_cancel_or_expired_run() {
+    for cancel in [true, false] {
+        let (w, id, listener) = call_fixture(|step| json!([step])).await;
+        let handler = async {
+            let socket = callback_request(&listener).await;
+            if cancel {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    w.admission().cancel(&user(), &id),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            } else {
+                let mut tx = w.store.engine_tx().await.unwrap();
+                sqlx::query("UPDATE workflow_runs SET deadline=now() WHERE id=$1")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
+            respond(socket, 200).await;
+        };
+        let (state, ()) = tokio::join!(w.drain(&id, 4), handler);
+        assert_eq!(
+            state,
+            if cancel {
+                WorkflowRunState::Canceled
+            } else {
+                WorkflowRunState::TimedOut
+            }
+        );
+        assert_eq!(
+            step_row(&w.store, &id, "steps.send").await.state,
+            WorkflowStepState::Canceled
+        );
+    }
+}
+
+#[tokio::test]
+async fn call_crash_and_lease_adoption_never_repeat_uncertain_post() {
+    let (w, id, listener) = call_fixture(|step| json!([step])).await;
+    let deps = w.deps.clone();
+    let run = id.clone();
+    let worker = tokio::spawn(async move { daimyo_workflow::advance_one(&deps, &run).await });
+    let _socket = callback_request(&listener).await;
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET needs_advance=false, lease_owner='lost',lease_expires_at=now()-interval '1 minute' WHERE id=$1").bind(&id).execute(&mut *tx).await.unwrap();
+    assert_eq!(
+        workflow_runs::claim_for_advance(
+            &mut tx,
+            "new",
+            chrono::Utc::now() + chrono::Duration::seconds(10),
+            1
+        )
+        .await
+        .unwrap()
+        .len(),
+        1
+    );
+    tx.commit().await.unwrap();
+    daimyo_workflow::advance_one(&w.deps, &id).await.unwrap();
+    assert_eq!(
+        step_row(&w.store, &id, "steps.send").await.state,
+        WorkflowStepState::Running
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(4100)).await;
+    assert!(daimyo_workflow::fire_due_timers(&w.deps).await.unwrap() > 0);
+    assert!(w.run_row(&id).await.needs_advance);
+    assert_eq!(w.drain(&id, 4).await, WorkflowRunState::Failed);
+    let step = step_row(&w.store, &id, "steps.send").await;
+    assert_eq!(step.attempt, 1);
+    assert!(step.error.unwrap().contains("outcome unknown"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn call_explicit_http_failure_retries_as_a_new_attempt() {
+    let (w, id, listener) = call_fixture(|step| json!([step])).await;
+    let send = async |status| respond(callback_request(&listener).await, status).await;
+    let (_, ()) = tokio::join!(w.drain(&id, 2), send(503));
+    assert_eq!(
+        step_row(&w.store, &id, "steps.send").await.state,
+        WorkflowStepState::Failed
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    daimyo_workflow::fire_due_timers(&w.deps).await.unwrap();
+    let (state, ()) = tokio::join!(w.drain(&id, 3), send(200));
+    assert_eq!(state, WorkflowRunState::Succeeded);
+    assert_eq!(step_row(&w.store, &id, "steps.send").await.attempt, 2);
+}

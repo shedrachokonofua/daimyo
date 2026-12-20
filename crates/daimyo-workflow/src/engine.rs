@@ -759,6 +759,7 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
             }
         }
     }
+    let mut calls = Vec::new();
     match directive {
         Directive::Continue {
             path,
@@ -848,7 +849,8 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                     .await?;
                     continue;
                 }
-                match start_step(&mut tx, deps, &run, &spec, &ready, &mut orphans).await {
+                match start_step(&mut tx, deps, &run, &spec, &ready, &mut orphans, &mut calls).await
+                {
                     Ok(()) => {}
                     Err(StartError::Unavailable(problem)) => return Err(problem),
                     Err(StartError::Step(error)) => {
@@ -862,8 +864,14 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
         }
     }
     tx.commit().await.map_err(into_problem)?;
-    cancel_orphans(deps, orphans).await;
-    Ok(())
+    // Only the transaction that inserted an attempt dispatches it. Poll all
+    // siblings to completion even if one fails to persist its result.
+    let dispatches = calls.into_iter().map(|c| c.dispatch(deps, &run, &spec));
+    let (_, results) = tokio::join!(
+        cancel_orphans(deps, orphans),
+        futures::future::join_all(dispatches)
+    );
+    results.into_iter().collect()
 }
 
 /// Records a step that could not start as a failed attempt carrying `error`,
@@ -1947,6 +1955,13 @@ async fn step_timed_out(
     let Some(step) = graph::find_step(spec, &row.step_path) else {
         return Ok(false);
     };
+    if let StepKind::Call(call) = &step.kind {
+        let deadline = row.started_at + call_timeout(call, step.timeout).to_time_delta();
+        if Utc::now() >= deadline {
+            return fail_step(conn, run, row, graph::CALL_OUTCOME_UNKNOWN).await;
+        }
+        return Ok(false);
+    }
     let Some(timeout) = step.timeout else {
         return Ok(false);
     };
@@ -2085,6 +2100,136 @@ pub(crate) fn admission_error(problem: Problem) -> StartError {
     StartError::Step(problem.detail.unwrap_or(problem.title))
 }
 
+// A step timeout bounds the entire attempt, including credential lookup.
+fn call_timeout(
+    call: &daimyo_types::crd::CallStep,
+    step: Option<daimyo_types::crd::Duration>,
+) -> daimyo_types::crd::Duration {
+    call.timeout
+        .into_iter()
+        .chain(step)
+        .min()
+        .unwrap_or_else(|| {
+            daimyo_types::crd::Duration::from_secs(call::DEFAULT_CALL_TIMEOUT.as_secs())
+        })
+}
+
+/// Ephemeral dispatch permission. Never reconstruct this from a running
+/// row: after a crash the upstream may already have committed a mutation.
+struct PendingCall {
+    path: String,
+    attempt: i32,
+    resolved: call::ResolvedCall,
+    org_openbao_path: Option<String>,
+    deadline: DateTime<Utc>,
+}
+
+impl PendingCall {
+    async fn dispatch(
+        self,
+        deps: &WorkflowDeps,
+        run: &WorkflowRunRow,
+        spec: &WorkflowSpec,
+    ) -> Result<(), Problem> {
+        let identity = call::CallIdentity {
+            org: run.org_id.clone(),
+            project: run.project.clone(),
+            kind: "workflow",
+            caller: run.workflow.clone(),
+            run: run.id.clone(),
+            swarm_id: None,
+        };
+        let deadline = run
+            .deadline
+            .map_or(self.deadline, |end| end.min(self.deadline));
+        let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
+        let result = if remaining.is_zero() {
+            Err(graph::CALL_OUTCOME_UNKNOWN.to_owned())
+        } else {
+            tokio::time::timeout(
+                remaining,
+                call::execute_resolved(
+                    &deps.http,
+                    &*deps.secrets,
+                    self.org_openbao_path.as_deref(),
+                    deps.task_issuer.as_deref(),
+                    Some(&identity),
+                    &spec.grants,
+                    &self.resolved,
+                    remaining,
+                    &self.path,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| Err(graph::CALL_OUTCOME_UNKNOWN.to_owned()))
+        };
+
+        let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;
+        let Some(current) = workflow_runs::get_for_update(&mut tx, &run.id)
+            .await
+            .map_err(into_problem)?
+        else {
+            return Ok(());
+        };
+        if current.state != WorkflowRunState::Running {
+            return Ok(());
+        }
+        let mut orphans = Vec::new();
+        if current.deadline.is_some_and(|end| Utc::now() >= end) {
+            finish_run(
+                &mut tx,
+                &current,
+                WorkflowRunState::TimedOut,
+                Some("timeout"),
+                None,
+                &mut orphans,
+            )
+            .await?;
+        } else {
+            let Some(row) = workflow_steps::get(&mut tx, &run.id, &self.path, self.attempt)
+                .await
+                .map_err(into_problem)?
+            else {
+                return Ok(());
+            };
+            if row.state != WorkflowStepState::Running {
+                return Ok(());
+            }
+            if Utc::now() >= self.deadline {
+                fail_step(&mut tx, &current, &row, graph::CALL_OUTCOME_UNKNOWN).await?;
+            } else {
+                match result {
+                    Ok(execution) => {
+                        // Persist only the existing redacted request projection.
+                        sqlx::query(
+                            "UPDATE workflow_steps SET input=$4
+                                     WHERE workflow_run_id=$1 AND step_path=$2
+                                       AND attempt=$3 AND state='running'",
+                        )
+                        .bind(&run.id)
+                        .bind(&row.step_path)
+                        .bind(row.attempt)
+                        .bind(execution.input)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(into_problem)?;
+                        complete_step(&mut tx, &current, &row, &execution.output).await?;
+                    }
+                    Err(error) => {
+                        fail_step(&mut tx, &current, &row, &error).await?;
+                    }
+                }
+            }
+            workflow_runs::flag_for_advance(&mut tx, &run.id)
+                .await
+                .map_err(into_problem)?;
+        }
+        tx.commit().await.map_err(into_problem)?;
+        cancel_orphans(deps, orphans).await;
+        Ok(())
+    }
+}
+
 async fn start_step(
     conn: &mut PgConnection,
     deps: &WorkflowDeps,
@@ -2092,6 +2237,7 @@ async fn start_step(
     spec: &WorkflowSpec,
     ready: &graph::ReadyStep,
     orphans: &mut Vec<Orphan>,
+    calls: &mut Vec<PendingCall>,
 ) -> Result<(), StartError> {
     let (path, step, attempt) = (ready.path.as_str(), &ready.step, ready.attempt);
     let rows = workflow_steps::list_by_run(conn, &run.id)
@@ -2420,46 +2566,26 @@ async fn start_step(
                 .map_err(into_problem)?
                 .and_then(|row| serde_json::from_value::<OrgSpec>(row.spec).ok())
                 .map(|org| org.secrets.openbao_path);
-            let call_identity = call::CallIdentity {
-                org: run.org_id.clone(),
-                project: run.project.clone(),
-                kind: "workflow",
-                caller: run.workflow.clone(),
-                run: run.id.clone(),
-                swarm_id: None,
-            };
-            let execution = call::execute(
-                &deps.http,
-                &*deps.secrets,
-                org_openbao_path.as_deref(),
-                deps.task_issuer.as_deref(),
-                Some(&call_identity),
-                spec,
-                call_step,
-                step.timeout,
-                &scope,
-                path,
-            )
-            .await
-            .map_err(StartError::Step)?;
+            let resolved = call::resolve(call_step, &scope, path).map_err(StartError::Step)?;
             insert_step(
-                conn,
-                run,
-                path,
-                &step.id,
-                "call",
-                attempt,
-                Some(execution.input),
-                None,
-                None,
-                None,
+                conn, run, path, &step.id, "call", attempt, None, None, None, None,
             )
             .await?;
             let row = workflow_steps::get(conn, &run.id, path, attempt)
                 .await
                 .map_err(into_problem)?
                 .ok_or_else(|| into_problem("call step vanished"))?;
-            complete_step(conn, run, &row, &execution.output).await?;
+            let timeout = call_timeout(call_step, step.timeout);
+            let deadline = row.started_at + timeout.to_time_delta();
+            schedule_deadline(conn, run, path, deadline).await?;
+            calls.push(PendingCall {
+                path: row.step_path,
+                attempt,
+                resolved,
+                org_openbao_path,
+                deadline,
+            });
+            return Ok(());
         }
         StepKind::Swarm(swarm_step) => {
             let call =
