@@ -39,7 +39,7 @@ pub async fn wake(c: &mut PgConnection, id: &str) -> Result<()> {
             log_wake::notify_work(c, "workflows").await?;
             return Ok(());
         }
-        return fail(c, id, "member_unavailable").await;
+        return fail(c, id, "member_unavailable").await.map(|_| ());
     };
     let sid: SessionId = parse_id("session", sid)?;
     let title: &str = r.try_get("title")?;
@@ -62,10 +62,15 @@ pub async fn wake(c: &mut PgConnection, id: &str) -> Result<()> {
     Ok(())
 }
 
-async fn fail(c: &mut PgConnection, id: &str, reason: &str) -> Result<()> {
-    sqlx::query("UPDATE board_items SET status='failed',failure=jsonb_build_object('reason',$2::text),version=version+1 WHERE id=$1 AND completion IS NULL")
- .bind(id).bind(reason).execute(c).await?;
-    Ok(())
+async fn fail(c: &mut PgConnection, id: &str, reason: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE board_items SET status='failed', failure=jsonb_build_object('reason',$2::text),
+         version=version+1 WHERE id=$1 AND completion IS NULL RETURNING swarm_id",
+    )
+    .bind(id)
+    .bind(reason)
+    .fetch_optional(c)
+    .await?)
 }
 
 /// How to settle an item that already has a worker.
@@ -119,11 +124,16 @@ pub async fn close(c: &mut PgConnection, run: &str) -> Result<()> {
 /// Retry only recoverable stops, with one attempt consumed per settlement.
 /// Role-pooled items (`metadata->>'role' IS NOT NULL`) return unassigned so the
 /// pool reconciler dispatches the retry to any healthy idle member.
-async fn settle(c: &mut PgConnection, ids: Vec<String>, reason: &str) -> Result<()> {
+async fn settle(
+    c: &mut PgConnection,
+    ids: Vec<String>,
+    reason: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut changes = Vec::with_capacity(ids.len());
+    let retry = daimyo_kernel::board::retryable(reason);
     for id in ids {
-        let retry = daimyo_kernel::board::retryable(reason);
-        let retried: Option<Option<String>> = if retry {
-            sqlx::query_scalar(
+        let retried: Option<(String, Option<String>)> = if retry {
+            sqlx::query_as(
                 "UPDATE board_items \
                  SET status='open', \
                      assignee=CASE WHEN metadata->>'role' IS NOT NULL THEN NULL ELSE assignee END, \
@@ -132,7 +142,7 @@ async fn settle(c: &mut PgConnection, ids: Vec<String>, reason: &str) -> Result<
                      version=version+1, \
                      updated_at=now() \
                  WHERE id=$1 AND attempts+1<max_attempts AND completion IS NULL \
-                 RETURNING assignee",
+                 RETURNING swarm_id, assignee",
             )
             .bind(&id)
             .fetch_optional(&mut *c)
@@ -140,21 +150,22 @@ async fn settle(c: &mut PgConnection, ids: Vec<String>, reason: &str) -> Result<
         } else {
             None
         };
-        if let Some(assignee) = retried {
+        if let Some((swarm, assignee)) = retried {
             if assignee.is_some() {
                 wake(c, &id).await?;
             }
-        } else {
-            fail(c, &id, reason).await?;
+            changes.push((swarm, id));
+        } else if let Some(swarm) = fail(c, &id, reason).await? {
+            changes.push((swarm, id));
         }
     }
-    Ok(())
+    Ok(changes)
 }
 
 /// Only settle leases or deliveries belonging to the ending turn.
-/// Return acknowledged cancellations for publication in this transaction.
+/// Return every changed item on the turn's swarm for publication before commit.
 pub async fn end_turn(c: &mut PgConnection, task: &str, reason: &str) -> Result<Vec<String>> {
-    let canceled=sqlx::query_scalar("UPDATE board_items SET status='canceled',steer_pending=false,version=version+1,updated_at=now()
+    let mut changes=sqlx::query_scalar("UPDATE board_items SET status='canceled',steer_pending=false,version=version+1,updated_at=now()
                  WHERE status='cancel_requested' AND cancel_task_id=$1 RETURNING id")
         .bind(task).fetch_all(&mut *c).await?;
     let ids=sqlx::query_scalar::<_,String>("SELECT b.id FROM board_items b JOIN sessions s ON s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee JOIN tasks t ON t.session_id=s.id
@@ -162,8 +173,13 @@ pub async fn end_turn(c: &mut PgConnection, task: &str, reason: &str) -> Result<
  AND NOT EXISTS(SELECT FROM approvals a WHERE (a.session_id=s.id OR a.task_id=t.id) AND a.state='open')
  AND NOT EXISTS(SELECT FROM machine_instances mi WHERE mi.host_kind='session' AND mi.host_id=s.id AND mi.status='active') FOR UPDATE OF b")
  .bind(task).fetch_all(&mut *c).await?;
-    settle(c, ids, reason).await?;
-    Ok(canceled)
+    changes.extend(
+        settle(c, ids, reason)
+            .await?
+            .into_iter()
+            .map(|(_, item)| item),
+    );
+    Ok(changes)
 }
 
 /// Renew active leases, park approvals and settle abandoned leases.
@@ -215,8 +231,12 @@ pub async fn sweep(c: &mut PgConnection) -> Result<Vec<(String, String)>> {
     ).fetch_all(&mut *c).await?);
 
     sqlx::query("UPDATE board_items b SET lease_expires_at=now()+interval '15 minutes' FROM sessions s WHERE b.swarm_id=s.swarm_id AND b.assignee=s.swarm_alias AND b.status='in_progress' AND b.lease_expires_at<now()+interval '1 minute' AND (EXISTS(SELECT FROM tasks t WHERE t.session_id=s.id AND t.state='running') OR EXISTS(SELECT FROM approvals a WHERE a.session_id=s.id AND a.state='open'))").execute(&mut *c).await?;
-    let expired=sqlx::query_scalar::<_,String>("SELECT id FROM board_items WHERE status='in_progress' AND lease_expires_at<=now() LIMIT 100 FOR UPDATE SKIP LOCKED").fetch_all(&mut *c).await?;
-    settle(c, expired, "lease_expired").await?;
+    let expired = sqlx::query_scalar(
+        "SELECT id FROM board_items WHERE status='in_progress' AND lease_expires_at<=now()
+           AND EXISTS (SELECT FROM swarms w WHERE w.id=board_items.swarm_id FOR NO KEY UPDATE SKIP LOCKED)
+         LIMIT 100 FOR UPDATE SKIP LOCKED"
+    ).fetch_all(&mut *c).await?;
+    changes.extend(settle(c, expired, "lease_expired").await?);
     changes.sort_unstable();
     Ok(changes)
 }

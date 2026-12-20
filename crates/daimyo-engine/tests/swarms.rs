@@ -2444,7 +2444,10 @@ async fn board_lease_retry_wakes_a_cold_member_and_exhaustion_is_terminal() {
     let id = daimyo_types::ids::SwarmItemId::generate();
     sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,max_attempts,lease_expires_at) VALUES($1,$2,$3,'Review','in_progress','recon','owner',2,now())")
  .bind(id.as_str()).bind(created.id.as_str()).bind(h.org.as_str()).execute(&mut *tx).await.unwrap();
-    daimyo_store::board::sweep(&mut tx).await.unwrap();
+    assert_eq!(
+        daimyo_store::board::sweep(&mut tx).await.unwrap(),
+        [(created.id.to_string(), id.to_string())]
+    );
     let row = daimyo_store::swarms::get_item(&mut tx, &created.id, &id)
         .await
         .unwrap()
@@ -2568,9 +2571,32 @@ async fn cooperative_cancellation_accepts_ack_or_done_and_settles_on_own_turn_en
         assert_eq!(settled.status, status);
     }
     let mut tx = h.deps.store.engine_tx().await.unwrap();
-    board::end_turn(&mut tx, turn.id.as_str(), "abandoned")
+    // The same turn can acknowledge a cancellation, exhaust one item and
+    // requeue another. Only these three changes need publication.
+    let exhausted = daimyo_types::ids::SwarmItemId::generate().to_string();
+    let retry = daimyo_types::ids::SwarmItemId::generate().to_string();
+    for (id, attempts) in [(&exhausted, 1), (&retry, 2)] {
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,max_attempts)
+                     VALUES($1,$2,$3,'Review','in_progress','recon','owner',$4)")
+            .bind(id).bind(created.id.as_str()).bind(h.org.as_str()).bind(attempts).execute(&mut *tx).await.unwrap();
+    }
+    let mut changed = board::end_turn(&mut tx, turn.id.as_str(), "abandoned")
         .await
         .unwrap();
+    changed.sort();
+    let mut expected = [ids[2].clone(), exhausted.clone(), retry.clone()];
+    expected.sort();
+    assert_eq!(changed, expected);
+    for (id, status) in [(exhausted, "failed"), (retry, "open")] {
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM board_items WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap(),
+            status
+        );
+    }
     for (id, outcome) in ids.iter().zip(["canceled", "done", "canceled", "canceled"]) {
         let observed: String =
             sqlx::query_scalar("SELECT completion->>'outcome' FROM board_items WHERE id=$1")
@@ -7625,4 +7651,71 @@ async fn strict_signal_requires_settlement_and_preserves_original_receipts() {
         assert!(!result.duplicate);
         assert_eq!(result.item.status, "consumed");
     }
+}
+
+#[tokio::test]
+async fn sweep_board_wakes_the_machine_on_lease_exhaustion() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let spec = serde_json::from_value(json!({"machine":{"initial":"working","states":{
+        "working":{"on":[{"event":{"kind":"board","name":"failed"},"to":"recover"}]},
+        "recover":{"on":[]}
+    }}}))
+    .unwrap();
+    let machine = api
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let id = daimyo_types::ids::SwarmItemId::generate();
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,lease_expires_at)
+                 VALUES($1,$2,$3,'Review','in_progress','recon','owner',now())")
+        .bind(id.as_str()).bind(swarm.id.as_str()).bind(h.org.as_str()).execute(&mut db).await.unwrap();
+
+    let mut busy = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::swarms::lock(&mut busy, &swarm.id)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        daimyo_engine::swarm::sweep_board(&h.deps),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        daimyo_store::swarms::get_item(&mut busy, &swarm.id, &id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        SwarmItemStatus::InProgress
+    );
+    busy.rollback().await.unwrap();
+
+    for _ in 0..2 {
+        daimyo_engine::swarm::sweep_board(&h.deps).await.unwrap();
+    }
+    let events: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT payload FROM machine_inbox WHERE instance_id=$1 AND kind='board' AND name='failed'",
+    )
+    .bind(machine.instance_id)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["item"]["id"], id.as_str());
+    assert_eq!(events[0]["item"]["failure"]["reason"], "lease_expired");
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(
+        api.flat_view(&h.owner(), &swarm.id)
+            .await
+            .unwrap()
+            .machine
+            .unwrap()
+            .state,
+        "recover"
+    );
 }

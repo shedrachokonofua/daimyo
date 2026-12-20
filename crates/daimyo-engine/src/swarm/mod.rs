@@ -2985,10 +2985,10 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &tasks::TaskRow, se
         _ => "abandoned",
     };
     match daimyo_store::board::end_turn(&mut tx, task_id.as_str(), reason).await {
-        Ok(canceled) => {
-            for item in canceled {
+        Ok(changes) => {
+            for item in changes {
                 if let Err(e) = board_update(&mut tx, &swarm, &item).await {
-                    warn!(error=?e,"board cancellation announcement failed");
+                    warn!(error=?e,"board update announcement failed");
                 }
             }
         }
@@ -4303,7 +4303,7 @@ async fn board_update(
 }
 
 /// Service leases and deliver cooperative item cancellation to hot members.
-pub(crate) async fn sweep_board(deps: &EngineDeps) -> Result<(), Problem> {
+pub async fn sweep_board(deps: &EngineDeps) -> Result<(), Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     for (raw, item) in daimyo_store::board::sweep(&mut tx)
         .await
