@@ -1,4 +1,4 @@
-//! The CRDs as the chart ships them, and YAML 1.1 safety for their keys.
+//! The CRDs as the chart ships them, and YAML 1.1 safety for their keys and lists.
 //!
 //! `serde_yaml` writes YAML 1.2, where a key `on:` is the string "on". The
 //! YAML 1.1 readers in the delivery path (kubectl server-side apply, some
@@ -34,6 +34,8 @@ const YAML11_BOOLS: [&str; 22] = [
 
 /// Double-quotes every mapping key of block-style YAML that YAML 1.1 would
 /// read as a boolean (`on:` → `"on":`), leaving block scalar content alone.
+/// Also protect string list entries such as required field names. Genuine
+/// YAML 1.2 booleans in lists must retain their type.
 pub fn quote_yaml11_keys(yaml: &str) -> String {
     let mut out = String::with_capacity(yaml.len() + 16);
     // Inside a block scalar (`|`, `>-`, …) started at this indent.
@@ -65,6 +67,17 @@ pub fn quote_yaml11_keys(yaml: &str) -> String {
                 out.push_str(after);
                 out.push_str(&line[body.len()..]);
             }
+            None if !dash.is_empty()
+                && YAML11_BOOLS.contains(&rest)
+                && !matches!(rest, "true" | "True" | "TRUE" | "false" | "False" | "FALSE") =>
+            {
+                out.push_str(&body[..indent]);
+                out.push_str(dash);
+                out.push('"');
+                out.push_str(rest);
+                out.push('"');
+                out.push_str(&line[body.len()..]);
+            }
             _ => out.push_str(line),
         }
         let end = body.trim_end();
@@ -88,6 +101,16 @@ mod tests {
         assert_eq!(
             quote_yaml11_keys(yaml),
             "\"on\":\n  type: array\n\"off\": 1\n- \"yes\": x\nonly: 2\nkey: on\n\"on\": 3\n\"n\": 1\n"
+        );
+    }
+
+    #[test]
+    fn required_names_survive_yaml11_without_changing_boolean_values_or_prose() {
+        let yaml =
+            "required:\n- attempts\n- on\nenum:\n- true\n- false\n- off\ndescription: |\n  - on\n";
+        assert_eq!(
+            quote_yaml11_keys(yaml),
+            "required:\n- attempts\n- \"on\"\nenum:\n- true\n- false\n- \"off\"\ndescription: |\n  - on\n"
         );
     }
 

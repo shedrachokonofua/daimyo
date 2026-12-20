@@ -1613,7 +1613,7 @@ spec:
                                         required:
                                         - attempts
                                         - backoff
-                                        - on
+                                        - "on"
                                         type: object
                                       select:
                                         description: Select an operation instead of specifying a literal.
@@ -3445,7 +3445,7 @@ spec:
                                         required:
                                         - attempts
                                         - backoff
-                                        - on
+                                        - "on"
                                         type: object
                                       select:
                                         description: Select an operation instead of specifying a literal.
@@ -4096,7 +4096,7 @@ spec:
                                               required:
                                               - attempts
                                               - backoff
-                                              - on
+                                              - "on"
                                               type: object
                                             select:
                                               description: Select an operation instead of specifying a literal.
