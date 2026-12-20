@@ -29,6 +29,7 @@ RUN set -eux; \
     curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
     echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c -; \
+    rm /tmp/kubectl.sha256; \
     chmod 0755 /usr/local/bin/kubectl; \
     kubectl version --client
 WORKDIR /opt/daimyo/omp

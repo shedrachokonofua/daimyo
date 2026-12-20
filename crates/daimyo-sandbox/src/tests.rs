@@ -1420,6 +1420,29 @@ fn exec_cfg() -> SandboxConfig {
 }
 
 #[test]
+fn shared_caches_cannot_overlap_private_reset_roots() {
+    let mut shared = swarm_class().swarm.unwrap();
+    for path in [
+        "/tmp",
+        "/tmp/build",
+        "/var",
+        "/var/tmp",
+        "/var/tmp/cache",
+        "/workspace/home",
+    ] {
+        shared.caches[0].path = path.to_owned();
+        assert!(
+            shared.problems().iter().any(|p| p.contains("overlaps")),
+            "{path}"
+        );
+    }
+    for path in ["/tmp-cache", "/var/cache", "/var/tmp2"] {
+        shared.caches[0].path = path.to_owned();
+        assert!(shared.problems().is_empty(), "{path}");
+    }
+}
+
+#[test]
 fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
     let pod = swarm_pod(&swarm_class(), 3, &exec_cfg());
     let spec = &pod["spec"];
@@ -1479,8 +1502,22 @@ fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
                 .unwrap_or_else(|| panic!("no mount at {path}: {container}"))
                 .clone()
         };
-        // Its own work volume, nobody else's.
-        assert_eq!(mount("/workspace")["name"], format!("work-{slot}"));
+        // Each reset root hides the image and is private to this slot.
+        for (path, prefix) in [
+            ("/workspace", "work"),
+            ("/tmp", "tmp"),
+            ("/var/tmp", "var-tmp"),
+        ] {
+            let name = format!("{prefix}-{slot}");
+            assert_eq!(mount(path), json!({"mountPath":path,"name":name}));
+            let volume = spec["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == name)
+                .unwrap();
+            assert_eq!(volume["emptyDir"]["sizeLimit"], "10Gi");
+        }
         assert_eq!(mount("/opt/daimyo/bin")["readOnly"], true);
         assert_eq!(mount("/cache")["name"], "cache-build");
         assert!(mount("/cache").get("readOnly").is_none());
@@ -1500,18 +1537,10 @@ fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
     );
     assert!(init[0].get("resources").is_none());
 
-    let volumes: Vec<&str> = spec["volumes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        volumes,
-        ["daimyo-exec", "work-0", "work-1", "work-2", "cache-build"]
-    );
-    assert_eq!(spec["volumes"][1]["emptyDir"]["sizeLimit"], "10Gi");
-    assert_eq!(spec["volumes"][4]["emptyDir"]["sizeLimit"], "20Gi");
+    let volumes = spec["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 1 + 3 * 3 + 1);
+    let cache = volumes.iter().find(|v| v["name"] == "cache-build").unwrap();
+    assert_eq!(cache["emptyDir"]["sizeLimit"], "20Gi");
     assert!(!pod.to_string().contains("secretKeyRef"));
 }
 

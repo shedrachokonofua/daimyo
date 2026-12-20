@@ -2483,7 +2483,7 @@ impl SwarmSharedSpec {
     }
 
     /// What is wrong with the caches: names must be distinct DNS labels,
-    /// paths absolute, normalized and outside `/workspace`, sizes quantities.
+    /// paths absolute, normalized and clear of reserved mounts, sizes quantities.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut names = std::collections::BTreeSet::new();
@@ -2516,16 +2516,14 @@ impl SwarmSharedSpec {
                 out.push(format!(
                     "swarm.caches path {path:?} must be an absolute, normalized path"
                 ));
-            } else if path == "/workspace"
-                || path.starts_with("/workspace/")
-                || path == "/nix"
-                || path.starts_with("/nix/")
-                || path == "/opt/daimyo"
-                || path.starts_with("/opt/daimyo/")
+            } else if let Some(root) = ["/workspace", "/tmp", "/var/tmp", "/nix", "/opt/daimyo"]
+                .into_iter()
+                .find(|root| {
+                    let path = std::path::Path::new(path);
+                    path.starts_with(root) || std::path::Path::new(root).starts_with(path)
+                })
             {
-                out.push(format!(
-                    "swarm.caches path {path:?} overlaps /workspace, /nix or /opt/daimyo"
-                ));
+                out.push(format!("swarm.caches path {path:?} overlaps {root}"));
             }
             if crate::quantity::value(&cache.size).is_none() {
                 out.push(format!(

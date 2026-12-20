@@ -19,8 +19,7 @@ use serde_json::{Value, json};
 use daimyo_authz::{Action, Resource};
 use daimyo_exec::proto::{Describe, Reply, Request};
 use daimyo_exec::{
-    EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, HOME_DIR, SIGNAL_MARKER, TIMEOUT_MARKER, VOLUME_DIR,
-    WORK_DIR,
+    EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, HOME_DIR, SIGNAL_MARKER, TIMEOUT_MARKER, WORK_DIR,
 };
 use daimyo_store::sandboxes::{self, OwnerKind, SandboxRow, SandboxState};
 use daimyo_store::swarm_sandbox_slots::{self, Bind, SandboxHead, Slot, SlotState};
@@ -194,7 +193,7 @@ pub(super) fn inline_stdin_argv(argv: Vec<String>, input: Vec<u8>) -> (Vec<Strin
 /// process but init, then empty its volume and temporary directories.
 pub fn reset_argv() -> Vec<String> {
     let mut argv = vec![EXEC_BIN.to_owned(), "reset".to_owned()];
-    for dir in [VOLUME_DIR, "/tmp", "/var/tmp"] {
+    for (_, dir) in manifest::SLOT_VOLUMES {
         argv.extend(["--clean".to_owned(), dir.to_owned()]);
     }
     argv

@@ -184,7 +184,7 @@ fn pull_secrets(cfg: &SandboxConfig) -> Option<Vec<LocalObjectReference>> {
 /// Builds a swarm's swarm pod: one pod per swarm, `layout.containers`
 /// containers named [`slot_container`], each the class image with
 /// `daimyo-exec init` as its reaping PID 1, the restricted security
-/// profile, its own work volume at `/workspace` and no resources of its
+/// profile, private work and temporary volumes and no resources of its
 /// own. The class's CPU and memory are the pod's (`spec.resources`), so any
 /// one container may use all of it; under a statically sized Kata runtime
 /// class that is the whole VM.
@@ -232,9 +232,9 @@ pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &Sandbox
         }),
         ..Volume::default()
     }];
-    for slot in 0..layout.containers {
+    for (name, _) in (0..layout.containers).flat_map(slot_volumes) {
         volumes.push(Volume {
-            name: work_volume(slot),
+            name,
             empty_dir: Some(EmptyDirVolumeSource {
                 size_limit: Some(Quantity(req.resources.workspace.clone())),
                 ..EmptyDirVolumeSource::default()
@@ -294,9 +294,18 @@ pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &Sandbox
     }
 }
 
-/// The work volume of member slot `slot`.
-fn work_volume(slot: u32) -> String {
-    format!("work-{slot}")
+/// Every reset root must start empty, even when the image ships files
+/// that the unprivileged slot user cannot remove from a sticky directory.
+pub(crate) const SLOT_VOLUMES: [(&str, &str); 3] = [
+    ("work", daimyo_exec::VOLUME_DIR),
+    ("tmp", "/tmp"),
+    ("var-tmp", "/var/tmp"),
+];
+
+fn slot_volumes(slot: u32) -> impl Iterator<Item = (String, &'static str)> {
+    SLOT_VOLUMES
+        .into_iter()
+        .map(move |(name, path)| (format!("{name}-{slot}"), path))
 }
 
 /// The volume of shared cache `name`.
@@ -330,19 +339,19 @@ fn slot_spec(
         value: Some(SLOT_HOME.to_owned()),
         ..EnvVar::default()
     });
-    let mut mounts = vec![
-        VolumeMount {
-            name: work_volume(slot),
-            mount_path: WORKSPACE_MOUNT.to_owned(),
+    let mut mounts: Vec<_> = slot_volumes(slot)
+        .map(|(name, path)| VolumeMount {
+            name,
+            mount_path: path.to_owned(),
             ..VolumeMount::default()
-        },
-        VolumeMount {
-            name: EXEC_BIN_VOLUME.to_owned(),
-            mount_path: EXEC_BIN_DIR.to_owned(),
-            read_only: Some(true),
-            ..VolumeMount::default()
-        },
-    ];
+        })
+        .collect();
+    mounts.push(VolumeMount {
+        name: EXEC_BIN_VOLUME.to_owned(),
+        mount_path: EXEC_BIN_DIR.to_owned(),
+        read_only: Some(true),
+        ..VolumeMount::default()
+    });
     for cache in &layout.shared.caches {
         mounts.push(VolumeMount {
             name: cache_volume(&cache.name),

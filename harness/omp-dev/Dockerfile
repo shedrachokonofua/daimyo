@@ -29,7 +29,7 @@ RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup
 # Toolchains are shared read-only; per-task registry/cache writes go to the workspace.
 ENV CARGO_HOME=/workspace/.cargo
 USER 65534:65534
-RUN node --version && npm --version && python3 --version \
+RUN node --version && NODE_DISABLE_COMPILE_CACHE=1 npm --version && python3 --version \
     && cargo --version && cargo +1.97 --version \
     && rustfmt --version && cargo clippy --version \
     && cargo +1.97 fmt --version && cargo +1.97 clippy --version
