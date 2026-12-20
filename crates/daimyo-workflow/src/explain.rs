@@ -441,7 +441,7 @@ async fn explain_signal(
         if sources.is_empty() {
             continue;
         }
-        let scope = graph::scope_at(&run.input, &latest, &row.step_path)
+        let scope = graph::scope_at(spec, &run.input, &latest, &row.step_path)
             .map_err(|e| invalid_input(e, vec![]))?
             .with_run(crate::continuation::metadata(run));
         let mut outcome = dry_check(c, run, &row.step_path, &scope, &input, signal).await?;

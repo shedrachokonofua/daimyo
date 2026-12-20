@@ -46,18 +46,71 @@ pub struct Environment {
     pub ceiling: Capabilities,
 }
 
-struct Findings(Vec<Issue>);
+#[derive(Default)]
+struct Findings {
+    issues: Vec<Issue>,
+    derived: BTreeSet<String>,
+    locals: BTreeSet<String>,
+}
+
+fn identifier(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn definitions(f: &mut Findings, derived: &BTreeMap<String, String>) {
+    f.derived = derived.keys().cloned().collect();
+    if derived.len() > 64 {
+        f.error("derived", "at most 64 definitions");
+        return;
+    }
+    let mut edges = BTreeMap::new();
+    for (name, source) in derived {
+        let path = format!("derived.{name}");
+        if !identifier(name) {
+            f.error(&path, "invalid identifier")
+        }
+        if let Some(r) = f.references(&path, source) {
+            for root in &r.roots {
+                if !matches!(
+                    root.as_str(),
+                    "input" | "data" | "leases" | "board" | "members" | "memberList" | "sandboxes"
+                ) {
+                    f.error(&path, format!("derived cannot read {root}"));
+                }
+            }
+            edges.insert(name.clone(), r.derived);
+        }
+    }
+    for _ in 0..12 {
+        let ready: BTreeSet<_> = edges
+            .iter()
+            .filter(|(_, deps)| deps.is_empty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        edges.retain(|k, deps| {
+            deps.retain(|d| !ready.contains(d));
+            !ready.contains(k)
+        });
+    }
+    for name in edges.keys() {
+        f.error(
+            format!("derived.{name}"),
+            "cycle, missing dependency or depth over 12",
+        )
+    }
+}
 
 impl Findings {
     fn error(&mut self, path: impl Into<String>, message: impl Into<String>) {
-        self.0.push(Issue {
+        self.issues.push(Issue {
             severity: Severity::Error,
             path: path.into(),
             message: message.into(),
         });
     }
     fn warn(&mut self, path: impl Into<String>, message: impl Into<String>) {
-        self.0.push(Issue {
+        self.issues.push(Issue {
             severity: Severity::Warning,
             path: path.into(),
             message: message.into(),
@@ -67,8 +120,30 @@ impl Findings {
         self.pure_cel(path, source.strip_prefix('=').unwrap_or(source));
     }
     fn pure_cel(&mut self, path: &str, source: &str) {
-        if let Err(e) = Expr::compile(source) {
-            self.error(path, format!("CEL does not compile: {e}"));
+        self.references(path, source);
+    }
+    fn references(&mut self, path: &str, source: &str) -> Option<daimyo_expr::References> {
+        match Expr::compile(source)
+            .map_err(|e| format!("CEL does not compile: {e}"))
+            .and_then(|e| e.binding_references())
+        {
+            Err(e) => {
+                self.error(path, e);
+                None
+            }
+            Ok(r) => {
+                for key in &r.locals {
+                    if !self.locals.contains(key) {
+                        self.error(path, format!("unknown local.{key}"))
+                    }
+                }
+                for key in &r.derived {
+                    if !self.derived.contains(key) {
+                        self.error(path, format!("unknown derived {key}"))
+                    }
+                }
+                Some(r)
+            }
         }
     }
     /// A `=`-prefixed text field is CEL; anything else is a literal.
@@ -81,10 +156,10 @@ impl Findings {
 
 /// Validates `def`. Admission refuses it when any issue is an error.
 pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
-    let mut f = Findings(vec![]);
+    let mut f = Findings::default();
     if def.states.is_empty() {
         f.error("states", "a machine needs at least one state");
-        return f.0;
+        return f.issues;
     }
     if !def.states.contains_key(&def.initial) {
         f.error(
@@ -174,6 +249,7 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
         }
     }
     let mut edges: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    definitions(&mut f, &def.derived);
     for (name, state) in &def.states {
         let at = format!("states.{name}");
         let out = edges.entry(name.as_str()).or_default();
@@ -235,7 +311,6 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
                 );
             }
             for (key, expr) in [
-                ("when", &handler.when),
                 ("orderBy", &handler.order_by),
                 ("supersedeThrough", &handler.supersede_through),
             ] {
@@ -248,6 +323,10 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
                     format!("{hp}.supersedeThrough"),
                     "without orderBy the cutoff compares inbox sequence numbers",
                 );
+            }
+            check_bindings(&mut f, &hp, &handler.bindings);
+            if let Some(expr) = &handler.when {
+                f.cel(&format!("{hp}.when"), expr)
             }
             for (path, expr) in &handler.assign {
                 if path.split('.').any(str::is_empty) {
@@ -272,6 +351,7 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
                     env,
                 );
             }
+            f.locals.clear();
             if let Some(to) = &handler.to {
                 if def.states.contains_key(to) {
                     out.insert(to.clone());
@@ -317,7 +397,7 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
             );
         }
     }
-    f.0
+    f.issues
 }
 
 fn check_action(
@@ -671,4 +751,74 @@ pub fn errors(issues: &[Issue]) -> Vec<String> {
         .filter(|i| i.severity == Severity::Error)
         .map(|i| format!("{}: {}", i.path, i.message))
         .collect()
+}
+
+fn check_bindings(f: &mut Findings, hp: &str, bindings: &[daimyo_types::machine::Binding]) {
+    if bindings.len() > 32 {
+        f.error(hp, "at most 32 local bindings")
+    }
+    for (j, b) in bindings.iter().enumerate() {
+        let path = format!("{hp}.let[{j}]");
+        f.pure_cel(&path, &b.value);
+        if !identifier(&b.name) || !f.locals.insert(b.name.clone()) {
+            f.error(path, "invalid or duplicate local")
+        }
+    }
+}
+
+/// Check workflow machine edges, including nested graphs and compensations.
+pub fn workflow_bindings(steps: &[daimyo_types::crd::WorkflowStep]) -> Vec<Issue> {
+    use daimyo_types::crd::StepKind;
+    let mut issues = vec![];
+    for step in steps {
+        match &step.kind {
+            StepKind::Machine(m) => {
+                let mut f = Findings::default();
+                definitions(&mut f, &m.derived);
+                for (name, state) in &m.states {
+                    issues.extend(workflow_bindings(&state.enter));
+                    for expr in state
+                        .r#return
+                        .iter()
+                        .chain(state.r#continue.iter().map(|c| &c.input))
+                    {
+                        f.cel(name, expr);
+                    }
+                    for (i, t) in state
+                        .transitions
+                        .iter()
+                        .chain(&state.on_failure)
+                        .enumerate()
+                    {
+                        let path = format!("{name}.edge[{i}]");
+                        check_bindings(&mut f, &path, &t.bindings);
+                        for expr in t.when.iter().chain(&t.with) {
+                            f.cel(&path, expr)
+                        }
+                        f.locals.clear();
+                    }
+                }
+                for mut issue in f.issues {
+                    issue.path = format!("{}.machine.{}", step.id, issue.path);
+                    issues.push(issue)
+                }
+            }
+            StepKind::Condition { then, r#else, .. } => {
+                issues.extend(workflow_bindings(then));
+                issues.extend(workflow_bindings(r#else));
+            }
+            StepKind::Parallel(p) => {
+                for branch in &p.branches {
+                    issues.extend(workflow_bindings(branch))
+                }
+            }
+            StepKind::Map(m) => issues.extend(workflow_bindings(&m.steps)),
+            StepKind::Loop(l) => issues.extend(workflow_bindings(&l.steps)),
+            _ => {}
+        }
+        if let Some(c) = step.on_failure.as_deref() {
+            issues.extend(workflow_bindings(std::slice::from_ref(c)))
+        }
+    }
+    issues
 }

@@ -593,6 +593,7 @@ fn eval_bool(source: &str, scope: &Scope, role: &str) -> Result<bool, String> {
 /// The CEL scope of a snapshot.
 pub fn scope_of(def: &MachineDef, snap: &Snapshot) -> Scope {
     let mut scope = Scope::new()
+        .with_derived(&def.derived)
         .with_input(snap.input.clone())
         .with_state(json!({"name": snap.state, "visit": snap.visit}))
         .with_machine(json!({
@@ -906,7 +907,14 @@ fn evaluate_step(
         let Some(selected) = select(def, snap, handler, index, candidates, &mut decision)? else {
             continue;
         };
-        let scope = event_scope(def, &decision.snapshot, handler, &selected);
+        let mut scope = event_scope(def, &decision.snapshot, handler, &selected);
+        if let Err(error) = bind(&mut scope, &handler.bindings) {
+            for item in &selected {
+                decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                decision.trace(&item.id, Some(index), "error", error.clone());
+            }
+            continue;
+        }
         if let Some(guard) = &handler.when {
             match eval_bool(guard, &scope, "handler.when") {
                 Ok(true) => {}
@@ -1015,6 +1023,7 @@ fn evaluate_step(
 
 fn noop_handler() -> Handler {
     Handler {
+        bindings: vec![],
         event: EventMatch {
             kind: EventKind::Message,
             name: None,
@@ -1133,6 +1142,19 @@ fn select<'a>(
             vec![winner]
         }
     }))
+}
+
+/// Evaluate a sequence of immutable machine locals in order.
+pub fn bind(scope: &mut Scope, bindings: &[daimyo_types::machine::Binding]) -> Result<(), String> {
+    let mut values = Map::new();
+    for binding in bindings {
+        let value = eval(&binding.value, scope, "let")?;
+        if values.insert(binding.name.clone(), value).is_some() {
+            return Err("duplicate local".into());
+        }
+        scope.add("local", Value::Object(values.clone()));
+    }
+    Ok(())
 }
 
 fn event_scope(

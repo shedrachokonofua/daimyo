@@ -6045,3 +6045,31 @@ async fn workflow_leases_are_authorized_exclusive_fenced_and_released_at_run_end
         );
     }
 }
+
+#[tokio::test]
+async fn workflow_machine_bindings_are_visit_scoped_and_ephemeral() {
+    let world = World::new(&[]).await;
+    let definition = spec(json!([{"id":"choose","machine":{
+        "initial":"a","maxTransitions":2,"derived":{"next":"data.n + 1","unsafe":"data.unset"},
+        "states":{"a":{"transitions":[
+            {"let":[{"name":"x","value":"0"}],"when":"local.x > 1","to":"a"},
+            {"let":[{"name":"x","value":"derived('next')"},{"name":"y","value":"local.x * 2"}],
+             "when":"local.x == 2","to":"b","with":"{'n':local.y}"}]},
+            "b":{"return":"derived('next')"}}}}]));
+    assert!(
+        daimyo_machine::validate::workflow_bindings(
+            &serde_json::from_value::<daimyo_types::crd::WorkflowSpec>(definition.clone())
+                .unwrap()
+                .steps
+        )
+        .is_empty()
+    );
+    world.mirror("bindings", definition).await;
+    let id = world.start("bindings", json!({"n":1})).await;
+    assert_eq!(world.drain(&id, 20).await, WorkflowRunState::Succeeded);
+    let row = step_row(&world.store, &id, "steps.choose").await;
+    assert_eq!(row.output, Some(json!(5)));
+    let input = row.input.unwrap();
+    assert_eq!(input["visits"][1]["state"]["input"], json!({"n":4}));
+    assert!(!input.to_string().contains("local"));
+}

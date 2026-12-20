@@ -223,6 +223,9 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<Condition> {
             ));
         }
     }
+    for issue in daimyo_machine::validate::workflow_bindings(&spec.steps) {
+        conditions.push(cel_invalid(format!("{}: {}", issue.path, issue.message)));
+    }
     for (role, expr) in spec.cel_expressions() {
         if let Err(err) = Expr::compile(expr) {
             conditions.push(cel_invalid(format!("{role} expression is invalid: {err}")));

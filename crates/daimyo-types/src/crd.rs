@@ -4710,6 +4710,9 @@ pub enum ContinuationVersion {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineStep {
+    /// Snapshot values over workflow input and visit data.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub derived: BTreeMap<String, String>,
     /// State name or CEL selector.
     pub initial: String,
     #[serde(default)]
@@ -4745,6 +4748,9 @@ pub struct MachineState {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 /// One machine transition.
 pub struct MachineTransition {
+    /// Immutable locals for this edge.
+    #[serde(default, rename = "let", skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<crate::machine::Binding>,
     /// Target state.
     pub to: String,
     #[serde(default)]
@@ -4920,6 +4926,9 @@ impl StepKind {
                 }
             }
             Self::Machine(m) => {
+                for (name, expr) in &m.derived {
+                    out.push((format!("{path}.machine.derived.{name}"), expr));
+                }
                 if !m.states.contains_key(&m.initial) {
                     out.push((format!("{path}.machine.initial"), &m.initial));
                 }
@@ -4940,6 +4949,9 @@ impl StepKind {
                         ("onFailure", &state.on_failure),
                     ] {
                         for (i, t) in edges.iter().enumerate() {
+                            for b in &t.bindings {
+                                out.push((format!("{p}.{field}[{i}].let.{}", b.name), &b.value));
+                            }
                             if let Some(v) = &t.when {
                                 out.push((format!("{p}.{field}[{i}].when"), v));
                             }

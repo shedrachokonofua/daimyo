@@ -1669,6 +1669,11 @@ spec:
                             type: object
                             x-kubernetes-preserve-unknown-fields: true
                         type: object
+                      derived:
+                        additionalProperties:
+                          type: string
+                        description: Lazy, event-independent snapshot expressions.
+                        type: object
                       hopLimit:
                         description: Causal hop cap for events this machine's effects cause; 16 by default.
                         format: uint32
@@ -3552,6 +3557,22 @@ spec:
                                     required:
                                     - kind
                                     type: object
+                                  let:
+                                    description: Sequential immutable values evaluated before the guard.
+                                    items:
+                                      description: One pre-assignment CEL value.
+                                      properties:
+                                        name:
+                                          description: Identifier accessible through local.
+                                          type: string
+                                        value:
+                                          description: Pure CEL expression.
+                                          type: string
+                                      required:
+                                      - name
+                                      - value
+                                      type: object
+                                    type: array
                                   orderBy:
                                     description: CEL over `event` ordering candidates for `latest`.
                                     nullable: true

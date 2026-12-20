@@ -978,3 +978,59 @@ fn investigator_verifier_reviewer_dispatch_matches_literal_turns() {
         assert!(run(def, json!(ops[1])).is_err());
     }
 }
+
+#[test]
+fn builder_and_intent_locals_capture_old_values_while_derived_reads_current_data() {
+    let def:MachineDef=serde_json::from_value(json!({
+        "initial":"work","data":{"initial":{"ciFailures":"0","ownerAsks":"[{'key':'q','owner':'lead'}]"}},
+        "derived":{"count":"data.ciFailures","next":"derived('count') + 1","unused":"data.missing.field"},
+        "states":{"work":{"on":[{"event":{"kind":"signal"},
+        "let":[{"name":"next","value":"derived('next')"},{"name":"ask","value":"data.ownerAsks.filter(a,a.key == event.payload.key)[0]"},{"name":"who","value":"local.ask.owner"}],
+        "when":"local.next == 1 && (true || derived('unused'))",
+        "assign":{"ciFailures":"local.next","ownerAsks":"[]"},
+        "actions":[{"runTurn":{"input":"[local.next, derived('next'),local.who]"}}]}]}}
+    })).unwrap();
+    assert!(
+        validate(&def, &Environment::default())
+            .iter()
+            .all(|i| i.severity != Severity::Error)
+    );
+    let mut h = Harness::start(def, Value::Null).unwrap();
+    h.send(item(EventKind::Signal, None, json!({"key":"q"})))
+        .unwrap();
+    assert_eq!(h.data(), &json!({"ciFailures":1,"ownerAsks":[]}));
+    assert!(
+        matches!(h.effects.last(),Some(Effect::RunTurn{input,..}) if input==&json!([1,2,"lead"]))
+    );
+}
+
+#[test]
+fn reject_binding_cycles_bad_scope_and_forward_references() {
+    for source in [
+        "event.payload",
+        "local.x",
+        "derived('b')",
+        "derived('missing')",
+        "derived(input.key)",
+        "[1].map(x,event.payload)",
+    ] {
+        let mut def = builder();
+        def.derived.insert("a".into(), source.into());
+        def.derived.insert("b".into(), "derived('a')".into());
+        assert!(
+            validate(&def, &Environment::default())
+                .iter()
+                .any(|i| i.path.starts_with("derived") && i.severity == Severity::Error),
+            "{source}"
+        );
+    }
+    let mut def = builder();
+    def.states.get_mut("studying").unwrap().on[0].bindings =
+        serde_json::from_value(json!([{"name":"x","value":"local.y"},{"name":"y","value":"1"}]))
+            .unwrap();
+    assert!(
+        validate(&def, &Environment::default())
+            .iter()
+            .any(|i| i.message.contains("local.y"))
+    );
+}

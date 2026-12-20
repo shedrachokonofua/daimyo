@@ -107,15 +107,17 @@ pub fn next(
 
 /// The CEL scope a step at `path` evaluates against.
 pub fn scope_at(
+    spec: &WorkflowSpec,
     input: &Value,
     steps: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
 ) -> Result<Scope, String> {
-    scope_for(input, steps, path)
+    scope_for(spec, input, steps, path)
 }
 
 /// The CEL scope a step at `path` evaluates against.
 fn scope_for(
+    spec: &WorkflowSpec,
     input: &Value,
     steps: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
@@ -142,6 +144,12 @@ fn scope_for(
             && let Some(row) = steps.get(&acc)
         {
             let v = current_visit(row)?;
+            if let Some(step) = find_step(spec, &acc)
+                && let StepKind::Machine(m) = &step.kind
+            {
+                scope = scope.with_derived(&m.derived);
+                scope.add("data", v["state"]["input"].clone());
+            }
             scope.state = Some(v["state"].clone());
             scope.machine = Some(v["machine"].clone());
             boundary = acc.len() + 1;
@@ -952,7 +960,7 @@ pub fn settled_containers(
         if !is_container(&step.kind) {
             continue;
         }
-        let scope = scope_for(input, steps, path)?.with_run(run.clone());
+        let scope = scope_for(spec, input, steps, path)?.with_run(run.clone());
         let outcome = match container_status(path, step, &scope, steps, now)? {
             StepStatus::Succeeded { output, .. } => {
                 Ok(output.get("output").cloned().unwrap_or(Value::Null))
@@ -1082,6 +1090,8 @@ fn machine_status(
         .with_state(v["state"].clone())
         .with_machine(v["machine"].clone())
         .with_steps(json!({}));
+    child = child.with_derived(&m.derived);
+    child.add("data", v["state"]["input"].clone());
     let prefix = format!("{path}.visit[{}-{n}:{name}]", row.attempt);
     let (edges, failure) = match walk(&prefix, &state.enter, child.clone(), steps, now)? {
         Walk::Done(outputs) => {
@@ -1122,12 +1132,14 @@ fn machine_status(
         other => return Ok(StepStatus::Descend(other)),
     };
     // The edge and budget rule is the shared machine kernel's (#1).
-    if let Some(i) = daimyo_machine::edges::first_passing(
-        edges.iter().map(|t| t.when.as_deref()),
-        &child,
-        "transition.when",
-    )? {
-        let t = &edges[i];
+    for t in edges {
+        let mut child = child.clone();
+        daimyo_machine::eval::bind(&mut child, &t.bindings)?;
+        if daimyo_machine::edges::first_passing([t.when.as_deref()], &child, "transition.when")?
+            .is_none()
+        {
+            continue;
+        }
         let input = t
             .with
             .as_ref()

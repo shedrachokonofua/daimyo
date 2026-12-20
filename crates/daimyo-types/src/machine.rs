@@ -33,6 +33,9 @@ fn is_default_max(value: &u32) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineDef {
+    /// Lazy, event-independent snapshot expressions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub derived: BTreeMap<String, String>,
     /// The state a new instance starts in.
     pub initial: String,
     /// Typed control-plane variables (#4).
@@ -297,6 +300,9 @@ pub struct StateTimeout {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Handler {
+    /// Sequential immutable values evaluated before the guard.
+    #[serde(default, rename = "let", skip_serializing_if = "Vec::is_empty")]
+    pub bindings: Vec<Binding>,
     /// Which inbox items this handler considers.
     pub event: EventMatch,
     /// How many matching items a win consumes.
@@ -926,4 +932,13 @@ impl OperationSelection {
                 .iter()
                 .all(|op| crate::ids::OperationName::new(op).is_ok() && seen.insert(op))
     }
+}
+
+/// One pre-assignment CEL value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Binding {
+    /// Identifier accessible through local.
+    pub name: String,
+    /// Pure CEL expression.
+    pub value: String,
 }

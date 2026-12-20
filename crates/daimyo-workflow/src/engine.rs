@@ -1051,13 +1051,13 @@ struct AgentCall {
 /// its agent and operation names.
 fn agent_call(
     run: &WorkflowRunRow,
-    run_input: &Value,
+    spec: &WorkflowSpec,
     indexed: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
     agent: &AgentStep,
 ) -> Result<AgentCall, String> {
-    let scope =
-        graph::scope_at(run_input, indexed, path)?.with_run(crate::continuation::metadata(run));
+    let scope = graph::scope_at(spec, &run.input, indexed, path)?
+        .with_run(crate::continuation::metadata(run));
     let input = graph::eval_input(&agent.input, &scope, &format!("{path}.agent.input"))?;
     let endpoint = match &agent.endpoint {
         Some(source) => Some(graph::eval_string(
@@ -1361,7 +1361,7 @@ async fn retry_deferred_agent(
         return Ok(false);
     };
     let indexed = graph::index_steps(rows);
-    let call = match agent_call(run, &run.input, &indexed, &row.step_path, agent) {
+    let call = match agent_call(run, spec, &indexed, &row.step_path, agent) {
         Ok(call) => call,
         Err(error) => {
             fail_step(conn, run, row, &error).await?;
@@ -1500,7 +1500,7 @@ async fn retry_queued_swarm(
         return Ok(false);
     };
     let indexed = graph::index_steps(rows);
-    let call = match swarm_call(run, &run.input, &indexed, &row.step_path, swarm_step) {
+    let call = match swarm_call(run, spec, &indexed, &row.step_path, swarm_step) {
         Ok(call) => call,
         Err(error) => {
             fail_step(conn, run, row, &error).await?;
@@ -1711,9 +1711,10 @@ async fn reconcile(
         };
         match &step.kind {
             StepKind::Board(_) | StepKind::Await(_) => {
-                let scope = graph::scope_at(&run.input, &graph::index_steps(rows), &row.step_path)
-                    .map_err(into_problem)?
-                    .with_run(crate::continuation::metadata(run));
+                let scope =
+                    graph::scope_at(spec, &run.input, &graph::index_steps(rows), &row.step_path)
+                        .map_err(into_problem)?
+                        .with_run(crate::continuation::metadata(run));
                 match crate::wait::check(
                     run,
                     &row.step_path,
@@ -2095,7 +2096,7 @@ async fn start_step(
         .await
         .map_err(into_problem)?;
     let indexed = graph::index_steps(&rows);
-    let scope = graph::scope_at(&run.input, &indexed, path)
+    let scope = graph::scope_at(spec, &run.input, &indexed, path)
         .map_err(StartError::Step)?
         .with_run(crate::continuation::metadata(run));
     // Condition branches encode the choice in the sign of `attempt`.
@@ -2114,8 +2115,7 @@ async fn start_step(
     }
     match &step.kind {
         StepKind::Agent(agent) => {
-            let call =
-                agent_call(run, &run.input, &indexed, path, agent).map_err(StartError::Step)?;
+            let call = agent_call(run, spec, &indexed, path, agent).map_err(StartError::Step)?;
             match start_agent(deps, run, path, &call, attempt).await {
                 Ok(SessionTurnOutcome::Started(started)) => {
                     // Admission's default endpoint (§8.2) when the step names none.
@@ -2450,8 +2450,8 @@ async fn start_step(
             complete_step(conn, run, &row, &execution.output).await?;
         }
         StepKind::Swarm(swarm_step) => {
-            let call = swarm_call(run, &run.input, &indexed, path, swarm_step)
-                .map_err(StartError::Step)?;
+            let call =
+                swarm_call(run, spec, &indexed, path, swarm_step).map_err(StartError::Step)?;
             let (principal, req) = build_swarm_start_request(run, path, attempt, &call)?;
             match deps.tasks.start_swarm_step(&principal, req).await {
                 Ok(SwarmStepStartOutcome::Started(started)) => {
@@ -2822,13 +2822,13 @@ fn validate_swarm_step_result(last_owner_message: &Value, schema: &Value) -> Res
 
 fn swarm_call(
     run: &WorkflowRunRow,
-    run_input: &Value,
+    spec: &WorkflowSpec,
     indexed: &BTreeMap<String, WorkflowStepRow>,
     path: &str,
     step: &SwarmStep,
 ) -> Result<SwarmCall, String> {
-    let scope =
-        graph::scope_at(run_input, indexed, path)?.with_run(crate::continuation::metadata(run));
+    let scope = graph::scope_at(spec, &run.input, indexed, path)?
+        .with_run(crate::continuation::metadata(run));
     let key = match &step.key {
         Some(source) => {
             let evaluated = graph::eval_string(source, &scope, &format!("{path}.swarm.key"))?;

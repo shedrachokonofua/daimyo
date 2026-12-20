@@ -16,6 +16,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod bindings;
+pub use bindings::References;
 use cel::{Context, Program, Value as CelValue};
 use daimyo_supervise::panic_message;
 use serde_json::Value;
@@ -190,6 +192,7 @@ pub struct Scope {
     /// Candidate signal bound inside `await.signal` `filter` and `orderBy`.
     pub signal: Option<Value>,
     /// Variables a caller adds beyond the workflow set (§12.6).
+    derived: std::collections::BTreeMap<String, String>,
     extra: Vec<(String, Value)>,
 }
 
@@ -268,12 +271,26 @@ impl Scope {
     /// Adds one variable, for an expression that names something outside the
     /// workflow set. A schedule input evaluates scheduledAt (section 12.6).
     pub fn add(&mut self, name: impl Into<String>, value: Value) {
-        self.extra.push((name.into(), value));
+        let name = name.into();
+        if let Some((_, old)) = self.extra.iter_mut().find(|(key, _)| *key == name) {
+            *old = value
+        } else {
+            self.extra.push((name, value))
+        }
     }
 
     /// Builds the interpreter context, converting each present value to CEL.
     fn context(&self) -> Result<Context<'static, 'static>, ExprError> {
+        self.context_with(Default::default(), 0)
+    }
+
+    fn context_with(
+        &self,
+        memo: bindings::Memo,
+        depth: usize,
+    ) -> Result<Context<'static, 'static>, ExprError> {
         let mut context = Context::default();
+        self.install_derived(&mut context, memo, depth);
         context
             .add_function("sanitize_markdown", |text: Arc<String>| {
                 sanitize_markdown(text.as_str())
