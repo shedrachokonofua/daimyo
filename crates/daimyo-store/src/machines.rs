@@ -892,6 +892,13 @@ pub struct EffectRow {
     pub reconcile: bool,
 }
 
+impl EffectRow {
+    /// Stable across attempts and shared with the board's machineEffect tag.
+    pub fn effect_key(&self) -> String {
+        format!("{}:{}:{}", self.instance_id, self.journal_seq, self.ordinal)
+    }
+}
+
 /// Claims pending effects (bounded), oldest first.
 pub async fn claim_effects(
     conn: &mut PgConnection,

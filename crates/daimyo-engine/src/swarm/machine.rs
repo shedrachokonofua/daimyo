@@ -310,7 +310,7 @@ pub(crate) async fn apply_effect(
 ) -> Result<Value, String> {
     let body = &effect.effect;
     let kind = body.get("effect").and_then(Value::as_str).unwrap_or("?");
-    let key = format!("{}:{}:{}", instance.id, effect.journal_seq, effect.ordinal);
+    let key = effect.effect_key();
     let principal: Principal =
         serde_json::from_value(instance.principal.clone()).map_err(|e| e.to_string())?;
     let swarms_api = Swarms::new(deps.clone());

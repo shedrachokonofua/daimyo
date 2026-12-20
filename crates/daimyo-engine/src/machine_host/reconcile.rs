@@ -155,11 +155,7 @@ async fn tick_at(
                 .await
                 .map_err(unavailable)?
         {
-            deliver(&mut tx, &instance, EventKind::Board, Some("effectFailed".into()),
-                json!({"effectId":effect.id, "effect":effect.effect["effect"], "item":effect.effect["item"],
-                       "attempts":effect.attempts + 1}),
-                AuthorKind::Engine, AgentTrust::Private, None, 0,
-                Some(format!("board-effect-failed:{}", effect.id))).await?;
+            board_failure(&mut tx, &instance, &effect).await?;
         }
         machines::finish_effect(&mut tx, effect.id, outcome, EFFECT_ATTEMPTS)
             .await
@@ -170,6 +166,55 @@ async fn tick_at(
     }
     worked |= crate::swarm::Swarms::close_completed(deps).await?;
     Ok(worked)
+}
+
+/// Publish in the effect settlement transaction. Only a verified member's
+/// settlement can wake its parent. Never forward the result or raw error.
+async fn board_failure(
+    conn: &mut PgConnection,
+    instance: &machines::InstanceRow,
+    effect: &machines::EffectRow,
+) -> Result<(), Problem> {
+    let parent = if instance.host_kind == "session"
+        && effect.effect["effect"] == "settleBoard"
+        && let Ok(id) = instance.host_id.parse()
+        && let Some(session) = daimyo_store::sessions::get(conn, &id)
+            .await
+            .map_err(unavailable)?
+        && let Some(swarm) = session.swarm_id
+        && let Some(controller) = instance_of_host(conn, "swarm", &swarm).await?
+        && controller.org_id == instance.org_id
+        && controller.status == "active"
+    {
+        Some(controller)
+    } else {
+        None
+    };
+    let item = effect.effect["item"]
+        .as_str()
+        .and_then(|s| s.parse::<daimyo_types::ids::SwarmItemId>().ok());
+    for recipient in std::iter::once(instance).chain(parent.as_ref()) {
+        let mut payload = json!({"effectId":effect.id,"effectKey":effect.effect_key(),
+            "effect":effect.effect["effect"],"itemId":item,"item":item,
+            "attempts":effect.attempts+1,"reason":"retries_exhausted"});
+        if recipient.id == instance.id {
+            payload["item"] = effect.effect["item"].clone();
+        }
+        deliver(
+            conn,
+            recipient,
+            EventKind::Board,
+            Some("effectFailed".into()),
+            payload,
+            AuthorKind::Engine,
+            AgentTrust::Private,
+            None,
+            0,
+            Some(format!("board-effect-failed:{}", effect.id)),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn apply_outboxed(

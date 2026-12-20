@@ -100,3 +100,12 @@ rolls back and the same key can be retried later. Normal receipts, including
 explicit machine rejections and dead letters, retain their status. A
 duplicate returns the original item. Omit `strict` to allow deferral until
 a later state. Messages do not support strict delivery.
+
+### Worker settlement failures
+
+After the last failed `settleBoard` attempt the worker and its active swarm
+controller each receive one `board/effectFailed` receipt. Use `effectKey`
+to correlate retries and `itemId` to match the work being supervised.
+An invalid identifier becomes null. The parent receives a fixed
+`retries_exhausted` reason and attempt count. Results and raw errors stay
+out of the forwarded event. The item can still need recovery.

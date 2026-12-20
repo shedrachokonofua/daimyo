@@ -7719,3 +7719,56 @@ async fn sweep_board_wakes_the_machine_on_lease_exhaustion() {
         "recover"
     );
 }
+
+#[tokio::test]
+async fn exhausted_worker_settlement_wakes_the_parent_once_without_result_data() {
+    let h = SwarmHarness::new().await;
+    give_auth_a_machine(&h, json!({"initial":"idle","states":{"idle":{"on":[]}}})).await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let spec = serde_json::from_value(json!({"machine":{"initial":"working","states":{
+        "working":{"on":[{"event":{"kind":"board","name":"effectFailed"},"to":"recover"}]},
+        "recover":{"on":[]}
+    }}}))
+    .unwrap();
+    let parent = api
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let member = swarm.members.iter().find(|m| m.alias == "auth").unwrap();
+    let worker = h
+        .sessions()
+        .machine(&h.owner(), &member.session_id)
+        .await
+        .unwrap();
+    let item = daimyo_types::ids::SwarmItemId::generate();
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    daimyo_store::machines::push_effect(&mut db,&worker.instance_id,h.org.as_str(),worker.journal_seq,
+        &json!({"effect":"settleBoard","item":item,"outcome":"done","result":{"secret":"do-not-forward"}})).await.unwrap();
+    for _ in 0..7 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    for target in [&parent.instance_id, &worker.instance_id] {
+        let rows:Vec<serde_json::Value>=sqlx::query_scalar("SELECT payload FROM machine_inbox WHERE instance_id=$1 AND kind='board' AND name='effectFailed'")
+            .bind(target).fetch_all(&mut db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["itemId"], item.as_str());
+        assert_eq!(rows[0]["reason"], "retries_exhausted");
+        assert!(
+            rows[0]["effectKey"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{}:", worker.instance_id))
+        );
+        assert!(!rows[0].to_string().contains("do-not-forward"));
+    }
+    assert_eq!(
+        api.flat_view(&h.owner(), &swarm.id)
+            .await
+            .unwrap()
+            .machine
+            .unwrap()
+            .state,
+        "recover"
+    );
+}
