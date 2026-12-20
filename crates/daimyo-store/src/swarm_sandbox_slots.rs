@@ -11,6 +11,9 @@ use sqlx::{PgConnection, Row};
 
 use crate::Result;
 
+/// A slot that exhausts its reset budget stays fenced until pod retirement.
+pub const RESET_FAILURE_LIMIT: i32 = 3;
+
 /// A slot's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -274,6 +277,8 @@ pub enum Bind {
     Bound(Slot),
     /// The session's earlier slot is still being reset.
     Releasing(Slot),
+    /// The pod is draining after repeated reset failures.
+    Draining,
     /// Every slot of the pod is held.
     Full {
         /// How many slots the pod has.
@@ -311,6 +316,26 @@ pub async fn bind(
             SlotState::Releasing => Bind::Releasing(held),
             _ => Bind::Bound(held),
         });
+    }
+    // Shared for new admissions, exclusive for recording a failure. Read
+    // the marker in a fresh statement after taking the lock. A concurrent
+    // bind either commits before the drain or observes it. Existing holders
+    // above may continue to use their own containers throughout.
+    sqlx::query("SELECT id FROM sandboxes WHERE id = $1 FOR SHARE")
+        .bind(sandbox)
+        .execute(&mut *attempt)
+        .await?;
+    let draining: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM swarm_sandbox_slots
+                        WHERE sandbox_id = $1 AND reset_failures >= $2)",
+    )
+    .bind(sandbox)
+    .bind(RESET_FAILURE_LIMIT)
+    .fetch_one(&mut *attempt)
+    .await?;
+    if draining {
+        attempt.commit().await?;
+        return Ok(Bind::Draining);
     }
     let bound = sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots SET state = 'bound', session_id = $3, alias = $4, \
@@ -401,6 +426,32 @@ pub async fn begin_release(
     .transpose()
 }
 
+/// Record one failed post-sync reset. Consume the generation so a late
+/// completion or duplicate failure cannot change the outcome. At the limit
+/// the releasing slot itself is the durable drain marker for the whole pod.
+pub async fn fail_reset(conn: &mut PgConnection, held: &Slot) -> Result<Option<i32>> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("SELECT id FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&held.sandbox_id)
+        .execute(&mut *tx)
+        .await?;
+    let failures = sqlx::query_scalar(
+        "UPDATE swarm_sandbox_slots
+         SET reset_failures = reset_failures + 1, generation = generation + 1, updated_at = now()
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3
+           AND state = 'releasing' AND reset_failures < $4
+         RETURNING reset_failures",
+    )
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(RESET_FAILURE_LIMIT)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(failures)
+}
+
 /// Frees a releasing slot after its reset, if it is still at `generation`.
 pub async fn finish_release(
     conn: &mut PgConnection,
@@ -409,12 +460,13 @@ pub async fn finish_release(
     generation: i64,
 ) -> Result<bool> {
     Ok(sqlx::query(
-        "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL, updated_at = now() \
-         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing'",
+        "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL, reset_failures = 0, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' AND reset_failures < $4",
     )
     .bind(sandbox)
     .bind(slot_no)
     .bind(generation)
+    .bind(RESET_FAILURE_LIMIT)
     .execute(conn)
     .await?
     .rows_affected()
@@ -435,11 +487,12 @@ pub async fn to_release(
          FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
          WHERE (h.state = 'bound' AND (s.id IS NULL OR s.state = 'closed' \
                                        OR s.swarm_id IS DISTINCT FROM h.swarm_id)) \
-            OR (h.state = 'releasing' AND h.updated_at < $1) \
+            OR (h.state = 'releasing' AND h.updated_at < $1 AND h.reset_failures < $3) \
          ORDER BY h.updated_at LIMIT $2",
     )
     .bind(stuck_before)
     .bind(limit)
+    .bind(RESET_FAILURE_LIMIT)
     .fetch_all(conn)
     .await?
     .into_iter()
@@ -447,8 +500,8 @@ pub async fn to_release(
     .collect()
 }
 
-/// Re-arms a stuck releasing slot for another reset attempt (bumping its
-/// generation so the earlier attempt cannot finish it).
+/// Renews the release fence before a retry or after a long sync. Bumping
+/// generation invalidates even a retry already selected by another sweep.
 pub async fn retry_release(
     conn: &mut PgConnection,
     sandbox: &str,
@@ -457,13 +510,14 @@ pub async fn retry_release(
 ) -> Result<Option<Slot>> {
     sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots SET generation = generation + 1, updated_at = now() \
-         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' AND reset_failures < $4 \
          RETURNING ",
         slot_columns!()
     ))
     .bind(sandbox)
     .bind(slot_no)
     .bind(generation)
+    .bind(RESET_FAILURE_LIMIT)
     .fetch_optional(conn)
     .await?
     .map(slot)
@@ -473,12 +527,14 @@ pub async fn retry_release(
 /// Swarm sandbox pods to take down: their swarm is no longer open or has dropped
 /// its sandbox, the pod is gone or failed over 30 seconds ago (so a failing
 /// pod is not relaunched on every call), the declaration now names another class,
+/// a reset exhausted its budget and every other slot is free or exhausted,
 /// or no slot has been held for the pod's idle time. `(swarm, org, sandbox)`, across orgs.
 pub async fn to_retire(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<(String, String, String)>> {
+    // bool_and is NULL when every slot is free, so idle TTL still applies.
     Ok(sqlx::query_as(
         "SELECT w.id, w.org_id, w.sandbox_pod FROM swarms w \
          WHERE w.sandbox_pod IS NOT NULL AND ( \
@@ -486,6 +542,8 @@ pub async fn to_retire(
              OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = w.sandbox_pod \
                         AND (s.state = 'deleted' OR s.class <> w.sandbox->>'class' \
                              OR (s.state = 'failed' AND s.updated_at < $1 - interval '30 seconds'))) \
+             OR (SELECT bool_and(h.reset_failures >= $3) FROM swarm_sandbox_slots h
+                 WHERE h.sandbox_id = w.sandbox_pod AND h.state <> 'free')
              OR ( \
                NOT EXISTS (SELECT 1 FROM swarm_sandbox_slots h \
                            WHERE h.sandbox_id = w.sandbox_pod AND h.state <> 'free') \
@@ -496,6 +554,7 @@ pub async fn to_retire(
     )
     .bind(now)
     .bind(limit)
+    .bind(RESET_FAILURE_LIMIT)
     .fetch_all(conn)
     .await?)
 }

@@ -436,9 +436,12 @@ impl SandboxService {
         if !rows.iter().any(|row| live_here(row, &here(row))) {
             return Ok(0);
         }
-        let Some(backend) = self.workspace_backend(org).await? else {
-            return Ok(0);
-        };
+        let backend = self
+            .workspace_backend(org)
+            .await?
+            .ok_or_else(|| SandboxError::Invalid {
+                detail: "cannot sync live workspace mounts without workspace storage".to_owned(),
+            })?;
         commit_live(
             &self.store,
             org,

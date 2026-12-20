@@ -170,6 +170,7 @@ async fn concurrent_members_never_share_a_slot_and_a_retry_keeps_it() {
                 assert_eq!(slots, 4);
                 full += 1;
             }
+            Bind::Draining => panic!("healthy pod is draining"),
             Bind::Releasing(slot) => panic!("unexpected releasing {slot:?}"),
         }
     }
@@ -454,4 +455,193 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn failed_resets_drain_admissions_then_retire_only_after_other_holders_sync() {
+    use swarm_sandbox_slots as slots;
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut conn).await;
+    slots::declare(
+        &mut conn,
+        &swarm,
+        Some(&json!({"class":"swarm-vm","roles":["builder"]})),
+        Some(&json!({})),
+    )
+    .await
+    .unwrap();
+    let sandbox = pod(&mut conn, &swarm, 3).await;
+    let a = member(&mut conn, &swarm, "builder-1").await;
+    let b = member(&mut conn, &swarm, "builder-2").await;
+    let c = member(&mut conn, &swarm, "builder-3").await;
+    let first = bound(
+        slots::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
+            .await
+            .unwrap(),
+    );
+    let active = bound(
+        slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+            .await
+            .unwrap(),
+    );
+    let mut attempt = slots::begin_release(&mut conn, &sandbox, first.slot, first.generation)
+        .await
+        .unwrap()
+        .unwrap();
+    for n in 1..slots::RESET_FAILURE_LIMIT {
+        assert_eq!(
+            slots::fail_reset(&mut conn, &attempt).await.unwrap(),
+            Some(n)
+        );
+        assert_eq!(slots::fail_reset(&mut conn, &attempt).await.unwrap(), None);
+        assert!(
+            !slots::finish_release(&mut conn, &sandbox, first.slot, attempt.generation)
+                .await
+                .unwrap()
+        );
+        let held = slots::held_by(&mut conn, &swarm, &a)
+            .await
+            .unwrap()
+            .unwrap();
+        attempt = slots::retry_release(&mut conn, &sandbox, first.slot, held.generation)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // Race the last failure against admission to a genuinely free slot.
+    let mut other = PgConnection::connect(&url).await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    assert_eq!(
+        slots::fail_reset(&mut tx, &attempt).await.unwrap(),
+        Some(slots::RESET_FAILURE_LIMIT)
+    );
+    let admission = slots::bind(&mut other, &swarm, &sandbox, &c, "builder-3");
+    tokio::pin!(admission);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut admission)
+            .await
+            .is_err()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(admission.await.unwrap(), Bind::Draining);
+    assert_eq!(
+        bound(
+            slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+                .await
+                .unwrap()
+        ),
+        active
+    );
+    let future = Utc::now() + ChronoDuration::hours(1);
+    assert!(
+        slots::to_release(&mut conn, future, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        slots::to_retire(&mut conn, future, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stuck = slots::held_by(&mut conn, &swarm, &a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        slots::retry_release(&mut conn, &sandbox, stuck.slot, stuck.generation)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !slots::finish_release(&mut conn, &sandbox, stuck.slot, stuck.generation)
+            .await
+            .unwrap()
+    );
+
+    // A different holder is still syncing. Reclaiming a crashed sync many
+    // times must never consume the reset budget or permit pod deletion.
+    let mut syncing = slots::begin_release(&mut conn, &sandbox, active.slot, active.generation)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..=slots::RESET_FAILURE_LIMIT {
+        let stale = syncing;
+        syncing = slots::retry_release(&mut conn, &sandbox, stale.slot, stale.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            slots::retry_release(&mut conn, &sandbox, stale.slot, stale.generation)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        slots::to_retire(&mut conn, future, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        slots::finish_release(&mut conn, &sandbox, syncing.slot, syncing.generation)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        slots::to_retire(&mut conn, Utc::now(), 10).await.unwrap(),
+        vec![(swarm.clone(), ORG.to_owned(), sandbox.clone())]
+    );
+    assert!(slots::clear_pod(&mut conn, &swarm, &sandbox).await.unwrap());
+    let next = pod(&mut conn, &swarm, 3).await;
+    let fresh = bound(
+        slots::bind(&mut conn, &swarm, &next, &c, "builder-3")
+            .await
+            .unwrap(),
+    );
+    assert_eq!(fresh.sandbox_id, next);
+}
+
+#[tokio::test]
+async fn a_successful_reset_clears_failures_across_tenants() {
+    use swarm_sandbox_slots as slots;
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut conn).await;
+    let sandbox = pod(&mut conn, &swarm, 1).await;
+    for i in 0..=slots::RESET_FAILURE_LIMIT {
+        let alias = format!("builder-{i}");
+        let id = member(&mut conn, &swarm, &alias).await;
+        let held = bound(
+            slots::bind(&mut conn, &swarm, &sandbox, &id, &alias)
+                .await
+                .unwrap(),
+        );
+        let release = slots::begin_release(&mut conn, &sandbox, held.slot, held.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            slots::fail_reset(&mut conn, &release).await.unwrap(),
+            Some(1)
+        );
+        let failed = slots::held_by(&mut conn, &swarm, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let retry = slots::retry_release(&mut conn, &sandbox, failed.slot, failed.generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            slots::finish_release(&mut conn, &sandbox, retry.slot, retry.generation)
+                .await
+                .unwrap()
+        );
+    }
 }

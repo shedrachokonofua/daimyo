@@ -2306,3 +2306,86 @@ async fn reaper_keeps_403_as_an_error_when_namespace_check_is_forbidden() {
         .expect("row");
     assert_eq!(row.state, SandboxState::Deleting);
 }
+
+#[tokio::test]
+async fn swarm_reaper_preserves_live_mounts_then_recycles_after_repeated_exec_failures() {
+    use daimyo_store::swarm_sandbox_slots as slots;
+
+    let store = store().await;
+    seed(&store, true).await;
+    insert_sandbox(&store, TASK, SandboxState::Ready).await;
+    let (cluster, client) = mock_cluster().await;
+    let service = SandboxService::with_policies(
+        client,
+        store.share(),
+        SandboxConfig::default(),
+        Arc::new(permitting()),
+    );
+    let mut conn = store.engine_conn().await.unwrap();
+    sqlx::query(
+        "INSERT INTO swarms (id, org_id, project, owner, state, ttl_s, expires_at, sandbox)
+         VALUES ('sw', $1, 'p', 'user:test', 'open', 3600, now() + interval '1 hour', $2)",
+    )
+    .bind(ORG)
+    .bind(json!({"class": CLASS,"roles":["builder"]}))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    slots::set_pod(&mut conn, "sw", ORG, TASK, 1, 900)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner,
+         state, idle_ttl_s, max_lifetime_s, expires_at) VALUES ('s1', $1, 'p', 'a',
+         'r1', 'turn', 'user:test', 'closed', 60, 600, now() + interval '1 hour')",
+    )
+    .bind(ORG)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    slots::bind(&mut conn, "sw", TASK, "s1", "builder")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vfs_mounts (org_id, session_id, path, source_kind, source_name, mode, live_at, live_epoch)
+         VALUES ($1, 's1', '/work/app', 'repo', 'app', 'rw', $2, 1)"
+    ).bind(ORG).bind(format!("swarm-sandbox:{TASK}/0/s1:/work/app")).execute(&mut *conn).await.unwrap();
+    drop(conn);
+
+    // No workspace backend. Even repeated failed snapshots must never
+    // trigger an exec or a delete.
+    for _ in 0..=slots::RESET_FAILURE_LIMIT {
+        service.sweep_swarm_pods().await.unwrap();
+        age_slot(&store).await;
+    }
+    assert!(cluster.received_requests().await.unwrap().is_empty());
+
+    // Simulate a completed final sync. The mock rejects every exec.
+    sqlx::query("UPDATE vfs_mounts SET live_at = NULL, live_epoch = NULL WHERE session_id = 's1'")
+        .execute(&mut *store.engine_conn().await.unwrap())
+        .await
+        .unwrap();
+    for _ in 1..slots::RESET_FAILURE_LIMIT {
+        service.sweep_swarm_pods().await.unwrap();
+        assert!(deleted_pods(&cluster).await.is_empty());
+        age_slot(&store).await;
+    }
+    service.sweep_swarm_pods().await.unwrap();
+    service.sweep_swarm_pods().await.unwrap();
+    assert_eq!(
+        deleted_pods(&cluster).await,
+        [daimyo_sandbox::pod_name(TASK)]
+    );
+    let mut conn = store.engine_conn().await.unwrap();
+    assert!(slots::slots(&mut conn, TASK).await.unwrap().is_empty());
+    let head = slots::get(&mut conn, "sw").await.unwrap().unwrap();
+    assert_eq!(head.swarm_state, "open");
+    assert!(head.sandbox_id.is_none());
+    assert!(head.sandbox.is_some());
+}
+
+async fn age_slot(store: &Store) {
+    sqlx::query("UPDATE swarm_sandbox_slots SET updated_at = now() - interval '3 minutes' WHERE sandbox_id = $1")
+        .bind(TASK)
+        .execute(&mut *store.engine_conn().await.unwrap()).await.unwrap();
+}

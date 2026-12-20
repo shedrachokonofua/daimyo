@@ -138,7 +138,15 @@ Each container is a `swarm_sandbox_slots` slot:
   another swarm), the sweeper fences the slot `releasing`. It then runs
   `daimyo-exec reset` in the container, which kills every process but init
   and empties `/workspace`, `/tmp` and `/var/tmp`. Then it frees the slot.
-  A reset that stalls for 2 minutes is retried under a new generation.
+  The sweeper renews the generation after sync and bounds reset to 90
+  seconds. After two minutes it can reclaim a stalled release.
+- **Repeated reset failures.** Each failed reset consumes its generation.
+  A successful reset clears the slot's failure count. Three failures in one
+  release leave the slot fenced and stop further resets of that slot.
+  The pod drains. Existing holders keep their containers and new binds
+  receive 503 with a 30-second retry delay. When every remaining non-free
+  slot has exhausted its reset budget, the sweeper retires the pod. The
+  next member call provisions a new pod from the swarm's declaration.
 
 ## The member's workspace (vfs)
 
@@ -160,9 +168,9 @@ materialized there.
   container is snapshotted. When it changed, the new version is recorded
   and committed, fenced by the epoch. A container whose live copy was
   claimed elsewhere since cannot commit. At release the live copy is also
-  given up. A first release whose sync fails stays `releasing` and is
-  retried. A retry that fails again logs the loss and resets anyway, so a
-  broken store never holds a container forever.
+  given up. A failed final sync keeps the slot `releasing` for another
+  attempt. It blocks reset and automatic recycling and consumes no reset
+  attempts. The existing sandbox lifetime and swarm closure rules still apply.
 - **The target.** The server is the `daimyo_vfs::MaterializationTarget`
   (`MemberTarget`). It runs `daimyo-exec target` in the container under
   Landlock, with only the work directory writable. The ops are `scan`

@@ -41,6 +41,9 @@ use crate::manifest::{self, EXEC_BIN, SwarmPodLayout};
 pub const MAX_MEMBER_CONTAINERS: u32 = 32;
 /// How long a slot may sit `releasing` before the sweeper resets it again.
 const RELEASE_STUCK: TimeDelta = TimeDelta::minutes(2);
+/// Bound the whole reset, including attaching to Kubernetes, inside the
+/// renewed release fence so a stalled exec can be counted before a retry.
+const RESET_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long after a swarm pod failed the next call may start another.
 const RELAUNCH_AFTER: TimeDelta = TimeDelta::seconds(30);
 /// How often a caller waiting for the pod looks again.
@@ -757,6 +760,11 @@ impl SandboxService {
                 "this session's member container is being reset; retry shortly",
                 2,
             )),
+            Bind::Draining => Err(retry(
+                ProblemKind::Unavailable,
+                "the swarm sandbox is draining after repeated reset failures; retry shortly",
+                30,
+            )),
             Bind::Full { slots } => Err(retry(
                 ProblemKind::Conflict,
                 format!(
@@ -855,13 +863,12 @@ impl SandboxService {
     }
 
     /// One sweep: reset and free the slots of members that are gone, and
-    /// take down the pods of closed or idle swarms.
-    pub(crate) async fn sweep_swarm_pods(&self) -> Result<()> {
+    /// retire closed, idle or fully drained pods.
+    pub async fn sweep_swarm_pods(&self) -> Result<()> {
         let mut conn = self.store.engine_conn().await?;
         let now = Utc::now();
         let slots =
             swarm_sandbox_slots::to_release(&mut conn, now - RELEASE_STUCK, SWEEP_BATCH).await?;
-        let retire = swarm_sandbox_slots::to_retire(&mut conn, now, SWEEP_BATCH).await?;
         drop(conn);
         for slot in slots {
             if let Err(err) = self.release(&slot).await {
@@ -871,6 +878,9 @@ impl SandboxService {
                 );
             }
         }
+        let mut conn = self.store.engine_conn().await?;
+        let retire = swarm_sandbox_slots::to_retire(&mut conn, now, SWEEP_BATCH).await?;
+        drop(conn);
         for (swarm, org, sandbox) in retire {
             if let Err(err) = self.retire_swarm_pod(&swarm, &org, &sandbox).await {
                 tracing::warn!(%swarm, %sandbox, error = %err, "retiring a swarm pod failed");
@@ -908,72 +918,58 @@ impl SandboxService {
         };
         let pod = sandboxes::get(&mut tx, &slot.sandbox_id).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        let Some(fenced) = fenced else {
+        let Some(mut fenced) = fenced else {
             return Ok(());
         };
         // A pod that is not serving holds nothing to reset: it is replaced
         // whole before anyone binds again.
         if let Some(pod) = pod.filter(|pod| pod.state == SandboxState::Ready) {
-            // The last sync point: what the member left in its writable
-            // mounts becomes their next version. A first failure keeps the
-            // slot releasing for a retry; a retry that fails too gives the
-            // work up rather than the container.
-            if let Err(err) = self
-                .sync_mounts(
-                    &org,
-                    slot.session_id.as_deref().unwrap_or(""),
-                    &pod,
-                    slot,
-                    true,
-                )
-                .await
-            {
-                if slot.state == SlotState::Bound {
-                    return Err(err);
-                }
-                tracing::error!(
-                    %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id, slot = slot.slot,
-                    error = %err, "a released member's workspace changes are lost"
-                );
-            }
-            let pods = self.pods(&org);
-            let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
-            let req = ExecRequest {
-                command: reset_argv(),
-                cwd: None,
-                env: Vec::new(),
-                timeout_seconds: Some(120),
-                git_fence: None,
+            // Never reset (or consume the reset budget) while the last
+            // writable copy might still be in this container.
+            self.sync_mounts(
+                &org,
+                fenced.session_id.as_deref().unwrap_or(""),
+                &pod,
+                &fenced,
+                true,
+            )
+            .await?;
+            let mut tx = self.store.org_tx(&org).await?;
+            // A slow sync may outlive the original fence. Take a fresh
+            // generation before touching the container, even on success.
+            let renewed = swarm_sandbox_slots::retry_release(
+                &mut tx,
+                &fenced.sandbox_id,
+                fenced.slot,
+                fenced.generation,
+            )
+            .await?;
+            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+            let Some(current) = renewed else {
+                return Ok(());
             };
-            let target = Target {
-                pods: &pods,
-                sandbox: &pod.id,
-                pod: pod.pod.as_deref().unwrap_or(""),
-                container: &container,
-            };
-            let mut events =
-                crate::exec::exec(target, &req, &[], None, Duration::from_secs(120)).await?;
-            let mut exit = None;
-            let mut stderr = Vec::new();
-            while let Some(event) = events.next().await {
-                match event? {
-                    ExecEvent::Exit { exit_code, .. } => exit = exit_code,
-                    ExecEvent::Stderr { data, encoding } => {
-                        let mut t = false;
-                        push_capped(&mut stderr, &chunk(data, encoding), 4096, &mut t);
-                    }
-                    ExecEvent::Stdout { .. } => {}
+            fenced = current;
+            let reset =
+                tokio::time::timeout(RESET_TIMEOUT, self.reset_container(&org, &pod, &fenced))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(SandboxError::Exec(
+                            "member container reset timed out".into(),
+                        ))
+                    });
+            if let Err(err) = reset {
+                let mut tx = self.store.org_tx(&org).await?;
+                let failures = swarm_sandbox_slots::fail_reset(&mut tx, &fenced).await?;
+                tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                if failures == Some(swarm_sandbox_slots::RESET_FAILURE_LIMIT) {
+                    tracing::warn!(%org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
+                        slot = slot.slot, error = %err, "draining swarm pod after repeated reset failures");
                 }
-            }
-            if exit != Some(0) {
-                return Err(SandboxError::Exec(format!(
-                    "daimyo-exec reset exited {exit:?}: {}",
-                    String::from_utf8_lossy(&stderr).trim()
-                )));
+                return Err(err);
             }
         }
         let mut tx = self.store.org_tx(&org).await?;
-        swarm_sandbox_slots::finish_release(
+        let released = swarm_sandbox_slots::finish_release(
             &mut tx,
             &slot.sandbox_id,
             slot.slot,
@@ -981,6 +977,9 @@ impl SandboxService {
         )
         .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        if !released {
+            return Ok(());
+        }
         tracing::info!(
             %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id, slot = slot.slot,
             "released a member container"
@@ -988,7 +987,45 @@ impl SandboxService {
         Ok(())
     }
 
-    /// Deletes the pod of a closed or idle swarm and forgets it.
+    async fn reset_container(&self, org: &OrgName, pod: &SandboxRow, slot: &Slot) -> Result<()> {
+        let pods = self.pods(org);
+        let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
+        let req = ExecRequest {
+            command: reset_argv(),
+            cwd: None,
+            env: Vec::new(),
+            timeout_seconds: Some(RESET_TIMEOUT.as_secs()),
+            git_fence: None,
+        };
+        let target = Target {
+            pods: &pods,
+            sandbox: &pod.id,
+            pod: pod.pod.as_deref().unwrap_or(""),
+            container: &container,
+        };
+        let mut events = crate::exec::exec(target, &req, &[], None, RESET_TIMEOUT).await?;
+        let mut exit = None;
+        let mut stderr = Vec::new();
+        while let Some(event) = events.next().await {
+            match event? {
+                ExecEvent::Exit { exit_code, .. } => exit = exit_code,
+                ExecEvent::Stderr { data, encoding } => {
+                    let mut t = false;
+                    push_capped(&mut stderr, &chunk(data, encoding), 4096, &mut t);
+                }
+                ExecEvent::Stdout { .. } => {}
+            }
+        }
+        if exit != Some(0) {
+            return Err(SandboxError::Exec(format!(
+                "daimyo-exec reset exited {exit:?}: {}",
+                String::from_utf8_lossy(&stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deletes a retired pod and forgets only its own slots.
     async fn retire_swarm_pod(&self, swarm: &str, org: &str, sandbox: &str) -> Result<()> {
         let org = OrgName::new(org).map_err(|source| {
             daimyo_store::StoreError::invalid_id("org", org.to_owned(), source)
