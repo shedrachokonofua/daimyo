@@ -64,6 +64,7 @@ pub async fn is_persistent(conn: &mut PgConnection, swarm: &str) -> Result<bool>
 /// alias: `(swarm, alias, spec, principal)`.
 pub async fn gaps(
     conn: &mut PgConnection,
+    after: &(String, String),
     limit: i64,
 ) -> Result<Vec<(String, String, Value, Value)>> {
     Ok(sqlx::query_as(
@@ -71,8 +72,10 @@ pub async fn gaps(
          JOIN swarms w ON w.id = m.swarm_id AND w.persistent AND w.state = 'open' \
          WHERE NOT EXISTS (SELECT FROM sessions s WHERE s.swarm_id = m.swarm_id \
            AND s.swarm_alias = m.alias AND s.state <> 'closed') \
-         ORDER BY m.updated_at LIMIT $1",
+         AND (m.swarm_id, m.alias) > ($1, $2) ORDER BY m.swarm_id, m.alias LIMIT $3",
     )
+    .bind(&after.0)
+    .bind(&after.1)
     .bind(limit)
     .fetch_all(conn)
     .await?)

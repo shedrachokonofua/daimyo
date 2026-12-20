@@ -22,6 +22,13 @@ use super::*;
 /// One pass of the background loop: missed turn ends, due timers, flagged
 /// instances and outboxed effects. Returns whether it did anything.
 pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    tick_at(deps, &mut Default::default()).await
+}
+
+async fn tick_at(
+    deps: &Arc<EngineDeps>,
+    scan: &mut crate::swarm::machine::Scan,
+) -> Result<bool, Problem> {
     let mut worked = match crate::session::close_abandoned(deps).await {
         Ok(worked) => worked,
         Err(error) => {
@@ -112,7 +119,7 @@ pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     // Lease auto-heartbeat for live holders; expiry for the rest (#16).
     worked |= sweep_leases(deps).await?;
     // Swarm role pools and deadlock detection (#15, #20).
-    worked |= crate::swarm::machine::reconcile(deps).await?;
+    worked |= crate::swarm::machine::reconcile(deps, scan).await?;
     // One claim per transaction. A member projection updates swarms.seq.
     // Carrying that lock into a subsequent effect that opens its own swarm
     // transaction makes the reconciler wait on itself. Advance even on a
@@ -281,9 +288,10 @@ async fn sweep_leases(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
 
 /// Runs [`tick`] until `shutdown`, backing off while idle.
 pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
+    let mut scan = Default::default();
     let mut idle = Duration::from_millis(250);
     loop {
-        let worked = match tick(&deps).await {
+        let worked = match tick_at(&deps, &mut scan).await {
             Ok(worked) => worked,
             Err(problem) => {
                 warn!(?problem, "machine loop tick failed");

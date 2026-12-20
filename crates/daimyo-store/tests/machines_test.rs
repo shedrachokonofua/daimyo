@@ -892,3 +892,57 @@ async fn a_stop_registered_while_a_call_is_locked_fences_completion_and_retry() 
         .unwrap();
     assert_eq!(history["uncertain"], json!([claim.id]));
 }
+
+#[tokio::test]
+async fn role_pool_and_renewal_pages_advance_without_any_member_changing() {
+    use daimyo_store::{swarm_persistence, swarm_roles};
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO swarms (id, org_id, project, owner, state, persistent, roles, roles_principal)
+        SELECT 's' || lpad(i::text,3,'0'), 'acme','p','user:test','open',true,
+        '{\"pool\":{}}', '{}' FROM generate_series(1,70) i",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO machine_instances (id,org_id,project,host_kind,host_id,def,def_hash,snapshot,state,principal,roles)
+        SELECT 'm'||id,org_id,project,'swarm',id,'{}','h','{}','a','{}','{\"team\":{}}' FROM swarms
+        WHERE id <> 's001'")
+        .execute(&mut conn).await.unwrap();
+    let mut after = Default::default();
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let rows = swarm_roles::active(&mut conn, &after, 64).await.unwrap();
+        if rows.is_empty() {
+            break;
+        }
+        for row in rows {
+            after = (row.swarm, row.machine);
+            assert!(seen.insert(after.clone()));
+        }
+    }
+    assert_eq!(seen.len(), 139);
+    assert!(seen.contains(&("s070".into(), true)));
+    for i in 0..33 {
+        swarm_persistence::record_member(
+            &mut conn,
+            "s070",
+            "acme",
+            &format!("m{i:02}"),
+            &json!({}),
+            &json!({}),
+        )
+        .await
+        .unwrap();
+    }
+    let first = swarm_persistence::gaps(&mut conn, &Default::default(), 32)
+        .await
+        .unwrap();
+    let last = first.last().unwrap();
+    let rest = swarm_persistence::gaps(&mut conn, &(last.0.clone(), last.1.clone()), 32)
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].1, "m32");
+}

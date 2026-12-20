@@ -581,65 +581,67 @@ async fn recruit(
     Ok(json!({"recruited": member.alias}))
 }
 
-/// One reconciler pass over swarm machines: role pools (#15) and lease
-/// deadlocks (#20). Returns whether it changed anything.
-pub(crate) async fn reconcile(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
-    let mut worked = false;
-    let instances = {
-        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
-        machines::active_of_kind(&mut conn, HOST, 64)
-            .await
-            .map_err(unavailable)?
-    };
-    for instance in instances {
-        let roles: BTreeMap<String, RoleSpec> =
-            serde_json::from_value(instance.roles.clone()).unwrap_or_default();
-        if roles.is_empty() {
-            continue;
-        }
-        let pool = Pool {
-            principal: &instance.principal,
-            swarm: &instance.host_id,
-        };
-        match reconcile_pools(deps, pool, &roles).await {
-            Ok(changed) => worked |= changed,
-            Err(problem) => warn!(instance = %instance.id, ?problem, "role pool reconcile failed"),
-        }
+/// Per-loop positions. These scans are level-triggered, so a restart
+/// can safely begin at the first key. No database lease spans a recruit.
+#[derive(Default)]
+pub(crate) struct Scan {
+    pools: (String, bool),
+    renewals: (String, String),
+}
+
+/// Keep a single lookahead row out of the page. Restart from the
+/// beginning on the pass after the last page, even if nothing changed.
+fn page<T, K: Default>(rows: &mut Vec<T>, limit: usize, key: impl FnOnce(&T) -> K) -> K {
+    if rows.len() <= limit {
+        return K::default();
     }
-    // Pools declared on the swarm itself, machine or not.
-    let standalone = {
+    rows.truncate(limit);
+    key(&rows[limit - 1])
+}
+
+/// Bound each pass without letting healthy or failing pools monopolize it.
+pub(crate) async fn reconcile(deps: &Arc<EngineDeps>, scan: &mut Scan) -> Result<bool, Problem> {
+    const PAGE: u16 = 64;
+    let mut worked = false;
+    let mut pools = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
-        daimyo_store::swarm_roles::active(&mut conn, 64)
+        daimyo_store::swarm_roles::active(&mut conn, &scan.pools, i64::from(PAGE) + 1)
             .await
             .map_err(unavailable)?
     };
-    for (swarm, roles, principal) in standalone {
-        let roles: BTreeMap<String, RoleSpec> = serde_json::from_value(roles).unwrap_or_default();
+    scan.pools = page(&mut pools, usize::from(PAGE), |p| {
+        (p.swarm.clone(), p.machine)
+    });
+    for row in pools {
+        let roles: BTreeMap<String, RoleSpec> =
+            serde_json::from_value(row.roles).unwrap_or_default();
         let pool = Pool {
-            principal: &principal,
-            swarm: &swarm,
+            principal: &row.principal,
+            swarm: &row.swarm,
         };
         match reconcile_pools(deps, pool, &roles).await {
             Ok(changed) => worked |= changed,
-            Err(problem) => warn!(%swarm, ?problem, "swarm role pool reconcile failed"),
+            Err(problem) => warn!(swarm = %row.swarm, ?problem, "swarm role pool reconcile failed"),
         }
     }
     worked |= detect_deadlocks(deps).await?;
-    worked |= renew_members(deps).await?;
+    worked |= renew_members(deps, scan).await?;
     Ok(worked)
 }
 
 /// Renews members of persistent swarms whose session ended (#19): the
 /// alias is re-admitted cold from its recorded spec, as the principal that
 /// admitted it, so the team stays addressable indefinitely while asleep.
-async fn renew_members(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
-    let gaps = {
+async fn renew_members(deps: &Arc<EngineDeps>, scan: &mut Scan) -> Result<bool, Problem> {
+    const PAGE: u16 = 32;
+    let mut gaps = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
-        daimyo_store::swarm_persistence::gaps(&mut conn, 32)
+        daimyo_store::swarm_persistence::gaps(&mut conn, &scan.renewals, i64::from(PAGE) + 1)
             .await
             .map_err(unavailable)?
     };
     let swarms_api = Swarms::new(deps.clone());
+    scan.renewals = page(&mut gaps, usize::from(PAGE), |p| (p.0.clone(), p.1.clone()));
     let mut renewed = false;
     for (swarm, alias, spec, principal) in gaps {
         let outcome = async {

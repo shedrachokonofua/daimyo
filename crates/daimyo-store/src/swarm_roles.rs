@@ -32,13 +32,38 @@ pub async fn set(
     Ok(())
 }
 
-/// Open swarms with role pools of their own: `(swarm, roles, principal)`.
-pub async fn active(conn: &mut PgConnection, limit: i64) -> Result<Vec<(String, Value, Value)>> {
+/// One page of open swarms' pool declarations, ordered by immutable keys.
+/// A swarm may have both sources, each with its own authorizing principal.
+#[derive(sqlx::FromRow)]
+pub struct Pools {
+    /// Owning swarm.
+    pub swarm: String,
+    /// False for standalone roles, true for collective machine roles.
+    pub machine: bool,
+    /// Role declarations.
+    pub roles: Value,
+    /// Authority for these declarations.
+    pub principal: Value,
+}
+
+/// Skip empty role maps before pagination and avoid loading machine snapshots.
+pub async fn active(
+    conn: &mut PgConnection,
+    after: &(String, bool),
+    limit: i64,
+) -> Result<Vec<Pools>> {
     Ok(sqlx::query_as(
-        "SELECT id, roles, roles_principal FROM swarms \
-         WHERE state = 'open' AND roles <> '{}'::jsonb AND roles_principal IS NOT NULL \
-         ORDER BY id LIMIT $1",
+        "SELECT * FROM (
+             SELECT id AS swarm, false AS machine, roles, roles_principal AS principal
+             FROM swarms WHERE state = 'open' AND roles <> '{}'::jsonb AND roles_principal IS NOT NULL
+             UNION ALL
+             SELECT m.host_id, true, m.roles, m.principal FROM machine_instances m
+             JOIN swarms s ON s.id = m.host_id AND s.state = 'open'
+             WHERE m.host_kind = 'swarm' AND m.status = 'active' AND m.roles <> '{}'::jsonb
+         ) pools WHERE (swarm, machine) > ($1, $2) ORDER BY swarm, machine LIMIT $3",
     )
+    .bind(&after.0)
+    .bind(after.1)
     .bind(limit)
     .fetch_all(conn)
     .await?)

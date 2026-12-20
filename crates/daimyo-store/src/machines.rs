@@ -1229,26 +1229,6 @@ pub async fn set_roles(conn: &mut PgConnection, id: &str, roles: &Value) -> Resu
     Ok(())
 }
 
-/// Active instances of a host kind (bounded), for reconcilers.
-pub async fn active_of_kind(
-    conn: &mut PgConnection,
-    host_kind: &str,
-    limit: i64,
-) -> Result<Vec<InstanceRow>> {
-    sqlx::query(concat!(
-        "SELECT ",
-        instance_columns!(),
-        " FROM machine_instances WHERE host_kind = $1 AND status = 'active' ORDER BY updated_at LIMIT $2"
-    ))
-    .bind(host_kind)
-    .bind(limit)
-    .fetch_all(conn)
-    .await?
-    .into_iter()
-    .map(instance)
-    .collect()
-}
-
 /// Patches one top-level key of an instance's snapshot `data` (a bound
 /// board item id, #12), bumping its version.
 pub async fn bind_data(conn: &mut PgConnection, id: &str, key: &str, value: &Value) -> Result<()> {
