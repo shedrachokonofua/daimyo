@@ -476,6 +476,13 @@ mod tests {
         let api = serde_json::to_value(super::document()).unwrap();
         let step = &api["components"]["schemas"]["WorkflowSpecDoc"]["properties"]["steps"]["items"]
             ["properties"];
+        let release = &step["acquireLease"]["properties"]["releaseOn"];
+        for policy in ["run", "chain"] {
+            assert!(
+                release.to_string().contains(&format!("\"{policy}\"")),
+                "{release}"
+            );
+        }
         for field in ["wait", "onParentClose", "bootstrap"] {
             assert!(step["swarm"]["properties"][field].is_object(), "{field}");
         }

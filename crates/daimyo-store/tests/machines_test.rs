@@ -946,3 +946,116 @@ async fn role_pool_and_renewal_pages_advance_without_any_member_changing() {
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].1, "m32");
 }
+
+#[tokio::test]
+async fn workflow_chain_leases_survive_handoff_rollback_and_release_once_at_each_real_end() {
+    use daimyo_store::leases::{acquire_for_run, acquire_for_workflow};
+    use daimyo_types::crd::WorkflowLeaseRelease::Chain;
+    let (_db, url) = fresh().await;
+    let mut c = PgConnection::connect(&url).await.unwrap();
+    for end in ["succeeded", "failed", "timed_out", "canceled"] {
+        let old = format!("old-{end}");
+        let next = format!("new-{end}");
+        sqlx::query("INSERT INTO workflow_runs(id,org_id,project,workflow,generation,input,state,trigger,principal)
+           VALUES($1,'acme','default','deploy',1,'{}','running','{}','owner'),
+                 ($2,'acme','default','deploy',1,'{}','pending','{}','owner')")
+           .bind(&old).bind(&next).execute(&mut c).await.unwrap();
+        let mut tx = c.begin().await.unwrap();
+        let held = acquire_for_workflow(&mut tx, &old, "protect", "repo", Chain)
+            .await
+            .unwrap()
+            .unwrap();
+        let local = acquire_for_run(&mut tx, &old, "local", "scratch")
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        // The exact state change made by a pre-0142 writer is sufficient.
+        let handoff = "UPDATE workflow_runs SET state='continued',successor_run_id=$2 WHERE id=$1";
+        let mut tx = c.begin().await.unwrap();
+        sqlx::query(handoff)
+            .bind(&old)
+            .bind(&next)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.rollback().await.unwrap();
+        let owner: String = sqlx::query_scalar("SELECT holder_run_id FROM leases WHERE id=$1")
+            .bind(&held.id)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert_eq!(owner, old);
+        sqlx::query(handoff)
+            .bind(&old)
+            .bind(&next)
+            .execute(&mut c)
+            .await
+            .unwrap();
+        let notice = "SELECT count(*) FROM workflow_lease_releases WHERE lease_id=$1";
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(notice)
+                .bind(&local.id)
+                .fetch_one(&mut c)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(notice)
+                .bind(&held.id)
+                .fetch_one(&mut c)
+                .await
+                .unwrap(),
+            0
+        );
+        let mut tx = c.begin().await.unwrap();
+        sqlx::query("UPDATE workflow_runs SET state='running' WHERE id=$1")
+            .bind(&next)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let resumed = acquire_for_workflow(&mut tx, &next, "protect", "repo", Chain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.id, held.id);
+        assert_eq!(resumed.fencing_token, held.fencing_token);
+        assert!(
+            acquire_for_run(&mut tx, &next, "protect", "repo")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            acquire_for_workflow(&mut tx, &next, "protect", "other", Chain)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        sqlx::query("UPDATE workflow_runs SET state=$2 WHERE id=$1")
+            .bind(&next)
+            .bind(end)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(notice)
+                .bind(&held.id)
+                .fetch_one(&mut c)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM leases WHERE holder_run_id IS NOT NULL"
+            )
+            .fetch_one(&mut c)
+            .await
+            .unwrap(),
+            0
+        );
+    }
+}

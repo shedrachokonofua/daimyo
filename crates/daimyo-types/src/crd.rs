@@ -4771,11 +4771,37 @@ pub struct MachineTransition {
     pub with: Option<String>,
 }
 
+/// Lifetime of a workflow-owned exclusive project lease.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkflowLeaseRelease {
+    /// Release when the current run ends, including continuation.
+    #[default]
+    Run,
+    /// Keep the grant and fencing token until the last run ends.
+    Chain,
+}
+
+impl WorkflowLeaseRelease {
+    /// Stable database spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Chain => "chain",
+        }
+    }
+}
+
 /// Acquire a literal resource in the pinned workflow's own project.
 /// The step path is its local name. Busy resources use the step retry policy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkflowLeaseStep {
+    /// Release at run end (default) or transfer through continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_on: Option<WorkflowLeaseRelease>,
     /// Exclusive resource key, with slash-separated segments.
     pub resource: String,
 }

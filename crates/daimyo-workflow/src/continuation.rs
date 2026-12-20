@@ -101,6 +101,8 @@ pub async fn handoff(
         .await
         .map_err(into_problem)?;
     sqlx::query("UPDATE workflow_runs n SET parent_run_id=p.parent_run_id,parent_close_policy=p.parent_close_policy,continuation_depth=p.continuation_depth+1 FROM workflow_runs p WHERE p.id=$1 AND n.id=$2").bind(&run.id).bind(&id).execute(&mut *c).await.map_err(into_problem)?;
+    // The release_workflow_leases trigger transfers chain grants to this
+    // successor without deleting them, including during a rolling upgrade.
     sqlx::query("UPDATE workflow_runs SET state='continued',successor_run_id=$2,ended_at=now(),updated_at=now(),lease_owner=NULL,lease_expires_at=NULL,needs_advance=false,continuation_history=$3 WHERE id=$1")
  .bind(&run.id).bind(&id).bind(json!({"version":version,"generation":generation,"skippedUpgrade":skipped,"path":path})).execute(&mut *c).await.map_err(into_problem)?;
     sqlx::query("UPDATE workflow_trigger_keys SET active_run_id=$2 WHERE active_run_id=$1")

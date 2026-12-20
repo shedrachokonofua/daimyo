@@ -6568,6 +6568,28 @@ struct NoTasks(Arc<EngineDeps>);
 
 #[async_trait::async_trait]
 impl daimyo_workflow::TaskLauncher for NoTasks {
+    async fn authorize_workflow_lease(
+        &self,
+        principal: &Principal,
+        project: &ProjectName,
+        workflow: &str,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        assert_eq!(principal.sub(), "service:metatron");
+        assert_eq!(project.as_str(), PROJECT);
+        assert_eq!(workflow, "deploy");
+        Ok(())
+    }
+    async fn authorize_board(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        write: bool,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        Swarms::new(self.0.clone())
+            .authorize_board(principal, id, write)
+            .await
+    }
+
     async fn create_owned_swarm(
         &self,
         conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
@@ -8388,4 +8410,132 @@ async fn owned_step_failed_kickoff_rolls_back_the_entire_bootstrap() {
     assert!(row.error.as_deref().unwrap().contains("absent"), "{row:?}");
     assert_eq!(count(&h, "SELECT count(*) FROM swarms").await, 0);
     assert_eq!(count(&h, "SELECT count(*) FROM sessions").await, 0);
+}
+
+#[tokio::test]
+async fn owned_step_chain_transfers_swarm_board_and_fence_until_real_end() {
+    use daimyo_store::workflow_runs::WorkflowRunState;
+    use daimyo_store::{leases, workflow_runs};
+    let h = SwarmHarness::new().await;
+    let deps = owned_deps(&h);
+    let steps = json!([{"id":"flow","machine":{"initial":"input.start","maxTransitions":4,"states":{
+        "open":{"enter":[
+            {"id":"protect","acquireLease":{"resource":"repo","releaseOn":"chain"}},
+            {"id":"local","acquireLease":{"resource":"scratch"}},
+            {"id":"pool","swarm":{"wait":false,"members":[{"agent":"recon","operation":"say"}],"to":["recon"],"prompt":"'inspect'"}},
+            {"id":"job","board":{"swarm":"steps.pool.output.swarmId","request":{"title":"Inspect","onRunClose":"cancel"}}}
+        ],"transitions":[{"to":"transfer","with":"steps.pool.output.swarmId"}]},
+        "transfer":{"continue":{"input":"{'start':'finish','pool':state.input}"}},
+        "finish":{"return":"input.pool"}
+    }}}]);
+    let run = start_owned_graph(&h, steps, json!({"start":"open"})).await;
+    let mut db = h.deps.store.engine_conn().await.unwrap();
+    for _ in 0..3 {
+        daimyo_workflow::advance_one(&deps, &run).await.unwrap();
+    }
+    let lease = "SELECT id, fencing_token, holder_instance FROM leases WHERE holder_run_id=$1 AND status='held' AND resource='repo'";
+    let (grant, token, _) = sqlx::query_as::<_, (String, i64, String)>(lease)
+        .bind(&run)
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    let waiter = board_swarm(&h, false).await;
+    let spec=serde_json::from_value(json!({"machine":{"initial":"wait","states":{
+        "wait":{"enter":[{"acquireLease":{"name":"lock","scope":"project","resource":"repo/main","releaseOn":"run"}}],
+            "on":[{"event":{"kind":"lease","name":"granted"},"to":"ready","assign":{"token":"event.payload.token"}}]},
+        "ready":{"on":[]}
+    }}})).unwrap();
+    assert_eq!(
+        h.swarms()
+            .attach_machine(&h.owner(), &waiter.id, &spec)
+            .await
+            .unwrap()
+            .state,
+        "wait"
+    );
+    daimyo_workflow::advance_until_idle(&deps, &run)
+        .await
+        .unwrap();
+    let old = workflow_runs::get(&mut db, &run).await.unwrap().unwrap();
+    assert_eq!(old.state, WorkflowRunState::Continued, "{old:?}");
+    let next = old.successor_run_id.unwrap();
+    let successor = workflow_runs::get(&mut db, &next).await.unwrap().unwrap();
+    let pool = successor.input["pool"].as_str().unwrap();
+    assert_eq!(
+        count(&h, "SELECT count(*) FROM leases WHERE resource='scratch'").await,
+        0
+    );
+    assert_eq!(
+        sqlx::query_as::<_, (String, i64, String)>(lease)
+            .bind(&next)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap(),
+        (grant.clone(), token, format!("workflow:{next}"))
+    );
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM workflow_lease_releases WHERE lease_id=$1)"
+        )
+        .bind(&grant)
+        .fetch_one(&mut *db)
+        .await
+        .unwrap()
+    );
+    assert!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM swarms s JOIN board_items b ON s.id=b.swarm_id WHERE s.id=$1 AND s.owner_run_id=$2 AND b.owner_run_id=$2 AND s.state='open')").bind(pool).bind(&next).fetch_one(&mut *db).await.unwrap());
+    let rival = workflow_run(&h, "running").await;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    assert!(
+        leases::acquire_for_run(&mut tx, &rival, "other", "repo/main")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    tx.rollback().await.unwrap();
+    // A restarted worker sees the committed transfer. Replaying the old run
+    // cannot promote a waiter or close the owned swarm.
+    let restarted = owned_deps(&h);
+    daimyo_workflow::advance_one(&restarted, &run)
+        .await
+        .unwrap();
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM leases WHERE status='waiting' AND resource='repo/main'"
+        )
+        .await,
+        1
+    );
+    daimyo_workflow::advance_until_idle(&restarted, &next)
+        .await
+        .unwrap();
+    assert_eq!(
+        workflow_runs::get(&mut db, &next)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        WorkflowRunState::Succeeded
+    );
+    assert_eq!(
+        count(
+            &h,
+            "SELECT count(*) FROM leases WHERE holder_run_id IS NOT NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        h.swarms()
+            .get(&h.owner(), &pool.parse().unwrap())
+            .await
+            .unwrap()
+            .state,
+        daimyo_types::swarm::SwarmState::Closed
+    );
+    let ready = until_swarm(&h, &waiter.id, "chain lease promoted", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "ready")
+    })
+    .await;
+    assert!(ready.machine.unwrap().data["token"].as_i64().unwrap() > token);
 }

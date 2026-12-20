@@ -127,10 +127,11 @@ step fail. Use the ordinary step retry policy to wait. Subsequent steps
 can pass the output's `fencingToken` to a service that rejects stale writes.
 Machines and workflows share the same resource hierarchy and token sequence.
 
-Migration 0140 releases the lease in the transaction that ends the run,
-including success, failure, timeout, cancellation and continuation. A successor
-must acquire its own grant. Durable release notices let the machine reconciler
-promote queued waiters even after a restart.
+By default (`releaseOn: run`) the lease ends with the run, including at
+continuation. Use [`releaseOn: chain`](workflow-resources.md#keep-a-fence-across-continuation)
+to transfer the grant and fencing token to the successor. On success,
+failure, timeout or cancellation, durable release notices let the
+machine reconciler promote queued waiters even after a restart.
 
 ### Fenced machine calls
 

@@ -254,6 +254,25 @@ pub async fn acquire_for_run(
     path: &str,
     resource: &str,
 ) -> Result<Option<LeaseRow>> {
+    acquire_for_workflow(
+        conn,
+        run,
+        path,
+        resource,
+        daimyo_types::crd::WorkflowLeaseRelease::Run,
+    )
+    .await
+}
+
+/// Acquire or re-enter a grant at exactly the declared path, resource and
+/// lifetime. Re-entering a transferred grant never issues a fresh fence.
+pub async fn acquire_for_workflow(
+    conn: &mut PgConnection,
+    run: &str,
+    path: &str,
+    resource: &str,
+    release: daimyo_types::crd::WorkflowLeaseRelease,
+) -> Result<Option<LeaseRow>> {
     let (org, project): (String, String) = sqlx::query_as(
         "SELECT org_id,project FROM workflow_runs WHERE id=$1 AND state='running' FOR UPDATE",
     )
@@ -267,7 +286,9 @@ pub async fn acquire_for_run(
         .iter()
         .find(|l| l.holder_instance == holder && l.holder_name == path)
     {
-        return Ok((row.resource == resource).then(|| row.clone()));
+        return Ok(
+            (row.resource == resource && row.release_on == release.as_str()).then(|| row.clone()),
+        );
     }
     if !grantable("exclusive", resource, None, &rows) {
         return Ok(None);
@@ -275,8 +296,8 @@ pub async fn acquire_for_run(
     let id = ulid::Ulid::generate().to_string();
     sqlx::query("INSERT INTO leases
         (id,org_id,scope_kind,scope_id,resource,mode,holder_instance,holder_run_id,holder_name,release_on,status)
-        VALUES ($1,$2,'project',$3,$4,'exclusive',$5,$6,$7,'run','waiting')")
-        .bind(&id).bind(org).bind(project).bind(resource).bind(holder).bind(run).bind(path)
+        VALUES ($1,$2,'project',$3,$4,'exclusive',$5,$6,$7,$8,'waiting')")
+        .bind(&id).bind(org).bind(project).bind(resource).bind(holder).bind(run).bind(path).bind(release.as_str())
         .execute(&mut *conn).await?;
     grant(conn, &id).await.map(Some)
 }

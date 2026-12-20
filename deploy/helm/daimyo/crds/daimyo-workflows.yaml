@@ -686,6 +686,13 @@ spec:
                         Acquire a literal resource in the pinned workflow's own project.
                         The step path is its local name. Busy resources use the step retry policy.
                       properties:
+                        releaseOn:
+                          description: Lifetime of a workflow-owned exclusive project lease.
+                          enum:
+                          - run
+                          - chain
+                          nullable: true
+                          type: string
                         resource:
                           description: Exclusive resource key, with slash-separated segments.
                           type: string
@@ -907,6 +914,13 @@ spec:
                               Acquire a literal resource in the pinned workflow's own project.
                               The step path is its local name. Busy resources use the step retry policy.
                             properties:
+                              releaseOn:
+                                description: Lifetime of a workflow-owned exclusive project lease.
+                                enum:
+                                - run
+                                - chain
+                                nullable: true
+                                type: string
                               resource:
                                 description: Exclusive resource key, with slash-separated segments.
                                 type: string
@@ -1593,6 +1607,13 @@ spec:
                                   Acquire a literal resource in the pinned workflow's own project.
                                   The step path is its local name. Busy resources use the step retry policy.
                                 properties:
+                                  releaseOn:
+                                    description: Lifetime of a workflow-owned exclusive project lease.
+                                    enum:
+                                    - run
+                                    - chain
+                                    nullable: true
+                                    type: string
                                   resource:
                                     description: Exclusive resource key, with slash-separated segments.
                                     type: string
@@ -2290,6 +2311,13 @@ spec:
                                   Acquire a literal resource in the pinned workflow's own project.
                                   The step path is its local name. Busy resources use the step retry policy.
                                 properties:
+                                  releaseOn:
+                                    description: Lifetime of a workflow-owned exclusive project lease.
+                                    enum:
+                                    - run
+                                    - chain
+                                    nullable: true
+                                    type: string
                                   resource:
                                     description: Exclusive resource key, with slash-separated segments.
                                     type: string
@@ -2968,6 +2996,13 @@ spec:
                             Acquire a literal resource in the pinned workflow's own project.
                             The step path is its local name. Busy resources use the step retry policy.
                           properties:
+                            releaseOn:
+                              description: Lifetime of a workflow-owned exclusive project lease.
+                              enum:
+                              - run
+                              - chain
+                              nullable: true
+                              type: string
                             resource:
                               description: Exclusive resource key, with slash-separated segments.
                               type: string
@@ -3646,6 +3681,13 @@ spec:
                                     Acquire a literal resource in the pinned workflow's own project.
                                     The step path is its local name. Busy resources use the step retry policy.
                                   properties:
+                                    releaseOn:
+                                      description: Lifetime of a workflow-owned exclusive project lease.
+                                      enum:
+                                      - run
+                                      - chain
+                                      nullable: true
+                                      type: string
                                     resource:
                                       description: Exclusive resource key, with slash-separated segments.
                                       type: string
@@ -4569,6 +4611,13 @@ spec:
                               Acquire a literal resource in the pinned workflow's own project.
                               The step path is its local name. Busy resources use the step retry policy.
                             properties:
+                              releaseOn:
+                                description: Lifetime of a workflow-owned exclusive project lease.
+                                enum:
+                                - run
+                                - chain
+                                nullable: true
+                                type: string
                               resource:
                                 description: Exclusive resource key, with slash-separated segments.
                                 type: string

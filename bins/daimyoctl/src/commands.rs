@@ -4316,6 +4316,23 @@ mod store_tests {
 mod workflow_documents {
     use super::*;
     #[test]
+    fn apply_keeps_chain_release_policy() {
+        let (_, _, spec) = workflow_apply_document(
+            json!({"project":"demo","input":{"schema":{}},"steps":[
+                {"id":"take","acquireLease":{"resource":"repo/main","releaseOn":"chain"}}
+            ]}),
+            Some("start".into()),
+            None,
+        )
+        .unwrap();
+        let spec = serde_json::from_value::<daimyo_types::crd::WorkflowSpec>(spec).unwrap();
+        spec.validate().unwrap();
+        assert_eq!(
+            json!(spec)["steps"][0]["acquireLease"]["releaseOn"],
+            "chain"
+        );
+    }
+    #[test]
     fn apply_keeps_owned_swarm_expressions() {
         let swarm = json!({"wait":false,"onParentClose":"cancel","bootstrap":"input.pool"});
         let (_, _, spec) = workflow_apply_document(

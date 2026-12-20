@@ -456,7 +456,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             subject: "daimyo.org.ext.ci".to_owned(),
             filter: Some("true".to_owned()),
         }),
-        StepKind::AcquireLease(daimyo_types::crd::WorkflowLeaseStep{resource:"repo/main".into()}),
+        StepKind::AcquireLease(daimyo_types::crd::WorkflowLeaseStep{resource:"repo/main".into(), release_on:Some(daimyo_types::crd::WorkflowLeaseRelease::Chain)}),
         StepKind::Timer(TimerStep {
             duration: Some(duration("1h")),
             until: Some("now".to_owned()),

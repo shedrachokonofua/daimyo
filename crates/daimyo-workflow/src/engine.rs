@@ -2537,10 +2537,16 @@ async fn start_step(
                 .authorize_workflow_lease(&principal, &project, &run.workflow)
                 .await
                 .map_err(admission_error)?;
-            let lease = daimyo_store::leases::acquire_for_run(conn, &run.id, path, &ask.resource)
-                .await
-                .map_err(into_problem)?
-                .ok_or_else(|| StartError::Step("project lease is busy".into()))?;
+            let lease = daimyo_store::leases::acquire_for_workflow(
+                conn,
+                &run.id,
+                path,
+                &ask.resource,
+                ask.release_on.unwrap_or_default(),
+            )
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| StartError::Step("project lease is busy".into()))?;
             insert_step(
                 conn,
                 run,
@@ -2548,7 +2554,7 @@ async fn start_step(
                 &step.id,
                 "acquireLease",
                 attempt,
-                Some(json!({"resource":ask.resource})),
+                Some(json!(ask)),
                 None,
                 None,
                 None,

@@ -55,3 +55,32 @@ A closed key follows `onClosed` (recreate or reject).
 Ownership follows workflow continuation. The final run ending closes
 `cancel` swarms (the default), including on success. Choose `abandon`
 to let a swarm outlive the chain under its own budget and expiry.
+
+## Keep a fence across continuation
+
+```yaml
+- id: protect
+  acquireLease:
+    resource: deploy/staging
+    releaseOn: chain
+```
+
+A workflow takes an exclusive project lease after authorization. The
+default `run` policy releases it on every exit. With `chain`, the database
+transfers the existing lease to the successor in the statement that marks
+the predecessor continued. The lease ID, resource, grant time and fencing
+token stay fixed. There is no unlock window or waiter notification at
+handoff. A rolled-back handoff leaves the original holder in place.
+
+A successor can repeat the same step path, lifetime and resource to read
+the original token. Otherwise pass the token through continuation input.
+A different path competing for the same resource follows ordinary conflict
+rules. Success, failure, cancellation and timeout release all remaining
+grants and queue durable waiter promotion. There is no per-run TTL for a
+chain grant, so set a workflow deadline appropriate for the work.
+
+Apply migration 0142 before rolling out the server. The transfer trigger
+also handles old replicas performing continuation. Existing definitions
+keep their previous behavior. Wait for every replica and the Workflow CRD
+to be updated before publishing definitions with the new fields. Drain
+those runs before rolling back to binaries that cannot read their specs.
