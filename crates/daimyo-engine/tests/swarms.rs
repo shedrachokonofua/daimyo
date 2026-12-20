@@ -28,7 +28,7 @@ use daimyo_types::problem::ProblemKind;
 use daimyo_types::session::{SessionState, SwarmBusyPolicy};
 use daimyo_types::swarm::{SwarmEventKind, SwarmIdentity, SwarmItemStatus, SwarmState};
 use daimyo_types::workload::Workload;
-use serde_json::json;
+use serde_json::{Value, json};
 use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use url::Url;
@@ -6564,10 +6564,29 @@ async fn role_assignee_via_api_delivers_input_and_re_recruits_after_retire() {
 }
 
 /// Starts no task: the approval service never starts one.
-struct NoTasks;
+struct NoTasks(Arc<EngineDeps>);
 
 #[async_trait::async_trait]
 impl daimyo_workflow::TaskLauncher for NoTasks {
+    async fn create_owned_swarm(
+        &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        principal: &Principal,
+        owner: &str,
+        policy: daimyo_types::crd::ClosePolicy,
+        req: daimyo_workflow::StartSwarmStepRequest,
+        bootstrap: Value,
+    ) -> Result<SwarmId, daimyo_types::problem::Problem> {
+        Swarms::new(self.0.clone())
+            .create_owned_in(conn, principal, owner, policy, req, bootstrap)
+            .await
+    }
+    async fn close_owned_swarms(&self, run: &str) -> Result<(), daimyo_types::problem::Problem> {
+        daimyo_engine::swarm::close_owned(&self.0, Some(run))
+            .await
+            .map(drop)
+    }
+
     async fn start_task(
         &self,
         _principal: &Principal,
@@ -6625,7 +6644,7 @@ fn approvals_service(h: &SwarmHarness) -> daimyo_workflow::Approvals {
     daimyo_workflow::Approvals::new(
         Arc::new(daimyo_workflow::WorkflowDeps {
             store: h.deps.store.share(),
-            tasks: Arc::new(NoTasks),
+            tasks: Arc::new(NoTasks(h.deps.clone())),
             replica_id: "test".to_owned(),
             secrets: Arc::new(StaticSecrets::new()),
             http: daimyo_workflow::default_call_http_client(),
@@ -8222,4 +8241,151 @@ async fn repeated_cancel_reports_already_and_terminal_actions_do_not_wake_the_ma
             .await
             .is_empty()
     );
+}
+
+fn owned_deps(h: &SwarmHarness) -> daimyo_workflow::WorkflowDeps {
+    daimyo_workflow::WorkflowDeps {
+        store: h.deps.store.share(),
+        tasks: Arc::new(NoTasks(h.deps.clone())),
+        replica_id: "owned".into(),
+        secrets: Arc::new(StaticSecrets::new()),
+        http: daimyo_workflow::default_call_http_client(),
+        task_issuer: None,
+    }
+}
+
+async fn start_owned_graph(h: &SwarmHarness, steps: Value, input: Value) -> String {
+    use daimyo_store::{workflow_runs, workflows};
+    let id = workflow_run(h, "running").await;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let spec = json!({"project":h.project,"input":{"schema":{"type":"object"}},"steps":steps});
+    serde_json::from_value::<daimyo_types::crd::WorkflowSpec>(spec.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    workflows::upsert(
+        &mut tx,
+        h.org.as_str(),
+        h.project.as_str(),
+        "deploy",
+        &spec,
+        1,
+    )
+    .await
+    .unwrap();
+    let (_, hash) = workflows::get_with_spec_hash(&mut tx, h.org.as_str(), "deploy")
+        .await
+        .unwrap()
+        .unwrap();
+    workflow_runs::set_spec_hash(&mut tx, &id, &hash.unwrap())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_runs SET input=$2 WHERE id=$1")
+        .bind(&id)
+        .bind(input)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn owned_step_recovery_and_key_collision_are_atomic() {
+    let h = SwarmHarness::new().await;
+    let deps = owned_deps(&h);
+    let steps = json!([{"id":"pool","swarm":{"wait":false,"key":"'pool'","bootstrap":"input.config","onParentClose":"abandon"}},
+        {"id":"pause","timer":{"duration":"1h"}}]);
+    let input = json!({"config":{"metadata":{"label":"blue","workflowRunId":"spoof"},"members":[{"agent":"recon","operation":"say"}]}});
+    let run = start_owned_graph(&h, steps.clone(), input.clone()).await;
+    let mut db = h.deps.store.engine_conn().await.unwrap();
+    // Simulate worker loss after create, before recording the first receipt.
+    sqlx::raw_sql("CREATE SEQUENCE receipt_probe;
+        CREATE FUNCTION crash_step() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+        IF EXISTS (SELECT FROM swarms WHERE id=NEW.swarm_id) THEN PERFORM nextval('receipt_probe'); END IF;
+        RAISE EXCEPTION 'lost advance'; END $$;
+        CREATE TRIGGER crash_step BEFORE INSERT ON workflow_steps FOR EACH ROW EXECUTE FUNCTION crash_step()").execute(&mut *db).await.unwrap();
+    let failure = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        daimyo_workflow::advance_one(&deps, &run),
+    )
+    .await
+    .expect("owner admission must not block")
+    .unwrap_err();
+    assert_eq!(failure.kind, ProblemKind::Unavailable);
+    // Sequence changes survive transaction rollback.
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT is_called FROM receipt_probe")
+            .fetch_one(&mut *db)
+            .await
+            .unwrap()
+    );
+    assert_eq!(count(&h, "SELECT count(*) FROM swarms").await, 0);
+    sqlx::query("DROP TRIGGER crash_step ON workflow_steps")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(
+        daimyo_workflow::advance_one(&deps, &run),
+        daimyo_workflow::advance_one(&deps, &run)
+    );
+    a.unwrap();
+    b.unwrap();
+    let row = daimyo_store::workflow_steps::get(&mut db, &run, "steps.pool", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let id = row.swarm_id.as_deref().expect("swarm");
+    assert_eq!(row.output, Some(json!({"swarmId":id})));
+    let other = start_owned_graph(&h, steps, input).await;
+    daimyo_workflow::advance_until_idle(&deps, &other)
+        .await
+        .unwrap();
+    let rejected = daimyo_store::workflow_steps::get(&mut db, &other, "steps.pool", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(rejected.error.unwrap().contains("unused active key"));
+    assert_eq!(count(&h, "SELECT count(*) FROM swarms").await, 1);
+    let view = h
+        .swarms()
+        .get(&h.owner(), &id.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(view.owner_run_id.as_deref(), Some(run.as_str()));
+    assert_eq!(view.metadata["label"], "blue");
+    assert_eq!(view.metadata["workflowRunId"], run);
+    assert_eq!(view.members.len(), 1);
+    set_run_state(&h, &run, "canceled").await;
+    daimyo_engine::swarm::close_owned(&h.deps, Some(&run))
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&h, "SELECT count(*) FROM swarms WHERE state='open'").await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn owned_step_failed_kickoff_rolls_back_the_entire_bootstrap() {
+    let h = SwarmHarness::new().await;
+    let deps = owned_deps(&h);
+    let run = start_owned_graph(
+        &h,
+        json!([{"id":"start","swarm":{"wait":false,"members":[{"agent":"recon","operation":"say"}],
+        "bootstrap":"input.config","to":["absent"],"prompt":"'begin'"}}]),
+        json!({"config":{}}),
+    )
+    .await;
+    daimyo_workflow::advance_until_idle(&deps, &run)
+        .await
+        .unwrap();
+    let mut db = h.deps.store.engine_conn().await.unwrap();
+    let row = daimyo_store::workflow_steps::get(&mut db, &run, "steps.start", 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.error.as_deref().unwrap().contains("absent"), "{row:?}");
+    assert_eq!(count(&h, "SELECT count(*) FROM swarms").await, 0);
+    assert_eq!(count(&h, "SELECT count(*) FROM sessions").await, 0);
 }

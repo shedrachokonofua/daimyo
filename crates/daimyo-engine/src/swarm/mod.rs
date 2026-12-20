@@ -237,6 +237,47 @@ impl Default for CreateSwarm {
     }
 }
 
+impl From<&daimyo_types::swarm::StartSwarmStepRequest> for CreateSwarm {
+    fn from(req: &daimyo_types::swarm::StartSwarmStepRequest) -> Self {
+        let members = req
+            .members
+            .iter()
+            .cloned()
+            .map(|m| CreateSwarmMember {
+                agent: m.agent,
+                operation: m.operation,
+                endpoint: m.endpoint,
+                alias: m.alias,
+                idle_ttl: m.idle_ttl,
+                turn_budget_usd: m.turn_budget_usd,
+                warm: m.warm,
+                reply_to: m.reply_to,
+                memory: Vec::new(),
+                declared_memory: m.memory,
+                idempotency_key: None,
+            })
+            .collect();
+        Self {
+            org: req.org.clone(),
+            project: req.project.clone(),
+            ttl: req.ttl,
+            budget_usd: req.budget_usd,
+            accounting: None,
+            member_turn_budget_usd: req.member_turn_budget_usd,
+            max_hops: req.max_hops,
+            max_members: req.max_members,
+            max_concurrent_sessions: req.max_concurrent_sessions,
+            approvers: req.approvers.clone(),
+            metadata: req.metadata.clone(),
+            members,
+            idempotency_key: format!("{}/create", req.idempotency_key),
+            key: req.key.clone(),
+            on_closed: req.on_closed,
+            ..Default::default()
+        }
+    }
+}
+
 /// Request to add one member session to a `Swarm`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateSwarmMember {
@@ -627,7 +668,105 @@ impl Swarms {
         req: &CreateSwarm,
         on_missing: SessionMissingPolicy,
     ) -> Result<SwarmView, Problem> {
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        self.create_in(tx, principal, req, on_missing, false).await
+    }
+
+    /// Use savepoints on the workflow connection for owner admission, bootstrap
+    /// and kickoff. The surrounding step savepoint rolls them all back together.
+    pub async fn create_owned_in(
+        &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        principal: &Principal,
+        owner: &str,
+        policy: daimyo_types::crd::ClosePolicy,
+        req: daimyo_types::swarm::StartSwarmStepRequest,
+        mut bootstrap: Value,
+    ) -> Result<SwarmId, Problem> {
+        let mut create = CreateSwarm::from(&req);
+        create.owner_run_id = Some(owner.to_owned());
+        create.on_parent_close = Some(policy);
+        let fields = bootstrap
+            .as_object_mut()
+            .ok_or_else(|| invalid("swarm.bootstrap must evaluate to an object"))?;
+        if let Some(metadata) = fields.remove("metadata") {
+            let mut metadata = metadata
+                .as_object()
+                .cloned()
+                .ok_or_else(|| invalid("swarm metadata must be an object"))?;
+            if let Some(Value::Object(system)) = create.metadata.take() {
+                metadata.extend(system);
+            }
+            create.metadata = Some(Value::Object(metadata));
+        }
+        if let Some(members) = fields.remove("members") {
+            // Runtime data must never introduce CEL or spec-only memory grants.
+            let roster: Vec<daimyo_types::crd::SwarmStepMember> =
+                serde_json::from_value(members)
+                    .map_err(|e| invalid(format!("invalid bootstrap members: {e}")))?;
+            for m in roster {
+                if !m.memory.is_empty() {
+                    return Err(invalid("declare member memory on the workflow step"));
+                }
+                create.members.push(CreateSwarmMember {
+                    agent: m
+                        .agent
+                        .parse()
+                        .map_err(|_| invalid("invalid member agent"))?,
+                    operation: m
+                        .operation
+                        .parse()
+                        .map_err(|_| invalid("invalid member operation"))?,
+                    endpoint: m.endpoint,
+                    alias: m.alias,
+                    idle_ttl: m.idle_ttl.map(|t| t.to_std()),
+                    turn_budget_usd: m.turn_budget_usd,
+                    warm: m.warm,
+                    reply_to: m.reply_to,
+                    memory: Vec::new(),
+                    declared_memory: Vec::new(),
+                    idempotency_key: None,
+                });
+            }
+        }
+        create.bootstrap = serde_json::from_value(bootstrap)
+            .map_err(|e| invalid(format!("invalid swarm bootstrap: {e}")))?;
+        let tx = sqlx::Acquire::begin(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+        let view = self
+            .create_in(tx, principal, &create, SessionMissingPolicy::Create, true)
+            .await?;
+        if view.owner_run_id.as_deref() != Some(owner) {
+            return Err(
+                Problem::new(ProblemKind::Conflict).with_detail("swarm belongs to another run")
+            );
+        }
+        if !req.to.is_empty() {
+            let kickoff = PostSwarmMessage {
+                to: req.to,
+                body: req.prompt,
+                files: Vec::new(),
+                correlation_id: None,
+                metadata: None,
+                steer: None,
+                idempotency_key: format!("{}/kickoff", req.idempotency_key),
+            };
+            let tx = sqlx::Acquire::begin(conn).await.map_err(unavailable)?;
+            self.post_message_in(tx, principal, &view.id, &kickoff, None)
+                .await?;
+        }
+        Ok(view.id)
+    }
+
+    async fn create_in(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        principal: &Principal,
+        req: &CreateSwarm,
+        on_missing: SessionMissingPolicy,
+        require_new_key: bool,
+    ) -> Result<SwarmView, Problem> {
         let caller = admission::caller_context(&mut tx, principal).await;
         let sub = principal.sub();
         let swarm_hash = swarm_create_hash(req);
@@ -772,6 +911,10 @@ impl Swarms {
                     .await
                     .map_err(unavailable)?
             {
+                if require_new_key {
+                    return Err(Problem::new(ProblemKind::Conflict)
+                        .with_detail("owned swarm requires an unused active key"));
+                }
                 let existing_id = existing.swarm_id().map_err(row_unreadable)?;
                 if swarms::finishing(&mut tx, &existing_id)
                     .await
@@ -1478,6 +1621,18 @@ impl Swarms {
         req: &PostSwarmMessage,
         on_busy: Option<SwarmBusyPolicy>,
     ) -> Result<WorkflowKickoffOutcome, Problem> {
+        let tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        self.post_message_in(tx, principal, id, req, on_busy).await
+    }
+
+    async fn post_message_in(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        principal: &Principal,
+        id: &SwarmId,
+        req: &PostSwarmMessage,
+        on_busy: Option<SwarmBusyPolicy>,
+    ) -> Result<WorkflowKickoffOutcome, Problem> {
         if req.body.trim().is_empty() {
             return Err(invalid("message body must not be empty"));
         }
@@ -1495,7 +1650,6 @@ impl Swarms {
         let metadata = req.metadata.clone().unwrap_or_else(|| json!({}));
         validate_metadata(&metadata).map_err(invalid)?;
 
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = admission::caller_context(&mut tx, principal).await;
         let swarm = lock_swarm(&mut tx, id).await?;
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;

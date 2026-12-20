@@ -4311,3 +4311,23 @@ mod store_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod workflow_documents {
+    use super::*;
+    #[test]
+    fn apply_keeps_owned_swarm_expressions() {
+        let swarm = json!({"wait":false,"onParentClose":"cancel","bootstrap":"input.pool"});
+        let (_, _, spec) = workflow_apply_document(
+            json!({"project":"demo","input":{"schema":{}},"steps":[{"id":"pool","swarm":swarm}]}),
+            Some("start".into()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(spec["steps"][0]["swarm"], swarm);
+        serde_json::from_value::<daimyo_types::crd::WorkflowSpec>(spec)
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+}

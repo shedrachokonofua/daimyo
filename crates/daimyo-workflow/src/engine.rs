@@ -2591,6 +2591,50 @@ async fn start_step(
             let call =
                 swarm_call(run, spec, &indexed, path, swarm_step).map_err(StartError::Step)?;
             let (principal, req) = build_swarm_start_request(run, path, attempt, &call)?;
+            if call.owned {
+                let bootstrap = match &swarm_step.bootstrap {
+                    Some(expr) => {
+                        graph::eval_input(expr, &scope, &format!("{path}.swarm.bootstrap"))
+                            .map_err(StartError::Step)?
+                    }
+                    None => json!({}),
+                };
+                // Roll back even a late kickoff refusal before fail_start records
+                // the failed attempt. Releasing the savepoint is not a commit.
+                let mut save = sqlx::Acquire::begin(&mut *conn)
+                    .await
+                    .map_err(into_problem)?;
+                let policy = swarm_step
+                    .on_parent_close
+                    .unwrap_or(daimyo_types::crd::ClosePolicy::Cancel);
+                let swarm = match deps
+                    .tasks
+                    .create_owned_swarm(&mut save, &principal, &run.id, policy, req, bootstrap)
+                    .await
+                {
+                    Ok(id) => id,
+                    Err(problem) => {
+                        save.rollback().await.map_err(into_problem)?;
+                        return Err(admission_error(problem));
+                    }
+                };
+                save.commit().await.map_err(into_problem)?;
+                insert_swarm_step(
+                    conn,
+                    run,
+                    path,
+                    &step.id,
+                    attempt,
+                    Some(json!({"wait":false,"onParentClose":policy})),
+                    Some(swarm.to_string()),
+                )
+                .await?;
+                let row = workflow_steps::get(conn, &run.id, path, attempt)
+                    .await
+                    .map_err(into_problem)?
+                    .ok_or_else(|| into_problem("owned swarm step vanished"))?;
+                return Ok(complete_step(conn, run, &row, &json!({"swarmId":swarm})).await?);
+            }
             match deps.tasks.start_swarm_step(&principal, req).await {
                 Ok(SwarmStepStartOutcome::Started(started)) => {
                     insert_swarm_step(
@@ -2861,6 +2905,7 @@ fn swarm_step_principal(run: &WorkflowRunRow, row: &WorkflowStepRow) -> Result<P
 
 /// One `swarm` step attempt's evaluated request (SPEC-0005 Stage 3).
 struct SwarmCall {
+    owned: bool,
     key: Option<String>,
     on_missing: daimyo_types::session::SessionMissingPolicy,
     on_closed: daimyo_types::session::SessionClosedPolicy,
@@ -2887,7 +2932,8 @@ fn build_swarm_start_request(
 ) -> Result<(Principal, StartSwarmStepRequest), Problem> {
     let org: OrgName = run.org_id.parse().map_err(into_problem)?;
     let project: ProjectName = run.project.parse().map_err(into_problem)?;
-    let principal = if call.key.is_some() {
+    // An owned swarm uses the same principal as later board steps.
+    let principal = if !call.owned && call.key.is_some() {
         workflow_session_principal(run)?
     } else {
         workflow_principal(run)?
@@ -2976,16 +3022,20 @@ fn swarm_call(
         }
         None => None,
     };
-    let prompt_val = graph::eval_input(&step.prompt, &scope, &format!("{path}.swarm.prompt"))?;
-    let prompt = match prompt_val {
-        Value::String(text) => text,
-        other => {
-            serde_json::to_string(&other).map_err(|err| format!("{path}.swarm.prompt: {err}"))?
+    let prompt = if step.wait == Some(false) && step.prompt.is_empty() {
+        String::new()
+    } else {
+        let prompt_val = graph::eval_input(&step.prompt, &scope, &format!("{path}.swarm.prompt"))?;
+        let prompt = match prompt_val {
+            Value::String(text) => text,
+            other => serde_json::to_string(&other)
+                .map_err(|err| format!("{path}.swarm.prompt: {err}"))?,
+        };
+        if prompt.trim().is_empty() {
+            return Err(format!("{path}.swarm.prompt evaluated to an empty string"));
         }
+        prompt
     };
-    if prompt.trim().is_empty() {
-        return Err(format!("{path}.swarm.prompt evaluated to an empty string"));
-    }
     let mut members = Vec::with_capacity(step.members.len());
     for (index, member) in step.members.iter().enumerate() {
         let endpoint = match &member.endpoint {
@@ -3032,6 +3082,7 @@ fn swarm_call(
         }
     });
     Ok(SwarmCall {
+        owned: step.wait == Some(false),
         key,
         on_missing: step.on_missing.unwrap_or_default(),
         on_closed: step.on_closed.unwrap_or_default(),

@@ -478,6 +478,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             timeout: Some(duration("30s")),
         }),
         StepKind::Swarm(SwarmStep {
+            wait: Some(true), bootstrap: None, on_parent_close: None,
             key: Some("'incident:' + input.id".to_owned()),
             on_missing: Some(daimyo_types::session::SessionMissingPolicy::Create),
             on_closed: Some(daimyo_types::session::SessionClosedPolicy::Recreate),

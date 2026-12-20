@@ -2198,8 +2198,21 @@ pub async fn remove_agent(
     )
 }
 
+/// The route supplies project when it is absent from the workflow spec.
+pub struct WorkflowSpecDoc;
+impl utoipa::ToSchema for WorkflowSpecDoc {}
+impl utoipa::PartialSchema for WorkflowSpecDoc {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        let mut schema = super::swarms::inline_schema::<WorkflowSpec>();
+        if let utoipa::openapi::schema::Schema::Object(obj) = &mut schema {
+            obj.required.retain(|field| field != "project");
+        }
+        schema.into()
+    }
+}
+
 /// Creates or replaces an API-managed workflow.
-#[utoipa::path(put, path="/v1/orgs/{org}/projects/{project}/workflows/{workflow}", params(("org" = String, Path), ("project" = String, Path), ("workflow" = String, Path)), request_body=Value, responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
+#[utoipa::path(put, path="/v1/orgs/{org}/projects/{project}/workflows/{workflow}", params(("org" = String, Path), ("project" = String, Path), ("workflow" = String, Path)), request_body=WorkflowSpecDoc, responses((status=202, body=Value), (status=401, body=crate::dto::ProblemDoc), (status=403, body=crate::dto::ProblemDoc), (status=404, body=crate::dto::ProblemDoc), (status=409, body=crate::dto::ProblemDoc), (status=422, body=crate::dto::ProblemDoc), (status=503, body=crate::dto::ProblemDoc)), security(("bearer"=[])))]
 pub async fn put_workflow(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<Principal>,

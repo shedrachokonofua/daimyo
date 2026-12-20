@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName, SwarmId, TaskId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
-use daimyo_types::session::{SessionClosedPolicy, SessionMissingPolicy, SwarmBusyPolicy};
+use daimyo_types::session::{SessionClosedPolicy, SessionMissingPolicy};
 use daimyo_types::swarm::SwarmState;
 use daimyo_types::task::{TaskState, TriggerInfo};
 use serde_json::Value;
@@ -113,71 +113,7 @@ pub struct SwarmTriggerRequest {
     pub idempotency_key: String,
 }
 
-/// One evaluated member specification for a workflow `swarm` step
-/// (SPEC-0005 Stage 3).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SwarmStepMemberSpec {
-    /// Agent in the workflow's project.
-    pub agent: AgentName,
-    /// Turn operation on `agent`.
-    pub operation: OperationName,
-    /// Optional member alias; defaults to `agent` name.
-    pub alias: Option<String>,
-    /// Optional evaluated endpoint name; `None` means `stable`.
-    pub endpoint: Option<String>,
-    /// Optional member session idle TTL.
-    pub idle_ttl: Option<std::time::Duration>,
-    /// Optional per-turn spend cap override in USD.
-    pub turn_budget_usd: Option<f64>,
-    /// Whether to start hot immediately.
-    pub warm: bool,
-    /// Optional auto-post target alias for external members.
-    pub reply_to: Option<String>,
-    /// Spec-declared memory mounts applied to this member session.
-    pub memory: Vec<daimyo_types::memory::MemoryMount>,
-}
-
-/// Request to start a workflow `swarm` step (create/reuse swarm + post kickoff
-/// message) (SPEC-0005 Stage 3).
-#[derive(Clone, Debug, PartialEq)]
-pub struct StartSwarmStepRequest {
-    /// Owning organization.
-    pub org: OrgName,
-    /// Owning project.
-    pub project: ProjectName,
-    /// Optional evaluated stable swarm key.
-    pub key: Option<String>,
-    /// Policy when `key` has no active or historical swarm.
-    pub on_missing: SessionMissingPolicy,
-    /// Policy when `key` matches a previously closed swarm.
-    pub on_closed: SessionClosedPolicy,
-    /// Policy when `key` matches a currently busy active swarm.
-    pub on_busy: SwarmBusyPolicy,
-    /// Optional swarm TTL.
-    pub ttl: Option<std::time::Duration>,
-    /// Optional hard total spend cap in USD.
-    pub budget_usd: Option<f64>,
-    /// Optional default per-turn spend cap in USD.
-    pub member_turn_budget_usd: Option<f64>,
-    /// Optional causal hop limit.
-    pub max_hops: Option<u32>,
-    /// Optional member limit.
-    pub max_members: Option<u32>,
-    /// Optional concurrent hot session limit.
-    pub max_concurrent_sessions: Option<u32>,
-    /// Optional human/group approvers for rolled-up member tool approvals.
-    pub approvers: Vec<String>,
-    /// Initial member roster.
-    pub members: Vec<SwarmStepMemberSpec>,
-    /// Kickoff message target aliases.
-    pub to: Vec<String>,
-    /// Evaluated kickoff message body.
-    pub prompt: String,
-    /// Workflow step idempotency key (`workflow_run_id/step_path/attempt`).
-    pub idempotency_key: String,
-    /// Workflow metadata stamped on the swarm when newly created.
-    pub metadata: Option<Value>,
-}
+pub use daimyo_types::swarm::{StartSwarmStepRequest, SwarmStepMemberSpec};
 
 /// Reference to the runtime swarm and kickoff event seq created by a `swarm` step.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,6 +256,21 @@ pub trait TaskLauncher: Send + Sync {
     /// `principal`. A task that is already terminal is not an error: the
     /// workflow only needs it stopped.
     async fn cancel_task(&self, principal: &Principal, task: &TaskId) -> Result<(), Problem>;
+
+    /// Create and optionally kick off an owned swarm in the caller's transaction.
+    /// The owner row is already locked. Never open a second transaction on it.
+    async fn create_owned_swarm(
+        &self,
+        _conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        _principal: &Principal,
+        _owner: &str,
+        _policy: daimyo_types::crd::ClosePolicy,
+        _req: StartSwarmStepRequest,
+        _bootstrap: Value,
+    ) -> Result<SwarmId, Problem> {
+        Err(Problem::new(ProblemKind::Unavailable)
+            .with_detail("owned workflow swarm creation is not configured"))
+    }
 
     /// Creates (or reuses a keyed) runtime `Swarm` and posts the workflow
     /// `swarm` step's kickoff message (SPEC-0005 Stage 3). Idempotent on

@@ -13,7 +13,74 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ids::{ProjectName, SwarmId};
+use crate::ids::{AgentName, OperationName, OrgName, ProjectName, SwarmId};
+use crate::session::{SessionClosedPolicy, SessionMissingPolicy, SwarmBusyPolicy};
+
+/// One evaluated member specification for a workflow `swarm` step
+/// (SPEC-0005 Stage 3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwarmStepMemberSpec {
+    /// Agent in the workflow's project.
+    pub agent: AgentName,
+    /// Turn operation on `agent`.
+    pub operation: OperationName,
+    /// Optional member alias; defaults to `agent` name.
+    pub alias: Option<String>,
+    /// Optional evaluated endpoint name; `None` means `stable`.
+    pub endpoint: Option<String>,
+    /// Optional member session idle TTL.
+    pub idle_ttl: Option<std::time::Duration>,
+    /// Optional per-turn spend cap override in USD.
+    pub turn_budget_usd: Option<f64>,
+    /// Whether to start hot immediately.
+    pub warm: bool,
+    /// Optional auto-post target alias for external members.
+    pub reply_to: Option<String>,
+    /// Spec-declared memory mounts applied to this member session.
+    pub memory: Vec<crate::memory::MemoryMount>,
+}
+
+/// Request to start a workflow `swarm` step (create/reuse swarm + post kickoff
+/// message) (SPEC-0005 Stage 3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartSwarmStepRequest {
+    /// Owning organization.
+    pub org: OrgName,
+    /// Owning project.
+    pub project: ProjectName,
+    /// Optional evaluated stable swarm key.
+    pub key: Option<String>,
+    /// Policy when `key` has no active or historical swarm.
+    pub on_missing: SessionMissingPolicy,
+    /// Policy when `key` matches a previously closed swarm.
+    pub on_closed: SessionClosedPolicy,
+    /// Policy when `key` matches a currently busy active swarm.
+    pub on_busy: SwarmBusyPolicy,
+    /// Optional swarm TTL.
+    pub ttl: Option<std::time::Duration>,
+    /// Optional hard total spend cap in USD.
+    pub budget_usd: Option<f64>,
+    /// Optional default per-turn spend cap in USD.
+    pub member_turn_budget_usd: Option<f64>,
+    /// Optional causal hop limit.
+    pub max_hops: Option<u32>,
+    /// Optional member limit.
+    pub max_members: Option<u32>,
+    /// Optional concurrent hot session limit.
+    pub max_concurrent_sessions: Option<u32>,
+    /// Optional human/group approvers for rolled-up member tool approvals.
+    pub approvers: Vec<String>,
+    /// Initial member roster.
+    pub members: Vec<SwarmStepMemberSpec>,
+    /// Kickoff message target aliases.
+    pub to: Vec<String>,
+    /// Evaluated kickoff message body.
+    pub prompt: String,
+    /// Workflow step idempotency key (`workflow_run_id/step_path/attempt`).
+    pub idempotency_key: String,
+    /// Workflow metadata stamped on the swarm when newly created.
+    pub metadata: Option<Value>,
+}
 
 /// Reserved recipient alias that routes a message to the swarm owner's event
 /// stream rather than waking any member session. No member may register this

@@ -5004,7 +5004,12 @@ impl StepKind {
                 if let Some(key) = &step.key {
                     out.push((format!("{path}.swarm.key"), key.as_str()));
                 }
-                out.push((format!("{path}.swarm.prompt"), step.prompt.as_str()));
+                if !step.prompt.is_empty() {
+                    out.push((format!("{path}.swarm.prompt"), step.prompt.as_str()));
+                }
+                if let Some(expr) = &step.bootstrap {
+                    out.push((format!("{path}.swarm.bootstrap"), expr.as_str()));
+                }
                 for (index, member) in step.members.iter().enumerate() {
                     if let Some(endpoint) = &member.endpoint {
                         out.push((
@@ -5525,6 +5530,18 @@ pub struct SwarmStepMember {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmStep {
+    /// Wait for quiescence (default). False creates a workflow-owned swarm
+    /// atomically and immediately returns its swarmId.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<bool>,
+    /// Owned swarm lifetime when the workflow chain ends (default cancel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_parent_close: Option<ClosePolicy>,
+    /// CEL object for wait: false. Accepts the native SwarmBootstrap fields
+    /// (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+    /// optional metadata and additional literal members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<String>,
     /// Optional CEL expression producing a stable swarm lookup key
     /// (SPEC-0005 Stage 2). When set, an active swarm with that key is reused
     /// instead of creating a new one, and `closeOnComplete` defaults to `false`.
@@ -5567,10 +5584,12 @@ pub struct SwarmStep {
     /// only when `key` is set together with `onMissing: drop`.
     #[serde(default)]
     pub members: Vec<SwarmStepMember>,
-    /// Kickoff message recipients (member alias(es) to wake).
+    /// Kickoff recipients. Omit both to and prompt for creation alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
     /// CEL expression evaluating to the kickoff message body (string, or JSON
     /// serialized to text).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
     /// Whether to close the swarm once it reaches quiescence. Defaults to `true`
     /// for ephemeral swarms (`key` absent) and `false` for keyed swarms (`key`
@@ -5586,6 +5605,28 @@ pub struct SwarmStep {
 }
 
 fn validate_swarm_step(path: &str, step: &SwarmStep) -> Result<(), String> {
+    let owned = step.wait == Some(false);
+    if owned {
+        if step.on_busy.is_some()
+            || step.on_missing.is_some()
+            || step.close_on_complete.is_some()
+            || step.output_schema.is_some()
+            || step.on_closed == Some(crate::session::SessionClosedPolicy::Drop)
+        {
+            return Err(format!(
+                "{path}.swarm: wait: false cannot reuse, drop or wait for a swarm result"
+            ));
+        }
+        if step.to.is_empty() != step.prompt.is_empty() {
+            return Err(format!(
+                "{path}.swarm: provide both to and prompt or neither"
+            ));
+        }
+    } else if step.bootstrap.is_some() || step.on_parent_close.is_some() {
+        return Err(format!(
+            "{path}.swarm: bootstrap and onParentClose require wait: false"
+        ));
+    }
     let drop_if_missing = step.on_missing == Some(crate::session::SessionMissingPolicy::Drop);
     if drop_if_missing && step.key.is_none() {
         return Err(format!(
@@ -5602,13 +5643,13 @@ fn validate_swarm_step(path: &str, step: &SwarmStep) -> Result<(), String> {
             "{path}.swarm.outputSchema must be a JSON Schema object"
         ));
     }
-    if step.members.is_empty() && !(step.key.is_some() && drop_if_missing) {
+    if !owned && step.members.is_empty() && !(step.key.is_some() && drop_if_missing) {
         return Err(format!("{path}.swarm.members must not be empty"));
     }
-    if step.to.is_empty() {
+    if !owned && step.to.is_empty() {
         return Err(format!("{path}.swarm.to must not be empty"));
     }
-    if step.prompt.trim().is_empty() {
+    if (!owned || !step.prompt.is_empty()) && step.prompt.trim().is_empty() {
         return Err(format!("{path}.swarm.prompt must not be empty"));
     }
     if let Some(usd) = step.budget_usd
@@ -5689,7 +5730,10 @@ fn validate_swarm_step(path: &str, step: &SwarmStep) -> Result<(), String> {
         crate::swarm::validate_swarm_alias(recipient).map_err(|err| {
             format!("{path}.swarm.to contains invalid alias {recipient:?}: {err}")
         })?;
-        if step.key.is_none() && !aliases.contains_key(recipient.as_str()) {
+        if step.bootstrap.is_none()
+            && step.key.is_none()
+            && !aliases.contains_key(recipient.as_str())
+        {
             return Err(format!(
                 "{path}.swarm.to references unknown member alias {recipient:?}"
             ));
@@ -6235,6 +6279,33 @@ spec:
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path, "orgs/seven30/cicada");
         assert_eq!(refs[0].key, "client_secret");
+    }
+
+    #[test]
+    fn owned_swarm_bootstrap_has_no_implicit_kickoff_or_wait_policy() {
+        let parse = |swarm| {
+            serde_json::from_value::<WorkflowSpec>(json!({
+            "project":"research","input":{"schema":{"type":"object"}},"steps":[{"id":"pool","swarm":swarm}]
+        })).unwrap()
+        };
+        let create = parse(json!({"wait":false,"bootstrap":"input.pool"}));
+        create.validate().unwrap();
+        assert_eq!(
+            create.cel_expressions(),
+            vec![("steps.pool.swarm.bootstrap".to_owned(), "input.pool")]
+        );
+        for invalid in [
+            json!({"wait":false,"to":["lead"]}),
+            json!({"wait":false,"prompt":"'hello'"}),
+            json!({"wait":false,"onBusy":"queue"}),
+            json!({"wait":false,"closeOnComplete":false}),
+            json!({"wait":false,"outputSchema":{}}),
+            json!({"wait":true,"bootstrap":"input.pool"}),
+            json!({"onParentClose":"cancel"}),
+            json!({"members":[{"agent":"lead","operation":"chat"}]}),
+        ] {
+            assert!(parse(invalid.clone()).validate().is_err(), "{invalid}");
+        }
     }
 
     #[test]

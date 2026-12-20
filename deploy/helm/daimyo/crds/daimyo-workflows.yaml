@@ -1235,6 +1235,13 @@ spec:
                                 items:
                                   type: string
                                 type: array
+                              bootstrap:
+                                description: |-
+                                  CEL object for wait: false. Accepts the native SwarmBootstrap fields
+                                  (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+                                  optional metadata and additional literal members.
+                                nullable: true
+                                type: string
                               budgetUsd:
                                 description: Optional hard total spend cap in USD across all turns in the swarm.
                                 format: double
@@ -1395,6 +1402,13 @@ spec:
                                 - drop
                                 nullable: true
                                 type: string
+                              onParentClose:
+                                description: Cleanup of outstanding work.
+                                enum:
+                                - abandon
+                                - cancel
+                                nullable: true
+                                type: string
                               outputSchema:
                                 description: |-
                                   Optional JSON Schema enforcing messages posted `to: ["owner"]`.
@@ -1410,7 +1424,7 @@ spec:
                                   serialized to text).
                                 type: string
                               to:
-                                description: Kickoff message recipients (member alias(es) to wake).
+                                description: Kickoff recipients. Omit both to and prompt for creation alone.
                                 items:
                                   type: string
                                 type: array
@@ -1419,9 +1433,12 @@ spec:
                                 nullable: true
                                 pattern: ^[0-9]+(s|m|h|d)$
                                 type: string
-                            required:
-                            - prompt
-                            - to
+                              wait:
+                                description: |-
+                                  Wait for quiescence (default). False creates a workflow-owned swarm
+                                  atomically and immediately returns its swarmId.
+                                nullable: true
+                                type: boolean
                             type: object
                           then:
                             description: Steps run when `condition` is true.
@@ -1904,6 +1921,13 @@ spec:
                                     items:
                                       type: string
                                     type: array
+                                  bootstrap:
+                                    description: |-
+                                      CEL object for wait: false. Accepts the native SwarmBootstrap fields
+                                      (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+                                      optional metadata and additional literal members.
+                                    nullable: true
+                                    type: string
                                   budgetUsd:
                                     description: Optional hard total spend cap in USD across all turns in the swarm.
                                     format: double
@@ -2064,6 +2088,13 @@ spec:
                                     - drop
                                     nullable: true
                                     type: string
+                                  onParentClose:
+                                    description: Cleanup of outstanding work.
+                                    enum:
+                                    - abandon
+                                    - cancel
+                                    nullable: true
+                                    type: string
                                   outputSchema:
                                     description: |-
                                       Optional JSON Schema enforcing messages posted `to: ["owner"]`.
@@ -2079,7 +2110,7 @@ spec:
                                       serialized to text).
                                     type: string
                                   to:
-                                    description: Kickoff message recipients (member alias(es) to wake).
+                                    description: Kickoff recipients. Omit both to and prompt for creation alone.
                                     items:
                                       type: string
                                     type: array
@@ -2088,9 +2119,12 @@ spec:
                                     nullable: true
                                     pattern: ^[0-9]+(s|m|h|d)$
                                     type: string
-                                required:
-                                - prompt
-                                - to
+                                  wait:
+                                    description: |-
+                                      Wait for quiescence (default). False creates a workflow-owned swarm
+                                      atomically and immediately returns its swarmId.
+                                    nullable: true
+                                    type: boolean
                                 type: object
                               then:
                                 description: Steps run when `condition` is true.
@@ -2584,6 +2618,13 @@ spec:
                                     items:
                                       type: string
                                     type: array
+                                  bootstrap:
+                                    description: |-
+                                      CEL object for wait: false. Accepts the native SwarmBootstrap fields
+                                      (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+                                      optional metadata and additional literal members.
+                                    nullable: true
+                                    type: string
                                   budgetUsd:
                                     description: Optional hard total spend cap in USD across all turns in the swarm.
                                     format: double
@@ -2744,6 +2785,13 @@ spec:
                                     - drop
                                     nullable: true
                                     type: string
+                                  onParentClose:
+                                    description: Cleanup of outstanding work.
+                                    enum:
+                                    - abandon
+                                    - cancel
+                                    nullable: true
+                                    type: string
                                   outputSchema:
                                     description: |-
                                       Optional JSON Schema enforcing messages posted `to: ["owner"]`.
@@ -2759,7 +2807,7 @@ spec:
                                       serialized to text).
                                     type: string
                                   to:
-                                    description: Kickoff message recipients (member alias(es) to wake).
+                                    description: Kickoff recipients. Omit both to and prompt for creation alone.
                                     items:
                                       type: string
                                     type: array
@@ -2768,9 +2816,12 @@ spec:
                                     nullable: true
                                     pattern: ^[0-9]+(s|m|h|d)$
                                     type: string
-                                required:
-                                - prompt
-                                - to
+                                  wait:
+                                    description: |-
+                                      Wait for quiescence (default). False creates a workflow-owned swarm
+                                      atomically and immediately returns its swarmId.
+                                    nullable: true
+                                    type: boolean
                                 type: object
                               then:
                                 description: Steps run when `condition` is true.
@@ -3245,6 +3296,13 @@ spec:
                               items:
                                 type: string
                               type: array
+                            bootstrap:
+                              description: |-
+                                CEL object for wait: false. Accepts the native SwarmBootstrap fields
+                                (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+                                optional metadata and additional literal members.
+                              nullable: true
+                              type: string
                             budgetUsd:
                               description: Optional hard total spend cap in USD across all turns in the swarm.
                               format: double
@@ -3405,6 +3463,13 @@ spec:
                               - drop
                               nullable: true
                               type: string
+                            onParentClose:
+                              description: Cleanup of outstanding work.
+                              enum:
+                              - abandon
+                              - cancel
+                              nullable: true
+                              type: string
                             outputSchema:
                               description: |-
                                 Optional JSON Schema enforcing messages posted `to: ["owner"]`.
@@ -3420,7 +3485,7 @@ spec:
                                 serialized to text).
                               type: string
                             to:
-                              description: Kickoff message recipients (member alias(es) to wake).
+                              description: Kickoff recipients. Omit both to and prompt for creation alone.
                               items:
                                 type: string
                               type: array
@@ -3429,9 +3494,12 @@ spec:
                               nullable: true
                               pattern: ^[0-9]+(s|m|h|d)$
                               type: string
-                          required:
-                          - prompt
-                          - to
+                            wait:
+                              description: |-
+                                Wait for quiescence (default). False creates a workflow-owned swarm
+                                atomically and immediately returns its swarmId.
+                              nullable: true
+                              type: boolean
                           type: object
                         then:
                           description: Steps run when `condition` is true.
@@ -3906,6 +3974,13 @@ spec:
                                       items:
                                         type: string
                                       type: array
+                                    bootstrap:
+                                      description: |-
+                                        CEL object for wait: false. Accepts the native SwarmBootstrap fields
+                                        (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+                                        optional metadata and additional literal members.
+                                      nullable: true
+                                      type: string
                                     budgetUsd:
                                       description: Optional hard total spend cap in USD across all turns in the swarm.
                                       format: double
@@ -4066,6 +4141,13 @@ spec:
                                       - drop
                                       nullable: true
                                       type: string
+                                    onParentClose:
+                                      description: Cleanup of outstanding work.
+                                      enum:
+                                      - abandon
+                                      - cancel
+                                      nullable: true
+                                      type: string
                                     outputSchema:
                                       description: |-
                                         Optional JSON Schema enforcing messages posted `to: ["owner"]`.
@@ -4081,7 +4163,7 @@ spec:
                                         serialized to text).
                                       type: string
                                     to:
-                                      description: Kickoff message recipients (member alias(es) to wake).
+                                      description: Kickoff recipients. Omit both to and prompt for creation alone.
                                       items:
                                         type: string
                                       type: array
@@ -4090,9 +4172,12 @@ spec:
                                       nullable: true
                                       pattern: ^[0-9]+(s|m|h|d)$
                                       type: string
-                                  required:
-                                  - prompt
-                                  - to
+                                    wait:
+                                      description: |-
+                                        Wait for quiescence (default). False creates a workflow-owned swarm
+                                        atomically and immediately returns its swarmId.
+                                      nullable: true
+                                      type: boolean
                                   type: object
                                 then:
                                   description: Steps run when `condition` is true.
@@ -4269,6 +4354,13 @@ spec:
                           items:
                             type: string
                           type: array
+                        bootstrap:
+                          description: |-
+                            CEL object for wait: false. Accepts the native SwarmBootstrap fields
+                            (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+                            optional metadata and additional literal members.
+                          nullable: true
+                          type: string
                         budgetUsd:
                           description: Optional hard total spend cap in USD across all turns in the swarm.
                           format: double
@@ -4429,6 +4521,13 @@ spec:
                           - drop
                           nullable: true
                           type: string
+                        onParentClose:
+                          description: Cleanup of outstanding work.
+                          enum:
+                          - abandon
+                          - cancel
+                          nullable: true
+                          type: string
                         outputSchema:
                           description: |-
                             Optional JSON Schema enforcing messages posted `to: ["owner"]`.
@@ -4444,7 +4543,7 @@ spec:
                             serialized to text).
                           type: string
                         to:
-                          description: Kickoff message recipients (member alias(es) to wake).
+                          description: Kickoff recipients. Omit both to and prompt for creation alone.
                           items:
                             type: string
                           type: array
@@ -4453,9 +4552,12 @@ spec:
                           nullable: true
                           pattern: ^[0-9]+(s|m|h|d)$
                           type: string
-                      required:
-                      - prompt
-                      - to
+                        wait:
+                          description: |-
+                            Wait for quiescence (default). False creates a workflow-owned swarm
+                            atomically and immediately returns its swarmId.
+                          nullable: true
+                          type: boolean
                       type: object
                     then:
                       description: Steps run when `condition` is true.
@@ -4795,6 +4897,13 @@ spec:
                                 items:
                                   type: string
                                 type: array
+                              bootstrap:
+                                description: |-
+                                  CEL object for wait: false. Accepts the native SwarmBootstrap fields
+                                  (roles, governance, sandbox, workflowMembers, machine, stores, etc.),
+                                  optional metadata and additional literal members.
+                                nullable: true
+                                type: string
                               budgetUsd:
                                 description: Optional hard total spend cap in USD across all turns in the swarm.
                                 format: double
@@ -4955,6 +5064,13 @@ spec:
                                 - drop
                                 nullable: true
                                 type: string
+                              onParentClose:
+                                description: Cleanup of outstanding work.
+                                enum:
+                                - abandon
+                                - cancel
+                                nullable: true
+                                type: string
                               outputSchema:
                                 description: |-
                                   Optional JSON Schema enforcing messages posted `to: ["owner"]`.
@@ -4970,7 +5086,7 @@ spec:
                                   serialized to text).
                                 type: string
                               to:
-                                description: Kickoff message recipients (member alias(es) to wake).
+                                description: Kickoff recipients. Omit both to and prompt for creation alone.
                                 items:
                                   type: string
                                 type: array
@@ -4979,9 +5095,12 @@ spec:
                                 nullable: true
                                 pattern: ^[0-9]+(s|m|h|d)$
                                 type: string
-                            required:
-                            - prompt
-                            - to
+                              wait:
+                                description: |-
+                                  Wait for quiescence (default). False creates a workflow-owned swarm
+                                  atomically and immediately returns its swarmId.
+                                nullable: true
+                                type: boolean
                             type: object
                           then:
                             description: Steps run when `condition` is true.

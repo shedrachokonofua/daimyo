@@ -472,6 +472,16 @@ pub async fn openapi(State(_state): State<Arc<ApiState>>) -> Response {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn workflow_openapi_describes_owned_steps() {
+        let api = serde_json::to_value(super::document()).unwrap();
+        let step = &api["components"]["schemas"]["WorkflowSpecDoc"]["properties"]["steps"]["items"]
+            ["properties"];
+        for field in ["wait", "onParentClose", "bootstrap"] {
+            assert!(step["swarm"]["properties"][field].is_object(), "{field}");
+        }
+    }
+
+    #[test]
     fn swarm_machine_openapi_exposes_board_activity_receipts_and_call_fencing() {
         let api = serde_json::to_value(super::document()).unwrap();
         let flat = &api["components"]["schemas"]["SwarmFlatViewDoc"]["properties"];

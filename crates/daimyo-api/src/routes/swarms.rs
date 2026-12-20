@@ -1571,7 +1571,7 @@ fn machine_schema() -> utoipa::openapi::schema::Schema {
     inline_schema::<daimyo_types::machine::MachineDef>()
 }
 
-fn inline_schema<T: schemars::JsonSchema>() -> utoipa::openapi::schema::Schema {
+pub(super) fn inline_schema<T: schemars::JsonSchema>() -> utoipa::openapi::schema::Schema {
     let schema = schemars::generate::SchemaSettings::draft2020_12()
         .with(|s| s.inline_subschemas = true)
         // Utoipa drops JSON Schema const. Preserve the discriminants of

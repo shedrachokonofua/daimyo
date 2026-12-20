@@ -1453,48 +1453,28 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
         }
     }
 
+    async fn create_owned_swarm(
+        &self,
+        conn: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        principal: &daimyo_types::principal::Principal,
+        owner: &str,
+        policy: daimyo_types::crd::ClosePolicy,
+        req: daimyo_workflow::StartSwarmStepRequest,
+        bootstrap: serde_json::Value,
+    ) -> Result<daimyo_types::ids::SwarmId, daimyo_types::problem::Problem> {
+        daimyo_engine::Swarms::new(self.deps.clone())
+            .create_owned_in(conn, principal, owner, policy, req, bootstrap)
+            .await
+    }
+
     async fn start_swarm_step(
         &self,
         principal: &daimyo_types::principal::Principal,
         req: daimyo_workflow::StartSwarmStepRequest,
     ) -> Result<daimyo_workflow::SwarmStepStartOutcome, daimyo_types::problem::Problem> {
         let swarms = daimyo_engine::Swarms::new(self.deps.clone());
-        let members = req
-            .members
-            .into_iter()
-            .map(|m| daimyo_engine::swarm::CreateSwarmMember {
-                agent: m.agent,
-                operation: m.operation,
-                endpoint: m.endpoint,
-                alias: m.alias,
-                idle_ttl: m.idle_ttl,
-                turn_budget_usd: m.turn_budget_usd,
-                warm: m.warm,
-                reply_to: m.reply_to,
-                memory: Vec::new(),
-                declared_memory: m.memory,
-                idempotency_key: None,
-            })
-            .collect();
         let is_ephemeral = req.key.is_none();
-        let create_req = daimyo_engine::swarm::CreateSwarm {
-            org: req.org,
-            project: req.project,
-            ttl: req.ttl,
-            budget_usd: req.budget_usd,
-            accounting: None,
-            member_turn_budget_usd: req.member_turn_budget_usd,
-            max_hops: req.max_hops,
-            max_members: req.max_members,
-            max_concurrent_sessions: req.max_concurrent_sessions,
-            approvers: req.approvers,
-            metadata: req.metadata,
-            members,
-            idempotency_key: format!("{}/create", req.idempotency_key),
-            key: req.key,
-            on_closed: req.on_closed,
-            ..Default::default()
-        };
+        let create_req = daimyo_engine::swarm::CreateSwarm::from(&req);
         let swarm = match swarms
             .create_with_missing_policy(principal, &create_req, req.on_missing)
             .await
