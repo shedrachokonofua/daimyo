@@ -56,6 +56,28 @@ Ownership follows workflow continuation. The final run ending closes
 `cancel` swarms (the default), including on success. Choose `abandon`
 to let a swarm outlive the chain under its own budget and expiry.
 
+## Choose a lease resource
+
+A plain key such as `deploy/staging` is literal. Prefix the declaration with
+`=` to evaluate CEL in the current step scope. Use `resource: "=input.resource"`
+when the caller can choose any key in the project. To limit contention to
+one namespace, build the key from a fixed prefix and a validated input.
+
+```yaml
+- id: protect
+  acquireLease:
+    resource: '="intent/" + string(input.intentId)'
+    releaseOn: chain
+```
+
+For an integer `intentId` of 42 the step records `intent/42` in its input
+and output. The resolved string is never evaluated again as CEL. Literal
+and resolved keys must be 1–256 UTF-8 bytes with no leading or trailing
+whitespace, control characters, or empty, `.` or `..` path segments.
+Evaluation errors, non-strings and invalid keys fail the step before a
+lease is granted. A continuation transfers the resolved key unchanged.
+A successor that repeats the acquisition must resolve to that same key.
+
 ## Keep a fence across continuation
 
 ```yaml

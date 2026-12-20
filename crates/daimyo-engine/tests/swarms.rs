@@ -8420,7 +8420,7 @@ async fn owned_step_chain_transfers_swarm_board_and_fence_until_real_end() {
     let deps = owned_deps(&h);
     let steps = json!([{"id":"flow","machine":{"initial":"input.start","maxTransitions":4,"states":{
         "open":{"enter":[
-            {"id":"protect","acquireLease":{"resource":"repo","releaseOn":"chain"}},
+            {"id":"protect","acquireLease":{"resource":"='intent/' + string(input.intentId)","releaseOn":"chain"}},
             {"id":"local","acquireLease":{"resource":"scratch"}},
             {"id":"pool","swarm":{"wait":false,"members":[{"agent":"recon","operation":"say"}],"to":["recon"],"prompt":"'inspect'"}},
             {"id":"job","board":{"swarm":"steps.pool.output.swarmId","request":{"title":"Inspect","onRunClose":"cancel"}}}
@@ -8428,20 +8428,26 @@ async fn owned_step_chain_transfers_swarm_board_and_fence_until_real_end() {
         "transfer":{"continue":{"input":"{'start':'finish','pool':state.input}"}},
         "finish":{"return":"input.pool"}
     }}}]);
-    let run = start_owned_graph(&h, steps, json!({"start":"open"})).await;
+    let run = start_owned_graph(&h, steps, json!({"start":"open","intentId":42})).await;
     let mut db = h.deps.store.engine_conn().await.unwrap();
     for _ in 0..3 {
         daimyo_workflow::advance_one(&deps, &run).await.unwrap();
     }
-    let lease = "SELECT id, fencing_token, holder_instance FROM leases WHERE holder_run_id=$1 AND status='held' AND resource='repo'";
+    let lease = "SELECT id, fencing_token, holder_instance FROM leases WHERE holder_run_id=$1 AND status='held' AND resource='intent/42'";
     let (grant, token, _) = sqlx::query_as::<_, (String, i64, String)>(lease)
         .bind(&run)
         .fetch_one(&mut *db)
         .await
         .unwrap();
+    let recorded: Value = sqlx::query_scalar("SELECT input FROM workflow_steps WHERE workflow_run_id=$1 AND step_type='acquireLease' AND input->>'releaseOn'='chain'")
+        .bind(&run).fetch_one(&mut *db).await.unwrap();
+    assert_eq!(
+        recorded,
+        json!({"resource":"intent/42","releaseOn":"chain"})
+    );
     let waiter = board_swarm(&h, false).await;
     let spec=serde_json::from_value(json!({"machine":{"initial":"wait","states":{
-        "wait":{"enter":[{"acquireLease":{"name":"lock","scope":"project","resource":"repo/main","releaseOn":"run"}}],
+        "wait":{"enter":[{"acquireLease":{"name":"lock","scope":"project","resource":"intent/42/main","releaseOn":"run"}}],
             "on":[{"event":{"kind":"lease","name":"granted"},"to":"ready","assign":{"token":"event.payload.token"}}]},
         "ready":{"on":[]}
     }}})).unwrap();
@@ -8486,7 +8492,7 @@ async fn owned_step_chain_transfers_swarm_board_and_fence_until_real_end() {
     let rival = workflow_run(&h, "running").await;
     let mut tx = h.deps.store.engine_tx().await.unwrap();
     assert!(
-        leases::acquire_for_run(&mut tx, &rival, "other", "repo/main")
+        leases::acquire_for_run(&mut tx, &rival, "other", "intent/42/main")
             .await
             .unwrap()
             .is_none()
@@ -8501,7 +8507,7 @@ async fn owned_step_chain_transfers_swarm_board_and_fence_until_real_end() {
     assert_eq!(
         count(
             &h,
-            "SELECT count(*) FROM leases WHERE status='waiting' AND resource='repo/main'"
+            "SELECT count(*) FROM leases WHERE status='waiting' AND resource='intent/42/main'"
         )
         .await,
         1

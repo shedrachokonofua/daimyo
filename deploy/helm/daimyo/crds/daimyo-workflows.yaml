@@ -683,7 +683,7 @@ spec:
                   properties:
                     acquireLease:
                       description: |-
-                        Acquire a literal resource in the pinned workflow's own project.
+                        Acquire an exclusive resource in the pinned workflow's own project.
                         The step path is its local name. Busy resources use the step retry policy.
                       properties:
                         releaseOn:
@@ -694,7 +694,10 @@ spec:
                           nullable: true
                           type: string
                         resource:
-                          description: Exclusive resource key, with slash-separated segments.
+                          description: |-
+                            Literal project key or =CEL expression returning a string. The resolved
+                            key must be trimmed, 1–256 bytes, without control characters or empty,
+                            dot or double-dot slash-separated segments.
                           type: string
                       required:
                       - resource
@@ -911,7 +914,7 @@ spec:
                         properties:
                           acquireLease:
                             description: |-
-                              Acquire a literal resource in the pinned workflow's own project.
+                              Acquire an exclusive resource in the pinned workflow's own project.
                               The step path is its local name. Busy resources use the step retry policy.
                             properties:
                               releaseOn:
@@ -922,7 +925,10 @@ spec:
                                 nullable: true
                                 type: string
                               resource:
-                                description: Exclusive resource key, with slash-separated segments.
+                                description: |-
+                                  Literal project key or =CEL expression returning a string. The resolved
+                                  key must be trimmed, 1–256 bytes, without control characters or empty,
+                                  dot or double-dot slash-separated segments.
                                 type: string
                             required:
                             - resource
@@ -1604,7 +1610,7 @@ spec:
                             properties:
                               acquireLease:
                                 description: |-
-                                  Acquire a literal resource in the pinned workflow's own project.
+                                  Acquire an exclusive resource in the pinned workflow's own project.
                                   The step path is its local name. Busy resources use the step retry policy.
                                 properties:
                                   releaseOn:
@@ -1615,7 +1621,10 @@ spec:
                                     nullable: true
                                     type: string
                                   resource:
-                                    description: Exclusive resource key, with slash-separated segments.
+                                    description: |-
+                                      Literal project key or =CEL expression returning a string. The resolved
+                                      key must be trimmed, 1–256 bytes, without control characters or empty,
+                                      dot or double-dot slash-separated segments.
                                     type: string
                                 required:
                                 - resource
@@ -2308,7 +2317,7 @@ spec:
                             properties:
                               acquireLease:
                                 description: |-
-                                  Acquire a literal resource in the pinned workflow's own project.
+                                  Acquire an exclusive resource in the pinned workflow's own project.
                                   The step path is its local name. Busy resources use the step retry policy.
                                 properties:
                                   releaseOn:
@@ -2319,7 +2328,10 @@ spec:
                                     nullable: true
                                     type: string
                                   resource:
-                                    description: Exclusive resource key, with slash-separated segments.
+                                    description: |-
+                                      Literal project key or =CEL expression returning a string. The resolved
+                                      key must be trimmed, 1–256 bytes, without control characters or empty,
+                                      dot or double-dot slash-separated segments.
                                     type: string
                                 required:
                                 - resource
@@ -2993,7 +3005,7 @@ spec:
                       properties:
                         acquireLease:
                           description: |-
-                            Acquire a literal resource in the pinned workflow's own project.
+                            Acquire an exclusive resource in the pinned workflow's own project.
                             The step path is its local name. Busy resources use the step retry policy.
                           properties:
                             releaseOn:
@@ -3004,7 +3016,10 @@ spec:
                               nullable: true
                               type: string
                             resource:
-                              description: Exclusive resource key, with slash-separated segments.
+                              description: |-
+                                Literal project key or =CEL expression returning a string. The resolved
+                                key must be trimmed, 1–256 bytes, without control characters or empty,
+                                dot or double-dot slash-separated segments.
                               type: string
                           required:
                           - resource
@@ -3678,7 +3693,7 @@ spec:
                               properties:
                                 acquireLease:
                                   description: |-
-                                    Acquire a literal resource in the pinned workflow's own project.
+                                    Acquire an exclusive resource in the pinned workflow's own project.
                                     The step path is its local name. Busy resources use the step retry policy.
                                   properties:
                                     releaseOn:
@@ -3689,7 +3704,10 @@ spec:
                                       nullable: true
                                       type: string
                                     resource:
-                                      description: Exclusive resource key, with slash-separated segments.
+                                      description: |-
+                                        Literal project key or =CEL expression returning a string. The resolved
+                                        key must be trimmed, 1–256 bytes, without control characters or empty,
+                                        dot or double-dot slash-separated segments.
                                       type: string
                                   required:
                                   - resource
@@ -4608,7 +4626,7 @@ spec:
                         properties:
                           acquireLease:
                             description: |-
-                              Acquire a literal resource in the pinned workflow's own project.
+                              Acquire an exclusive resource in the pinned workflow's own project.
                               The step path is its local name. Busy resources use the step retry policy.
                             properties:
                               releaseOn:
@@ -4619,7 +4637,10 @@ spec:
                                 nullable: true
                                 type: string
                               resource:
-                                description: Exclusive resource key, with slash-separated segments.
+                                description: |-
+                                  Literal project key or =CEL expression returning a string. The resolved
+                                  key must be trimmed, 1–256 bytes, without control characters or empty,
+                                  dot or double-dot slash-separated segments.
                                 type: string
                             required:
                             - resource

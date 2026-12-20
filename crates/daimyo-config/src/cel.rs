@@ -519,6 +519,35 @@ spec:
     }
 
     #[test]
+    fn workflow_lease_compiles_only_prefixed_resources() {
+        let lease = |resource: &str| {
+            serde_json::from_value::<WorkflowSpec>(json!({
+                "project":"siege","input":{"schema":{"type":"object"}},
+                "steps":[{"id":"take","acquireLease":{"resource":resource}}]
+            }))
+            .unwrap()
+        };
+        let literal = lease("deploy/staging");
+        assert!(literal.cel_expressions().is_empty());
+        assert!(validate_workflow(&literal).is_empty());
+        let dynamic = lease("=input.resource");
+        assert_eq!(
+            dynamic.cel_expressions(),
+            vec![(
+                "steps.take.acquireLease.resource".to_owned(),
+                "input.resource"
+            )]
+        );
+        assert!(validate_workflow(&dynamic).is_empty());
+        assert!(
+            validate_workflow(&lease("=input."))
+                .iter()
+                .any(|c| c.reason == CEL_INVALID_REASON
+                    && c.message.contains("steps.take.acquireLease.resource"))
+        );
+    }
+
+    #[test]
     fn invalid_workflow_cel_is_cel_invalid() {
         let spec: WorkflowSpec = serde_json::from_value(json!({
             "project": "siege",

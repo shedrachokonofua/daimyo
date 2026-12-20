@@ -4794,7 +4794,7 @@ impl WorkflowLeaseRelease {
     }
 }
 
-/// Acquire a literal resource in the pinned workflow's own project.
+/// Acquire an exclusive resource in the pinned workflow's own project.
 /// The step path is its local name. Busy resources use the step retry policy.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -4802,8 +4802,34 @@ pub struct WorkflowLeaseStep {
     /// Release at run end (default) or transfer through continuation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_on: Option<WorkflowLeaseRelease>,
-    /// Exclusive resource key, with slash-separated segments.
+    /// Literal project key or =CEL expression returning a string. The resolved
+    /// key must be trimmed, 1–256 bytes, without control characters or empty,
+    /// dot or double-dot slash-separated segments.
     pub resource: String,
+}
+
+impl WorkflowLeaseStep {
+    /// Only the declaration can introduce an expression. Its result is data.
+    pub fn resource_expr(&self) -> Option<&str> {
+        self.resource.strip_prefix('=')
+    }
+
+    /// Check both declared literal keys and evaluated keys before acquisition.
+    pub fn validate_resource(resource: &str) -> Result<(), &'static str> {
+        if resource.is_empty()
+            || resource.len() > 256
+            || resource.trim() != resource
+            || resource.chars().any(char::is_control)
+            || resource
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(
+                "must be a trimmed project key of 1–256 bytes without control characters or empty, . or .. segments",
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The body of a step: exactly one variant (§11.1).
@@ -4882,7 +4908,12 @@ impl StepKind {
                     out.push((format!("{path}.agent.session.key"), session.key.as_str()));
                 }
             }
-            Self::Approval(_) | Self::AcquireLease(_) => {}
+            Self::Approval(_) => {}
+            Self::AcquireLease(step) => {
+                if let Some(expr) = step.resource_expr() {
+                    out.push((format!("{path}.acquireLease.resource"), expr));
+                }
+            }
             Self::WaitEvent(step) => {
                 if let Some(filter) = &step.filter {
                     out.push((format!("{path}.waitEvent.filter"), filter.as_str()));
@@ -5088,19 +5119,14 @@ fn validate_kind(
     grants: &BTreeMap<&str, &GrantSpec>,
 ) -> Result<(), String> {
     match kind {
-        StepKind::AcquireLease(step) => {
-            let r = &step.resource;
-            if r.starts_with('=')
-                || r.trim() != r
-                || r.chars().any(char::is_control)
-                || r.split('/').any(|part| matches!(part, "" | "." | ".."))
-            {
-                return Err(format!(
-                    "{path}.acquireLease.resource must be a literal project resource"
-                ));
-            }
-            Ok(())
-        }
+        StepKind::AcquireLease(step) => match step.resource_expr() {
+            Some(expr) if expr.trim().is_empty() => Err(format!(
+                "{path}.acquireLease.resource requires an expression after ="
+            )),
+            Some(_) => Ok(()), // Compiled with the other workflow CEL expressions.
+            None => WorkflowLeaseStep::validate_resource(&step.resource)
+                .map_err(|e| format!("{path}.acquireLease.resource {e}")),
+        },
         StepKind::Map(step) => {
             if step.max_concurrency == 0 {
                 return Err(format!("{path}.map.maxConcurrency must be at least 1"));
@@ -5975,7 +6001,7 @@ spec:
     }
 
     #[test]
-    fn workflow_lease_accepts_only_declared_project_resources() {
+    fn workflow_lease_accepts_literal_and_cel_resources_only_in_its_project() {
         let spec = |resource: &str| {
             serde_json::from_value::<WorkflowSpec>(json!({
                 "project":"tests","input":{"schema":{"type":"object"}},
@@ -5984,7 +6010,16 @@ spec:
             .unwrap()
         };
         spec("repo/main").validate().unwrap();
-        for invalid in ["", "=input.resource", "repo/../main", "/main", "repo//main"] {
+        spec("=input.resource").validate().unwrap();
+        spec(&"x".repeat(256)).validate().unwrap();
+        for invalid in [
+            "",
+            "=  ",
+            "repo/../main",
+            "/main",
+            "repo//main",
+            &"x".repeat(257),
+        ] {
             assert!(spec(invalid).validate().is_err());
         }
         assert!(

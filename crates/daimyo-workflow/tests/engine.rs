@@ -5998,6 +5998,57 @@ async fn role_assignee_request_queues_for_pool_and_retries_unassigned() {
 }
 
 #[tokio::test]
+async fn workflow_lease_resource_requires_a_safe_string_before_acquisition() {
+    let w = World::new(&[]).await;
+    w.mirror(
+        "dynamic",
+        spec(json!([
+            {"id":"take","acquireLease":{"resource":"=input.resource"}},
+            {"id":"pause","timer":{"duration":"1h"}}
+        ])),
+    )
+    .await;
+    let mut db = w.store.engine_conn().await.unwrap();
+    for bad in [
+        json!(null),
+        json!(42),
+        json!(["repo"]),
+        json!(""),
+        json!(" repo"),
+        json!("repo "),
+        json!("a\nb"),
+        json!("/repo"),
+        json!("repo/"),
+        json!("a//b"),
+        json!("a/./b"),
+        json!("a/../b"),
+        json!("é".repeat(129)),
+    ] {
+        let id = w.start("dynamic", json!({"resource":bad})).await;
+        assert_eq!(w.drain(&id, 3).await, WorkflowRunState::Failed, "{bad:?}");
+        let row = step_row(&w.store, &id, "steps.take").await;
+        assert_eq!(row.state, WorkflowStepState::Failed);
+        assert!(row.error.unwrap().contains("acquireLease.resource"));
+    }
+    // Even a transient grant would have enqueued a release at termination.
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM workflow_lease_releases")
+            .fetch_one(&mut *db)
+            .await
+            .unwrap(),
+        0
+    );
+    for key in ["é".repeat(128), "=input.other".to_owned()] {
+        let id = w.start("dynamic", json!({"resource":key})).await;
+        assert_eq!(w.drain(&id, 3).await, WorkflowRunState::Running);
+        let row = step_row(&w.store, &id, "steps.take").await;
+        assert_eq!(row.input, Some(json!({"resource":key})));
+        assert_eq!(row.output.unwrap()["resource"], key);
+        w.admission().cancel(&user(), &id).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn workflow_leases_are_authorized_exclusive_fenced_and_released_at_run_end() {
     let w = World::new(&[]).await;
     let take = json!({"id":"take","acquireLease":{"resource":"deploy/prod"}});

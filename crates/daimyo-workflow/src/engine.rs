@@ -2537,11 +2537,24 @@ async fn start_step(
                 .authorize_workflow_lease(&principal, &project, &run.workflow)
                 .await
                 .map_err(admission_error)?;
+            let mut resolved = ask.clone();
+            if let Some(expr) = ask.resource_expr() {
+                let role = format!("{path}.acquireLease.resource");
+                let value = graph::eval_input(expr, &scope, &role).map_err(StartError::Step)?;
+                let Value::String(resource) = value else {
+                    return Err(StartError::Step(format!(
+                        "{role} must evaluate to a string"
+                    )));
+                };
+                resolved.resource = resource;
+            }
+            daimyo_types::crd::WorkflowLeaseStep::validate_resource(&resolved.resource)
+                .map_err(|e| StartError::Step(format!("{path}.acquireLease.resource {e}")))?;
             let lease = daimyo_store::leases::acquire_for_workflow(
                 conn,
                 &run.id,
                 path,
-                &ask.resource,
+                &resolved.resource,
                 ask.release_on.unwrap_or_default(),
             )
             .await
@@ -2554,7 +2567,7 @@ async fn start_step(
                 &step.id,
                 "acquireLease",
                 attempt,
-                Some(json!(ask)),
+                Some(json!(resolved)),
                 None,
                 None,
                 None,

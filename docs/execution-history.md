@@ -121,8 +121,9 @@ A standalone workflow can take an exclusive lease for its remaining run.
 ```
 
 The step rechecks `workflow::start` for the pinned workflow and uses its
-own project. Resource keys are literal, so a caller cannot select a different
-lock through run input. A conflicting holder or earlier waiter makes the
+own project. Resource keys are literal unless the workflow declares
+[an expression beginning with `=`](workflow-resources.md#choose-a-lease-resource).
+The step records the resolved key. A conflicting holder or earlier waiter makes the
 step fail. Use the ordinary step retry policy to wait. Subsequent steps
 can pass the output's `fencingToken` to a service that rejects stale writes.
 Machines and workflows share the same resource hierarchy and token sequence.
