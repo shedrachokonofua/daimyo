@@ -1120,6 +1120,655 @@ spec:
                       durable inbox. `None` keeps the plain message-per-turn session.
                     nullable: true
                     properties:
+                      actionGroups:
+                        additionalProperties:
+                          description: A statically named sequence of ordinary actions.
+                          properties:
+                            actions:
+                              description: Inlined at the call site, with a private local scope.
+                              items:
+                                description: |-
+                                  An effect a transition asks the host to perform. CEL strings are
+                                  evaluated by the kernel; the host receives resolved JSON.
+                                oneOf:
+                                - required:
+                                  - use
+                                - required:
+                                  - runTurn
+                                - required:
+                                  - steer
+                                - required:
+                                  - interrupt
+                                - required:
+                                  - signal
+                                - required:
+                                  - alarm
+                                - required:
+                                  - cancelAlarm
+                                - required:
+                                  - settleBoard
+                                - required:
+                                  - cancelBoard
+                                - required:
+                                  - requestBoard
+                                - required:
+                                  - requestBoardMany
+                                - required:
+                                  - acquireLease
+                                - required:
+                                  - releaseLease
+                                - required:
+                                  - recruit
+                                - required:
+                                  - retire
+                                - required:
+                                  - storeWrite
+                                - required:
+                                  - emit
+                                - required:
+                                  - call
+                                - required:
+                                  - requestApproval
+                                properties:
+                                  acquireLease:
+                                    description: Acquire a lease (#16).
+                                    properties:
+                                      capacity:
+                                        description: Capacity for `capacity` mode.
+                                        format: uint32
+                                        minimum: 0.0
+                                        nullable: true
+                                        type: integer
+                                      grants:
+                                        description: |-
+                                          Grants bound to this lease (capability-bound, D7): a turn the machine
+                                          runs holds them only while this lease is held.
+                                        items:
+                                          type: string
+                                        nullable: true
+                                        type: array
+                                      mode:
+                                        description: '`exclusive`, `shared` or `capacity`.'
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Local name the grant is known by in `leases`.
+                                        type: string
+                                      releaseOn:
+                                        description: Release on `turn`, `state` (default) or `run`.
+                                        nullable: true
+                                        type: string
+                                      resource:
+                                        description: Resource key, e.g. `env:prod` (CEL when it starts with `=`).
+                                        type: string
+                                      scope:
+                                        description: '`org`, `project` or `swarm`.'
+                                        nullable: true
+                                        type: string
+                                      ttl:
+                                        description: Lease TTL; heartbeated while held.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                    required:
+                                    - name
+                                    - resource
+                                    type: object
+                                  alarm:
+                                    description: Schedule a named durable alarm.
+                                    properties:
+                                      after:
+                                        description: Fire after this long.
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      at:
+                                        description: CEL for an RFC 3339 instant.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Alarm name; re-scheduling a name replaces it.
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  call:
+                                    description: |-
+                                      One deterministic HTTP or MCP call through a grant the state keeps;
+                                      its outcome comes back as a `callEnded` event (INV-CALL-1).
+                                    properties:
+                                      arguments:
+                                        description: CEL for the MCP arguments object.
+                                        nullable: true
+                                        type: string
+                                      body:
+                                        description: CEL for the HTTP body.
+                                        nullable: true
+                                        type: string
+                                      fence:
+                                        description: |-
+                                          Local lease name. Dispatch requires the original live grant. HTTP
+                                          calls carry its authoritative X-Daimyo-Fence-Token.
+                                        nullable: true
+                                        type: string
+                                      grant:
+                                        description: Grant (an `http` or `mcp` grant of the host) the state keeps.
+                                        type: string
+                                      headers:
+                                        additionalProperties:
+                                          type: string
+                                        description: Request headers, values in CEL.
+                                        type: object
+                                      idempotent:
+                                        description: |-
+                                          The target guarantees deduplication of repeated mutations. A retry
+                                          count or an Idempotency-Key header alone is not such a guarantee.
+                                        type: boolean
+                                      method:
+                                        description: HTTP method (default `GET`).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: The `callEnded` event's name; the grant's name when absent.
+                                        nullable: true
+                                        type: string
+                                      path:
+                                        description: |-
+                                          CEL for the path under the grant's base URL, checked against its
+                                          path prefixes.
+                                        nullable: true
+                                        type: string
+                                      retries:
+                                        description: |-
+                                          Attempts after the first on failure (default 2, at most 5), with
+                                          backoff; every attempt carries the same `Idempotency-Key`.
+                                        format: uint32
+                                        minimum: 0.0
+                                        nullable: true
+                                        type: integer
+                                      timeout:
+                                        description: Per-attempt timeout (default 30s, at most 5m).
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      tool:
+                                        description: MCP tool, within the grant's tools and the state's `tools`.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - grant
+                                    type: object
+                                  cancelAlarm:
+                                    description: Cancel a named alarm.
+                                    properties:
+                                      name:
+                                        description: The name (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  cancelBoard:
+                                    description: Cancel one item on the collective machine's own board.
+                                    properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      item:
+                                        description: CEL for a board item id.
+                                        type: string
+                                      mode:
+                                        default: try
+                                        description: Completion policy for work in progress.
+                                        enum:
+                                        - try
+                                        - wait
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      reason:
+                                        description: Optional reason template.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - item
+                                    type: object
+                                  emit:
+                                    description: Publish an event to the instance's event stream.
+                                    properties:
+                                      input:
+                                        description: CEL input.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        type: string
+                                      to:
+                                        description: Target (CEL when it starts with `=`); ignored for `emit`.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  interrupt:
+                                    description: Cancel the running turn and run this input next.
+                                    properties:
+                                      input:
+                                        description: CEL for the input.
+                                        type: string
+                                    required:
+                                    - input
+                                    type: object
+                                  recruit:
+                                    description: Recruit a swarm member (#15).
+                                    properties:
+                                      alias:
+                                        description: Optional alias (CEL when it starts with `=`).
+                                        nullable: true
+                                        type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      role:
+                                        description: Role to recruit into.
+                                        type: string
+                                    required:
+                                    - role
+                                    type: object
+                                  releaseLease:
+                                    description: Release a lease (#16).
+                                    properties:
+                                      name:
+                                        description: The name (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  requestApproval:
+                                    description: |-
+                                      Open a durable approval in the shared approvals table (the one
+                                      Workflows and tool calls use: one inbox, one audit trail, one
+                                      resolve path). Its end comes back once as an `approvalResolved`
+                                      event named by its key (INV-APPROVAL-1).
+                                    properties:
+                                      assignees:
+                                        description: |-
+                                          Who may resolve it: literal `user:<id>` or `group:<id>`, never CEL,
+                                          so no event can choose its own approver. Absent: the swarm's
+                                          `approvers`, else the machine's owner when that is a user; an
+                                          approval with no assignee is decided by org policy.
+                                        items:
+                                          type: string
+                                        type: array
+                                      bind:
+                                        description: Name under `data` that receives the approval id.
+                                        nullable: true
+                                        type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      decisions:
+                                        description: Decisions the resolver chooses from (default `approve`, `deny`).
+                                        items:
+                                          type: string
+                                        type: array
+                                      form:
+                                        description: |-
+                                          JSON Schema the resolution's `values` must satisfy (a literal
+                                          schema, compiled when the machine is validated).
+                                        nullable: true
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      key:
+                                        description: |-
+                                          Correlation key, 1-128 of `A-Z a-z 0-9 _ . : -` (CEL when it starts
+                                          with `=`): the `approvalResolved` event's name.
+                                        type: string
+                                      message:
+                                        description: CEL for the longer message (a string).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      timeout:
+                                        description: Expire unresolved after this long (at most 30 days).
+                                        nullable: true
+                                        pattern: ^[0-9]+(s|m|h|d)$
+                                        type: string
+                                      title:
+                                        description: Title the inbox shows (CEL when it starts with `=`).
+                                        type: string
+                                    required:
+                                    - key
+                                    - title
+                                    type: object
+                                  requestBoard:
+                                    description: Request a board item.
+                                    properties:
+                                      assignee:
+                                        description: Member alias or `role:<name>`.
+                                        nullable: true
+                                        type: string
+                                      bind:
+                                        description: Name under `data` that receives the new item id.
+                                        nullable: true
+                                        type: string
+                                      blockedBy:
+                                        description: |-
+                                          CEL list of item ids the new item waits on (usually ids bound by
+                                          earlier `requestBoard`s). The board checks they exist in the swarm
+                                          and form no cycle; the item opens when they are all `done`.
+                                        nullable: true
+                                        type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      input:
+                                        description: CEL input.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      resultSchema:
+                                        description: |-
+                                          JSON Schema the item's `done` result must satisfy (a literal schema,
+                                          checked when the machine is validated, as on a workflow board
+                                          request).
+                                        nullable: true
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                      title:
+                                        description: Item title.
+                                        type: string
+                                    required:
+                                    - title
+                                    type: object
+                                  requestBoardMany:
+                                    description: |-
+                                      Request a batch of keyed board items, a DAG, in one transaction
+                                      (INV-BOARD-10).
+                                    properties:
+                                      bind:
+                                        description: 'Name under `data` that receives `{key: item id}` for the batch.'
+                                        nullable: true
+                                        type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      group:
+                                        description: |-
+                                          Group of items that name none: `board/group_settled` reaches the
+                                          swarm's machine once the group settles (INV-BOARD-11).
+                                        nullable: true
+                                        type: string
+                                      items:
+                                        description: |-
+                                          CEL for the list of items, e.g.
+                                          `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      resultSchema:
+                                        description: JSON Schema every item's `done` result must satisfy.
+                                        nullable: true
+                                        type: object
+                                        x-kubernetes-preserve-unknown-fields: true
+                                    required:
+                                    - items
+                                    type: object
+                                  retire:
+                                    description: Retire a swarm member (#15).
+                                    properties:
+                                      completion:
+                                        description: Optional receipt for the retirement.
+                                        nullable: true
+                                        properties:
+                                          correlation:
+                                            description: |-
+                                              CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                              identifier or small JSON value (up to 4096 encoded bytes).
+                                            nullable: true
+                                            type: string
+                                          name:
+                                            description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                            nullable: true
+                                            type: string
+                                        type: object
+                                      name:
+                                        description: Alias (CEL when prefixed with =).
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  runTurn:
+                                    description: Run a turn (#3). The busy policy decides queue, steer or interrupt.
+                                    properties:
+                                      input:
+                                        description: CEL for the turn input; the triggering event's payload when absent.
+                                        nullable: true
+                                        type: string
+                                      operation:
+                                        description: Operation; the state's operation when absent.
+                                        nullable: true
+                                        type: string
+                                      retry:
+                                        description: Opt in to safe launch retries.
+                                        nullable: true
+                                        properties:
+                                          attempts:
+                                            description: Total attempts, including the first.
+                                            format: uint32
+                                            minimum: 0.0
+                                            type: integer
+                                          backoff:
+                                            description: Exponential delay capped by max.
+                                            properties:
+                                              initial:
+                                                description: Delay before the first retry.
+                                                pattern: ^[0-9]+(s|m|h|d)$
+                                                type: string
+                                              max:
+                                                description: The longest delay between attempts.
+                                                pattern: ^[0-9]+(s|m|h|d)$
+                                                type: string
+                                            required:
+                                            - initial
+                                            - max
+                                            type: object
+                                          "on":
+                                            description: Explicit pre-execution failures.
+                                            items:
+                                              description: Infrastructure failures before execution.
+                                              enum:
+                                              - start
+                                              - availability_hold
+                                              type: string
+                                            type: array
+                                        required:
+                                        - attempts
+                                        - backoff
+                                        - on
+                                        type: object
+                                      select:
+                                        description: Select an operation instead of specifying a literal.
+                                        nullable: true
+                                        properties:
+                                          allowed:
+                                            description: Finite choices checked at admission.
+                                            items:
+                                              type: string
+                                            type: array
+                                          expr:
+                                            description: Pure CEL returning one name.
+                                            type: string
+                                        required:
+                                        - allowed
+                                        - expr
+                                        type: object
+                                    type: object
+                                  settleBoard:
+                                    description: Settle a board item.
+                                    properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      item:
+                                        description: CEL for the item id.
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
+                                      outcome:
+                                        description: |-
+                                          `done` or `failed` settle the item; `accepted` accepts an item a
+                                          member already settled `done` (INV-BOARD-9: the swarm's machine as
+                                          verifier, never the worker).
+                                        type: string
+                                      result:
+                                        description: CEL for the result.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - item
+                                    - outcome
+                                    type: object
+                                  signal:
+                                    description: |-
+                                      Send a typed signal to a target (`self`, a member alias, `role:<r>`,
+                                      `owner`, a session id or a workflow run id).
+                                    properties:
+                                      input:
+                                        description: CEL input.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: Signal name.
+                                        type: string
+                                      to:
+                                        description: Target (CEL when it starts with `=`); ignored for `emit`.
+                                        nullable: true
+                                        type: string
+                                    required:
+                                    - name
+                                    type: object
+                                  steer:
+                                    description: Deliver into the running turn.
+                                    properties:
+                                      input:
+                                        description: CEL for the input.
+                                        type: string
+                                    required:
+                                    - input
+                                    type: object
+                                  storeWrite:
+                                    description: Write a record in an attached store (#26).
+                                    properties:
+                                      by:
+                                        description: '`inc` / `dec`: CEL for the positive amount (default 1).'
+                                        nullable: true
+                                        type: string
+                                      collection:
+                                        description: Collection.
+                                        type: string
+                                      fence:
+                                        description: |-
+                                          A lease the machine holds, by name: the write carries its fencing
+                                          token and is refused once the lease is no longer held (D7).
+                                        nullable: true
+                                        type: string
+                                      field:
+                                        description: '`inc` / `dec`: the dotted counter field.'
+                                        nullable: true
+                                        type: string
+                                      key:
+                                        description: CEL for the record key.
+                                        type: string
+                                      max:
+                                        description: '`inc` / `dec`: the ceiling the counter may not pass.'
+                                        format: int64
+                                        nullable: true
+                                        type: integer
+                                      min:
+                                        description: '`inc` / `dec`: the floor the counter may not pass.'
+                                        format: int64
+                                        nullable: true
+                                        type: integer
+                                      op:
+                                        description: '`put` (default), `patch`, `delete`, `inc` or `dec`.'
+                                        nullable: true
+                                        type: string
+                                      store:
+                                        description: |-
+                                          Attached StateStore name (a DocStore changes through patch ops, not
+                                          machine writes).
+                                        type: string
+                                      value:
+                                        default: ''
+                                        description: |-
+                                          CEL for the record value (put) or merge patch (patch); unused by
+                                          `delete`, `inc` and `dec`.
+                                        type: string
+                                    required:
+                                    - collection
+                                    - key
+                                    - store
+                                    type: object
+                                  use:
+                                    description: Invoke a statically declared group.
+                                    properties:
+                                      args:
+                                        additionalProperties:
+                                          type: string
+                                        description: Parameter name to CEL expression.
+                                        type: object
+                                      group:
+                                        description: Literal group name.
+                                        type: string
+                                    required:
+                                    - group
+                                    type: object
+                                type: object
+                              type: array
+                            params:
+                              description: Exact set of named arguments.
+                              items:
+                                type: string
+                              type: array
+                          required:
+                          - actions
+                          type: object
+                        description: Parameterized action sequences.
+                        type: object
                       capabilities:
                         description: |-
                           The ceiling every state's capabilities narrow from. `None` means the
@@ -2315,6 +2964,8 @@ spec:
                                   evaluated by the kernel; the host receives resolved JSON.
                                 oneOf:
                                 - required:
+                                  - use
+                                - required:
                                   - runTurn
                                 - required:
                                   - steer
@@ -2924,6 +3575,20 @@ spec:
                                     - key
                                     - store
                                     type: object
+                                  use:
+                                    description: Invoke a statically declared group.
+                                    properties:
+                                      args:
+                                        additionalProperties:
+                                          type: string
+                                        description: Parameter name to CEL expression.
+                                        type: object
+                                      group:
+                                        description: Literal group name.
+                                        type: string
+                                    required:
+                                    - group
+                                    type: object
                                 type: object
                               type: array
                             messages:
@@ -2949,6 +3614,8 @@ spec:
                                         An effect a transition asks the host to perform. CEL strings are
                                         evaluated by the kernel; the host receives resolved JSON.
                                       oneOf:
+                                      - required:
+                                        - use
                                       - required:
                                         - runTurn
                                       - required:
@@ -3558,6 +4225,20 @@ spec:
                                           - collection
                                           - key
                                           - store
+                                          type: object
+                                        use:
+                                          description: Invoke a statically declared group.
+                                          properties:
+                                            args:
+                                              additionalProperties:
+                                                type: string
+                                              description: Parameter name to CEL expression.
+                                              type: object
+                                            group:
+                                              description: Literal group name.
+                                              type: string
+                                          required:
+                                          - group
                                           type: object
                                       type: object
                                     type: array

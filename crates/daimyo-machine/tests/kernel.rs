@@ -1057,3 +1057,98 @@ fn launch_retry_policy_is_bounded_and_explicit() {
         [5, 10, 12]
     );
 }
+
+#[test]
+fn lead_and_intent_groups_replay_as_inline_actions_with_private_locals() {
+    let grouped = json!({"initial":"idle","actionGroups":{
+        "dispatch":{"params":["op"],"actions":[{"runTurn":{"select":{"expr":"local.op","allowed":["plan","clarify"]},"input":"event.payload"}}]},
+        "work":{"params":["id"],"actions":[{"use":{"group":"dispatch","args":{"op":"local.id"}}},
+            {"requestBoard":{"title":"Follow up","name":"issued","correlation":"local.id"}}]}
+    },"states":{"idle":{"on":[{"event":{"kind":"signal"},"to":"planning",
+        "let":[{"name":"id","value":"event.payload.key"}],
+        "actions":[{"use":{"group":"work","args":{"id":"'plan'"}}},{"cancelBoard":{"item":"local.id"}}]}]},
+        "planning":{"capabilities":{"operations":["plan","clarify"]}}}});
+    let run = |v: Value| {
+        let def: MachineDef = serde_json::from_value(v).unwrap();
+        assert!(
+            daimyo_machine::validate::errors(&validate(&def, &Environment::default())).is_empty()
+        );
+        let mut h = Harness::start(def, Value::Null).unwrap();
+        h.send(item(EventKind::Signal, None, json!({"key":"old"})))
+            .unwrap();
+        assert_eq!(h.state(), "planning");
+        assert_eq!(h.turns().len(), 1);
+        h.decisions
+    };
+    let mut inline = grouped.clone();
+    inline["states"]["idle"]["on"][0]["actions"] = json!([
+        {"runTurn":{"operation":"plan","input":"event.payload"}},
+        {"requestBoard":{"title":"Follow up","name":"issued","correlation":"'plan'"}},
+        {"cancelBoard":{"item":"'old'"}}]);
+    let decisions = run(grouped.clone());
+    assert_eq!(decisions, run(inline));
+    assert_eq!(decisions, run(grouped));
+}
+
+#[test]
+fn groups_cannot_hide_escalation_recursion_or_unbounded_expansion() {
+    let call = json!({"use":{"group":"g"}});
+    let mut v = json!({"initial":"a","states":{"a":{"enter":[call],"capabilities":{"operations":["read"]}}},
+        "actionGroups":{"g":{"actions":[{"runTurn":{"operation":"write"}}]}}});
+    let reject = |v: &Value, why: &str| {
+        let def: MachineDef = serde_json::from_value(v.clone()).unwrap();
+        let errors =
+            daimyo_machine::validate::errors(&validate(&def, &Environment::default())).join(" ");
+        assert!(
+            errors.contains("states.a.enter[0].use(g)") && errors.contains(why),
+            "{errors}"
+        );
+        assert!(Harness::start(def, Value::Null).is_err());
+    };
+    reject(&v, "capabilities");
+    v["actionGroups"]["g"]["actions"] = json!([call]);
+    reject(&v, "recursive");
+    v["actionGroups"]["g"]["actions"] = json!(vec![json!({"runTurn":{"operation":"read"}}); 256]);
+    reject(&v, "256");
+    v["actionGroups"]["g"]["actions"] = json!([{"runTurn":{"input":"local.undeclared"}}]);
+    reject(&v, "unknown local");
+    v["actionGroups"]["g"]["actions"] = json!([{"use":{"group":"missing"}}]);
+    reject(&v, "unknown action group");
+}
+
+#[test]
+fn group_depth_and_atomicity_include_nested_calls() {
+    let mut def = json!({"initial":"a","states":{"a":{"on":[{"event":{"kind":"signal"},
+        "assign":{"n":"1"},"actions":[{"use":{"group":"g0"}}]}]}},"actionGroups":{}});
+    for i in 0..8 {
+        def["actionGroups"][format!("g{i}")] =
+            json!({"actions":[{"use":{"group":format!("g{}",i+1)}}]});
+    }
+    def["actionGroups"]["g8"] = json!({"actions":[]});
+    let machine: MachineDef = serde_json::from_value(def.clone()).unwrap();
+    assert!(
+        validate(&machine, &Environment::default())
+            .iter()
+            .any(|i| i.message.contains("deeper than 8"))
+    );
+    def["actionGroups"]["g7"] = json!({"actions":[{"requestBoard":{"title":"must roll back"}},{"runTurn":{"input":"data.unset"}}]});
+    let mut h = Harness::start(serde_json::from_value(def).unwrap(), Value::Null).unwrap();
+    let before = h.effects.clone();
+    h.send(item(EventKind::Signal, None, json!({}))).unwrap();
+    assert_eq!(h.effects, before);
+    assert_eq!(h.data(), &json!({}));
+    let reason = h.decisions.last().unwrap().settled[0]
+        .reason
+        .as_deref()
+        .unwrap();
+    assert!(reason.contains("on[0].actions[0].use(g0)") && reason.contains("use(g7)"));
+}
+
+#[test]
+fn groups_expose_lease_requirements_to_host_scans() {
+    let m:MachineDef=serde_json::from_value(json!({"initial":"idle",
+        "actionGroups":{"lock":{"actions":[{"acquireLease":{"name":"branch","resource":"branch/main","grants":["write"]}}]}},
+        "states":{"idle":{"enter":[{"use":{"group":"lock"}}]}}})).unwrap();
+    assert_eq!(caps::withheld_grants(&m, &[]), vec!["write"]);
+    assert!(caps::withheld_grants(&m, &["branch".into()]).is_empty());
+}

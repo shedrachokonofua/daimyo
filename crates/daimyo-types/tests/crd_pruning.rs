@@ -712,3 +712,17 @@ fn chart_crd_files_are_the_generated_text_with_yaml11_safe_keys() {
         );
     }
 }
+
+#[test]
+fn machine_language_survives_agent_pruning() {
+    let crds = chart_crds();
+    let (_, crd) = crds.iter().find(|(name, _)| name == "Agent").unwrap();
+    let spec = &version_schema(crd, "v1alpha1").unwrap()["properties"]["spec"];
+    let machine = &spec["properties"]["sessions"]["properties"]["machine"];
+    let value = serde_json::json!({"initial":"start","derived":{"op":"input.op"},
+        "actionGroups":{"work":{"params":["name"],"actions":[{"runTurn":{"select":{"allowed":["say"],"expr":"local.name"},
+        "retry":{"attempts":2,"on":["start"],"backoff":{"initial":"1s","max":"5s"}}}}]}},
+        "states":{"start":{"on":[{"event":{"kind":"message"},"let":[{"name":"op","value":"derived('op')"}],
+        "actions":[{"use":{"group":"work","args":{"name":"local.op"}}}]}]}}});
+    check_spec::<daimyo_types::machine::MachineDef>(&value, machine).unwrap();
+}

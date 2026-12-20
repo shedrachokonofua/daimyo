@@ -250,6 +250,22 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
     }
     let mut edges: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     definitions(&mut f, &def.derived);
+    for (name, g) in &def.action_groups {
+        let path = format!("actionGroups.{name}");
+        f.locals = g.params.iter().cloned().collect();
+        if !identifier(name)
+            || g.params.len() > 32
+            || f.locals.len() != g.params.len()
+            || g.params.iter().any(|p| !identifier(p))
+        {
+            f.error(
+                &path,
+                "expected an identifier and up to 32 distinct parameter identifiers",
+            );
+        }
+        check_actions(&mut f, def, &path, &g.actions, &machine_caps, env);
+        f.locals.clear();
+    }
     for (name, state) in &def.states {
         let at = format!("states.{name}");
         let out = edges.entry(name.as_str()).or_default();
@@ -293,9 +309,14 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
                 "a terminal state's handlers and timeout never run",
             );
         }
-        for (i, action) in state.enter.iter().enumerate() {
-            check_action(&mut f, &format!("{at}.enter[{i}]"), action, &caps_here, env);
-        }
+        check_actions(
+            &mut f,
+            def,
+            &format!("{at}.enter"),
+            &state.enter,
+            &caps_here,
+            env,
+        );
         for (i, handler) in state.on.iter().enumerate() {
             let hp = format!("{at}.on[{i}]");
             if let Some(filter) = &handler.event.filter {
@@ -342,15 +363,14 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
                     caps::narrow(&machine_caps, &t.capabilities.clone().unwrap_or_default()).ok()
                 })
                 .unwrap_or_else(|| caps_here.clone());
-            for (j, action) in handler.actions.iter().enumerate() {
-                check_action(
-                    &mut f,
-                    &format!("{hp}.actions[{j}]"),
-                    action,
-                    &target_caps,
-                    env,
-                );
-            }
+            check_actions(
+                &mut f,
+                def,
+                &format!("{hp}.actions"),
+                &handler.actions,
+                &target_caps,
+                env,
+            );
             f.locals.clear();
             if let Some(to) = &handler.to {
                 if def.states.contains_key(to) {
@@ -400,6 +420,40 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
     f.issues
 }
 
+fn check_actions(
+    f: &mut Findings,
+    def: &MachineDef,
+    at: &str,
+    actions: &[Action],
+    caps: &Capabilities,
+    env: &Environment,
+) {
+    use crate::groups::{Step, expand};
+    let plan = match expand(def, actions, at) {
+        Ok(p) => p,
+        Err(e) => {
+            f.error(at, e);
+            return;
+        }
+    };
+    let mut stack = vec![];
+    for (site, step) in plan {
+        match step {
+            Step::Push(call) => {
+                for (key, expr) in &call.args {
+                    f.pure_cel(&format!("{site}.args.{key}"), expr)
+                }
+                stack.push(std::mem::replace(
+                    &mut f.locals,
+                    call.args.keys().cloned().collect(),
+                ));
+            }
+            Step::Pop => f.locals = stack.pop().expect("balanced group plan"),
+            Step::Action(a) => check_action(f, &site, a, caps, env),
+        }
+    }
+}
+
 fn check_action(
     f: &mut Findings,
     at: &str,
@@ -424,6 +478,7 @@ fn check_action(
         }
     }
     match action {
+        Action::Use(_) => unreachable!("groups expanded before validation"),
         Action::RunTurn(a) => {
             if a.retry.as_ref().is_some_and(|p| !p.valid()) {
                 f.error(

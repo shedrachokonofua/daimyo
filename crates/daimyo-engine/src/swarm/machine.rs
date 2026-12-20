@@ -106,11 +106,8 @@ pub fn validate_calls(spec: &SwarmMachineSpec) -> Vec<String> {
         return out;
     }
     for (name, state) in &spec.machine.states {
-        let actions = state
-            .enter
-            .iter()
-            .chain(state.on.iter().flat_map(|h| h.actions.iter()));
-        if actions.into_iter().any(|a| matches!(a, Action::Call(_))) {
+        let mut actions = daimyo_machine::caps::state_actions(&spec.machine, state);
+        if actions.any(|a| matches!(a, Action::Call(_))) {
             out.push(format!(
                 "states.{name}: a call needs grantsFrom, the agent whose grants it uses"
             ));
@@ -1619,10 +1616,7 @@ pub fn swarm_turn_actions(def: &MachineDef) -> Vec<String> {
                 "states.{name}.operation: a swarm machine runs no turns"
             ));
         }
-        let actions = state
-            .enter
-            .iter()
-            .chain(state.on.iter().flat_map(|h| h.actions.iter()));
+        let actions = daimyo_machine::caps::state_actions(def, state);
         for action in actions {
             if matches!(
                 action,

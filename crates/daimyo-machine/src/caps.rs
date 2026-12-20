@@ -98,12 +98,27 @@ pub fn is_narrowing(from: &Capabilities, to: &Capabilities) -> bool {
 pub fn all_actions(
     def: &daimyo_types::machine::MachineDef,
 ) -> impl Iterator<Item = &daimyo_types::machine::Action> {
-    def.states.values().flat_map(|state| {
-        state
-            .enter
-            .iter()
-            .chain(state.on.iter().flat_map(|h| h.actions.iter()))
-    })
+    def.states
+        .values()
+        .flat_map(|state| state_actions(def, state))
+}
+
+/// Actions reached from this state, including nested group bodies.
+/// Admission separately rejects every invalid expansion.
+pub fn state_actions<'a>(
+    def: &'a daimyo_types::machine::MachineDef,
+    state: &'a daimyo_types::machine::StateDef,
+) -> impl Iterator<Item = &'a daimyo_types::machine::Action> {
+    std::iter::once(&state.enter)
+        .chain(state.on.iter().map(|h| &h.actions))
+        .flat_map(|actions| crate::groups::expand(def, actions, "").unwrap_or_default())
+        .filter_map(|(_, s)| {
+            if let crate::groups::Step::Action(a) = s {
+                Some(a)
+            } else {
+                None
+            }
+        })
 }
 
 /// Grants bound to leases (D7), by lease name.

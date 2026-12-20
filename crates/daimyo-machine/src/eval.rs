@@ -1215,12 +1215,16 @@ fn fire(
         }
     }
     let after = decision.snapshot.state.clone();
-    for action in &handler.actions {
-        let effect = resolve(def, decision, action, &scope, host, trigger, &after)?;
-        if let Some(effect) = effect {
-            decision.effects.push(effect);
-        }
-    }
+    run_actions(
+        def,
+        decision,
+        &handler.actions,
+        scope,
+        host,
+        trigger,
+        &after,
+        &format!("on[{index}].actions"),
+    )?;
     Ok(())
 }
 
@@ -1297,11 +1301,16 @@ fn enter(
     if let Some(item) = trigger {
         scope = scope.with_event(item.as_event());
     }
-    for action in &state.enter {
-        if let Some(effect) = resolve(def, decision, action, &scope, host, trigger, name)? {
-            decision.effects.push(effect);
-        }
-    }
+    run_actions(
+        def,
+        decision,
+        &state.enter,
+        scope,
+        host,
+        trigger,
+        name,
+        &format!("states.{name}.enter"),
+    )?;
     if state.terminal {
         decision.snapshot.completed = true;
         decision.effects.push(Effect::Completed {
@@ -1400,6 +1409,51 @@ fn run_turn(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_actions(
+    def: &MachineDef,
+    decision: &mut Decision,
+    actions: &[Action],
+    mut scope: Scope,
+    host: &HostContext,
+    trigger: Option<&InboxItem>,
+    state: &str,
+    path: &str,
+) -> Result<(), String> {
+    use crate::groups::{Step, expand};
+    let mut stack = Vec::new();
+    for (site, step) in expand(def, actions, path)? {
+        match step {
+            Step::Push(call) => {
+                let mut args = Map::new();
+                for (name, expr) in &call.args {
+                    args.insert(
+                        name.clone(),
+                        eval(expr, &scope, &format!("{site}.args.{name}"))?,
+                    );
+                }
+                stack.push(scope.clone());
+                scope.add("local", Value::Object(args));
+            }
+            Step::Pop => scope = stack.pop().expect("balanced group plan"),
+            Step::Action(action) => {
+                let effect =
+                    resolve(def, decision, action, &scope, host, trigger, state).map_err(|e| {
+                        if stack.is_empty() {
+                            e
+                        } else {
+                            format!("{site}: {e}")
+                        }
+                    })?;
+                if let Some(effect) = effect {
+                    decision.effects.push(effect)
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve(
     def: &MachineDef,
     decision: &mut Decision,
@@ -1418,6 +1472,7 @@ fn resolve(
     let hop = trigger.map(|t| t.hop.saturating_add(1)).unwrap_or(1);
     let completion = completion(action, scope, trigger, hop)?;
     Ok(Some(match action {
+        Action::Use(_) => unreachable!("groups expanded before evaluation"),
         Action::RunTurn(a) => run_turn(def, decision, a, scope, host, trigger, state_name)?,
         Action::Steer(a) => Effect::Steer {
             input: eval(&a.input, scope, "steer.input")?,

@@ -89,3 +89,40 @@ Only the final outcome reaches turnEnded while the machine still owns the
 turn. Apply 0141 before upgrading the server. Enable new language features
 only after every evaluator understands them.
 The session machine view and daimyoctl expose turnAttempt with attempt, effectKey and optional retryAt.
+
+## Reusable actions
+
+A Lead that repeats a request and its alarm can keep different transitions
+in the handlers and name the common sequence once.
+
+```yaml
+actionGroups:
+  dispatch:
+    params: [job]
+    actions:
+      - requestBoard:
+          title: Review
+          input: local.job
+          name: issued
+          correlation: local.job.id
+      - alarm: {name: check, after: 15m}
+# A handler's actions
+actions:
+  - use: {group: dispatch, args: {job: event.payload}}
+```
+
+Arguments are pure CEL evaluated once in the caller after assignments.
+Each call replaces local with exactly its named arguments and restores the
+caller on return. Groups may call groups to depth eight. Each action list
+allows 256 group calls and expanded actions combined, with up to 32 parameters
+per group. Cycles, missing or extra arguments and hidden transitions are
+errors. The invoking state's capability checks still apply. An invalid action
+voids the whole decision. Only ordinary effects get ordinals and outbox keys.
+Changing a group changes the pinned definition hash. Existing definitions
+serialize without empty optional fields.
+
+The Agent CRD and OpenAPI derive these shapes from the Rust machine types.
+Workflow CRDs preserve the machine step as an object. The agent SDKs receive
+ordinary operation requests and need no interpreter. Use the machine explain
+endpoint or `daimyoctl sessions machine ID --probe message --input "{}" -o json` to inspect effects
+before launching a turn.

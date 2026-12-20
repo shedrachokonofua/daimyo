@@ -482,5 +482,21 @@ mod tests {
         assert!(machine.to_string().contains("\"correlation\""));
         assert!(machine.to_string().contains("X-Daimyo-Fence-Token"));
         assert!(machine.to_string().contains("\"fence\""));
+        let schema = machine.to_string();
+        for key in [
+            "actionGroups",
+            "params",
+            "use",
+            "args",
+            "let",
+            "derived",
+            "select",
+            "allowed",
+            "retry",
+            "backoff",
+            "availability_hold",
+        ] {
+            assert!(schema.contains(&format!("\"{key}\"")), "missing {key}");
+        }
     }
 }

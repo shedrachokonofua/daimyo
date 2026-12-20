@@ -33,6 +33,9 @@ fn is_default_max(value: &u32) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineDef {
+    /// Parameterized action sequences.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub action_groups: BTreeMap<String, ActionGroup>,
     /// Lazy, event-independent snapshot expressions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub derived: BTreeMap<String, String>,
@@ -450,6 +453,8 @@ impl ConsumeMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Action {
+    /// Invoke a statically declared group.
+    Use(UseAction),
     /// Run a turn (#3). The busy policy decides queue, steer or interrupt.
     RunTurn(RunTurnAction),
     /// Deliver into the running turn.
@@ -976,4 +981,26 @@ impl TurnRetry {
             && (1..=86400).contains(&self.backoff.max.as_secs())
             && (1..=self.backoff.max.as_secs()).contains(&self.backoff.initial.as_secs())
     }
+}
+
+/// A statically named sequence of ordinary actions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActionGroup {
+    /// Exact set of named arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    /// Inlined at the call site, with a private local scope.
+    pub actions: Vec<Action>,
+}
+
+/// Invoke a named sequence. Each argument is CEL in the caller's scope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UseAction {
+    /// Literal group name.
+    pub group: String,
+    /// Parameter name to CEL expression.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
 }
