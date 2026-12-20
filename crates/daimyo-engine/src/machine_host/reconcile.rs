@@ -143,6 +143,24 @@ async fn tick_at(
         } else {
             work.rollback().await.map_err(unavailable)?;
         }
+        // Commit the final refusal and its deduplicated inbox receipt
+        // together. A transient refusal rolls back only the work savepoint.
+        if outcome.is_err()
+            && effect.attempts + 1 >= EFFECT_ATTEMPTS
+            && matches!(
+                effect.effect["effect"].as_str(),
+                Some("settleBoard" | "cancelBoard" | "requestBoard" | "requestBoardMany")
+            )
+            && let Some(instance) = machines::get(&mut tx, &effect.instance_id)
+                .await
+                .map_err(unavailable)?
+        {
+            deliver(&mut tx, &instance, EventKind::Board, Some("effectFailed".into()),
+                json!({"effectId":effect.id, "effect":effect.effect["effect"], "item":effect.effect["item"],
+                       "attempts":effect.attempts + 1}),
+                AuthorKind::Engine, AgentTrust::Private, None, 0,
+                Some(format!("board-effect-failed:{}", effect.id))).await?;
+        }
         machines::finish_effect(&mut tx, effect.id, outcome, EFFECT_ATTEMPTS)
             .await
             .map_err(unavailable)?;

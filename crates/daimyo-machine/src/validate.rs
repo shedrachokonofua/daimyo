@@ -374,6 +374,12 @@ fn check_action(
         Action::CancelAlarm(a) | Action::ReleaseLease(a) | Action::Retire(a) => {
             f.text(&format!("{at}.name"), &a.name)
         }
+        Action::CancelBoard(a) => {
+            f.cel(&format!("{at}.cancelBoard.item"), &a.item);
+            if let Some(reason) = &a.reason {
+                f.text(&format!("{at}.cancelBoard.reason"), reason);
+            }
+        }
         Action::SettleBoard(a) => {
             f.cel(&format!("{at}.settleBoard.item"), &a.item);
             if !["done", "failed", "accepted"].contains(&a.outcome.as_str()) {

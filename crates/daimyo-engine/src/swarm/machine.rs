@@ -466,6 +466,52 @@ pub(crate) async fn apply_effect(
             }
             Ok(json!({"items": ids}))
         }
+        "cancelBoard" => {
+            use daimyo_store::board::{self, CancelMode};
+            if instance.host_kind != HOST {
+                return Err("only the swarm's machine can cancel board items".into());
+            }
+            let id = host_swarm(conn, instance).await?;
+            let item = body["item"]
+                .as_str()
+                .ok_or("cancelBoard without item")?
+                .parse::<SwarmItemId>()
+                .map_err(|e| e.to_string())?;
+            let caller = crate::admission::caller_context(conn, &principal).await;
+            let swarm = lock_swarm(conn, &id).await.map_err(problem)?;
+            authorize_swarm(deps, &principal, Action::SwarmManage, &swarm, &caller)
+                .await
+                .map_err(problem)?;
+            super::ensure_open(&swarm).map_err(problem)?;
+            // cancel_with_mode accepts global ids. Establish membership in
+            // this swarm before handing it an id from a machine expression.
+            let row = swarms::get_item(conn, &id, &item)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("cancelBoard item not found in this swarm")?;
+            if row.status.is_terminal()
+                || (row.status == SwarmItemStatus::CancelRequested && body["mode"] == "wait")
+            {
+                return Ok(json!({"item": row.id, "already": row.status}));
+            }
+            let mode = match body["mode"].as_str() {
+                Some("wait") => CancelMode::Wait,
+                Some("try") => CancelMode::Try,
+                _ => return Err("invalid cancelBoard mode".into()),
+            };
+            board::cancel_with_mode(
+                conn,
+                &[row.id],
+                body["reason"].as_str().unwrap_or_default(),
+                mode,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            super::board_update(conn, &swarm, item.as_str())
+                .await
+                .map_err(problem)?;
+            Ok(json!({"item": item.as_str(), "mode": body["mode"]}))
+        }
         "settleBoard" => {
             let swarm = host_swarm(conn, instance).await?;
             let item: SwarmItemId = body["item"]

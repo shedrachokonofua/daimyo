@@ -219,6 +219,15 @@ pub enum Effect {
         /// Result.
         result: Value,
     },
+    /// Cancel one board item.
+    CancelBoard {
+        /// Item id.
+        item: String,
+        /// Reason recorded on the item.
+        reason: String,
+        /// Completion policy.
+        mode: daimyo_types::machine::BoardCancelMode,
+    },
     /// Request a board item.
     RequestBoard {
         /// Title.
@@ -1327,6 +1336,18 @@ fn resolve(
         }
         Action::CancelAlarm(a) => Effect::CancelAlarm {
             name: text(&a.name, scope, "alarm.name")?,
+        },
+        Action::CancelBoard(a) => Effect::CancelBoard {
+            item: eval(&a.item, scope, "cancelBoard.item")?
+                .as_str()
+                .ok_or("cancelBoard.item must be a string")?
+                .to_owned(),
+            reason: text(
+                a.reason.as_deref().unwrap_or("canceled by swarm machine"),
+                scope,
+                "cancelBoard.reason",
+            )?,
+            mode: a.mode,
         },
         Action::SettleBoard(a) => {
             if !["done", "failed", "accepted"].contains(&a.outcome.as_str()) {

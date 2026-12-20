@@ -455,6 +455,8 @@ pub enum Action {
     CancelAlarm(NameAction),
     /// Settle a board item.
     SettleBoard(SettleAction),
+    /// Cancel one item on the collective machine's own board.
+    CancelBoard(CancelBoardAction),
     /// Request a board item.
     RequestBoard(RequestBoardAction),
     /// Request a batch of keyed board items, a DAG, in one transaction
@@ -551,6 +553,33 @@ pub struct SettleAction {
     /// CEL for the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+}
+
+/// When cancellation completes for a running board item.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum BoardCancelMode {
+    /// Record cancellation immediately and steer the holder.
+    #[default]
+    Try,
+    /// Wait for acknowledgement or the end of the owning turn.
+    Wait,
+}
+
+/// `cancelBoard` uses the same cooperative cancellation as workflow boards.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CancelBoardAction {
+    /// CEL for a board item id.
+    pub item: String,
+    /// Optional reason template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Completion policy for work in progress.
+    #[serde(default)]
+    pub mode: BoardCancelMode,
 }
 
 /// `requestBoard`.

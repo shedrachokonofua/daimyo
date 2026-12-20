@@ -7343,3 +7343,139 @@ async fn upgrade_preserves_parked_deliveries_and_unassigned_approval() {
         .unwrap_err();
     assert_eq!(error.kind, ProblemKind::Conflict);
 }
+
+#[tokio::test]
+async fn machine_board_cancellation_is_scoped_and_reports_exhausted_effects_once() {
+    let h = SwarmHarness::new().await;
+    let api = h.swarms();
+    let swarm = board_swarm(&h, false).await;
+    let other = api
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                idempotency_key: "other".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let foreign = api
+        .create_item(
+            &h.owner(),
+            &other.id,
+            &CreateSwarmItem {
+                title: "foreign".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let spec = serde_json::from_value(json!({"machine":{"initial":"watch","states":{"watch":{
+        "enter":[{"requestBoard":{"title":"check","bind":"work"}}],
+        "on":[{"event":{"kind":"signal","name":"stop"},"actions":[
+            {"cancelBoard":{"item":"data.work","reason":"timeout","mode":"wait"}},
+            {"cancelBoard":{"item":format!("'{}'",foreign.id)}},
+            {"settleBoard":{"item":format!("'{}'",foreign.id),"outcome":"done"}}
+        ]},{"event":{"kind":"board","name":"effectFailed"},"assign":{"last":"event.payload.effect"}}]
+    }}}})).unwrap();
+    let machine = api
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    until_swarm(&h, &swarm.id, "request", |v| !v.board.is_empty()).await;
+    signal_swarm(&h, &swarm.id, "stop").await;
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    for _ in 0..4 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let receipts = "SELECT count(*) FROM machine_inbox WHERE instance_id=$1 AND kind='board' AND name='effectFailed'";
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(receipts)
+            .bind(&machine.instance_id)
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        0
+    );
+    for _ in 0..4 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(receipts)
+            .bind(&machine.instance_id)
+            .fetch_one(&mut db)
+            .await
+            .unwrap(),
+        2
+    );
+    let view = api.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(view.board[0].status, "canceled");
+    let machine = view.machine.unwrap();
+    assert!(
+        machine
+            .recent
+            .iter()
+            .any(|event| event.kind == "board" && event.name.as_deref() == Some("canceled"))
+    );
+    assert_eq!(machine.data["last"], "settleBoard");
+    assert_eq!(
+        api.flat_view(&h.owner(), &other.id).await.unwrap().board[0].status,
+        "open"
+    );
+}
+
+#[tokio::test]
+async fn machine_board_sweep_requeues_roles_and_fails_only_owned_direct_items() {
+    let h = SwarmHarness::new().await;
+    let api = h.swarms();
+    let swarm = board_swarm(&h, false).await;
+    let spec = serde_json::from_value(json!({"machine":{"initial":"watch","states":{"watch":{
+        "enter":[{"requestBoard":{"title":"direct","assignee":"recon"}},
+                 {"requestBoardMany":{"items":"[{'key':'pool','title':'pool','assignee':'role:builder'}]"}}],
+        "on":[]
+    }}}})).unwrap();
+    api.attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    until_swarm(&h, &swarm.id, "requests", |v| v.board.len() == 2).await;
+    api.create_item(
+        &h.owner(),
+        &swarm.id,
+        &CreateSwarmItem {
+            title: "manual".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("UPDATE board_items SET assignee='departed' WHERE swarm_id=$1")
+        .bind(swarm.id.as_str())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let mut busy = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("BEGIN").execute(&mut busy).await.unwrap();
+    sqlx::query("SELECT id FROM swarms WHERE id=$1 FOR UPDATE")
+        .bind(swarm.id.as_str())
+        .execute(&mut busy)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), daimyo_store::board::sweep(&mut db))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("ROLLBACK").execute(&mut busy).await.unwrap();
+    assert_eq!(daimyo_store::board::sweep(&mut db).await.unwrap().len(), 2);
+    let view = api.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    let item = |name: &str| view.board.iter().find(|i| i.title == name).unwrap();
+    assert_eq!(item("direct").status, "failed");
+    assert_eq!(item("pool").status, "open");
+    assert_eq!(item("pool").assignee, None);
+    assert_eq!(item("manual").status, "open");
+}

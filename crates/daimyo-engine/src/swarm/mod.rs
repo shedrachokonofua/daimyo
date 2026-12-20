@@ -2919,8 +2919,15 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &tasks::TaskRow, se
         Some(daimyo_types::task::FailureReason::Start) => "delivery_failed",
         _ => "abandoned",
     };
-    if let Err(e) = daimyo_store::board::end_turn(&mut tx, task_id.as_str(), reason).await {
-        warn!(error=%e,"board turn settlement failed");
+    match daimyo_store::board::end_turn(&mut tx, task_id.as_str(), reason).await {
+        Ok(canceled) => {
+            for item in canceled {
+                if let Err(e) = board_update(&mut tx, &swarm, &item).await {
+                    warn!(error=?e,"board cancellation announcement failed");
+                }
+            }
+        }
+        Err(e) => warn!(error=%e,"board turn settlement failed"),
     }
     // External member auto-post to `replyTo` (default `"owner"`).
     if swarm.state == SwarmState::Open
@@ -4201,12 +4208,46 @@ fn row_unreadable(err: impl std::fmt::Display) -> Problem {
         .with_detail(format!("stored swarm record could not be read: {err}"))
 }
 
+/// Publish automatic board changes through the same ledger and inbox as a patch.
+async fn board_update(
+    conn: &mut PgConnection,
+    swarm: &swarms::SwarmRow,
+    raw: &str,
+) -> Result<(), Problem> {
+    let id = swarm.swarm_id().map_err(row_unreadable)?;
+    let item = parse::<SwarmItemId>("swarm item", raw)?;
+    let row = swarms::get_item(conn, &id, &item)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| not_found_item(&item))?;
+    swarms::append_event(
+        conn,
+        &id,
+        &swarm.org().map_err(row_unreadable)?,
+        &swarm.project_name().map_err(row_unreadable)?,
+        SwarmEventKind::Item,
+        "engine",
+        SwarmAuthorKind::Engine,
+        "engine",
+        json!({"action":"updated","item":item_view_of(&row)?}),
+        true,
+    )
+    .await
+    .map_err(unavailable)?;
+    Ok(())
+}
+
 /// Service leases and deliver cooperative item cancellation to hot members.
 pub(crate) async fn sweep_board(deps: &EngineDeps) -> Result<(), Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    daimyo_store::board::sweep(&mut tx)
+    for (raw, item) in daimyo_store::board::sweep(&mut tx)
         .await
-        .map_err(unavailable)?;
+        .map_err(unavailable)?
+    {
+        let id = parse::<SwarmId>("swarm", &raw)?;
+        let swarm = load_swarm(&mut tx, &id).await?;
+        board_update(&mut tx, &swarm, &item).await?;
+    }
     for (item, id, alias, owner, org) in daimyo_store::board::steers(&mut tx)
         .await
         .map_err(unavailable)?

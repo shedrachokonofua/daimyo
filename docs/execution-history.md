@@ -59,3 +59,11 @@ New sidecars stream zstd-compressed JSONL into immutable, digest-qualified objec
 The Postgres tests in `machines_test.rs` exercise lease loss, duplicate delivery, late completions, rollback and reconciliation. Engine `sessions.rs` and `swarms.rs` exercise private versus shared state, receipt retention, new fork authority, stale previews and migration. `durable.rs` covers replacement and interrupted turns with an S3-compatible store. The nightly `verify:recovery` job repeats the recovery tests with one and two test threads. The existing `verify:pg19` job also exercises the machine store when `PG19_IMAGE` is configured.
 
 P1c remains partial. Remaining work includes external CLI continuation, a ledger covering every primitive and unmediated network access, historical DocStore forks, arbitrary schema migrations and complete epoch propagation to callbacks. Recovery currently requires a quiet controller for restoration. The journal index bounds lookups by outstanding calls, while large payloads still live inside segments. The local tests do not qualify rolling cluster upgrades, placement across isolation classes or a full concurrent build under worker loss.
+
+## Board effects and recovery
+
+A swarm controller can issue `{"cancelBoard":{"item":"data.work","mode":"wait","reason":"deadline"}}`. The item expression resolves to an ID on its own board. The attaching principal must still have swarm management authority. The default `try` mode records cancellation immediately. For in-progress work, `wait` requests cancellation pending acknowledgement or turn end. Both use cooperative steering. A member can be working on several items in one turn.
+
+After the final failed attempt, board effects deliver one engine-authored `board/effectFailed` event to their originating machine. Its payload includes `effect`, `effectId`, `item` (when known), and `attempts`. Inspect the unapplied effect for the failure detail. A refused settlement leaves the verdict unchanged.
+
+The board sweep recognizes native requests by their applied effect receipt. A missing direct assignee fails that request. A queued role request returns to its pool. An in-progress role request keeps its lease until expiry.
