@@ -172,6 +172,15 @@ async fn run_one(
         Err(Refused(reason)) => Err((reason.clone(), false)),
     };
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    // Serialize settlement with host shutdown and turn cancellation. If a
+    // stop holds the instance, the following UPDATE gets a fresh snapshot
+    // after it commits. Never hold this lock across the remote call.
+    let Some(instance) = machines::lock(&mut tx, &effect.instance_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
     match outcome {
         Err((error, true)) if effect.reconcile || effect.attempts < attempts => {
             let backoff = Duration::from_secs(1u64 << effect.attempts.clamp(0, 6)).min(MAX_BACKOFF);
@@ -189,7 +198,7 @@ async fn run_one(
                 .await
                 .map_err(unavailable)?
             {
-                deliver_end(&mut tx, effect, body, &key, ok, result, error).await?;
+                deliver_end(&mut tx, &instance, effect, &key, ok, result, error).await?;
             }
         }
     }
@@ -339,25 +348,20 @@ pub(crate) async fn authorize_grants_from(
 /// Delivers `callEnded` to the machine once, unless it stopped meanwhile.
 pub(super) async fn deliver_end(
     conn: &mut PgConnection,
+    instance: &InstanceRow,
     effect: &EffectRow,
-    body: &Value,
     key: &str,
     ok: bool,
     result: Value,
     error: Option<String>,
 ) -> Result<(), Problem> {
-    let Some(instance) = machines::get(conn, &effect.instance_id)
-        .await
-        .map_err(unavailable)?
-    else {
-        return Ok(());
-    };
+    let body = &effect.effect;
     if instance.status != "active" {
         return Ok(());
     }
     super::deliver(
         conn,
-        &instance,
+        instance,
         EventKind::CallEnded,
         body["name"].as_str().map(str::to_owned),
         json!({"ok": ok, "result": result, "error": error, "attempts": effect.attempts,

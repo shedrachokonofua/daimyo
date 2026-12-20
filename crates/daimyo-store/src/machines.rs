@@ -752,7 +752,7 @@ pub async fn settle_stops(conn: &mut PgConnection, instance: Option<&str>) -> Re
 pub async fn owns_call(conn: &mut PgConnection, claim: &EffectRow) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM machine_effects WHERE id=$1 AND status='pending'
-       AND attempts=$2 AND NOT uncertain AND claimed_until>clock_timestamp()
+       AND attempts=$2 AND NOT uncertain AND NOT dispatch_canceled AND claimed_until>clock_timestamp()
        AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=$1))",
     )
     .bind(claim.id)
@@ -998,7 +998,9 @@ pub async fn finish_call(
     Ok(sqlx::query(
         "UPDATE machine_effects SET status = CASE WHEN $3::text IS NULL THEN 'applied' ELSE 'failed' END, \
                 result = $2, error = $3, applied_at = now(), claimed_until = NULL \
-         WHERE id = $1 AND status = 'pending' AND attempts = $4 AND claimed_until > clock_timestamp()",
+         WHERE id = $1 AND status = 'pending' AND attempts = $4 AND claimed_until > clock_timestamp()
+           AND NOT dispatch_canceled
+           AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = $1)",
     )
     .bind(claim.id)
     .bind(result)
@@ -1021,7 +1023,9 @@ pub async fn retry_call(
         "UPDATE machine_effects SET error = $2, claimed_until = NULL,
                 uncertain = retry_policy = 'reconcile', \
                 not_before = now() + $3 * interval '1 second' \
-         WHERE id = $1 AND status = 'pending' AND attempts = $4 AND claimed_until > clock_timestamp()",
+         WHERE id = $1 AND status = 'pending' AND attempts = $4 AND claimed_until > clock_timestamp()
+           AND NOT dispatch_canceled
+           AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = $1)",
     )
     .bind(claim.id)
     .bind(error)

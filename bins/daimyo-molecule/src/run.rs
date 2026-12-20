@@ -2160,10 +2160,9 @@ fn cap_forwarded_event(work: &Path, event: AgentEvent, max_bytes: usize) -> Agen
 /// One guest checkpoint covers the model response and all tool receipts
 /// seen so far. Never coalesce an intent with its result.
 async fn persist_boundary(run: &Run, turn: Option<u32>, bytes: Vec<u8>) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !run.retired() && !bytes.is_empty(),
-        "inactive or empty checkpoint"
-    );
+    if run.retired() || bytes.is_empty() {
+        return Ok(());
+    }
     let work = run.dirs.work.clone();
     tokio::task::spawn_blocking(move || write_checkpoint(&work, turn, &bytes)).await??;
     if let Some(journal) = &run.journal {
@@ -3049,7 +3048,10 @@ impl Turn {
                     while let Ok(event) = events_rx.try_recv() {
                         self.forward(event, turn_number).await;
                     }
-                    if checkpoint_failure.is_none() && let Err(error) = persist_boundary(run, turn_number, bytes).await {
+                    if checkpoint_failure.is_none()
+                        && !*cancel.borrow()
+                        && let Err(error) = persist_boundary(run, turn_number, bytes).await
+                    {
                         turn_cancel.cancel();
                         handle.cancel("checkpoint failed");
                         checkpoint_failure = Some(error);

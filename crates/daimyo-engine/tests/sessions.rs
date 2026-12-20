@@ -14260,7 +14260,16 @@ async fn machine_context_policies_reach_the_agent_as_a_cut_transcript() {
 async fn execution_restore_versions_owned_state_without_rewriting_shared_data() {
     use daimyo_engine::machine_host::history::Request;
     let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 5).await;
-    with_machine(&h, parked_machine()).await;
+    let mut graph = parked_machine();
+    graph["states"]["listening"]["on"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "event": {"kind":"signal", "name":"update"},
+            "actions":[{"storeWrite":{"store":"private","collection":"items",
+                                      "key":"'x'","value":"{'n': 42}"}}]
+        }));
+    with_machine(&h, graph).await;
     let api = h.sessions();
     let owner = h.principal();
     let id = api.create(&owner, &h.create(None)).await.unwrap().id;
@@ -14362,14 +14371,43 @@ async fn execution_restore_versions_owned_state_without_rewriting_shared_data() 
             .unwrap()["data"]["n"],
         0
     );
-    stores
-        .write(&owner, &branch.name, "items", "x", &write(1))
+    let delivery = api
+        .deliver(
+            &owner,
+            &fork.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("update".into()),
+                input: json!({}),
+                idempotency_key: "update-branch".into(),
+            },
+        )
         .await
         .unwrap();
-    assert_eq!(
-        stores.read(&owner, "private", "items", "x").await.unwrap()["version"],
-        4
-    );
+    assert_eq!(delivery.item.status, "consumed");
+    let updated = stores
+        .read(&owner, &branch.name, "items", "x")
+        .await
+        .unwrap();
+    assert_eq!(updated["data"]["n"], 42);
+    assert_eq!(updated["version"], 2);
+    let parent = stores.read(&owner, "private", "items", "x").await.unwrap();
+    assert_eq!(parent["data"]["n"], 3);
+    assert_eq!(parent["version"], 4);
+    let history = api
+        .execution(&owner, &fork.id, Request::History { after: 0 })
+        .await
+        .unwrap();
+    let writes: Vec<_> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["operation"] == "storeWrite")
+        .collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["scope"], "private");
+    assert_eq!(writes[0]["phase"], "completed");
+    assert_eq!(writes[0]["reversal"], "restore");
     let child = api.machine(&owner, &fork.id).await.unwrap();
     assert_eq!(child.state, "listening");
     assert_ne!(

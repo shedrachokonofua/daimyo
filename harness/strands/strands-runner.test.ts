@@ -1176,8 +1176,11 @@ test("journal recovery reuses the last model answer and completed MCP call", asy
     return original(...args);
   }, original);
   try {
+    // Longer than a built-in tool's 16 KiB tail. Only the MCP result
+    // policy preserves this entire response, including its prefix.
+    const message = "once" + "x".repeat(18 * 1024);
     const agent = makeAgent(({ n }) => n === 1
-      ? { kind: "tool", name: "ping", args: { message: "once" } }
+      ? { kind: "tool", name: "ping", args: { message } }
       : { kind: "text", text: "done" }, { mcpServers });
     const input = { prompt: "hello" };
     const first = await runSessionTask(agent, "ask", input, {});
@@ -1196,6 +1199,11 @@ test("journal recovery reuses the last model answer and completed MCP call", asy
     expect(mid.terminal).toEqual(first.terminal);
     expect(fake!.calls()).toHaveLength(3);
     expect(JSON.stringify(fake!.calls()[2]?.body["messages"])).toContain("pong:once");
+    const result = (outcome: TaskOutcome) => outcome.events.find(e => e["type"] === "tool_result");
+    expect(result(first)).toMatchObject({ id: "call_1", ok: true });
+    expect(result(mid)?.["resultTruncated"]).toBeUndefined();
+    expect(result(mid)).toEqual(result(first));
+    expect(JSON.stringify(result(mid)?.["result"])).toContain("pong:once");
     expect(mcp.calls()).toHaveLength(1);
   } finally {
     globalThis.fetch = original;

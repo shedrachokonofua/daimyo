@@ -56,6 +56,7 @@ import {
   type StreamChunk,
   type ToolContext,
   type ToolSpec,
+  type ToolUseBlock,
   type ToolStreamGenerator,
 } from "@strands-agents/sdk";
 import { OpenAIModel } from "@strands-agents/sdk/models/openai";
@@ -1529,6 +1530,13 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
         let currentBlock = 0;
         const emitDelta = deltaEmitter();
         const pendingTools = new Map<string, { name: string; args: unknown; isMcp: boolean }>();
+        const rememberTool = (block: ToolUseBlock) => {
+          pendingTools.set(block.toolUseId, {
+            name: block.name,
+            args: block.input,
+            isMcp: isKnownMcpTool(mcp.toolNames, block.name),
+          });
+        };
         let modelTurns = 0;
         if (journalEnabled()) {
           const key = encodeURIComponent(sessionKey ?? ctx.task.id);
@@ -1602,17 +1610,21 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
               } else if (block.type === "reasoningBlock" && block.text) {
                 await batcher.push({ type: "reasoning", text: block.text, msg: currentMsg, block: currentBlock });
               } else if (block.type === "toolUseBlock") {
-                pendingTools.set(block.toolUseId, {
-                  name: block.name,
-                  args: block.input,
-                  isMcp: isKnownMcpTool(mcp.toolNames, block.name),
-                });
+                rememberTool(block);
                 await batcher.push({
                   type: "tool_call",
                   id: block.toolUseId,
                   name: block.name,
                   args: block.input,
                 });
+              }
+            } else if (ev.type === "modelMessageEvent") {
+              // A restored response skips streaming. Recover the tool metadata
+              // without emitting a second tool_call for the same intent.
+              for (const block of ev.message.content) {
+                if (block.type === "toolUseBlock" && !pendingTools.has(block.toolUseId)) {
+                  rememberTool(block);
+                }
               }
             } else if (ev.type === "toolResultEvent") {
               const res = ev.result;

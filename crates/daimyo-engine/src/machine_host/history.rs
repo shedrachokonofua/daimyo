@@ -143,8 +143,8 @@ pub(crate) async fn execute(
             if !canceled {
                 super::calls::deliver_end(
                     conn,
+                    &current,
                     &claim,
-                    &claim.effect,
                     &key,
                     ok,
                     result,

@@ -835,3 +835,60 @@ async fn lost_claims_fence_late_results_and_pause_unverified_mutations() {
     );
     assert!(execution::boundary(&mut conn, "m").await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn a_stop_registered_while_a_call_is_locked_fences_completion_and_retry() {
+    let (_db, url) = fresh().await;
+    let mut worker = PgConnection::connect(&url).await.unwrap();
+    let mut closer = PgConnection::connect(&url).await.unwrap();
+    instance(&mut worker, "m").await;
+    machines::push_effect(
+        &mut worker,
+        "m",
+        "acme",
+        1,
+        &json!({"effect":"call","request":{"method":"POST"}}),
+    )
+    .await
+    .unwrap();
+    let claim = machines::claim_calls(&mut worker, 1, Duration::from_secs(60))
+        .await
+        .unwrap()
+        .remove(0);
+
+    // Hold the row so the closer commits a stop but must defer settlement.
+    let mut tx = worker.begin().await.unwrap();
+    sqlx::query("SELECT id FROM machine_effects WHERE id=$1 FOR UPDATE")
+        .bind(claim.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    machines::cancel_dispatch(&mut closer, "m", None)
+        .await
+        .unwrap();
+    for error in [None, Some("refused")] {
+        assert!(
+            !machines::finish_call(&mut tx, &claim, &json!({}), error)
+                .await
+                .unwrap()
+        );
+    }
+    machines::retry_call(&mut tx, &claim, "late", Duration::ZERO)
+        .await
+        .unwrap();
+    let untouched: bool = sqlx::query_scalar(
+        "SELECT status='pending' AND claimed_until IS NOT NULL AND error IS NULL
+         AND NOT uncertain AND NOT dispatch_canceled FROM machine_effects WHERE id=$1",
+    )
+    .bind(claim.id)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(untouched);
+    tx.commit().await.unwrap();
+    assert!(machines::settle_stops(&mut closer, None).await.unwrap());
+    let history = daimyo_store::execution::history(&mut closer, "m", 0)
+        .await
+        .unwrap();
+    assert_eq!(history["uncertain"], json!([claim.id]));
+}

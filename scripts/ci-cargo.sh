@@ -57,7 +57,7 @@ key=$(
     {
         rustc -vV
         echo "${RUSTFLAGS:-}"
-        git ls-files -s -- .cargo .sqlx crates/daimyo-store/migrations scripts/prepare-molecule.sh
+        git ls-files -s -- .cargo .sqlx crates/daimyo-store/migrations scripts/prepare-molecule.sh harness/molecule/patches
     } | git hash-object --stdin
 )
 if [[ $(cat "$slot/key" 2>/dev/null || :) == "$key" ]]; then
