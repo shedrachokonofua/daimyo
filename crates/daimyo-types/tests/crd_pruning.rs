@@ -406,6 +406,7 @@ fn kind_name(kind: &StepKind) -> &'static str {
         StepKind::Approval(_) => "approval",
         StepKind::WaitEvent(_) => "waitEvent",
         StepKind::Timer(_) => "timer",
+        StepKind::AcquireLease(_) => "acquireLease",
         StepKind::Parallel(_) => "parallel",
         StepKind::Map(_) => "map",
         StepKind::Board(_) => "board",
@@ -455,6 +456,7 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             subject: "daimyo.org.ext.ci".to_owned(),
             filter: Some("true".to_owned()),
         }),
+        StepKind::AcquireLease(daimyo_types::crd::WorkflowLeaseStep{resource:"repo/main".into()}),
         StepKind::Timer(TimerStep {
             duration: Some(duration("1h")),
             until: Some("now".to_owned()),
@@ -571,7 +573,7 @@ fn every_step_kind_survives_structural_pruning_at_every_depth() {
         .iter()
         .map(|step| kind_name(&step.kind))
         .collect();
-    assert_eq!(kinds.len(), 14, "every step kind is covered: {kinds:?}");
+    assert_eq!(kinds.len(), 15, "every step kind is covered: {kinds:?}");
     spec.validate().expect("the covering workflow is valid");
 
     let crd = serde_json::to_value(Workflow::crd()).expect("CRD serializes");

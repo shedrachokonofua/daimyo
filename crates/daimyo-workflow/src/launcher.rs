@@ -262,6 +262,16 @@ pub trait TaskLauncher: Send + Sync {
         }
     }
 
+    /// Reauthorize the pinned workflow before taking a project lease.
+    async fn authorize_workflow_lease(
+        &self,
+        _principal: &Principal,
+        _project: &ProjectName,
+        _workflow: &str,
+    ) -> Result<(), Problem> {
+        Err(Problem::new(ProblemKind::PolicyDenied).with_detail("workflow leases unavailable"))
+    }
+
     /// Check board access through the swarm service before persisting any handle.
     async fn authorize_board(
         &self,

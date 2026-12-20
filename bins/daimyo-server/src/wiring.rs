@@ -1212,6 +1212,40 @@ impl AdmissionLauncher {
 
 #[async_trait]
 impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
+    async fn authorize_workflow_lease(
+        &self,
+        principal: &daimyo_types::principal::Principal,
+        project: &daimyo_types::ids::ProjectName,
+        workflow: &str,
+    ) -> Result<(), daimyo_types::problem::Problem> {
+        use daimyo_authz::{Action, AuthzRequest, Resource};
+        use daimyo_types::problem::{Problem, ProblemKind};
+        let request = AuthzRequest {
+            principal: principal.clone(),
+            action: Action::WorkflowStart,
+            resource: Resource::Workflow {
+                org: principal.org().clone(),
+                project: project.clone(),
+                workflow: workflow.into(),
+            },
+            context: Default::default(),
+        };
+        let decision = self
+            .deps
+            .authz
+            .authorizer(principal.org())
+            .await?
+            .authorize(&self.deps.store, &request, None)
+            .await
+            .map_err(|_| Problem::new(ProblemKind::Unavailable))?;
+        if !decision.allowed {
+            return Err(
+                Problem::new(ProblemKind::PolicyDenied).with_detail("workflow lease denied")
+            );
+        }
+        Ok(())
+    }
+
     async fn authorize_workflow_signal(
         &self,
         principal: &daimyo_types::principal::Principal,

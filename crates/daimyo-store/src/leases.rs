@@ -222,20 +222,70 @@ pub async fn acquire(conn: &mut PgConnection, req: &Request) -> Result<LeaseRow>
     .bind(req.ttl_secs)
     .execute(&mut *conn)
     .await?;
-    let granted = promote(conn, &req.org_id, &req.scope_kind, &req.scope_id).await?;
-    match granted.into_iter().find(|l| l.id == req.id) {
-        Some(row) => Ok(row),
-        None => lease(
-            sqlx::query(concat!(
-                "SELECT ",
-                lease_columns!(),
-                " FROM leases WHERE id = $1"
-            ))
-            .bind(&req.id)
-            .fetch_one(conn)
-            .await?,
-        ),
+    // An acquisition must not silently promote *other* waiters before
+    // the release reconciler can send their grant notifications.
+    let rows = in_scope(conn, &req.org_id, &req.scope_kind, &req.scope_id).await?;
+    let (held, waiting): (Vec<_>, Vec<_>) = rows.into_iter().partition(|l| l.status == "held");
+    if !waiting
+        .iter()
+        .any(|l| l.id != req.id && conflicts(&l.resource, &req.resource))
+        && grantable(&req.mode, &req.resource, req.capacity, &held)
+    {
+        return grant(conn, &req.id).await;
     }
+    lease(
+        sqlx::query(concat!(
+            "SELECT ",
+            lease_columns!(),
+            " FROM leases WHERE id=$1"
+        ))
+        .bind(&req.id)
+        .fetch_one(conn)
+        .await?,
+    )
+}
+
+/// Try an exclusive lease for one workflow step. The workflow row is
+/// locked before its scope, so a concurrent close cannot leave a late grant.
+/// Busy steps use workflow retries, never a second queue of workflow waiters.
+pub async fn acquire_for_run(
+    conn: &mut PgConnection,
+    run: &str,
+    path: &str,
+    resource: &str,
+) -> Result<Option<LeaseRow>> {
+    let (org, project): (String, String) = sqlx::query_as(
+        "SELECT org_id,project FROM workflow_runs WHERE id=$1 AND state='running' FOR UPDATE",
+    )
+    .bind(run)
+    .fetch_one(&mut *conn)
+    .await?;
+    lock_scope(conn, &org, "project", &project).await?;
+    let rows = in_scope(conn, &org, "project", &project).await?;
+    let holder = format!("workflow:{run}");
+    if let Some(row) = rows
+        .iter()
+        .find(|l| l.holder_instance == holder && l.holder_name == path)
+    {
+        return Ok((row.resource == resource).then(|| row.clone()));
+    }
+    if !grantable("exclusive", resource, None, &rows) {
+        return Ok(None);
+    }
+    let id = ulid::Ulid::generate().to_string();
+    sqlx::query("INSERT INTO leases
+        (id,org_id,scope_kind,scope_id,resource,mode,holder_instance,holder_run_id,holder_name,release_on,status)
+        VALUES ($1,$2,'project',$3,$4,'exclusive',$5,$6,$7,'run','waiting')")
+        .bind(&id).bind(org).bind(project).bind(resource).bind(holder).bind(run).bind(path)
+        .execute(&mut *conn).await?;
+    grant(conn, &id).await.map(Some)
+}
+
+/// Consume release notices in the same transaction as promotion and delivery.
+async fn workflow_releases(conn: &mut PgConnection) -> Result<Vec<(String, String, String)>> {
+    Ok(sqlx::query_as("DELETE FROM workflow_lease_releases WHERE lease_id IN
+        (SELECT lease_id FROM workflow_lease_releases ORDER BY lease_id LIMIT 64 FOR UPDATE SKIP LOCKED)
+        RETURNING org_id,'project'::text,project").fetch_all(conn).await?)
 }
 
 /// Grants waiters of a scope in FIFO order while they fit. A waiter never
@@ -397,13 +447,13 @@ pub async fn held_by_session(
 async fn lock_scopes(
     conn: &mut PgConnection,
     mut scopes: Vec<(String, String, String)>,
-) -> Result<()> {
+) -> Result<Vec<(String, String, String)>> {
     scopes.sort();
     scopes.dedup();
     for (org, kind, id) in &scopes {
         lock_scope(conn, org, kind, id).await?;
     }
-    Ok(())
+    Ok(scopes)
 }
 
 /// Leases (held and waiting) of an instance.
@@ -443,13 +493,21 @@ pub async fn in_scope(
     .collect()
 }
 
+/// Notifications and promotions to finish in the sweeping transaction.
+pub struct LeaseSweep {
+    /// Machine grants that expired.
+    pub expired: Vec<LeaseRow>,
+    /// Locked scopes to promote once, including released workflow scopes.
+    pub scopes: Vec<(String, String, String)>,
+}
+
 /// Renews the held leases of live instances (auto-heartbeat) and removes
-/// expired leases of instances that are no longer active. Returns the
-/// expired leases.
+/// expired leases. Lock every scope needing promotion in one global order
+/// across machine expiry and workflow release.
 pub async fn heartbeat_and_expire(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
-) -> Result<Vec<LeaseRow>> {
+) -> Result<LeaseSweep> {
     sqlx::query(
         "UPDATE leases l SET expires_at = $1 + make_interval(secs => l.ttl_secs) \
          FROM machine_instances mi WHERE mi.id = l.holder_instance AND mi.status = 'active' \
@@ -458,15 +516,16 @@ pub async fn heartbeat_and_expire(
     .bind(now)
     .execute(&mut *conn)
     .await?;
-    let scopes: Vec<(String, String, String)> = sqlx::query_as(
+    let mut scopes: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT DISTINCT org_id, scope_kind, scope_id FROM leases WHERE status = 'held' \
          AND expires_at IS NOT NULL AND expires_at <= $1",
     )
     .bind(now)
     .fetch_all(&mut *conn)
     .await?;
-    lock_scopes(conn, scopes).await?;
-    sqlx::query(concat!(
+    scopes.extend(workflow_releases(conn).await?);
+    let scopes = lock_scopes(conn, scopes).await?;
+    let expired=sqlx::query(concat!(
         "DELETE FROM leases WHERE status = 'held' AND expires_at IS NOT NULL AND expires_at <= $1 RETURNING ",
         lease_columns!()
     ))
@@ -475,7 +534,8 @@ pub async fn heartbeat_and_expire(
     .await?
     .into_iter()
     .map(lease)
-    .collect()
+    .collect::<Result<_>>()?;
+    Ok(LeaseSweep { expired, scopes })
 }
 
 /// Every waiting lease with the holders it waits behind: edges of the

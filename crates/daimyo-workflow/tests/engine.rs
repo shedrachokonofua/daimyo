@@ -293,6 +293,20 @@ impl FakeLauncher {
 
 #[async_trait]
 impl TaskLauncher for FakeLauncher {
+    async fn authorize_workflow_lease(
+        &self,
+        principal: &Principal,
+        project: &daimyo_types::ids::ProjectName,
+        workflow: &str,
+    ) -> Result<(), Problem> {
+        if principal.org().as_str() == ORG && project.as_str() == PROJECT && workflow != "forbidden"
+        {
+            Ok(())
+        } else {
+            Err(Problem::new(ProblemKind::PolicyDenied))
+        }
+    }
+
     async fn authorize_workflow_signal(
         &self,
         principal: &Principal,
@@ -5977,4 +5991,57 @@ async fn role_assignee_request_queues_for_pool_and_retries_unassigned() {
     .await;
     let bad = w.start("bad-role", json!({"s":swarm})).await;
     assert_eq!(w.drain(&bad, 3).await, WorkflowRunState::Failed);
+}
+
+#[tokio::test]
+async fn workflow_leases_are_authorized_exclusive_fenced_and_released_at_run_end() {
+    let w = World::new(&[]).await;
+    let take = json!({"id":"take","acquireLease":{"resource":"deploy/prod"}});
+    let pause = json!({"id":"pause","timer":{"duration":"1h"}});
+    for (name, steps) in [
+        ("forbidden", json!([take])),
+        ("hold", json!([take, pause])),
+        ("success", json!([take])),
+        (
+            "failure",
+            json!([take,{"id":"conflict","acquireLease":{"resource":"deploy"}}]),
+        ),
+    ] {
+        w.mirror(name, spec(steps)).await;
+    }
+    let mut db = w.store.engine_conn().await.unwrap();
+    let count = "SELECT count(*) FROM leases WHERE holder_run_id IS NOT NULL";
+    let denied = w.start("forbidden", json!({})).await;
+    assert_eq!(w.drain(&denied, 3).await, WorkflowRunState::Failed);
+    let id = w.start("hold", json!({})).await;
+    assert_eq!(w.drain(&id, 3).await, WorkflowRunState::Running);
+    let first=sqlx::query_scalar::<_,i64>("SELECT fencing_token FROM leases WHERE holder_run_id=$1 AND status='held' AND scope_kind='project' AND scope_id=$2")
+        .bind(&id).bind(PROJECT).fetch_one(&mut *db).await.unwrap();
+    let busy = w.start("success", json!({})).await;
+    assert_eq!(w.drain(&busy, 3).await, WorkflowRunState::Failed);
+    w.admission().cancel(&user(), &id).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(count)
+            .fetch_one(&mut *db)
+            .await
+            .unwrap(),
+        0
+    );
+    for (name, state) in [
+        ("failure", WorkflowRunState::Failed),
+        ("success", WorkflowRunState::Succeeded),
+    ] {
+        let next = w.start(name, json!({})).await;
+        assert_eq!(w.drain(&next, 4).await, state);
+        let token=sqlx::query_scalar::<_,i64>("SELECT (output->>'fencingToken')::bigint FROM workflow_steps WHERE workflow_run_id=$1 AND step_type='acquireLease' AND output IS NOT NULL")
+            .bind(next).fetch_one(&mut *db).await.unwrap();
+        assert!(token > first);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(count)
+                .fetch_one(&mut *db)
+                .await
+                .unwrap(),
+            0
+        );
+    }
 }

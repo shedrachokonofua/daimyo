@@ -839,6 +839,7 @@ pub fn step_type_name(kind: &StepKind) -> &'static str {
         StepKind::Approval(_) => "approval",
         StepKind::WaitEvent(_) => "waitEvent",
         StepKind::Timer(_) => "timer",
+        StepKind::AcquireLease(_) => "acquireLease",
         StepKind::Parallel(_) => "parallel",
         StepKind::Map(_) => "map",
         StepKind::Board(_) => "board",

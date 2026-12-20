@@ -7772,3 +7772,39 @@ async fn exhausted_worker_settlement_wakes_the_parent_once_without_result_data()
         "recover"
     );
 }
+
+#[tokio::test]
+async fn workflow_lease_close_promotes_a_waiting_machine_with_a_new_fence() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO workflow_runs(id,org_id,project,workflow,generation,input,state,trigger,principal)
+      VALUES('holder',$1,$2,'example',1,'{}','running','{}','owner')")
+        .bind(ORG).bind(PROJECT).execute(&mut *tx).await.unwrap();
+    let old = daimyo_store::leases::acquire_for_run(&mut tx, "holder", "take", "repo")
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    let spec=serde_json::from_value(json!({"machine":{"initial":"wait","states":{
+        "wait":{"enter":[{"acquireLease":{"name":"lock","scope":"project","resource":"repo/main","releaseOn":"run"}}],
+            "on":[{"event":{"kind":"lease","name":"granted"},"to":"ready","assign":{"token":"event.payload.token"}}]},
+        "ready":{"on":[]}
+    }}})).unwrap();
+    let api = h.swarms();
+    let machine = api
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    assert_eq!(machine.state, "wait");
+    let mut db = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET state='timed_out' WHERE id='holder'")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    let v = until_swarm(&h, &swarm.id, "lease promoted", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "ready")
+    })
+    .await;
+    assert!(v.machine.unwrap().data["token"].as_i64().unwrap() > old.fencing_token.unwrap());
+}

@@ -4378,6 +4378,7 @@ fn step_schema(generator: &mut schemars::SchemaGenerator, depth: usize) -> schem
             "approval": generator.subschema_for::<ApprovalStep>(),
             "waitEvent": generator.subschema_for::<WaitEventStep>(),
             "timer": generator.subschema_for::<TimerStep>(),
+            "acquireLease": generator.subschema_for::<WorkflowLeaseStep>(),
             "workflow": generator.subschema_for::<WorkflowCallStep>(),
             "call": generator.subschema_for::<CallStep>(),
             "swarm": generator.subschema_for::<SwarmStep>(),
@@ -4754,6 +4755,15 @@ pub struct MachineTransition {
     pub with: Option<String>,
 }
 
+/// Acquire a literal resource in the pinned workflow's own project.
+/// The step path is its local name. Busy resources use the step retry policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowLeaseStep {
+    /// Exclusive resource key, with slash-separated segments.
+    pub resource: String,
+}
+
 /// The body of a step: exactly one variant (§11.1).
 ///
 /// `condition` is a CEL string sitting next to `then` and `else`, matching the
@@ -4771,6 +4781,8 @@ pub enum StepKind {
     WaitEvent(WaitEventStep),
     /// Wait for a duration or until a timestamp.
     Timer(TimerStep),
+    /// Acquire an exclusive project lease until this run closes.
+    AcquireLease(WorkflowLeaseStep),
     /// Run branches concurrently.
     Parallel(ParallelStep),
     /// Run a sub-graph for each element of a CEL list.
@@ -4828,7 +4840,7 @@ impl StepKind {
                     out.push((format!("{path}.agent.session.key"), session.key.as_str()));
                 }
             }
-            Self::Approval(_) => {}
+            Self::Approval(_) | Self::AcquireLease(_) => {}
             Self::WaitEvent(step) => {
                 if let Some(filter) = &step.filter {
                     out.push((format!("{path}.waitEvent.filter"), filter.as_str()));
@@ -5023,6 +5035,19 @@ fn validate_kind(
     grants: &BTreeMap<&str, &GrantSpec>,
 ) -> Result<(), String> {
     match kind {
+        StepKind::AcquireLease(step) => {
+            let r = &step.resource;
+            if r.starts_with('=')
+                || r.trim() != r
+                || r.chars().any(char::is_control)
+                || r.split('/').any(|part| matches!(part, "" | "." | ".."))
+            {
+                return Err(format!(
+                    "{path}.acquireLease.resource must be a literal project resource"
+                ));
+            }
+            Ok(())
+        }
         StepKind::Map(step) => {
             if step.max_concurrency == 0 {
                 return Err(format!("{path}.map.maxConcurrency must be at least 1"));
@@ -5855,6 +5880,27 @@ spec:
         ] {
             assert!(spec(invalid).validate().is_err());
         }
+    }
+
+    #[test]
+    fn workflow_lease_accepts_only_declared_project_resources() {
+        let spec = |resource: &str| {
+            serde_json::from_value::<WorkflowSpec>(json!({
+                "project":"tests","input":{"schema":{"type":"object"}},
+                "steps":[{"id":"take","acquireLease":{"resource":resource}}]
+            }))
+            .unwrap()
+        };
+        spec("repo/main").validate().unwrap();
+        for invalid in ["", "=input.resource", "repo/../main", "/main", "repo//main"] {
+            assert!(spec(invalid).validate().is_err());
+        }
+        assert!(
+            serde_json::from_value::<WorkflowStep>(json!({
+                "id":"take","acquireLease":{"resource":"repo","scope":"org"}
+            }))
+            .is_err()
+        );
     }
 
     #[test]

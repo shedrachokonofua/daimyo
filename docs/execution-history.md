@@ -109,3 +109,25 @@ to correlate retries and `itemId` to match the work being supervised.
 An invalid identifier becomes null. The parent receives a fixed
 `retries_exhausted` reason and attempt count. Results and raw errors stay
 out of the forwarded event. The item can still need recovery.
+
+### Workflow leases
+
+A standalone workflow can take an exclusive lease for its remaining run.
+
+```yaml
+- id: take
+  acquireLease:
+    resource: deploy/staging
+```
+
+The step rechecks `workflow::start` for the pinned workflow and uses its
+own project. Resource keys are literal, so a caller cannot select a different
+lock through run input. A conflicting holder or earlier waiter makes the
+step fail. Use the ordinary step retry policy to wait. Subsequent steps
+can pass the output's `fencingToken` to a service that rejects stale writes.
+Machines and workflows share the same resource hierarchy and token sequence.
+
+Migration 0140 releases the lease in the transaction that ends the run,
+including success, failure, timeout, cancellation and continuation. A successor
+must acquire its own grant. Durable release notices let the machine reconciler
+promote queued waiters even after a restart.

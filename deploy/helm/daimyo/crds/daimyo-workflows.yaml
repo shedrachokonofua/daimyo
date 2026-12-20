@@ -681,6 +681,17 @@ spec:
                 items:
                   description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
                   properties:
+                    acquireLease:
+                      description: |-
+                        Acquire a literal resource in the pinned workflow's own project.
+                        The step path is its local name. Busy resources use the step retry policy.
+                      properties:
+                        resource:
+                          description: Exclusive resource key, with slash-separated segments.
+                          type: string
+                      required:
+                      - resource
+                      type: object
                     agent:
                       description: 'An `agent` step: one task of an operation (§11.1).'
                       properties:
@@ -891,6 +902,17 @@ spec:
                       items:
                         description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
                         properties:
+                          acquireLease:
+                            description: |-
+                              Acquire a literal resource in the pinned workflow's own project.
+                              The step path is its local name. Busy resources use the step retry policy.
+                            properties:
+                              resource:
+                                description: Exclusive resource key, with slash-separated segments.
+                                type: string
+                            required:
+                            - resource
+                            type: object
                           agent:
                             description: 'An `agent` step: one task of an operation (§11.1).'
                             properties:
@@ -1549,6 +1571,17 @@ spec:
                           items:
                             description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
                             properties:
+                              acquireLease:
+                                description: |-
+                                  Acquire a literal resource in the pinned workflow's own project.
+                                  The step path is its local name. Busy resources use the step retry policy.
+                                properties:
+                                  resource:
+                                    description: Exclusive resource key, with slash-separated segments.
+                                    type: string
+                                required:
+                                - resource
+                                type: object
                               agent:
                                 description: 'An `agent` step: one task of an operation (§11.1).'
                                 properties:
@@ -2218,6 +2251,17 @@ spec:
                           items:
                             description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
                             properties:
+                              acquireLease:
+                                description: |-
+                                  Acquire a literal resource in the pinned workflow's own project.
+                                  The step path is its local name. Busy resources use the step retry policy.
+                                properties:
+                                  resource:
+                                    description: Exclusive resource key, with slash-separated segments.
+                                    type: string
+                                required:
+                                - resource
+                                type: object
                               agent:
                                 description: 'An `agent` step: one task of an operation (§11.1).'
                                 properties:
@@ -2868,6 +2912,17 @@ spec:
                     onFailure:
                       description: Compensation step run when this step fails after retries.
                       properties:
+                        acquireLease:
+                          description: |-
+                            Acquire a literal resource in the pinned workflow's own project.
+                            The step path is its local name. Busy resources use the step retry policy.
+                          properties:
+                            resource:
+                              description: Exclusive resource key, with slash-separated segments.
+                              type: string
+                          required:
+                          - resource
+                          type: object
                         agent:
                           description: 'An `agent` step: one task of an operation (§11.1).'
                           properties:
@@ -3518,6 +3573,17 @@ spec:
                             items:
                               description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
                               properties:
+                                acquireLease:
+                                  description: |-
+                                    Acquire a literal resource in the pinned workflow's own project.
+                                    The step path is its local name. Busy resources use the step retry policy.
+                                  properties:
+                                    resource:
+                                      description: Exclusive resource key, with slash-separated segments.
+                                      type: string
+                                  required:
+                                  - resource
+                                  type: object
                                 agent:
                                   description: 'An `agent` step: one task of an operation (§11.1).'
                                   properties:
@@ -4396,6 +4462,17 @@ spec:
                       items:
                         description: 'One step of a workflow graph (§11.1): `id`, the shared fields and exactly one step kind.'
                         properties:
+                          acquireLease:
+                            description: |-
+                              Acquire a literal resource in the pinned workflow's own project.
+                              The step path is its local name. Busy resources use the step retry policy.
+                            properties:
+                              resource:
+                                description: Exclusive resource key, with slash-separated segments.
+                                type: string
+                            required:
+                            - resource
+                            type: object
                           agent:
                             description: 'An `agent` step: one task of an operation (§11.1).'
                             properties:

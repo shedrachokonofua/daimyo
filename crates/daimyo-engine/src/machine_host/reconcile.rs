@@ -278,10 +278,11 @@ pub(super) async fn apply_outboxed(
 /// instance and waited for the scope (found by the `leases` model).
 async fn sweep_leases(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-    let expired = daimyo_store::leases::heartbeat_and_expire(&mut tx, Utc::now())
-        .await
-        .map_err(unavailable)?;
-    if expired.is_empty() {
+    let daimyo_store::leases::LeaseSweep { expired, scopes } =
+        daimyo_store::leases::heartbeat_and_expire(&mut tx, Utc::now())
+            .await
+            .map_err(unavailable)?;
+    if expired.is_empty() && scopes.is_empty() {
         tx.commit().await.map_err(unavailable)?;
         return Ok(false);
     }
@@ -308,14 +309,11 @@ async fn sweep_leases(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
             machines::TryLock::Busy => return Ok(false),
             machines::TryLock::Missing => {}
         }
-        let grants = daimyo_store::leases::promote(
-            &mut tx,
-            &lease.org_id,
-            &lease.scope_kind,
-            &lease.scope_id,
-        )
-        .await
-        .map_err(unavailable)?;
+    }
+    for (org, kind, scope) in scopes {
+        let grants = daimyo_store::leases::promote(&mut tx, &org, &kind, &scope)
+            .await
+            .map_err(unavailable)?;
         for grant in &grants {
             match machines::try_lock(&mut tx, &grant.holder_instance)
                 .await

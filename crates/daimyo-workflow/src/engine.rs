@@ -2382,6 +2382,36 @@ async fn start_step(
                 .await
                 .map_err(into_problem)?;
         }
+        StepKind::AcquireLease(ask) => {
+            let principal = workflow_principal(run)?;
+            let project = run.project.parse().map_err(into_problem)?;
+            deps.tasks
+                .authorize_workflow_lease(&principal, &project, &run.workflow)
+                .await
+                .map_err(admission_error)?;
+            let lease = daimyo_store::leases::acquire_for_run(conn, &run.id, path, &ask.resource)
+                .await
+                .map_err(into_problem)?
+                .ok_or_else(|| StartError::Step("project lease is busy".into()))?;
+            insert_step(
+                conn,
+                run,
+                path,
+                &step.id,
+                "acquireLease",
+                attempt,
+                Some(json!({"resource":ask.resource})),
+                None,
+                None,
+                None,
+            )
+            .await?;
+            let row = workflow_steps::get(conn, &run.id, path, attempt)
+                .await
+                .map_err(into_problem)?
+                .ok_or_else(|| into_problem("lease step vanished"))?;
+            complete_step(conn,run,&row,&json!({"resource":lease.resource,"scope":"project","fencingToken":lease.fencing_token})).await?;
+        }
         StepKind::Call(call_step) => {
             let org_openbao_path = orgs::get(conn, &run.org_id)
                 .await

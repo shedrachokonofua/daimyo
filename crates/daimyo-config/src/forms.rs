@@ -111,6 +111,7 @@ async fn resolve_kind_inner(
         | StepKind::Await(_)
         | StepKind::Agent(_)
         | StepKind::WaitEvent(_)
+        | StepKind::AcquireLease(_)
         | StepKind::Timer(_)
         | StepKind::Workflow(_)
         | StepKind::Call(_)
