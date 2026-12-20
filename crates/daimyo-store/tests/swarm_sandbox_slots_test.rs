@@ -645,3 +645,69 @@ async fn a_successful_reset_clears_failures_across_tenants() {
         );
     }
 }
+
+#[tokio::test]
+async fn legacy_releases_clear_partial_failures_but_cannot_touch_exhausted_slots() {
+    use swarm_sandbox_slots as slots;
+    // Keep the pre-0137 statements here. The current helpers already
+    // enforce the budget and would mask a missing database fence.
+    const RETRY: &str =
+        "UPDATE swarm_sandbox_slots SET generation = generation + 1, updated_at = now()
+        WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing'
+        RETURNING generation";
+    const FINISH: &str = "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL,
+        alias = NULL, updated_at = now()
+        WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing'";
+
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut conn).await;
+    let sandbox = pod(&mut conn, &swarm, slots::RESET_FAILURE_LIMIT).await;
+    for failures in 1..=slots::RESET_FAILURE_LIMIT {
+        let slot = failures - 1;
+        sqlx::query(
+            "UPDATE swarm_sandbox_slots SET state = 'releasing', session_id = $3,
+            reset_failures = $4 WHERE sandbox_id = $1 AND slot = $2",
+        )
+        .bind(&sandbox)
+        .bind(slot)
+        .bind(ulid())
+        .bind(failures)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let exhausted = failures == slots::RESET_FAILURE_LIMIT;
+        let retry = sqlx::query_scalar::<_, i64>(RETRY)
+            .bind(&sandbox)
+            .bind(slot)
+            .bind(0_i64)
+            .fetch_optional(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(retry, (!exhausted).then_some(1));
+        let generation = retry.unwrap_or(0);
+        let finish = sqlx::query(FINISH)
+            .bind(&sandbox)
+            .bind(slot)
+            .bind(generation)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(finish.rows_affected(), u64::from(!exhausted));
+        let row: (String, i64, i32) = sqlx::query_as(
+            "SELECT state, generation, reset_failures FROM swarm_sandbox_slots
+             WHERE sandbox_id = $1 AND slot = $2",
+        )
+        .bind(&sandbox)
+        .bind(slot)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        if exhausted {
+            assert_eq!(row, ("releasing".into(), 0, failures));
+        } else {
+            assert_eq!(row, ("free".into(), 1, 0));
+        }
+    }
+    assert!(slots::clear_pod(&mut conn, &swarm, &sandbox).await.unwrap());
+}
