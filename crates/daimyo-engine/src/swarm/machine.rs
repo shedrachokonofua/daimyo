@@ -635,6 +635,13 @@ pub(crate) struct Scan {
     renewals: (String, String),
 }
 
+impl Scan {
+    /// A quiet page does not imply the rest of either scan is idle.
+    pub(crate) fn has_more(&self) -> bool {
+        !self.pools.0.is_empty() || !self.renewals.0.is_empty()
+    }
+}
+
 /// Keep a single lookahead row out of the page. Restart from the
 /// beginning on the pass after the last page, even if nothing changed.
 fn page<T, K: Default>(rows: &mut Vec<T>, limit: usize, key: impl FnOnce(&T) -> K) -> K {
@@ -1697,6 +1704,24 @@ impl Swarms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_stays_active_until_both_cursors_wrap() {
+        let mut scan = Scan::default();
+        assert!(!scan.has_more());
+        let mut pools = vec![("a".to_owned(), false), ("b".to_owned(), true)];
+        let mut renewals = vec![
+            ("a".to_owned(), "first".to_owned()),
+            ("a".to_owned(), "next".to_owned()),
+        ];
+        scan.pools = page(&mut pools, 1, Clone::clone);
+        assert!(scan.has_more());
+        scan.renewals = page(&mut renewals, 1, Clone::clone);
+        scan.pools = page(&mut pools, 1, Clone::clone);
+        assert!(scan.has_more());
+        scan.renewals = page(&mut renewals, 1, Clone::clone);
+        assert!(!scan.has_more());
+    }
 
     #[test]
     fn role_aliases_are_the_role_or_numbered() {

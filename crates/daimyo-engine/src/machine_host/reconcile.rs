@@ -310,14 +310,14 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
     let mut scan = Default::default();
     let mut idle = Duration::from_millis(250);
     loop {
-        let worked = match tick_at(&deps, &mut scan).await {
-            Ok(worked) => worked,
+        let keep_polling = match tick_at(&deps, &mut scan).await {
+            Ok(worked) => worked || scan.has_more(),
             Err(problem) => {
                 warn!(?problem, "machine loop tick failed");
                 false
             }
         };
-        idle = if worked {
+        idle = if keep_polling {
             Duration::from_millis(50)
         } else {
             (idle * 2).min(Duration::from_secs(2))
