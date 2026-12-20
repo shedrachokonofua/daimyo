@@ -342,7 +342,6 @@ async fn execute_http(
 
 /// Executes an `mcp` grant `tools/call` step.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 async fn execute_mcp(
     http: &reqwest::Client,
     secrets: &dyn SecretStore,
