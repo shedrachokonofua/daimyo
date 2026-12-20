@@ -4518,6 +4518,16 @@ pub struct StepBackoff {
     pub max: Duration,
 }
 
+impl StepBackoff {
+    /// Exponential delay after a one-based failed attempt.
+    pub fn delay_seconds(&self, attempt: u32) -> u64 {
+        self.initial
+            .as_secs()
+            .saturating_mul(1_u64 << attempt.saturating_sub(1).min(16))
+            .min(self.max.as_secs())
+    }
+}
+
 /// A typed request to a swarm member.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

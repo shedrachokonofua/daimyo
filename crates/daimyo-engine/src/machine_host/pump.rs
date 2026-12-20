@@ -353,6 +353,7 @@ pub(super) async fn apply_decision(
                 cancel_for(conn, &instance.id, "machine_stopped").await?;
             }
             Effect::RunTurn {
+                retry,
                 operation,
                 input,
                 model,
@@ -363,6 +364,22 @@ pub(super) async fn apply_decision(
             } => {
                 let (Host::Session(row), Some(deps)) = (&mut *host_row, deps) else {
                     continue;
+                };
+                let fences = if retry.is_some() {
+                    if !retry_authorized(deps, conn, principal, row).await {
+                        turn_refused(conn, instance, &key, "session use denied").await?;
+                        continue;
+                    }
+                    let Some(fences) = daimyo_store::leases::turn_fences(conn, &instance.id)
+                        .await
+                        .map_err(unavailable)?
+                    else {
+                        turn_refused(conn, instance, &key, "lease expired").await?;
+                        continue;
+                    };
+                    Some(fences)
+                } else {
+                    None
                 };
                 let operation = match operation.as_deref().map(OperationName::new) {
                     Some(Ok(op)) => Some(op),
@@ -389,6 +406,24 @@ pub(super) async fn apply_decision(
                     *context,
                 )
                 .await;
+                if let (Some(policy), Ok(view)) = (retry, &turn)
+                    && view.steer.is_none()
+                {
+                    let request = json!({"state":instance.state,"visit":decision.snapshot.visit,
+                       "definition":instance.def_hash,"operation":view.task.operation,
+                       "effect":effect,"fences":fences});
+                    machines::pin_attempt(
+                        conn,
+                        &instance.id,
+                        view.task.id.as_str(),
+                        &key,
+                        1,
+                        &request,
+                        policy,
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                }
                 settle_turn(conn, instance, row, &key, turn, out).await?;
             }
             Effect::Steer { input } | Effect::Interrupt { input } => {

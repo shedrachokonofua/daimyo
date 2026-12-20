@@ -3874,12 +3874,24 @@ fn render_machine(view: &serde_json::Value) -> String {
         view["status"].as_str().unwrap_or("?"),
         view["visit"],
         view["transitions"],
-        if view["turnInFlight"].as_bool() == Some(true) {
+        if view["turnAttempt"]["retryAt"].is_string() {
+            ", waiting to retry"
+        } else if view["turnInFlight"].as_bool() == Some(true) {
             ", turn running"
         } else {
             ""
         },
     );
+    if let Some(n) = view["turnAttempt"]["attempt"].as_u64() {
+        let _ = writeln!(
+            out,
+            "attempt {n}{}",
+            view["turnAttempt"]["retryAt"]
+                .as_str()
+                .map(|t| format!(", retry at {t}"))
+                .unwrap_or_default()
+        );
+    }
     if let Some(failure) = view["failure"].as_str() {
         let _ = writeln!(out, "failed: {failure}");
     }
@@ -4000,6 +4012,15 @@ mod machine_tests {
         assert!(text.contains("#9 signal:later from user:a (user)"));
         assert!(text.contains("timer @timeout (timeout)"));
         assert!(text.contains("decision 5: build -> review"));
+    }
+
+    #[test]
+    fn machine_view_distinguishes_backoff_from_running() {
+        let view = render_machine(
+            &json!({"turnInFlight":true,"turnAttempt":{"attempt":2,"retryAt":"2026-12-20T12:00:00Z"}}),
+        );
+        assert!(view.contains("waiting to retry"));
+        assert!(view.contains("attempt 2, retry at 2026-12-20T12:00:00Z"));
     }
 
     #[test]

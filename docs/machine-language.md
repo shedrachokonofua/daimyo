@@ -54,3 +54,38 @@ Workflow machine transitions and onFailure edges share the same let syntax
 before when and with. Workflow data denotes the visit input, input retains
 the workflow input, and the edge sees the usual steps and error bindings.
 Derived calls are available on edges and at return/continue.
+
+## Session turn retries
+
+Instead of persisting a copy of turnInput and looping through an alarm state
+on every failure, a Builder can opt into retries of safe launch failures.
+
+```yaml
+- runTurn:
+    operation: implement
+    input: event.payload
+    retry:
+      attempts: 3
+      on: [start, availability_hold]
+      backoff: {initial: 5s, max: 1m}
+```
+
+Attempts include the initial admission (2–16). The workflow backoff rule
+doubles the delay to a ceiling of at most one day. The session supervisor
+must certify a pending turn failed before execution. This excludes crashes,
+loss, timeouts, cancellation, rejected admissions and all model outcomes,
+including blocked or disputed work. No absence of tool receipts can prove a
+mutation was safe to repeat. Keep application recovery for those cases.
+
+Each admitted attempt has a task and a machine_turn_attempts record keyed by
+the original effect and attempt number. The machine continues waiting during
+backoff. The ordinary missed-completion scan resumes after restart using
+the pinned operation, input, context and capabilities. Replacement of the
+awaited task, session close, visit change or a changed or expired lease
+prevents another launch. Heartbeats extend only live leases. A sweep after
+expiry retires the token, even if the holder is still active. Re-admission checks session use and the current
+grant ceiling. Retries queue without repeating an interrupt or steering.
+Only the final outcome reaches turnEnded while the machine still owns the
+turn. Apply 0141 before upgrading the server. Enable new language features
+only after every evaluator understands them.
+The session machine view and daimyoctl expose turnAttempt with attempt, effectKey and optional retryAt.

@@ -212,6 +212,9 @@ fn completion(
 pub enum Effect {
     /// Run a turn.
     RunTurn {
+        /// Optional pre-execution retries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry: Option<daimyo_types::machine::TurnRetry>,
         /// Operation; `None` keeps the session's.
         operation: Option<String>,
         /// Turn input.
@@ -1377,12 +1380,16 @@ fn run_turn(
     };
     let mut arrival = arrival(state, decision.snapshot.turn_in_flight, trigger);
     // Steering would silently execute the input under the running operation.
-    if action.select.is_some() && arrival == Arrival::Steer {
+    if (action.select.is_some() || action.retry.is_some()) && arrival == Arrival::Steer {
         arrival = Arrival::Queue;
     }
     let context = decision.snapshot.pending_context.take().unwrap_or_default();
     decision.snapshot.turn_in_flight = true;
+    if action.retry.as_ref().is_some_and(|p| !p.valid()) {
+        return Err("invalid runTurn.retry".into());
+    }
     Ok(Effect::RunTurn {
+        retry: action.retry.clone(),
         operation,
         input,
         model: state.model.clone(),

@@ -2758,6 +2758,44 @@ spec:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
                                         type: string
+                                      retry:
+                                        description: Opt in to safe launch retries.
+                                        nullable: true
+                                        properties:
+                                          attempts:
+                                            description: Total attempts, including the first.
+                                            format: uint32
+                                            minimum: 0.0
+                                            type: integer
+                                          backoff:
+                                            description: Exponential delay capped by max.
+                                            properties:
+                                              initial:
+                                                description: Delay before the first retry.
+                                                pattern: ^[0-9]+(s|m|h|d)$
+                                                type: string
+                                              max:
+                                                description: The longest delay between attempts.
+                                                pattern: ^[0-9]+(s|m|h|d)$
+                                                type: string
+                                            required:
+                                            - initial
+                                            - max
+                                            type: object
+                                          "on":
+                                            description: Explicit pre-execution failures.
+                                            items:
+                                              description: Infrastructure failures before execution.
+                                              enum:
+                                              - start
+                                              - availability_hold
+                                              type: string
+                                            type: array
+                                        required:
+                                        - attempts
+                                        - backoff
+                                        - on
+                                        type: object
                                       select:
                                         description: Select an operation instead of specifying a literal.
                                         nullable: true
@@ -3355,6 +3393,44 @@ spec:
                                               description: Operation; the state's operation when absent.
                                               nullable: true
                                               type: string
+                                            retry:
+                                              description: Opt in to safe launch retries.
+                                              nullable: true
+                                              properties:
+                                                attempts:
+                                                  description: Total attempts, including the first.
+                                                  format: uint32
+                                                  minimum: 0.0
+                                                  type: integer
+                                                backoff:
+                                                  description: Exponential delay capped by max.
+                                                  properties:
+                                                    initial:
+                                                      description: Delay before the first retry.
+                                                      pattern: ^[0-9]+(s|m|h|d)$
+                                                      type: string
+                                                    max:
+                                                      description: The longest delay between attempts.
+                                                      pattern: ^[0-9]+(s|m|h|d)$
+                                                      type: string
+                                                  required:
+                                                  - initial
+                                                  - max
+                                                  type: object
+                                                "on":
+                                                  description: Explicit pre-execution failures.
+                                                  items:
+                                                    description: Infrastructure failures before execution.
+                                                    enum:
+                                                    - start
+                                                    - availability_hold
+                                                    type: string
+                                                  type: array
+                                              required:
+                                              - attempts
+                                              - backoff
+                                              - on
+                                              type: object
                                             select:
                                               description: Select an operation instead of specifying a literal.
                                               nullable: true

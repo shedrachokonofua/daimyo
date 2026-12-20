@@ -14606,3 +14606,208 @@ async fn execution_restore_rewinds_controller_and_transcript_together() {
     assert!(row.checkpoint.is_none());
     assert!(h.turns(&id).await[0].superseded_at.is_some());
 }
+
+#[tokio::test]
+async fn machine_launch_retry_recovery_is_visit_fenced_and_single_completion() {
+    use daimyo_store::machines;
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 20).await;
+    with_machine(&h,json!({"initial":"work","states":{"work":{"on":[
+        {"event":{"kind":"message"},"actions":[
+          {"acquireLease":{"name":"writer","resource":"=event.payload.resource","ttl":"5m"}},
+          {"runTurn":{"select":{"allowed":["say"],"expr":"event.payload.op"},"input":"{'original':event.payload.resource}",
+            "retry":{"attempts":2,"on":["start"],"backoff":{"initial":"1m","max":"2m"}}}}]},
+        {"event":{"kind":"turnEnded"},"to":"done"}]},"done":{"terminal":true}}})).await;
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    for case in [
+        "restart",
+        "partial",
+        "cancel",
+        "expired",
+        "aba",
+        "superseded",
+        "visit",
+        "blocked",
+    ] {
+        let session = h
+            .sessions()
+            .create(
+                &h.principal(),
+                &h.create(Some(json!({"op":"say","resource":case}))),
+            )
+            .await
+            .unwrap();
+        let view = h
+            .sessions()
+            .machine(&h.principal(), &session.id)
+            .await
+            .unwrap();
+        let task = view.turn_task.unwrap();
+        let fail =
+            "UPDATE tasks SET state='failed',failure_reason='start',ended_at=now() WHERE id=$1";
+        if case == "blocked" {
+            sqlx::query("UPDATE tasks SET state='succeeded',result='{\"status\":\"blocked\"}',ended_at=now() WHERE id=$1").bind(&task).execute(&mut db).await.unwrap();
+        } else {
+            sqlx::query(fail)
+                .bind(&task)
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        if case != "partial" {
+            machines::certify_launch_failure(&mut db, &task)
+                .await
+                .unwrap();
+        }
+        if !matches!(case, "partial" | "blocked") {
+            assert!(
+                !machines::launch_retry(&mut db, &task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .0
+            );
+            daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+            assert_eq!(h.turns(&session.id).await.len(), 1);
+        }
+        let change = match case {
+            "expired" => Some(
+                "UPDATE leases SET expires_at=now()-interval '1 second' WHERE holder_instance=$1",
+            ),
+            "aba" => Some(
+                "UPDATE leases SET fencing_token=nextval('lease_fencing_tokens') WHERE holder_instance=$1",
+            ),
+            "visit" => Some(
+                "UPDATE machine_instances SET snapshot=jsonb_set(snapshot,'{visit}','42') WHERE id=$1",
+            ),
+            _ => None,
+        };
+        if let Some(q) = change {
+            assert_eq!(
+                sqlx::query(q)
+                    .bind(&view.instance_id)
+                    .execute(&mut db)
+                    .await
+                    .unwrap()
+                    .rows_affected(),
+                1
+            )
+        }
+        if case == "expired" {
+            // A heartbeat between expiry and the retry must not resurrect the old token.
+            let sweep = daimyo_store::leases::heartbeat_and_expire(&mut db, chrono::Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(sweep.expired.len(), 1);
+        }
+        if case == "cancel" {
+            daimyo_store::tasks::request_cancel(&mut db, &TaskId::new(&task).unwrap())
+                .await
+                .unwrap();
+        }
+        if case == "superseded" {
+            sqlx::query("UPDATE tasks SET superseded_at=now() WHERE id=$1")
+                .bind(&task)
+                .execute(&mut db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE machine_turn_attempts SET retry_at=now() WHERE task_id=$1 AND retry_at IS NOT NULL").bind(&task).execute(&mut db).await.unwrap();
+        // No completion hook or in-memory scheduler. Two reconcilers race on the same durable task.
+        let (a, b) = tokio::join!(
+            daimyo_engine::machine_host::tick(&h.deps),
+            daimyo_engine::machine_host::tick(&h.deps)
+        );
+        a.unwrap();
+        b.unwrap();
+        let turns = h.turns(&session.id).await;
+        if case == "restart" {
+            assert_eq!(turns.len(), 2);
+            let second = turns.iter().find(|t| t.id != task).unwrap();
+            assert_eq!(second.operation, "say");
+            assert_eq!(second.input, json!({"original":"restart"}));
+            sqlx::query(fail)
+                .bind(&second.id)
+                .execute(&mut db)
+                .await
+                .unwrap();
+            machines::certify_launch_failure(&mut db, &second.id)
+                .await
+                .unwrap();
+            assert!(
+                machines::launch_retry(&mut db, &second.id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        } else {
+            assert_eq!(turns.len(), 1, "{case}")
+        }
+        let final_view = h
+            .sessions()
+            .machine(&h.principal(), &session.id)
+            .await
+            .unwrap();
+        assert_eq!(final_view.state, "done", "{case}");
+        assert_eq!(
+            final_view
+                .recent
+                .iter()
+                .filter(|i| i.kind == "turnEnded")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn machine_launch_retry_survives_a_real_supervisor_start_failure() {
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 5).await;
+    with_machine(
+        &h,
+        json!({"initial":"work","states":{"work":{"on":[
+        {"event":{"kind":"message"},"actions":[{"runTurn":{"operation":"say",
+            "retry":{"attempts":2,"on":["start"],"backoff":{"initial":"5m","max":"5m"}}}}]},
+        {"event":{"kind":"turnEnded","name":"succeeded"},"to":"done"}]},"done":{"terminal":true}}}),
+    )
+    .await;
+    let session = h
+        .sessions()
+        .create(&h.principal(), &h.create(Some(json!({"n":5}))))
+        .await
+        .unwrap();
+    let deps = deps_with_model_keys(&h, Arc::new(FakeBackend::new()), Arc::new(RefusingKeys)).await;
+    let (engine, shutdown) = start(deps);
+    until_turn_within(&h, &session.id, Duration::from_secs(60), |turn| {
+        turn.state == TaskState::Failed
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.unwrap();
+    let waiting = h
+        .sessions()
+        .machine(&h.principal(), &session.id)
+        .await
+        .unwrap();
+    let attempt = waiting.turn_attempt.unwrap();
+    assert_eq!(attempt["attempt"], 1);
+    assert!(attempt["retryAt"].is_string());
+    assert!(waiting.turn_in_flight);
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("UPDATE machine_turn_attempts SET retry_at=now() WHERE task_id=$1")
+        .bind(waiting.turn_task.unwrap())
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let (engines, shutdown) = start_with_machines(h.deps.clone());
+    let done = until_machine(&h, &session.id, "retry completed", |v| v.state == "done").await;
+    shutdown.cancel();
+    for engine in engines {
+        engine.await.unwrap();
+    }
+    assert_eq!(h.turns(&session.id).await.len(), 2);
+    assert_eq!(
+        done.recent.iter().filter(|i| i.kind == "turnEnded").count(),
+        1
+    );
+}

@@ -498,6 +498,9 @@ pub enum Action {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTurnAction {
+    /// Opt in to safe launch retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<TurnRetry>,
     /// Select an operation instead of specifying a literal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub select: Option<OperationSelection>,
@@ -941,4 +944,36 @@ pub struct Binding {
     pub name: String,
     /// Pure CEL expression.
     pub value: String,
+}
+
+/// Only failures certified before running the agent can be retried.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TurnRetry {
+    /// Total attempts, including the first.
+    pub attempts: u32,
+    /// Exponential delay capped by max.
+    pub backoff: crate::crd::StepBackoff,
+    /// Explicit pre-execution failures.
+    pub on: Vec<LaunchFailure>,
+}
+
+/// Infrastructure failures before execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchFailure {
+    /// Agent failed to start.
+    Start,
+    /// Required pinned input was unavailable.
+    AvailabilityHold,
+}
+
+impl TurnRetry {
+    /// Bound retry cost and the time a turn can retain a lease.
+    pub fn valid(&self) -> bool {
+        (2..=16).contains(&self.attempts)
+            && !self.on.is_empty()
+            && (1..=86400).contains(&self.backoff.max.as_secs())
+            && (1..=self.backoff.max.as_secs()).contains(&self.backoff.initial.as_secs())
+    }
 }

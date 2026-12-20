@@ -4258,6 +4258,9 @@ impl Guard {
                 .map_err(|e| e.to_string())?;
                 state = to;
             }
+            daimyo_store::machines::certify_launch_failure(&mut tx, task.as_str())
+                .await
+                .map_err(|e| e.to_string())?;
             failed.push((task, job_turn));
         }
         sessions::release_lease(&mut tx, &session, &self.deps.cfg.replica_id)

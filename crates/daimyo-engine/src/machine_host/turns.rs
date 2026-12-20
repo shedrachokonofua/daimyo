@@ -226,7 +226,10 @@ pub(super) async fn turn_ended(
     else {
         return Ok(());
     };
-    if instance.turn_task.as_deref() != Some(task) {
+    if instance.status != "active" || instance.turn_task.as_deref() != Some(task) {
+        return Ok(());
+    }
+    if state == "failed" && retry_launch(deps, conn, &instance, task).await? {
         return Ok(());
     }
     deliver(
@@ -256,4 +259,135 @@ pub(super) async fn turn_ended(
     release_leases(conn, &instance, &mut extra, None, Some("turn")).await?;
     pump(deps, conn, instance_id).await?;
     Ok(())
+}
+
+/// Both the settlement hook and recovery own the machine row here. Keep the
+/// old task pointer until the next admission and its receipt commit together.
+/// False lets the normal final turnEnded path settle the original failure.
+async fn retry_launch(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    instance: &InstanceRow,
+    task: &str,
+) -> Result<bool, Problem> {
+    use daimyo_machine::eval::{Effect, HostContext, state_capabilities};
+    let Some((due, request, key, attempt)) = machines::launch_retry(conn, task)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(false);
+    };
+    if request["state"] != instance.state
+        || request["visit"] != instance.snapshot["visit"]
+        || request["definition"] != instance.def_hash
+        || request["fences"].is_null()
+    {
+        return Ok(false);
+    }
+    if !due {
+        return Ok(true);
+    }
+    let Effect::RunTurn {
+        retry: Some(policy),
+        input,
+        model,
+        reasoning_effort,
+        context,
+        capabilities,
+        ..
+    } = serde_json::from_value(request["effect"].clone()).map_err(internal)?
+    else {
+        return Ok(false);
+    };
+    let op: OperationName =
+        serde_json::from_value(request["operation"].clone()).map_err(internal)?;
+    let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
+    let host = HostContext {
+        now: chrono::Utc::now(),
+        ceiling: serde_json::from_value(instance.ceiling.clone()).map_err(internal)?,
+    };
+    let Some(state) = def.states.get(&instance.state) else {
+        return Ok(false);
+    };
+    let next = attempt as u32 + 1;
+    if !policy.valid()
+        || next > policy.attempts
+        || state_capabilities(&def, state, &host).as_ref() != Ok(&capabilities)
+        || !daimyo_machine::caps::allows(&capabilities.operations, op.as_str())
+    {
+        return Ok(false);
+    }
+    let session: SessionId = instance.host_id.parse().map_err(internal)?;
+    sessions::lock_state(conn, &session)
+        .await
+        .map_err(unavailable)?;
+    let row = load_row(conn, &session).await?;
+    let principal: Principal =
+        serde_json::from_value(instance.principal.clone()).map_err(internal)?;
+    if !retry_authorized(deps, conn, &principal, &row).await
+        || !machines::latest_turn(conn, task)
+            .await
+            .map_err(unavailable)?
+    {
+        return Ok(false);
+    }
+    let withheld = withheld_grants(conn, instance).await?;
+    if daimyo_store::leases::turn_fences(conn, &instance.id)
+        .await
+        .map_err(unavailable)?
+        .as_ref()
+        != Some(&request["fences"])
+    {
+        return Ok(false);
+    }
+    let retry_key = format!("{key}:attempt:{next}");
+    let Ok(turn) = run_turn(
+        deps,
+        conn,
+        &principal,
+        &row,
+        &input,
+        Arrival::Queue,
+        &retry_key,
+        Some(&op),
+        model.as_deref(),
+        reasoning_effort.as_deref(),
+        &capabilities,
+        withheld,
+        context,
+    )
+    .await
+    else {
+        return Ok(false);
+    };
+    let id = turn.task.id.as_str();
+    machines::pin_attempt(conn, &instance.id, id, &key, next, &request, &policy)
+        .await
+        .map_err(unavailable)?;
+    machines::set_turn_task(conn, &instance.id, Some(id))
+        .await
+        .map_err(unavailable)?;
+    tracing::info!(instance=%instance.id,task=id,attempt=next,"machine launch retried");
+    Ok(true)
+}
+
+/// Re-evaluate current session policy for every retryable admission.
+pub(super) async fn retry_authorized(
+    deps: &EngineDeps,
+    conn: &mut PgConnection,
+    principal: &Principal,
+    row: &sessions::SessionRow,
+) -> bool {
+    let caller = crate::admission::caller_context(conn, principal).await;
+    !row.state.is_terminal()
+        && row.expires_at > chrono::Utc::now()
+        && crate::session::authorize_session_row(
+            deps,
+            principal,
+            daimyo_authz::Action::SessionUse,
+            row,
+            &caller,
+        )
+        .await
+        .is_ok()
 }

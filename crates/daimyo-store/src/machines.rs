@@ -1226,8 +1226,11 @@ pub async fn ended_turns(
 ) -> Result<Vec<(String, String, String, String, Option<Value>)>> {
     Ok(sqlx::query_as(
         "SELECT mi.id, mi.org_id, t.id, t.state, t.result FROM machine_instances mi \
-         JOIN tasks t ON t.id = mi.turn_task \
-         WHERE mi.status = 'active' AND t.state IN \
+         JOIN tasks t ON t.id = mi.turn_task
+         LEFT JOIN machine_turn_attempts a ON a.task_id=t.id
+         WHERE mi.status = 'active' AND (a.retry_at IS NULL OR a.canceled OR a.retry_at<=now()
+            OR a.request->'visit' IS DISTINCT FROM mi.snapshot->'visit' OR a.request->>'state'<>mi.state)
+         AND t.state IN
          ('succeeded','needs_review','failed','canceled','timed_out','lost') LIMIT $1",
     )
     .bind(limit)
@@ -1638,6 +1641,90 @@ pub async fn board_item_by_effect(
     )
     .bind(swarm)
     .bind(key)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Pin one admitted attempt alongside the durable turn pointer.
+pub async fn pin_attempt(
+    conn: &mut PgConnection,
+    instance: &str,
+    task: &str,
+    key: &str,
+    attempt: u32,
+    request: &Value,
+    policy: &daimyo_types::machine::TurnRetry,
+) -> Result<()> {
+    use daimyo_types::machine::LaunchFailure;
+    let delay = (attempt < policy.attempts).then(|| policy.backoff.delay_seconds(attempt) as i32);
+    let reasons: Vec<_> = policy
+        .on
+        .iter()
+        .map(|reason| match reason {
+            LaunchFailure::Start => "start",
+            LaunchFailure::AvailabilityHold => "availability_hold",
+        })
+        .collect();
+    sqlx::query(
+        "INSERT INTO machine_turn_attempts(instance_id,task_id,effect_key,attempt,request,retry_after,reasons)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+       .bind(instance)
+.bind(task)
+.bind(key)
+.bind(attempt as i32)
+.bind(request)
+.bind(delay)
+.bind(reasons)
+.execute(conn)
+.await?;
+    Ok(())
+}
+
+/// Only the supervisor failing a still-pending turn may attest that it
+/// never ran. Absence of a tool event is not evidence of non-execution.
+pub async fn certify_launch_failure(conn: &mut PgConnection, task: &str) -> Result<()> {
+    sqlx::query("UPDATE machine_turn_attempts a SET retry_at=clock_timestamp()+make_interval(secs=>a.retry_after)
+        FROM tasks t WHERE t.id=$1 AND t.id=a.task_id AND t.state='failed'
+        AND t.failure_reason=ANY(a.reasons) AND a.retry_after IS NOT NULL AND a.retry_at IS NULL
+        AND NOT t.cancel_requested AND t.superseded_at IS NULL AND t.resumes_used=0 AND NOT a.canceled")
+        .bind(task).execute(conn).await?;
+    Ok(())
+}
+
+/// Lock the attempt at the dispatch boundary. The machine lock serializes
+/// this with replacement, exit and close. Return due flag and pinned request.
+pub async fn launch_retry(
+    conn: &mut PgConnection,
+    task: &str,
+) -> Result<Option<(bool, Value, String, i32)>> {
+    Ok(sqlx::query_as(
+        "SELECT a.retry_at<=clock_timestamp(),a.request,a.effect_key,a.attempt
+        FROM machine_turn_attempts a JOIN tasks t ON t.id=a.task_id
+        WHERE t.id=$1 AND a.retry_at IS NOT NULL AND NOT a.canceled AND NOT t.cancel_requested
+        AND t.state='failed' AND t.superseded_at IS NULL AND t.failure_reason=ANY(a.reasons)
+        FOR UPDATE OF a",
+    )
+    .bind(task)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Under the session lock, also exclude newer turns outside the machine.
+pub async fn latest_turn(conn: &mut PgConnection, task: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT FROM tasks t JOIN sessions s ON s.id=t.session_id
+         WHERE t.id=$1 AND s.next_turn=t.turn+1 AND NOT t.cancel_requested AND t.superseded_at IS NULL)")
+        .bind(task).fetch_one(conn).await?)
+}
+
+/// Public progress for a retryable turn. Never project its input or grants.
+pub async fn attempt_progress(conn: &mut PgConnection, task: &str) -> Result<Option<Value>> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_strip_nulls(jsonb_build_object('attempt',attempt,
+        'effectKey',effect_key,'retryAt',CASE WHEN NOT canceled THEN retry_at END))
+        FROM machine_turn_attempts WHERE task_id=$1",
+    )
+    .bind(task)
     .fetch_optional(conn)
     .await?)
 }

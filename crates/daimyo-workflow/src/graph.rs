@@ -590,10 +590,7 @@ pub fn backoff(step: &WorkflowStep, failed_attempt: i32) -> chrono::TimeDelta {
     let Some(retry) = &step.retry else {
         return chrono::TimeDelta::zero();
     };
-    let initial = retry.backoff.initial.as_secs();
-    let cap = retry.backoff.max.as_secs();
-    let shift = (failed_attempt - 1).max(0) as u32;
-    let seconds = initial.saturating_mul(1_u64 << shift.min(16)).min(cap);
+    let seconds = retry.backoff.delay_seconds(failed_attempt.max(1) as u32);
     chrono::TimeDelta::seconds(seconds as i64)
 }
 

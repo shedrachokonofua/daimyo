@@ -425,6 +425,12 @@ fn check_action(
     }
     match action {
         Action::RunTurn(a) => {
+            if a.retry.as_ref().is_some_and(|p| !p.valid()) {
+                f.error(
+                    format!("{at}.runTurn.retry"),
+                    "expected 2..16 attempts, a nonempty on list and initial <= max <= 1d",
+                );
+            }
             if let Some(input) = &a.input {
                 f.cel(&format!("{at}.runTurn.input"), input);
             }

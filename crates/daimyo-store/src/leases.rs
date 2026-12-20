@@ -511,6 +511,34 @@ pub async fn in_scope(
     .collect()
 }
 
+/// Compare the complete held set, including the row identity for ABA safety.
+pub async fn turn_fences(
+    conn: &mut PgConnection,
+    instance: &str,
+) -> Result<Option<serde_json::Value>> {
+    // Order scope locks exactly as release does. The caller holds the
+    // machine lock. The heartbeat can extend a live token, never revive one.
+    let scopes = sqlx::query_as(
+        "SELECT DISTINCT org_id,scope_kind,scope_id FROM leases WHERE holder_instance=$1",
+    )
+    .bind(instance)
+    .fetch_all(&mut *conn)
+    .await?;
+    lock_scopes(conn, scopes).await?;
+    let rows: Vec<(String, String, Option<i64>, bool)> = sqlx::query_as(
+        "SELECT id,holder_name,fencing_token,
+        expires_at IS NULL OR expires_at>clock_timestamp() FROM leases
+        WHERE holder_instance=$1 AND status='held' ORDER BY id",
+    )
+    .bind(instance)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .iter()
+        .all(|r| r.2.is_some() && r.3)
+        .then(|| serde_json::json!(rows)))
+}
+
 /// Notifications and promotions to finish in the sweeping transaction.
 pub struct LeaseSweep {
     /// Machine grants that expired.
@@ -529,7 +557,7 @@ pub async fn heartbeat_and_expire(
     sqlx::query(
         "UPDATE leases l SET expires_at = $1 + make_interval(secs => l.ttl_secs) \
          FROM machine_instances mi WHERE mi.id = l.holder_instance AND mi.status = 'active' \
-         AND l.status = 'held' AND l.ttl_secs IS NOT NULL",
+         AND l.status = 'held' AND l.ttl_secs IS NOT NULL AND l.expires_at > $1",
     )
     .bind(now)
     .execute(&mut *conn)

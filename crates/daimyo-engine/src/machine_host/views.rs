@@ -112,6 +112,9 @@ pub struct MachineView {
     /// The turn the machine waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_task: Option<String>,
+    /// Current launch attempt, logical effect key and scheduled retry time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_attempt: Option<Value>,
     /// Why it failed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
@@ -331,6 +334,10 @@ pub(crate) async fn view_of(
         transitions: snap.transitions,
         turn_in_flight: snap.turn_in_flight,
         turn_task: instance.turn_task.clone(),
+        turn_attempt:match instance.turn_task.as_deref(){
+            Some(task) if instance.status=="active"=>machines::attempt_progress(conn,task).await.map_err(unavailable)?,
+            _=>None,
+        },
         failure: snap.failure.clone(),
         def_hash: instance.def_hash.clone(),
         revision: instance.revision.clone(),

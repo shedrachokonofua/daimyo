@@ -1310,6 +1310,13 @@ pub async fn mark_rejected(
 /// The replica holding the lease observes it and performs the cancellation;
 /// requesting twice is a no-op.
 pub async fn request_cancel(conn: &mut PgConnection, task: &TaskId) -> Result<()> {
+    // A safely failed launch may still own a logical turn in backoff.
+    sqlx::query(
+        "UPDATE machine_turn_attempts SET canceled=true WHERE task_id=$1 AND retry_at IS NOT NULL",
+    )
+    .bind(task.as_str())
+    .execute(&mut *conn)
+    .await?;
     // Fence the entire foreground call tree immediately. The normal
     // terminal transition still settles unlaunched calls and emits events.
     let children: Vec<String> = sqlx::query_scalar(

@@ -1034,3 +1034,26 @@ fn reject_binding_cycles_bad_scope_and_forward_references() {
             .any(|i| i.message.contains("local.y"))
     );
 }
+
+#[test]
+fn launch_retry_policy_is_bounded_and_explicit() {
+    let action = |attempts, on: Value| json!({"runTurn":{"retry":{"attempts":attempts,"on":on,"backoff":{"initial":"5s","max":"12s"}}}});
+    for invalid in ["lost", "agent_error", "crash", "timeout", "canceled"] {
+        assert!(
+            serde_json::from_value::<daimyo_types::machine::Action>(action(2, json!([invalid])))
+                .is_err()
+        );
+    }
+    for attempts in [1, 17] {
+        let mut def = builder();
+        def.states.get_mut("studying").unwrap().enter =
+            serde_json::from_value(json!([action(attempts, json!(["start"]))])).unwrap();
+        assert!(Harness::start(def, json!({"branch":"b"})).is_err());
+    }
+    let policy: daimyo_types::machine::TurnRetry =
+        serde_json::from_value(action(4, json!(["start"]))["runTurn"]["retry"].clone()).unwrap();
+    assert_eq!(
+        [1, 2, 3].map(|n| policy.backoff.delay_seconds(n)),
+        [5, 10, 12]
+    );
+}
