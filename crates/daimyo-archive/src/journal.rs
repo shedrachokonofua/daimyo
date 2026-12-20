@@ -323,6 +323,18 @@ impl Manifest {
         }
     }
 
+    /// An empty manifest with no event segments and no workspace state chains.
+    pub fn empty() -> Self {
+        Self {
+            version: MANIFEST_VERSION,
+            last_sequence: 0,
+            segments: Vec::new(),
+            open_calls: None,
+            chains: Vec::new(),
+            updated: now_rfc3339(),
+        }
+    }
+
     /// The chain a restore replays: the newest one, when the journal has any.
     pub fn restore_chain(&self) -> Option<&Chain> {
         self.chains.last()
@@ -532,6 +544,17 @@ mod tests {
             ..untagged
         };
         assert!(!no_chain.has_turn_tags(), "no state at all has no boundary");
+    }
+
+    #[test]
+    fn empty_manifest_has_current_version_and_no_state() {
+        let empty = Manifest::empty();
+        assert_eq!(empty.version, MANIFEST_VERSION);
+        assert_eq!(empty.last_sequence, 0);
+        assert!(empty.segments.is_empty());
+        assert!(empty.chains.is_empty());
+        assert!(empty.open_calls.is_none());
+        assert!(!empty.has_turn_tags());
     }
 
     #[test]

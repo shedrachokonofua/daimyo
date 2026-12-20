@@ -8517,6 +8517,61 @@ async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
         .expect("a fork at the latest turn cuts nothing and is allowed");
     assert_eq!(latest.state, SessionState::Cold);
     assert_eq!(harness.row(&latest.id).await.forked_at_turn, Some(2));
+
+    let refused_rewind = sessions
+        .rewind(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 1,
+                restore: daimyo_engine::session::Restore::Both,
+                message: None,
+                idempotency_key: "rewind-untagged-1".into(),
+            },
+        )
+        .await
+        .expect_err("a rewind to a non-zero turn without turn tags is still refused");
+    assert_eq!(
+        refused_rewind.kind,
+        ProblemKind::Conflict,
+        "{refused_rewind:?}"
+    );
+    assert_eq!(
+        refused_rewind.detail.as_deref(),
+        Some("the session's journal has no turn boundaries; this agent cannot be forked at a turn")
+    );
+
+    // Rewinding all the way to turn 0 drops every turn and resets the journal
+    // to empty, so it succeeds even when the journal has no turn tags (such as
+    // when turn 1 failed during startup before recording a turn boundary).
+    let rewound = sessions
+        .rewind(
+            &harness.principal(),
+            &created.id,
+            &daimyo_engine::session::RewindSession {
+                to_turn: 0,
+                restore: daimyo_engine::session::Restore::Both,
+                message: None,
+                idempotency_key: "rewind-untagged-0".into(),
+            },
+        )
+        .await
+        .expect("a rewind to turn 0 resets an untagged journal to empty");
+    assert_eq!(rewound.session.state, SessionState::Cold);
+    let restored: daimyo_archive::journal::Manifest = serde_json::from_slice(
+        &daimyo_archive::journal::read_object(
+            &stores,
+            "daimyo-dev",
+            &format!("{parent_prefix}manifest.json"),
+        )
+        .await
+        .expect("read manifest")
+        .expect("manifest exists"),
+    )
+    .expect("manifest parses");
+    assert!(restored.chains.is_empty());
+    assert!(restored.segments.is_empty());
+    assert_eq!(restored.last_sequence, 0);
 }
 
 /// A gateway whose keys all report the one spend the test sets. A deleted key

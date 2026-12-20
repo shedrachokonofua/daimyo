@@ -563,6 +563,13 @@ async fn cut_manifest(
         ))
     })?;
     if !manifest.has_turn_tags() {
+        // Rewinding to turn 0 drops every turn and resets the workspace to
+        // empty, so no turn boundaries are needed (e.g. when turn 1 failed
+        // during MCP discovery before writing any turn-tagged state archive).
+        if to_turn == 0 && !exact {
+            let body = serde_json::to_value(Manifest::empty()).map_err(unavailable)?;
+            return Ok(Some(WorkspaceRestore::Manifest { bucket, key, body }));
+        }
         return Err(Problem::new(ProblemKind::Conflict).with_detail(NO_TURN_BOUNDARIES));
     }
     let cut = if exact {
