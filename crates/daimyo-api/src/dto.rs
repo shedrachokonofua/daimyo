@@ -879,6 +879,9 @@ fn empty_object() -> Value {
 pub struct ApprovalDoc {
     /// Approval id.
     pub id: String,
+    /// Swarm ID when listed through swarm read authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<String>,
     /// Owning organization.
     pub org: String,
     /// Project the workflow belongs to.

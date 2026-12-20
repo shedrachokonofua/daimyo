@@ -22,7 +22,19 @@ use super::*;
 /// One pass of the background loop: missed turn ends, due timers, flagged
 /// instances and outboxed effects. Returns whether it did anything.
 pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
-    let mut worked = false;
+    let mut worked = match crate::session::close_abandoned(deps).await {
+        Ok(worked) => worked,
+        Err(error) => {
+            warn!(?error, "child session shutdown will retry");
+            false
+        }
+    };
+    {
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        worked |= machines::settle_stops(&mut conn, None)
+            .await
+            .map_err(unavailable)?;
+    }
     // Missed completion hooks.
     let ended = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;

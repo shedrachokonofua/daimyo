@@ -1310,16 +1310,42 @@ pub async fn mark_rejected(
 /// The replica holding the lease observes it and performs the cancellation;
 /// requesting twice is a no-op.
 pub async fn request_cancel(conn: &mut PgConnection, task: &TaskId) -> Result<()> {
-    sqlx::query!(
-        r#"
-        UPDATE tasks
-        SET cancel_requested = true, updated_at = now()
-        WHERE id = $1
-        "#,
-        task.as_str()
+    // Fence the entire foreground call tree immediately. The normal
+    // terminal transition still settles unlaunched calls and emits events.
+    let children: Vec<String> = sqlx::query_scalar(
+        "WITH RECURSIVE tree(id) AS (
+            SELECT id FROM tasks WHERE id=$1 AND ended_at IS NULL
+            UNION
+            SELECT c.id FROM tasks c JOIN tree p ON c.parent_task_id=p.id
+            WHERE c.ended_at IS NULL AND NOT c.background_call
+              AND c.trigger->>'kind' IN ('api','a2a','mcp')
+         )
+         UPDATE tasks SET cancel_requested=true, updated_at=now(),
+            cancel_message=CASE WHEN id=$1 THEN cancel_message
+                ELSE coalesce(cancel_message,'parent task ' || parent_task_id || ' ended canceled') END
+         WHERE id IN (SELECT id FROM tree) AND ended_at IS NULL AND NOT cancel_requested
+         RETURNING id",
     )
-    .execute(conn)
+    .bind(task.as_str())
+    .fetch_all(&mut *conn)
     .await?;
+    for id in &children {
+        if id != task.as_str() {
+            crate::grant_state::mark_task_revoking(conn, &parse_id("task", id.clone())?).await?;
+        }
+    }
+    // Never wait on a controller while holding its task lock. A concurrent
+    // decision owns the reverse lock order. Turn settlement repeats the stop.
+    let turns: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id,turn_task FROM machine_instances WHERE turn_task=ANY($1)
+         AND status='active' FOR UPDATE SKIP LOCKED",
+    )
+    .bind(&children)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (instance, task) in turns {
+        crate::machines::cancel_dispatch(conn, &instance, Some(&task)).await?;
+    }
     Ok(())
 }
 

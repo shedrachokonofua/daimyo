@@ -12,9 +12,9 @@ use crate::state::ApiState;
 
 /// `GET /v1/approvals?assignee=me&state=open`.
 ///
-/// The org comes from the `org` query parameter (bearer auth needs it);
-/// `assignee=me` (or absent) lists the caller's own approvals. Only `open` approvals
-/// are listed.
+/// Bearer authentication requires `org`. The default inbox includes assignments
+/// and unassigned requests on readable swarms. Use `assignee=me` to see only
+/// open user and group assignments.
 #[utoipa::path(
     get,
     path = "/v1/approvals",
@@ -48,8 +48,6 @@ pub async fn list_approvals(
             Err(problem) => crate::problem_response(problem),
         };
     }
-    // `limit` is validated by the service; an absent assignee lists the
-    // caller's own approvals.
     let request = daimyo_workflow::ApprovalQuery {
         org: query.org,
         assignee: query.assignee,
@@ -128,6 +126,7 @@ fn resolve_target(segment: &str) -> Option<String> {
 fn task_doc(view: &daimyo_workflow::ApprovalView) -> ApprovalDoc {
     ApprovalDoc {
         id: view.id.clone(),
+        swarm: view.swarm.clone(),
         org: view.org.to_string(),
         project: view.project.to_string(),
         kind: view.kind.clone(),

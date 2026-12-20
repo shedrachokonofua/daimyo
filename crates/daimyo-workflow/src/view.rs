@@ -165,6 +165,9 @@ pub struct Resolution {
 pub struct ApprovalView {
     /// Approval id.
     pub id: String,
+    /// Swarm ID when listed through swarm read authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm: Option<String>,
     /// Owning organization.
     pub org: OrgName,
     /// Project the workflow belongs to.
@@ -226,6 +229,7 @@ impl ApprovalView {
     pub fn from_row(row: &ApprovalRow) -> Result<Self, Problem> {
         let optional = |value: &str| (!value.is_empty()).then(|| value.to_owned());
         Ok(Self {
+            swarm: None,
             id: row.id.clone(),
             org: row.org_id.parse().map_err(into_problem)?,
             project: row.project.parse().map_err(into_problem)?,

@@ -1,0 +1,338 @@
+diff --git a/crates/molecule/src/react.rs b/crates/molecule/src/react.rs
+index 125f5f9..44fd306 100644
+--- a/crates/molecule/src/react.rs
++++ b/crates/molecule/src/react.rs
+@@ -86,7 +86,7 @@ pub enum ContentBlock {
+ }
+
+ /// Rich output returned by a [`ToolHost`] invocation.
+-#[derive(Debug, Clone, PartialEq, Eq, Default)]
++#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+ pub struct ToolResultData {
+     pub text: String,
+     pub blocks: Vec<ContentBlock>,
+@@ -264,13 +264,24 @@ pub struct StreamPiece {
+ }
+
+ /// What the model produced in one turn.
+-#[derive(Debug, Clone, PartialEq, Eq, Default)]
++#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+ pub struct Turn {
+     pub text: String,
+     pub reasoning: Option<String>,
+     pub tool_calls: Vec<ToolCall>,
+ }
+
++/// The model response and per-call receipts at the last durable boundary.
++/// A started call has an interrupted result until its actual result commits.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Progress {
++    turn: Option<Turn>,
++    results: Vec<Option<ToolResultData>>,
++    turns_used: u32,
++    repairs_left: u32,
++    repairing: bool,
++}
++
+ /// Tool boundary. `invoke` returns the observation text; `Err` is an error
+ /// observation, not a loop failure.
+ pub trait ToolHost {
+@@ -708,13 +719,16 @@ pub fn run_resumed(
+     let initial_seen_agents_md = stored.seen_agents_md;
+     let initial_fold_passes = stored.fold_passes;
+     tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
++    let mut resume = stored.progress;
+     let mut history = stored.history;
+-    history.push(Message::User(input.to_string()));
+-    if let Some(schema) = config.answer_schema {
+-        history.push(Message::Nudge(format!(
+-            "{}{schema}",
+-            crate::compaction::SCHEMA_NUDGE_PREFIX
+-        )));
++    if resume.is_none() {
++        history.push(Message::User(input.to_string()));
++        if let Some(schema) = config.answer_schema {
++            history.push(Message::Nudge(format!(
++                "{}{schema}",
++                crate::compaction::SCHEMA_NUDGE_PREFIX
++            )));
++        }
+     }
+     let mut stuck = StuckTracker::with_failure_limit(config.max_identical_failures);
+     let mut plan: Option<String> = stored.plan;
+@@ -727,6 +741,14 @@ pub fn run_resumed(
+     let mut turns_used: u32 = 0;
+     let mut msg_seq: u32 = 0;
+     let mut in_repair = false;
++    if let Some(saved) = &resume {
++        in_repair = saved.repairing;
++        retries_left = retries_left.min(saved.repairs_left);
++        turns_used = saved
++            .turns_used
++            .saturating_sub(u32::from(saved.turn.is_some() && !in_repair));
++        msg_seq = turns_used;
++    }
+
+     let session_extras =
+         |tools: &dyn ToolHost, fold_passes: u32| -> (BTreeMap<String, u64>, Vec<String>) {
+@@ -778,7 +800,10 @@ pub fn run_resumed(
+         }
+         // Run once per outer step, before budgeting context. Recovery retries
+         // and schema repairs must not trigger additional routing requests.
+-        if !in_repair && let Some(name) = tools.suggest_skill(input, &history, turns_used) {
++        if resume.as_ref().is_none_or(|s| s.turn.is_none())
++            && !in_repair
++            && let Some(name) = tools.suggest_skill(input, &history, turns_used)
++        {
+             let call = ToolCall {
+                 id: format!("auto_skill_{}_{}", history.len(), turns_used),
+                 name: "load_skill".into(),
+@@ -803,6 +828,7 @@ pub fn run_resumed(
+                     std::slice::from_ref(&call),
+                     config.plan_enabled,
+                     &mut gate,
++                    None,
+                     &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
+                 );
+                 if let Some(Some(obs)) = results.pop() {
+@@ -909,7 +935,12 @@ pub fn run_resumed(
+         let mut image_chunk = crate::compaction::DEFAULT_IMAGE_EVICT_CHUNK;
+         let mut recovery_attempt = 0u8;
+         let mut text_block;
++        let mut recovered = resume.take();
+         let turn = loop {
++            if let Some(answer) = recovered.as_mut().and_then(|s| s.turn.take()) {
++                text_block = None;
++                break answer;
++            }
+             let mut coalescer = DeltaCoalescer::default();
+             text_block = None;
+             history = crate::compaction::evict_images_chunked(&history, image_budget, image_chunk);
+@@ -1078,6 +1109,27 @@ pub fn run_resumed(
+                 }
+             }
+         };
++        let (ledger, seen) = session_extras(tools, compaction.fold_passes);
++        let mut receipts = recovered.map(|s| s.results).unwrap_or_default();
++        receipts.resize(turn.tool_calls.len(), None);
++        let mut boundary = SessionState {
++            history: history.clone(),
++            summary: compaction.summary.clone(),
++            plan: plan.clone(),
++            stub_passes: compaction.stub_passes,
++            fold_passes: compaction.fold_passes,
++            pending_call_ids: Vec::new(),
++            read_ledger: ledger,
++            seen_agents_md: seen,
++            progress: Some(Progress {
++                turn: Some(turn.clone()),
++                results: receipts,
++                turns_used,
++                repairs_left: retries_left,
++                repairing: in_repair,
++            }),
++        };
++        sink.checkpoint(&boundary);
+         if let Some(reasoning) = &turn.reasoning
+             && !reasoning.is_empty()
+         {
+@@ -1159,6 +1211,7 @@ pub fn run_resumed(
+                 steers: &mut steers,
+                 canceled: &mut canceled,
+             },
++            Some(&mut boundary),
+             &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
+         );
+         let mut stop = false;
+@@ -1197,6 +1250,13 @@ pub fn run_resumed(
+             plan: plan.clone(),
+             stub_passes: compaction.stub_passes,
+             fold_passes: compaction.fold_passes,
++            progress: Some(Progress {
++                turn: None,
++                results: vec![],
++                turns_used,
++                repairs_left: retries_left,
++                repairing: false,
++            }),
+             pending_call_ids: pending.clone(),
+             read_ledger: read_ledger.clone(),
+             seen_agents_md: seen_agents_md.clone(),
+@@ -1644,6 +1704,7 @@ fn finish_pending_with_extras(
+             plan,
+             stub_passes: compaction.stub_passes,
+             fold_passes: compaction.fold_passes,
++            progress: None,
+             pending_call_ids: pending,
+             read_ledger,
+             seen_agents_md,
+@@ -1698,25 +1759,58 @@ fn run_calls(
+     calls: &[ToolCall],
+     plan_enabled: bool,
+     gate: &mut Gate<'_>,
++    mut boundary: Option<&mut SessionState>,
+     can_run: &mut dyn FnMut() -> bool,
+ ) -> Vec<Option<ToolResultData>> {
+     let available = available_tools(gate.tools.specs(), plan_enabled);
+-    let mut results: Vec<Option<ToolResultData>> = vec![None; calls.len()];
++    let mut results: Vec<Option<ToolResultData>> = boundary
++        .as_ref()
++        .and_then(|s| s.progress.as_ref())
++        .map(|p| p.results.clone())
++        .unwrap_or_else(|| vec![None; calls.len()]);
++    let mut persist = |gate: &mut Gate<'_>, idx: usize, result: Option<&ToolResultData>| {
++        if let Some(state) = boundary.as_deref_mut() {
++            let progress = state.progress.as_mut().unwrap();
++            progress.results[idx] = Some(result.cloned().unwrap_or_else(|| ToolResultData {
++                text: "tool_interrupted: verify outcome before retrying".into(),
++                is_error: true,
++                blocks: vec![],
++            }));
++            state.plan = gate.plan.clone();
++            if let Some(ledger) = gate.tools.export_read_ledger() {
++                state.read_ledger = ledger;
++            }
++            if let Some(seen) = gate.tools.export_seen_agents_md() {
++                state.seen_agents_md = seen;
++            }
++            gate.sink.checkpoint(state);
++        }
++    };
+     for batch in plan_batches(calls, |name| batch_class(gate.tools, name)) {
++        let batch: Vec<_> = batch
++            .into_iter()
++            .filter(|&idx| results[idx].is_none())
++            .collect();
++        if batch.is_empty() {
++            continue;
++        }
+         if batch_class(gate.tools, &calls[batch[0]].name) != BatchClass::FanOut {
+             for idx in batch {
+                 let call = &calls[idx];
++                persist(gate, idx, None);
+                 gate.sink.tool_call(call);
+                 if !*gate.canceled && can_run() {
+                     results[idx] = Some(run_one(call, &available, gate, can_run));
+                     poll_after_result(gate);
+                 }
++                persist(gate, idx, results[idx].as_ref());
+                 report_result(gate.sink, call, results[idx].as_ref());
+             }
+             continue;
+         }
+         let mut admitted = Vec::new();
+         for &idx in &batch {
++            persist(gate, idx, None);
+             gate.sink.tool_call(&calls[idx]);
+             if *gate.canceled || !can_run() {
+                 continue;
+@@ -1742,6 +1836,7 @@ fn run_calls(
+             poll_after_result(gate);
+         }
+         for idx in batch {
++            persist(gate, idx, results[idx].as_ref());
+             report_result(gate.sink, &calls[idx], results[idx].as_ref());
+         }
+     }
+@@ -5376,7 +5471,7 @@ mod loop_tests {
+         }
+         #[derive(Default)]
+         struct RecordingSink {
+-            checkpoints: usize,
++            checkpoints: Vec<SessionState>,
+             reasonings: Vec<String>,
+         }
+         impl EventSink for RecordingSink {
+@@ -5387,7 +5482,7 @@ mod loop_tests {
+             }
+             fn checkpoint(&mut self, state: &SessionState) {
+                 assert!(!state.history.is_empty());
+-                self.checkpoints += 1;
++                self.checkpoints.push(state.clone());
+             }
+         }
+         struct AllowAll;
+@@ -5424,9 +5519,60 @@ mod loop_tests {
+         assert_eq!(out.status, Status::Completed);
+         assert_eq!(out.answer, "recovered");
+         assert_eq!(
+-            sink.checkpoints, 1,
++            sink.checkpoints.len(),
++            5,
+             "mid-turn checkpoint must fire after tool batch"
+         );
++        // Restart after model completion, tool intent, result, batch, and final answer.
++        struct CountTool(usize);
++        impl ToolHost for CountTool {
++            fn specs(&self) -> Vec<String> {
++                BigTool.specs()
++            }
++            fn is_read_only(&self, _: &str) -> bool {
++                true
++            }
++            fn invoke(&mut self, _: &ToolCall) -> Result<String, String> {
++                self.0 += 1;
++                Ok("done".into())
++            }
++        }
++        struct Last(usize);
++        impl ModelClient for Last {
++            fn respond(
++                &mut self,
++                _: &[Message],
++                _: Option<&str>,
++                _: &mut dyn FnMut(StreamPiece),
++            ) -> Result<Turn, ModelError> {
++                self.0 += 1;
++                Ok(Turn {
++                    text: "recovered".into(),
++                    reasoning: None,
++                    tool_calls: vec![],
++                })
++            }
++        }
++        for (index, state) in sink.checkpoints.into_iter().enumerate() {
++            let mut model = Last(0);
++            let mut tools = CountTool(0);
++            let out = run_resumed(
++                "go",
++                state,
++                &config,
++                RunIo {
++                    model: &mut model,
++                    tools: &mut tools,
++                    policy: &mut policy,
++                    sink: &mut RecordingSink::default(),
++                    control: &mut NoControl,
++                },
++                &mut || 0,
++            );
++            assert_eq!(out.answer, "recovered");
++            assert_eq!(model.0, usize::from(index != 4));
++            assert_eq!(tools.0, usize::from(index == 0));
++        }
+         assert_eq!(sink.reasonings, vec!["thinking step 1"]);
+     }
+
+diff --git a/crates/molecule/src/session.rs b/crates/molecule/src/session.rs
+index 87071d8..0d87159 100644
+--- a/crates/molecule/src/session.rs
++++ b/crates/molecule/src/session.rs
+@@ -26,6 +26,9 @@ pub struct SessionState {
+     pub fold_passes: u32,
+     /// Ids of tool calls issued but not yet answered when the run ended.
+     pub pending_call_ids: Vec<String>,
++    /// Only present in a checkpoint for an unfinished invocation.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub progress: Option<crate::react::Progress>,
+     /// File path -> content hash recorded by `ReadLedger` so resumed turns
+     /// can edit/overwrite unchanged files without re-reading them first.
+     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+@@ -139,6 +142,7 @@ mod tests {
+             plan: Some("1. read".to_string()),
+             stub_passes: 1,
+             fold_passes: 0,
++            progress: None,
+             pending_call_ids: vec!["c1".to_string()],
+             read_ledger: BTreeMap::new(),
+             seen_agents_md: Vec::new(),

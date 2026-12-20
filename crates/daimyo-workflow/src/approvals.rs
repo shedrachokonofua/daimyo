@@ -141,12 +141,9 @@ impl Approvals {
 
     /// Lists open approvals `principal` may read.
     ///
-    /// `assignee = me` (or an absent assignee) lists the approvals assigned to
-    /// the principal's own `sub` and, for users, to each of their groups
-    /// (§11.4: assignees are users or groups). An explicit assignee lists
-    /// only that `sub` or group. A row is listed only when `approval::read`
-    /// permits it for this principal. The list is one admission decision and
-    /// writes one audit row (§15.2).
+    /// The default inbox combines user and group assignments with
+    /// unassigned requests on readable swarms. Explicit filters, including
+    /// `me`, return assignments only. One cursor and audit cover the page.
     pub async fn list(
         &self,
         principal: &Principal,
@@ -175,53 +172,80 @@ impl Approvals {
         };
         let limit = i64::from(query.limit.clamp(1, 100));
         let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
-        // One query per assignee (the store filters a single assignee);
-        // merged by approval id, newest first. The shared keyset cursor works
-        // across assignees because approval ids are global ULIDs.
-        let mut merged: std::collections::BTreeMap<String, ApprovalRow> =
-            std::collections::BTreeMap::new();
-        let mut overflow = false;
-        for assignee in &assignees {
-            let rows = approvals::list_open(
-                &mut tx,
-                org.as_str(),
-                Some(assignee),
-                query.cursor.as_deref(),
-                limit + 1,
-            )
-            .await
-            .map_err(into_problem)?;
-            overflow = overflow || rows.len() as i64 > limit;
-            for row in rows.into_iter().take(limit as usize) {
-                merged.entry(row.id.clone()).or_insert(row);
-            }
-        }
-        let mut rows: Vec<ApprovalRow> = merged.into_values().collect();
-        rows.sort_by_key(|row| std::cmp::Reverse(row.created_at));
-        drop(tx);
+        let rows = approvals::inbox(
+            &mut tx,
+            org.as_str(),
+            &assignees,
+            query.assignee.is_none(),
+            query.cursor.as_deref(),
+            limit + 1,
+        )
+        .await
+        .map_err(into_problem)?;
         let mut items = Vec::new();
         let mut withheld = 0;
-        for row in rows.iter().take(limit as usize) {
-            let readable = authorizer
-                .evaluate(&AuthzRequest {
-                    principal: principal.clone(),
-                    action: Action::ApprovalRead,
-                    resource: Resource::Approval {
-                        org: org.clone(),
-                        workflow_run: (!row.workflow_run_id.is_empty())
-                            .then(|| row.workflow_run_id.clone()),
-                        id: row.id.clone(),
-                        assignees: row.assignees.clone(),
-                    },
-                    context: daimyo_authz::AuthzContext::default(),
-                })
-                .allowed;
+        let mut permissions = std::collections::BTreeMap::new();
+        for (row, swarm_id) in rows.iter().take(limit as usize) {
+            let readable = if row.assignees.is_empty()
+                && let Some(id) = swarm_id
+            {
+                if let Some(allowed) = permissions.get(id) {
+                    *allowed
+                } else {
+                    let swarm =
+                        daimyo_types::ids::SwarmId::new(id.clone()).map_err(into_problem)?;
+                    let allowed = match daimyo_store::swarms::get(&mut tx, &swarm)
+                        .await
+                        .map_err(into_problem)?
+                    {
+                        Some(host) if host.org_id == row.org_id && host.project == row.project => {
+                            authorizer
+                                .evaluate(&AuthzRequest {
+                                    principal: principal.clone(),
+                                    action: Action::SwarmRead,
+                                    resource: Resource::Swarm {
+                                        org: org.clone(),
+                                        project: host.project_name().map_err(into_problem)?,
+                                        swarm,
+                                        owner: host.owner,
+                                        state: host.state.as_str().to_owned(),
+                                    },
+                                    context: Default::default(),
+                                })
+                                .allowed
+                        }
+                        _ => false,
+                    };
+                    permissions.insert(id.clone(), allowed);
+                    allowed
+                }
+            } else {
+                authorizer
+                    .evaluate(&AuthzRequest {
+                        principal: principal.clone(),
+                        action: Action::ApprovalRead,
+                        resource: Resource::Approval {
+                            org: org.clone(),
+                            workflow_run: (!row.workflow_run_id.is_empty())
+                                .then(|| row.workflow_run_id.clone()),
+                            id: row.id.clone(),
+                            assignees: row.assignees.clone(),
+                        },
+                        context: daimyo_authz::AuthzContext::default(),
+                    })
+                    .allowed
+            };
             if readable {
-                items.push(ApprovalView::from_row(row)?);
+                let mut view = ApprovalView::from_row(row)?;
+                if row.assignees.is_empty() {
+                    view.swarm = swarm_id.clone();
+                }
+                items.push(view);
             } else {
                 withheld += 1;
             }
         }
+        drop(tx);
         daimyo_authz::audit_list(
             &self.deps.store,
             principal,
@@ -237,8 +261,8 @@ impl Approvals {
         .map_err(into_problem)?;
         // The cursor names the last row examined, shown or withheld, so a page
         // of withheld rows still leads to the next page.
-        let next_cursor = (overflow || rows.len() as i64 > limit)
-            .then(|| rows.get(limit as usize - 1).map(|row| row.id.clone()))
+        let next_cursor = (rows.len() as i64 > limit)
+            .then(|| rows.get(limit as usize - 1).map(|(row, _)| row.id.clone()))
             .flatten();
         Ok(Page { items, next_cursor })
     }
@@ -299,7 +323,11 @@ impl Approvals {
                     })
                     .allowed;
             if readable {
-                items.push(ApprovalView::from_row(row)?);
+                let mut view = ApprovalView::from_row(row)?;
+                if can_read_swarm {
+                    view.swarm = Some(swarm.to_string());
+                }
+                items.push(view);
             }
         }
         Ok(Page {

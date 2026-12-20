@@ -1443,6 +1443,23 @@ async fn machine_authority(
 ) -> Result<(Principal, StoreRow, AuthzContext, Option<Vec<String>>), Problem> {
     let principal: Principal =
         serde_json::from_value(instance.principal.clone()).map_err(unavailable)?;
+    // Resolve before checking authority. A closed branch must never fall
+    // back to the parent's physical store.
+    let branch: Option<String> = if instance.host_kind == "session" {
+        sqlx::query_scalar(
+            "SELECT name FROM data_stores WHERE org_id=$1 AND scope_kind='session'
+            AND scope_id=$2 AND kind='state' AND fork_of=$3",
+        )
+        .bind(&instance.org_id)
+        .bind(&instance.host_id)
+        .bind(store)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(unavailable)?
+    } else {
+        None
+    };
+    let store = branch.as_deref().unwrap_or(store);
     let row = rows::get(conn, &instance.org_id, store)
         .await
         .map_err(unavailable)?
@@ -1515,7 +1532,7 @@ pub(crate) async fn machine_read(
         }
         Err(p) => return Err(p),
     }
-    let record = rows::record(conn, &row.org_id, store, collection, key)
+    let record = rows::record(conn, &row.org_id, &row.name, collection, key)
         .await
         .map_err(unavailable)?
         .filter(|r| r.is_live(Utc::now()));
@@ -1556,7 +1573,7 @@ pub(crate) async fn machine_write(
     // A machine put is an upsert against the version it sees now.
     let expected = match &op {
         Op::Put(_) => Some(
-            rows::record(conn, &row.org_id, store, collection, key)
+            rows::record(conn, &row.org_id, &row.name, collection, key)
                 .await
                 .map_err(unavailable)?
                 .filter(|r| r.is_live(Utc::now()))
@@ -1606,7 +1623,7 @@ pub(crate) async fn machine_write(
         conn,
         &rows::Write {
             org: &row.org_id,
-            store,
+            store: &row.name,
             collection,
             id: key,
             op,

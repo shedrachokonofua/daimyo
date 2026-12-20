@@ -940,11 +940,7 @@ impl Sessions {
             .await
             .map_err(unavailable)?;
         }
-        if let Some(parent_session) = &parent_session {
-            sessions::set_parent_session(&mut tx, &id, parent_session)
-                .await
-                .map_err(unavailable)?;
-        }
+        record_origin(&mut tx, principal, &id, parent_session.as_ref()).await?;
         if let Some(raw_key) = req.key.as_deref() {
             sessions::set_key(&mut tx, &id, raw_key)
                 .await
@@ -1297,11 +1293,7 @@ impl Sessions {
         daimyo_store::grant_state::set_session_grants(&mut tx, &id, None, &digest)
             .await
             .map_err(unavailable)?;
-        if let Some(parent_session) = &parent_session {
-            sessions::set_parent_session(&mut tx, &id, parent_session)
-                .await
-                .map_err(unavailable)?;
-        }
+        record_origin(&mut tx, principal, &id, parent_session.as_ref()).await?;
         sessions::set_key(&mut tx, &id, &req.key)
             .await
             .map_err(unavailable)?;
@@ -3258,6 +3250,80 @@ async fn hot_limit(
         Problem::new(ProblemKind::Unavailable).with_detail(format!("org spec did not parse: {err}"))
     })?;
     Ok(spec.quotas.concurrent_sessions())
+}
+
+async fn record_origin(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    child: &SessionId,
+    parent: Option<&SessionId>,
+) -> Result<(), Problem> {
+    let mut task = principal.task_id().cloned();
+    if let Some(parent) = parent {
+        let (state, _) = sessions::lock_state(conn, parent)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(parent))?;
+        if state.is_terminal() {
+            return Err(closed(parent));
+        }
+        sessions::set_parent_session(conn, child, parent)
+            .await
+            .map_err(unavailable)?;
+        if task.is_none() {
+            task = sessions::running_turn(conn, parent)
+                .await
+                .map_err(unavailable)?
+                .map(|t| t.task_id().map_err(row_unreadable))
+                .transpose()?;
+        }
+    }
+    if let Some(task) = task {
+        let linked = sqlx::query(
+            "UPDATE sessions SET spawned_by_task=$2 WHERE id=$1
+            AND EXISTS (SELECT FROM tasks WHERE id=$2 AND org_id=sessions.org_id
+                AND ended_at IS NULL AND NOT cancel_requested FOR SHARE)",
+        )
+        .bind(child.as_str())
+        .bind(task.as_str())
+        .execute(conn)
+        .await
+        .map_err(unavailable)?;
+        if linked.rows_affected() != 1 {
+            return Err(
+                Problem::new(ProblemKind::Conflict).with_detail("spawning task has stopped")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Recheck durable parent state after a crash. Claim the child alone so
+/// cancellation never holds a task lock while waiting for its session.
+pub(crate) async fn close_abandoned(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+    let mut worked = false;
+    for _ in 0..32 {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        let next: Option<String> = sqlx::query_scalar(
+            "SELECT s.id FROM sessions s
+          LEFT JOIN sessions p ON p.id=s.parent_session AND p.org_id=s.org_id
+          LEFT JOIN tasks t ON t.id=s.spawned_by_task AND t.org_id=s.org_id
+          WHERE s.state <> 'closed' AND (s.parent_session IS NOT NULL OR s.spawned_by_task IS NOT NULL)
+            AND (p.state='closed' OR t.cancel_requested OR t.state IN ('canceled','lost','timed_out'))
+          ORDER BY s.id LIMIT 1 FOR UPDATE OF s SKIP LOCKED",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let Some(next) = next else { break };
+        let id = parse::<SessionId>("session", &next)?;
+        let row = load_row(&mut tx, &id).await?;
+        let ended = close_in(&mut tx, &id, &row).await?;
+        tx.commit().await.map_err(unavailable)?;
+        release_closed(deps, id, ended);
+        worked = true;
+    }
+    Ok(worked)
 }
 
 /// Asks the running turn to stop, so the interrupting message runs next.

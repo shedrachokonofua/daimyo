@@ -1564,12 +1564,14 @@ pub struct Events {
     tx: mpsc::UnboundedSender<AgentEvent>,
     jobs: Option<molecule_host::jobs::SessionJobs>,
     call_names: std::sync::Mutex<HashMap<String, String>>,
-    checkpoint_tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    checkpoint_tx: Option<mpsc::UnboundedSender<Checkpoint>>,
     work_dir: Option<std::path::PathBuf>,
     call_ids: Option<ModelCallIds>,
     resolved_msgs: std::sync::Mutex<HashMap<(String, String), String>>,
     active_guest_msg: std::sync::Mutex<HashMap<String, String>>,
 }
+
+pub(crate) type Checkpoint = (Vec<u8>, tokio::sync::oneshot::Sender<()>);
 
 impl Events {
     /// Forwards mapped events to `tx`. Nested paths append to their job.
@@ -1590,7 +1592,7 @@ impl Events {
     }
 
     /// Attaches a channel receiving mid-turn `Event::Checkpoint` snapshots.
-    pub fn with_checkpoints(mut self, tx: mpsc::UnboundedSender<Vec<u8>>) -> Self {
+    pub(crate) fn with_checkpoints(mut self, tx: mpsc::UnboundedSender<Checkpoint>) -> Self {
         self.checkpoint_tx = Some(tx);
         self
     }
@@ -1683,8 +1685,15 @@ impl EventSink for Events {
             return;
         }
         if let Event::Checkpoint(bytes) = event {
-            if let Some(tx) = &self.checkpoint_tx {
-                let _ = tx.send(bytes);
+            // Subagents have their own history. A root checkpoint must
+            // reach stable storage before returning control to the guest.
+            if !path.contains("/child-")
+                && let Some(tx) = &self.checkpoint_tx
+            {
+                let (send, recv) = tokio::sync::oneshot::channel();
+                if tx.send((bytes, send)).is_ok() {
+                    let _ = recv.await;
+                }
             }
             return;
         }

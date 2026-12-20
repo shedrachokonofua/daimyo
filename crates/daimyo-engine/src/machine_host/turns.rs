@@ -242,6 +242,11 @@ pub(super) async fn turn_ended(
         Some(format!("turn:{task}")),
     )
     .await?;
+    if matches!(state, "canceled" | "timed_out" | "lost") {
+        machines::cancel_dispatch(conn, &instance.id, Some(task))
+            .await
+            .map_err(unavailable)?;
+    }
     machines::set_turn_task(conn, instance_id, None)
         .await
         .map_err(unavailable)?;

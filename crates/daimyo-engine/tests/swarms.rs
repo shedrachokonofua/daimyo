@@ -3255,14 +3255,77 @@ async fn closing_a_swarm_lets_its_machine_wind_down_and_releases_its_leases() {
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].status, "held");
 
+    let holder = &held[0].holder_instance;
+    for _ in 0..2 {
+        daimyo_store::machines::push_effect(
+            &mut conn,
+            holder,
+            ORG,
+            1,
+            &json!({"effect":"call","request":{"method":"POST"}}),
+        )
+        .await
+        .unwrap();
+    }
+    let claimed = daimyo_store::machines::claim_calls(&mut conn, 1, Duration::from_secs(30))
+        .await
+        .unwrap()
+        .remove(0);
+    let mut busy = h.deps.store.engine_tx().await.unwrap();
+    sqlx::query("SELECT id FROM machine_effects WHERE instance_id=$1 AND id<>$2 FOR UPDATE")
+        .bind(holder)
+        .bind(claimed.id)
+        .fetch_all(&mut *busy)
+        .await
+        .unwrap();
     h.swarms()
         .close(&h.owner(), &swarm.id)
         .await
         .expect("closed");
+    busy.rollback().await.unwrap();
     let instance = daimyo_store::machines::get_by_host(&mut conn, "swarm", swarm.id.as_str())
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        !daimyo_store::machines::owns_call(&mut conn, &claimed)
+            .await
+            .unwrap()
+    );
+    assert!(
+        daimyo_store::machines::claim_calls(&mut conn, 5, Duration::from_secs(30))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        daimyo_store::machines::settle_stops(&mut conn, None)
+            .await
+            .unwrap()
+    );
+    let history = daimyo_store::execution::history(&mut conn, holder, 0)
+        .await
+        .unwrap();
+    assert_eq!(history["uncertain"], json!([claimed.id]));
+    h.swarms()
+        .execution(
+            &h.owner(),
+            &swarm.id,
+            daimyo_engine::machine_host::history::Request::Reconcile {
+                effect: claimed.id,
+                ok: true,
+                result: json!({}),
+                evidence: "confirmed by receiver".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        daimyo_store::machines::pending_count(&mut conn, holder)
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(instance.state, "wound_down", "the machine heard `closing`");
     assert_ne!(instance.status, "active");
     let left = daimyo_store::leases::in_scope(&mut conn, ORG, "project", PROJECT)
@@ -7151,4 +7214,132 @@ async fn outbox_commits_member_projection_before_board_settlement_and_delivery()
     .await
     .unwrap();
     assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn upgrade_preserves_parked_deliveries_and_unassigned_approval() {
+    use daimyo_engine::machine_host::history::Request;
+    use daimyo_store::machines;
+    let h = SwarmHarness::new().await;
+    let (id, instance) = approval_swarm(
+        &h,
+        "paused",
+        vec![],
+        json!({"key":"deploy","title":"Deploy?"}),
+    )
+    .await;
+    let approval = until_opened(&h, &instance).await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let service = approvals_service(&h);
+    let query = |assignee| daimyo_workflow::ApprovalQuery {
+        org: None,
+        assignee,
+        limit: 10,
+        cursor: None,
+    };
+    let listed = service.list(&owner, query(None)).await.unwrap();
+    assert!(
+        listed
+            .items
+            .iter()
+            .any(|a| a.id == approval && a.swarm.as_deref() == Some(id.as_str()))
+    );
+    assert!(
+        service
+            .list(&owner, query(Some("me".into())))
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let mut next = machines::get(&mut tx, &instance)
+        .await
+        .unwrap()
+        .unwrap()
+        .def;
+    machines::deliver(
+        &mut tx,
+        &instance,
+        ORG,
+        &machines::NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: "external".into(),
+            name: Some("notification".into()),
+            payload: json!({}),
+            author_kind: "service".into(),
+            trust: "external".into(),
+            sender: None,
+            hop: 0,
+            dedupe_key: None,
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert!(
+        api.execution(&owner, &id, Request::Checkpoint)
+            .await
+            .is_err()
+    );
+    let upgrade = |machine, token| Request::Upgrade {
+        machine: serde_json::from_value(machine).unwrap(),
+        token,
+    };
+    let mut broken = next.clone();
+    broken["states"]["asking"]["on"] = json!([]);
+    assert!(
+        api.execution(&owner, &id, upgrade(broken, None))
+            .await
+            .is_err()
+    );
+    next["states"]["asking"]["on"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"event":{"kind":"external","name":"notification"},"assign":{"seen":"true"}}));
+    let preview = api
+        .execution(&owner, &id, upgrade(next.clone(), None))
+        .await
+        .unwrap();
+    assert_eq!(preview["plan"]["parkedExternal"], 1);
+    assert_eq!(preview["plan"]["preserveApprovals"][0][0], approval);
+    let applied = api
+        .execution(
+            &owner,
+            &id,
+            upgrade(next, Some(preview["token"].as_str().unwrap().into())),
+        )
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(api.machine(&owner, &id).await.unwrap().data["seen"], true);
+    assert_eq!(machine_approvals(&h, &instance).await[0].0, approval);
+    service
+        .resolve(
+            &owner,
+            &approval,
+            daimyo_workflow::Resolution {
+                decision: "approve".into(),
+                values: json!({"reason":"ok"}),
+            },
+        )
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(api.machine(&owner, &id).await.unwrap().state, "decided");
+    assert_eq!(machine_approvals(&h, &instance).await.len(), 1);
+    let error = api
+        .execution(
+            &owner,
+            &id,
+            Request::Restore {
+                checkpoint: applied["before"].as_i64().unwrap(),
+                token: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ProblemKind::Conflict);
 }

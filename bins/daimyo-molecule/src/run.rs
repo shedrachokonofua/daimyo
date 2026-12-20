@@ -31,7 +31,7 @@ use molecule_host::run::Host;
 use molecule_host::workspace::{Workspace, WorkspaceMode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, RwLock, broadcast, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, watch};
 use tracing::Instrument as _;
 
 use crate::artifacts::UploadedArtifact;
@@ -2157,122 +2157,19 @@ fn cap_forwarded_event(work: &Path, event: AgentEvent, max_bytes: usize) -> Agen
     bounded
 }
 
-/// Coalesced background journal + checkpoint flusher for a single active turn
-/// (WS-8): keeps mid-turn tar+zstd+S3 syncs off the main A2A event `select!`
-/// loop while guaranteeing clean completion before the final awaited sync.
-struct TurnJournalFlusher {
-    pending_checkpoint: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
-    sync_requested: Arc<std::sync::atomic::AtomicBool>,
-    closed: Arc<std::sync::atomic::AtomicBool>,
-    notify: Arc<Notify>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl TurnJournalFlusher {
-    fn start(run: Arc<Run>, turn_number: Option<u32>) -> Self {
-        let pending_checkpoint: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let sync_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
-
-        let ckpt_c = Arc::clone(&pending_checkpoint);
-        let sync_c = Arc::clone(&sync_requested);
-        let closed_c = Arc::clone(&closed);
-        let notify_c = Arc::clone(&notify);
-        let task = tokio::spawn(async move {
-            loop {
-                notify_c.notified().await;
-                loop {
-                    let ckpt = ckpt_c
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take();
-                    let want_sync = sync_c.swap(false, std::sync::atomic::Ordering::SeqCst);
-                    if ckpt.is_none() && !want_sync {
-                        break;
-                    }
-                    let mut should_sync = want_sync;
-                    if let Some(bytes) = ckpt
-                        && !bytes.is_empty()
-                        && !run.retired()
-                    {
-                        let work = run.dirs.work.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            write_checkpoint(&work, turn_number, &bytes)
-                        })
-                        .await
-                        {
-                            Ok(Ok(())) => {
-                                should_sync = true;
-                            }
-                            Ok(Err(error)) => {
-                                tracing::warn!(
-                                    workload = %run.workload,
-                                    %error,
-                                    "checkpoint could not be saved"
-                                );
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    workload = %run.workload,
-                                    %error,
-                                    "checkpoint task failed"
-                                );
-                            }
-                        }
-                    }
-                    if should_sync
-                        && let Some(journal) = &run.journal
-                        && !run.retired()
-                        && let Err(error) = offload(async { journal.lock().await.sync().await })
-                    {
-                        tracing::warn!(
-                            workload = %run.workload,
-                            %error,
-                            "background journal sync failed"
-                        );
-                    }
-                }
-                if closed_c.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-            }
-        });
-
-        Self {
-            pending_checkpoint,
-            sync_requested,
-            closed,
-            notify,
-            task: Some(task),
-        }
+/// One guest checkpoint covers the model response and all tool receipts
+/// seen so far. Never coalesce an intent with its result.
+async fn persist_boundary(run: &Run, turn: Option<u32>, bytes: Vec<u8>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !run.retired() && !bytes.is_empty(),
+        "inactive or empty checkpoint"
+    );
+    let work = run.dirs.work.clone();
+    tokio::task::spawn_blocking(move || write_checkpoint(&work, turn, &bytes)).await??;
+    if let Some(journal) = &run.journal {
+        offload(async { journal.lock().await.sync().await })?;
     }
-
-    fn enqueue_checkpoint(&self, bytes: Vec<u8>) {
-        if bytes.is_empty() {
-            return;
-        }
-        *self
-            .pending_checkpoint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bytes);
-        self.notify.notify_one();
-    }
-
-    fn request_sync(&self) {
-        self.sync_requested
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        self.notify.notify_one();
-    }
-
-    async fn finish(mut self) {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.notify.notify_one();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
-    }
+    Ok(())
 }
 
 /// Cooldowns persist across turns but stay isolated by model role.
@@ -2411,6 +2308,13 @@ struct StartState {
     from_mid_turn_checkpoint: bool,
 }
 
+// A completed turn may fall back to an old conversation checkpoint.
+// Never import a pending model invocation as the *next* turn.
+fn is_continuation(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .is_ok_and(|v| !v["state"]["progress"].is_null())
+}
+
 fn read_non_empty(root: &std::fs::File, path: &Path, what: &str) -> Option<Vec<u8>> {
     crate::files::read_beneath(root, path, what)
         .ok()
@@ -2453,8 +2357,11 @@ fn load_start_state(
             .map(|entry| entry.turn)
             .max();
         if let (Some(root), Some(last)) = (root.as_ref(), last)
-            && let Some(bytes) = read_non_empty(root, &state_path(last), "session state")
-                .or_else(|| read_non_empty(root, &checkpoint_path(last), "session checkpoint"))
+            && let Some(bytes) =
+                read_non_empty(root, &state_path(last), "session state").or_else(|| {
+                    read_non_empty(root, &checkpoint_path(last), "session checkpoint")
+                        .filter(|b| !is_continuation(b))
+                })
         {
             return StartState {
                 session: Some(bytes),
@@ -2497,8 +2404,10 @@ fn load_start_state(
         };
     };
     let loaded = crate::files::open_root(work).ok().and_then(|root| {
-        read_non_empty(&root, &state_path(last), "session state")
-            .or_else(|| read_non_empty(&root, &checkpoint_path(last), "session checkpoint"))
+        read_non_empty(&root, &state_path(last), "session state").or_else(|| {
+            read_non_empty(&root, &checkpoint_path(last), "session checkpoint")
+                .filter(|b| !is_continuation(b))
+        })
     });
     match loaded {
         Some(bytes) => StartState {
@@ -2781,7 +2690,7 @@ impl Turn {
         });
         let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let (artifact_tx, mut artifact_rx) = mpsc::unbounded_channel::<UploadedArtifact>();
-        let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (checkpoint_tx, mut checkpoint_rx) = mpsc::unbounded_channel();
         let first_call = Arc::new(std::sync::OnceLock::new());
         let memory_bytes = daimyo_types::quantity::value(&run.spec.resources.memory)
             .map(|bytes| bytes as usize)
@@ -3117,7 +3026,7 @@ impl Turn {
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick
             });
-        let flusher = TurnJournalFlusher::start(Arc::clone(run), turn_number);
+        let mut checkpoint_failure = None;
         if let Some(jobs) = &run.jobs {
             self.publish_jobs(jobs).await;
         }
@@ -3135,10 +3044,17 @@ impl Turn {
                 Some(uploaded) = artifact_rx.recv() => {
                     self.emit_artifact(uploaded).await;
                 }
-                Some(bytes) = checkpoint_rx.recv() => {
-                    if !bytes.is_empty() && !run.retired() {
-                        flusher.enqueue_checkpoint(bytes);
+                Some((bytes, ack)) = checkpoint_rx.recv() => {
+                    // These events were emitted on the way to the boundary.
+                    while let Ok(event) = events_rx.try_recv() {
+                        self.forward(event, turn_number).await;
                     }
+                    if checkpoint_failure.is_none() && let Err(error) = persist_boundary(run, turn_number, bytes).await {
+                        turn_cancel.cancel();
+                        handle.cancel("checkpoint failed");
+                        checkpoint_failure = Some(error);
+                    }
+                    let _ = ack.send(());
                 }
                 _ = async {
                     match &mut journal_tick {
@@ -3146,8 +3062,11 @@ impl Turn {
                         None => std::future::pending::<tokio::time::Instant>().await,
                     }
                 } => {
-                    if run.journal.is_some() && !run.retired() {
-                        flusher.request_sync();
+                    if !run.retired()
+                        && let Some(journal) = &run.journal
+                        && let Err(error) = offload(async { journal.lock().await.sync().await })
+                    {
+                        tracing::warn!(%error, "periodic journal sync failed");
                     }
                 }
                 changed = cancel.changed() => {
@@ -3162,7 +3081,7 @@ impl Turn {
                 }
             }
         }
-        flusher.finish().await;
+        drop(checkpoint_rx);
         if let Some(jobs) = &run.jobs {
             jobs.end_reply().await;
             self.publish_jobs(jobs).await;
@@ -3203,20 +3122,8 @@ impl Turn {
         while let Ok(uploaded) = artifact_rx.try_recv() {
             self.emit_artifact(uploaded).await;
         }
-        let mut last_checkpoint = None;
-        while let Ok(bytes) = checkpoint_rx.try_recv() {
-            if !bytes.is_empty() {
-                last_checkpoint = Some(bytes);
-            }
-        }
-        if outcome.is_err()
-            && !run.retired()
-            && let Some(bytes) = last_checkpoint
-        {
-            let work = run.dirs.work.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || write_checkpoint(&work, turn_number, &bytes))
-                    .await;
+        if let Some(error) = checkpoint_failure {
+            return failed(format!("cannot persist model continuation: {error}"));
         }
         // `agent_ready_ms`: message to the agent's first model request, i.e.
         // instance start plus the agent's own setup (SPEC-0003 §12).

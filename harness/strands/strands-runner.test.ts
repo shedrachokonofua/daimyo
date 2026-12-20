@@ -1,10 +1,11 @@
+import { Continuation } from "./continuation.ts";
 /**
  * End-to-end tests for the in-process AWS Strands harness runner against a
  * fake OpenAI Chat Completions endpoint and fake Streamable HTTP MCP servers.
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ImageBlock, Message, TextBlock, ToolResultBlock } from "@strands-agents/sdk";
@@ -1148,4 +1149,76 @@ describe("daimyo strands harness", () => {
     expect(Date.now() - startedAt).toBeLessThan(20_000);
     expect(resultOf(outcome.terminal as Frame)).toEqual({ text: "recovered quickly" });
   }, 30_000);
+});
+
+
+test("journal recovery reuses the last model answer and completed MCP call", async () => {
+  const original = globalThis.fetch;
+  const enabled = process.env.DAIMYO_JOURNAL;
+  const mcp = startFakeMcp();
+  cleanups.push(() => mcp.stop());
+  const mcpServers = [{ name: "demo", url: mcp.url }];
+  let receipt: { path: string; bytes: string } | undefined;
+  process.env.DAIMYO_JOURNAL = "1";
+  globalThis.fetch = Object.assign(async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0]).startsWith("http://127.0.0.1:15000/journal/")) {
+      if (workspace && String(args[0]).endsWith("/sync")) {
+        const dir = join(workspace, ".daimyo", "harness", "strands");
+        const file = readdirSync(dir).find(f => f.startsWith("turn-") && f.endsWith(".json"));
+        if (file) {
+          const path = join(dir, file);
+          const bytes = readFileSync(path, "utf8");
+          if (JSON.parse(bytes).tools[0]?.output) receipt = { path, bytes };
+        }
+      }
+      return Response.json({});
+    }
+    return original(...args);
+  }, original);
+  try {
+    const agent = makeAgent(({ n }) => n === 1
+      ? { kind: "tool", name: "ping", args: { message: "once" } }
+      : { kind: "text", text: "done" }, { mcpServers });
+    const input = { prompt: "hello" };
+    const first = await runSessionTask(agent, "ask", input, {});
+    expect(first.state).toBe("completed");
+    expect(receipt).toBeDefined();
+    const replacement = () => makeAgent(() => { throw new Error("unexpected endpoint"); },
+      { workspace, mcpServers, modelBaseUrl: fake!.url });
+    const resume = { resume: { lastEvent: 1, journal: "j/" } };
+    const again = await runSessionTask(replacement(), "ask", input, resume);
+    expect(again.terminal).toEqual(first.terminal);
+    expect(fake!.calls()).toHaveLength(2);
+    // Restore the earlier journal image captured after the tool but before
+    // the second model response. Only that final model step should run.
+    writeFileSync(receipt!.path, receipt!.bytes);
+    const mid = await runSessionTask(replacement(), "ask", input, resume);
+    expect(mid.terminal).toEqual(first.terminal);
+    expect(fake!.calls()).toHaveLength(3);
+    expect(JSON.stringify(fake!.calls()[2]?.body["messages"])).toContain("pong:once");
+    expect(mcp.calls()).toHaveLength(1);
+  } finally {
+    globalThis.fetch = original;
+    if (enabled === undefined) delete process.env.DAIMYO_JOURNAL;
+    else process.env.DAIMYO_JOURNAL = enabled;
+  }
+}, 30_000);
+
+test("parallel tools recover receipts and never repeat uncertain mutations", async () => {
+  workspace = mkdtempSync(join(tmpdir(), "daimyo-strands-"));
+  const path = join(workspace, "boundary.json");
+  const open = (task = "task") => new Continuation(path, task, "model", async () => {});
+  const active = open();
+  const msg = new Message({role: "assistant", content: [new TextBlock("ok")]});
+  await active.response([], msg, "toolUse", 4);
+  await Promise.all([active.begin("done"), active.begin("pending")]);
+  const result = new ToolResultBlock({toolUseId: "done", status: "success", content: [new TextBlock("sent")]});
+  await active.complete(result);
+  expect(await open("other").load()).toBe(0);
+  const restored = open();
+  expect(await restored.load()).toBe(3);
+  expect(restored.resume([])?.result.message.toJSON()).toEqual(msg.toJSON());
+  expect((await restored.begin("done"))?.toJSON()).toEqual(result.toJSON());
+  expect((await restored.begin("pending"))?.status).toBe("error");
+  expect(await restored.begin("new")).toBeUndefined();
 });

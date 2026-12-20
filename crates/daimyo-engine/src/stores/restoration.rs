@@ -133,3 +133,144 @@ impl Change {
         Ok(())
     }
 }
+
+impl DataStores {
+    /// Materialize private records through the ordinary store writer. A branch
+    /// has its own owner, versions and receipts. Never copy access grants.
+    pub(crate) async fn fork_state(
+        &self,
+        conn: &mut PgConnection,
+        principal: &Principal,
+        parent: &str,
+        child: &str,
+        project: &daimyo_types::ids::ProjectName,
+        resources: &Value,
+    ) -> Result<(), Problem> {
+        let org = principal.org();
+        let actor = principal.sub();
+        let mut sources = BTreeMap::new();
+        if let Some(names) = resources["stateStores"].as_array() {
+            for name in names {
+                sources.insert(
+                    name.as_str().ok_or_else(incompatible)?.to_owned(),
+                    Vec::new(),
+                );
+            }
+        }
+        let positions: Option<Vec<Position>> =
+            serde_json::from_value(resources["records"].clone()).map_err(unavailable)?;
+        for pos in positions.into_iter().flatten() {
+            if pos.6 == "state" {
+                sources.entry(pos.0.clone()).or_default().push(pos);
+            }
+        }
+        if sources.is_empty() {
+            return Ok(());
+        }
+        let ctx = crate::admission::caller_context(conn, principal).await;
+        self.authorize(
+            principal,
+            Action::StoreCreate,
+            Resource::Project {
+                org: org.clone(),
+                project: project.clone(),
+            },
+            &ctx,
+        )
+        .await?;
+        for (source, records) in sources {
+            let (row, access) = self
+                .authorized_in_engine(conn, principal, &source, Action::StateHistory)
+                .await?;
+            if row.kind != "state"
+                || row.scope_kind != "session"
+                || row.scope_id != parent
+                || row.project != project.as_str()
+                || access.fields.is_some()
+            {
+                return Err(incompatible());
+            }
+            for action in [Action::StateRead, Action::StateList] {
+                self.authorize(principal, action, resource_of(&row)?, &access.context)
+                    .await?;
+            }
+            db_gate_all(
+                conn,
+                principal,
+                &[
+                    (&row, Action::StateHistory),
+                    (&row, Action::StateRead),
+                    (&row, Action::StateList),
+                ],
+            )
+            .await?;
+            let spec: StoreSpec = serde_json::from_value(row.spec.clone()).map_err(unavailable)?;
+            let name = format!("branch-{}", ulid::Ulid::generate());
+            if !rows::insert(
+                conn,
+                &rows::NewStore {
+                    org_id: org.as_str(),
+                    name: &name,
+                    kind: "state",
+                    project: project.as_str(),
+                    scope_kind: "session",
+                    scope_id: child,
+                    owner: &actor,
+                    spec: &row.spec,
+                },
+            )
+            .await
+            .map_err(unavailable)?
+            {
+                return Err(incompatible());
+            }
+            attach_projections(conn, org.as_str(), &name, &spec).await?;
+            // Keep the original graph's logical name through nested forks.
+            sqlx::query("UPDATE data_stores b SET fork_of=coalesce(p.fork_of,p.name)
+                FROM data_stores p WHERE b.org_id=$1 AND b.name=$2 AND p.org_id=b.org_id AND p.name=$3")
+                .bind(org.as_str()).bind(&name).bind(&source).execute(&mut *conn).await.map_err(unavailable)?;
+            let dest = rows::get(conn, org.as_str(), &name)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(incompatible)?;
+            self.authorize(principal, Action::StateCreate, resource_of(&dest)?, &ctx)
+                .await?;
+            for Position(_, collection, id, version, live, expiry, _) in records {
+                if !live {
+                    continue;
+                }
+                let expires_at: Option<chrono::DateTime<Utc>> =
+                    serde_json::from_value(expiry).map_err(unavailable)?;
+                if expires_at.is_some_and(|t| t <= Utc::now()) {
+                    continue;
+                }
+                let data: Option<Value> = sqlx::query_scalar("SELECT data FROM state_versions
+                    WHERE org_id=$1 AND store=$2 AND collection=$3 AND id=$4 AND version=$5 AND data IS NOT NULL")
+                    .bind(org.as_str()).bind(&source).bind(&collection).bind(&id).bind(version)
+                    .fetch_optional(&mut *conn).await.map_err(unavailable)?;
+                rows::write(
+                    conn,
+                    &rows::Write {
+                        org: org.as_str(),
+                        store: &name,
+                        collection: &collection,
+                        id: &id,
+                        op: Op::Put(data.ok_or_else(incompatible)?),
+                        expected_version: Some(0),
+                        request_id: None,
+                        digest: "",
+                        actor: &actor,
+                        task: principal.task_id().map(|t| t.as_str()),
+                        reason: Some("execution checkpoint fork"),
+                        expires_at,
+                        fields: None,
+                        hop: 0,
+                    },
+                )
+                .await
+                .map_err(write_problem)?;
+            }
+        }
+        Ok(())
+    }
+}

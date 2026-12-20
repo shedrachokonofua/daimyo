@@ -696,6 +696,71 @@ pub async fn flag(conn: &mut PgConnection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stop dispatch before the closing decision. Preserve lease promotions
+/// owed to other hosts and never report an ambiguous write as undone.
+pub async fn cancel_dispatch(
+    conn: &mut PgConnection,
+    instance: &str,
+    turn: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        r#"INSERT INTO machine_dispatch_stops (effect_id,instance_id,org_id)
+           SELECT id,instance_id,org_id FROM machine_effects
+           WHERE instance_id=$1 AND status='pending'
+             AND ($2::text IS NULL OR journal_seq=(SELECT turn_seq FROM machine_instances
+                  WHERE id=$1 AND turn_task=$2))
+             AND NOT (effect @> '{"effect":"deliver","kind":"lease"}'::jsonb)
+           ON CONFLICT DO NOTHING"#,
+    )
+    .bind(instance)
+    .bind(turn)
+    .execute(&mut *conn)
+    .await?;
+    settle_stops(conn, Some(instance)).await?;
+    Ok(())
+}
+
+/// Retry skipped rows after a concurrent claim commits or rolls back.
+/// Keep successful receipts and ambiguous mutations intact.
+pub async fn settle_stops(conn: &mut PgConnection, instance: Option<&str>) -> Result<bool> {
+    let result = sqlx::query(
+        "WITH ready AS MATERIALIZED (
+            SELECT e.id FROM machine_dispatch_stops s JOIN machine_effects e ON e.id=s.effect_id
+            WHERE ($1::text IS NULL OR s.instance_id=$1)
+            ORDER BY e.id FOR UPDATE OF e SKIP LOCKED
+         ), ambiguous AS (
+            UPDATE machine_effects SET dispatch_canceled=true
+            WHERE id IN (SELECT id FROM ready) AND status='pending' AND uncertain
+         ), stopped AS (
+            UPDATE machine_effects SET dispatch_canceled=true,
+                status=CASE WHEN retry_policy='reconcile' AND attempts>0 THEN 'pending' ELSE 'failed' END,
+                uncertain=(retry_policy='reconcile' AND attempts>0), claimed_until=NULL,
+                error='canceled by host',
+                applied_at=CASE WHEN retry_policy='reconcile' AND attempts>0 THEN NULL ELSE now() END
+            WHERE id IN (SELECT id FROM ready) AND status='pending' AND NOT uncertain
+         )
+         DELETE FROM machine_dispatch_stops WHERE effect_id IN (SELECT id FROM ready)",
+    )
+    .bind(instance)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// A call worker on another replica drops its outstanding request as soon
+/// as its lease is invalidated. The destination may already have acted.
+pub async fn owns_call(conn: &mut PgConnection, claim: &EffectRow) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM machine_effects WHERE id=$1 AND status='pending'
+       AND attempts=$2 AND NOT uncertain AND claimed_until>clock_timestamp()
+       AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=$1))",
+    )
+    .bind(claim.id)
+    .bind(claim.attempts)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Closes an instance with its host (no further evaluation).
 pub async fn close(conn: &mut PgConnection, host_kind: &str, host_id: &str) -> Result<()> {
     sqlx::query(
@@ -851,6 +916,7 @@ async fn claim_effects_after(
     let rows = sqlx::query(
         "SELECT id, instance_id, journal_seq, ordinal, effect, attempts, retry_policy FROM machine_effects \
          WHERE id > $3 AND status = 'pending' AND ($1::text IS NULL OR instance_id = $1) \
+           AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=machine_effects.id)
            AND effect->>'effect' IS DISTINCT FROM 'call' \
          ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
     )
@@ -895,6 +961,7 @@ pub async fn claim_calls(
          WHERE id IN (SELECT id FROM machine_effects \
                       WHERE status = 'pending' AND effect->>'effect' = 'call' \
                         AND NOT uncertain
+                        AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=machine_effects.id)
                         AND (claimed_until IS NULL OR (claimed_until <= now() AND retry_policy <> 'reconcile')) \
                         AND (not_before IS NULL OR not_before <= now()) \
                       ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) \
@@ -1099,7 +1166,7 @@ pub async fn journal(
 
 /// Records the turn the machine now waits on (`None` once it ended).
 pub async fn set_turn_task(conn: &mut PgConnection, id: &str, task: Option<&str>) -> Result<()> {
-    sqlx::query("UPDATE machine_instances SET turn_task = $2 WHERE id = $1")
+    sqlx::query("UPDATE machine_instances SET turn_task = $2, turn_seq=CASE WHEN $2::text IS NOT NULL THEN journal_seq END WHERE id = $1")
         .bind(id)
         .bind(task)
         .execute(conn)

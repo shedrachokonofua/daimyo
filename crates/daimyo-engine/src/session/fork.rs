@@ -388,6 +388,16 @@ impl Sessions {
             .await
             .map_err(unavailable)?;
         if let Some((_, saved)) = &saved {
+            crate::stores::DataStores::new(deps.clone())
+                .fork_state(
+                    &mut tx,
+                    principal,
+                    id.as_str(),
+                    forked_id.as_str(),
+                    &project,
+                    &saved["resources"],
+                )
+                .await?;
             let empty = daimyo_types::grant_scope::effective_grant_digest(&[]);
             daimyo_store::grant_state::set_session_grants(&mut tx, &forked_id, Some(&[]), &empty)
                 .await
@@ -420,11 +430,7 @@ impl Sessions {
                     .with_detail("fork already has a controller"));
             }
         }
-        if let Some(parent_session) = &parent_session {
-            sessions::set_parent_session(&mut tx, &forked_id, parent_session)
-                .await
-                .map_err(unavailable)?;
-        }
+        super::record_origin(&mut tx, principal, &forked_id, parent_session.as_ref()).await?;
         crate::memory::record_attachments(
             &mut tx,
             &org,

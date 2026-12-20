@@ -31,6 +31,8 @@ ARG MOLECULE_GIT_URL=https://github.com/shedrachokonofua/molecule.git
 WORKDIR /src
 COPY scripts/prepare-molecule.sh scripts/prepare-molecule.sh
 RUN MOLECULE_GIT_URL="$MOLECULE_GIT_URL" bash scripts/prepare-molecule.sh
+COPY harness/molecule/patches/continuation.patch /tmp/continuation.patch
+RUN git -C .daimyo-sources/molecule apply /tmp/continuation.patch
 
 # ---------------------------------------------------------------------------
 # Planner: dependency recipe for the chef layer.

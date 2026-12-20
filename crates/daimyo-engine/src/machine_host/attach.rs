@@ -261,6 +261,13 @@ pub(crate) async fn close_host(
     else {
         return Ok(());
     };
+    // A full inbox of parked events must not hide the closing signal.
+    machines::reject_pending(conn, &instance.id, "host closing")
+        .await
+        .map_err(unavailable)?;
+    machines::cancel_dispatch(conn, &instance.id, None)
+        .await
+        .map_err(unavailable)?;
     if instance.status == "active" {
         deliver(
             conn,

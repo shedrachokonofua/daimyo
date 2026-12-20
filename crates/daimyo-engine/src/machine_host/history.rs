@@ -126,12 +126,10 @@ pub(crate) async fn execute(
             result,
             evidence,
         } => {
-            if evidence.trim().is_empty() || evidence.len() > 2048 || current.status != "active" {
-                return Err(conflict(
-                    "reconciliation requires an active machine and evidence of the outcome",
-                ));
+            if evidence.trim().is_empty() || evidence.len() > 2048 {
+                return Err(conflict("reconciliation requires evidence of the outcome"));
             }
-            let claim = execution::reconcile(conn, id, effect, ok, &actor, &evidence)
+            let (claim, canceled) = execution::reconcile(conn, id, effect, ok, &actor, &evidence)
                 .await
                 .map_err(|e| match e {
                     daimyo_store::StoreError::StaleState => {
@@ -140,16 +138,20 @@ pub(crate) async fn execute(
                     e => unavailable(e),
                 })?;
             let key = format!("{}:{}:{}", id, claim.journal_seq, claim.ordinal);
-            super::calls::deliver_end(
-                conn,
-                &claim,
-                &claim.effect,
-                &key,
-                ok,
-                result,
-                (!ok).then(|| "reconciled failure".into()),
-            )
-            .await?;
+            // An operator can verify a remote outcome after shutdown, but
+            // it must never advance a replacement turn.
+            if !canceled {
+                super::calls::deliver_end(
+                    conn,
+                    &claim,
+                    &claim.effect,
+                    &key,
+                    ok,
+                    result,
+                    (!ok).then(|| "reconciled failure".into()),
+                )
+                .await?;
+            }
             Ok(json!({"key":key,"ok":ok}))
         }
         Request::Checkpoint => {
@@ -198,7 +200,63 @@ pub(crate) async fn execute(
                     Problem::new(ProblemKind::InvalidInput).with_extra("issues", json!(issues))
                 );
             }
-            let cut = quiet(conn, id).await?;
+            let mut cut = execution::upgrade_boundary(conn, id)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| conflict("swarm must finish processing new events, effects, timers and leases before upgrade"))?;
+            let previous: MachineDef =
+                serde_json::from_value(current.def.clone()).map_err(internal)?;
+            let old = previous
+                .states
+                .get(&current.state)
+                .ok_or_else(|| conflict("missing current state"))?;
+            let new = machine
+                .states
+                .get(&current.state)
+                .ok_or_else(|| conflict("missing target state"))?;
+            // Decisions and form values do not exist yet. Preserve each
+            // matcher and guard, including ordered fallback handlers.
+            for approval in cut["approvals"]
+                .as_array()
+                .ok_or_else(|| conflict("invalid approval cut"))?
+            {
+                let key = approval[1]
+                    .as_str()
+                    .ok_or_else(|| conflict("approval lacks a key"))?;
+                let matchers = |state: &daimyo_types::machine::StateDef| {
+                    state
+                        .on
+                        .iter()
+                        .filter(|h| {
+                            h.event.kind == daimyo_types::machine::EventKind::ApprovalResolved
+                                && h.event.name.as_deref().is_none_or(|pattern| {
+                                    daimyo_machine::caps::covers(pattern, key)
+                                })
+                        })
+                        .map(|h| {
+                            (
+                                h.event.clone(),
+                                h.when.clone(),
+                                h.consume,
+                                h.order_by.clone(),
+                                h.supersede_through.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let prior = matchers(old);
+                if prior.is_empty() || prior != matchers(new) {
+                    return Err(conflict(
+                        "upgrade must preserve pending approval matchers and guards",
+                    ));
+                }
+            }
+            // Retain the graph for inspection and replay. A later restore
+            // cannot reproduce live approval identities or parked receipts.
+            if cut["approvals"] != json!([]) || cut["parkedExternal"] != 0 {
+                cut["resources"]["previewOnly"] = json!(true);
+            }
+            let plan = json!({"upgrade":current.def_hash, "preserveApprovals":cut["approvals"], "parkedExternal":cut["parkedExternal"]});
             let snapshot = serde_json::from_value(current.snapshot.clone()).map_err(internal)?;
             transition(
                 conn,
@@ -208,7 +266,7 @@ pub(crate) async fn execute(
                 None,
                 &actor,
                 cut,
-                json!({"upgrade":current.def_hash}),
+                plan,
                 token.as_deref(),
                 false,
             )
@@ -386,6 +444,11 @@ pub(crate) async fn restore(
         .map_err(unavailable)?
         .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
     let target = &prior["resources"];
+    if target["previewOnly"] == true {
+        return Err(conflict(
+            "upgrade history includes live approvals or deliveries and cannot be restored",
+        ));
+    }
     let now = &cut["resources"];
     let cross_turn = target["turn"] != now["turn"];
     if target["docs"] != now["docs"] || (!cross_turn && target["workspace"] != now["workspace"]) {

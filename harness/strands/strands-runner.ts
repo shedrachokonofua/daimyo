@@ -26,6 +26,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { Continuation } from "./continuation.ts";
 import { createHarness } from "@strands-agents/harness";
 import {
   Agent as StrandsAgent,
@@ -76,6 +77,7 @@ import {
 } from "../../sdk/typescript/daimyo-agent-sdk/src/background-jobs.ts";
 import type { TaskContext } from "../../sdk/typescript/daimyo-agent-sdk/src/context.ts";
 import {
+  journalEnabled, journalUrl,
   modelBaseUrl,
   workspace,
   type McpServer,
@@ -1285,6 +1287,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
     currentSignal: AbortSignal | undefined;
     spool: JobSpool | undefined;
   };
+  const boundaries = new WeakMap<StrandsAgent, { saved: Continuation; turns: number }>();
   const liveSessions = new Map<string, SessionHolder>();
 
   async function buildRuntimeAgent(
@@ -1355,9 +1358,26 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       interventions: [permissionIntervention],
     });
 
+    strandsAgent.addMiddleware(InvokeModelStage, async function* (context, next) {
+      const active = boundaries.get(strandsAgent);
+      const replay = active?.saved.resume(strandsAgent.messages);
+      if (active && replay) {
+        active.turns++;
+        return replay;
+      }
+      const invocation = yield* next(context);
+      if (active && invocation.result.stopReason !== "cancelled") {
+        await active.saved.response(strandsAgent.messages, invocation.result.message, invocation.result.stopReason, ++active.turns);
+      }
+      return invocation;
+    });
+
     // Serialize non-read-only tools (`annotations.readOnlyHint === false`) in FIFO order,
     // and enrich successful tool outputs with local-timezone annotations and untrusted fencing.
     strandsAgent.addMiddleware(ExecuteToolStage, async function* (context, next) {
+      const saved = boundaries.get(strandsAgent)?.saved;
+      const prior = await saved?.begin(context.toolUse.toolUseId);
+      if (prior) return { result: prior };
       const tool: Tool | undefined = context.tool;
       const annotations = (tool?.toolSpec as { annotations?: Record<string, unknown> } | undefined)?.annotations;
       let execResult;
@@ -1374,7 +1394,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
       const toolName = context.toolUse.name;
       const isMcp = mcp.toolNames.has(toolName) || toolName === MCP_CALL_TOOL_NAME;
       const normalized = await normalizeToolResultImages(execResult.result);
-      return {
+      const enriched = {
         ...execResult,
         result: enrichStrandsToolResult(normalized, {
           toolName,
@@ -1383,6 +1403,8 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
           timeZone: config.timezone,
         }),
       };
+      await saved?.complete(enriched.result);
+      return enriched;
     });
 
     // Normalize any un-normalized images (e.g. user attachments or resumed
@@ -1494,6 +1516,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
         memory: memoryBlock,
       });
 
+      let promptNumber = 0;
       const runOnePrompt = async (
         text: string,
         deliveriesToAck: readonly JobDelivery[] = [],
@@ -1507,6 +1530,16 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
         const emitDelta = deltaEmitter();
         const pendingTools = new Map<string, { name: string; args: unknown; isMcp: boolean }>();
         let modelTurns = 0;
+        if (journalEnabled()) {
+          const key = encodeURIComponent(sessionKey ?? ctx.task.id);
+          const saved = new Continuation(join(strandsDir, `turn-${key}-${promptNumber++}.json`), ctx.task.id, effective.model, async () => {
+            const response = await fetch(journalUrl("sync"), { method: "POST", signal: ctx.signal });
+            await response.body?.cancel();
+            if (!response.ok) throw new Error(`Strands checkpoint rejected: HTTP ${response.status}`);
+          });
+          if (ctx.resume) modelTurns = await saved.load();
+          boundaries.set(strandsAgent, { saved, turns: modelTurns });
+        }
         let consecutiveErrors = 0;
         let budgetFailure: UpstreamFailure | undefined;
         let errorFailure: UpstreamFailure | undefined;
@@ -1634,6 +1667,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
           }
           throw err;
         } finally {
+          boundaries.delete(strandsAgent);
           ctx.signal.removeEventListener("abort", onAbort);
           unwatch();
           await batcher.finish();

@@ -152,10 +152,22 @@ async fn run_one(
                 headers.retain(|name, _| !name.eq_ignore_ascii_case("idempotency-key"));
                 headers.insert("Idempotency-Key".into(), json!(key));
             }
-            executor
-                .call(&instance.org_id, grants, &request, timeout)
-                .await
-                .map_err(|e| (e, true))
+            let request_future = executor.call(&instance.org_id, grants, &request, timeout);
+            tokio::pin!(request_future);
+            loop {
+                let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+                if !machines::owns_call(&mut conn, effect)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    return Ok(());
+                }
+                drop(conn);
+                tokio::select! {
+                    result=&mut request_future => break result.map_err(|e|(e,true)),
+                    ()=tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            }
         }
         Err(Refused(reason)) => Err((reason.clone(), false)),
     };

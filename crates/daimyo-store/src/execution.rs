@@ -8,6 +8,16 @@ use sqlx::PgConnection;
 /// Journal, inbox and resource positions at a quiet machine boundary. No
 /// historical principal, live writer, grant or lease is restorable data.
 pub async fn boundary(conn: &mut PgConnection, id: &str) -> Result<Option<Value>> {
+    cut(conn, id, false).await
+}
+
+/// Repinning a swarm keeps its inbox and approval identities. Only a pump
+/// that reached a fixed point can leave external deliveries parked here.
+pub async fn upgrade_boundary(conn: &mut PgConnection, id: &str) -> Result<Option<Value>> {
+    cut(conn, id, true).await
+}
+
+async fn cut(conn: &mut PgConnection, id: &str, upgrade: bool) -> Result<Option<Value>> {
     // Store writers serialize on the store row. Take these locks in stable
     // order before reading versions so a later apply cannot miss a write.
     sqlx::query(
@@ -20,6 +30,9 @@ pub async fn boundary(conn: &mut PgConnection, id: &str) -> Result<Option<Value>
     .await?;
     Ok(sqlx::query_scalar(r#"
         SELECT jsonb_build_object(
+            'approvals',coalesce((SELECT jsonb_agg(jsonb_build_array(id,machine_key) ORDER BY id)
+                FROM approvals WHERE machine_instance_id=m.id AND state='open'),'[]'),
+            'parkedExternal',(SELECT count(*) FROM machine_inbox WHERE instance_id=m.id AND status='pending' AND kind='external'),
             'epoch',m.epoch,'version',m.version,'journal',m.journal_seq,
             'inbox',m.next_seq-1,'effects',coalesce((SELECT max(seq) FROM execution_history WHERE instance_id=m.id),0),
             'resources',jsonb_build_object(
@@ -27,23 +40,27 @@ pub async fn boundary(conn: &mut PgConnection, id: &str) -> Result<Option<Value>
                 'nextTurn',s.next_turn,'workspace',s.snapshot_seq,
                 'mounts',(SELECT jsonb_agg(jsonb_build_array(path,source_kind,source_name,version,mode,exclusions) ORDER BY path)
                           FROM vfs_mounts WHERE session_id=s.id),
+                'stateStores',(SELECT jsonb_agg(name ORDER BY name) FROM data_stores
+                    WHERE org_id=m.org_id AND scope_kind='session' AND scope_id=s.id AND kind='state' AND state='active'),
                 'records',(SELECT jsonb_agg(jsonb_build_array(r.store,r.collection,r.id,r.version,r.deleted_at IS NULL,r.expires_at,d.kind) ORDER BY r.store,r.collection,r.id)
                     FROM data_stores d JOIN state_records r ON r.org_id=d.org_id AND r.store=d.name
-                    WHERE m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id),
+                    WHERE d.state='active' AND m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id),
                 'docs',(SELECT jsonb_agg(jsonb_build_array(r.store,r.doc,r.seq) ORDER BY r.store,r.doc)
                     FROM data_stores d JOIN doc_crdt r ON r.org_id=d.org_id AND r.store=d.name
-                    WHERE m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id)))
+                    WHERE d.state='active' AND m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id)))
         FROM machine_instances m LEFT JOIN sessions s ON m.host_kind='session' AND s.id=m.host_id AND s.org_id=m.org_id
         WHERE m.id=$1 AND m.status='active' AND m.turn_task IS NULL
         AND NOT EXISTS (SELECT FROM session_restoring WHERE session_id=s.id)
         AND NOT EXISTS (SELECT FROM machine_effects WHERE instance_id=m.id AND status='pending')
-        AND NOT EXISTS (SELECT FROM machine_inbox WHERE instance_id=m.id AND status='pending')
-        AND NOT EXISTS (SELECT FROM approvals WHERE machine_instance_id=m.id AND state='open')
+        AND NOT EXISTS (SELECT FROM machine_inbox WHERE instance_id=m.id AND status='pending'
+            AND NOT ($2 AND m.host_kind='swarm' AND NOT m.needs_pump AND kind='external'))
+        AND NOT EXISTS (SELECT FROM approvals WHERE machine_instance_id=m.id AND state='open'
+            AND NOT ($2 AND m.host_kind='swarm' AND kind='machine' AND machine_key IS NOT NULL))
         AND NOT EXISTS (SELECT FROM leases WHERE holder_instance=m.id)
         AND NOT EXISTS (SELECT FROM machine_timers WHERE instance_id=m.id)
         AND NOT EXISTS (SELECT FROM vfs_mounts WHERE session_id=s.id AND live_epoch IS NOT NULL)
         AND NOT EXISTS (SELECT FROM tasks WHERE session_id=s.id AND ended_at IS NULL)
-        "#).bind(id).fetch_optional(conn).await?)
+        "#).bind(id).bind(upgrade).fetch_optional(conn).await?)
 }
 
 /// Save the cut taken under the same lock, once the engine has checked it.
@@ -80,8 +97,8 @@ pub async fn history(conn: &mut PgConnection, id: &str, after: i64) -> Result<Va
         .bind(id).bind(after).fetch_one(conn).await?)
 }
 
-/// A verified outcome resolves one paused operation. The engine delivers its
-/// ordinary callEnded receipt in the same transaction.
+/// Resolve one paused operation and report whether it was canceled.
+/// Only live work may emit a callEnded receipt.
 pub async fn reconcile(
     conn: &mut PgConnection,
     id: &str,
@@ -89,13 +106,14 @@ pub async fn reconcile(
     ok: bool,
     actor: &str,
     evidence: &str,
-) -> Result<EffectRow> {
-    let (journal_seq, ordinal, body, attempts) = sqlx::query_as(
+) -> Result<(EffectRow, bool)> {
+    let (journal_seq, ordinal, body, attempts, canceled) = sqlx::query_as(
         "UPDATE machine_effects SET uncertain=false,
         status=CASE WHEN $3 THEN 'applied' ELSE 'failed' END, applied_at=now(),
         result=jsonb_build_object('reconciledBy',$4::text,'evidence',$5::text,'ok',$3)
         WHERE instance_id=$1 AND id=$2 AND status='pending' AND uncertain
-        RETURNING journal_seq,ordinal,effect,attempts",
+        RETURNING journal_seq,ordinal,effect,attempts,dispatch_canceled OR
+                  EXISTS(SELECT FROM machine_dispatch_stops WHERE effect_id=$2)",
     )
     .bind(id)
     .bind(effect)
@@ -105,15 +123,18 @@ pub async fn reconcile(
     .fetch_optional(conn)
     .await?
     .ok_or(StoreError::StaleState)?;
-    Ok(EffectRow {
-        id: effect,
-        instance_id: id.into(),
-        journal_seq,
-        ordinal,
-        effect: body,
-        attempts,
-        reconcile: true,
-    })
+    Ok((
+        EffectRow {
+            id: effect,
+            instance_id: id.into(),
+            journal_seq,
+            ordinal,
+            effect: body,
+            attempts,
+            reconcile: true,
+        },
+        canceled,
+    ))
 }
 
 /// Play back committed decisions without running handlers or dispatching
@@ -211,7 +232,7 @@ pub async fn record_write(
             CASE WHEN $5 THEN 'completed' ELSE 'failed' END
          FROM machine_instances m LEFT JOIN data_stores d
            ON m.host_kind='session' AND d.scope_kind='session' AND m.host_id=d.scope_id
-           AND d.org_id=m.org_id AND d.name=$4 WHERE m.id=$1",
+           AND d.org_id=m.org_id AND (d.name=$4 OR (d.kind='state' AND d.fork_of=$4)) WHERE m.id=$1",
     )
     .bind(instance)
     .bind(seq)

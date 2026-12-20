@@ -37,7 +37,7 @@ WORKDIR /opt/daimyo/harness/strands
 COPY harness/strands/package.json harness/strands/bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --production
-COPY harness/strands/main.ts harness/strands/strands-runner.ts harness/strands/result-enrich.ts harness/strands/image-normalize.ts ./
+COPY harness/strands/continuation.ts harness/strands/main.ts harness/strands/strands-runner.ts harness/strands/result-enrich.ts harness/strands/image-normalize.ts ./
 
 # `tool`: the task's MCP tools from the shell, files by path (spec §9.6).
 RUN printf '#!/bin/sh\nexec bun /opt/daimyo/sdk/typescript/daimyo-agent-sdk/src/tool.ts "$@"\n' > /usr/local/bin/tool \

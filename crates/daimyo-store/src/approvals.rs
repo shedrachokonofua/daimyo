@@ -410,6 +410,29 @@ pub async fn list_open(
     rows.into_iter().map(|row| approval_row!(row)).collect()
 }
 
+/// Candidates for the default inbox. An unassigned approval belongs to
+/// its swarm's readers. The caller must check SwarmRead for those rows.
+pub async fn inbox(
+    conn: &mut PgConnection,
+    org: &str,
+    assignees: &[String],
+    include_unassigned: bool,
+    cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<(ApprovalRow, Option<String>)>> {
+    use sqlx::Row;
+    let rows = sqlx::query(
+        "SELECT a.* FROM approvals a
+         WHERE a.org_id=$1 AND a.state='open'
+           AND (a.assignees && $2::text[] OR ($3 AND cardinality(a.assignees)=0 AND a.swarm_id IS NOT NULL))
+           AND ($4::text IS NULL OR a.id < $4) ORDER BY a.id DESC LIMIT $5",
+    ).bind(org).bind(assignees).bind(include_unassigned).bind(cursor).bind(limit)
+        .fetch_all(conn).await?;
+    rows.iter()
+        .map(|row| Ok((decode_dynamic_approval(row)?, row.try_get("swarm_id")?)))
+        .collect()
+}
+
 /// Cancels an open approval. Returns `false` when the approval is not `open`.
 pub async fn cancel(conn: &mut PgConnection, id: &str) -> Result<bool> {
     let result = sqlx::query!(

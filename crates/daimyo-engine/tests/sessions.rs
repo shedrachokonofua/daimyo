@@ -929,6 +929,16 @@ async fn workload_session_create_and_send_link_actual_sender_and_cancel_with_par
             .unwrap()
             .is_none()
     );
+    tx.commit().await.unwrap();
+    daimyo_engine::machine_host::tick(&deps).await.unwrap();
+    assert_eq!(
+        harness.row(&created.session.id).await.state,
+        SessionState::Closed
+    );
+    assert_ne!(
+        harness.row(&root.session.id).await.state,
+        SessionState::Closed
+    );
 }
 
 #[tokio::test]
@@ -13611,6 +13621,49 @@ fn parked_machine() -> Value {
 }
 
 #[tokio::test]
+async fn abort_stops_only_dispatch_from_the_decision_starting_the_turn() {
+    use daimyo_store::machines;
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 5).await;
+    with_machine(&h, parked_machine()).await;
+    let session = h
+        .sessions()
+        .create(&h.principal(), &h.create(Some(json!({}))))
+        .await
+        .unwrap();
+    let view = h
+        .sessions()
+        .machine(&h.principal(), &session.id)
+        .await
+        .unwrap();
+    let task = TaskId::new(view.turn_task.unwrap()).unwrap();
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    let seq: i64 = sqlx::query_scalar("SELECT turn_seq FROM machine_instances WHERE id=$1")
+        .bind(&view.instance_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    for decision in [seq, seq + 1] {
+        machines::push_effect(
+            &mut tx,
+            &view.instance_id,
+            ORG,
+            decision,
+            &json!({"effect":"call","request":{"method":"POST"}}),
+        )
+        .await
+        .unwrap();
+    }
+    daimyo_store::tasks::request_cancel(&mut tx, &task)
+        .await
+        .unwrap();
+    let remaining = machines::claim_calls(&mut tx, 2, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].journal_seq, seq + 1);
+}
+
+#[tokio::test]
 async fn a_machine_session_runs_turns_by_state_and_holds_messages_it_defers() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     with_machine(&harness, parked_machine()).await;
@@ -14270,6 +14323,10 @@ async fn execution_restore_versions_owned_state_without_rewriting_shared_data() 
             .duplicate
     );
 
+    stores
+        .write(&owner, "private", "items", "x", &write(3))
+        .await
+        .unwrap();
     let fork = api
         .fork_with_checkpoint(
             &owner,
@@ -14283,6 +14340,36 @@ async fn execution_restore_versions_owned_state_without_rewriting_shared_data() 
         )
         .await
         .unwrap();
+    let branches = stores
+        .list(&owner, &h.create(None).org, &h.create(None).project)
+        .await
+        .unwrap();
+    let branch = branches
+        .iter()
+        .find(|r| r.scope_id == fork.id.as_str())
+        .unwrap();
+    assert_eq!(
+        branches
+            .iter()
+            .filter(|r| r.scope_id == fork.id.as_str())
+            .count(),
+        1
+    );
+    assert_eq!(
+        stores
+            .read(&owner, &branch.name, "items", "x")
+            .await
+            .unwrap()["data"]["n"],
+        0
+    );
+    stores
+        .write(&owner, &branch.name, "items", "x", &write(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        stores.read(&owner, "private", "items", "x").await.unwrap()["version"],
+        4
+    );
     let child = api.machine(&owner, &fork.id).await.unwrap();
     assert_eq!(child.state, "listening");
     assert_ne!(
