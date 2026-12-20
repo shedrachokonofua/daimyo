@@ -6238,7 +6238,7 @@ struct FakeCalls {
 impl daimyo_engine::machine_host::calls::CallExecutor for FakeCalls {
     async fn call(
         &self,
-        _org: &str,
+        _caller: &daimyo_engine::machine_host::calls::CallCaller,
         grants: &[GrantSpec],
         request: &serde_json::Value,
         _timeout: Duration,
@@ -6629,6 +6629,7 @@ fn approvals_service(h: &SwarmHarness) -> daimyo_workflow::Approvals {
             replica_id: "test".to_owned(),
             secrets: Arc::new(StaticSecrets::new()),
             http: daimyo_workflow::default_call_http_client(),
+            task_issuer: None,
         }),
         Arc::new(ResolvingAuthz),
     )

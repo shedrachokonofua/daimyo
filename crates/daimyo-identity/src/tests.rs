@@ -2138,3 +2138,60 @@ async fn forged_expired_and_ordinary_tokens_are_not_git_proxy_tokens() {
         Err(AuthError::PurposeBound)
     ));
 }
+
+#[tokio::test]
+async fn call_token_is_es256_signed_and_refused_by_daimyo_subject_exchange() {
+    let (_signer, issuer, auth) = exchange_parties();
+    let project: ProjectName = "cicada".parse().unwrap();
+    let claims = crate::CallTokenClaims {
+        sub: "workflow:seven30/cicada/cicada-rollout/01RUN00000000000000000001".into(),
+        org: org(),
+        project: project.clone(),
+        caller: "cicada-rollout".into(),
+        run: "01RUN00000000000000000001".into(),
+        aud: "cicada-effects".into(),
+        exp: Utc::now() + TimeDelta::minutes(5),
+        swarm_id: None,
+    };
+    let token = issuer.issue_call_token(claims).await.unwrap();
+
+    // Verify ES256 signature against the org's published JWKS.
+    let jwks = Jwks::from_value(&issuer.jwks(&org()).await.unwrap()).unwrap();
+    let kid = jsonwebtoken::decode_header(&token).unwrap().kid.unwrap();
+    let key = jwks.find(&kid).unwrap();
+    let verified = jwt::verify_es256(
+        &token,
+        key,
+        &["cicada-effects".to_owned()],
+        Some("https://daimyo.example/orgs/seven30"),
+    )
+    .unwrap();
+    assert_eq!(verified["iss"], "https://daimyo.example/orgs/seven30");
+    assert_eq!(verified["aud"], "cicada-effects");
+    assert_eq!(verified["purpose"], crate::CALL_TOKEN_PURPOSE);
+    assert_eq!(verified["org"], "seven30");
+    assert_eq!(verified["project"], "cicada");
+    assert_eq!(verified["caller"], "cicada-rollout");
+    assert_eq!(verified["run"], "01RUN00000000000000000001");
+    assert!(verified.get("swarm_id").is_none());
+
+    // Purpose-bound call token is refused by Daimyo's token-exchange endpoint
+    // even if someone sets aud = daimyo.
+    let daimyo_aud_token = issuer
+        .issue_call_token(crate::CallTokenClaims {
+            sub: "swarm:seven30/cicada/lead/01SWARM0000000000000000001".into(),
+            org: org(),
+            project,
+            caller: "lead".into(),
+            run: "01SWARM0000000000000000001".into(),
+            aud: "daimyo".into(),
+            exp: Utc::now() + TimeDelta::minutes(5),
+            swarm_id: Some("01SWARM0000000000000000001".into()),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        auth.verify_subject_token(&org(), &daimyo_aud_token).await,
+        Err(AuthError::PurposeBound)
+    ));
+}

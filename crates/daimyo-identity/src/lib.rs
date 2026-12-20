@@ -19,7 +19,7 @@ pub use exchange::{
     TOKEN_EXCHANGE_GRANT_TYPE, exchange_permitted,
 };
 pub use git_proxy::{GIT_PROXY_AUDIENCE, GIT_PROXY_PURPOSE, GitFenceClaim, GitProxyIdentity};
-pub use issuer::{TaskClaims, TaskTokenIssuer};
+pub use issuer::{CALL_TOKEN_PURPOSE, CallTokenClaims, TaskClaims, TaskTokenIssuer};
 pub use jwk::{Es256PublicJwk, Jwks};
 pub use openbao::{OpenBao, OpenBaoAuthMethod, OpenBaoError};
 pub use signer::{LocalSigner, Signer, TransitSigner};

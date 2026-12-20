@@ -23,6 +23,37 @@ use crate::git_proxy::{GIT_PROXY_AUDIENCE, GIT_PROXY_PURPOSE, GitFenceClaim, Git
 use crate::signer::Signer;
 use daimyo_types::principal::Principal;
 
+/// The `purpose` claim carried by every 0-LLM workflow/machine `call` token.
+///
+/// Carrying a non-empty `purpose` ensures Daimyo's own API and token-exchange
+/// endpoints refuse the token (`AuthError::PurposeBound`), while external
+/// receivers (such as Cicada's `/v4/effects/*`) can distinguish deterministic
+/// control-plane calls from LLM pod task tokens.
+pub const CALL_TOKEN_PURPOSE: &str = "call";
+
+/// Claims carried by a short-lived 0-LLM workflow or machine `call` token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallTokenClaims {
+    /// Subject naming the caller (`workflow:<org>/<project>/<workflow>/<run>`,
+    /// `swarm:<org>/<project>/<agent>/<swarm>`, or
+    /// `session:<org>/<project>/<agent>/<session>`).
+    pub sub: String,
+    /// Organization whose signing key and issuer URL mint the token.
+    pub org: OrgName,
+    /// Project the workflow or machine belongs to.
+    pub project: ProjectName,
+    /// Workflow name (for workflow runs) or agent name (for machine hosts).
+    pub caller: String,
+    /// Bare workflow run id, swarm id, or session id.
+    pub run: String,
+    /// Target audience declared on the grant (`auth.taskToken.audience`).
+    pub aud: String,
+    /// Absolute expiry for the call.
+    pub exp: DateTime<Utc>,
+    /// Optional swarm id when the call originates from a swarm or swarm member.
+    pub swarm_id: Option<String>,
+}
+
 /// Claims carried by a task token (§7.2).
 ///
 /// `exp` is the task deadline plus five minutes. The issuer stores the instant
@@ -82,6 +113,32 @@ impl TaskTokenIssuer {
         claims.aud = "deskplane".into();
         self.issue_with_purpose(claims, Some("deskplane-release"))
             .await
+    }
+
+    /// Signs a short-lived purpose-bound token for a 0-LLM workflow or machine
+    /// `call` step.
+    pub async fn issue_call_token(&self, claims: CallTokenClaims) -> Result<String, IssueError> {
+        let kid = self
+            .signer
+            .kid(&claims.org)
+            .await
+            .map_err(|err| IssueError::Signer(err.to_string()))?;
+        let issuer = self.issuer_url(&claims.org);
+        let registered = CallJwtClaims {
+            iss: issuer.as_str(),
+            sub: &claims.sub,
+            aud: &claims.aud,
+            purpose: CALL_TOKEN_PURPOSE,
+            exp: u64::try_from(claims.exp.timestamp()).unwrap_or(0),
+            iat: u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+            org: claims.org.as_str(),
+            project: claims.project.as_str(),
+            caller: &claims.caller,
+            run: &claims.run,
+            swarm_id: claims.swarm_id.as_deref(),
+        };
+        let payload = serde_json::to_vec(&registered).map_err(|_| IssueError::Encode)?;
+        self.sign(&claims.org, &kid, &payload).await
     }
 
     async fn issue_with_purpose(
@@ -407,4 +464,21 @@ struct GitProxyClaims<'a> {
     swarm_alias: Option<&'a str>,
     #[serde(flatten)]
     extra: GitProxyExtra,
+}
+
+/// The payload of a 0-LLM workflow or machine `call` token.
+#[derive(Serialize)]
+struct CallJwtClaims<'a> {
+    iss: &'a str,
+    sub: &'a str,
+    aud: &'a str,
+    purpose: &'a str,
+    exp: u64,
+    iat: u64,
+    org: &'a str,
+    project: &'a str,
+    caller: &'a str,
+    run: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_id: Option<&'a str>,
 }

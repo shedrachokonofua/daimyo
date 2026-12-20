@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use daimyo_broker::SecretStore;
 use daimyo_expr::Scope;
+use daimyo_identity::{CallTokenClaims, TaskTokenIssuer};
 use daimyo_types::crd::{CallStep, GrantAuth, GrantSpec, HttpGrant, McpGrant, WorkflowSpec};
+use daimyo_types::ids::{OrgName, ProjectName};
 use daimyo_types::tool_policy::{ToolPolicy, glob_matches};
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -48,6 +50,24 @@ pub struct CallExecution {
     pub input: Value,
     /// Structured result stored in `workflow_steps.output`.
     pub output: Value,
+}
+
+/// Caller identity used to mint a short-lived purpose-bound `taskToken` for a
+/// 0-LLM workflow or machine `call` step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallIdentity {
+    /// Organization owning the workflow run or machine host.
+    pub org: String,
+    /// Project owning the workflow run or machine host.
+    pub project: String,
+    /// Subject prefix: `"workflow"`, `"swarm"`, or `"session"`.
+    pub kind: &'static str,
+    /// Workflow name (for workflow runs) or agent name (for machine hosts).
+    pub caller: String,
+    /// Bare workflow run id, swarm id, or session id.
+    pub run: String,
+    /// Optional swarm id when the call originates from a swarm or swarm member.
+    pub swarm_id: Option<String>,
 }
 
 /// One call with every expression already evaluated: what a workflow
@@ -123,6 +143,8 @@ pub async fn execute(
     http: &reqwest::Client,
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
+    task_issuer: Option<&TaskTokenIssuer>,
+    identity: Option<&CallIdentity>,
     spec: &WorkflowSpec,
     call: &CallStep,
     step_timeout: Option<daimyo_types::crd::Duration>,
@@ -145,6 +167,8 @@ pub async fn execute(
         http,
         secrets,
         org_openbao_path,
+        task_issuer,
+        identity,
         &spec.grants,
         &resolved,
         timeout,
@@ -156,10 +180,13 @@ pub async fn execute(
 /// Executes one resolved call against its grant among `grants`: the
 /// grant's path prefixes or tool allowlist and policies, its credential,
 /// no redirects, a bounded response, `timeout`.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_resolved(
     http: &reqwest::Client,
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
+    task_issuer: Option<&TaskTokenIssuer>,
+    identity: Option<&CallIdentity>,
     grants: &[GrantSpec],
     call: &ResolvedCall,
     timeout: Duration,
@@ -175,6 +202,8 @@ pub async fn execute_resolved(
                 http,
                 secrets,
                 org_openbao_path,
+                task_issuer,
+                identity,
                 http_grant,
                 call,
                 timeout,
@@ -187,6 +216,8 @@ pub async fn execute_resolved(
                 http,
                 secrets,
                 org_openbao_path,
+                task_issuer,
+                identity,
                 mcp_grant,
                 call,
                 timeout,
@@ -207,6 +238,8 @@ async fn execute_http(
     http: &reqwest::Client,
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
+    task_issuer: Option<&TaskTokenIssuer>,
+    identity: Option<&CallIdentity>,
     grant: &HttpGrant,
     call: &ResolvedCall,
     timeout: Duration,
@@ -224,6 +257,8 @@ async fn execute_http(
         http,
         secrets,
         org_openbao_path,
+        task_issuer,
+        identity,
         grant.auth.as_ref(),
         &call.grant,
         timeout,
@@ -307,10 +342,13 @@ async fn execute_http(
 
 /// Executes an `mcp` grant `tools/call` step.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn execute_mcp(
     http: &reqwest::Client,
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
+    task_issuer: Option<&TaskTokenIssuer>,
+    identity: Option<&CallIdentity>,
     grant: &McpGrant,
     call: &ResolvedCall,
     timeout: Duration,
@@ -346,6 +384,8 @@ async fn execute_mcp(
         http,
         secrets,
         org_openbao_path,
+        task_issuer,
+        identity,
         grant.auth.as_ref(),
         &call.grant,
         timeout,
@@ -471,10 +511,13 @@ fn check_mcp_tool_allowed(grant: &McpGrant, tool: &str, grant_name: &str) -> Res
 const OAUTH2_TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Resolves a grant's optional authentication into a sensitive HTTP header pair.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_auth(
     http: &reqwest::Client,
     secrets: &dyn SecretStore,
     org_openbao_path: Option<&str>,
+    task_issuer: Option<&TaskTokenIssuer>,
+    identity: Option<&CallIdentity>,
     auth: Option<&GrantAuth>,
     grant_name: &str,
     timeout: Duration,
@@ -594,8 +637,61 @@ async fn resolve_auth(
             header_value.set_sensitive(true);
             Ok(Some((AUTHORIZATION, header_value)))
         }
-        GrantAuth::TaskToken { .. } | GrantAuth::Gitlab {} => Err(format!(
-            "grant {grant_name:?} uses auth unsupported by workflow call steps (only `secret`, `oauth2ClientCredentials`, or unauthenticated grants are supported)"
+        GrantAuth::TaskToken { audience } => {
+            let audience = audience.trim();
+            if audience.is_empty() {
+                return Err(format!(
+                    "grant {grant_name:?} taskToken requires a non-empty audience"
+                ));
+            }
+            let issuer = task_issuer.ok_or_else(|| {
+                format!(
+                    "grant {grant_name:?} uses taskToken auth, but no task token issuer is configured"
+                )
+            })?;
+            let id = identity.ok_or_else(|| {
+                format!(
+                    "grant {grant_name:?} uses taskToken auth, but caller identity is unavailable"
+                )
+            })?;
+            let org: OrgName = id
+                .org
+                .parse()
+                .map_err(|err| format!("invalid org {:?} for taskToken: {err}", id.org))?;
+            let project: ProjectName = id
+                .project
+                .parse()
+                .map_err(|err| format!("invalid project {:?} for taskToken: {err}", id.project))?;
+            let ttl = chrono::Duration::from_std(timeout)
+                .unwrap_or_else(|_| chrono::Duration::seconds(60))
+                + chrono::Duration::seconds(60);
+            let claims = CallTokenClaims {
+                sub: format!(
+                    "{}:{}/{}/{}/{}",
+                    id.kind, id.org, id.project, id.caller, id.run
+                ),
+                org,
+                project,
+                caller: id.caller.clone(),
+                run: id.run.clone(),
+                aud: audience.to_owned(),
+                exp: chrono::Utc::now() + ttl,
+                swarm_id: id.swarm_id.clone(),
+            };
+            let token = issuer.issue_call_token(claims).await.map_err(|err| {
+                format!("failed to mint taskToken for grant {grant_name:?}: {err}")
+            })?;
+            let mut header_value =
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                    format!(
+                        "minted taskToken for grant {grant_name:?} contains invalid HTTP header bytes"
+                    )
+                })?;
+            header_value.set_sensitive(true);
+            Ok(Some((AUTHORIZATION, header_value)))
+        }
+        GrantAuth::Gitlab {} => Err(format!(
+            "grant {grant_name:?} uses auth unsupported by workflow call steps (only `secret`, `oauth2ClientCredentials`, `taskToken`, or unauthenticated grants are supported)"
         )),
     }
 }
@@ -936,6 +1032,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &post_call,
             None,
@@ -965,6 +1063,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &text_call,
             None,
@@ -990,6 +1090,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &bad_path,
             None,
@@ -1017,6 +1119,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &spoof_auth,
             None,
@@ -1139,6 +1243,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &call,
             None,
@@ -1165,6 +1271,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &sse_call,
             None,
@@ -1190,6 +1298,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &disallowed,
             None,
@@ -1279,6 +1389,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &spec,
             &call,
             None,
@@ -1364,6 +1476,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &mk_spec("/token-fail", "orgs/seven30/cicada"),
             &call,
             None,
@@ -1383,6 +1497,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &mk_spec("/token-empty", "orgs/seven30/cicada"),
             &call,
             None,
@@ -1398,6 +1514,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &mk_spec("/token-missing", "orgs/seven30/cicada"),
             &call,
             None,
@@ -1413,6 +1531,8 @@ mod tests {
             &client,
             &secrets,
             Some("orgs/seven30"),
+            None,
+            None,
             &mk_spec("/token-fail", "orgs/other/cicada"),
             &call,
             None,
@@ -1422,5 +1542,149 @@ mod tests {
         .await
         .expect_err("cross-org secret path must be refused");
         assert!(err.contains("outside org scope"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn task_token_auth_mints_purpose_bound_jwt_for_workflow_and_machine_calls() {
+        use daimyo_identity::{CALL_TOKEN_PURPOSE, LocalSigner, TaskTokenIssuer};
+        use std::sync::Arc;
+
+        let org: OrgName = "seven30".parse().unwrap();
+        let signer = Arc::new(LocalSigner::generate([org.clone()]));
+        let issuer = TaskTokenIssuer::new(Url::parse("https://daimyo.example").unwrap(), signer);
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v4/effects/plan-save"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"saved": true})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let spec: WorkflowSpec = serde_json::from_value(json!({
+            "project": "cicada",
+            "input": {"schema": {"type": "object"}},
+            "grants": [{
+                "name": "cicada-effects",
+                "http": {
+                    "baseUrl": server.uri(),
+                    "pathPrefixes": ["/v4/effects/plan-save"],
+                    "auth": {
+                        "taskToken": { "audience": "cicada-effects" }
+                    }
+                }
+            }],
+            "steps": [{"id": "noop", "timer": {"duration": "1s"}}]
+        }))
+        .unwrap();
+
+        let call = CallStep {
+            grant: "cicada-effects".to_owned(),
+            method: Some("POST".to_owned()),
+            path: Some("\"/v4/effects/plan-save\"".to_owned()),
+            headers: Default::default(),
+            body: Some("{\"intentId\": 7}".to_owned()),
+            tool: None,
+            arguments: None,
+            timeout: Some(daimyo_types::crd::Duration::from_secs(10)),
+        };
+
+        let identity = CallIdentity {
+            org: "seven30".into(),
+            project: "cicada".into(),
+            kind: "swarm",
+            caller: "lead".into(),
+            run: "01SWARM0000000000000000001".into(),
+            swarm_id: Some("01SWARM0000000000000000001".into()),
+        };
+
+        let res = execute(
+            &default_http_client(),
+            &StaticSecrets::new(),
+            Some("orgs/seven30"),
+            Some(&issuer),
+            Some(&identity),
+            &spec,
+            &call,
+            None,
+            &Scope::new(),
+            "steps.plan_save",
+        )
+        .await
+        .expect("taskToken HTTP call succeeds");
+        assert_eq!(res.output, json!({"saved": true}));
+
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        let auth_hdr = received[0]
+            .headers
+            .get("authorization")
+            .expect("Authorization header sent")
+            .to_str()
+            .unwrap();
+        let jwt = auth_hdr.strip_prefix("Bearer ").expect("Bearer prefix");
+        assert!(
+            !res.input.to_string().contains(jwt),
+            "minted JWT must never appear in recorded step input"
+        );
+
+        // Decode JWT payload and verify claims.
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3, "compact JWT has 3 segments");
+        let payload_bytes = base64_url_decode(parts[1]);
+        let claims: Value = serde_json::from_slice(&payload_bytes).unwrap();
+        assert_eq!(claims["iss"], "https://daimyo.example/orgs/seven30");
+        assert_eq!(
+            claims["sub"],
+            "swarm:seven30/cicada/lead/01SWARM0000000000000000001"
+        );
+        assert_eq!(claims["aud"], "cicada-effects");
+        assert_eq!(claims["purpose"], CALL_TOKEN_PURPOSE);
+        assert_eq!(claims["org"], "seven30");
+        assert_eq!(claims["project"], "cicada");
+        assert_eq!(claims["caller"], "lead");
+        assert_eq!(claims["run"], "01SWARM0000000000000000001");
+        assert_eq!(claims["swarm_id"], "01SWARM0000000000000000001");
+
+        // Missing issuer fails closed.
+        let err = execute(
+            &default_http_client(),
+            &StaticSecrets::new(),
+            Some("orgs/seven30"),
+            None,
+            Some(&identity),
+            &spec,
+            &call,
+            None,
+            &Scope::new(),
+            "steps.no_issuer",
+        )
+        .await
+        .expect_err("missing issuer must fail");
+        assert!(err.contains("no task token issuer"), "{err}");
+    }
+
+    fn base64_url_decode(input: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut buf: u32 = 0;
+        let mut bits: u8 = 0;
+        for b in input.bytes() {
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                b'=' => continue,
+                _ => panic!("invalid base64url byte {b}"),
+            };
+            buf = (buf << 6) | u32::from(v);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        out
     }
 }

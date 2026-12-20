@@ -76,6 +76,8 @@ pub struct WorkflowDeps {
     pub secrets: Arc<dyn daimyo_broker::SecretStore>,
     /// Shared HTTP client used by `call` steps (redirects disabled).
     pub http: reqwest::Client,
+    /// Optional per-org ES256 issuer for `call` grants using `auth: {taskToken}`.
+    pub task_issuer: Option<Arc<daimyo_identity::TaskTokenIssuer>>,
 }
 
 /// Advances workflow runs, fires timers and resumes after crashes (§11.3).
@@ -2418,10 +2420,20 @@ async fn start_step(
                 .map_err(into_problem)?
                 .and_then(|row| serde_json::from_value::<OrgSpec>(row.spec).ok())
                 .map(|org| org.secrets.openbao_path);
+            let call_identity = call::CallIdentity {
+                org: run.org_id.clone(),
+                project: run.project.clone(),
+                kind: "workflow",
+                caller: run.workflow.clone(),
+                run: run.id.clone(),
+                swarm_id: None,
+            };
             let execution = call::execute(
                 &deps.http,
                 &*deps.secrets,
                 org_openbao_path.as_deref(),
+                deps.task_issuer.as_deref(),
+                Some(&call_identity),
                 spec,
                 call_step,
                 step.timeout,

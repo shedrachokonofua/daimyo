@@ -29,15 +29,32 @@ use tracing::warn;
 use crate::EngineDeps;
 use crate::session::unavailable;
 
+/// Identity of the machine host initiating a 0-LLM `call` effect.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallCaller {
+    /// Organization owning the machine host.
+    pub org: String,
+    /// Project owning the machine host.
+    pub project: String,
+    /// Subject prefix: `"swarm"` or `"session"`.
+    pub kind: &'static str,
+    /// Agent name (`grantsFrom` agent for swarms, session agent for sessions).
+    pub caller: String,
+    /// Bare swarm id or session id.
+    pub run: String,
+    /// Swarm id when the host is a swarm or a swarm member session.
+    pub swarm_id: Option<String>,
+}
+
 /// Makes one attempt of a machine's call.
 #[async_trait::async_trait]
 pub trait CallExecutor: Send + Sync {
     /// Calls `request` (`grant`, `method`, `path`, `headers`, `body`,
     /// `tool`, `arguments`) against its grant among `grants`, within
-    /// `timeout`, for `org`. Returns the structured result.
+    /// `timeout`, on behalf of `caller`. Returns the structured result.
     async fn call(
         &self,
-        org: &str,
+        caller: &CallCaller,
         grants: &[GrantSpec],
         request: &Value,
         timeout: Duration,
@@ -137,10 +154,10 @@ async fn run_one(
         }
         prepare(deps, &mut conn, &instance, body)
             .await
-            .map(|(grants, token)| (instance, grants, token))
+            .map(|(grants, token, call_caller)| (instance, grants, token, call_caller))
     };
     let outcome = match &prepared {
-        Ok((instance, grants, token)) => {
+        Ok((_instance, grants, token, call_caller)) => {
             let mut request = body["request"].clone();
             if request["headers"].is_null() {
                 request["headers"] = json!({});
@@ -159,7 +176,7 @@ async fn run_one(
                 }
                 headers.insert("Idempotency-Key".into(), json!(key));
             }
-            let request_future = executor.call(&instance.org_id, grants, &request, timeout);
+            let request_future = executor.call(call_caller, grants, &request, timeout);
             tokio::pin!(request_future);
             loop {
                 let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
@@ -213,18 +230,18 @@ async fn run_one(
 }
 
 /// Re-authorizes the machine's principal on its host and returns the host's
-/// grants narrowed by the state's capabilities.
+/// grants narrowed by the state's capabilities alongside the caller identity.
 async fn prepare(
     deps: &Arc<EngineDeps>,
     conn: &mut PgConnection,
     instance: &InstanceRow,
     body: &Value,
-) -> Result<(Vec<GrantSpec>, Option<i64>), Refused> {
+) -> Result<(Vec<GrantSpec>, Option<i64>, CallCaller), Refused> {
     let refused = |e: Problem| Refused(e.detail.unwrap_or_else(|| format!("{:?}", e.kind)));
     let principal: Principal = serde_json::from_value(instance.principal.clone())
         .map_err(|e| Refused(format!("the machine's principal is unreadable: {e}")))?;
     let caller = crate::admission::caller_context(conn, &principal).await;
-    let grants: Vec<GrantSpec> = match instance.host_kind.as_str() {
+    let (grants, call_caller): (Vec<GrantSpec>, CallCaller) = match instance.host_kind.as_str() {
         "swarm" => {
             let id: daimyo_types::ids::SwarmId = instance
                 .host_id
@@ -247,9 +264,18 @@ async fn prepare(
                 .await
                 .map_err(|e| Refused(e.to_string()))?
                 .ok_or_else(|| Refused("the swarm machine has no grantsFrom".into()))?;
-            authorize_grants_from(deps, conn, &principal, &row, &agent)
+            let grants = authorize_grants_from(deps, conn, &principal, &row, &agent)
                 .await
-                .map_err(refused)?
+                .map_err(refused)?;
+            let call_caller = CallCaller {
+                org: row.org_id.clone(),
+                project: row.project.clone(),
+                kind: "swarm",
+                caller: agent,
+                run: row.id.clone(),
+                swarm_id: Some(row.id.clone()),
+            };
+            (grants, call_caller)
         }
         _ => {
             let id: daimyo_types::ids::SessionId = instance
@@ -280,12 +306,21 @@ async fn prepare(
                 .map_err(|e| Refused(e.to_string()))?
                 .filter(|a| a.drain_state == daimyo_store::grant_state::GrantDrainState::Active)
                 .ok_or_else(|| Refused("session grants are revoked or unavailable".into()))?;
-            match authority.effective_grants {
+            let grants = match authority.effective_grants {
                 Some(scope) => {
                     daimyo_types::grant_scope::narrow_grants(&live, &scope).map_err(Refused)?
                 }
                 None => live,
-            }
+            };
+            let call_caller = CallCaller {
+                org: row.org_id.clone(),
+                project: row.project.clone(),
+                kind: "session",
+                caller: row.agent.clone(),
+                run: row.id.clone(),
+                swarm_id: row.swarm_id.clone(),
+            };
+            (grants, call_caller)
         }
     };
     let capabilities: Capabilities = serde_json::from_value(body["capabilities"].clone())
@@ -311,7 +346,7 @@ async fn prepare(
     } else {
         None
     };
-    Ok((grants, token))
+    Ok((grants, token, call_caller))
 }
 
 /// The grants of `agent` in `swarm`'s project. `principal` borrows the

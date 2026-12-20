@@ -16,6 +16,7 @@ daimyo-machine.workspace = true
 daimyo-events.workspace = true
 daimyo-authz.workspace = true
 daimyo-broker.workspace = true
+daimyo-identity.workspace = true
 daimyo-cron.workspace = true
 daimyo-kernel.workspace = true
 tokio.workspace = true

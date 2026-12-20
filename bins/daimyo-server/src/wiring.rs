@@ -237,6 +237,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         replica_id: engine_cfg.replica_id.clone(),
         secrets: secrets.clone(),
         http: daimyo_workflow::default_call_http_client(),
+        task_issuer: Some(issuer.clone()),
     });
     let workflow_hook = Arc::new(WorkflowAdvanceHook::new(workflow_deps.clone()));
     let deps = Arc::new(EngineDeps {
@@ -1636,7 +1637,7 @@ struct MachineCalls {
 impl daimyo_engine::machine_host::calls::CallExecutor for MachineCalls {
     async fn call(
         &self,
-        org: &str,
+        caller: &daimyo_engine::machine_host::calls::CallCaller,
         grants: &[daimyo_types::crd::GrantSpec],
         request: &serde_json::Value,
         timeout: std::time::Duration,
@@ -1650,16 +1651,26 @@ impl daimyo_engine::machine_host::calls::CallExecutor for MachineCalls {
                 .engine_conn()
                 .await
                 .map_err(|e| e.to_string())?;
-            orgs::get(&mut conn, org)
+            orgs::get(&mut conn, &caller.org)
                 .await
                 .map_err(|e| e.to_string())?
                 .and_then(|row| serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec).ok())
                 .map(|spec| spec.secrets.openbao_path)
         };
+        let identity = daimyo_workflow::call::CallIdentity {
+            org: caller.org.clone(),
+            project: caller.project.clone(),
+            kind: caller.kind,
+            caller: caller.caller.clone(),
+            run: caller.run.clone(),
+            swarm_id: caller.swarm_id.clone(),
+        };
         daimyo_workflow::call::execute_resolved(
             &self.workflow.http,
             &*self.workflow.secrets,
             openbao_path.as_deref(),
+            self.workflow.task_issuer.as_deref(),
+            Some(&identity),
             grants,
             &resolved,
             timeout,

@@ -2094,6 +2094,7 @@ dependencies = [
  "daimyo-cron",
  "daimyo-events",
  "daimyo-expr",
+ "daimyo-identity",
  "daimyo-kernel",
  "daimyo-machine",
  "daimyo-store",

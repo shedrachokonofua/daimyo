@@ -683,6 +683,7 @@ impl World {
             replica_id: "test".to_owned(),
             secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
             http: daimyo_workflow::default_call_http_client(),
+            task_issuer: None,
         });
         Self {
             _db: fresh._db,
@@ -3186,6 +3187,7 @@ async fn call_steps_execute_mcp_and_http_deterministically_with_zero_agent_tasks
         replica_id: "test".to_owned(),
         secrets,
         http: daimyo_workflow::default_call_http_client(),
+        task_issuer: None,
     });
 
     let mut tx = fresh.store.engine_tx().await.expect("tx");
@@ -3317,6 +3319,7 @@ async fn workflow_agent_step_keyed_session_convergence_and_drop() {
         replica_id: "r1".to_owned(),
         secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
         http: daimyo_workflow::default_call_http_client(),
+        task_issuer: None,
     });
     let mut tx = fresh.store.engine_tx().await.expect("tx");
     workflows::upsert(
@@ -3464,6 +3467,7 @@ async fn fire_due_timers_enqueues_session_alarm_delivery() {
         replica_id: "r1".to_owned(),
         secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
         http: daimyo_workflow::default_call_http_client(),
+        task_issuer: None,
     });
 
     let sid = daimyo_types::ids::SessionId::generate();

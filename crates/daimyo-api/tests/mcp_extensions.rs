@@ -282,6 +282,7 @@ impl Fixture {
             replica_id: "test".to_owned(),
             secrets: Arc::new(daimyo_broker::StaticSecrets::new()),
             http: daimyo_workflow::default_call_http_client(),
+            task_issuer: None,
         });
 
         let mut replicas = Vec::new();
