@@ -166,7 +166,7 @@ fn public_result(kind: &str, value: &Value) -> Value {
         "requestBoard" => &["item"],
         "requestBoardMany" => &["items"],
         "settleBoard" => &["item", "status", "already", "acceptedBy"],
-        "cancelBoard" => &["item", "mode"],
+        "cancelBoard" => &["item", "mode", "already"],
         "requestApproval" => &["approval", "created"],
         "recruit" => &["recruited"],
         "retire" => &["retired", "already"],
@@ -206,7 +206,8 @@ async fn notify_completion(
     if !failed_board && completion.is_none() {
         return Ok(());
     }
-    let Some(instance) = machines::get(conn, &effect.instance_id)
+    // Serialize the active check with shutdown and inbox delivery.
+    let Some(instance) = machines::lock(conn, &effect.instance_id)
         .await
         .map_err(unavailable)?
     else {
@@ -215,7 +216,9 @@ async fn notify_completion(
     if failed_board {
         board_failure(conn, &instance, effect).await?;
     }
-    if let Some(completion) = completion {
+    if instance.status == "active"
+        && let Some(completion) = completion
+    {
         let (result, error) = match outcome {
             Ok(value) => (public_result(kind, value), Value::Null),
             Err(_) => (

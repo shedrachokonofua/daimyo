@@ -64,7 +64,9 @@ impl Findings {
         });
     }
     fn cel(&mut self, path: &str, source: &str) {
-        let source = source.strip_prefix('=').unwrap_or(source);
+        self.pure_cel(path, source.strip_prefix('=').unwrap_or(source));
+    }
+    fn pure_cel(&mut self, path: &str, source: &str) {
         if let Err(e) = Expr::compile(source) {
             self.error(path, format!("CEL does not compile: {e}"));
         }
@@ -338,7 +340,7 @@ fn check_action(
                     "correlation requires an effect name",
                 );
             }
-            f.cel(&format!("{at}.correlation"), source);
+            f.pure_cel(&format!("{at}.correlation"), source);
         }
     }
     match action {

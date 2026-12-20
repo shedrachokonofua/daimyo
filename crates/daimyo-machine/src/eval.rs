@@ -183,13 +183,7 @@ fn completion(
     let correlation = spec
         .correlation
         .as_deref()
-        .map(|source| {
-            eval(
-                source.strip_prefix('=').unwrap_or(source),
-                scope,
-                "correlation",
-            )
-        })
+        .map(|source| eval(source, scope, "correlation"))
         .transpose()?
         .unwrap_or(Value::Null);
     if serde_json::to_vec(&correlation)

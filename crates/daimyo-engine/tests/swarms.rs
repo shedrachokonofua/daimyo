@@ -8170,3 +8170,55 @@ async fn only_terminal_outbox_failure_reports_the_pinned_correlation_without_err
     assert_eq!(inbox_items(&h, id, "write").await.len(), 1);
     assert_eq!(inbox_items(&h, id, "effectFailed").await.len(), 1);
 }
+
+#[tokio::test]
+async fn repeated_cancel_reports_already_and_terminal_actions_do_not_wake_the_machine() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let item = api
+        .create_item(
+            &h.owner(),
+            &swarm.id,
+            &CreateSwarmItem {
+                title: "before".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cancel =
+        json!({"cancelBoard":{"item":format!("'{}'",item.id),"name":"canceledItem","mode":"wait"}});
+    let spec = serde_json::from_value(json!({"machine":{"initial":"watch","states":{
+        "watch":{"enter":[cancel,cancel],"on":[
+            {"event":{"kind":"effectEnded","name":"canceledItem",
+                      "filter":"has(event.payload.result.already)"},"to":"done",
+             "actions":[{"requestBoard":{"title":"after","name":"late"}}]}
+        ]},
+        "done":{"terminal":true}
+    }}}))
+    .unwrap();
+    let machine = api
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    until_swarm(&h, &swarm.id, "terminal action applied", |v| {
+        v.board.iter().any(|i| i.title == "after")
+    })
+    .await;
+    let receipts = inbox_items(&h, &machine.instance_id, "canceledItem").await;
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(
+        receipts[0].1["result"],
+        json!({"item":item.id,"mode":"wait"})
+    );
+    assert_eq!(
+        receipts[1].1["result"],
+        json!({"item":item.id,"already":"canceled"})
+    );
+    assert!(
+        inbox_items(&h, &machine.instance_id, "late")
+            .await
+            .is_empty()
+    );
+}

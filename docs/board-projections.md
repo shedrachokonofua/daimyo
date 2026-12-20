@@ -40,10 +40,12 @@ impossible descendants can be quiescent with no settlement outcome.
 
 ## Named outbox completion
 
-A literal `name` requests one `effectEnded` event on the originating machine.
-The optional `correlation` expression is evaluated once in the action's CEL
-scope, before dispatch. Omitting it produces JSON null. Supplying it without
-a name is a validation error. Unnamed effects keep their existing behavior.
+A literal `name` requests one `effectEnded` event if the originating machine
+is still active when the effect completes. The optional `correlation`
+expression uses plain CEL without a leading `=`. It is evaluated once in
+the action's scope before dispatch. Omitting it produces JSON null.
+Supplying it without a name is a validation error. Unnamed effects keep
+their existing behavior.
 
 ```yaml
 enter:
@@ -64,7 +66,7 @@ on:
 | `requestBoard` | `item` |
 | `requestBoardMany` | `items` maps batch keys to item IDs |
 | `settleBoard` | `item` and `status`, `already` or `acceptedBy` |
-| `cancelBoard` | `item` and `mode` |
+| `cancelBoard` | `item` and `mode`, or `item` and `already` for a terminal item or a cancellation already pending in wait mode |
 | `requestApproval` | `approval` and `created` |
 | `recruit` | `recruited` |
 | `retire` | `retired` or `already` |

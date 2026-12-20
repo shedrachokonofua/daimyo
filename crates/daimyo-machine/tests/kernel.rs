@@ -896,6 +896,13 @@ fn completion_validation_refuses_unroutable_or_lossy_correlations() {
                 .any(|i| i.severity == Severity::Error)
         );
     }
+    let prefixed = machine(json!({"title":"t","name":"issued","correlation":"=input.id"}));
+    assert!(
+        validate(&prefixed, &Environment::default())
+            .iter()
+            .any(|i| i.severity == Severity::Error && i.path.ends_with(".correlation"))
+    );
+    assert!(Harness::start(prefixed, json!({"id":42})).is_err());
     let def = machine(json!({"title":"t","name":"issued","correlation":"input.id"}));
     for id in [json!("z".repeat(4097)), json!({"password":"private"})] {
         assert!(Harness::start(def.clone(), json!({"id":id})).is_err());
