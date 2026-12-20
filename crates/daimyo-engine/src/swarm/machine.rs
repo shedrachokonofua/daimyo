@@ -754,7 +754,7 @@ async fn reconcile_pools(
             machines::swarm_members(&mut conn, swarm.as_str())
                 .await
                 .map_err(unavailable)?,
-            machines::board_brief(&mut conn, swarm.as_str(), 500)
+            daimyo_store::swarm_roles::pool_items(&mut conn, swarm.as_str())
                 .await
                 .map_err(unavailable)?,
         )

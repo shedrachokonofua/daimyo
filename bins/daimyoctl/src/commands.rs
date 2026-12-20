@@ -3147,6 +3147,10 @@ struct SwarmItemDoc {
     created_by: String,
     #[serde(default)]
     blocked_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dependency_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsatisfied_by: Option<Vec<String>>,
     wake_on_unblock: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
@@ -3581,6 +3585,9 @@ pub async fn swarms(
                 &[
                     ("ID", |i: &SwarmItemDoc| i.id.clone()),
                     ("STATUS", |i: &SwarmItemDoc| i.status.clone()),
+                    ("DEPS", |i: &SwarmItemDoc| {
+                        i.dependency_state.clone().unwrap_or_else(|| "-".into())
+                    }),
                     ("VER", |i: &SwarmItemDoc| i.version.to_string()),
                     ("ASSIGNEE", |i: &SwarmItemDoc| {
                         i.assignee.clone().unwrap_or_else(|| "-".to_owned())

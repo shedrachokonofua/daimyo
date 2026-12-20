@@ -265,3 +265,105 @@ pub fn acceptable(
         && assignee != Some(acceptor)
         && author != Some(acceptor)
 }
+
+/// Maximum number of distinct terminal causes reported for an item.
+pub const MAX_CAUSES: usize = 32;
+
+/// Whether the direct prerequisites of an item can all be done.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DependencyState {
+    /// Every direct predecessor is done (including an empty set).
+    Ready,
+    /// At least one outstanding predecessor and no known terminal obstruction.
+    Waiting,
+    /// A failed or canceled predecessor prevents satisfaction.
+    Impossible,
+}
+
+impl DependencyState {
+    /// Wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Waiting => "waiting",
+            Self::Impossible => "impossible",
+        }
+    }
+}
+
+/// Snapshot of a board DAG. Settlement cuts off propagation: a done item
+/// satisfies its dependents regardless of its own historical dependencies.
+pub struct Dependencies<'a> {
+    statuses: std::collections::BTreeMap<&'a str, Status>,
+    causes: std::collections::BTreeMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> Dependencies<'a> {
+    /// Build once over the whole swarm, before filtering or windowing.
+    /// Walk terminal roots in lexical order. Each node forwards a given
+    /// root once and at most MAX_CAUSES roots in total. No recursive DFS.
+    pub fn new(items: impl IntoIterator<Item = (&'a str, Status, &'a [String])>) -> Self {
+        use std::collections::BTreeMap;
+        let mut statuses = BTreeMap::new();
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        let mut causes = BTreeMap::<&str, Vec<&str>>::new();
+        for (id, status, deps) in items {
+            statuses.insert(id, status);
+            for dep in deps {
+                children.entry(dep).or_default().push(id);
+            }
+        }
+        for (&root, status) in &statuses {
+            if !matches!(status, Status::Failed | Status::Canceled) {
+                continue;
+            }
+            let mut stack = vec![root];
+            while let Some(parent) = stack.pop() {
+                for &child in children.get(parent).into_iter().flatten() {
+                    let roots = causes.entry(child).or_default();
+                    if roots.len() == MAX_CAUSES || roots.last() == Some(&root) {
+                        continue;
+                    }
+                    roots.push(root);
+                    if !statuses[child].is_settled() {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        Self { statuses, causes }
+    }
+
+    /// Resolve the given direct edges, including proposed edges before a
+    /// write. Unknown IDs never count as done. Only terminal causes are
+    /// returned, sorted, distinct, and bounded even for converging paths.
+    pub fn resolve(&self, deps: &[String]) -> (DependencyState, Vec<String>) {
+        use std::collections::BTreeSet;
+        let mut roots = BTreeSet::new();
+        let mut state = DependencyState::Ready;
+        for id in deps {
+            match self.statuses.get(id.as_str()) {
+                Some(Status::Done) => continue,
+                Some(Status::Failed | Status::Canceled) => {
+                    roots.insert(id.as_str());
+                }
+                _ => {
+                    roots.extend(self.causes.get(id.as_str()).into_iter().flatten().copied());
+                }
+            }
+            state = DependencyState::Waiting;
+        }
+        if roots.is_empty() {
+            (state, Vec::new())
+        } else {
+            (
+                DependencyState::Impossible,
+                roots
+                    .into_iter()
+                    .take(MAX_CAUSES)
+                    .map(str::to_owned)
+                    .collect(),
+            )
+        }
+    }
+}

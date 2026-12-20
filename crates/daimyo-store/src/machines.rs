@@ -1512,6 +1512,10 @@ pub struct BoardBrief {
     pub role: Option<String>,
     /// CAS version.
     pub version: i64,
+    /// Satisfaction of blockedBy, independent of this item's own status.
+    pub dependency_state: String,
+    /// Sorted terminal causes, at most 32 distinct item IDs.
+    pub unsatisfied_by: Vec<String>,
     /// Blockers.
     pub blocked_by: Vec<String>,
     /// Key, unique in the swarm.
@@ -1547,36 +1551,64 @@ pub async fn board_brief(
     swarm: &str,
     limit: i64,
 ) -> Result<Vec<BoardBrief>> {
+    // Window the display fields only. Hidden predecessors still decide
+    // satisfaction, and all edges must come from the same MVCC snapshot.
     let rows = sqlx::query(
-        "SELECT id, title, status, assignee, version, blocked_by, metadata->>'role' AS role, \
-                item_key, item_group \
-         FROM board_items \
-         WHERE swarm_id = $1 \
-           AND (status NOT IN ('done', 'failed', 'canceled') \
-                OR id IN (SELECT id FROM board_items \
-                          WHERE swarm_id = $1 AND status IN ('done', 'failed', 'canceled') \
-                          ORDER BY created_at DESC, id DESC LIMIT $2)) \
-         ORDER BY created_at, id",
+        "WITH recent AS (SELECT id FROM board_items
+           WHERE swarm_id=$1 AND status IN ('done','failed','canceled')
+           ORDER BY created_at DESC,id DESC LIMIT $2)
+         SELECT id,status,item_group,visible,
+                CASE WHEN visible THEN blocked_by ELSE '{}' END AS blocked_by,
+                CASE WHEN visible THEN title END AS title,
+                CASE WHEN visible THEN assignee END AS assignee,version,
+                CASE WHEN visible THEN metadata->>'role' END AS role,
+                CASE WHEN visible THEN item_key END AS item_key
+         FROM (SELECT *, status NOT IN ('done','failed','canceled')
+                 OR id IN (SELECT id FROM recent) AS visible
+               FROM board_items WHERE swarm_id=$1) b ORDER BY created_at,id",
     )
     .bind(swarm)
     .bind(limit)
     .fetch_all(conn)
     .await?;
-    rows.into_iter()
+    let edges = rows
+        .iter()
         .map(|row| {
-            Ok(BoardBrief {
-                id: row.try_get("id")?,
-                title: row.try_get("title")?,
-                status: row.try_get("status")?,
-                assignee: row.try_get("assignee")?,
-                role: row.try_get("role")?,
-                version: row.try_get("version")?,
-                blocked_by: row.try_get("blocked_by")?,
-                key: row.try_get("item_key")?,
-                group: row.try_get("item_group")?,
-            })
+            let status: daimyo_types::swarm::SwarmItemStatus =
+                crate::store::parse_enum("swarm item status", row.try_get("status")?)?;
+            Ok((
+                row.try_get::<&str, _>("id")?,
+                status,
+                row.try_get::<Vec<String>, _>("blocked_by")?,
+            ))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    let graph = daimyo_kernel::board::Dependencies::new(
+        edges
+            .iter()
+            .map(|(id, s, deps)| (*id, (*s).into(), deps.as_slice())),
+    );
+    let mut items = Vec::new();
+    for (row, (id, status, deps)) in rows.iter().zip(&edges) {
+        if !row.try_get::<bool, _>("visible")? {
+            continue;
+        }
+        let (state, unsatisfied_by) = graph.resolve(deps);
+        items.push(BoardBrief {
+            id: (*id).into(),
+            title: row.try_get("title")?,
+            status: status.as_str().into(),
+            assignee: row.try_get("assignee")?,
+            role: row.try_get("role")?,
+            version: row.try_get("version")?,
+            blocked_by: deps.clone(),
+            dependency_state: state.as_str().into(),
+            unsatisfied_by,
+            key: row.try_get("item_key")?,
+            group: row.try_get("item_group")?,
+        });
+    }
+    Ok(items)
 }
 
 /// The board item a machine effect created, if it did (idempotent apply).

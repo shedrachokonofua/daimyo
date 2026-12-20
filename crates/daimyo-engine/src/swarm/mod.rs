@@ -18,6 +18,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, AuthzRequest, Decision, Resource};
 use daimyo_config::resolve_endpoint;
+use daimyo_kernel::board::{Dependencies, DependencyState};
 use daimyo_store::{
     agents, approvals, idempotency, session_jobs, sessions, swarms, tasks, workflow_steps,
 };
@@ -560,6 +561,10 @@ pub struct SwarmItemView {
     pub created_by: String,
     /// Dependency item ids.
     pub blocked_by: Vec<SwarmItemId>,
+    /// Satisfaction of blockedBy, independent of this item's own status.
+    pub dependency_state: String,
+    /// Sorted terminal causes, at most 32 distinct item IDs.
+    pub unsatisfied_by: Vec<String>,
     /// Whether completing the last blocker wakes `assignee`.
     pub wake_on_unblock: bool,
     /// Optional structured result payload.
@@ -1114,10 +1119,7 @@ impl Swarms {
         let item_rows = swarms::list_items(&mut conn, id, None, None)
             .await
             .map_err(unavailable)?;
-        let items = item_rows
-            .iter()
-            .map(item_view_of)
-            .collect::<Result<Vec<_>, _>>()?;
+        let items = item_views(&item_rows)?;
         let settled_spend_usd = swarm_settled_spend_usd(&mut conn, &row)
             .await
             .unwrap_or(row.settled_spend_usd);
@@ -1327,8 +1329,16 @@ impl Swarms {
         let released = swarms::release_member_leases(&mut tx, id, alias)
             .await
             .map_err(unavailable)?;
+        let edges = if released.iter().any(|r| !r.blocked_by.is_empty()) {
+            swarms::all_item_edges(&mut tx, id)
+                .await
+                .map_err(unavailable)?
+        } else {
+            Vec::new()
+        };
+        let graph = dependencies(&edges);
         for item in &released {
-            let view = item_view_of(item)?;
+            let view = item_view_of(item, &graph)?;
             swarms::append_event(
                 &mut tx,
                 id,
@@ -2014,7 +2024,8 @@ async fn insert_item_locked(
     let item_id = SwarmItemId::generate();
     let blocked_by = dedup_ids(&req.blocked_by);
     validate_blockers(item_id.as_str(), &blocked_by, edges)?;
-    let all_blockers_done = blockers_all_done(&blocked_by, edges);
+    let graph = dependencies(if blocked_by.is_empty() { &[] } else { edges });
+    let all_blockers_done = graph.resolve(&blocked_by).0 == DependencyState::Ready;
 
     let status = if all_blockers_done {
         SwarmItemStatus::Open
@@ -2044,9 +2055,8 @@ async fn insert_item_locked(
     )
     .await
     .map_err(unavailable)?;
+    let view = item_view_of(&stored, &graph)?;
     edges.push((stored.id.clone(), stored.blocked_by.clone(), stored.status));
-
-    let view = item_view_of(&stored)?;
     let (author_kind, author_principal) = author_of(principal);
     swarms::append_event(
         &mut *tx,
@@ -2107,8 +2117,15 @@ impl Swarms {
         id: &SwarmId,
         item_id: &SwarmItemId,
     ) -> Result<SwarmItemView, Problem> {
-        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        self.get_item_in(&mut conn, principal, id, item_id).await
+        let mut tx = self
+            .deps
+            .store
+            .engine_snapshot()
+            .await
+            .map_err(unavailable)?;
+        let view = self.get_item_in(&mut tx, principal, id, item_id).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
     }
 
     async fn get_item_in(
@@ -2125,7 +2142,7 @@ impl Swarms {
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found_item(item_id))?;
-        item_view_of(&item)
+        single_item_view(conn, id, &item).await
     }
 
     /// `POST /v1/swarms/{id}/items/{item_id}/accept`: accepts a finished
@@ -2179,11 +2196,30 @@ impl Swarms {
             (row, caller)
         };
         authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
-        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        let rows = swarms::list_items(&mut conn, id, status, assignee)
+        // A filtered row and its hidden predecessors must describe one
+        // snapshot, even if a concurrent patch changes the dependency DAG.
+        let mut tx = self
+            .deps
+            .store
+            .engine_snapshot()
             .await
             .map_err(unavailable)?;
-        rows.iter().map(item_view_of).collect()
+        let rows = swarms::list_items(&mut tx, id, status, assignee)
+            .await
+            .map_err(unavailable)?;
+        let items = if status.is_none() && assignee.is_none() {
+            item_views(&rows)?
+        } else {
+            let edges = swarms::all_item_edges(&mut tx, id)
+                .await
+                .map_err(unavailable)?;
+            let graph = dependencies(&edges);
+            rows.iter()
+                .map(|row| item_view_of(row, &graph))
+                .collect::<Result<_, _>>()?
+        };
+        tx.commit().await.map_err(unavailable)?;
+        Ok(items)
     }
 
     /// Optimistically patches one work item (CAS on `version`, cycle check on
@@ -2393,7 +2429,7 @@ impl Swarms {
                 .with_detail(format!("swarm item {item_id} changed concurrently"))
         })?;
 
-        let view = item_view_of(&updated)?;
+        let view = item_view_of(&updated, &dependencies(&edges))?;
         swarms::append_event(
             conn,
             id,
@@ -3694,18 +3730,35 @@ fn validate_blockers(
     Ok(())
 }
 
-fn blockers_all_done(
-    blocked_by: &[String],
-    edges: &[(String, Vec<String>, SwarmItemStatus)],
-) -> bool {
-    if blocked_by.is_empty() {
-        return true;
-    }
-    let statuses: HashMap<&str, SwarmItemStatus> =
-        edges.iter().map(|(id, _, st)| (id.as_str(), *st)).collect();
-    blocked_by
-        .iter()
-        .all(|id| statuses.get(id.as_str()) == Some(&SwarmItemStatus::Done))
+fn dependencies(edges: &[(String, Vec<String>, SwarmItemStatus)]) -> Dependencies<'_> {
+    Dependencies::new(
+        edges
+            .iter()
+            .map(|(id, deps, status)| (id.as_str(), (*status).into(), deps.as_slice())),
+    )
+}
+
+fn item_views(rows: &[swarms::SwarmItemRow]) -> Result<Vec<SwarmItemView>, Problem> {
+    let graph = Dependencies::new(
+        rows.iter()
+            .map(|r| (r.id.as_str(), r.status.into(), r.blocked_by.as_slice())),
+    );
+    rows.iter().map(|row| item_view_of(row, &graph)).collect()
+}
+
+async fn single_item_view(
+    conn: &mut PgConnection,
+    id: &SwarmId,
+    row: &swarms::SwarmItemRow,
+) -> Result<SwarmItemView, Problem> {
+    let edges = if row.blocked_by.is_empty() {
+        Vec::new()
+    } else {
+        swarms::all_item_edges(conn, id)
+            .await
+            .map_err(unavailable)?
+    };
+    item_view_of(row, &dependencies(&edges))
 }
 
 fn extract_result_text(result: Option<&Value>) -> String {
@@ -3895,13 +3948,19 @@ fn event_view_of(row: &swarms::SwarmEventRow) -> Result<SwarmEventView, Problem>
     })
 }
 
-fn item_view_of(row: &swarms::SwarmItemRow) -> Result<SwarmItemView, Problem> {
+fn item_view_of(
+    row: &swarms::SwarmItemRow,
+    graph: &Dependencies<'_>,
+) -> Result<SwarmItemView, Problem> {
     let blocked_by = row
         .blocked_by
         .iter()
         .map(|s| parse::<SwarmItemId>("swarm item", s))
         .collect::<Result<Vec<_>, _>>()?;
+    let (state, unsatisfied_by) = graph.resolve(&row.blocked_by);
     Ok(SwarmItemView {
+        dependency_state: state.as_str().into(),
+        unsatisfied_by,
         input: row.input.clone(),
         result_schema: row.result_schema.clone(),
         failure: row.failure.clone(),
@@ -4232,7 +4291,7 @@ pub(crate) async fn accept_in(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| not_found_item(item_id))?;
-    let view = item_view_of(&row)?;
+    let view = single_item_view(conn, &id, &row).await?;
     if accepted {
         // A board `accepted` event: the swarm's machine hears it, and so
         // does the member whose work it was.
@@ -4285,6 +4344,7 @@ async fn board_update(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| not_found_item(&item))?;
+    let view = single_item_view(conn, &id, &row).await?;
     swarms::append_event(
         conn,
         &id,
@@ -4294,7 +4354,7 @@ async fn board_update(
         "engine",
         SwarmAuthorKind::Engine,
         "engine",
-        json!({"action":"updated","item":item_view_of(&row)?}),
+        json!({"action":"updated","item":view}),
         true,
     )
     .await

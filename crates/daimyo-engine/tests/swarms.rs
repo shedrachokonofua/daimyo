@@ -7895,3 +7895,76 @@ async fn machine_call_rechecks_the_original_lease_and_owns_the_fence_header() {
             .all(|k| !k.eq_ignore_ascii_case("X-Daimyo-Fence-Token"))
     );
 }
+
+#[tokio::test]
+async fn dependency_causes_survive_filters_and_history_windows_without_mutating_descendants() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let make = async |title: &str, blocked_by| {
+        api.create_item(
+            &h.owner(),
+            &swarm.id,
+            &CreateSwarmItem {
+                title: title.into(),
+                blocked_by,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let a = make("a", vec![]).await;
+    let b = make("b", vec![]).await;
+    let middle = make("middle", vec![a.id.clone(), b.id.clone()]).await;
+    let leaf = make("leaf", vec![middle.id.clone()]).await;
+    assert_eq!(a.dependency_state, "ready");
+    assert_eq!(leaf.dependency_state, "waiting");
+    assert!(leaf.unsatisfied_by.is_empty());
+    for (item, status) in [
+        (&a, SwarmItemStatus::Failed),
+        (&b, SwarmItemStatus::Canceled),
+    ] {
+        api.patch_item(
+            &h.owner(),
+            &swarm.id,
+            &item.id,
+            &PatchSwarmItemReq {
+                version: item.version,
+                status: Some(status),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let mut causes = vec![a.id.to_string(), b.id.to_string()];
+    causes.sort();
+    let filtered = api
+        .list_items(&h.owner(), &swarm.id, Some(SwarmItemStatus::Blocked), None)
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 2);
+    for item in filtered {
+        assert_eq!(item.dependency_state, "impossible");
+        assert_eq!(item.unsatisfied_by, causes);
+        assert!(item.failure.is_none() && item.completion.is_none());
+    }
+    let live = api.get_item(&h.owner(), &swarm.id, &leaf.id).await.unwrap();
+    assert_eq!(live.version, leaf.version);
+    assert_eq!(live.unsatisfied_by, causes);
+    let flat = api.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    let brief = flat
+        .board
+        .iter()
+        .find(|i| i.id == leaf.id.as_str())
+        .unwrap();
+    assert_eq!(brief.dependency_state, "impossible");
+    assert_eq!(brief.unsatisfied_by, causes);
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    let window = daimyo_store::machines::board_brief(&mut db, swarm.id.as_str(), 0)
+        .await
+        .unwrap();
+    assert_eq!(window.len(), 2);
+    assert!(window.iter().all(|i| i.unsatisfied_by == causes));
+}

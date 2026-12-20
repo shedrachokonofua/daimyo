@@ -190,6 +190,14 @@ impl Store {
         Ok(self.engine.begin().await?)
     }
 
+    /// A stable read-only snapshot for projections assembled across queries.
+    pub async fn engine_snapshot(&self) -> Result<Transaction<'_, Postgres>> {
+        Ok(self
+            .engine
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?)
+    }
+
     /// A connection from the engine pool, which bypasses row-level security.
     ///
     /// For reads that are not part of a larger transaction; callers that write

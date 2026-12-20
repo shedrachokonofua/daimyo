@@ -1690,6 +1690,8 @@ async fn swarms_and_session_alarms_cli_round_trip() {
                             "assignee": "lead",
                             "createdBy": "owner",
                             "blockedBy": [],
+                            "dependencyState": "ready",
+                            "unsatisfiedBy": [],
                             "wakeOnUnblock": true,
                             "metadata": {},
                             "version": 1,
@@ -1944,6 +1946,8 @@ async fn swarms_and_session_alarms_cli_round_trip() {
     )
     .unwrap();
     assert_eq!(item["version"], 1);
+    assert_eq!(item["dependencyState"], "ready");
+    assert_eq!(item["unsatisfiedBy"], json!([]));
 
     let updated: Value = serde_json::from_str(
         &run_cli(&[

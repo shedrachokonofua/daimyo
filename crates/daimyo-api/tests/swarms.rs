@@ -527,6 +527,8 @@ async fn swarm_rest_sse_leases_and_human_approver_signoff() {
         )
         .await;
     assert_eq!(st, StatusCode::CREATED, "create item: {item}");
+    assert_eq!(item["dependencyState"], "ready");
+    assert_eq!(item["unsatisfiedBy"], json!([]));
     let item_id = item["id"].as_str().unwrap().to_owned();
 
     // `recon` claims item -> `in_progress` + `leaseExpiresAt` set.

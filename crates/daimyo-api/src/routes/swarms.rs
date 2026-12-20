@@ -557,6 +557,11 @@ pub struct SwarmItemDoc {
     /// Dependency item ids.
     #[schema(value_type = Vec<String>)]
     pub blocked_by: Vec<SwarmItemId>,
+    /// Satisfaction of blockedBy (ready, waiting, impossible), independent of this item's own status.
+    pub dependency_state: String,
+    /// Sorted terminal causes, at most 32 distinct item IDs.
+    #[schema(max_items = 32)]
+    pub unsatisfied_by: Vec<String>,
     /// Whether completing the last blocker wakes `assignee`.
     pub wake_on_unblock: bool,
     /// Optional structured result payload.
@@ -1529,6 +1534,8 @@ pub fn item_doc(view: &SwarmItemView) -> SwarmItemDoc {
         lease_expires_at: view.lease_expires_at,
         created_by: view.created_by.clone(),
         blocked_by: view.blocked_by.clone(),
+        dependency_state: view.dependency_state.clone(),
+        unsatisfied_by: view.unsatisfied_by.clone(),
         wake_on_unblock: view.wake_on_unblock,
         result: view.result.clone(),
         metadata: view.metadata.clone(),

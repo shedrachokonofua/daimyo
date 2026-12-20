@@ -68,3 +68,30 @@ pub async fn active(
     .fetch_all(conn)
     .await?)
 }
+
+/// Assignment inputs only. Pool polling never needs settled history or its DAG.
+#[derive(sqlx::FromRow)]
+pub struct PoolItem {
+    /// Board item ID.
+    pub id: String,
+    /// Current status.
+    pub status: String,
+    /// Current assignee.
+    pub assignee: Option<String>,
+    /// Requested role.
+    pub role: Option<String>,
+    /// Assignment CAS version.
+    pub version: i64,
+}
+
+/// Keep the same oldest-first order as the board view.
+pub async fn pool_items(conn: &mut PgConnection, swarm: &str) -> Result<Vec<PoolItem>> {
+    Ok(sqlx::query_as(
+        "SELECT id,status,assignee,metadata->>'role' AS role,version
+         FROM board_items WHERE swarm_id=$1 AND status IN ('open','blocked','in_progress')
+         ORDER BY created_at,id",
+    )
+    .bind(swarm)
+    .fetch_all(conn)
+    .await?)
+}
