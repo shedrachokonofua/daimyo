@@ -2382,8 +2382,27 @@ pub async fn post_swarm_sandbox_sync(
     }
 }
 
-/// Host execution history, checkpoints and preflight.
-pub async fn execution(
+/// Inspect or recover the swarm controller.
+///
+/// Select an action from history, checkpoint, simulate, replay, restore, reconcile, upgrade.
+/// Omit the token to preview a change. Reconciliation requires evidence.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/machine/execution",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body = Object,
+    responses(
+        (status = 200, description = "Execution report or preview.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "Unknown host, controller or checkpoint.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Incompatible state or stale preview.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid command.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn swarm_execution(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(id): Path<SwarmId>,

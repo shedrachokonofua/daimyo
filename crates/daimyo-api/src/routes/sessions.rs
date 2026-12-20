@@ -2093,8 +2093,27 @@ pub async fn delete_machine_trigger(
     }
 }
 
-/// Host execution history, checkpoints and preflight.
-pub async fn execution(
+/// Inspect or recover the session controller.
+///
+/// Select an action from history, checkpoint, simulate, replay, restore, reconcile.
+/// Omit the token to preview a change. Reconciliation requires evidence.
+#[utoipa::path(
+    post,
+    path = "/v1/sessions/{id}/machine/execution",
+    tag = "sessions",
+    params(("id" = String, Path, description = "Session id")),
+    request_body = Object,
+    responses(
+        (status = 200, description = "Execution report or preview.", body = Object),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "Unknown host, controller or checkpoint.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Incompatible state or stale preview.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid command.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn session_execution(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(id): Path<SessionId>,
