@@ -37,3 +37,61 @@ A later insertion or edit can change it. There is no quiescence notification.
 The INV-BOARD-11 barrier and its once-only `board/group_settled` notification
 are unchanged. A failed group can still be running. A group containing only
 impossible descendants can be quiescent with no settlement outcome.
+
+## Named outbox completion
+
+A literal `name` requests one `effectEnded` event on the originating machine.
+The optional `correlation` expression is evaluated once in the action's CEL
+scope, before dispatch. Omitting it produces JSON null. Supplying it without
+a name is a validation error. Unnamed effects keep their existing behavior.
+
+```yaml
+enter:
+  - requestBoard:
+      title: Check build
+      name: issued
+      correlation: "data.requestId"
+on:
+  - event: {kind: effectEnded, name: issued}
+    when: event.payload.ok
+    assign:
+      item: event.payload.result.item
+      request: event.payload.correlation
+```
+
+| Action | Successful result fields |
+| --- | --- |
+| `requestBoard` | `item` |
+| `requestBoardMany` | `items` maps batch keys to item IDs |
+| `settleBoard` | `item` and `status`, `already` or `acceptedBy` |
+| `cancelBoard` | `item` and `mode` |
+| `requestApproval` | `approval` and `created` |
+| `recruit` | `recruited` |
+| `retire` | `retired` or `already` |
+
+For `retire`, the existing `name` selects the member. Put the receipt options
+under `completion`, e.g. `{retire: {name: worker, completion: {name: retired}}}`.
+
+Success means the operation applied. The item can still be open, a
+cancellation may still need acknowledgment, and a newly opened approval
+still awaits `approvalResolved`. The existing `board/effectFailed` notification
+and `callEnded` protocol are unchanged.
+
+The inbox receipt and the final outbox status commit together. Deduplication
+uses the effect's journal position, so two effects sharing a name or a
+correlation still get separate receipts. Retry attempts produce no receipt.
+Success sets `ok` to true and `error` to null. Exhaustion sets `ok` to false,
+`result` to null and `error` to `{"code":"retries_exhausted","attempts":5}`
+for the current five-attempt limit. The event inherits the causal hop budget
+and the triggering trust level.
+
+Use non-secret identifiers. Names use 1–128 ASCII letters, digits or
+`_ . : -`. Correlation is bounded to 4 KiB of JSON. A value that would
+undergo the standard argument redaction or truncation is rejected before
+scheduling to preserve exact matching. Only the result fields above are
+returned, bounded to 16 KiB with an explicit `{"truncated":true}` fallback.
+Raw failures, action inputs and worker result bodies stay out of this receipt.
+
+Install the updated Agent CRD and finish rolling all outbox consumers
+before enabling named actions. Older consumers can apply an action without
+publishing a completion receipt.

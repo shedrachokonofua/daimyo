@@ -472,12 +472,14 @@ pub async fn openapi(State(_state): State<Arc<ApiState>>) -> Response {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn swarm_machine_openapi_exposes_call_fencing() {
+    fn swarm_machine_openapi_exposes_board_activity_receipts_and_call_fencing() {
         let api = serde_json::to_value(super::document()).unwrap();
         let flat = &api["components"]["schemas"]["SwarmFlatViewDoc"]["properties"];
         assert!(flat["board"]["items"]["properties"]["dependencyState"].is_object());
         assert!(flat["boardGroups"]["additionalProperties"]["properties"]["quiescent"].is_object());
         let machine = &api["components"]["schemas"]["SwarmMachineDoc"]["properties"]["machine"];
+        assert!(machine.to_string().contains("\"effectEnded\""));
+        assert!(machine.to_string().contains("\"correlation\""));
         assert!(machine.to_string().contains("X-Daimyo-Fence-Token"));
         assert!(machine.to_string().contains("\"fence\""));
     }

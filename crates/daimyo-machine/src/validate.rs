@@ -325,6 +325,22 @@ fn check_action(
     caps_here: &Capabilities,
     env: &Environment,
 ) {
+    if let Some(n) = action.notification() {
+        if let Some(name) = &n.name
+            && !daimyo_kernel::fanout::valid_key(name)
+        {
+            f.error(format!("{at}.name"), "must be 1-128 of A-Z a-z 0-9 _ . : -");
+        }
+        if let Some(source) = &n.correlation {
+            if n.name.is_none() {
+                f.error(
+                    format!("{at}.correlation"),
+                    "correlation requires an effect name",
+                );
+            }
+            f.cel(&format!("{at}.correlation"), source);
+        }
+    }
     match action {
         Action::RunTurn(a) => {
             if let Some(input) = &a.input {
@@ -375,9 +391,8 @@ fn check_action(
                 _ => {}
             }
         }
-        Action::CancelAlarm(a) | Action::ReleaseLease(a) | Action::Retire(a) => {
-            f.text(&format!("{at}.name"), &a.name)
-        }
+        Action::Retire(a) => f.text(&format!("{at}.retire.name"), &a.name),
+        Action::CancelAlarm(a) | Action::ReleaseLease(a) => f.text(&format!("{at}.name"), &a.name),
         Action::CancelBoard(a) => {
             f.cel(&format!("{at}.cancelBoard.item"), &a.item);
             if let Some(reason) = &a.reason {

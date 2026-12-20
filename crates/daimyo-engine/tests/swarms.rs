@@ -8039,3 +8039,134 @@ async fn group_activity_is_live_across_groups_and_independent_of_settlement() {
     assert!(!after.board_groups["c"].quiescent);
     assert_eq!(after.board_groups["c"].runnable, 1);
 }
+
+#[tokio::test]
+async fn named_outbox_receipts_commit_with_work_and_survive_replay() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let spec=serde_json::from_value(json!({"machine":{"initial":"watch","states":{"watch":{
+        "enter":[
+            {"requestBoard":{"title":"one","name":"issued","bind":"one","correlation":"{'id': 42}","input":"{'password':'hidden'}"}},
+            {"requestBoardMany":{"items":"[{'key':'b','title':'batch'}]","name":"batch"}},
+            {"requestBoard":{"title":"silent"}}
+        ],
+        "on":[
+            {"event":{"kind":"effectEnded","name":"issued"},"when":"event.payload.ok && data.one == event.payload.result.item",
+             "actions":[{"settleBoard":{"item":"event.payload.result.item","outcome":"done","result":"{'private':'hidden'}",
+                         "name":"finished","correlation":"event.payload.correlation"}}]},
+            {"event":{"kind":"effectEnded","name":"batch"},
+             "actions":[{"cancelBoard":{"item":"event.payload.result.items.b","name":"finished","reason":"hidden","correlation":"'batch'"}}]},
+            {"event":{"kind":"effectEnded","name":"finished"},"assign":{"latest":"event.payload.result.item"}}
+        ]
+    }}}})).unwrap();
+    let machine = api
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let id = &machine.instance_id;
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    // Refuse the receipt after the item and binding have been written.
+    // Nothing from the failed transaction may be visible to a retry.
+    sqlx::query(
+        "ALTER TABLE machine_inbox ADD CONSTRAINT refuse_end CHECK (kind <> 'effectEnded')",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    assert!(daimyo_engine::machine_host::tick(&h.deps).await.is_err());
+    assert!(
+        api.list_items(&h.owner(), &swarm.id, None, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("ALTER TABLE machine_inbox DROP CONSTRAINT refuse_end")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let view = until_swarm(&h, &swarm.id, "both actions complete", |v| {
+        v.board.iter().any(|i| i.status == "done") && v.board.iter().any(|i| i.status == "canceled")
+    })
+    .await;
+    assert_eq!(view.board.len(), 3);
+    let one = view.machine.unwrap().data["one"].clone();
+    let issued = inbox_items(&h, id, "issued").await;
+    assert_eq!(issued.len(), 1);
+    assert_eq!(
+        issued[0].1,
+        json!({"correlation":{"id":42},"ok":true,"result":{"item":one},"error":null})
+    );
+    let batch = inbox_items(&h, id, "batch").await;
+    assert_eq!(batch.len(), 1);
+    assert!(batch[0].1["correlation"].is_null());
+    let finished = inbox_items(&h, id, "finished").await;
+    assert_eq!(finished.len(), 2);
+    assert_ne!(finished[0].0, finished[1].0);
+    assert!(
+        finished
+            .iter()
+            .any(|(_, p)| p["correlation"] == json!({"id":42}) && p["result"]["status"] == "done")
+    );
+    assert!(finished.iter().any(|(_, p)| p["correlation"] == "batch"
+        && p["result"]["item"] == batch[0].1["result"]["items"]["b"]));
+    assert!(!format!("{finished:?}").contains("hidden"));
+    // Replay the original outbox row with the same journal identity.
+    sqlx::query("UPDATE machine_effects SET status='pending' WHERE instance_id=$1 AND effect->'completion'->>'name'='issued'")
+        .bind(id).execute(&mut db).await.unwrap();
+    for _ in 0..3 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    assert_eq!(inbox_items(&h, id, "issued").await, issued);
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machine_inbox WHERE instance_id=$1 AND kind='effectEnded'",
+    )
+    .bind(id)
+    .fetch_one(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(count, 4, "no receipt for the unnamed action or the replay");
+    assert_eq!(
+        api.list_items(&h.owner(), &swarm.id, None, None)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn only_terminal_outbox_failure_reports_the_pinned_correlation_without_error_text() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec=serde_json::from_value(json!({"machine":{"initial":"watch","data":{"initial":{"key":"'first'"}},"states":{"watch":{
+        "enter":[{"settleBoard":{"item":"'hidden-error-text'","outcome":"failed","name":"write","correlation":"data.key"}}],
+        "on":[{"event":{"kind":"signal","name":"advance"},"assign":{"key":"'later'"}},
+              {"event":{"kind":"effectEnded","name":"write"},"assign":{"receipt":"event.payload"}}]
+    }}}})).unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let id = &machine.instance_id;
+    signal_swarm(&h, &swarm.id, "advance").await;
+    for _ in 0..4 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        assert!(inbox_items(&h, id, "write").await.is_empty());
+    }
+    let v = until_swarm(&h, &swarm.id, "failure receipt", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("receipt").is_some())
+    })
+    .await;
+    let data = v.machine.unwrap().data;
+    assert_eq!(data["key"], "later");
+    assert_eq!(
+        data["receipt"],
+        json!({"ok":false,"result":null,"error":{"code":"retries_exhausted","attempts":5},"correlation":"first"})
+    );
+    assert_eq!(inbox_items(&h, id, "write").await.len(), 1);
+    assert_eq!(inbox_items(&h, id, "effectFailed").await.len(), 1);
+}

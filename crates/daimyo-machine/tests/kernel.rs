@@ -684,6 +684,7 @@ fn a_request_approval_is_decided_whole_and_its_end_is_an_event() {
         assignees,
         expires_at,
         bind,
+        ..
     }) = h
         .effects
         .iter()
@@ -824,4 +825,79 @@ fn call_fence_must_name_an_acquired_lease() {
     };
     assert!(issues("missing"));
     assert!(!issues("write"));
+}
+
+#[test]
+fn outbox_receipts_capture_the_trigger_once_and_preserve_legacy_actions() {
+    let def:MachineDef=serde_json::from_value(json!({"initial":"watch","states":{"watch":{"on":[{
+        "event":{"kind":"signal","name":"start"},"actions":[
+            {"requestBoard":{"title":"silent"}},
+            {"requestBoard":{"title":"named","name":"issued","correlation":"event.payload.id"}},
+            {"requestBoardMany":{"items":"[{'key':'a','title':'a'}]","name":"batch"}},
+            {"settleBoard":{"item":"'item'","outcome":"done","name":"finished"}},
+            {"cancelBoard":{"item":"'item'","name":"stopped"}},
+            {"requestApproval":{"key":"k","title":"Approve","name":"opened"}},
+            {"recruit":{"role":"dev","name":"joined"}},
+            {"retire":{"name":"dev-1","completion":{"name":"left"}}},
+            {"retire":{"name":"dev-2"}}
+        ]},{"event":{"kind":"effectEnded","name":"issued"},"assign":{"seen":"event.payload.correlation"}}]}}})).unwrap();
+    let mut h = Harness::start(def, json!({})).unwrap();
+    let mut start = item(EventKind::Signal, Some("start"), json!({"id":{"wave":2}}));
+    start.hop = 3;
+    start.trust = AgentTrust::External;
+    h.send(start).unwrap();
+    let effects = serde_json::to_value(&h.effects).unwrap();
+    let named: Vec<_> = effects
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("completion"))
+        .collect();
+    assert_eq!(
+        named
+            .iter()
+            .map(|n| n["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "issued", "batch", "finished", "stopped", "opened", "joined", "left"
+        ]
+    );
+    assert_eq!(named[0]["correlation"], json!({"wave":2}));
+    assert_eq!(named[0]["hop"], 4);
+    assert_eq!(named[0]["trust"], "external");
+    assert!(named[1]["correlation"].is_null());
+    assert_eq!(
+        serde_json::from_value::<Vec<Effect>>(effects).unwrap(),
+        h.effects
+    );
+    h.send(item(
+        EventKind::EffectEnded,
+        Some("issued"),
+        json!({"correlation":123}),
+    ))
+    .unwrap();
+    assert_eq!(h.data()["seen"], 123);
+}
+
+#[test]
+fn completion_validation_refuses_unroutable_or_lossy_correlations() {
+    let machine = |request: Value| -> MachineDef {
+        serde_json::from_value(json!({"initial":"watch","states":{"watch":{"enter":[{"requestBoard":request}],"on":[]}}})).unwrap()
+    };
+    for request in [
+        json!({"title":"t","name":"bad key"}),
+        json!({"title":"t","name":""}),
+        json!({"title":"t","name":"issued","correlation":"data."}),
+        json!({"title":"t","correlation":"'unroutable'"}),
+    ] {
+        assert!(
+            validate(&machine(request), &Environment::default())
+                .iter()
+                .any(|i| i.severity == Severity::Error)
+        );
+    }
+    let def = machine(json!({"title":"t","name":"issued","correlation":"input.id"}));
+    for id in [json!("z".repeat(4097)), json!({"password":"private"})] {
+        assert!(Harness::start(def.clone(), json!({"id":id})).is_err());
+    }
 }

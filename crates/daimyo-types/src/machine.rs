@@ -367,6 +367,8 @@ pub enum EventKind {
     External,
     /// A `call` action's call ended (payload: ok, result, error, attempts).
     CallEnded,
+    /// A named outbox action completed (correlation, ok, result, error).
+    EffectEnded,
     /// An approval this machine's `requestApproval` opened ended (name: its
     /// correlation key; payload: approvalId, key, state, decision, values,
     /// resolvedBy, at). Delivered once (INV-APPROVAL-1).
@@ -389,6 +391,7 @@ impl EventKind {
             Self::Timeout => "timeout",
             Self::External => "external",
             Self::CallEnded => "callEnded",
+            Self::EffectEnded => "effectEnded",
             Self::ApprovalResolved => "approvalResolved",
         }
     }
@@ -408,6 +411,7 @@ impl EventKind {
             "timeout" => Self::Timeout,
             "external" => Self::External,
             "callEnded" => Self::CallEnded,
+            "effectEnded" => Self::EffectEnded,
             "approvalResolved" => Self::ApprovalResolved,
             _ => return None,
         })
@@ -469,7 +473,7 @@ pub enum Action {
     /// Recruit a swarm member (#15).
     Recruit(RecruitAction),
     /// Retire a swarm member (#15).
-    Retire(NameAction),
+    Retire(RetireAction),
     /// Write a record in an attached store (#26).
     StoreWrite(StoreWriteAction),
     /// Publish an event to the instance's event stream.
@@ -540,10 +544,53 @@ pub struct AlarmAction {
     pub at: Option<String>,
 }
 
+impl Action {
+    /// Notification declaration for actions dispatched by the generic outbox.
+    pub fn notification(&self) -> Option<&EffectNotification> {
+        match self {
+            Action::RequestBoard(a) => Some(&a.completion),
+            Action::RequestBoardMany(a) => Some(&a.completion),
+            Action::SettleBoard(a) => Some(&a.completion),
+            Action::CancelBoard(a) => Some(&a.completion),
+            Action::RequestApproval(a) => Some(&a.completion),
+            Action::Recruit(a) => Some(&a.completion),
+            Action::Retire(a) => a.completion.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Optional notification of outbox completion. Omitting both fields is silent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectNotification {
+    /// Literal effectEnded event name (1-128 letters, digits, _, ., : or -).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// CEL evaluated at scheduling time. Requires name. Use a non-secret
+    /// identifier or small JSON value (up to 4096 encoded bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<String>,
+}
+
+/// A retirement already names the member, so its notification is nested.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RetireAction {
+    /// Alias (CEL when prefixed with =).
+    pub name: String,
+    /// Optional receipt for the retirement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<EffectNotification>,
+}
+
 /// `settleBoard`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SettleAction {
+    /// Opt in to an effectEnded event.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
     /// CEL for the item id.
     pub item: String,
     /// `done` or `failed` settle the item; `accepted` accepts an item a
@@ -572,6 +619,9 @@ pub enum BoardCancelMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CancelBoardAction {
+    /// Opt in to an effectEnded event.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
     /// CEL for a board item id.
     pub item: String,
     /// Optional reason template.
@@ -586,6 +636,9 @@ pub struct CancelBoardAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestBoardAction {
+    /// Opt in to an effectEnded event.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
     /// Item title.
     pub title: String,
     /// Member alias or `role:<name>`.
@@ -618,6 +671,9 @@ pub struct RequestBoardAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestBoardManyAction {
+    /// Opt in to an effectEnded event.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
     /// CEL for the list of items, e.g.
     /// `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
     pub items: String,
@@ -694,6 +750,9 @@ pub struct CallAction {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestApprovalAction {
+    /// Opt in to an effectEnded event.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
     /// Correlation key, 1-128 of `A-Z a-z 0-9 _ . : -` (CEL when it starts
     /// with `=`): the `approvalResolved` event's name.
     pub key: String,
@@ -756,6 +815,9 @@ pub struct LeaseAction {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RecruitAction {
+    /// Opt in to an effectEnded event.
+    #[serde(flatten)]
+    pub completion: EffectNotification,
     /// Role to recruit into.
     pub role: String,
     /// Optional alias (CEL when it starts with `=`).

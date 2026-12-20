@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use daimyo_store::machines::{self};
+use daimyo_store::machines;
 use daimyo_types::crd::AgentTrust;
 use daimyo_types::machine::{AuthorKind, EventKind};
 use daimyo_types::problem::Problem;
@@ -143,19 +143,10 @@ async fn tick_at(
         } else {
             work.rollback().await.map_err(unavailable)?;
         }
-        // Commit the final refusal and its deduplicated inbox receipt
-        // together. A transient refusal rolls back only the work savepoint.
-        if outcome.is_err()
-            && effect.attempts + 1 >= EFFECT_ATTEMPTS
-            && matches!(
-                effect.effect["effect"].as_str(),
-                Some("settleBoard" | "cancelBoard" | "requestBoard" | "requestBoardMany")
-            )
-            && let Some(instance) = machines::get(&mut tx, &effect.instance_id)
-                .await
-                .map_err(unavailable)?
-        {
-            board_failure(&mut tx, &instance, &effect).await?;
+        // Receipt, binding, local mutations and final status commit together.
+        // A transient refusal has rolled back only the work savepoint.
+        if outcome.is_ok() || effect.attempts + 1 >= EFFECT_ATTEMPTS {
+            notify_completion(&mut tx, &effect, &outcome).await?;
         }
         machines::finish_effect(&mut tx, effect.id, outcome, EFFECT_ATTEMPTS)
             .await
@@ -166,6 +157,93 @@ async fn tick_at(
     }
     worked |= crate::swarm::Swarms::close_completed(deps).await?;
     Ok(worked)
+}
+
+/// Only the host's operation receipts are public. Never echo the request,
+/// board result, approval form, or an error from a downstream service.
+fn public_result(kind: &str, value: &Value) -> Value {
+    let fields: &[&str] = match kind {
+        "requestBoard" => &["item"],
+        "requestBoardMany" => &["items"],
+        "settleBoard" => &["item", "status", "already", "acceptedBy"],
+        "cancelBoard" => &["item", "mode"],
+        "requestApproval" => &["approval", "created"],
+        "recruit" => &["recruited"],
+        "retire" => &["retired", "already"],
+        _ => return Value::Null,
+    };
+    let result = Value::Object(
+        fields
+            .iter()
+            .filter_map(|&key| value.get(key).map(|v| (key.to_owned(), v.clone())))
+            .collect(),
+    );
+    // Even MAX_FANOUT keys of MAX_KEY_LEN plus their IDs fit in 16 KiB.
+    if serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= 16 * 1024) {
+        result
+    } else {
+        json!({"truncated":true})
+    }
+}
+
+async fn notify_completion(
+    conn: &mut PgConnection,
+    effect: &machines::EffectRow,
+    outcome: &Result<Value, String>,
+) -> Result<(), Problem> {
+    let kind = effect.effect["effect"].as_str().unwrap_or_default();
+    let failed_board = outcome.is_err()
+        && matches!(
+            kind,
+            "settleBoard" | "cancelBoard" | "requestBoard" | "requestBoardMany"
+        );
+    let completion = effect
+        .effect
+        .get("completion")
+        .map(|v| serde_json::from_value::<daimyo_machine::eval::Completion>(v.clone()))
+        .transpose()
+        .map_err(unavailable)?;
+    if !failed_board && completion.is_none() {
+        return Ok(());
+    }
+    let Some(instance) = machines::get(conn, &effect.instance_id)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(());
+    };
+    if failed_board {
+        board_failure(conn, &instance, effect).await?;
+    }
+    if let Some(completion) = completion {
+        let (result, error) = match outcome {
+            Ok(value) => (public_result(kind, value), Value::Null),
+            Err(_) => (
+                Value::Null,
+                json!({"code":"retries_exhausted","attempts":effect.attempts+1}),
+            ),
+        };
+        let payload = json!({
+            "correlation":completion.correlation,
+            "ok":outcome.is_ok(),
+            "result":result,
+            "error":error,
+        });
+        deliver(
+            conn,
+            &instance,
+            EventKind::EffectEnded,
+            Some(completion.name),
+            payload,
+            AuthorKind::Engine,
+            completion.trust,
+            None,
+            completion.hop,
+            Some(format!("effect-ended:{}", effect.effect_key())),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Publish in the effect settlement transaction. Only a verified member's

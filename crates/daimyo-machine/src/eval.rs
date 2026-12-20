@@ -149,6 +149,69 @@ pub enum Arrival {
     Interrupt,
 }
 
+/// A durable notification captured in the action's original CEL scope.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Completion {
+    /// Literal handler name.
+    pub name: String,
+    /// Bounded JSON, never an expression to evaluate during retries.
+    pub correlation: Value,
+    /// Carry the originating event's trust through the deferred wake.
+    pub trust: AgentTrust,
+    /// Preserve the machine's causal hop budget.
+    pub hop: u32,
+}
+
+fn completion(
+    action: &Action,
+    scope: &Scope,
+    trigger: Option<&InboxItem>,
+    hop: u32,
+) -> Result<Option<Completion>, String> {
+    let Some(spec) = action.notification() else {
+        return Ok(None);
+    };
+    let Some(name) = &spec.name else {
+        if spec.correlation.is_some() {
+            return Err("correlation requires an effect name".into());
+        }
+        return Ok(None);
+    };
+    if !daimyo_kernel::fanout::valid_key(name) {
+        return Err("invalid effect name".into());
+    }
+    let correlation = spec
+        .correlation
+        .as_deref()
+        .map(|source| {
+            eval(
+                source.strip_prefix('=').unwrap_or(source),
+                scope,
+                "correlation",
+            )
+        })
+        .transpose()?
+        .unwrap_or(Value::Null);
+    if serde_json::to_vec(&correlation)
+        .map_err(|e| e.to_string())?
+        .len()
+        > 4096
+    {
+        return Err("effect correlation exceeds 4096 bytes".into());
+    }
+    // Never silently change a correlation key: two different requests
+    // could otherwise become indistinguishable after truncation/redaction.
+    if daimyo_types::tool_policy::redact_arguments(&correlation) != correlation {
+        return Err("effect correlation would be redacted or truncated".into());
+    }
+    Ok(Some(Completion {
+        hop,
+        trust: trigger.map(|item| item.trust).unwrap_or_default(),
+        name: name.clone(),
+        correlation,
+    }))
+}
+
 /// A resolved effect for the host to apply, in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "effect")]
@@ -212,6 +275,9 @@ pub enum Effect {
     },
     /// Settle a board item.
     SettleBoard {
+        /// Opt-in completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
         /// Item id.
         item: String,
         /// `done` or `failed`.
@@ -221,6 +287,9 @@ pub enum Effect {
     },
     /// Cancel one board item.
     CancelBoard {
+        /// Opt-in completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
         /// Item id.
         item: String,
         /// Reason recorded on the item.
@@ -230,6 +299,9 @@ pub enum Effect {
     },
     /// Request a board item.
     RequestBoard {
+        /// Opt-in completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
         /// Title.
         title: String,
         /// Assignee alias or role.
@@ -251,6 +323,9 @@ pub enum Effect {
     },
     /// Request a batch of keyed board items (INV-BOARD-10).
     RequestBoardMany {
+        /// Opt-in completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
         /// The items, in creation order (dependencies first).
         items: Vec<FanoutItem>,
         /// JSON Schema of every item's `done` result.
@@ -290,6 +365,9 @@ pub enum Effect {
     /// transaction (INV-APPROVAL-1). Every expression is already
     /// evaluated; the host adds the org, project and default assignees.
     RequestApproval {
+        /// Opt-in completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
         /// Correlation key: the `approvalResolved` event's name.
         key: String,
         /// Title.
@@ -335,6 +413,9 @@ pub enum Effect {
     },
     /// Recruit a member.
     Recruit {
+        /// Opt-in completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
         /// Role.
         role: String,
         /// Alias.
@@ -342,6 +423,9 @@ pub enum Effect {
     },
     /// Retire a member.
     Retire {
+        /// Opt-in completion receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<Completion>,
         /// Alias.
         name: String,
     },
@@ -1292,7 +1376,8 @@ fn resolve(
             .transpose()
             .map(|v| v.unwrap_or(Value::Null))
     };
-    let hop = trigger.map(|t| t.hop + 1).unwrap_or(1);
+    let hop = trigger.map(|t| t.hop.saturating_add(1)).unwrap_or(1);
+    let completion = completion(action, scope, trigger, hop)?;
     Ok(Some(match action {
         Action::RunTurn(a) => run_turn(def, decision, a, scope, host, trigger, state_name)?,
         Action::Steer(a) => Effect::Steer {
@@ -1341,6 +1426,7 @@ fn resolve(
             name: text(&a.name, scope, "alarm.name")?,
         },
         Action::CancelBoard(a) => Effect::CancelBoard {
+            completion,
             item: eval(&a.item, scope, "cancelBoard.item")?
                 .as_str()
                 .ok_or("cancelBoard.item must be a string")?
@@ -1360,6 +1446,7 @@ fn resolve(
                 ));
             }
             Effect::SettleBoard {
+                completion,
                 item: match eval(&a.item, scope, "settleBoard.item")? {
                     Value::String(s) => s,
                     other => other.to_string(),
@@ -1369,6 +1456,7 @@ fn resolve(
             }
         }
         Action::RequestBoard(a) => Effect::RequestBoard {
+            completion,
             title: text(&a.title, scope, "requestBoard.title")?,
             assignee: a
                 .assignee
@@ -1391,8 +1479,9 @@ fn resolve(
             bind: a.bind.clone(),
         },
         Action::Call(a) => call(def, a, scope, host, state_name)?,
-        Action::RequestApproval(a) => request_approval(a, scope, host)?,
+        Action::RequestApproval(a) => request_approval(a, scope, host, completion)?,
         Action::RequestBoardMany(a) => Effect::RequestBoardMany {
+            completion,
             items: fanout_items(
                 eval(&a.items, scope, "requestBoardMany.items")?,
                 a.group.as_deref(),
@@ -1421,6 +1510,7 @@ fn resolve(
             name: text(&a.name, scope, "lease.name")?,
         },
         Action::Recruit(a) => Effect::Recruit {
+            completion,
             role: a.role.clone(),
             alias: a
                 .alias
@@ -1429,6 +1519,7 @@ fn resolve(
                 .transpose()?,
         },
         Action::Retire(a) => Effect::Retire {
+            completion,
             name: text(&a.name, scope, "retire.name")?,
         },
         Action::StoreWrite(a) => {
@@ -1663,6 +1754,7 @@ fn request_approval(
     a: &daimyo_types::machine::RequestApprovalAction,
     scope: &Scope,
     host: &HostContext,
+    completion: Option<Completion>,
 ) -> Result<Effect, String> {
     use daimyo_kernel::approval;
     let key = text(&a.key, scope, "requestApproval.key")?;
@@ -1705,6 +1797,7 @@ fn request_approval(
             + chrono::TimeDelta::seconds(t.as_secs().clamp(1, approval::MAX_TIMEOUT_SECS) as i64)
     });
     Ok(Effect::RequestApproval {
+        completion,
         key,
         title,
         message,

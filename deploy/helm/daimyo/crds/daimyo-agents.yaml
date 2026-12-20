@@ -2486,6 +2486,12 @@ spec:
                                   cancelBoard:
                                     description: Cancel one item on the collective machine's own board.
                                     properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
                                       item:
                                         description: CEL for a board item id.
                                         type: string
@@ -2495,6 +2501,10 @@ spec:
                                         enum:
                                         - try
                                         - wait
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
                                         type: string
                                       reason:
                                         description: Optional reason template.
@@ -2536,6 +2546,16 @@ spec:
                                         description: Optional alias (CEL when it starts with `=`).
                                         nullable: true
                                         type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
+                                        type: string
                                       role:
                                         description: Role to recruit into.
                                         type: string
@@ -2571,6 +2591,12 @@ spec:
                                         description: Name under `data` that receives the approval id.
                                         nullable: true
                                         type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
                                       decisions:
                                         description: Decisions the resolver chooses from (default `approve`, `deny`).
                                         items:
@@ -2590,6 +2616,10 @@ spec:
                                         type: string
                                       message:
                                         description: CEL for the longer message (a string).
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
                                         nullable: true
                                         type: string
                                       timeout:
@@ -2622,8 +2652,18 @@ spec:
                                           and form no cycle; the item opens when they are all `done`.
                                         nullable: true
                                         type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
                                       input:
                                         description: CEL input.
+                                        nullable: true
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
                                         nullable: true
                                         type: string
                                       resultSchema:
@@ -2649,6 +2689,12 @@ spec:
                                         description: 'Name under `data` that receives `{key: item id}` for the batch.'
                                         nullable: true
                                         type: string
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
                                       group:
                                         description: |-
                                           Group of items that name none: `board/group_settled` reaches the
@@ -2659,6 +2705,10 @@ spec:
                                         description: |-
                                           CEL for the list of items, e.g.
                                           `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
                                         type: string
                                       resultSchema:
                                         description: JSON Schema every item's `done` result must satisfy.
@@ -2671,8 +2721,23 @@ spec:
                                   retire:
                                     description: Retire a swarm member (#15).
                                     properties:
+                                      completion:
+                                        description: Optional receipt for the retirement.
+                                        nullable: true
+                                        properties:
+                                          correlation:
+                                            description: |-
+                                              CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                              identifier or small JSON value (up to 4096 encoded bytes).
+                                            nullable: true
+                                            type: string
+                                          name:
+                                            description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                            nullable: true
+                                            type: string
+                                        type: object
                                       name:
-                                        description: The name (CEL when it starts with `=`).
+                                        description: Alias (CEL when prefixed with =).
                                         type: string
                                     required:
                                     - name
@@ -2692,8 +2757,18 @@ spec:
                                   settleBoard:
                                     description: Settle a board item.
                                     properties:
+                                      correlation:
+                                        description: |-
+                                          CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                          identifier or small JSON value (up to 4096 encoded bytes).
+                                        nullable: true
+                                        type: string
                                       item:
                                         description: CEL for the item id.
+                                        type: string
+                                      name:
+                                        description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                        nullable: true
                                         type: string
                                       outcome:
                                         description: |-
@@ -2992,6 +3067,12 @@ spec:
                                         cancelBoard:
                                           description: Cancel one item on the collective machine's own board.
                                           properties:
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
                                             item:
                                               description: CEL for a board item id.
                                               type: string
@@ -3001,6 +3082,10 @@ spec:
                                               enum:
                                               - try
                                               - wait
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                              nullable: true
                                               type: string
                                             reason:
                                               description: Optional reason template.
@@ -3042,6 +3127,16 @@ spec:
                                               description: Optional alias (CEL when it starts with `=`).
                                               nullable: true
                                               type: string
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                              nullable: true
+                                              type: string
                                             role:
                                               description: Role to recruit into.
                                               type: string
@@ -3077,6 +3172,12 @@ spec:
                                               description: Name under `data` that receives the approval id.
                                               nullable: true
                                               type: string
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
                                             decisions:
                                               description: Decisions the resolver chooses from (default `approve`, `deny`).
                                               items:
@@ -3096,6 +3197,10 @@ spec:
                                               type: string
                                             message:
                                               description: CEL for the longer message (a string).
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
                                               nullable: true
                                               type: string
                                             timeout:
@@ -3128,8 +3233,18 @@ spec:
                                                 and form no cycle; the item opens when they are all `done`.
                                               nullable: true
                                               type: string
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
                                             input:
                                               description: CEL input.
+                                              nullable: true
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
                                               nullable: true
                                               type: string
                                             resultSchema:
@@ -3155,6 +3270,12 @@ spec:
                                               description: 'Name under `data` that receives `{key: item id}` for the batch.'
                                               nullable: true
                                               type: string
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
                                             group:
                                               description: |-
                                                 Group of items that name none: `board/group_settled` reaches the
@@ -3165,6 +3286,10 @@ spec:
                                               description: |-
                                                 CEL for the list of items, e.g.
                                                 `event.payload.repos.map(r, {"key": "scan:" + r, "title": "scan " + r})`.
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                              nullable: true
                                               type: string
                                             resultSchema:
                                               description: JSON Schema every item's `done` result must satisfy.
@@ -3177,8 +3302,23 @@ spec:
                                         retire:
                                           description: Retire a swarm member (#15).
                                           properties:
+                                            completion:
+                                              description: Optional receipt for the retirement.
+                                              nullable: true
+                                              properties:
+                                                correlation:
+                                                  description: |-
+                                                    CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                    identifier or small JSON value (up to 4096 encoded bytes).
+                                                  nullable: true
+                                                  type: string
+                                                name:
+                                                  description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                                  nullable: true
+                                                  type: string
+                                              type: object
                                             name:
-                                              description: The name (CEL when it starts with `=`).
+                                              description: Alias (CEL when prefixed with =).
                                               type: string
                                           required:
                                           - name
@@ -3198,8 +3338,18 @@ spec:
                                         settleBoard:
                                           description: Settle a board item.
                                           properties:
+                                            correlation:
+                                              description: |-
+                                                CEL evaluated at scheduling time. Requires name. Use a non-secret
+                                                identifier or small JSON value (up to 4096 encoded bytes).
+                                              nullable: true
+                                              type: string
                                             item:
                                               description: CEL for the item id.
+                                              type: string
+                                            name:
+                                              description: 'Literal effectEnded event name (1-128 letters, digits, _, ., : or -).'
+                                              nullable: true
                                               type: string
                                             outcome:
                                               description: |-
@@ -3360,6 +3510,7 @@ spec:
                                         - timeout
                                         - external
                                         - callEnded
+                                        - effectEnded
                                         - approvalResolved
                                         type: string
                                       name:
