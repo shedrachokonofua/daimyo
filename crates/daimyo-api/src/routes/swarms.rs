@@ -135,6 +135,9 @@ pub struct CreateSwarmRequest {
     /// Persistent from the start (`PUT …/persistence`; needs a budget).
     #[serde(default)]
     pub persistent: bool,
+    /// Close after successful collective machine completion and final effect dispatch.
+    #[serde(default)]
+    pub close_on_machine_complete: bool,
     /// Governance from the start (`PUT …/governance`).
     #[serde(default)]
     #[schema(value_type = Option<Object>)]
@@ -646,6 +649,7 @@ pub async fn create_swarm(
         on_parent_close: body.on_parent_close,
         bootstrap: daimyo_engine::swarm::SwarmBootstrap {
             persistent: body.persistent,
+            close_on_machine_complete: body.close_on_machine_complete,
             governance: body.governance,
             roles: body.roles,
             workflow_members: body

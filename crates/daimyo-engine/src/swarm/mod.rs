@@ -140,6 +140,9 @@ pub struct SwarmBootstrap {
     /// No time expiry; members renewed under their alias (needs a budget).
     #[serde(default)]
     pub persistent: bool,
+    /// Close when the collective machine completes successfully.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_on_machine_complete: bool,
     /// Hierarchical and rolling governance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governance: Option<governance::Governance>,
@@ -765,6 +768,15 @@ impl Swarms {
                     .map_err(unavailable)?
             {
                 let existing_id = existing.swarm_id().map_err(row_unreadable)?;
+                if swarms::finishing(&mut tx, &existing_id)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    return Err(Problem::new(ProblemKind::Conflict)
+                        .with_detail("the previous swarm is closing; retry the keyed wake")
+                        .with_extra("code", json!("swarm_key_closing"))
+                        .with_extra("retryAfter", json!(1)));
+                }
                 match idempotency::claim(&mut tx, swarm_key_ref, existing_id.as_str(), &swarm_hash)
                     .await
                     .map_err(unavailable)?
@@ -958,6 +970,18 @@ impl Swarms {
     ) -> Result<(), Problem> {
         if (!b.subscriptions.is_empty() || !b.triggers.is_empty()) && b.machine.is_none() {
             return Err(invalid("subscriptions and triggers need a machine"));
+        }
+        if b.close_on_machine_complete {
+            if b.machine.is_none() {
+                return Err(invalid(
+                    "closeOnMachineComplete requires a collective machine",
+                ));
+            }
+            let row = load_swarm(tx, id).await?;
+            authorize_swarm(&self.deps, principal, Action::SwarmClose, &row, caller).await?;
+            swarms::enable_machine_close(tx, id)
+                .await
+                .map_err(unavailable)?;
         }
         if b.persistent {
             let row = load_swarm(tx, id).await?;
@@ -2566,6 +2590,47 @@ impl Swarms {
             crate::session::release_closed(&self.deps, sid, ended);
         }
         Ok(view)
+    }
+
+    /// Reuse the owner/expiry close transaction and post-commit teardown.
+    /// Terminal effects may still be dispatching when the pump commits.
+    pub(crate) async fn close_completed(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
+        let mut after = String::new();
+        let mut worked = false;
+        for _ in 0..16 {
+            let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+            let Some(raw) = swarms::claim_completed(&mut tx, &after)
+                .await
+                .map_err(unavailable)?
+            else {
+                break;
+            };
+            after = raw;
+            let id = parse::<SwarmId>("swarm", &after)?;
+            let swarm = load_swarm(&mut tx, &id).await?;
+            let ended = match close_swarm_in(
+                &mut tx,
+                &swarm,
+                "engine",
+                SwarmAuthorKind::Engine,
+                "engine",
+                "machine_completed",
+            )
+            .await
+            {
+                Ok(ended) => ended,
+                Err(problem) => {
+                    warn!(swarm = %id, ?problem, "machine completion close will retry");
+                    continue;
+                }
+            };
+            tx.commit().await.map_err(unavailable)?;
+            for (sid, tasks) in ended {
+                crate::session::release_closed(deps, sid, tasks);
+            }
+            worked = true;
+        }
+        Ok(worked)
     }
 
     /// Closes an expired open swarm from the background TTL sweeper.

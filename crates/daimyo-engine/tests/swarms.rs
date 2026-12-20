@@ -7479,3 +7479,43 @@ async fn machine_board_sweep_requeues_roles_and_fails_only_owned_direct_items() 
     assert_eq!(item("pool").assignee, None);
     assert_eq!(item("manual").status, "open");
 }
+
+#[tokio::test]
+async fn machine_completion_drains_then_frees_the_key() {
+    let h = SwarmHarness::new().await;
+    let api = h.swarms();
+    let mut req = CreateSwarm {
+        org: h.org.clone(),
+        project: h.project.clone(),
+        idempotency_key: "wave1".into(),
+        key: Some("case-1".into()),
+        on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+        ..Default::default()
+    };
+    req.bootstrap.close_on_machine_complete = true;
+    req.bootstrap.machine = Some(
+        serde_json::from_value(json!({"machine":{"initial":"live","states":{
+        "live":{"on":[{"event":{"kind":"signal","name":"done"},"to":"done",
+            "actions":[{"requestBoard":{"title":"last"}}]}]},"done":{"terminal":true}}}}))
+        .unwrap(),
+    );
+    let s = api.create(&h.owner(), &req).await.unwrap();
+    req.idempotency_key = "reuse".into();
+    assert_eq!(api.create(&h.owner(), &req).await.unwrap().id, s.id);
+    signal_swarm(&h, &s.id, "done").await;
+    req.idempotency_key = "wave2".into();
+    assert_eq!(
+        api.create(&h.owner(), &req).await.unwrap_err().kind,
+        ProblemKind::Conflict
+    );
+    for _ in 0..3 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let view = api.flat_view(&h.owner(), &s.id).await.unwrap();
+    assert_eq!(view.board.len(), 1);
+    assert_eq!(
+        api.get(&h.owner(), &s.id).await.unwrap().state,
+        SwarmState::Closed
+    );
+    assert_ne!(api.create(&h.owner(), &req).await.unwrap().id, s.id);
+}

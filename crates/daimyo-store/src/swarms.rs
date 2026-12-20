@@ -428,6 +428,35 @@ pub async fn transition(
     Ok(res.rows_affected() > 0)
 }
 
+/// Opt in at admission under the caller's swarm-close authority.
+pub async fn enable_machine_close(conn: &mut PgConnection, id: &SwarmId) -> Result<()> {
+    sqlx::query("UPDATE swarms SET close_on_machine_complete = true WHERE id = $1")
+        .bind(id.as_str())
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// A fresh wake must retry rather than acquire an idempotency receipt
+/// for a completed controller draining its final effects.
+pub async fn finishing(conn: &mut PgConnection, id: &SwarmId) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT s.state <> 'open' OR (s.close_on_machine_complete AND EXISTS (
+            SELECT FROM machine_instances m WHERE m.host_kind='swarm' AND m.host_id=s.id AND m.status='completed'))
+        FROM swarms s WHERE s.id=$1 FOR SHARE")
+        .bind(id.as_str()).fetch_one(conn).await?)
+}
+
+/// Claim one completed controller and its host for the normal close path.
+/// Never wait behind a pump or close before its outbox finishes.
+pub async fn claim_completed(conn: &mut PgConnection, after: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT s.id FROM swarms s JOIN machine_instances m ON m.host_kind='swarm' AND m.host_id=s.id
+         WHERE s.id > $1 AND s.state='open' AND s.close_on_machine_complete AND m.status='completed'
+           AND NOT EXISTS (SELECT FROM machine_effects e WHERE e.instance_id=m.id AND (e.status='pending' OR e.uncertain))
+         ORDER BY s.id LIMIT 1 FOR UPDATE OF s,m SKIP LOCKED"
+    ).bind(after).fetch_optional(conn).await?)
+}
+
 /// Lists open swarms whose TTL deadline has passed.
 pub async fn expired_open(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SwarmRow>> {
     let rows = sqlx::query(

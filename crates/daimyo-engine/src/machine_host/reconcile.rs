@@ -168,6 +168,7 @@ async fn tick_at(
         after = effect.id;
         worked = true;
     }
+    worked |= crate::swarm::Swarms::close_completed(deps).await?;
     Ok(worked)
 }
 

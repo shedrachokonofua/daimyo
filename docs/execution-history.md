@@ -67,3 +67,14 @@ A swarm controller can issue `{"cancelBoard":{"item":"data.work","mode":"wait","
 After the final failed attempt, board effects deliver one engine-authored `board/effectFailed` event to their originating machine. Its payload includes `effect`, `effectId`, `item` (when known), and `attempts`. Inspect the unapplied effect for the failure detail. A refused settlement leaves the verdict unchanged.
 
 The board sweep recognizes native requests by their applied effect receipt. A missing direct assignee fails that request. A queued role request returns to its pool. An in-progress role request keeps its lease until expiry.
+
+### Closing a keyed swarm on completion
+
+Set `closeOnMachineComplete: true` alongside `machine` on swarm creation.
+The caller needs swarm close authority. Successful completion schedules the
+ordinary close path after pending and uncertain effects drain. A failed
+machine remains available for diagnosis. By default completion leaves the
+swarm open. During the drain a fresh keyed wake returns HTTP 409 with
+`swarm_key_closing`. Retry the same request after the indicated delay.
+With `onClosed: recreate`, the next wake can reuse the stable key with a
+new idempotency key and a fresh machine.
