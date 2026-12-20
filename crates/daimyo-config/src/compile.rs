@@ -427,6 +427,9 @@ pub struct CompiledOperation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompiledRevision {
+    /// Pin the controller graph with the operation and grant contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_machine: Option<daimyo_types::machine::MachineDef>,
     /// Trust boundary pinned with the revision; legacy revisions are private.
     #[serde(default, skip_serializing_if = "private_trust")]
     pub trust: daimyo_types::crd::AgentTrust,
@@ -973,6 +976,11 @@ pub async fn compile_revision(
     }
 
     Ok(seal(CompiledRevision {
+        session_machine: agent
+            .sessions
+            .as_ref()
+            .filter(|s| s.enabled)
+            .and_then(|s| s.machine.clone()),
         trust: agent.trust,
         image,
         harness: agent.harness.as_ref().map(|harness| harness.kind),

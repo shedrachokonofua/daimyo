@@ -605,6 +605,7 @@ fn a_call_is_decided_whole_within_the_states_capabilities() {
         request,
         timeout_secs,
         attempts,
+        idempotent: false,
         capabilities,
     } = call
     else {

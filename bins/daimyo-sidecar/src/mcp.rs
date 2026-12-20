@@ -841,7 +841,7 @@ pub async fn forward(
                 );
                 return denied_response(answer);
             }
-            GuardDecision::Pass | GuardDecision::Forward => {}
+            GuardDecision::Pass => {}
         }
     }
     let filter = ToolFilter::new(tools, policy.clone(), &server)
@@ -1837,9 +1837,6 @@ mod tests {
 pub enum GuardDecision {
     /// No interrupted call matches: forward the request.
     Pass,
-    /// Every interrupted call the request carries is known to be safe: forward
-    /// it, once.
-    Forward,
     /// An interrupted call is not known to be safe: answer this JSON-RPC
     /// result instead of forwarding.
     Interrupt(Bytes),
@@ -1849,11 +1846,8 @@ pub enum GuardDecision {
 ///
 /// A request that is not JSON, or carries no `tools/call`, passes through. Each
 /// `tools/call` that matches an interrupted call the guard still holds claims
-/// it once: forwarded when the tool's `tools/list` annotations say
-/// `readOnlyHint` or `idempotentHint`, otherwise answered `tool_interrupted`.
-/// A batch takes one verdict: when any call it claims is unsafe, nothing in it
-/// runs — the unsafe calls are answered `tool_interrupted` and its other calls
-/// with a JSON-RPC error, so the agent resends them one by one.
+/// it once. Peer annotations are advisory. An interrupted call gets a
+/// structured result and no member of its batch is forwarded.
 pub async fn replay_guard(
     journal: &crate::journal::JournalHandle,
     server: &str,
@@ -1870,7 +1864,6 @@ pub async fn replay_guard(
     };
     match crate::journal::claim_batch(journal, server, &[(0, name, args)]).await {
         BatchVerdict::Pass => GuardDecision::Pass,
-        BatchVerdict::Forward => GuardDecision::Forward,
         BatchVerdict::Interrupt(interrupted) => {
             let Some((_, result)) = interrupted.into_iter().next() else {
                 return GuardDecision::Pass;
@@ -1893,7 +1886,6 @@ async fn batch_guard(
         .collect();
     match crate::journal::claim_batch(journal, server, &calls).await {
         BatchVerdict::Pass => GuardDecision::Pass,
-        BatchVerdict::Forward => GuardDecision::Forward,
         BatchVerdict::Interrupt(interrupted) => {
             let answers: Vec<Value> = items
                 .iter()

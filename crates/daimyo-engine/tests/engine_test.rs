@@ -960,6 +960,7 @@ async fn seed_operation(
     grants: Vec<GrantSpec>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,
@@ -3979,6 +3980,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let harness = Harness::new(None).await;
     let mut tx = harness.store.engine_tx().await.expect("engine transaction");
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness: None,

@@ -125,3 +125,48 @@ impl super::Sessions {
         crate::machine_host::triggers::delete_trigger(&mut conn, &instance, name).await
     }
 }
+
+impl super::Sessions {
+    /// Execution history on the existing host, under its management permission.
+    pub async fn execution(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        request: crate::machine_host::history::Request,
+    ) -> Result<Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| super::not_found(id))?;
+        let row = load_row(&mut tx, id).await?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        super::authorize_session(
+            &self.deps,
+            principal,
+            daimyo_authz::Action::SessionRewind,
+            &row,
+            &caller,
+        )
+        .await?;
+        if row.state.is_terminal() {
+            return Err(super::closed(id));
+        }
+        let instance = instance_of(&mut tx, &row.id)
+            .await?
+            .ok_or_else(|| no_machine(id))?;
+        daimyo_store::vfs::lock_table(&mut tx, &row.org_id, &row.id)
+            .await
+            .map_err(unavailable)?;
+        let result = crate::machine_host::history::execute(
+            &self.deps,
+            &mut tx,
+            &instance.id,
+            principal,
+            request,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(result)
+    }
+}

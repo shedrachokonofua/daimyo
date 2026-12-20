@@ -259,6 +259,7 @@ impl BudgetHarness {
         .unwrap();
 
         let compiled = daimyo_config::CompiledRevision {
+            session_machine: None,
             trust: Default::default(),
             image: "registry.example/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
             harness: None,

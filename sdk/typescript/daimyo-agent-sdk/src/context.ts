@@ -190,14 +190,16 @@ export class TaskContext {
   /** Aborted when `tasks/cancel` arrives for this task. */
   readonly signal: AbortSignal;
   private readonly job: boolean;
-  private readonly emitFn: (event: Record<string, unknown>) => void;
+  private readonly commitResponse?: (message: string) => Promise<void>;
+  private readonly emitFn: (event: Record<string, unknown>) => unknown;
 
   constructor(opts: {
     task: TaskScope;
     config: unknown;
     job: boolean;
     taskId: string;
-    emit: (event: Record<string, unknown>) => void;
+    emit: (event: Record<string, unknown>) => unknown;
+    commitResponse?: (message: string) => Promise<void>;
     signal: AbortSignal;
   }) {
     this.task = opts.task;
@@ -207,7 +209,13 @@ export class TaskContext {
     this.job = opts.job;
     this.taskId = opts.taskId;
     this.emitFn = opts.emit;
+    this.commitResponse = opts.commitResponse;
     this.signal = opts.signal;
+  }
+
+  /** Flush completed model blocks without replacing the agent's session checkpoint. */
+  async commitModelResponse(message: string): Promise<void> {
+    await this.commitResponse?.(message);
   }
 
   /** Whether `tasks/cancel` has been received for this task. */
@@ -252,7 +260,7 @@ export class TaskContext {
     if (typeof payload["type"] !== "string") {
       throw new Error("an agent event needs a type");
     }
-    this.emitFn(payload);
+    await this.emitFn(payload);
   }
 
   /** Block until this task is canceled. */

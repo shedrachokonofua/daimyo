@@ -2381,3 +2381,16 @@ pub async fn post_swarm_sandbox_sync(
         Err(problem) => crate::problem_response(problem),
     }
 }
+
+/// Host execution history, checkpoints and preflight.
+pub async fn execution(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<SwarmId>,
+    Json(request): Json<daimyo_engine::machine_host::history::Request>,
+) -> Response {
+    match state.swarms().execution(&principal, &id, request).await {
+        Ok(report) => Json(report).into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}

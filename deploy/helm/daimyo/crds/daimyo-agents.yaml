@@ -2427,6 +2427,11 @@ spec:
                                           type: string
                                         description: Request headers, values in CEL.
                                         type: object
+                                      idempotent:
+                                        description: |-
+                                          The target guarantees deduplication of repeated mutations. A retry
+                                          count or an Idempotency-Key header alone is not such a guarantee.
+                                        type: boolean
                                       method:
                                         description: HTTP method (default `GET`).
                                         nullable: true
@@ -2900,6 +2905,11 @@ spec:
                                                 type: string
                                               description: Request headers, values in CEL.
                                               type: object
+                                            idempotent:
+                                              description: |-
+                                                The target guarantees deduplication of repeated mutations. A retry
+                                                count or an Idempotency-Key header alone is not such a guarantee.
+                                              type: boolean
                                             method:
                                               description: HTTP method (default `GET`).
                                               nullable: true

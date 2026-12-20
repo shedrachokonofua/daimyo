@@ -29,6 +29,7 @@ mod approvals;
 mod attach;
 pub mod calls;
 mod delivery;
+pub mod history;
 pub(crate) mod pump;
 mod reconcile;
 mod swarm;

@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use chrono::Utc;
 use daimyo_archive::journal::{self, MANIFEST_KEY, Manifest};
-use daimyo_store::{sessions, task_events, tasks};
+use daimyo_store::sessions;
 use daimyo_types::contract::SessionCheckpoint;
 use daimyo_types::events::{CloudEvent, SESSION_V1, source};
 use daimyo_types::ids::SessionId;
 use daimyo_types::principal::Principal;
 use daimyo_types::session::SessionState;
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::postgres::PgConnection;
 
 use daimyo_authz::{Action, Resource};
@@ -61,6 +61,18 @@ impl Sessions {
         id: &SessionId,
         req: &ForkSession,
     ) -> Result<SessionView, Problem> {
+        self.fork_with_checkpoint(principal, id, req, None).await
+    }
+
+    /// Fork a recorded controller at its exact transcript turn. A new host
+    /// has a fresh identity and no effective grants or data attachments.
+    pub async fn fork_with_checkpoint(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &ForkSession,
+        execution_checkpoint: Option<i64>,
+    ) -> Result<SessionView, Problem> {
         let deps = &self.deps;
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         let parent = load_row(&mut tx, id).await?;
@@ -75,6 +87,12 @@ impl Sessions {
         // Reading the parent is what a fork copies; creating the session is
         // what the fork is.
         authorize_session(deps, principal, Action::SessionRead, &parent, &caller).await?;
+        if daimyo_store::execution::restoring(&mut tx, id.as_str())
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail("session is restoring"));
+        }
         let org = parent.org().map_err(row_unreadable)?;
         let project = parse::<daimyo_types::ids::ProjectName>("project", &parent.project)?;
         let agent = parse::<daimyo_types::ids::AgentName>("agent", &parent.agent)?;
@@ -129,8 +147,38 @@ impl Sessions {
         let active = sessions::active_tail(&mut tx, id)
             .await
             .map_err(unavailable)?;
-        let at_turn = req.at_turn.unwrap_or(active.unwrap_or(0) as u32);
-        if at_turn < 1 || i32::try_from(at_turn).unwrap_or(i32::MAX) > latest {
+        let saved = if let Some(checkpoint) = execution_checkpoint {
+            authorize_session(deps, principal, Action::SessionRewind, &parent, &caller).await?;
+            let instance = crate::machine_host::instance_of(&mut tx, id.as_str())
+                .await?
+                .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+            let saved = daimyo_store::execution::recorded(&mut tx, &instance.id, checkpoint)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+            let turn = saved["resources"]["turn"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    Problem::new(ProblemKind::Conflict)
+                        .with_detail("checkpoint lacks a session turn")
+                })?;
+            if req.at_turn.is_some_and(|t| t != turn) || saved["revision"] != parent.revision {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail("checkpoint turn or pinned revision does not match the fork"));
+            }
+            Some((turn, saved))
+        } else {
+            None
+        };
+        let at_turn = saved
+            .as_ref()
+            .map(|s| s.0)
+            .or(req.at_turn)
+            .unwrap_or(active.unwrap_or(0) as u32);
+        if (at_turn < 1 && (saved.is_none() || latest != 0))
+            || i32::try_from(at_turn).unwrap_or(i32::MAX) > latest
+        {
             return Err(Problem::new(ProblemKind::InvalidInput).with_detail(format!(
                 "atTurn {at_turn} is outside the parent's turns 1..={latest}"
             )));
@@ -170,6 +218,17 @@ impl Sessions {
                 .await?;
             }
             return Ok(view);
+        }
+
+        if saved.is_some()
+            && at_turn > 0
+            && !turns.iter().any(|t| {
+                t.superseded_at.is_none() && t.turn.map(i64::from) == Some(i64::from(at_turn))
+            })
+        {
+            return Err(
+                Problem::new(ProblemKind::Conflict).with_detail("checkpoint turn was superseded")
+            );
         }
 
         // The journal up to the fork point, written before the row so a fork
@@ -245,7 +304,9 @@ impl Sessions {
             Ok(journal) => journal,
             // A fork at the latest turn (or backed by a CSI VolumeSnapshot)
             // cuts nothing in S3, so an unreadable journal costs only the manifest.
-            Err(_) if !below_latest || fork_workspace_snapshot.is_some() => None,
+            Err(_) if saved.is_none() && (!below_latest || fork_workspace_snapshot.is_some()) => {
+                None
+            }
             Err(problem) => return Err(problem),
         };
         if below_latest
@@ -264,16 +325,19 @@ impl Sessions {
                 &fork_prefix,
                 at_turn,
                 below_latest && fork_workspace_snapshot.is_none(),
+                saved.is_some(),
             )
             .await?;
         }
 
-        let checkpoint = checkpoint_at(deps, &turns, at_turn).await;
+        let checkpoint = checkpoint_at(&mut tx, id, at_turn).await?;
         // A fork holds the stores its parent holds (SPEC-0004), each with the
         // parent's access and instructions. The forking principal must be
         // allowed to attach them itself: reading a session does not hand
         // over the memory it was given.
-        let held: Vec<daimyo_types::memory::MemoryAttachment> =
+        let held: Vec<daimyo_types::memory::MemoryAttachment> = if saved.is_some() {
+            Vec::new()
+        } else {
             daimyo_store::memory::attachments(&mut tx, org.as_str(), "session", id.as_str())
                 .await
                 .map_err(unavailable)?
@@ -287,7 +351,8 @@ impl Sessions {
                     store: row.store,
                     instructions: row.instructions,
                 })
-                .collect();
+                .collect()
+        };
         let parent_revision = parse::<daimyo_types::ids::RevisionId>("revision", &parent.revision)?;
         if !held.is_empty() {
             let compiled = super::load_revision(&mut tx, &org, &agent, &parent_revision).await?;
@@ -322,6 +387,39 @@ impl Sessions {
         sessions::set_runtime(&mut tx, &forked_id, &parent.runtime)
             .await
             .map_err(unavailable)?;
+        if let Some((_, saved)) = &saved {
+            let empty = daimyo_types::grant_scope::effective_grant_digest(&[]);
+            daimyo_store::grant_state::set_session_grants(&mut tx, &forked_id, Some(&[]), &empty)
+                .await
+                .map_err(unavailable)?;
+            let snapshot: daimyo_machine::eval::Snapshot =
+                serde_json::from_value(saved["snapshot"].clone()).map_err(unavailable)?;
+            let graph = saved["definition"].clone();
+            let ceiling = crate::machine_host::ceiling([operation.to_string()], std::iter::empty());
+            let inserted = daimyo_store::machines::insert(
+                &mut tx,
+                &daimyo_store::machines::NewInstance {
+                    id: ulid::Ulid::generate().to_string(),
+                    org_id: parent.org_id.clone(),
+                    project: parent.project.clone(),
+                    host_kind: "session".into(),
+                    host_id: forked_id.to_string(),
+                    def_hash: crate::machine_host::def_hash(&graph),
+                    def: graph,
+                    revision: Some(parent.revision.clone()),
+                    snapshot: saved["snapshot"].clone(),
+                    state: snapshot.state,
+                    ceiling: serde_json::to_value(ceiling).map_err(unavailable)?,
+                    principal: serde_json::to_value(principal).map_err(unavailable)?,
+                },
+            )
+            .await
+            .map_err(unavailable)?;
+            if !inserted {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail("fork already has a controller"));
+            }
+        }
         if let Some(parent_session) = &parent_session {
             sessions::set_parent_session(&mut tx, &forked_id, parent_session)
                 .await
@@ -357,7 +455,7 @@ impl Sessions {
                 .await
                 .map_err(unavailable)?;
         }
-        if let (Some(key), seq) = (&parent.workspace_ref, parent.snapshot_seq) {
+        if !below_latest && let (Some(key), seq) = (&parent.workspace_ref, parent.snapshot_seq) {
             sessions::set_workspace(&mut tx, &forked_id, key, seq, parent.workspace_bytes)
                 .await
                 .map_err(unavailable)?;
@@ -392,7 +490,7 @@ impl Sessions {
                 decision: audit::Decision::Allow,
                 policy_ids: decision.policy_ids,
                 request_id: None,
-                detail: json!({"forkedFrom": id.to_string(), "atTurn": at_turn}),
+                detail: json!({"forkedFrom": id.to_string(), "atTurn": at_turn,"executionCheckpoint":execution_checkpoint}),
             },
         )
         .await
@@ -462,15 +560,24 @@ async fn write_fork_manifest(
     fork_prefix: &str,
     at_turn: u32,
     below_latest: bool,
+    exact: bool,
 ) -> Result<(), Problem> {
     let Some(archive) = deps.archive.as_ref() else {
         return Ok(());
     };
-    let body = serde_json::to_vec(&parent.forked(at_turn)).expect("a manifest serializes");
+    let cut = if exact && below_latest {
+        parent.checkpoint_cut(at_turn).ok_or_else(|| {
+            Problem::new(ProblemKind::Conflict)
+                .with_detail("checkpoint workspace is outside the retained journal")
+        })?
+    } else {
+        parent.forked(at_turn)
+    };
+    let body = serde_json::to_vec(&cut).map_err(unavailable)?;
     let key = format!("{fork_prefix}{MANIFEST_KEY}");
     match journal::write_object(archive.stores(), bucket, &key, body.into()).await {
         Ok(()) => Ok(()),
-        Err(error) if below_latest => Err(unavailable(error)),
+        Err(error) if below_latest || exact => Err(unavailable(error)),
         Err(error) => {
             tracing::warn!(%error, fork = %fork_prefix, "writing the fork's journal manifest failed");
             Ok(())
@@ -487,35 +594,24 @@ async fn parent_bucket(deps: &Arc<EngineDeps>, parent: &sessions::SessionRow) ->
 }
 
 /// The last `checkpoint` event of the parent's turns up to `at_turn`.
-async fn checkpoint_at(
-    deps: &Arc<EngineDeps>,
-    turns: &[tasks::TaskRow],
+pub(super) async fn checkpoint_at(
+    conn: &mut PgConnection,
+    id: &SessionId,
     at_turn: u32,
-) -> Option<SessionCheckpoint> {
-    let mut checkpoint = None;
-    for turn in turns
-        .iter()
-        .filter(|turn| turn.turn.unwrap_or(0) <= at_turn as i32 && turn.superseded_at.is_none())
-    {
-        let Ok(task) = turn.task_id() else { continue };
-        let Ok(mut tx) = deps.store.engine_tx().await else {
-            break;
-        };
-        let events = match task_events::list_after(&mut tx, &task, None, 100_000).await {
-            Ok(events) => events,
-            Err(_) => continue,
-        };
-        let _ = tx.commit().await;
-        for event in events {
-            if event.event.r#type != daimyo_types::events::TASK_EVENT_V1 {
-                continue;
-            }
-            if event.event.data.get("type").and_then(Value::as_str) == Some("checkpoint") {
-                checkpoint = serde_json::from_value(event.event.data.clone()).ok();
-            }
-        }
-    }
-    checkpoint
+) -> Result<Option<SessionCheckpoint>, Problem> {
+    let saved: Option<sqlx::types::Json<SessionCheckpoint>> = sqlx::query_scalar(
+        "SELECT e.event->'data' FROM tasks t JOIN task_events e ON e.task_id=t.id
+         WHERE t.session_id=$1 AND t.turn <= $2 AND t.superseded_at IS NULL
+           AND e.event->>'type'=$3 AND e.event#>>'{data,type}'='checkpoint'
+         ORDER BY t.turn DESC, e.sequence DESC LIMIT 1",
+    )
+    .bind(id.as_str())
+    .bind(i64::from(at_turn))
+    .bind(daimyo_types::events::TASK_EVENT_V1)
+    .fetch_optional(conn)
+    .await
+    .map_err(unavailable)?;
+    Ok(saved.map(|v| v.0))
 }
 
 /// The fork's first log event: `cold`, naming what it continues.

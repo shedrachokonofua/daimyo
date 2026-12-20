@@ -207,6 +207,10 @@ describe("resume scope", () => {
 });
 
 describe("durable harness tasks", () => {
+  let sidecar: Awaited<ReturnType<typeof journalSidecar>>;
+  beforeEach(async () => { sidecar = await journalSidecar(); });
+  afterEach(() => sidecar.close());
+
   /** The fake CLI reads its stream from a file; write it per test (dir is beforeEach-scoped). */
   function writeTranscript(): string {
     const transcript = join(dir, "transcript.jsonl");
@@ -330,6 +334,44 @@ async function journalSidecar(
 }
 
 describe("journal posts", () => {
+  test("a model boundary fails if a preceding response block was lost", async () => {
+    process.env["DAIMYO_JOURNAL"] = "1";
+    let posts = 0;
+    const sidecar = await journalSidecar((path) => ({
+      status: path === "/journal/events" && ++posts === 1 ? 503 : 204,
+    }));
+    try {
+      const agent = new Agent("response", { description: "model boundary" });
+      agent.operation("ask", { inputSchema: ASK_INPUT, description: "asks" })(async (ctx) => {
+        await ctx.emit({ type: "text", msg: "m1", block: 1, text: "answer" });
+        await ctx.commitModelResponse("m1");
+        return { text: "ok" };
+      });
+      expect(finalState(await stream(agent, TASK, { prompt: "hi" }))).toBe("failed");
+      expect(posts).toBe(1);
+    } finally {
+      sidecar.close();
+    }
+  });
+
+  test("a rejected tool intent stops an awaiting handler before dispatch", async () => {
+    process.env["DAIMYO_JOURNAL"] = "1";
+    const sidecar = await journalSidecar(() => ({ status: 503 }));
+    try {
+      let dispatched = false;
+      const agent = new Agent("intent", { description: "journal boundary" });
+      agent.operation("ask", { inputSchema: ASK_INPUT, description: "asks" })(async (ctx) => {
+        await ctx.emit({ type: "tool_call", id: "operation", name: "write", args: {} });
+        dispatched = true;
+        return { text: "ok" };
+      });
+      expect(finalState(await stream(agent, TASK, { prompt: "hi" }))).toBe("failed");
+      expect(dispatched).toBe(false);
+    } finally {
+      sidecar.close();
+    }
+  });
+
   test("live deltas reach subscribers but never history, replay, or the journal", async () => {
     process.env["DAIMYO_JOURNAL"] = "1";
     const sidecar = await journalSidecar();

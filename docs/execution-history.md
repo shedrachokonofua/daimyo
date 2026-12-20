@@ -1,0 +1,51 @@
+# Execution history
+
+Daimyo keeps the kernel journal, delivery outbox and turn journal separate. The kernel records decisions. The outbox identifies work by instance, journal sequence and ordinal. Migration 0134 records the lifecycle of dispatched work in the same transactions that schedule, claim and settle it. Inline machine StateStore writes record success or refusal with the decision, including refusals that roll back their own savepoint. No request headers, arguments or tool results go into the lifecycle log.
+
+The reconciler commits each non-call effect before claiming the next. A member projection updates the swarm sequence and holds the swarm row until commit. A later operation must never wait for that lock through a second connection. Board creation, settlement and acceptance share the claim transaction with their receipt. A savepoint lets a failed write roll back while the attempt is recorded. The scan advances past failures until the next tick. HTTP and MCP calls continue to use expiring claims.
+
+## Operating a controller
+
+Use `POST /v1/sessions/{id}/machine/execution` with session rewind authority or `POST /v1/swarms/{id}/machine/execution` with swarm management authority. The host supplies the identity. The JSON body selects the action.
+
+| Request | Result |
+| --- | --- |
+| `{"action":"history","after":0}` | Up to 100 lifecycle records in sequence order, recent checkpoints and unresolved operations with their keys and attempt counts. Use the last event sequence for the next page. |
+| `{"action":"checkpoint"}` | Save the controller, pinned graph, revision, turn, mount versions, owned store positions, epoch and journal, inbox and effect watermarks. |
+| `{"action":"simulate","checkpoint":12,"kind":"signal","name":"ready","input":{}}` | Run the pure kernel on the saved graph and snapshot with a probe. No dispatch. Uses the current ceiling and clock. Live host projections are absent. |
+| `{"action":"replay","checkpoint":12}` | Read up to 100 recorded decisions after the checkpoint. Pass `after` to continue. No effects are reissued. |
+| `{"action":"restore","checkpoint":12}` | Preview restoration to the recorded state on the currently pinned graph. |
+| `{"action":"upgrade","machine":{"initial":"idle","states":{"idle":{"on":[]}}}}` | Preview replacement of a swarm graph by its attaching principal. Roles and grant source stay fixed. |
+| `{"action":"reconcile","effect":42,"ok":true,"result":{"receipt":"abc"},"evidence":"Verified receipt abc at destination"}` | Record a verified result and deliver a single ordinary `callEnded` in the same transaction. A second resolution conflicts. |
+
+Inspect the preview and the history range it names. For a same-turn restore or a swarm upgrade, resubmit the identical request with the returned `token` to accept the plan, including external effects that remain in place. A changed cut invalidates the token. The operation checkpoints the previous state and appends a decision. Visits and epochs advance, and journal positions and transition consumption never move backwards.
+
+A checkpoint requires an active machine with no unsettled dispatch, turn, pending inbox item, live mount writer, lease, timer or open approval. The restore transaction rechecks these conditions under lock. It can restore versions on unchanged writable mounts and session-owned StateStore documents through normal Cedar and version checks. Keys added since the cut are deleted through the regular write path. Changed TTL records, missing historical keys, incompatible schemas, changed DocStores and same-turn changes to the underlying workspace snapshot fail closed. Shared data, budgets, grants, lease ownership, receipts and historical journal rows are preserved. A database crash rolls the transaction back or leaves it fully committed.
+
+If the preview returns `plan.rewindToTurn`, submit the cut through `POST /v1/sessions/{id}:rewind` with an idempotency key and a body such as `{"toTurn":3,"restore":"both","executionCheckpoint":12,"token":"<preview token>"}`. A session with a controller requires this preview for rewind. The target must still be on the active branch. Checkpoint operations refuse a compacted journal whose oldest available base is newer than the requested turn. The next turn keeps its monotonic number.
+
+Migration 0135 records any S3 manifest replacement or PVC retirement with the rewind receipt, transcript and controller changes. While this record exists, machine decisions and new checkpoints wait, and pod launch and workspace access require successful publication. A supervisor sweep or an idempotent retry finishes the same operation after interruption. Publication can repeat if the worker dies before committing its claim. Storage must support overwriting the same object and deleting an already absent PVC. The workspace and database do not share a distributed transaction.
+
+For a session, `:upgrade` uses the graph sealed into the stable agent revision. The same validation and commit path protects compatible upgrades. The active state must remain a waiting state and existing data must satisfy the target schema. Old compiled revisions without a pinned graph cannot be machine upgrade targets.
+
+Use `POST /v1/sessions/{id}:fork` with the usual idempotency key and `{"executionCheckpoint":12}` to branch a controller on its recorded turn and matching parent revision. The child gets a fresh instance, the requesting principal and empty effective grants. It receives no store attachments, leases, timers, outstanding operations or live mount writers. Ordinary transcript forks retain their existing behavior.
+
+## Losing a worker
+
+An HTTP GET, HEAD or OPTIONS call is replayable. For other HTTP methods and MCP calls, set `idempotent: true` on the machine call only when the destination actually guarantees deduplication. A retry count or an Idempotency-Key header cannot establish that property. A failed or expired ambiguous claim pauses until reconciliation. Verify the operation at its destination before submitting the result. A late claimant cannot overwrite a newer attempt. MCP tool-list hints are advisory on interrupted harness calls.
+
+For journaled TypeScript tasks, await `ctx.emit` for tool intent before dispatch and for its result before continuing. The SDK orders posts and fails the next durability boundary if a prior block was lost. Strands calls `ctx.commitModelResponse` after a successful model response. This flushes the preceding blocks with a journal-only marker and leaves the application checkpoint alone. Streaming text deltas stay live-only. A marker records a boundary but cannot reconstruct provider-specific execution state on its own.
+
+New sidecars stream zstd-compressed JSONL into immutable, digest-qualified objects. The manifest tracks unresolved intents by turn, sequence and segment key. Recovery reads only the referenced segments, including intents older than the recent segment window. The read cost scales with outstanding calls. Legacy manifests use the ordered scan. Workspace bases and increments also include a digest so writes after a rewind leave every fork’s archived bytes intact.
+
+## Rolling upgrade
+
+1. Apply migrations 0134 and 0135 with the server upgrade. Migration 0134 marks previously attempted, released mutations uncertain. Active leases can finish. An infinite backoff excludes those calls from older workers while the new expiry sweep handles lost leases. Check history for uncertain calls after the rollout.
+2. Wait for all server readers and workers to upgrade before restoring sessions or writing compressed journals. Update the Agent CRD before setting `idempotent`.
+3. Roll out the sidecar, Molecule and harness images. Once a compressed segment has been written, keep a server capable of reading it even if you roll back writers. Leave the migrations in place.
+
+## Verification and remaining work
+
+The Postgres tests in `machines_test.rs` exercise lease loss, duplicate delivery, late completions, rollback and reconciliation. Engine `sessions.rs` and `swarms.rs` exercise private versus shared state, receipt retention, new fork authority, stale previews and migration. `durable.rs` covers replacement and interrupted turns with an S3-compatible store. The nightly `verify:recovery` job repeats the recovery tests with one and two test threads. The existing `verify:pg19` job also exercises the machine store when `PG19_IMAGE` is configured.
+
+P1c remains partial. Full turn-level model continuation across harnesses, a ledger covering every primitive and unmediated network access, historical store forks, arbitrary schema migrations, automatic cancellation and complete epoch propagation to callbacks remain open. Recovery currently requires a quiet controller for restoration. The journal index bounds lookups by outstanding calls, while large payloads still live inside segments. The local tests do not qualify rolling cluster upgrades, placement across isolation classes or a full concurrent build under worker loss.

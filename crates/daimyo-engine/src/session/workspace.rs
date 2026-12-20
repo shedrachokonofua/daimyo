@@ -473,6 +473,7 @@ impl Sessions {
         // (owner-only baseline, §11a.5); the row is then loaded for its
         // state, pod handle and journal coordinates.
         self.get(principal, id).await?;
+        super::rewind::finish_restore(&self.deps, id.as_str()).await?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         daimyo_store::sessions::get(&mut tx, id)
             .await

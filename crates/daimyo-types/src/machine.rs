@@ -640,6 +640,10 @@ pub struct CallAction {
     /// Per-attempt timeout (default 30s, at most 5m).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Duration>,
+    /// The target guarantees deduplication of repeated mutations. A retry
+    /// count or an Idempotency-Key header alone is not such a guarantee.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idempotent: bool,
     /// Attempts after the first on failure (default 2, at most 5), with
     /// backoff; every attempt carries the same `Idempotency-Key`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

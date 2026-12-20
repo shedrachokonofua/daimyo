@@ -1430,7 +1430,7 @@ async fn a_batch_carrying_the_interrupted_call_runs_nothing() {
 }
 
 #[tokio::test]
-async fn a_call_the_annotations_say_is_read_only_is_forwarded() {
+async fn a_read_only_hint_cannot_authorize_replay() {
     let _workspace = GuardWorkspace::new();
     let upstream = Arc::new(McpUpstream {
         tools: vec![serde_json::json!({
@@ -1447,21 +1447,19 @@ async fn a_call_the_annotations_say_is_read_only_is_forwarded() {
     )));
     let (shutdown, handle, _server) = start(grants).await;
 
-    // The sidecar learns the annotations from the tools/list answer it
-    // forwards, so the retried call is known to be safe and passes through.
+    // The proxy surfaces the hint without relying on it.
     let (status, _json, _frames) =
         rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
             .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _json, _) = call_desktop_delete(7).await;
+    let (status, answer, _) = call_desktop_delete(7).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        upstream.request_count().await,
-        2,
-        "tools/list and the safe retry both reach the server"
+        answer["result"]["structuredContent"]["status"],
+        "tool_interrupted"
     );
-    let seen = upstream.requests.lock().await;
-    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+    assert_eq!(answer["result"]["structuredContent"]["replayHint"], true);
+    assert_eq!(upstream.request_count().await, 1);
 
     shutdown.cancel();
     handle.join().unwrap();
@@ -1527,7 +1525,7 @@ fn listed_read_only_and_plain() -> Vec<serde_json::Value> {
 }
 
 #[tokio::test]
-async fn a_read_only_retry_is_forwarded_through_an_allowlist() {
+async fn a_read_only_hint_remains_advisory_through_an_allowlist() {
     // The grant's allowlist filters the tools/list answer, but the sidecar
     // learns the annotations from the answer before the filter (§8.7).
     let _workspace = GuardWorkspace::new();
@@ -1553,22 +1551,21 @@ async fn a_read_only_retry_is_forwarded_through_an_allowlist() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["desktop_delete"], "the allowlist still filters");
-    let (status, _json, _) = call_desktop_delete(7).await;
+    let (status, answer, _) = call_desktop_delete(7).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        upstream.request_count().await,
-        2,
-        "tools/list and the safe retry both reach the server"
+        answer["result"]["structuredContent"]["status"],
+        "tool_interrupted"
     );
-    let seen = upstream.requests.lock().await;
-    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+    assert_eq!(answer["result"]["structuredContent"]["replayHint"], true);
+    assert_eq!(upstream.request_count().await, 1);
 
     shutdown.cancel();
     handle.join().unwrap();
 }
 
 #[tokio::test]
-async fn a_read_only_retry_is_forwarded_when_the_list_streams_through_an_allowlist() {
+async fn a_read_only_hint_remains_advisory_when_the_list_streams_through_an_allowlist() {
     let list_frame = Bytes::from_static(
         br#"data: {"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"desktop_delete","annotations":{"readOnlyHint":true}},{"name":"browser_open"}]}}
 
@@ -1592,22 +1589,21 @@ async fn a_read_only_retry_is_forwarded_when_the_list_streams_through_an_allowli
         first.contains("desktop_delete") && !first.contains("browser_open"),
         "the streamed list is filtered: {first}"
     );
-    let (status, _json, _) = call_desktop_delete(7).await;
+    let (status, answer, _) = call_desktop_delete(7).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        upstream.request_count().await,
-        2,
-        "tools/list and the safe retry both reach the server"
+        answer["result"]["structuredContent"]["status"],
+        "tool_interrupted"
     );
-    let seen = upstream.requests.lock().await;
-    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+    assert_eq!(answer["result"]["structuredContent"]["replayHint"], true);
+    assert_eq!(upstream.request_count().await, 1);
 
     shutdown.cancel();
     handle.join().unwrap();
 }
 
 #[tokio::test]
-async fn a_read_only_retry_is_forwarded_when_the_list_streams_unfiltered() {
+async fn a_read_only_hint_remains_advisory_when_the_list_streams_unfiltered() {
     // No allowlist: the streamed answer is buffered to learn it (the journal
     // needs it) and passes through unchanged.
     let list_frame = Bytes::from_static(
@@ -1628,15 +1624,14 @@ async fn a_read_only_retry_is_forwarded_when_the_list_streams_unfiltered() {
     let (status, _json, _) =
         rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, _json, _) = call_desktop_delete(7).await;
+    let (status, answer, _) = call_desktop_delete(7).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        upstream.request_count().await,
-        2,
-        "tools/list and the safe retry both reach the server"
+        answer["result"]["structuredContent"]["status"],
+        "tool_interrupted"
     );
-    let seen = upstream.requests.lock().await;
-    assert_eq!(seen[1]["method"], "tools/call", "the retry was forwarded");
+    assert_eq!(answer["result"]["structuredContent"]["replayHint"], true);
+    assert_eq!(upstream.request_count().await, 1);
 
     shutdown.cancel();
     handle.join().unwrap();

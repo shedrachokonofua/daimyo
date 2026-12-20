@@ -362,6 +362,7 @@ async fn seed(
     mounts: Vec<MemoryMount>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.example/marrow@sha256:4f".to_owned(),
         harness: Some(daimyo_types::crd::HarnessKind::Omp),
@@ -478,6 +479,7 @@ async fn seed(
 /// Seeds the grader agent an outcome names (§6.4).
 async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.example/grader@sha256:4f".to_owned(),
         harness: None,
@@ -14199,4 +14201,223 @@ async fn machine_context_policies_reach_the_agent_as_a_cut_transcript() {
         .await
         .unwrap();
     assert_eq!(floor, Some(3));
+}
+
+#[tokio::test]
+async fn execution_restore_versions_owned_state_without_rewriting_shared_data() {
+    use daimyo_engine::machine_host::history::Request;
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 5).await;
+    with_machine(&h, parked_machine()).await;
+    let api = h.sessions();
+    let owner = h.principal();
+    let id = api.create(&owner, &h.create(None)).await.unwrap().id;
+    let stores = daimyo_engine::stores::DataStores::new(h.deps.clone());
+    for (name, scope, scope_id) in [
+        ("private", "session", id.as_str()),
+        ("shared", "project", PROJECT),
+    ] {
+        let req=serde_json::from_value(json!({"org":ORG,"project":PROJECT,"name":name,"kind":"state","scope":scope,"scopeId":scope_id})).unwrap();
+        stores.create(&owner, &req).await.unwrap();
+    }
+    let write = |v| {
+        serde_json::from_value(
+            json!({"expectedVersion":v,"data":{"n":v},"requestId":format!("op-{v}")}),
+        )
+        .unwrap()
+    };
+    for name in ["private", "shared"] {
+        stores
+            .write(&owner, name, "items", "x", &write(0))
+            .await
+            .unwrap();
+    }
+    let saved = api
+        .execution(&owner, &id, Request::Checkpoint)
+        .await
+        .unwrap();
+    for name in ["private", "shared"] {
+        stores
+            .write(&owner, name, "items", "x", &write(1))
+            .await
+            .unwrap();
+    }
+    let restore = |token| Request::Restore {
+        checkpoint: saved["checkpoint"].as_i64().unwrap(),
+        token,
+    };
+    let preview = api.execution(&owner, &id, restore(None)).await.unwrap();
+    assert_eq!(preview["plan"]["records"], 1);
+    let token = preview["token"].as_str().unwrap().to_string();
+    assert_eq!(
+        stores.read(&owner, "private", "items", "x").await.unwrap()["version"],
+        2
+    );
+    api.execution(&owner, &id, restore(Some(token)))
+        .await
+        .unwrap();
+    let private = stores.read(&owner, "private", "items", "x").await.unwrap();
+    assert_eq!(private["data"]["n"], 0);
+    assert_eq!(private["version"], 3);
+    assert_eq!(
+        stores.read(&owner, "shared", "items", "x").await.unwrap()["data"]["n"],
+        1
+    );
+    assert!(
+        stores
+            .write(&owner, "private", "items", "x", &write(1))
+            .await
+            .unwrap()
+            .duplicate
+    );
+
+    let fork = api
+        .fork_with_checkpoint(
+            &owner,
+            &id,
+            &daimyo_engine::session::fork::ForkSession {
+                at_turn: None,
+                message: None,
+                idempotency_key: "fork-checkpoint".into(),
+            },
+            saved["checkpoint"].as_i64(),
+        )
+        .await
+        .unwrap();
+    let child = api.machine(&owner, &fork.id).await.unwrap();
+    assert_eq!(child.state, "listening");
+    assert_ne!(
+        child.instance_id,
+        api.machine(&owner, &id).await.unwrap().instance_id
+    );
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let grants = daimyo_store::grant_state::get_session(&mut conn, &fork.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(grants.effective_grants, Some(vec![]));
+}
+
+#[tokio::test]
+async fn execution_restore_recovers_a_lost_workspace_publisher() {
+    use daimyo_store::execution::{self, WorkspaceRestore};
+    let (h, _, deps, _, id) = rewind_setup().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let key = format!("test/restore/{id}/manifest.json");
+    let body = json!({"session":id,"target":1});
+    let work = WorkspaceRestore::Manifest {
+        bucket: "daimyo-dev".into(),
+        key: key.clone(),
+        body: body.clone(),
+    };
+    execution::stage(&mut conn, id.as_str(), &work)
+        .await
+        .unwrap();
+    let mut claim = conn.begin().await.unwrap();
+    assert!(
+        execution::take_restore(&mut claim, id.as_str())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(claim);
+    assert!(execution::restoring(&mut conn, id.as_str()).await.unwrap());
+    let (task, shutdown) = start(deps.clone());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while execution::restoring(&mut conn, id.as_str()).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("supervisor recovered the publication");
+    shutdown.cancel();
+    task.await.unwrap();
+    let bytes = daimyo_archive::journal::read_object(
+        deps.archive.as_ref().unwrap().stores(),
+        "daimyo-dev",
+        &key,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), body);
+}
+
+#[tokio::test]
+async fn execution_restore_rewinds_controller_and_transcript_together() {
+    use daimyo_engine::{
+        machine_host::history::Request,
+        session::{Restore, RewindSession},
+    };
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 5).await;
+    with_machine(&h, parked_machine()).await;
+    let api = h.sessions();
+    let owner = h.principal();
+    let id = api.create(&owner, &h.create(None)).await.unwrap().id;
+    let saved = api
+        .execution(&owner, &id, Request::Checkpoint)
+        .await
+        .unwrap();
+    let checkpoint = saved["checkpoint"].as_i64().unwrap();
+    send(&api, &h, &id, 1).await;
+    let (tasks, shutdown) = start_with_machines(h.deps.clone());
+    until_machine(&h, &id, "parked", |v| v.state == "parked").await;
+    shutdown.cancel();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    daimyo_store::sessions::set_checkpoint(&mut conn, &id, &json!({"label":"future","state":1}))
+        .await
+        .unwrap();
+    let preview = api
+        .execution(
+            &owner,
+            &id,
+            Request::Restore {
+                checkpoint,
+                token: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview["plan"]["rewindToTurn"], 0);
+    let token = preview["token"].as_str().unwrap().to_owned();
+    assert!(
+        api.execution(
+            &owner,
+            &id,
+            Request::Restore {
+                checkpoint,
+                token: Some(token.clone())
+            }
+        )
+        .await
+        .is_err()
+    );
+    let req = RewindSession {
+        to_turn: 0,
+        restore: Restore::Both,
+        message: None,
+        idempotency_key: "rewind-controller".into(),
+    };
+    assert!(
+        api.rewind_with_checkpoint(&owner, &id, &req, Some((checkpoint, "stale".into())))
+            .await
+            .is_err()
+    );
+    assert_eq!(api.machine(&owner, &id).await.unwrap().state, "parked");
+    for _ in 0..2 {
+        api.rewind_with_checkpoint(&owner, &id, &req, Some((checkpoint, token.clone())))
+            .await
+            .unwrap();
+    }
+    let machine = api.machine(&owner, &id).await.unwrap();
+    assert_eq!(machine.state, "listening");
+    assert_eq!(machine.data, json!({"turns":0}));
+    let row = daimyo_store::sessions::get(&mut conn, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.checkpoint.is_none());
+    assert!(h.turns(&id).await[0].superseded_at.is_some());
 }

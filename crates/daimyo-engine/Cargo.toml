@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+zstd.workspace = true
 daimyo-kernel.workspace = true
 daimyo-types.workspace = true
 daimyo-machine.workspace = true
@@ -58,7 +59,6 @@ base64.workspace = true
 [dev-dependencies]
 daimyo-workflow.workspace = true
 tar.workspace = true
-zstd.workspace = true
 parking_lot.workspace = true
 proptest.workspace = true
 insta.workspace = true

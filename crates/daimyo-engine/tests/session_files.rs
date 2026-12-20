@@ -341,6 +341,7 @@ impl Harness {
 
 async fn seed(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.example/marrow@sha256:4f".to_owned(),
         harness: None,
@@ -523,6 +524,7 @@ async fn seed_journal(session: &SessionId) {
     let manifest = daimyo_archive::journal::Manifest {
         version: daimyo_archive::journal::MANIFEST_VERSION,
         last_sequence: 2,
+        open_calls: None,
         segments: Vec::new(),
         chains: vec![daimyo_archive::journal::Chain {
             generation: 1,

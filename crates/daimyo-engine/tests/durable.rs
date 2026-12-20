@@ -871,6 +871,7 @@ async fn seed_agent(
         json!({"prompt": "be useful"})
     };
     let compiled = CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
         harness,
@@ -1000,16 +1001,32 @@ async fn plant_journal_holding(row: &TaskRow, segments: &[Vec<Value>], held: &[u
         daimyo_archive::journal::task_prefix(&row.project, &row.agent, &row.id, row.created_at);
     let stores = daimyo_archive::ObjectStores::new(&daimyo_archive::StorageConfig::from_env());
     let mut planted = Vec::new();
+    let mut indexed = Manifest::default();
     for (index, lines) in segments.iter().enumerate() {
         let first = lines[0]["sequence"].as_u64().expect("a sequence");
         let last = lines[lines.len() - 1]["sequence"]
             .as_u64()
             .expect("a sequence");
-        if !held.contains(&index) {
+        let mut key = segment_key(&prefix, first);
+        if held.is_empty() {
+            key.push_str(".zst");
+            let body = lines
+                .iter()
+                .map(|line| format!("{line}\n"))
+                .collect::<String>();
+            let packed = zstd::encode_all(body.as_bytes(), 3).unwrap();
+            daimyo_archive::journal::write_object(&stores, BUCKET, &key, packed.into())
+                .await
+                .unwrap();
+            indexed.index_calls(
+                &key,
+                &serde_json::from_value::<Vec<_>>(json!(lines)).unwrap(),
+            );
+        } else if !held.contains(&index) {
             store_segment(&prefix, lines).await;
         }
         planted.push(daimyo_archive::journal::Segment {
-            key: segment_key(&prefix, first),
+            key,
             first_sequence: first,
             last_sequence: last,
             turn: None,
@@ -1018,6 +1035,7 @@ async fn plant_journal_holding(row: &TaskRow, segments: &[Vec<Value>], held: &[u
     let manifest = Manifest {
         version: 1,
         last_sequence: planted.last().map_or(0, |segment| segment.last_sequence),
+        open_calls: indexed.open_calls,
         segments: planted,
         chains: vec![daimyo_archive::journal::Chain {
             generation: 1,
@@ -1671,6 +1689,7 @@ async fn plant_session_journal(id: &SessionId, current_turn: u32) -> String {
     let manifest = Manifest {
         version: 1,
         last_sequence: 5,
+        open_calls: None,
         segments: planted,
         chains: vec![daimyo_archive::journal::Chain {
             generation: 1,
@@ -2370,6 +2389,7 @@ async fn closing_a_session_during_resume_launch_does_not_redeliver_the_canceled_
 
 async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &ProjectName) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.example/grader@sha256:4f".to_owned(),
         harness: None,
@@ -2670,6 +2690,7 @@ async fn plant_unreadable_session_journal(id: &SessionId) {
     let manifest = Manifest {
         version: 1,
         last_sequence: 1,
+        open_calls: None,
         segments: vec![daimyo_archive::journal::Segment {
             key: segment_key(&prefix, 1),
             first_sequence: 1,

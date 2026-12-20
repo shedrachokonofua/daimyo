@@ -556,6 +556,7 @@ mod tests {
         let manifest = Manifest {
             version: crate::journal::MANIFEST_VERSION,
             last_sequence: 2,
+            open_calls: None,
             segments: Vec::new(),
             chains: vec![Chain {
                 generation: 1,

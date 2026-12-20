@@ -266,6 +266,9 @@ pub enum Effect {
         /// Per-attempt timeout, seconds.
         #[serde(rename = "timeoutSecs")]
         timeout_secs: u64,
+        /// Explicit contract of the target.
+        #[serde(default)]
+        idempotent: bool,
         /// Attempts in all.
         attempts: u32,
         /// The state's capabilities, which narrow the host's grants.
@@ -529,7 +532,9 @@ pub fn assign_path(data: &mut Value, path: &str, value: Value) -> Result<(), Str
                 return Err(format!("`{path}` crosses a non-object value"));
             }
         }
-        let map = cursor.as_object_mut().expect("object");
+        let Some(map) = cursor.as_object_mut() else {
+            return Err(format!("`{path}` crosses a non-object value"));
+        };
         if i + 1 == parts.len() {
             map.insert((*part).to_owned(), value);
             return Ok(());
@@ -1619,6 +1624,7 @@ fn call(
             .timeout
             .map_or(CALL_TIMEOUT_SECS, |t| t.as_secs())
             .clamp(1, MAX_CALL_TIMEOUT_SECS),
+        idempotent: a.idempotent,
         attempts: 1 + a.retries.unwrap_or(CALL_RETRIES).min(MAX_CALL_RETRIES),
         capabilities,
     })

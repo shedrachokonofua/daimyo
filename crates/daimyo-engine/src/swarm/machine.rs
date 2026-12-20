@@ -1564,6 +1564,36 @@ pub fn host_context() -> HostContext {
     }
 }
 
+impl Swarms {
+    /// Execution history on the existing host, under its management permission.
+    pub async fn execution(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        request: crate::machine_host::history::Request,
+    ) -> Result<Value, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = lock_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        // Completed machines still have readable history. Mutations check
+        // active status under the instance lock in the shared execution path.
+        let instance = machine_host::instance_of_host(&mut tx, HOST, &swarm.id)
+            .await?
+            .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
+        let result = crate::machine_host::history::execute(
+            &self.deps,
+            &mut tx,
+            &instance.id,
+            principal,
+            request,
+        )
+        .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

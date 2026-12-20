@@ -155,6 +155,7 @@ impl VersionRecord {
         Manifest {
             version: MANIFEST_VERSION,
             last_sequence: 0,
+            open_calls: None,
             segments: Vec::new(),
             chains: vec![self.chain.clone()],
             updated: daimyo_archive::journal::now_rfc3339(),

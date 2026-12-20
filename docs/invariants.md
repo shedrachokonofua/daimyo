@@ -202,9 +202,9 @@ Session workspace mount tables (roadmap #42, D15): `crates/daimyo-vfs` over the 
 | INV-VFS-5 | `vfs.rs` `tables_hold_each_path_once`, `valid_paths_are_absolute_and_clean` | — | `vfs_test.rs` (admission refusals) | — | — | `test` |
 | INV-VFS-6 | `daimyo-vfs/tests/journal.rs` `every_path_to_a_version_reaches_the_same_files` (proptest over generated edits: sync, fresh materialization and chain replay agree with the source) | — | — | — | — | `test` |
 
-## Restoration & Timeline Safety (`INV-REWIND-*`, planned P1c `#40–#41`)
+## Restoration & Timeline Safety (`INV-REWIND-*`)
 
-Permanent invariants specified ahead of P1c implementation (Execution History, Effect Ledger, Checkpoints, Epochs, and Unified Restoration). All 12 are safety (`S`) properties to be enforced in `daimyo-kernel`, Stateright models, and PG integration tests as `#40–#41` land.
+These 12 safety properties are the P1c targets. The [coverage notes](execution-history.md) distinguish tested paths from outstanding work.
 
 | ID | Kind | Statement | Target layer |
 |---|---|---|---|
@@ -219,7 +219,7 @@ Permanent invariants specified ahead of P1c implementation (Execution History, E
 | INV-REWIND-9 | S | Prior-epoch completions, timers, or callbacks cannot mutate a restored timeline. | `daimyo-kernel` + `daimyo-models` |
 | INV-REWIND-10 | S | Restoration never silently repeats an `uncertain` external operation without explicit reconciliation or policy. | `daimyo-engine` restoration preflight + effect ledger |
 | INV-REWIND-11 | S | A checkpoint represents a consistent execution boundary across all participating resources (machine snapshot, workspace mount manifest, session stores, watermarks). | `daimyo-engine` + `daimyo-vfs` |
-| INV-REWIND-12 | S | Interrupted restoration cannot expose a partially restored session as runnable (restoration transitions through a recoverable `restoring` lifecycle). | `daimyo-kernel` + `daimyo-models` + `daimyo-engine` |
+| INV-REWIND-12 | S | Interrupted restoration cannot expose a partially restored session as runnable (restoration transitions through a recoverable `restoring` lifecycle). | `session_restoring`, `session/rewind.rs`, `session/supervise.rs` |
 
 ## Defects found by verification
 

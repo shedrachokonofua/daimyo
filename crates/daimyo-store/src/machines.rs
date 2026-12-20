@@ -729,7 +729,7 @@ pub async fn repin(
 ) -> Result<()> {
     sqlx::query(
         "UPDATE machine_instances SET def = $2, def_hash = $3, revision = $4, snapshot = $5, \
-         state = $6, version = version + 1, needs_pump = true, updated_at = now() WHERE id = $1",
+         state = $6, epoch = epoch + 1, version = version + 1, needs_pump = true, updated_at = now() WHERE id = $1",
     )
     .bind(id)
     .bind(def)
@@ -823,6 +823,8 @@ pub struct EffectRow {
     pub effect: Value,
     /// Attempts so far.
     pub attempts: i32,
+    /// An ambiguous outcome must be reconciled before another dispatch.
+    pub reconcile: bool,
 }
 
 /// Claims pending effects (bounded), oldest first.
@@ -847,7 +849,7 @@ async fn claim_effects_after(
     limit: i64,
 ) -> Result<Vec<EffectRow>> {
     let rows = sqlx::query(
-        "SELECT id, instance_id, journal_seq, ordinal, effect, attempts FROM machine_effects \
+        "SELECT id, instance_id, journal_seq, ordinal, effect, attempts, retry_policy FROM machine_effects \
          WHERE id > $3 AND status = 'pending' AND ($1::text IS NULL OR instance_id = $1) \
            AND effect->>'effect' IS DISTINCT FROM 'call' \
          ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
@@ -866,6 +868,7 @@ async fn claim_effects_after(
                 ordinal: row.try_get("ordinal")?,
                 effect: row.try_get("effect")?,
                 attempts: row.try_get("attempts")?,
+                reconcile: row.try_get::<String, _>("retry_policy")? == "reconcile",
             })
         })
         .collect()
@@ -874,21 +877,28 @@ async fn claim_effects_after(
 /// Claims up to `limit` due `call` effects (INV-CALL-1) until `until`, in
 /// its own statement: the caller commits, makes the calls with no
 /// transaction open, then finishes each with [`finish_call`] or
-/// [`retry_call`]. A claim that lapses (a crashed worker) is claimed again.
+/// [`retry_call`]. Only replayable operations can be reclaimed after a crash.
 pub async fn claim_calls(
     conn: &mut PgConnection,
     limit: i64,
     lease: std::time::Duration,
 ) -> Result<Vec<EffectRow>> {
     let rows = sqlx::query(
-        "UPDATE machine_effects SET claimed_until = now() + $2 * interval '1 second', \
+        "WITH expired AS (
+            UPDATE machine_effects SET uncertain=true, claimed_until=NULL
+            WHERE id IN (SELECT id FROM machine_effects WHERE status='pending'
+                AND effect->>'effect'='call' AND retry_policy='reconcile'
+                AND claimed_until <= now() ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
+         )
+         UPDATE machine_effects SET claimed_until = now() + $2 * interval '1 second', \
                 attempts = attempts + 1 \
          WHERE id IN (SELECT id FROM machine_effects \
                       WHERE status = 'pending' AND effect->>'effect' = 'call' \
-                        AND (claimed_until IS NULL OR claimed_until < now()) \
+                        AND NOT uncertain
+                        AND (claimed_until IS NULL OR (claimed_until <= now() AND retry_policy <> 'reconcile')) \
                         AND (not_before IS NULL OR not_before <= now()) \
                       ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED) \
-         RETURNING id, instance_id, journal_seq, ordinal, effect, attempts",
+         RETURNING id, instance_id, journal_seq, ordinal, effect, attempts, retry_policy",
     )
     .bind(limit)
     .bind(lease.as_secs_f64())
@@ -903,6 +913,7 @@ pub async fn claim_calls(
                 ordinal: row.try_get("ordinal")?,
                 effect: row.try_get("effect")?,
                 attempts: row.try_get("attempts")?,
+                reconcile: row.try_get::<String, _>("retry_policy")? == "reconcile",
             })
         })
         .collect()
@@ -913,18 +924,19 @@ pub async fn claim_calls(
 /// already had (a lapsed claim another worker finished).
 pub async fn finish_call(
     conn: &mut PgConnection,
-    id: i64,
+    claim: &EffectRow,
     result: &Value,
     error: Option<&str>,
 ) -> Result<bool> {
     Ok(sqlx::query(
         "UPDATE machine_effects SET status = CASE WHEN $3::text IS NULL THEN 'applied' ELSE 'failed' END, \
                 result = $2, error = $3, applied_at = now(), claimed_until = NULL \
-         WHERE id = $1 AND status = 'pending'",
+         WHERE id = $1 AND status = 'pending' AND attempts = $4 AND claimed_until > clock_timestamp()",
     )
-    .bind(id)
+    .bind(claim.id)
     .bind(result)
     .bind(error)
+    .bind(claim.attempts)
     .execute(conn)
     .await?
     .rows_affected()
@@ -934,18 +946,20 @@ pub async fn finish_call(
 /// Releases a claimed `call` effect for another attempt after `backoff`.
 pub async fn retry_call(
     conn: &mut PgConnection,
-    id: i64,
+    claim: &EffectRow,
     error: &str,
     backoff: std::time::Duration,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE machine_effects SET error = $2, claimed_until = NULL, \
+        "UPDATE machine_effects SET error = $2, claimed_until = NULL,
+                uncertain = retry_policy = 'reconcile', \
                 not_before = now() + $3 * interval '1 second' \
-         WHERE id = $1 AND status = 'pending'",
+         WHERE id = $1 AND status = 'pending' AND attempts = $4 AND claimed_until > clock_timestamp()",
     )
-    .bind(id)
+    .bind(claim.id)
     .bind(error)
     .bind(backoff.as_secs_f64())
+    .bind(claim.attempts)
     .execute(conn)
     .await?;
     Ok(())

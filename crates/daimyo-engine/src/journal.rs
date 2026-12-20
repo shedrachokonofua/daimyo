@@ -109,25 +109,54 @@ pub(crate) async fn interrupted_calls(
         return Ok(Vec::new());
     };
     let mut open: Vec<InterruptedToolCall> = Vec::new();
-    for segment in &manifest.segments {
+    // Fetch only segments with outstanding calls, even when their intents
+    // have fallen out of the bounded recent history. A legacy manifest has
+    // no index and must still be scanned in order.
+    let mut outstanding = std::collections::BTreeMap::new();
+    let mut keys: Vec<&str> = Vec::new();
+    if let Some(calls) = &manifest.open_calls {
+        for call in calls.iter().filter(|c| turn.is_none() || c.turn == turn) {
+            if keys.last().copied() != Some(call.key.as_str()) {
+                keys.push(&call.key);
+            }
+            outstanding.insert(call.sequence, call);
+        }
+    } else {
+        keys.extend(manifest.segments.iter().map(|s| s.key.as_str()));
+    }
+    for key in keys {
         let bytes = retried(SEGMENT_READ_ATTEMPTS, SEGMENT_READ_BACKOFF, || async {
-            match journal::read_object(archive.stores(), bucket, &segment.key).await {
+            match journal::read_object(archive.stores(), bucket, key).await {
                 Ok(Some(bytes)) => Ok(bytes),
                 Ok(None) => Err("the segment is missing".to_owned()),
                 Err(error) => Err(error.to_string()),
             }
         })
         .await
-        .map_err(|reason| {
-            format!(
-                "journal segment {} could not be read: {reason}",
-                segment.key
-            )
-        })?;
-        for line in String::from_utf8_lossy(&bytes).lines() {
-            let Ok(line) = serde_json::from_str::<JournalLine>(line) else {
-                continue;
-            };
+        .map_err(|reason| format!("journal segment {} could not be read: {reason}", key))?;
+        // Decode one event at a time. A large tool result never requires
+        // inflating the entire segment into memory.
+        let input: Box<dyn std::io::Read + Send + '_> = if key.ends_with(".zst") {
+            Box::new(zstd::stream::read::Decoder::new(bytes.as_ref()).map_err(|e| e.to_string())?)
+        } else {
+            Box::new(bytes.as_ref())
+        };
+        let lines = serde_json::Deserializer::from_reader(std::io::BufReader::new(input))
+            .into_iter::<JournalLine>();
+        for line in lines {
+            let line = line.map_err(|e| format!("invalid journal segment {key}: {e}"))?;
+            if manifest.open_calls.is_some() {
+                let Some(call) = outstanding.remove(&line.sequence) else {
+                    continue;
+                };
+                if call.key != key
+                    || call.turn != line.turn
+                    || line.event["id"] != call.id
+                    || line.event["type"] != "tool_call"
+                {
+                    return Err(format!("invalid call position in {key}"));
+                }
+            }
             if turn.is_some() && line.turn != turn {
                 continue;
             }
@@ -150,9 +179,13 @@ pub(crate) async fn interrupted_calls(
                         open.remove(index);
                     }
                 }
+                Err(e) if manifest.open_calls.is_some() => return Err(e.to_string()),
                 _ => {}
             }
         }
+    }
+    if !outstanding.is_empty() {
+        return Err("journal missing indexed tool intent".into());
     }
     Ok(open)
 }

@@ -208,8 +208,9 @@ async fn a_tool_result_commits_the_events_and_the_workspace() {
 
     // The segment holds the three events with their sequences.
     let segment = presign(&manifest.segments[0].key).await;
-    let body = reqwest::get(segment).await.unwrap().bytes().await.unwrap();
-    let lines: Vec<daimyo_archive::journal::JournalLine> = String::from_utf8(body.to_vec())
+    let packed = reqwest::get(segment).await.unwrap().bytes().await.unwrap();
+    let body = zstd::decode_all(packed.as_ref()).unwrap();
+    let lines: Vec<daimyo_archive::journal::JournalLine> = String::from_utf8(body)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -410,7 +411,7 @@ async fn every_call_open_at_the_loss_is_guarded_once_each() {
 }
 
 #[tokio::test]
-async fn a_batch_with_an_unsafe_open_call_keeps_its_safe_one_armed() {
+async fn a_batch_reports_every_interruption_even_with_hints() {
     let read = open_call("t1", "read", json!({"path": "a"}), Some("tools"));
     let (mut journal, _workspace, _staging) = armed(vec![read, echo_call("t2")]).await;
     journal.annotations().learn(
@@ -426,18 +427,13 @@ async fn a_batch_with_an_unsafe_open_call_keeps_its_safe_one_armed() {
     ];
     match journal.claim_batch("tools", &batch) {
         BatchVerdict::Interrupt(answers) => {
-            // Only the unsafe call is answered, by its position; nothing runs.
-            assert_eq!(answers.len(), 1);
-            assert_eq!(answers[0].0, 1);
-            assert_eq!(answers[0].1["structuredContent"]["id"], "t2");
+            assert_eq!(answers.len(), 2);
+            for (pos, answer) in answers {
+                assert_eq!(answer["structuredContent"]["replayHint"], pos == 0);
+            }
         }
         other => panic!("the batch is interrupted, got {other:?}"),
     }
-    // The safe call stayed armed: the agent's resend of it is forwarded.
-    assert_eq!(
-        journal.claim_batch("tools", &[request_call(0, "read", json!({"path": "a"}))]),
-        BatchVerdict::Forward
-    );
 }
 
 #[tokio::test]
@@ -466,8 +462,9 @@ async fn an_interrupted_answer_is_journaled_as_the_calls_result() {
     // not find t1 open.
     let manifest = adopted(&prefix, workspace.path()).await;
     let segment = presign(&manifest.segments[0].key).await;
-    let body = reqwest::get(segment).await.unwrap().bytes().await.unwrap();
-    let lines: Vec<daimyo_archive::journal::JournalLine> = String::from_utf8(body.to_vec())
+    let packed = reqwest::get(segment).await.unwrap().bytes().await.unwrap();
+    let body = zstd::decode_all(packed.as_ref()).unwrap();
+    let lines: Vec<daimyo_archive::journal::JournalLine> = String::from_utf8(body)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -481,16 +478,16 @@ async fn an_interrupted_answer_is_journaled_as_the_calls_result() {
 }
 
 #[tokio::test]
-async fn the_guard_forwards_a_read_only_retry() {
+async fn a_read_only_hint_is_advisory() {
     let call = open_call("t1", "read", json!({"path": "a"}), Some("tools"));
     let (mut journal, _workspace, _staging) = armed(vec![call]).await;
     journal
         .annotations()
         .learn("tools", &[listed("read", Some(true), None)]);
-    assert_eq!(
+    assert!(matches!(
         journal.claim_batch("tools", &[request_call(0, "read", json!({"path": "a"}))]),
-        BatchVerdict::Forward
-    );
+        BatchVerdict::Interrupt(_)
+    ));
 }
 
 #[tokio::test]
@@ -539,15 +536,15 @@ async fn an_mcp_name_is_guarded_as_the_servers_tool() {
 }
 
 #[tokio::test]
-async fn an_idempotent_tool_is_forwarded_on_retry() {
+async fn an_idempotent_hint_is_advisory() {
     let (mut journal, _workspace, _staging) = armed(vec![echo_call("t1")]).await;
     journal
         .annotations()
         .learn("tools", &[listed("shell", None, Some(true))]);
-    assert_eq!(
+    assert!(matches!(
         journal.claim_batch("tools", &[request_call(0, "shell", echo_args())]),
-        BatchVerdict::Forward
-    );
+        BatchVerdict::Interrupt(_)
+    ));
 }
 
 #[tokio::test]
@@ -944,16 +941,22 @@ async fn manifest_read_failure_cannot_write_a_fresh_chain_and_recovery_keeps_the
     journal.sync().await.unwrap();
     assert_eq!(journal.manifest().chains.first(), prior.chains.first());
     assert_eq!(journal.manifest().chains.last().unwrap().generation, 8);
+    let manifest = journal.manifest();
+    let base = &manifest.restore_chain().unwrap().base;
+    assert!(
+        base.key
+            .ends_with(&format!("state/base-8-{}.tar.zst", base.sha256))
+    );
     let requests = endpoint.requests.lock();
     assert!(
         requests
             .iter()
-            .any(|(method, path)| method == "PUT" && path.ends_with("state/base-8.tar.zst"))
+            .any(|(method, path)| method == "PUT" && path.contains("state/base-8-"))
     );
     assert!(
         !requests
             .iter()
-            .any(|(method, path)| method == "PUT" && path.ends_with("state/base-1.tar.zst"))
+            .any(|(method, path)| method == "PUT" && path.contains("state/base-1-"))
     );
 }
 
@@ -1007,7 +1010,7 @@ async fn authoritative_manifest_not_found_still_starts_fresh() {
             .requests
             .lock()
             .iter()
-            .any(|(method, path)| method == "PUT" && path.ends_with("state/base-1.tar.zst"))
+            .any(|(method, path)| method == "PUT" && path.contains("state/base-1-"))
     );
 }
 

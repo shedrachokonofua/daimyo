@@ -19,10 +19,10 @@
 //!   chains, and the last committed sequence. Rewritten after every flush,
 //!   after the objects it names are stored, so a crash between a data PUT
 //!   and the manifest loses only the uncommitted flush.
-//! - `events-<n>.jsonl` — one segment per flush; each line is
+//! - `events-<n>-<digest>.jsonl.zst` — one segment per flush; each line is
 //!   `{"sequence", "turn"?, "event"}`.
-//! - `state/base-<g>.tar.zst` — a full workspace archive, generation `g`.
-//! - `state/inc-<g>-<k>.tar.zst` — the files changed since the previous
+//! - `state/base-<g>-<digest>.tar.zst` — a full workspace archive, generation `g`.
+//! - `state/inc-<g>-<k>-<digest>.tar.zst` — the files changed since the previous
 //!   archive of generation `g`; the paths deleted since it are recorded on
 //!   the manifest entry, not in the archive.
 //!
@@ -54,9 +54,8 @@ pub const COMPACT_AFTER: usize = 32;
 /// State chains a manifest keeps; older ones are left to bucket retention.
 pub const CHAINS_KEPT: usize = 8;
 
-/// Event segments a manifest keeps. The engine reads them all to find the
-/// tool calls a crash left open (each one's `tool_call` with no `tool_result`
-/// in any kept segment); a fork copies the segments of the turns it takes.
+/// Recent segments retained for inspection and legacy recovery. Open call
+/// positions remain addressable independently of this window.
 pub const SEGMENTS_KEPT: usize = 64;
 
 /// Reproducible build, cache, and test-artifact directory names excluded at
@@ -149,6 +148,10 @@ pub struct Manifest {
     /// Event segments, oldest first; the last at most [`SEGMENTS_KEPT`].
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// Outstanding calls by immutable segment and sequence. Missing on
+    /// pre-index manifests. No tool arguments are copied into the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_calls: Option<Vec<CallPosition>>,
     /// State chains, oldest first; the last one is the current state.
     #[serde(default)]
     pub chains: Vec<Chain>,
@@ -230,8 +233,8 @@ pub struct Segment {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chain {
-    /// The base generation; its keys are `state/base-<g>.tar.zst` and
-    /// `state/inc-<g>-<k>.tar.zst`.
+    /// The base generation; its keys are `state/base-<g>-<digest>.tar.zst` and
+    /// `state/inc-<g>-<k>-<digest>.tar.zst`.
     pub generation: u64,
     /// The full workspace archive the chain starts from.
     pub base: StateObject,
@@ -273,7 +276,53 @@ pub struct JournalLine {
     pub event: serde_json::Value,
 }
 
+/// A call can outlive the rolling window of recent segments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CallPosition {
+    /// Key of the segment containing the intent.
+    pub key: String,
+    /// Exact journal sequence within the segment.
+    pub sequence: u64,
+    /// Turn and tool id together correlate a result.
+    pub turn: Option<u32>,
+    /// Tool id.
+    pub id: String,
+}
+
 impl Manifest {
+    /// Advance with the segment in the same manifest PUT. Old journals stay
+    /// on the scan path until a clean boundary, never infer an empty index.
+    pub fn index_calls(&mut self, key: &str, lines: &[JournalLine]) {
+        if self.segments.is_empty() && self.open_calls.is_none() {
+            self.open_calls = Some(Vec::new());
+        }
+        let Some(calls) = self.open_calls.as_mut() else {
+            return;
+        };
+        for line in lines {
+            let Some(id) = line.event["id"].as_str() else {
+                continue;
+            };
+            match line.event["type"].as_str() {
+                Some("tool_call") => calls.push(CallPosition {
+                    key: key.into(),
+                    sequence: line.sequence,
+                    turn: line.turn,
+                    id: id.into(),
+                }),
+                Some("tool_result") => {
+                    if let Some(i) = calls
+                        .iter()
+                        .rposition(|c| c.turn == line.turn && c.id == id)
+                    {
+                        calls.remove(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// The chain a restore replays: the newest one, when the journal has any.
     pub fn restore_chain(&self) -> Option<&Chain> {
         self.chains.last()
@@ -330,10 +379,20 @@ impl Manifest {
         Manifest {
             version: MANIFEST_VERSION,
             last_sequence,
+            open_calls: None,
             segments: Vec::new(),
             chains: chain.into_iter().collect(),
             updated: now_rfc3339(),
         }
+    }
+
+    /// A controller cut cannot use the ordinary fork's approximate fallback
+    /// after compaction. Untagged state has no provable position either.
+    pub fn checkpoint_cut(&self, turn: u32) -> Option<Manifest> {
+        let cut = self.forked(turn);
+        let chain = cut.restore_chain()?;
+        (chain.base.turn? <= turn && chain.increments.iter().all(|inc| inc.turn.is_some()))
+            .then_some(cut)
     }
 
     /// Whether any state archive of the journal carries a turn tag (§8.7).
@@ -385,6 +444,7 @@ mod tests {
         Manifest {
             version: MANIFEST_VERSION,
             last_sequence: 5,
+            open_calls: None,
             segments: vec![
                 Segment {
                     key: "p/events-000001.jsonl".into(),
@@ -448,6 +508,12 @@ mod tests {
             "no increment is at or before turn 0"
         );
         assert_eq!(forked.last_sequence, 0);
+    }
+
+    #[test]
+    fn execution_cut_never_uses_a_future_base() {
+        assert!(manifest().checkpoint_cut(0).is_none());
+        assert!(manifest().checkpoint_cut(2).is_some());
     }
 
     #[test]
@@ -619,4 +685,23 @@ mod position_tests {
         .unwrap();
         assert!(!legacy.covers(&current));
     }
+}
+
+#[test]
+fn an_open_call_survives_segment_eviction_and_reused_ids_in_other_turns() {
+    let mut manifest = Manifest::default();
+    let line = |sequence, turn, kind| JournalLine {
+        sequence,
+        turn: Some(turn),
+        event: serde_json::json!({"type":kind,"id":"same"}),
+    };
+    manifest.index_calls("first", &[line(1, 1, "tool_call")]);
+    for seq in 2..=100 {
+        manifest.index_calls("later", &[line(seq, 2, "tool_result")]);
+    }
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let mut restored: Manifest = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(restored.open_calls.as_ref().unwrap()[0].key, "first");
+    restored.index_calls("last", &[line(101, 1, "tool_result")]);
+    assert!(restored.open_calls.unwrap().is_empty());
 }

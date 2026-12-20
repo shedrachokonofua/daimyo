@@ -303,6 +303,7 @@ impl PvcHarness {
 
 async fn seed_agent(conn: &mut PgConnection, org: &OrgName, project: &ProjectName, idle: Duration) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.example/marrow@sha256:4f".to_owned(),
         harness: Some(daimyo_types::crd::HarnessKind::Omp),

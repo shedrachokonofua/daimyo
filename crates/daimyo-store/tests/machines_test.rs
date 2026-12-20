@@ -733,3 +733,105 @@ async fn the_board_window_keeps_every_unsettled_item() {
     assert_eq!(window.first().unwrap().id, oldest_open);
     assert_eq!(window.last().unwrap().id, newest_open);
 }
+
+#[tokio::test]
+async fn lost_claims_fence_late_results_and_pause_unverified_mutations() {
+    use daimyo_store::execution;
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    instance(&mut conn, "m").await;
+    let cut = execution::boundary(&mut conn, "m").await.unwrap().unwrap();
+    let checkpoint = execution::checkpoint(&mut conn, "m", &cut).await.unwrap();
+    assert_eq!(
+        execution::recorded(&mut conn, "m", checkpoint)
+            .await
+            .unwrap()
+            .unwrap()["snapshot"]["state"],
+        "a"
+    );
+    for method in ["GET", "POST"] {
+        machines::push_effect(
+            &mut conn,
+            "m",
+            "acme",
+            1,
+            &json!({"effect":"call","request":{"method":method,"body":"private payload"}}),
+        )
+        .await
+        .unwrap();
+    }
+    let claims = machines::claim_calls(&mut conn, 2, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 2);
+    let mut replay = machines::claim_calls(&mut conn, 2, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(replay.len(), 1);
+    let safe = replay.pop().unwrap();
+    assert_eq!(safe.effect["request"]["method"], "GET");
+    for old in &claims {
+        assert!(
+            !machines::finish_call(&mut conn, old, &json!({}), None)
+                .await
+                .unwrap()
+        );
+        machines::retry_call(&mut conn, old, "late", Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    assert!(
+        machines::finish_call(&mut conn, &safe, &json!({}), None)
+            .await
+            .unwrap()
+    );
+    assert!(execution::boundary(&mut conn, "m").await.unwrap().is_none());
+    let history = execution::history(&mut conn, "m", 0).await.unwrap();
+    assert!(!history.to_string().contains("private payload"));
+    let paused = claims.iter().find(|c| c.reconcile).unwrap();
+    // A pre-migration worker knows only the deadline and backoff.
+    let legacy = sqlx::query(
+        "UPDATE machine_effects SET claimed_until=now()+interval '1 minute', attempts=attempts+1
+         WHERE id=$1 AND status='pending' AND (claimed_until IS NULL OR claimed_until<now())
+         AND (not_before IS NULL OR not_before<=now())",
+    )
+    .bind(paused.id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(legacy.rows_affected(), 0);
+    assert!(
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT not_before IS NULL OR not_before <= now() FROM machine_effects WHERE id=$1",
+        )
+        .bind(paused.id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+    );
+    assert_eq!(history["uncertain"], json!([paused.id]));
+    assert!(
+        machines::claim_calls(&mut conn, 2, Duration::ZERO)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut tx = conn.begin().await.unwrap();
+    execution::reconcile(&mut tx, "m", paused.id, true, "operator", "verified")
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        execution::history(&mut conn, "m", 0).await.unwrap(),
+        history
+    );
+    execution::reconcile(&mut conn, "m", paused.id, true, "operator", "verified")
+        .await
+        .unwrap();
+    assert!(
+        execution::reconcile(&mut conn, "m", paused.id, true, "operator", "duplicate")
+            .await
+            .is_err()
+    );
+    assert!(execution::boundary(&mut conn, "m").await.unwrap().is_some());
+}

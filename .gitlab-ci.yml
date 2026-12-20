@@ -850,6 +850,23 @@ verify:models:
     paths:
       - model-report/
 
+# Repeat with different interleavings across workers and real Postgres/S3.
+verify:recovery:
+  extends: .rust-test-base
+  rules: !reference [.verify-nightly, rules]
+  stage: verify
+  timeout: 2h
+  variables:
+    CARGO_CACHE_GROUP: engine
+    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
+  script:
+    - |
+      for threads in 1 2; do
+        cargo test --locked -p daimyo-store --test machines_test -- --test-threads="$threads"
+        cargo test --locked -p daimyo-engine --test durable -- --test-threads="$threads"
+        cargo test --locked -p daimyo-engine --test sessions --test swarms -- execution_restore ambiguous_mutation outbox_commits --test-threads="$threads"
+      done
+
 verify:kernel:deep:
   extends: [.verify, .verify-nightly]
   timeout: 3h
@@ -905,6 +922,7 @@ verify:pg19:
   script:
     - for i in $(seq 1 60); do pg_isready -h pg19 -U postgres && break || sleep 2; done
     - eval "$(bash deploy/dev/pg19-live.sh)"
+    - cargo test --locked -p daimyo-store --test machines_test
     - cargo test --locked -p daimyo-engine --lib -- "stores::"
     - cargo test --locked -p daimyo-engine --test swarms
 

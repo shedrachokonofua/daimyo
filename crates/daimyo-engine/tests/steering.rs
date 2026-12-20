@@ -342,6 +342,7 @@ async fn seed(
     mounts: Vec<MemoryMount>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.example/marrow@sha256:4f".to_owned(),
         harness: Some(daimyo_types::crd::HarnessKind::Omp),
@@ -458,6 +459,7 @@ async fn seed(
 /// Seeds the grader agent an outcome names (§6.4).
 async fn seed_grader(conn: &mut PgConnection, org: &OrgName, project: &ProjectName) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust: Default::default(),
         image: "registry.example/grader@sha256:4f".to_owned(),
         harness: None,

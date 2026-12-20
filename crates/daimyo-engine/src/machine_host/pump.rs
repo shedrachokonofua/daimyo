@@ -95,6 +95,13 @@ pub(super) async fn pump_locked(
     mut instance: InstanceRow,
     host_row: &mut Host,
 ) -> Result<Pumped, Problem> {
+    if instance.host_kind == "session"
+        && daimyo_store::execution::restoring(conn, &instance.host_id)
+            .await
+            .map_err(unavailable)?
+    {
+        return Ok(Pumped::default());
+    }
     let mut out = Pumped::default();
     let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
     let mut snap: Snapshot = serde_json::from_value(instance.snapshot.clone()).map_err(internal)?;
@@ -429,7 +436,7 @@ pub(super) async fn apply_decision(
                 fence,
             } => {
                 let Some(deps) = deps else { continue };
-                store_write(
+                let written = store_write(
                     deps,
                     conn,
                     instance,
@@ -442,6 +449,16 @@ pub(super) async fn apply_decision(
                     &key,
                 )
                 .await?;
+                daimyo_store::execution::record_write(
+                    conn,
+                    &instance.id,
+                    seq,
+                    i32::try_from(ordinal).map_err(internal)?,
+                    store,
+                    written,
+                )
+                .await
+                .map_err(unavailable)?;
             }
             _ => {}
         }

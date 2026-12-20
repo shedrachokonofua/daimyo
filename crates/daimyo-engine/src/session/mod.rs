@@ -972,7 +972,11 @@ impl Sessions {
         // lock on its own connection, and `append_in` holds that lock here
         // until commit, so the other order would wait on itself.
         let row = load_row(&mut tx, &id).await?;
-        let turn = if let Some(def) = sessions_spec.machine.as_ref() {
+        let turn = if let Some(def) = compiled
+            .session_machine
+            .as_ref()
+            .or(sessions_spec.machine.as_ref())
+        {
             // A machine session (roadmap #2): the first message is the
             // machine's input and its first inbox item; the machine decides
             // whether and how it becomes a turn.
@@ -1756,16 +1760,16 @@ impl Sessions {
         id: &SessionId,
     ) -> Result<SessionView, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        sessions::lock_state(&mut tx, id)
+            .await
+            .map_err(unavailable)?
+            .ok_or_else(|| not_found(id))?;
         let row = load_row(&mut tx, id).await?;
         let caller = admission::caller_context(&mut tx, principal).await;
         authorize_session(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
         if row.state.is_terminal() {
             return Err(closed(id));
         }
-        sessions::lock_state(&mut tx, id)
-            .await
-            .map_err(unavailable)?
-            .ok_or_else(|| not_found(id))?;
         let compiled = load_revision(
             &mut tx,
             &row.org().map_err(row_unreadable)?,
@@ -1812,6 +1816,26 @@ impl Sessions {
             return Err(Problem::new(ProblemKind::Conflict).with_detail(
                 "background job accounting mode cannot change and its budget cannot shrink within a session; create a new session",
             ));
+        }
+        if row.revision != revision.as_str()
+            && let Some(machine) =
+                crate::machine_host::instance_of(&mut tx, row.id.as_str()).await?
+        {
+            let target = next.session_machine.as_ref().ok_or_else(|| {
+                Problem::new(ProblemKind::Conflict)
+                    .with_detail("target revision has no pinned session machine")
+            })?;
+            daimyo_store::vfs::lock_table(&mut tx, &row.org_id, &row.id)
+                .await
+                .map_err(unavailable)?;
+            crate::machine_host::history::upgrade_session(
+                &mut tx,
+                &machine.id,
+                principal,
+                target,
+                revision.as_str(),
+            )
+            .await?;
         }
         sessions::set_revision(&mut tx, id, &revision)
             .await

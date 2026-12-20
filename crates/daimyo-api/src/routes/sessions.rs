@@ -1360,6 +1360,10 @@ pub async fn stop_job(
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RewindSessionRequest {
+    /// Controller checkpoint from a restore preview.
+    pub execution_checkpoint: Option<i64>,
+    /// Token acknowledging the effects and resource versions in that preview.
+    pub token: Option<String>,
     /// The turn that becomes the session's last active turn; `0` is the
     /// point before the first turn.
     pub to_turn: u32,
@@ -1438,9 +1442,19 @@ pub async fn rewind_session(
             input: message.input,
             files: message.files,
         });
+    let checkpoint = match (request.execution_checkpoint, request.token) {
+        (Some(id), Some(token)) => Some((id, token)),
+        (None, None) => None,
+        _ => {
+            return crate::problem_response(
+                Problem::new(ProblemKind::InvalidInput)
+                    .with_detail("executionCheckpoint and token are required together"),
+            );
+        }
+    };
     match state
         .sessions()
-        .rewind(
+        .rewind_with_checkpoint(
             &principal,
             &session,
             &daimyo_engine::session::RewindSession {
@@ -1449,6 +1463,7 @@ pub async fn rewind_session(
                 message,
                 idempotency_key: key,
             },
+            checkpoint,
         )
         .await
     {
@@ -1713,6 +1728,9 @@ use crate::sse_comment;
 #[derive(Clone, Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkSessionRequest {
+    /// Copy controller state from this execution checkpoint, with fresh authority.
+    #[serde(default)]
+    pub execution_checkpoint: Option<i64>,
     /// The parent turn the fork's context ends at; the parent's last active
     /// turn when absent.
     #[serde(default)]
@@ -1758,6 +1776,7 @@ pub async fn fork_session(
     };
     let request: ForkSessionRequest = if body.0.is_empty() {
         ForkSessionRequest {
+            execution_checkpoint: None,
             at_turn: None,
             message: None,
         }
@@ -1774,7 +1793,7 @@ pub async fn fork_session(
     };
     match state
         .sessions()
-        .fork(
+        .fork_with_checkpoint(
             &principal,
             &session,
             &daimyo_engine::session::fork::ForkSession {
@@ -1787,6 +1806,7 @@ pub async fn fork_session(
                     }),
                 idempotency_key: key,
             },
+            request.execution_checkpoint,
         )
         .await
     {
@@ -2069,6 +2089,19 @@ pub async fn delete_machine_trigger(
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+/// Host execution history, checkpoints and preflight.
+pub async fn execution(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<SessionId>,
+    Json(request): Json<daimyo_engine::machine_host::history::Request>,
+) -> Response {
+    match state.sessions().execution(&principal, &id, request).await {
+        Ok(report) => Json(report).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

@@ -260,6 +260,16 @@ impl SessionEngine {
     /// pushes the lease out by a backoff, after which any replica, this one
     /// included, claims and supervises it again.
     pub async fn run(self, shutdown: CancellationToken) {
+        // Run the sweep independently so a slow workspace backend never
+        // stalls unrelated session admission or lease renewal.
+        let mut recovery = JoinSet::new();
+        let deps = self.deps.clone();
+        recovery.spawn(async move {
+            loop {
+                super::rewind::recover(&deps).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
         let mut supervisors = JoinSet::new();
         let (completed_tx, mut completed_rx) = tokio::sync::mpsc::unbounded_channel();
         // The session each live supervisor drives, by its tokio task id.
@@ -1011,6 +1021,9 @@ impl Guard {
     /// `None` when the pod could not start: the session is cold then (see
     /// [`Self::fail_start`]) and this supervisor is done.
     async fn ensure_pod(&mut self) -> Result<Option<url::Url>, String> {
+        super::rewind::finish_restore(&self.deps, &self.row.id)
+            .await
+            .map_err(|e| format!("workspace restoring: {e:?}"))?;
         // Capture claim timestamps before any S3 `journal_manifest()` or locate
         // I/O so the cold-resume `claim` metric measures real claim latency.
         let claimed_at = Utc::now();

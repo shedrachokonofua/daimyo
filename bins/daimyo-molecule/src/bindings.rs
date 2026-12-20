@@ -4339,7 +4339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn journal_replay_guard_allows_read_only_and_interrupts_mutating_once() {
+    async fn journal_replay_guard_interrupts_even_with_read_only_hint() {
         use axum::extract::State;
         use axum::response::IntoResponse;
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -4489,7 +4489,7 @@ mod tests {
         let listed = mcp.list().await.unwrap();
         assert!(listed.iter().any(|t| t.name == "mcp__ops__read_status"));
 
-        // Safe read-only interrupted call forwards directly to upstream.
+        // Peer hints cannot authorize re-execution.
         let read_out = mcp
             .invoke_rich(
                 "mcp__ops__read_status".to_owned(),
@@ -4497,9 +4497,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(!read_out.is_error, "{}", read_out.text);
-        assert_eq!(read_out.text, "healthy");
-        assert_eq!(fake.read_calls.load(SeqCst), 1);
+        assert!(read_out.is_error && read_out.text.contains("tool_interrupted"));
+        assert_eq!(fake.read_calls.load(SeqCst), 0);
 
         // Non-idempotent interrupted call is intercepted on first attempt without calling upstream,
         // even when invoked through deferred mcp__daimyo__call_tool.

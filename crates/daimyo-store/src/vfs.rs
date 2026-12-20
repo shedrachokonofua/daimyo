@@ -128,7 +128,7 @@ fn local_only(row: &MountRow) -> bool {
 
 /// Serializes changes to one session's table for the rest of the
 /// transaction. Re-entrant within it.
-async fn lock_table(conn: &mut PgConnection, org: &str, session: &str) -> Result<()> {
+pub async fn lock_table(conn: &mut PgConnection, org: &str, session: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 16))")
         .bind(format!("vfs:{org}:{session}"))
         .execute(conn)

@@ -2828,6 +2828,7 @@ mod tests {
 
     fn compiled_revision(harness: Option<HarnessKind>) -> CompiledRevision {
         CompiledRevision {
+            session_machine: None,
             trust: Default::default(),
             image: "img:1".to_owned(),
             harness,

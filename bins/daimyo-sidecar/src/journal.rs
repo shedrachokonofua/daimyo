@@ -29,10 +29,8 @@
 //! journal has not committed.
 //!
 //! On a resumed pod the replay guard answers every tool call the crash left
-//! open, each once. The agent retries a call exactly as before; the sidecar
-//! forwards it only when it is known to be safe — an MCP tool whose
-//! `tools/list` annotations say `readOnlyHint` or `idempotentHint` — and
-//! otherwise answers `tool_interrupted` with the call and any output already
+//! open, each once. Tool annotations are advisory. An interrupted answer
+//! includes those hints and any output already
 //! journaled, so the agent decides. The answer is journaled as the call's
 //! `tool_result` (§8.7).
 
@@ -132,8 +130,8 @@ struct ToolAnnotations {
 }
 
 impl ToolAnnotations {
-    /// Whether re-running the tool is known to be safe (§8.7).
-    fn replay_safe(self) -> bool {
+    /// What the peer claims about repeating this tool.
+    fn suggests_replay(self) -> bool {
         self.read_only || self.idempotent
     }
 }
@@ -173,14 +171,14 @@ impl ToolAnnotationStore {
         }
     }
 
-    /// Whether `server`'s tool `name` is known to be safe to repeat. A tool
+    /// Whether the peer suggests a retry. A tool
     /// whose annotations were never learned is not.
-    fn replay_safe(&self, server: &str, name: &str) -> bool {
+    fn suggests_replay(&self, server: &str, name: &str) -> bool {
         self.0
             .lock()
             .expect("the tool annotations lock")
             .get(&format!("{server}/{name}"))
-            .is_some_and(|annotations| annotations.replay_safe())
+            .is_some_and(|annotations| annotations.suggests_replay())
     }
 }
 
@@ -363,6 +361,12 @@ impl SharedJournal {
                 "text_delta events are live-only and cannot be journaled".to_owned(),
             ));
         }
+        let has_intent = events.iter().any(|e| {
+            matches!(
+                e.event,
+                AgentEvent::ToolCall { .. } | AgentEvent::Checkpoint { .. }
+            )
+        });
         let has_tool_result = events
             .iter()
             .any(|event| matches!(event.event, AgentEvent::ToolResult { .. }));
@@ -394,6 +398,8 @@ impl SharedJournal {
             }
             if has_tool_result {
                 self.sync_locked(&sync_guard).await?;
+            } else if has_intent {
+                self.flush_locked(&sync_guard).await?;
             }
             return Ok(self.lock_state().manifest.last_sequence);
         }
@@ -422,6 +428,11 @@ impl SharedJournal {
             if !already_synced {
                 self.sync_locked(&sync_guard).await?;
             }
+            return Ok(self.lock_state().manifest.last_sequence);
+        }
+        if has_intent {
+            let guard = self.sync_lock.lock().await;
+            self.flush_locked(&guard).await?;
             return Ok(self.lock_state().manifest.last_sequence);
         }
         Ok(last_seq)
@@ -494,28 +505,29 @@ impl SharedJournal {
             (state.pending.clone(), first, last, state.turn)
         };
         let flush_count = lines.len();
-        let key = format!("{}events-{first:012}.jsonl", self.sink.prefix);
+
         let staging = self.staging.clone();
-        let packed = tokio::task::spawn_blocking(move || spool_events(&staging, &lines))
-            .await
-            .map_err(|error| Error::Io {
-                context: "joining the journal event spool".to_owned(),
-                source: std::io::Error::other(error),
-            })??;
-        let uploaded = put_file(
-            &self.client,
-            &self.sink,
-            &key,
-            &packed,
-            "application/x-ndjson",
-        )
-        .await;
+        let (packed, lines) = tokio::task::spawn_blocking(move || {
+            spool_events(&staging, &lines).map(|packed| (packed, lines))
+        })
+        .await
+        .map_err(|error| Error::Io {
+            context: "joining the journal event spool".to_owned(),
+            source: std::io::Error::other(error),
+        })??;
+        // A rewind can reuse a sequence, never an immutable object key.
+        let key = format!(
+            "{}events-{first:012}-{}.jsonl.zst",
+            self.sink.prefix, packed.sha256
+        );
+        let uploaded = put_file(&self.client, &self.sink, &key, &packed, "application/zstd").await;
         packed.remove();
         uploaded?;
 
         let candidate = {
             let state = self.lock_state();
             let mut manifest = state.manifest.clone();
+            manifest.index_calls(&key, &lines);
             manifest.segments.push(Segment {
                 key,
                 first_sequence: first,
@@ -608,11 +620,10 @@ impl SharedJournal {
         };
 
         let name = if fresh {
-            format!("base-{generation}.tar.zst")
+            format!("base-{generation}")
         } else {
-            format!("inc-{generation}-{index}.tar.zst")
+            format!("inc-{generation}-{index}")
         };
-        let key = format!("{}state/{name}", self.sink.prefix);
         let workspace = self.workspace.clone();
         let staging = self.staging.clone();
         let packed = tokio::task::spawn_blocking(move || {
@@ -627,6 +638,9 @@ impl SharedJournal {
             context: "joining the journal workspace archive".to_owned(),
             source: std::io::Error::other(error),
         })??;
+        // Rewinding can reuse a generation and index while a fork still
+        // references the original archive.
+        let key = format!("{}state/{name}-{}.tar.zst", self.sink.prefix, packed.sha256);
         let stored = StateObject {
             key: key.clone(),
             bytes: packed.bytes,
@@ -715,31 +729,19 @@ impl SharedJournal {
         if matched.is_empty() {
             return BatchVerdict::Pass;
         }
-        let any_unsafe = matched.iter().any(|(index, _)| {
-            !self
-                .annotations
-                .replay_safe(server, &state.guard[*index].name)
-        });
-        if any_unsafe {
-            matched.retain(|(index, _)| {
-                !self
-                    .annotations
-                    .replay_safe(server, &state.guard[*index].name)
-            });
-        }
         // Descending index order: each removal leaves the lower indexes in place.
         matched.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
         let claimed: Vec<(usize, InterruptedToolCall)> = matched
             .into_iter()
             .map(|(index, position)| (position, state.guard.remove(index)))
             .collect();
-        if !any_unsafe {
-            return BatchVerdict::Forward;
-        }
         let mut interrupted = Vec::with_capacity(claimed.len());
         for (position, call) in claimed {
             close_interrupted(&mut state, &call);
-            interrupted.push((position, interrupted_result(&call)));
+            let mut answer = interrupted_result(&call);
+            answer["structuredContent"]["replayHint"] =
+                json!(self.annotations.suggests_replay(server, &call.name));
+            interrupted.push((position, answer));
         }
         BatchVerdict::Interrupt(interrupted)
     }
@@ -844,13 +846,7 @@ impl Journal {
 
     /// The replay guard's verdict on one request's `tools/call`s (§8.7).
     ///
-    /// Each request call claims the armed call it matches, and each armed call
-    /// is claimed at most once. When any claimed call is not known to be safe,
-    /// only the unsafe ones are claimed — each answered `tool_interrupted` and
-    /// closed in the journal — and nothing in the request runs; the safe ones
-    /// stay armed for the agent's resend. When every claimed call is safe, all
-    /// are claimed and the request is forwarded. Annotations are read at the
-    /// claim, so a `tools/list` answered after the resume still counts.
+    /// Every matched call is answered once, with peer hints as metadata.
     pub fn claim_batch(&mut self, server: &str, calls: &[(usize, String, Value)]) -> BatchVerdict {
         self.shared.claim_batch(server, calls)
     }
@@ -861,8 +857,6 @@ impl Journal {
 pub enum BatchVerdict {
     /// No armed call is in the request: forward it.
     Pass,
-    /// Every armed call it carries is known to be safe: forward it.
-    Forward,
     /// An armed call is not known to be safe: run nothing, and answer each
     /// interrupted call with its `tool_interrupted` result, by the position
     /// it holds in the request.
@@ -1313,11 +1307,16 @@ fn spool_events(staging: &Path, lines: &[JournalLine]) -> Result<archive::Packed
             context: format!("creating {}", spool.display()),
             source,
         })?;
-        let mut writer = SegmentWriter {
+        let sink = SegmentWriter {
             inner: BufWriter::new(file),
             hash: Sha256::new(),
             bytes: 0,
         };
+        let mut writer =
+            zstd::stream::write::Encoder::new(sink, 3).map_err(|source| Error::Io {
+                context: "opening journal compression".into(),
+                source,
+            })?;
         for line in lines {
             serde_json::to_writer(&mut writer, line).map_err(|error| Error::Io {
                 context: "encoding a journal event".to_owned(),
@@ -1328,6 +1327,10 @@ fn spool_events(staging: &Path, lines: &[JournalLine]) -> Result<archive::Packed
                 source,
             })?;
         }
+        let mut writer = writer.finish().map_err(|source| Error::Io {
+            context: "compressing journal events".into(),
+            source,
+        })?;
         writer.flush().map_err(|source| Error::Io {
             context: "finishing the journal segment".to_owned(),
             source,
@@ -1797,7 +1800,10 @@ mod streaming_tests {
             .iter()
             .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
             .collect::<String>();
-        assert_eq!(body, expected.as_bytes());
+        assert_eq!(
+            zstd::decode_all(body.as_slice()).unwrap(),
+            expected.as_bytes()
+        );
         assert_eq!(packed.bytes, body.len() as u64);
         assert_eq!(packed.sha256, hex::encode(Sha256::digest(&body)));
         assert_eq!(lines.len(), 2, "spooling retains pending events for retry");

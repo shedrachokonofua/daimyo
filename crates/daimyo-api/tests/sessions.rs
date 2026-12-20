@@ -1453,6 +1453,7 @@ async fn seed_cold_journal(fixture: &Fixture, session: &str) {
     let manifest = daimyo_archive::journal::Manifest {
         version: daimyo_archive::journal::MANIFEST_VERSION,
         last_sequence: 2,
+        open_calls: None,
         segments: Vec::new(),
         chains: vec![daimyo_archive::journal::Chain {
             generation: 1,

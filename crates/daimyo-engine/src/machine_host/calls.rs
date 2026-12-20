@@ -7,8 +7,8 @@
 //! grants by the state's capabilities (INV-CAPS-1), and makes the call
 //! with no transaction open, through the [`CallExecutor`] (the workflow
 //! `call` executor: grant path prefixes and MCP tool policy, the grant's
-//! credential, no redirects, bounded body, timeout). A failed attempt is
-//! retried after a backoff, up to the effect's attempts; every attempt
+//! credential, no redirects, bounded body, timeout). Ambiguous mutations wait for reconciliation. Replayable calls retry
+//! with bounded backoff; every attempt
 //! sends `Idempotency-Key: <instance>:<journal seq>:<ordinal>`. The end
 //! reaches the machine once as `callEnded` (dedupe `call:<key>`); an
 //! instance that is no longer active discards it.
@@ -133,7 +133,7 @@ async fn run_one(
             // INV-INBOX-3: a stopped machine hears nothing more; the call
             // is not made.
             let discarded = json!({"discarded": instance.status});
-            machines::finish_call(&mut conn, effect.id, &discarded, None)
+            machines::finish_call(&mut conn, effect, &discarded, None)
                 .await
                 .map_err(unavailable)?;
             return Ok(());
@@ -148,11 +148,9 @@ async fn run_one(
             if request["headers"].is_null() {
                 request["headers"] = json!({});
             }
-            let has_key = request["headers"]
-                .as_object()
-                .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case("idempotency-key")));
-            if !has_key {
-                request["headers"]["Idempotency-Key"] = json!(key);
+            if let Some(headers) = request["headers"].as_object_mut() {
+                headers.retain(|name, _| !name.eq_ignore_ascii_case("idempotency-key"));
+                headers.insert("Idempotency-Key".into(), json!(key));
             }
             executor
                 .call(&instance.org_id, grants, &request, timeout)
@@ -163,9 +161,9 @@ async fn run_one(
     };
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     match outcome {
-        Err((error, true)) if effect.attempts < attempts => {
+        Err((error, true)) if effect.reconcile || effect.attempts < attempts => {
             let backoff = Duration::from_secs(1u64 << effect.attempts.clamp(0, 6)).min(MAX_BACKOFF);
-            machines::retry_call(&mut tx, effect.id, &error, backoff)
+            machines::retry_call(&mut tx, effect, &error, backoff)
                 .await
                 .map_err(unavailable)?;
         }
@@ -175,7 +173,7 @@ async fn run_one(
                 Err((error, _)) => (false, Value::Null, Some(error)),
             };
             let summary = json!({"ok": ok, "attempts": effect.attempts});
-            if machines::finish_call(&mut tx, effect.id, &summary, error.as_deref())
+            if machines::finish_call(&mut tx, effect, &summary, error.as_deref())
                 .await
                 .map_err(unavailable)?
             {
@@ -247,7 +245,19 @@ async fn prepare(
                 .await
                 .map_err(|e| Refused(e.to_string()))?
                 .ok_or_else(|| Refused(format!("agent {} is gone", row.agent)))?;
-            serde_json::from_value(agent.spec["grants"].clone()).unwrap_or_default()
+            let live: Vec<GrantSpec> =
+                serde_json::from_value(agent.spec["grants"].clone()).unwrap_or_default();
+            let authority = daimyo_store::grant_state::get_session(conn, &id)
+                .await
+                .map_err(|e| Refused(e.to_string()))?
+                .filter(|a| a.drain_state == daimyo_store::grant_state::GrantDrainState::Active)
+                .ok_or_else(|| Refused("session grants are revoked or unavailable".into()))?;
+            match authority.effective_grants {
+                Some(scope) => {
+                    daimyo_types::grant_scope::narrow_grants(&live, &scope).map_err(Refused)?
+                }
+                None => live,
+            }
         }
     };
     let capabilities: Capabilities = serde_json::from_value(body["capabilities"].clone())
@@ -315,7 +325,7 @@ pub(crate) async fn authorize_grants_from(
 }
 
 /// Delivers `callEnded` to the machine once, unless it stopped meanwhile.
-async fn deliver_end(
+pub(super) async fn deliver_end(
     conn: &mut PgConnection,
     effect: &EffectRow,
     body: &Value,

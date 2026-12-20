@@ -316,6 +316,7 @@ async fn seed_agent(
     trust: daimyo_types::crd::AgentTrust,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        session_machine: None,
         trust,
         image: "registry.example/agent@sha256:4f".to_owned(),
         harness: Some(harness),
@@ -5219,6 +5220,27 @@ async fn a_machine_counts_with_bounded_inc_and_dec_and_hears_the_floor() {
         "exhausted",
         "the floor refused the last dec"
     );
+    let history = h
+        .swarms()
+        .execution(
+            &owner,
+            &swarm.id,
+            daimyo_engine::machine_host::history::Request::History { after: 0 },
+        )
+        .await
+        .unwrap();
+    let writes: Vec<_> = history["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["operation"] == "storeWrite")
+        .map(|e| {
+            assert_eq!(e["scope"], "shared");
+            assert_eq!(e["reversal"], "none");
+            e["phase"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(writes, ["completed", "completed", "completed", "failed"]);
     let q = ds
         .read(&owner, "quota", "slots", "q")
         .await
@@ -6187,7 +6209,7 @@ async fn a_machine_call_runs_out_of_band_retries_and_ends_once() {
             "states": {
             "calling": {
                 "capabilities": {"grants": ["api"]},
-                "enter": [{"call": {"name": "lookup", "grant": "api", "method": "POST",
+                "enter": [{"call": {"name": "lookup", "grant": "api", "method": "POST", "idempotent": true,
                                     "path": "'/v1/repos/' + data.repo", "body": "{'q': data.repo}",
                                     "retries": 1}}],
                 "on": [{"event": {"kind": "callEnded", "name": "lookup"}, "to": "called",
@@ -6872,6 +6894,172 @@ async fn machine_approvals_expire_into_the_machine_and_close_with_it() {
         .await
         .unwrap_err();
     assert_eq!(err.kind, ProblemKind::Conflict, "{err:?}");
+}
+
+#[tokio::test]
+async fn execution_restore_fences_old_plans_and_preserves_the_journal() {
+    use daimyo_engine::machine_host::history::Request;
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let graph = json!({"initial":"idle","states":{"idle":{"on":[{"event":{"kind":"signal","name":"go"},"to":"working"}]},"working":{"on":[]}}});
+    let spec = serde_json::from_value(json!({"machine":graph})).unwrap();
+    api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+    let saved = api
+        .execution(&owner, &swarm.id, Request::Checkpoint)
+        .await
+        .unwrap();
+    let checkpoint = saved["checkpoint"].as_i64().unwrap();
+    let simulate = api
+        .execution(
+            &owner,
+            &swarm.id,
+            Request::Simulate {
+                checkpoint,
+                kind: "signal".into(),
+                name: Some("go".into()),
+                input: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(simulate["finalState"], "working");
+    assert_eq!(api.machine(&owner, &swarm.id).await.unwrap().state, "idle");
+    let restore = |token: Option<String>| Request::Restore { checkpoint, token };
+    let preview = api
+        .execution(&owner, &swarm.id, restore(None))
+        .await
+        .unwrap();
+    let token = |v: &serde_json::Value| Some(v["token"].as_str().unwrap().to_owned());
+    api.deliver(
+        &owner,
+        &swarm.id,
+        &daimyo_engine::machine_host::DeliverItem {
+            kind: "signal".into(),
+            name: Some("go".into()),
+            input: json!({}),
+            idempotency_key: "move".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let stale = api
+        .execution(&owner, &swarm.id, restore(token(&preview)))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.kind, ProblemKind::Conflict);
+    let preview = api
+        .execution(&owner, &swarm.id, restore(None))
+        .await
+        .unwrap();
+    assert_eq!(
+        api.machine(&owner, &swarm.id).await.unwrap().state,
+        "working"
+    );
+    let restored = api
+        .execution(&owner, &swarm.id, restore(token(&preview)))
+        .await
+        .unwrap();
+    let replay = api
+        .execution(
+            &owner,
+            &swarm.id,
+            Request::Replay {
+                checkpoint,
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["decisions"][0]["to"], "working");
+    assert_eq!(restored["epoch"], 2);
+    assert_eq!(restored["state"], "idle");
+    assert!(restored["journal"].as_i64().unwrap() > saved["journal"].as_i64().unwrap());
+    assert!(
+        api.execution(&owner, &swarm.id, restore(token(&preview)))
+            .await
+            .is_err()
+    );
+    let mut next = graph;
+    next["states"]["new"] = json!({"on":[]});
+    next["states"]["working"]["on"] =
+        json!([{"event":{"kind":"signal","name":"finish"},"to":"new"}]);
+    let upgrade = |token| Request::Upgrade {
+        machine: serde_json::from_value(next.clone()).unwrap(),
+        token,
+    };
+    let preview = api
+        .execution(&owner, &swarm.id, upgrade(None))
+        .await
+        .unwrap();
+    let upgraded = api
+        .execution(&owner, &swarm.id, upgrade(token(&preview)))
+        .await
+        .unwrap();
+    assert_eq!(upgraded["epoch"], 3);
+}
+
+#[tokio::test]
+async fn ambiguous_mutation_waits_for_reconciliation_and_delivers_once() {
+    use daimyo_engine::machine_host::{calls, history::Request};
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let id = board_swarm(&h, false).await.id;
+    let spec=serde_json::from_value(json!({"grantsFrom":"recon","machine":{
+        "initial":"write","states":{
+            "write":{"enter":[{"call":{"name":"publish","grant":"api","method":"POST","path":"'/v1/items'","retries":2}}],
+                "on":[{"event":{"kind":"callEnded","name":"publish"},"to":"settled","assign":{"receipt":"event.payload.result.receipt"}}]},
+            "settled":{"on":[]}
+        }
+    }})).unwrap();
+    let machine = api.attach_machine(&owner, &id, &spec).await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let fake = FakeCalls {
+        fail: 1.into(),
+        seen: Default::default(),
+    };
+    assert!(calls::tick(&h.deps, &fake).await.unwrap());
+    calls_due_now(&h).await;
+    assert!(!calls::tick(&h.deps, &fake).await.unwrap());
+    assert_eq!(fake.seen.lock().unwrap().len(), 1);
+    let history = api
+        .execution(&owner, &id, Request::History { after: 0 })
+        .await
+        .unwrap();
+    let effect = history["uncertain"][0].as_i64().unwrap();
+    assert_eq!(
+        api.execution(&owner, &id, Request::Checkpoint)
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::Conflict
+    );
+    let reconcile = || Request::Reconcile {
+        effect,
+        ok: true,
+        result: json!({"receipt":"verified"}),
+        evidence: "checked operation id at destination".into(),
+    };
+    api.execution(&owner, &id, reconcile()).await.unwrap();
+    assert_eq!(
+        api.execution(&owner, &id, reconcile())
+            .await
+            .unwrap_err()
+            .kind,
+        ProblemKind::Conflict
+    );
+    let v = until_swarm(&h, &id, "verified result", |v| {
+        v.machine.as_ref().is_some_and(|m| m.state == "settled")
+    })
+    .await;
+    assert_eq!(v.machine.unwrap().data["receipt"], "verified");
+    assert_eq!(
+        inbox_items(&h, &machine.instance_id, "publish").await.len(),
+        1
+    );
 }
 
 #[tokio::test]

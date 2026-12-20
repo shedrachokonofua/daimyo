@@ -1499,7 +1499,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
         deliveriesToAck: readonly JobDelivery[] = [],
       ): Promise<{ text: string; asked?: AskDetails }> => {
         const batcher = new TextDeltaBatcher(async (event) => {
-          ctx.emit(event as Parameters<TaskContext["emit"]>[0]);
+          await ctx.emit(event as Parameters<TaskContext["emit"]>[0]);
         });
         let msgSeq = 0;
         let currentMsg = `m${++msgSeq}`;
@@ -1603,6 +1603,7 @@ export function createStrandsAgent(options: StrandsRunnerOptions): Agent {
               }
             } else if (ev.type === "afterModelCallEvent") {
               if (!ev.error) {
+                await ctx.commitModelResponse(currentMsg);
                 consecutiveErrors = 0;
                 modelTurns += 1;
                 if (

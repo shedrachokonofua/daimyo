@@ -634,6 +634,18 @@ export class Agent {
     if (signal.aborted) aborted.resolve();
     else signal.addEventListener("abort", () => aborted.resolve(), { once: true });
     let emitted = Promise.withResolvers<void>();
+    // Preserve intent/result order even if the handler emits without awaiting.
+    // Only durability boundaries hold the handler. Live deltas bypass storage.
+    let journalTail = Promise.resolve();
+    const append = (event: Record<string, unknown>): Promise<void> => {
+      const post = journalTail.then(() => this.journal(task, event));
+      this.journalPosts.add(post);
+      // A boundary must also fail if an earlier block never reached the sidecar.
+      journalTail = post;
+      const forget = () => this.journalPosts.delete(post);
+      void post.then(forget, forget);
+      return post;
+    };
     const ctx = new TaskContext({
       task: scope,
       config: this.config,
@@ -643,6 +655,15 @@ export class Agent {
         if (task.closed) return;
         task.events.push(event);
         emitted.resolve();
+        const kind = event["type"];
+        if (kind === "text_delta" || !journalEnabled()) return;
+        const boundary = kind === "tool_call" || kind === "tool_result" || kind === "checkpoint";
+        const post = append(event);
+        if (boundary) return post;
+      },
+      commitResponse: async (message) => {
+        if (task.closed || !journalEnabled()) return;
+        await append({ type: "checkpoint", label: "model_response", state: { message } });
       },
       signal,
     });
@@ -733,7 +754,6 @@ export class Agent {
     }
     task.history.push(statusMessage);
     await this.setStatus(task, a2a.STATE_WORKING, statusMessage, false);
-    this.journal(task, event);
   }
 
   /**
@@ -762,24 +782,14 @@ export class Agent {
     await fetch(journalUrl("sync"), { method: "POST" }).catch(() => undefined);
   }
 
-  /**
-   * Posts one event to the sidecar's journal (§8.7), fire-and-forget.
-   *
-   * The sidecar assigns the sequence and streams the event to the org
-   * bucket; a pod that does not journal (`DAIMYO_JOURNAL` unset) posts
-   * nothing. A failed post is dropped: the journal is a recovery point, not
-   * a delivery guarantee — the A2A stream above is what the engine relays.
-   */
-  private journal(task: Task, event: Record<string, unknown>): void {
-    if (!journalEnabled()) return;
-    const body = JSON.stringify([{ turn: task.turn, event }]);
-    const post = fetch(journalUrl(), {
+  private async journal(task: Task, event: Record<string, unknown>): Promise<void> {
+    const response = await fetch(journalUrl(), {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body,
-    }).catch(() => undefined);
-    this.journalPosts.add(post);
-    void post.finally(() => this.journalPosts.delete(post));
+      body: JSON.stringify([{ turn: task.turn, event }]),
+    });
+    await response.body?.cancel();
+    if (!response.ok) throw new Error(`journal event rejected: HTTP ${response.status}`);
   }
 
   /** Resolves once every journal post so far has landed; a test seam (§8.7). */

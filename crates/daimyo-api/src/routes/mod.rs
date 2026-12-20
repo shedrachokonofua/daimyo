@@ -142,6 +142,10 @@ fn authenticated_routes(
         .route("/v1/sessions/{id}/inbox", post(sessions::post_inbox))
         .route("/v1/sessions/{id}/machine", get(sessions::get_machine))
         .route(
+            "/v1/sessions/{id}/machine/execution",
+            post(sessions::execution),
+        )
+        .route(
             "/v1/sessions/{id}/machine/explain",
             post(sessions::explain_machine),
         )
@@ -154,6 +158,7 @@ fn authenticated_routes(
             "/v1/swarms/{id}/triggers/{name}",
             axum::routing::put(swarms::put_swarm_trigger).delete(swarms::delete_swarm_trigger),
         )
+        .route("/v1/swarms/{id}/machine/execution", post(swarms::execution))
         .route(
             "/v1/swarms/{id}/machine/explain",
             post(swarms::explain_swarm_machine),

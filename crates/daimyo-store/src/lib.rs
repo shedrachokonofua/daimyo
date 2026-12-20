@@ -18,6 +18,7 @@ pub mod data_stores;
 pub mod deskplane_cleanup;
 pub mod endpoints;
 pub mod event_waits;
+pub mod execution;
 pub mod file_sets;
 pub mod files;
 pub mod git_identities;

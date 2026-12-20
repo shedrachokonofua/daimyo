@@ -19,6 +19,7 @@ use tracing::warn;
 use daimyo_archive::journal::{self, MANIFEST_KEY, Manifest};
 use daimyo_authz::Action;
 use daimyo_store::audit::Decision;
+use daimyo_store::execution::{self, WorkspaceRestore};
 use daimyo_store::{audit, idempotency, sessions, tasks};
 use daimyo_types::events::{CloudEvent, SESSION_V1, session_resource, session_subject, source};
 use daimyo_types::ids::{AgentName, OrgName, ProjectName, SessionId, TaskId};
@@ -117,6 +118,17 @@ impl Sessions {
         id: &SessionId,
         req: &RewindSession,
     ) -> Result<Rewind, Problem> {
+        self.rewind_with_checkpoint(principal, id, req, None).await
+    }
+
+    /// Commit a preflighted controller cut with its transcript and workspace intent.
+    pub async fn rewind_with_checkpoint(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        req: &RewindSession,
+        checkpoint: Option<(i64, String)>,
+    ) -> Result<Rewind, Problem> {
         let deps = &self.deps;
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         let row = load_row(&mut tx, id).await?;
@@ -138,6 +150,7 @@ impl Sessions {
         if replay {
             let session = load_view(&mut tx, id).await?;
             tx.commit().await.map_err(unavailable)?;
+            finish_restore(deps, id.as_str()).await?;
             let turn = self.queue_message(principal, id, req).await?;
             return Ok(Rewind { session, turn });
         }
@@ -161,6 +174,37 @@ impl Sessions {
             )));
         }
 
+        if let Some((number, token)) = &checkpoint {
+            drop(tx);
+            let preview = self
+                .execution(
+                    principal,
+                    id,
+                    crate::machine_host::history::Request::Restore {
+                        checkpoint: *number,
+                        token: None,
+                    },
+                )
+                .await?;
+            if req.restore != Restore::Both
+                || preview["plan"]["rewindToTurn"] != req.to_turn
+                || preview["token"] != *token
+            {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail("rewind must match the checkpoint preview and restore both"));
+            }
+        } else {
+            if crate::machine_host::instance_of(&mut tx, id.as_str())
+                .await?
+                .is_some()
+            {
+                return Err(Problem::new(ProblemKind::Conflict).with_detail(
+                    "machine rewind requires an execution checkpoint and preview token",
+                ));
+            }
+            drop(tx);
+        }
+
         // The live pod is stopped before the rewind opens its transaction:
         // the wait never holds the row lock, which the supervisor needs to
         // record a replacement pod or go cold while it runs — the same rule
@@ -169,7 +213,6 @@ impl Sessions {
         // resurrect the turns the rewind is about to drop. Nothing has
         // changed yet when the pod does not go away within the bound.
         let pod = row.pod_handle.clone();
-        drop(tx);
         if let Some(pod) = pod {
             stop_pod(deps, &pod).await?;
         }
@@ -183,6 +226,30 @@ impl Sessions {
             .ok_or_else(|| not_found(id))?;
         if state.is_terminal() {
             return Err(closed(id));
+        }
+        let replay = idempotency::get(&mut tx, org.as_str(), REWIND_SCOPE, &req.idempotency_key)
+            .await
+            .map_err(unavailable)?
+            .is_some();
+        if replay {
+            let session = load_view(&mut tx, id).await?;
+            tx.commit().await.map_err(unavailable)?;
+            finish_restore(deps, id.as_str()).await?;
+            let turn = self.queue_message(principal, id, req).await?;
+            return Ok(Rewind { session, turn });
+        }
+
+        if execution::restoring(&mut tx, id.as_str())
+            .await
+            .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::Conflict).with_detail("session is restoring"));
+        }
+        let machine = crate::machine_host::instance_of(&mut tx, id.as_str()).await?;
+        if machine.is_some() != checkpoint.is_some() {
+            return Err(
+                Problem::new(ProblemKind::Conflict).with_detail("machine attachment changed")
+            );
         }
         if sessions::busy(&mut tx, id).await.map_err(unavailable)? {
             return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
@@ -204,6 +271,36 @@ impl Sessions {
                 "toTurn {} is past the session's latest turn {latest}",
                 req.to_turn
             )));
+        }
+
+        let exact = checkpoint.is_some();
+        if let (Some(machine), Some((number, token))) = (machine, checkpoint) {
+            if req.to_turn != 0
+                && !turns.iter().any(|t| {
+                    t.superseded_at.is_none()
+                        && t.turn.map(i64::from) == Some(i64::from(req.to_turn))
+                })
+            {
+                return Err(Problem::new(ProblemKind::Conflict)
+                    .with_detail("checkpoint turn was superseded"));
+            }
+            daimyo_store::vfs::lock_table(&mut tx, &row.org_id, &row.id)
+                .await
+                .map_err(unavailable)?;
+            let locked = daimyo_store::machines::lock(&mut tx, &machine.id)
+                .await
+                .map_err(unavailable)?
+                .ok_or_else(|| not_found(id))?;
+            crate::machine_host::history::restore(
+                deps,
+                &mut tx,
+                principal,
+                &locked,
+                number,
+                Some(&token),
+                Some(req.to_turn),
+            )
+            .await?;
         }
 
         // The pod the row names now that the rewind holds the lock: writes
@@ -249,10 +346,16 @@ impl Sessions {
                 let namespace = daimyo_types::crd::tasks_namespace(&org);
                 if req.to_turn == 0 {
                     if let Some(pvc) = current_pvc {
-                        deps.backend
-                            .delete_workspace_pvc(&namespace, pvc)
-                            .await
-                            .map_err(unavailable)?;
+                        execution::stage(
+                            &mut tx,
+                            id.as_str(),
+                            &WorkspaceRestore::Retire {
+                                namespace,
+                                pvc: pvc.into(),
+                            },
+                        )
+                        .await
+                        .map_err(unavailable)?;
                     }
                     sessions::clear_workspace_volume(&mut tx, id)
                         .await
@@ -263,17 +366,33 @@ impl Sessions {
                         &format!("t{}", req.to_turn),
                     );
                     if let Some(pvc) = current_pvc {
-                        deps.backend
-                            .delete_workspace_pvc(&namespace, pvc)
-                            .await
-                            .map_err(unavailable)?;
+                        execution::stage(
+                            &mut tx,
+                            id.as_str(),
+                            &WorkspaceRestore::Retire {
+                                namespace,
+                                pvc: pvc.into(),
+                            },
+                        )
+                        .await
+                        .map_err(unavailable)?;
                     }
                     sessions::clear_workspace_pvc(&mut tx, id, Some(&target_snap))
                         .await
                         .map_err(unavailable)?;
                 }
-            } else if i64::from(req.to_turn) < i64::from(latest) {
-                cut_manifest(deps, &row, req.to_turn).await?;
+            } else if i64::from(req.to_turn) < i64::from(latest)
+                && let Some(work) = cut_manifest(
+                    deps,
+                    current.as_ref().ok_or_else(|| not_found(id))?,
+                    req.to_turn,
+                    exact,
+                )
+                .await?
+            {
+                execution::stage(&mut tx, id.as_str(), &work)
+                    .await
+                    .map_err(unavailable)?;
             }
         }
 
@@ -284,6 +403,24 @@ impl Sessions {
                     && i64::from(turn.turn.unwrap_or(0)) > i64::from(req.to_turn)
             })
             .collect();
+        if !dropped.is_empty() {
+            // A cold resume must not recover state from a superseded turn.
+            // Keep snapshot_seq monotonic so future uploads use fresh keys.
+            let agent = super::fork::checkpoint_at(&mut tx, id, req.to_turn).await?;
+            sqlx::query(
+                "UPDATE sessions SET checkpoint=$2,
+                 workspace_ref=CASE WHEN $3 THEN NULL ELSE workspace_ref END,
+                 workspace_bytes=CASE WHEN $3 THEN NULL ELSE workspace_bytes END,
+                 workspace_journal_position=CASE WHEN $3 THEN NULL ELSE workspace_journal_position END
+                 WHERE id=$1",
+            )
+            .bind(id.as_str())
+            .bind(agent.map(sqlx::types::Json))
+            .bind(req.restore == Restore::Both)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
         let dropped_turns: Vec<i32> = dropped.iter().filter_map(|turn| turn.turn).collect();
         let rewind_id = TaskId::generate();
         for turn in &dropped {
@@ -346,6 +483,7 @@ impl Sessions {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
+        finish_restore(deps, id.as_str()).await?;
         let turn = self.queue_message(principal, id, req).await?;
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
         let session = load_view(&mut tx, id).await?;
@@ -384,7 +522,7 @@ impl Sessions {
     }
 }
 
-/// Writes the session's manifest filtered at `to_turn`, the cut a fork makes
+/// Plans the session's manifest filtered at `to_turn`, the cut a fork makes
 /// (§8.7). A journal that cannot be read, or that has no turn tags, refuses
 /// the rewind: restoring the latest state for an earlier turn would keep the
 /// turns the caller dropped. A session with no journal yet has nothing to cut.
@@ -392,15 +530,24 @@ async fn cut_manifest(
     deps: &Arc<EngineDeps>,
     row: &sessions::SessionRow,
     to_turn: u32,
-) -> Result<(), Problem> {
+    exact: bool,
+) -> Result<Option<WorkspaceRestore>, Problem> {
+    let missing = || {
+        if exact && row.workspace_ref.is_some() {
+            Err(Problem::new(ProblemKind::Conflict)
+                .with_detail("cannot recover checkpoint workspace without its journal"))
+        } else {
+            Ok(None)
+        }
+    };
     let Some(archive) = deps.archive.as_ref() else {
-        return Ok(());
+        return missing();
     };
     let Some(bucket) = crate::journal::org_bucket(deps, &row.org_id)
         .await
         .map_err(unavailable)?
     else {
-        return Ok(());
+        return missing();
     };
     let prefix = journal::session_prefix(&row.project, &row.agent, &row.id);
     let key = format!("{prefix}{MANIFEST_KEY}");
@@ -408,7 +555,7 @@ async fn cut_manifest(
         .await
         .map_err(unavailable)?
     else {
-        return Ok(());
+        return missing();
     };
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|err| {
         unavailable(format!(
@@ -418,11 +565,70 @@ async fn cut_manifest(
     if !manifest.has_turn_tags() {
         return Err(Problem::new(ProblemKind::Conflict).with_detail(NO_TURN_BOUNDARIES));
     }
-    let body = serde_json::to_vec(&manifest.forked(to_turn)).expect("a manifest serializes");
-    journal::write_object(archive.stores(), &bucket, &key, body.into())
+    let cut = if exact {
+        manifest.checkpoint_cut(to_turn).ok_or_else(|| {
+            Problem::new(ProblemKind::Conflict)
+                .with_detail("checkpoint workspace is outside the retained journal")
+        })?
+    } else {
+        manifest.forked(to_turn)
+    };
+    let body = serde_json::to_value(cut).map_err(unavailable)?;
+    Ok(Some(WorkspaceRestore::Manifest { bucket, key, body }))
+}
+
+/// The only publisher. A failed PUT or lost process rolls the claim back.
+/// The supervisor, a request replay and the periodic sweep all converge here.
+pub(super) async fn finish_restore(deps: &EngineDeps, id: &str) -> Result<(), Problem> {
+    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+    if let Some(work) = execution::take_restore(&mut tx, id)
         .await
-        .map_err(unavailable)?;
-    Ok(())
+        .map_err(unavailable)?
+    {
+        match work {
+            WorkspaceRestore::Manifest { bucket, key, body } => {
+                let archive = deps
+                    .archive
+                    .as_ref()
+                    .ok_or_else(|| unavailable("workspace archive unavailable"))?;
+                journal::write_object(
+                    archive.stores(),
+                    &bucket,
+                    &key,
+                    serde_json::to_vec(&body).map_err(unavailable)?.into(),
+                )
+                .await
+                .map_err(unavailable)?;
+            }
+            WorkspaceRestore::Retire { namespace, pvc } => {
+                deps.backend
+                    .delete_workspace_pvc(&namespace, &pvc)
+                    .await
+                    .map_err(unavailable)?;
+            }
+        }
+    }
+    tx.commit().await.map_err(unavailable)
+}
+
+pub(super) async fn recover(deps: &EngineDeps) {
+    let pending = match deps.store.engine_conn().await {
+        Ok(mut conn) => execution::interrupted(&mut conn).await,
+        Err(error) => {
+            warn!(%error,"cannot scan workspace restorations");
+            return;
+        }
+    };
+    match pending {
+        Ok(ids) => {
+            for id in ids {
+                if let Err(error) = finish_restore(deps, &id).await {
+                    warn!(%id,?error,"workspace remains restoring");
+                }
+            }
+        }
+        Err(error) => warn!(%error,"cannot scan workspace restorations"),
+    }
 }
 
 /// Stops the session's live pod and waits until the backend no longer knows

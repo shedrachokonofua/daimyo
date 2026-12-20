@@ -15,6 +15,7 @@
 
 pub mod cedar;
 pub mod doc;
+mod restoration;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -30,7 +30,7 @@ pub(super) async fn store_write(
     op: &str,
     fence: Option<&str>,
     key: &str,
-) -> Result<(), Problem> {
+) -> Result<bool, Problem> {
     let mut sp = conn.begin().await.map_err(unavailable)?;
     let result = crate::stores::machine_write(
         deps, &mut sp, instance, store, collection, record, value, op, fence, key,
@@ -68,7 +68,7 @@ pub(super) async fn store_write(
         Some(format!("store-{name}:{key}")),
     )
     .await?;
-    Ok(())
+    Ok(name == "written")
 }
 
 /// Effects a decision adds after its commit: deliveries to other
