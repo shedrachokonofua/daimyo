@@ -6873,3 +6873,94 @@ async fn machine_approvals_expire_into_the_machine_and_close_with_it() {
         .unwrap_err();
     assert_eq!(err.kind, ProblemKind::Conflict, "{err:?}");
 }
+
+#[tokio::test]
+async fn outbox_commits_member_projection_before_board_settlement_and_delivery() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let item = api
+        .create_item(
+            &owner,
+            &swarm.id,
+            &daimyo_engine::swarm::CreateSwarmItem {
+                title: "review".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let spec = serde_json::from_value(json!({
+        "machine":{"initial":"waiting","states":{"waiting":{"on":[]}}}
+    }))
+    .unwrap();
+    let machine = api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    // Fault after deliver increments next_seq, inside the test database.
+    sqlx::query("ALTER TABLE machine_inbox ADD CONSTRAINT inject_failure CHECK (name <> 'fault')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // A member event updates swarms.seq. The next board operation locks that
+    // same swarm, and a later delivery must survive even a refused effect.
+    for body in [
+        json!({"effect":"memberState","swarm":swarm.id,"alias":"recon","from":"busy","to":"idle"}),
+        json!({"effect":"settleBoard","item":item.id,"outcome":"done","result":{"ok":true}}),
+        json!({"effect":"settleBoard","item":item.id,"outcome":"accepted"}),
+        json!({"effect":"deliver","instance":machine.instance_id,"kind":"signal","name":"fault","dedupe":"fault"}),
+        json!({"effect":"deliver","instance":machine.instance_id,"kind":"signal","name":"ready","dedupe":"review-ready"}),
+    ] {
+        daimyo_store::machines::push_effect(
+            &mut conn,
+            &machine.instance_id,
+            h.org.as_str(),
+            machine.journal_seq,
+            &body,
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        daimyo_engine::machine_host::tick(&h.deps),
+    )
+    .await
+    .expect("the reconciler waited on its own swarm lock")
+    .unwrap();
+    let rows: Vec<(String, i32)> = sqlx::query_as(
+        "SELECT status,attempts FROM machine_effects WHERE instance_id=$1 ORDER BY id",
+    )
+    .bind(&machine.instance_id)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        ["applied", "applied", "applied", "pending", "applied"].map(|s| (s.to_owned(), 1))
+    );
+    assert_eq!(
+        api.get_item(&owner, &swarm.id, &item.id)
+            .await
+            .unwrap()
+            .accepted_by,
+        Some(format!("machine:{}", machine.instance_id))
+    );
+    sqlx::query("ALTER TABLE machine_inbox DROP CONSTRAINT inject_failure")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let retried: (String,i32) = sqlx::query_as(
+        "SELECT status,attempts FROM machine_effects WHERE instance_id=$1 AND effect->>'name'='fault'",
+    ).bind(&machine.instance_id).fetch_one(&mut conn).await.unwrap();
+    assert_eq!(retried, ("applied".to_owned(), 2));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machine_inbox WHERE instance_id=$1 AND name='ready'",
+    )
+    .bind(&machine.instance_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}

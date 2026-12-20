@@ -831,14 +831,30 @@ pub async fn claim_effects(
     instance_id: Option<&str>,
     limit: i64,
 ) -> Result<Vec<EffectRow>> {
+    claim_effects_after(conn, instance_id, 0, limit).await
+}
+
+/// Claim the next pending non-call effect in a pass. The cursor is local to
+/// the pass so failed and skipped rows are eligible again on the next tick.
+pub async fn claim_next_effect(conn: &mut PgConnection, after: i64) -> Result<Option<EffectRow>> {
+    Ok(claim_effects_after(conn, None, after, 1).await?.pop())
+}
+
+async fn claim_effects_after(
+    conn: &mut PgConnection,
+    instance_id: Option<&str>,
+    after: i64,
+    limit: i64,
+) -> Result<Vec<EffectRow>> {
     let rows = sqlx::query(
         "SELECT id, instance_id, journal_seq, ordinal, effect, attempts FROM machine_effects \
-         WHERE status = 'pending' AND ($1::text IS NULL OR instance_id = $1) \
+         WHERE id > $3 AND status = 'pending' AND ($1::text IS NULL OR instance_id = $1) \
            AND effect->>'effect' IS DISTINCT FROM 'call' \
          ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
     )
     .bind(instance_id)
     .bind(limit)
+    .bind(after)
     .fetch_all(conn)
     .await?;
     rows.into_iter()

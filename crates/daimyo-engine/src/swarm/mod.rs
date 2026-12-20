@@ -1806,17 +1806,29 @@ impl Swarms {
         id: &SwarmId,
         req: &CreateSwarmItem,
     ) -> Result<SwarmItemView, Problem> {
-        validate_item_request(req)?;
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let caller = admission::caller_context(&mut tx, principal).await;
-        let swarm = lock_swarm(&mut tx, id).await?;
+        let view = self.create_item_in(&mut tx, principal, id, req).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    async fn create_item_in(
+        &self,
+        conn: &mut PgConnection,
+        principal: &Principal,
+        id: &SwarmId,
+        req: &CreateSwarmItem,
+    ) -> Result<SwarmItemView, Problem> {
+        validate_item_request(req)?;
+        let caller = admission::caller_context(conn, principal).await;
+        let swarm = lock_swarm(conn, id).await?;
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
         ensure_open(&swarm)?;
-        let mut edges = swarms::all_item_edges(&mut tx, id)
+        let mut edges = swarms::all_item_edges(conn, id)
             .await
             .map_err(unavailable)?;
         if let Some(key) = &req.key
-            && !swarms::items_by_key(&mut tx, id, std::slice::from_ref(key))
+            && !swarms::items_by_key(conn, id, std::slice::from_ref(key))
                 .await
                 .map_err(unavailable)?
                 .is_empty()
@@ -1824,9 +1836,7 @@ impl Swarms {
             return Err(Problem::new(ProblemKind::Conflict)
                 .with_detail(format!("swarm {id} already has an item keyed {key}")));
         }
-        let view = insert_item_locked(&mut tx, principal, &swarm, req, &mut edges).await?;
-        tx.commit().await.map_err(unavailable)?;
-        Ok(view)
+        insert_item_locked(conn, principal, &swarm, req, &mut edges).await
     }
 
     /// Creates a keyed batch of items, a DAG, in one transaction on `conn`
@@ -2073,15 +2083,21 @@ impl Swarms {
         id: &SwarmId,
         item_id: &SwarmItemId,
     ) -> Result<SwarmItemView, Problem> {
-        let (row, caller) = {
-            let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-            let row = load_swarm(&mut conn, id).await?;
-            let caller = admission::caller_context(&mut conn, principal).await;
-            (row, caller)
-        };
-        authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
         let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        let item = swarms::get_item(&mut conn, id, item_id)
+        self.get_item_in(&mut conn, principal, id, item_id).await
+    }
+
+    async fn get_item_in(
+        &self,
+        conn: &mut PgConnection,
+        principal: &Principal,
+        id: &SwarmId,
+        item_id: &SwarmItemId,
+    ) -> Result<SwarmItemView, Problem> {
+        let row = load_swarm(conn, id).await?;
+        let caller = admission::caller_context(conn, principal).await;
+        authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
+        let item = swarms::get_item(conn, id, item_id)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found_item(item_id))?;
@@ -2110,20 +2126,18 @@ impl Swarms {
 
     /// Accepts as a named engine acceptor (`machine:<instance>`), with
     /// `principal`'s authority over the swarm.
-    pub(crate) async fn accept_as(
+    pub(crate) async fn accept_as_in(
         &self,
+        conn: &mut PgConnection,
         principal: &Principal,
         id: &SwarmId,
         item_id: &SwarmItemId,
         acceptor: &str,
     ) -> Result<SwarmItemView, Problem> {
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let caller = admission::caller_context(&mut tx, principal).await;
-        let swarm = lock_swarm(&mut tx, id).await?;
+        let caller = admission::caller_context(conn, principal).await;
+        let swarm = lock_swarm(conn, id).await?;
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
-        let view = accept_in(&mut tx, &swarm, item_id, acceptor, principal).await?;
-        tx.commit().await.map_err(unavailable)?;
-        Ok(view)
+        accept_in(conn, &swarm, item_id, acceptor, principal).await
     }
 
     /// Lists work items of `id`, optionally filtered by `status` and/or `assignee`.
@@ -2158,6 +2172,22 @@ impl Swarms {
         item_id: &SwarmItemId,
         req: &PatchSwarmItemReq,
     ) -> Result<SwarmItemView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let view = self
+            .patch_item_in(&mut tx, principal, id, item_id, req)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(view)
+    }
+
+    async fn patch_item_in(
+        &self,
+        conn: &mut PgConnection,
+        principal: &Principal,
+        id: &SwarmId,
+        item_id: &SwarmItemId,
+        req: &PatchSwarmItemReq,
+    ) -> Result<SwarmItemView, Problem> {
         if let Some(title) = &req.title {
             validate_item_text(title, req.description.as_deref().unwrap_or(""))?;
         } else if let Some(desc) = &req.description
@@ -2186,18 +2216,17 @@ impl Swarms {
             )));
         }
 
-        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let caller = admission::caller_context(&mut tx, principal).await;
-        let swarm = lock_swarm(&mut tx, id).await?;
+        let caller = admission::caller_context(conn, principal).await;
+        let swarm = lock_swarm(conn, id).await?;
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
         ensure_open(&swarm)?;
 
         let org = swarm.org().map_err(row_unreadable)?;
         let project = swarm.project_name().map_err(row_unreadable)?;
-        let (actor, next_hop, is_owner) = resolve_actor_and_hop(&mut tx, principal, &swarm).await?;
+        let (actor, next_hop, is_owner) = resolve_actor_and_hop(conn, principal, &swarm).await?;
         let (author_kind, author_principal) = author_of(principal);
 
-        let existing = swarms::get_item(&mut tx, id, item_id)
+        let existing = swarms::get_item(conn, id, item_id)
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found_item(item_id))?;
@@ -2226,10 +2255,12 @@ impl Swarms {
             Ok(()) => {}
             Err(daimyo_kernel::board::Refusal::Leased) => {
                 let holder = existing.assignee.as_deref().unwrap_or("another member");
-                let exp = existing.lease_expires_at.expect("checked active");
+                let until = existing
+                    .lease_expires_at
+                    .map(|exp| format!(" until {}", exp.to_rfc3339()))
+                    .unwrap_or_default();
                 return Err(Problem::new(ProblemKind::Conflict).with_detail(format!(
-                    "swarm item {item_id} is leased by {holder:?} until {}",
-                    exp.to_rfc3339()
+                    "swarm item {item_id} is leased by {holder:?}{until}"
                 )));
             }
             Err(daimyo_kernel::board::Refusal::Reserved) => {
@@ -2260,7 +2291,7 @@ impl Swarms {
                 .validate(result)
                 .map_err(|e| invalid(format!("resultSchema at {}: {e}", e.instance_path())))?;
         }
-        daimyo_store::board::set_actor(&mut tx, &actor)
+        daimyo_store::board::set_actor(conn, &actor)
             .await
             .map_err(unavailable)?;
         let lease_expired = existing.status == SwarmItemStatus::InProgress
@@ -2302,11 +2333,11 @@ impl Swarms {
         };
 
         let assignee_row = match &effective_assignee {
-            Some(Some(alias)) => session_assignee(&mut tx, id, alias).await?,
+            Some(Some(alias)) => session_assignee(conn, id, alias).await?,
             _ => None,
         };
 
-        let edges = swarms::all_item_edges(&mut tx, id)
+        let edges = swarms::all_item_edges(conn, id)
             .await
             .map_err(unavailable)?;
         let new_blocked_by = req.blocked_by.as_ref().map(|ids| dedup_ids(ids));
@@ -2315,7 +2346,7 @@ impl Swarms {
         }
 
         let updated = swarms::patch_item_cas(
-            &mut tx,
+            conn,
             id,
             item_id,
             req.version,
@@ -2340,7 +2371,7 @@ impl Swarms {
 
         let view = item_view_of(&updated)?;
         swarms::append_event(
-            &mut tx,
+            conn,
             id,
             &org,
             &project,
@@ -2374,14 +2405,14 @@ impl Swarms {
                 .all(|dep| status_map.get(dep) == Some(&SwarmItemStatus::Done))
         {
             enqueue_item_wake(
-                &mut tx, &swarm, &org, &project, &member, &updated, "assigned", &actor, next_hop,
+                conn, &swarm, &org, &project, &member, &updated, "assigned", &actor, next_hop,
             )
             .await?;
         }
 
         // 2. Unblock wake: if this item just transitioned to Done, wake newly unblocked dependents.
         if existing.status != SwarmItemStatus::Done && updated.status == SwarmItemStatus::Done {
-            let dependents = swarms::dependents_of(&mut tx, id, &updated.id)
+            let dependents = swarms::dependents_of(conn, id, &updated.id)
                 .await
                 .map_err(unavailable)?;
             for dep in dependents {
@@ -2396,7 +2427,7 @@ impl Swarms {
                 if dep.status == SwarmItemStatus::Blocked {
                     let dep_id = parse::<SwarmItemId>("swarm item", &dep.id)?;
                     let _ = swarms::patch_item_cas(
-                        &mut tx,
+                        conn,
                         id,
                         &dep_id,
                         dep.version,
@@ -2410,12 +2441,12 @@ impl Swarms {
                 }
                 if dep.wake_on_unblock
                     && let Some(alias) = &dep.assignee
-                    && let Some(member) = swarms::find_member_by_alias(&mut tx, id, alias)
+                    && let Some(member) = swarms::find_member_by_alias(conn, id, alias)
                         .await
                         .map_err(unavailable)?
                 {
                     enqueue_item_wake(
-                        &mut tx,
+                        conn,
                         &swarm,
                         &org,
                         &project,
@@ -2431,10 +2462,9 @@ impl Swarms {
         }
 
         if updated.status.is_terminal() {
-            maybe_emit_idle(&mut tx, &swarm).await?;
+            maybe_emit_idle(conn, &swarm).await?;
         }
 
-        tx.commit().await.map_err(unavailable)?;
         Ok(view)
     }
 

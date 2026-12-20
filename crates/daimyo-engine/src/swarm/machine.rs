@@ -391,7 +391,8 @@ pub(crate) async fn apply_effect(
                         .collect::<Result<Vec<_>, String>>()?;
                     let role = assignee.and_then(|a| a.strip_prefix("role:"));
                     let item = swarms_api
-                        .create_item(
+                        .create_item_in(
+                            conn,
                             &principal,
                             &swarm,
                             &CreateSwarmItem {
@@ -480,13 +481,13 @@ pub(crate) async fn apply_effect(
                 }
                 let acceptor = format!("machine:{}", instance.id);
                 let view = swarms_api
-                    .accept_as(&principal, &swarm, &item, &acceptor)
+                    .accept_as_in(conn, &principal, &swarm, &item, &acceptor)
                     .await
                     .map_err(problem)?;
                 return Ok(json!({"item": item.to_string(), "acceptedBy": view.accepted_by}));
             }
             let current = swarms_api
-                .get_item(&principal, &swarm, &item)
+                .get_item_in(conn, &principal, &swarm, &item)
                 .await
                 .map_err(problem)?;
             if current.status.is_terminal() {
@@ -497,7 +498,8 @@ pub(crate) async fn apply_effect(
                 _ => SwarmItemStatus::Done,
             };
             let settled = swarms_api
-                .patch_item(
+                .patch_item_in(
+                    conn,
                     &principal,
                     &swarm,
                     &item,

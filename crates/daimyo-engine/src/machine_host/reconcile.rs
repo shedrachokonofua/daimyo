@@ -10,7 +10,7 @@ use daimyo_types::crd::AgentTrust;
 use daimyo_types::machine::{AuthorKind, EventKind};
 use daimyo_types::problem::Problem;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Acquire, PgConnection};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
@@ -101,20 +101,35 @@ pub async fn tick(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     worked |= sweep_leases(deps).await?;
     // Swarm role pools and deadlock detection (#15, #20).
     worked |= crate::swarm::machine::reconcile(deps).await?;
-    // Outboxed effects.
-    {
+    // One claim per transaction. A member projection updates swarms.seq.
+    // Carrying that lock into a subsequent effect that opens its own swarm
+    // transaction makes the reconciler wait on itself. Advance even on a
+    // refusal so one bad row cannot exhaust its retry budget in one tick.
+    let mut after = 0;
+    for _ in 0..64 {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        let effects = machines::claim_effects(&mut tx, None, 64)
+        let Some(effect) = machines::claim_next_effect(&mut tx, after)
+            .await
+            .map_err(unavailable)?
+        else {
+            tx.commit().await.map_err(unavailable)?;
+            break;
+        };
+        // Roll back partial local writes on error while retaining the claim
+        // so even a SQL error can be recorded against this attempt.
+        let mut work = tx.begin().await.map_err(unavailable)?;
+        let outcome = apply_outboxed(deps, &mut work, &effect).await;
+        if outcome.is_ok() {
+            work.commit().await.map_err(unavailable)?;
+        } else {
+            work.rollback().await.map_err(unavailable)?;
+        }
+        machines::finish_effect(&mut tx, effect.id, outcome, EFFECT_ATTEMPTS)
             .await
             .map_err(unavailable)?;
-        for effect in &effects {
-            let outcome = apply_outboxed(deps, &mut tx, effect).await;
-            machines::finish_effect(&mut tx, effect.id, outcome, EFFECT_ATTEMPTS)
-                .await
-                .map_err(unavailable)?;
-        }
-        worked |= !effects.is_empty();
         tx.commit().await.map_err(unavailable)?;
+        after = effect.id;
+        worked = true;
     }
     Ok(worked)
 }
