@@ -1489,7 +1489,17 @@ impl Swarms {
         id: &SwarmId,
         item: &machine_host::DeliverItem,
     ) -> Result<machine_host::Delivered, Problem> {
-        let kind = machine_host::deliverable_item(item)?;
+        self.deliver_with_policy(principal, id, item, false).await
+    }
+
+    /// Strict signals must settle in the delivery transaction.
+    pub async fn deliver_with_policy(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        item: &machine_host::DeliverItem,
+        strict: bool,
+    ) -> Result<machine_host::Delivered, Problem> {
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
         let caller = crate::admission::caller_context(&mut tx, principal).await;
         let swarm = lock_swarm(&mut tx, id).await?;
@@ -1502,7 +1512,7 @@ impl Swarms {
                     .with_detail(format!("swarm {id} runs no active machine"))
             })?;
         let delivered =
-            machine_host::deliver_item(&self.deps, &mut tx, principal, &instance, kind, item)
+            machine_host::deliver_item(&self.deps, &mut tx, principal, &instance, strict, item)
                 .await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(delivered)

@@ -1819,6 +1819,9 @@ pub async fn fork_session(
 #[derive(Debug, serde::Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InboxRequest {
+    /// Roll back a new signal if the machine leaves it pending (HTTP 409).
+    #[serde(default)]
+    pub strict: bool,
     /// `message` (the default) or `signal`.
     #[serde(default)]
     pub kind: Option<String>,
@@ -1932,7 +1935,11 @@ pub async fn post_inbox(
         input: body.input,
         idempotency_key: key,
     };
-    match state.sessions().deliver(&principal, &session, &item).await {
+    match state
+        .sessions()
+        .deliver_with_policy(&principal, &session, &item, body.strict)
+        .await
+    {
         Ok(delivered) => Json(DeliveredDoc {
             item: serde_json::to_value(&delivered.item).unwrap_or_default(),
             duplicate: delivered.duplicate,

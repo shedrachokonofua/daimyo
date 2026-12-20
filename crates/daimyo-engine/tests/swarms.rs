@@ -7572,3 +7572,57 @@ async fn lifecycle_diagnostics_distinguish_waiting_from_overdue_work() {
     assert!(d.budget_exhausted);
     assert!(d.failed_renewals.is_empty());
 }
+
+#[tokio::test]
+async fn strict_signal_requires_settlement_and_preserves_original_receipts() {
+    let h = SwarmHarness::new().await;
+    let api = h.swarms();
+    let s = board_swarm(&h, false).await;
+    let spec = serde_json::from_value(json!({"machine":{"initial":"idle","states":{
+        "idle":{"on":[{"event":{"kind":"signal","name":"go"},"to":"working"}]},
+        "working":{"on":[{"event":{"kind":"signal","name":"finish"},"to":"idle"}]}
+    }}}))
+    .unwrap();
+    api.attach_machine(&h.owner(), &s.id, &spec).await.unwrap();
+    let signal = |name: &str| daimyo_engine::machine_host::DeliverItem {
+        kind: "signal".into(),
+        name: Some(name.into()),
+        input: json!({}),
+        idempotency_key: name.into(),
+    };
+    for name in ["typo", "finish"] {
+        let err = api
+            .deliver_with_policy(&h.owner(), &s.id, &signal(name), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ProblemKind::Conflict);
+    }
+    assert_eq!(
+        api.flat_view(&h.owner(), &s.id)
+            .await
+            .unwrap()
+            .diagnostics
+            .activity
+            .pending_signals,
+        0
+    );
+    let pending = api
+        .deliver(&h.owner(), &s.id, &signal("typo"))
+        .await
+        .unwrap();
+    assert_eq!(pending.item.status, "pending");
+    let original = api
+        .deliver_with_policy(&h.owner(), &s.id, &signal("typo"), true)
+        .await
+        .unwrap();
+    assert!(original.duplicate);
+    assert_eq!(original.item.id, pending.item.id);
+    for name in ["go", "finish"] {
+        let result = api
+            .deliver_with_policy(&h.owner(), &s.id, &signal(name), true)
+            .await
+            .unwrap();
+        assert!(!result.duplicate);
+        assert_eq!(result.item.status, "consumed");
+    }
+}

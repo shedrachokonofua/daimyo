@@ -1619,6 +1619,9 @@ pub async fn get_swarm_machine(
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwarmInboxRequest {
+    /// Roll back a new signal if the machine leaves it pending (HTTP 409).
+    #[serde(default)]
+    pub strict: bool,
     /// `signal` (the default) or `message`.
     #[serde(default)]
     pub kind: Option<String>,
@@ -1674,7 +1677,11 @@ pub async fn post_swarm_inbox(
         input: body.input,
         idempotency_key: key.to_owned(),
     };
-    match state.swarms().deliver(&principal, &id, &item).await {
+    match state
+        .swarms()
+        .deliver_with_policy(&principal, &id, &item, body.strict)
+        .await
+    {
         Ok(delivered) => Json(json!({
             "item": delivered.item,
             "duplicate": delivered.duplicate,

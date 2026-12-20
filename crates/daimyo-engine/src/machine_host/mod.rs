@@ -54,9 +54,9 @@ pub(crate) use delivery::{deliver, deliver_message};
 pub(crate) use pump::pump;
 pub use reconcile::{run, tick};
 pub(crate) use turns::on_turn_settled;
+pub(crate) use views::deliver_item;
 pub(crate) use views::view_of;
 pub use views::{AcceptView, DeliverItem, Delivered, InboxView, MachineView, explain};
-pub(crate) use views::{deliver_item, deliverable_item};
 
 // The submodules share one namespace: each reads the others through
 // `use super::*`.

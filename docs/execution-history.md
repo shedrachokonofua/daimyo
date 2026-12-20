@@ -90,3 +90,13 @@ Check the last decision time, open approvals, uncertain effects, machine
 status, remaining transitions, local spend ceiling (including reservations)
 and unresolved member renewal failures together. Renewal failures report
 only the alias, problem category and last failure time.
+
+### Strict signals
+
+Send `{"kind":"signal","name":"ready","strict":true}` to a session or
+swarm inbox to require settlement during this request. A new signal that
+would remain pending returns HTTP 409 (`signal_pending`). The transaction
+rolls back and the same key can be retried later. Normal receipts, including
+explicit machine rejections and dead letters, retain their status. A
+duplicate returns the original item. Omit `strict` to allow deferral until
+a later state. Messages do not support strict delivery.

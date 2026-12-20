@@ -844,6 +844,7 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
                     "sessionId": { "type": "string" },
                     "kind": { "type": "string", "enum": ["message", "signal"] },
                     "name": { "type": "string" },
+                    "strict": {"type":"boolean","description":"Reject a new signal if it would remain pending."},
                     "input": {},
                     "idempotencyKey": { "type": "string" },
                 },
@@ -2424,6 +2425,8 @@ async fn session_machine(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Val
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 struct SessionInboxArgs {
+    #[serde(default)]
+    strict: bool,
     session_id: daimyo_types::ids::SessionId,
     kind: Option<String>,
     name: Option<String>,
@@ -2431,7 +2434,7 @@ struct SessionInboxArgs {
     idempotency_key: Option<String>,
 }
 
-/// `session_inbox {sessionId, kind?, name?, input?, idempotencyKey?}`.
+/// `session_inbox {sessionId, strict?, kind?, name?, input?, idempotencyKey?}`.
 async fn session_inbox(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SessionInboxArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
@@ -2445,7 +2448,7 @@ async fn session_inbox(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value
     };
     let delivered = state
         .sessions()
-        .deliver(principal, &args.session_id, &item)
+        .deliver_with_policy(principal, &args.session_id, &item, args.strict)
         .await?;
     Ok(json!({
         "item": delivered.item,

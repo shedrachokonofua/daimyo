@@ -4,9 +4,8 @@
 use daimyo_store::machines::InstanceRow;
 use daimyo_store::sessions;
 use daimyo_types::ids::SessionId;
-use daimyo_types::machine::EventKind;
 use daimyo_types::principal::Principal;
-use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::problem::Problem;
 use serde_json::Value;
 
 use crate::session::{load_row, unavailable};
@@ -54,12 +53,17 @@ impl super::Sessions {
         id: &SessionId,
         item: &DeliverItem,
     ) -> Result<Delivered, Problem> {
-        let kind = deliverable(&item.kind)?;
-        if kind == EventKind::Signal && item.name.as_deref().is_none_or(str::is_empty) {
-            return Err(
-                Problem::new(ProblemKind::InvalidInput).with_detail("a signal needs a name")
-            );
-        }
+        self.deliver_with_policy(principal, id, item, false).await
+    }
+
+    /// Strict signals must settle in the delivery transaction.
+    pub async fn deliver_with_policy(
+        &self,
+        principal: &Principal,
+        id: &SessionId,
+        item: &DeliverItem,
+        strict: bool,
+    ) -> Result<Delivered, Problem> {
         let (row, instance) = self
             .machine_row(principal, id, daimyo_authz::Action::SessionUse)
             .await?;
@@ -67,7 +71,8 @@ impl super::Sessions {
             return Err(crate::session::closed(id));
         }
         let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
-        let delivered = deliver_item(&self.deps, &mut tx, principal, &instance, kind, item).await?;
+        let delivered =
+            deliver_item(&self.deps, &mut tx, principal, &instance, strict, item).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(delivered)
     }

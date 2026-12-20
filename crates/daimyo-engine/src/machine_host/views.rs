@@ -183,9 +183,14 @@ pub(crate) async fn deliver_item(
     tx: &mut PgConnection,
     principal: &Principal,
     instance: &InstanceRow,
-    kind: EventKind,
+    strict: bool,
     item: &DeliverItem,
 ) -> Result<Delivered, Problem> {
+    let kind = deliverable_item(item)?;
+    if strict && kind != EventKind::Signal {
+        return Err(Problem::new(ProblemKind::InvalidInput)
+            .with_detail("strict delivery requires a signal"));
+    }
     let (author, trust, sender) = provenance(principal);
     let receipt = deliver(
         tx,
@@ -209,6 +214,14 @@ pub(crate) async fn deliver_item(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| internal("inbox item vanished"))?;
+    // Let the real pump evaluate guards, provenance and any earlier items.
+    // The caller commits only on success. A rejected attempt therefore
+    // reserves neither a pending inbox row nor its idempotency key.
+    if strict && !receipt.duplicate && stored.status == "pending" {
+        return Err(Problem::new(ProblemKind::Conflict)
+            .with_detail("the machine did not settle this signal during delivery")
+            .with_extra("code", json!("signal_pending")));
+    }
     Ok(Delivered {
         item: stored.into(),
         duplicate: receipt.duplicate,
