@@ -164,6 +164,32 @@ pub fn op_argv(class: &SandboxClassSpec, nix: bool, read_only: bool) -> Vec<Stri
     argv
 }
 
+/// Maximum JSON request size inlined into argv (avoiding Kubernetes exec stdin)
+/// so Kata Containers' exec stdin-EOF half-close bug cannot truncate replies > 32 KiB.
+const INLINE_STDIN_MAX: usize = 32 * 1024;
+
+/// Passes a small UTF-8 `input` (no NUL bytes, no secrets) to `argv` via an
+/// in-container shell pipe so Kubernetes `pods/exec` can run with `stdin: false`.
+/// Large payloads (such as big file writes, whose JSON replies are tiny) fall
+/// back to Kubernetes `stdin`.
+pub(super) fn inline_stdin_argv(argv: Vec<String>, input: Vec<u8>) -> (Vec<String>, Vec<u8>) {
+    if !input.is_empty()
+        && input.len() <= INLINE_STDIN_MAX
+        && !input.contains(&0)
+        && let Ok(text) = String::from_utf8(input.clone())
+    {
+        let mut wrapped = Vec::with_capacity(argv.len() + 4);
+        wrapped.push("sh".to_owned());
+        wrapped.push("-c".to_owned());
+        wrapped.push("req=$1; shift; printf %s \"$req\" | exec \"$@\"".to_owned());
+        wrapped.push("_".to_owned());
+        wrapped.push(text);
+        wrapped.extend(argv);
+        return (wrapped, Vec::new());
+    }
+    (argv, input)
+}
+
 /// The argv that ends a member's tenancy of a container: kill every
 /// process but init, then empty its volume and temporary directories.
 pub fn reset_argv() -> Vec<String> {
@@ -421,30 +447,50 @@ impl SandboxService {
                 let input = serde_json::to_vec(&op).map_err(|err| SandboxError::Invalid {
                     detail: err.to_string(),
                 })?;
+                let (argv, stdin) =
+                    inline_stdin_argv(op_argv(&member.class, nix, read_only), input);
                 let out = self
                     .run_in(
                         principal,
                         &pod,
                         &slot,
-                        op_argv(&member.class, nix, read_only),
+                        argv,
                         Vec::new(),
-                        input,
+                        stdin,
                         OP_TIMEOUT,
                         OP_REPLY_CAP,
                         None,
                     )
                     .await?;
                 if out.truncated {
-                    return Err(SandboxError::Exec(
-                        "the file operation's reply is too large".into(),
-                    ));
+                    tracing::warn!(
+                        sandbox = %pod.id,
+                        slot = slot.slot,
+                        cap = OP_REPLY_CAP,
+                        "daimyo-exec op reply exceeded cap"
+                    );
+                    return Ok(Reply::TooLarge {
+                        size: OP_REPLY_CAP as u64,
+                    });
                 }
-                serde_json::from_slice(&out.stdout).map_err(|err| {
-                    SandboxError::Exec(format!(
-                        "daimyo-exec op answered {err}: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ))
-                })
+                match serde_json::from_slice(&out.stdout) {
+                    Ok(reply) => Ok(reply),
+                    Err(err) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        tracing::warn!(
+                            sandbox = %pod.id,
+                            slot = slot.slot,
+                            exit_code = ?out.exit_code,
+                            stdout_len = out.stdout.len(),
+                            stderr = stderr.trim(),
+                            error = %err,
+                            "daimyo-exec op returned unparseable JSON"
+                        );
+                        Ok(Reply::Failed {
+                            message: format!("daimyo-exec op answered {err}: {}", stderr.trim()),
+                        })
+                    }
+                }
             }
         }
     }
@@ -1163,5 +1209,25 @@ mod tests {
         }
         let info = describe(&spec(&["builder"]), &class, false);
         assert!(!info.description.contains("nix"), "{}", info.description);
+    }
+
+    #[test]
+    fn inline_stdin_argv_pipes_small_json_without_exec_stdin_and_preserves_bytes() {
+        let payload = br#"{"op":"read","path":"a'b \"%s\" \\n $HOME","maxBytes":100000}"#.to_vec();
+        let (argv, stdin) = inline_stdin_argv(vec!["cat".to_owned()], payload.clone());
+        assert!(stdin.is_empty(), "small JSON must not attach exec stdin");
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("sh runs");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, payload);
+
+        let large = vec![b'a'; INLINE_STDIN_MAX + 1];
+        let (argv_large, stdin_large) = inline_stdin_argv(vec!["cat".to_owned()], large.clone());
+        assert_eq!(argv_large, vec!["cat".to_owned()]);
+        assert_eq!(stdin_large, large);
     }
 }

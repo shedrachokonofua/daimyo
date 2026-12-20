@@ -101,9 +101,18 @@ pub async fn exec(
         });
     }
     let ExecCommand {
-        argv,
+        mut argv,
         stdin_prelude,
     } = exec_command(req, hidden_env)?;
+    // When `hidden_env` is the only reason we attach stdin, close the guest's
+    // stdin with `</dev/null` after the `read` prelude and keep the Kubernetes
+    // exec stdin stream open until stdout/stderr finish draining: closing exec
+    // stdin early triggers a Kata Containers stream half-close bug that
+    // truncates stdout at 32 KiB.
+    let keep_stdin_open = stdin_prelude.is_some() && stdin.is_none();
+    if keep_stdin_open && let Some(script) = argv.get_mut(2) {
+        script.push_str(" </dev/null");
+    }
     let stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>> =
         match (stdin_prelude, stdin) {
             (None, stdin) => stdin,
@@ -115,7 +124,13 @@ pub async fn exec(
         };
     let site = target.site("exec");
     let attached = target.attach(&site, argv, stdin.is_some()).await?;
-    Ok(Box::pin(drive(site, attached, stdin, timeout)))
+    Ok(Box::pin(drive(
+        site,
+        attached,
+        stdin,
+        keep_stdin_open,
+        timeout,
+    )))
 }
 
 /// What an exec sends the pod: the argv `pods/exec` carries (and the API
@@ -314,6 +329,7 @@ fn drive(
     site: Site,
     mut attached: AttachedProcess,
     stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
+    keep_stdin_open: bool,
     timeout: std::time::Duration,
 ) -> impl Stream<Item = std::result::Result<ExecEvent, SandboxError>> {
     async_stream::stream! {
@@ -325,7 +341,7 @@ fn drive(
         // The writer is owned by the task so it outlives this generator.
         let mut stdin_task = match (stdin, attached.stdin()) {
             (Some(contents), Some(mut writer)) => Some(tokio::spawn(async move {
-                write_all(&mut writer, contents).await
+                write_all(&mut writer, contents, keep_stdin_open).await
             })),
             _ => None,
         };
@@ -625,7 +641,7 @@ async fn pipe_stdin(
     let writer = attached.stdin();
     let write = async move {
         match writer {
-            Some(mut writer) => write_all(&mut writer, contents).await,
+            Some(mut writer) => write_all(&mut writer, contents, false).await,
             None => Ok(()),
         }
     };
@@ -712,6 +728,7 @@ fn failure_of(status: Option<&Status>, stderr: &[u8]) -> Option<String> {
 async fn write_all<W>(
     writer: &mut W,
     mut contents: BoxStream<std::result::Result<Bytes, SandboxError>>,
+    keep_open: bool,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -722,6 +739,14 @@ where
             .write_all(&chunk?)
             .await
             .map_err(|err| SandboxError::Exec(err.to_string()))?;
+    }
+    if keep_open {
+        writer
+            .flush()
+            .await
+            .map_err(|err| SandboxError::Exec(err.to_string()))?;
+        std::future::pending::<()>().await;
+        return Ok(());
     }
     writer
         .shutdown()

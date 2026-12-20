@@ -254,6 +254,7 @@ impl TargetRunner for ExecRunner {
         let input = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         let mut argv = vec![EXEC_BIN.to_owned(), "target".to_owned()];
         argv.extend(["--work".to_owned(), WORK_DIR.to_owned()]);
+        let (argv, input) = super::swarm_sandbox::inline_stdin_argv(argv, input);
         let stdout = self
             .service
             .exec_plain(
