@@ -298,6 +298,25 @@ pub(super) async fn apply_decision(
     }
     for (ordinal, effect) in decision.effects.iter().enumerate() {
         let key = format!("machine:{}:{seq}:{ordinal}", instance.id);
+        // Capture the grant at this action's position, after earlier
+        // acquisitions and before any later releases in the same decision.
+        if let Effect::Call {
+            fence: Some(name), ..
+        } = effect
+        {
+            let token = daimyo_store::leases::active_token(conn, &instance.id, name)
+                .await
+                .map_err(unavailable)?;
+            machines::pin_call_fence(
+                conn,
+                &instance.id,
+                seq,
+                i32::try_from(ordinal).map_err(internal)?,
+                token,
+            )
+            .await
+            .map_err(unavailable)?;
+        }
         if !in_transaction(effect, host_row) {
             continue;
         }

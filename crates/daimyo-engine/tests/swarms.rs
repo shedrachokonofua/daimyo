@@ -7808,3 +7808,90 @@ async fn workflow_lease_close_promotes_a_waiting_machine_with_a_new_fence() {
     .await;
     assert!(v.machine.unwrap().data["token"].as_i64().unwrap() > old.fencing_token.unwrap());
 }
+
+#[tokio::test]
+async fn machine_call_rechecks_the_original_lease_and_owns_the_fence_header() {
+    use daimyo_engine::machine_host::calls;
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let swarm = board_swarm(&h, false).await;
+    let acquire = json!({"acquireLease":{"name":"writer","resource":"repo/main","scope":"project","releaseOn":"run"}});
+    let headers = json!({"x-DAImyo-Fence-token":"'spoof'","X-Daimyo-Fence-Token":"'fake'"});
+    let spec=serde_json::from_value(json!({"grantsFrom":"recon","machine":{"initial":"live","states":{"live":{
+        "enter":[acquire,{"call":{"name":"write","grant":"api","path":"'/v1/write'","headers":headers,"fence":"writer"}}],
+        "on":[
+            {"event":{"kind":"signal","name":"rotate"},"actions":[{"releaseLease":{"name":"writer"}},acquire]},
+            {"event":{"kind":"signal","name":"lost"},"actions":[
+                {"call":{"name":"lost","grant":"api","path":"'/v1/lost'","fence":"writer"}},
+                {"releaseLease":{"name":"writer"}},
+                {"call":{"name":"read","grant":"api","path":"'/v1/read'","headers":headers}}]},
+            {"event":{"kind":"callEnded"},"assign":{"last":"event.payload.ok"}}
+        ]
+    }}}})).unwrap();
+    let machine = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    let token = daimyo_store::leases::active_token(&mut db, &machine.instance_id, "writer")
+        .await
+        .unwrap()
+        .unwrap();
+    let fake = FakeCalls {
+        fail: 1.into(),
+        seen: Default::default(),
+    };
+    calls::tick(&h.deps, &fake).await.unwrap();
+    {
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let headers = seen[0].1["headers"].as_object().unwrap();
+        assert_eq!(headers["X-Daimyo-Fence-Token"], token.to_string());
+        assert_eq!(
+            headers
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("X-Daimyo-Fence-Token"))
+                .count(),
+            1
+        );
+    }
+    signal_swarm(&h, &swarm.id, "rotate").await;
+    assert!(
+        daimyo_store::leases::active_token(&mut db, &machine.instance_id, "writer")
+            .await
+            .unwrap()
+            .unwrap()
+            > token
+    );
+    calls_due_now(&h).await;
+    calls::tick(&h.deps, &fake).await.unwrap();
+    assert_eq!(
+        fake.seen.lock().unwrap().len(),
+        1,
+        "a retry must not borrow a new grant"
+    );
+    signal_swarm(&h, &swarm.id, "lost").await;
+    calls::tick(&h.deps, &fake).await.unwrap();
+    calls_due_now(&h).await;
+    assert!(!calls::tick(&h.deps, &fake).await.unwrap());
+    let failures: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM machine_inbox WHERE instance_id=$1 AND kind='callEnded'
+        AND payload->>'ok'='false' AND payload->>'error' LIKE '%original fence%' ORDER BY name",
+    )
+    .bind(machine.instance_id)
+    .fetch_all(&mut db)
+    .await
+    .unwrap();
+    assert_eq!(failures, ["lost", "write"]);
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1].1["path"], "/v1/read");
+    assert!(
+        seen[1].1["headers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| !k.eq_ignore_ascii_case("X-Daimyo-Fence-Token"))
+    );
+}

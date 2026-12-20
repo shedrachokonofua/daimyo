@@ -131,3 +131,17 @@ Migration 0140 releases the lease in the transaction that ends the run,
 including success, failure, timeout, cancellation and continuation. A successor
 must acquire its own grant. Durable release notices let the machine reconciler
 promote queued waiters even after a restart.
+
+### Fenced machine calls
+
+Set `fence: writer` on a machine `call` to require a lease acquired as
+`writer`. Schedule the call after the grant. The decision records the grant
+token in the outbox. Every attempt checks that the same machine still holds
+that exact, unexpired grant. A missing, released or replaced grant ends the
+call with `callEnded` and `ok: false` without dispatch or further retry.
+
+Daimyo strips caller-supplied `X-Daimyo-Fence-Token` headers case-insensitively
+and supplies the decimal token for fenced HTTP requests. MCP receives the
+preflight check only. A lease can change after dispatch. The HTTP service
+must enforce monotonic tokens at the write to reject stale in-flight work.
+Finish rolling out the new dispatchers before enabling fenced calls.

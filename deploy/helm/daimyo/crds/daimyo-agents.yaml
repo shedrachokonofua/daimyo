@@ -2421,6 +2421,12 @@ spec:
                                         description: CEL for the HTTP body.
                                         nullable: true
                                         type: string
+                                      fence:
+                                        description: |-
+                                          Local lease name. Dispatch requires the original live grant. HTTP
+                                          calls carry its authoritative X-Daimyo-Fence-Token.
+                                        nullable: true
+                                        type: string
                                       grant:
                                         description: Grant (an `http` or `mcp` grant of the host) the state keeps.
                                         type: string
@@ -2919,6 +2925,12 @@ spec:
                                               type: string
                                             body:
                                               description: CEL for the HTTP body.
+                                              nullable: true
+                                              type: string
+                                            fence:
+                                              description: |-
+                                                Local lease name. Dispatch requires the original live grant. HTTP
+                                                calls carry its authoritative X-Daimyo-Fence-Token.
                                               nullable: true
                                               type: string
                                             grant:

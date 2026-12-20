@@ -149,7 +149,7 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
             }
         }
     }
-    // A fenced write names a lease the machine acquires somewhere.
+    // A fenced write or call names a lease the machine acquires somewhere.
     let leases: BTreeSet<&str> = caps::all_actions(def)
         .filter_map(|a| match a {
             Action::AcquireLease(l) => Some(l.name.as_str()),
@@ -157,12 +157,16 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
         })
         .collect();
     for action in caps::all_actions(def) {
-        if let Action::StoreWrite(w) = action
-            && let Some(fence) = &w.fence
-            && !leases.contains(fence.as_str())
+        let (path, fence) = match action {
+            Action::StoreWrite(w) => ("storeWrite.fence", &w.fence),
+            Action::Call(c) => ("call.fence", &c.fence),
+            _ => continue,
+        };
+        if let Some(fence) = fence
+            && (fence.trim().is_empty() || !leases.contains(fence.as_str()))
         {
             f.error(
-                "storeWrite.fence",
+                path,
                 format!("fence `{fence}` names no lease this machine acquires"),
             );
         }

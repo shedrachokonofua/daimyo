@@ -367,6 +367,24 @@ pub async fn release(
     .collect()
 }
 
+/// Resolve a machine-local grant at scheduling and again at dispatch.
+/// A later acquisition of the same name has a different token.
+pub async fn active_token(
+    conn: &mut PgConnection,
+    instance: &str,
+    name: &str,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT fencing_token FROM leases
+        WHERE holder_instance=$1 AND holder_name=$2 AND status='held' AND fencing_token IS NOT NULL
+          AND (expires_at IS NULL OR expires_at>clock_timestamp())",
+    )
+    .bind(instance)
+    .bind(name)
+    .fetch_optional(conn)
+    .await?)
+}
+
 /// Locks the held lease a fenced write names (`FOR SHARE`) until the
 /// writer commits, so a release or expiry waits for the write, and a write
 /// behind a release re-reads the row and finds it gone (INV-LEASE-5).

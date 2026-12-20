@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+schemars.workspace = true
 daimyo-a2a.workspace = true
 daimyo-archive.workspace = true
 daimyo-authz.workspace = true
@@ -72,7 +73,6 @@ base64.workspace = true
 reqwest.workspace = true
 insta.workspace = true
 tower-test.workspace = true
-schemars.workspace = true
 tar.workspace = true
 zstd.workspace = true
 sqlx.workspace = true

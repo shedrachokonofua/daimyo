@@ -642,6 +642,10 @@ pub struct RequestBoardManyAction {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CallAction {
+    /// Local lease name. Dispatch requires the original live grant. HTTP
+    /// calls carry its authoritative X-Daimyo-Fence-Token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<String>,
     /// The `callEnded` event's name; the grant's name when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,

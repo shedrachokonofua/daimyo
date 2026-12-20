@@ -662,6 +662,29 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
     Ok(seq)
 }
 
+/// Pin the grant to the existing outbox row without changing effect order
+/// or adding environment-specific state to the replay journal.
+pub async fn pin_call_fence(
+    conn: &mut PgConnection,
+    instance: &str,
+    seq: i64,
+    ordinal: i32,
+    token: Option<i64>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE machine_effects SET effect=effect || jsonb_build_object('fenceToken',$4::bigint)
+        WHERE instance_id=$1 AND journal_seq=$2 AND ordinal=$3 AND effect->>'effect'='call'
+        RETURNING id",
+    )
+    .bind(instance)
+    .bind(seq)
+    .bind(ordinal)
+    .bind(token)
+    .fetch_one(conn)
+    .await?;
+    Ok(())
+}
+
 /// Marks an instance's pending flag without a decision (nothing to do).
 pub async fn clear_pump(conn: &mut PgConnection, id: &str) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET needs_pump = false WHERE id = $1")

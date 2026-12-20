@@ -111,10 +111,7 @@ async fn run_one(
     effect: &EffectRow,
 ) -> Result<(), Problem> {
     let body = &effect.effect;
-    let key = format!(
-        "{}:{}:{}",
-        effect.instance_id, effect.journal_seq, effect.ordinal
-    );
+    let key = effect.effect_key();
     let attempts = i32::try_from(body["attempts"].as_u64().unwrap_or(1)).unwrap_or(1);
     let timeout = Duration::from_secs(
         body["timeoutSecs"]
@@ -140,16 +137,26 @@ async fn run_one(
         }
         prepare(deps, &mut conn, &instance, body)
             .await
-            .map(|grants| (instance, grants))
+            .map(|(grants, token)| (instance, grants, token))
     };
     let outcome = match &prepared {
-        Ok((instance, grants)) => {
+        Ok((instance, grants, token)) => {
             let mut request = body["request"].clone();
             if request["headers"].is_null() {
                 request["headers"] = json!({});
             }
             if let Some(headers) = request["headers"].as_object_mut() {
-                headers.retain(|name, _| !name.eq_ignore_ascii_case("idempotency-key"));
+                headers.retain(|name, _| {
+                    !name.eq_ignore_ascii_case("idempotency-key")
+                        && !name.eq_ignore_ascii_case("x-daimyo-fence-token")
+                });
+                if let Some(token) = token
+                    && grants
+                        .iter()
+                        .any(|g| g.http.is_some() && body["request"]["grant"] == g.name)
+                {
+                    headers.insert("X-Daimyo-Fence-Token".into(), json!(token.to_string()));
+                }
                 headers.insert("Idempotency-Key".into(), json!(key));
             }
             let request_future = executor.call(&instance.org_id, grants, &request, timeout);
@@ -212,7 +219,7 @@ async fn prepare(
     conn: &mut PgConnection,
     instance: &InstanceRow,
     body: &Value,
-) -> Result<Vec<GrantSpec>, Refused> {
+) -> Result<(Vec<GrantSpec>, Option<i64>), Refused> {
     let refused = |e: Problem| Refused(e.detail.unwrap_or_else(|| format!("{:?}", e.kind)));
     let principal: Principal = serde_json::from_value(instance.principal.clone())
         .map_err(|e| Refused(format!("the machine's principal is unreadable: {e}")))?;
@@ -287,7 +294,24 @@ async fn prepare(
         .into_iter()
         .filter(|g| g.http.is_some() != g.mcp.is_some())
         .collect();
-    daimyo_machine::caps::apply_to_grants(&capabilities, &usable).map_err(Refused)
+    let grants = daimyo_machine::caps::apply_to_grants(&capabilities, &usable).map_err(Refused)?;
+    // Never transfer queued work to a newer grant of the same name.
+    let token = if let Some(name) = body["fence"].as_str() {
+        let held = daimyo_store::leases::active_token(conn, &instance.id, name)
+            .await
+            .map_err(|_| Refused("cannot verify the call lease".into()))?;
+        Some(
+            held.filter(|token| Some(*token) == body["fenceToken"].as_i64())
+                .ok_or_else(|| {
+                    Refused(format!(
+                        "lease {name} is no longer held with the original fence"
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
+    Ok((grants, token))
 }
 
 /// The grants of `agent` in `swarm`'s project. `principal` borrows the

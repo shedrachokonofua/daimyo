@@ -267,6 +267,9 @@ pub enum Effect {
     /// `callEnded` named `name` (INV-CALL-1). Every expression is already
     /// evaluated: the effect is the whole request.
     Call {
+        /// The local lease required at dispatch, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fence: Option<String>,
         /// The `callEnded` event's name.
         name: String,
         /// The resolved request (`grant`, `method`, `path`, `headers`,
@@ -1639,6 +1642,7 @@ fn call(
         }
     }
     Ok(Effect::Call {
+        fence: a.fence.clone(),
         name: a.name.clone().unwrap_or_else(|| a.grant.clone()),
         request,
         timeout_secs: a

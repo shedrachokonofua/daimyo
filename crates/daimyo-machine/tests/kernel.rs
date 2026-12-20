@@ -601,6 +601,7 @@ fn a_call_is_decided_whole_within_the_states_capabilities() {
         .find(|e| matches!(e, Effect::Call { .. }))
         .expect("a call effect");
     let Effect::Call {
+        fence: None,
         name,
         request,
         timeout_secs,
@@ -803,4 +804,24 @@ fn request_approval_validation_refuses_what_cannot_run() {
         );
     }
     assert!(errors(json!({"key": "deploy:prod", "title": "Deploy"})).is_empty());
+}
+
+#[test]
+fn call_fence_must_name_an_acquired_lease() {
+    let def = |name: &str| {
+        serde_json::from_value::<MachineDef>(json!({
+            "initial":"run","states":{"run":{"enter":[
+                {"acquireLease":{"name":"write","resource":"repo"}},
+                {"call":{"grant":"api","path":"'/v1'","fence":name}}
+            ]}}
+        }))
+        .unwrap()
+    };
+    let issues = |name| {
+        validate(&def(name), &Environment::default())
+            .into_iter()
+            .any(|i| i.path == "call.fence")
+    };
+    assert!(issues("missing"));
+    assert!(!issues("write"));
 }

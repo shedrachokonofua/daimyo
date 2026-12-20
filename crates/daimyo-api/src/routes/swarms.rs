@@ -158,7 +158,7 @@ pub struct CreateSwarmRequest {
     pub sandbox: Option<daimyo_types::swarm::SwarmSandboxSpec>,
     /// The collective machine (`PUT …/machine`).
     #[serde(default)]
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Option<SwarmMachineDoc>)]
     pub machine: Option<daimyo_engine::swarm::machine::SwarmMachineSpec>,
     /// Data stores attached to the swarm: `[{store, access, fields,
     /// upkeep}]` (`attachments` is an alias).
@@ -1547,6 +1547,27 @@ fn swarm_id_or_404(id: String) -> Result<SwarmId, Response> {
         .map_err(|_| crate::problem_response(not_found("swarm", id)))
 }
 
+/// Machine attachment and bootstrap body. Generate the graph from the
+/// same type as the Agent CRD so actions and their options stay in sync.
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct SwarmMachineDoc {
+    #[schema(schema_with=machine_schema)]
+    machine: Value,
+    roles: Option<Value>,
+    input: Option<Value>,
+    grants_from: Option<String>,
+}
+
+fn machine_schema() -> utoipa::openapi::schema::Schema {
+    let schema = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<daimyo_types::machine::MachineDef>();
+    serde_json::from_value(schema.to_value()).expect("the machine schema is OpenAPI 3.1")
+}
+
 /// `PUT /v1/swarms/{id}/machine`.
 ///
 /// Attaches a collective machine to an open swarm, with optional role
@@ -1559,7 +1580,7 @@ fn swarm_id_or_404(id: String) -> Result<SwarmId, Response> {
     path = "/v1/swarms/{id}/machine",
     tag = "swarms",
     params(("id" = String, Path, description = "Swarm id")),
-    request_body = Object,
+    request_body = SwarmMachineDoc,
     responses(
         (status = 200, description = "The machine read model after its start.", body = Object),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
