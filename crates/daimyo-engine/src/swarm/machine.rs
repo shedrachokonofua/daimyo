@@ -23,7 +23,7 @@ use chrono::Utc;
 use daimyo_authz::Action;
 use daimyo_machine::eval::HostContext;
 use daimyo_store::machines::{self, InstanceRow};
-use daimyo_store::swarms;
+use daimyo_store::{swarm_persistence, swarms};
 use daimyo_types::ids::{AgentName, OperationName, SwarmId, SwarmItemId};
 use daimyo_types::machine::{Capabilities, MachineDef};
 use daimyo_types::principal::Principal;
@@ -707,7 +707,13 @@ async fn renew_members(deps: &Arc<EngineDeps>, scan: &mut Scan) -> Result<bool, 
         .await;
         match outcome {
             Ok(()) => renewed = true,
-            Err(problem) => warn!(%swarm, %alias, ?problem, "persistent member renewal failed"),
+            Err(problem) => {
+                warn!(%swarm, %alias, ?problem, "persistent member renewal failed");
+                let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+                swarm_persistence::renewal_failed(&mut conn, &swarm, &alias, problem.kind.slug())
+                    .await
+                    .map_err(unavailable)?;
+            }
         }
     }
     Ok(renewed)
@@ -916,10 +922,27 @@ async fn detect_deadlocks(deps: &Arc<EngineDeps>) -> Result<bool, Problem> {
     Ok(!found.is_empty())
 }
 
+/// Lifecycle signals derived from durable swarm and controller state.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostics {
+    /// Outstanding work and controller activity.
+    #[serde(flatten)]
+    pub activity: swarm_persistence::Activity,
+    /// Spend plus reservations has reached the local ceiling.
+    pub budget_exhausted: bool,
+    /// Remaining transitions before onLimit or failure, if a machine exists.
+    pub transitions_remaining: Option<u64>,
+    /// Latest failures for missing persistent members.
+    pub failed_renewals: Vec<swarm_persistence::RenewalFailure>,
+}
+
 /// The flat single-screen swarm view (#20).
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmFlatView {
+    /// Lifecycle and budget diagnostics.
+    pub diagnostics: Diagnostics,
     /// The swarm.
     pub swarm: Value,
     /// Its machine, when it runs one.
@@ -1539,7 +1562,26 @@ impl Swarms {
         ) {
             all.extend(machine);
         }
+        let transitions_remaining = instance.as_ref().zip(machine.as_ref()).map(|(row, view)| {
+            let limit = row.def["maxTransitions"]
+                .as_u64()
+                .unwrap_or(u64::from(daimyo_types::machine::DEFAULT_MAX_TRANSITIONS));
+            limit.saturating_sub(view.transitions)
+        });
+        let diagnostics = Diagnostics {
+            activity: swarm_persistence::activity(&mut conn, id.as_str())
+                .await
+                .map_err(unavailable)?,
+            budget_exhausted: swarm_view.budget_usd.is_some_and(|cap| {
+                swarm_view.settled_spend_usd + swarm_view.reserved_spend_usd >= cap
+            }),
+            transitions_remaining,
+            failed_renewals: swarm_persistence::failures(&mut conn, id.as_str())
+                .await
+                .map_err(unavailable)?,
+        };
         Ok(SwarmFlatView {
+            diagnostics,
             swarm: serde_json::to_value(&swarm_view).unwrap_or_default(),
             roles,
             machine,

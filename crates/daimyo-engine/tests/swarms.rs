@@ -7519,3 +7519,56 @@ async fn machine_completion_drains_then_frees_the_key() {
     );
     assert_ne!(api.create(&h.owner(), &req).await.unwrap().id, s.id);
 }
+
+#[tokio::test]
+async fn lifecycle_diagnostics_distinguish_waiting_from_overdue_work() {
+    use daimyo_store::swarm_persistence;
+    let h = SwarmHarness::new().await;
+    let api = h.swarms();
+    let s = board_swarm(&h, false).await;
+    let spec = serde_json::from_value(
+        json!({"machine":{"initial":"idle","maxTransitions":10,"states":{"idle":{"on":[]}}}}),
+    )
+    .unwrap();
+    let m = api.attach_machine(&h.owner(), &s.id, &spec).await.unwrap();
+    signal_swarm(&h, &s.id, "future").await;
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    swarm_persistence::set(&mut db, s.id.as_str(), true)
+        .await
+        .unwrap();
+    swarm_persistence::record_member(
+        &mut db,
+        s.id.as_str(),
+        h.org.as_str(),
+        "missing",
+        &json!({}),
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let d = api.flat_view(&h.owner(), &s.id).await.unwrap().diagnostics;
+    assert_eq!(d.failed_renewals[0].alias, "missing");
+    assert_eq!(d.activity.pending_signals, 1);
+    assert!(d.activity.oldest_signal_at.is_some());
+    assert!(!d.activity.stalled);
+    assert!(!d.budget_exhausted);
+    assert_eq!(d.transitions_remaining, Some(10 - m.transitions));
+    swarm_persistence::renewed(&mut db, s.id.as_str(), "missing")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE machine_instances SET needs_pump=true,updated_at=now()-interval '6 minutes' WHERE id=$1").bind(m.instance_id).execute(&mut db).await.unwrap();
+    let budget = daimyo_store::budgets::get_swarm_accounting(&mut db, &s.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .0
+        .unwrap();
+    daimyo_store::budgets::add_settled(&mut db, h.org.as_str(), &budget, 5_000_000)
+        .await
+        .unwrap();
+    let d = api.flat_view(&h.owner(), &s.id).await.unwrap().diagnostics;
+    assert!(d.activity.stalled);
+    assert!(d.budget_exhausted);
+    assert!(d.failed_renewals.is_empty());
+}

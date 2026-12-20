@@ -78,3 +78,15 @@ swarm open. During the drain a fresh keyed wake returns HTTP 409 with
 `swarm_key_closing`. Retry the same request after the indicated delay.
 With `onClosed: recreate`, the next wake can reuse the stable key with a
 new idempotency key and a fresh machine.
+
+### Swarm lifecycle diagnostics
+
+`GET /v1/swarms/{id}/view` includes `diagnostics`. The pending signal count
+and oldest arrival cover the whole pending queue. A controller is marked
+`stalled` when a pump has been queued without updates, a timer has been
+overdue, or an effect has remained pending for five minutes. This is a
+triage hint. A quiet controller waiting on a signal or approval is normal.
+Check the last decision time, open approvals, uncertain effects, machine
+status, remaining transitions, local spend ceiling (including reservations)
+and unresolved member renewal failures together. Renewal failures report
+only the alias, problem category and last failure time.
