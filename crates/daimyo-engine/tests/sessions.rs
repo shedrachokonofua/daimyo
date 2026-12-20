@@ -8557,7 +8557,12 @@ async fn a_fork_below_the_latest_turn_of_an_untagged_journal_is_refused() {
         )
         .await
         .expect("a rewind to turn 0 resets an untagged journal to empty");
-    assert_eq!(rewound.session.state, SessionState::Cold);
+    // The supervisor is stopped, so it cannot observe pod loss and go cold.
+    // Check the committed cut and the absence of a replacement turn instead.
+    assert!(rewound.turn.is_none());
+    let turns = harness.turns(&created.id).await;
+    assert_eq!(turns.len(), 2);
+    assert!(turns.iter().all(|turn| turn.superseded_at.is_some()));
     let restored: daimyo_archive::journal::Manifest = serde_json::from_slice(
         &daimyo_archive::journal::read_object(
             &stores,
