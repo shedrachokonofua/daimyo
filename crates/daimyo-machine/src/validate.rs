@@ -348,7 +348,18 @@ fn check_action(
             if let Some(input) = &a.input {
                 f.cel(&format!("{at}.runTurn.input"), input);
             }
-            if let Some(op) = &a.operation {
+            let mut choices = a.operation.iter().collect::<Vec<_>>();
+            if let Some(select) = &a.select {
+                if a.operation.is_some() || !select.valid_choices() {
+                    f.error(
+                        format!("{at}.runTurn.select"),
+                        "expected distinct exact operation choices and no literal operation",
+                    );
+                }
+                f.pure_cel(&format!("{at}.runTurn.select.expr"), &select.expr);
+                choices.extend(&select.allowed);
+            }
+            for op in choices {
                 if !env.operations.is_empty() && !env.operations.contains(op) {
                     f.error(
                         format!("{at}.runTurn.operation"),

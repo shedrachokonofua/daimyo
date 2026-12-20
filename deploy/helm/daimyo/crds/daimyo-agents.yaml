@@ -2753,6 +2753,22 @@ spec:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
                                         type: string
+                                      select:
+                                        description: Select an operation instead of specifying a literal.
+                                        nullable: true
+                                        properties:
+                                          allowed:
+                                            description: Finite choices checked at admission.
+                                            items:
+                                              type: string
+                                            type: array
+                                          expr:
+                                            description: Pure CEL returning one name.
+                                            type: string
+                                        required:
+                                        - allowed
+                                        - expr
+                                        type: object
                                     type: object
                                   settleBoard:
                                     description: Settle a board item.
@@ -3334,6 +3350,22 @@ spec:
                                               description: Operation; the state's operation when absent.
                                               nullable: true
                                               type: string
+                                            select:
+                                              description: Select an operation instead of specifying a literal.
+                                              nullable: true
+                                              properties:
+                                                allowed:
+                                                  description: Finite choices checked at admission.
+                                                  items:
+                                                    type: string
+                                                  type: array
+                                                expr:
+                                                  description: Pure CEL returning one name.
+                                                  type: string
+                                              required:
+                                              - allowed
+                                              - expr
+                                              type: object
                                           type: object
                                         settleBoard:
                                           description: Settle a board item.

@@ -492,6 +492,9 @@ pub enum Action {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTurnAction {
+    /// Select an operation instead of specifying a literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub select: Option<OperationSelection>,
     /// Operation; the state's operation when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
@@ -900,5 +903,27 @@ mod tests {
             AuthorKind::parse(AuthorKind::Machine.as_str()),
             Some(AuthorKind::Machine)
         );
+    }
+}
+
+/// A CEL choice among exact operation names. No patterns or fallback.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OperationSelection {
+    /// Pure CEL returning one name.
+    pub expr: String,
+    /// Finite choices checked at admission.
+    pub allowed: Vec<String>,
+}
+
+impl OperationSelection {
+    /// Validate even for simulations that bypass admission.
+    pub fn valid_choices(&self) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        !self.allowed.is_empty()
+            && self
+                .allowed
+                .iter()
+                .all(|op| crate::ids::OperationName::new(op).is_ok() && seen.insert(op))
     }
 }

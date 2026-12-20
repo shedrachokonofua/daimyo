@@ -1329,7 +1329,19 @@ fn run_turn(
         .get(state_name)
         .ok_or_else(|| format!("unknown state `{state_name}`"))?;
     let capabilities = state_capabilities(def, state, host)?;
-    let operation = action.operation.clone().or_else(|| state.operation.clone());
+    let operation = if let Some(select) = &action.select {
+        if action.operation.is_some() || !select.valid_choices() {
+            return Err("invalid runTurn.select choices".into());
+        }
+        let choice = eval(&select.expr, scope, "runTurn.select")?;
+        let op = choice
+            .as_str()
+            .and_then(|v| select.allowed.iter().find(|candidate| *candidate == v))
+            .ok_or("runTurn.select expected a declared operation")?;
+        Some(op.clone())
+    } else {
+        action.operation.clone().or_else(|| state.operation.clone())
+    };
     if let Some(op) = &operation
         && !caps::allows(&capabilities.operations, op)
     {
@@ -1341,7 +1353,11 @@ fn run_turn(
         Some(expr) => eval(expr, scope, "runTurn.input")?,
         None => trigger.map(|t| t.payload.clone()).unwrap_or(Value::Null),
     };
-    let arrival = arrival(state, decision.snapshot.turn_in_flight, trigger);
+    let mut arrival = arrival(state, decision.snapshot.turn_in_flight, trigger);
+    // Steering would silently execute the input under the running operation.
+    if action.select.is_some() && arrival == Arrival::Steer {
+        arrival = Arrival::Queue;
+    }
     let context = decision.snapshot.pending_context.take().unwrap_or_default();
     decision.snapshot.turn_in_flight = true;
     Ok(Effect::RunTurn {

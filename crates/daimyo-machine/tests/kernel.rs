@@ -908,3 +908,73 @@ fn completion_validation_refuses_unroutable_or_lossy_correlations() {
         assert!(Harness::start(def.clone(), json!({"id":id})).is_err());
     }
 }
+
+#[test]
+fn investigator_verifier_reviewer_dispatch_matches_literal_turns() {
+    for ops in [
+        ["investigate", "diagnose-ci"],
+        ["verify-live", "measure-outcome"],
+        ["review-security", "review-database"],
+    ] {
+        let mut def: MachineDef = serde_json::from_value(json!({
+            "initial":"idle","states":{"idle":{"on":[{"event":{"kind":"board"},"to":"working",
+            "actions":[{"runTurn":{"select":{"expr":"event.payload.item.input.op","allowed":ops},"input":"event.payload.item.input"}}]}]},
+            "working":{"capabilities":{"operations":ops},"context":"isolated"}}})).unwrap();
+        let event = |op: Value| {
+            item(
+                EventKind::Board,
+                Some("assigned"),
+                json!({"item":{"input":{"op":op}}}),
+            )
+        };
+        let run = |def: MachineDef, op| {
+            let mut h = Harness::start(def, Value::Null).unwrap();
+            h.send(event(op))?;
+            if h.decisions
+                .last()
+                .unwrap()
+                .settled
+                .iter()
+                .any(|s| s.status == Settlement::DeadLetter)
+            {
+                assert!(
+                    !h.effects
+                        .iter()
+                        .any(|e| matches!(e, Effect::RunTurn { .. }))
+                );
+                return Err("dead letter".into());
+            }
+            assert!(matches!(h.effects.last(), Some(Effect::RunTurn { .. })));
+            Ok::<_, String>(h.effects)
+        };
+        for op in ops {
+            let mut literal = def.clone();
+            let turn = &mut literal.states.get_mut("idle").unwrap().on[0].actions[0];
+            *turn = serde_json::from_value(
+                json!({"runTurn":{"operation":op,"input":"event.payload.item.input"}}),
+            )
+            .unwrap();
+            assert_eq!(
+                run(def.clone(), json!(op)).unwrap(),
+                run(literal, json!(op)).unwrap()
+            );
+        }
+        for invalid in [json!("other"), Value::Null, json!(1)] {
+            assert!(run(def.clone(), invalid).is_err());
+        }
+        let env = Environment {
+            operations: [ops[0].to_owned()].into(),
+            ..Default::default()
+        };
+        assert!(
+            validate(&def, &env)
+                .iter()
+                .any(|i| i.message.contains("declares no operation"))
+        );
+        def.states.get_mut("working").unwrap().capabilities = Some(Capabilities {
+            operations: Some(vec![ops[0].to_string()]),
+            ..Default::default()
+        });
+        assert!(run(def, json!(ops[1])).is_err());
+    }
+}
