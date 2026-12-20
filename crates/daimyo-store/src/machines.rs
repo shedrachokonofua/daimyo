@@ -1496,50 +1496,44 @@ pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<M
         .collect()
 }
 
-/// One board item, brief.
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BoardBrief {
-    /// Id.
-    pub id: String,
-    /// Title.
-    pub title: String,
-    /// Status.
-    pub status: String,
-    /// Assignee alias.
-    pub assignee: Option<String>,
-    /// The role pool it waits for, when requested as `role:<name>`.
-    pub role: Option<String>,
-    /// CAS version.
-    pub version: i64,
-    /// Satisfaction of blockedBy, independent of this item's own status.
-    pub dependency_state: String,
-    /// Sorted terminal causes, at most 32 distinct item IDs.
-    pub unsatisfied_by: Vec<String>,
-    /// Blockers.
-    pub blocked_by: Vec<String>,
-    /// Key, unique in the swarm.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    /// Group.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub group: Option<String>,
+pub use daimyo_types::swarm::{BoardBrief, BoardGroup};
+
+/// A window of items and full group aggregates from one database snapshot.
+pub struct BoardSnapshot {
+    /// Machine-visible items.
+    pub items: Vec<BoardBrief>,
+    /// Includes settled history outside the item window.
+    pub groups: std::collections::BTreeMap<String, BoardGroup>,
 }
 
-/// Every group of `swarm`'s board and its items' statuses (not bounded by
-/// [`board_brief`]'s window: a barrier counts every item).
-pub async fn board_groups(
-    conn: &mut PgConnection,
-    swarm: &str,
-) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
-    let rows: Vec<(String, Vec<String>)> = sqlx::query_as(
-        "SELECT item_group, array_agg(status ORDER BY created_at) FROM board_items \
-         WHERE swarm_id = $1 AND item_group IS NOT NULL GROUP BY item_group",
-    )
-    .bind(swarm)
-    .fetch_all(conn)
-    .await?;
-    Ok(rows.into_iter().collect())
+#[derive(Default)]
+struct GroupBuilder {
+    statuses: Vec<daimyo_kernel::board::Status>,
+    activity: daimyo_kernel::fanout::Activity,
+}
+
+impl GroupBuilder {
+    fn finish(self) -> BoardGroup {
+        use daimyo_kernel::board::Status as S;
+        let Self { statuses, activity } = self;
+        let count = |s| statuses.iter().filter(|x| **x == s).count();
+        let (done, failed, canceled) = (count(S::Done), count(S::Failed), count(S::Canceled));
+        let outcome = daimyo_kernel::fanout::group_outcome(statuses.iter().copied());
+        BoardGroup {
+            total: statuses.len(),
+            done,
+            failed,
+            canceled,
+            pending: statuses.len() - done - failed - canceled,
+            settled: outcome.is_some(),
+            outcome: outcome.map(|o| o.as_str()),
+            running: activity.running,
+            runnable: activity.runnable,
+            waiting: activity.waiting,
+            impossible: activity.impossible,
+            quiescent: activity.quiescent(),
+        }
+    }
 }
 
 /// A swarm's board items, newest last: every unsettled item, plus the
@@ -1551,6 +1545,15 @@ pub async fn board_brief(
     swarm: &str,
     limit: i64,
 ) -> Result<Vec<BoardBrief>> {
+    Ok(board_snapshot(conn, swarm, limit).await?.items)
+}
+
+/// Project all groups and the bounded board window together.
+pub async fn board_snapshot(
+    conn: &mut PgConnection,
+    swarm: &str,
+    limit: i64,
+) -> Result<BoardSnapshot> {
     // Window the display fields only. Hidden predecessors still decide
     // satisfaction, and all edges must come from the same MVCC snapshot.
     let rows = sqlx::query(
@@ -1589,11 +1592,18 @@ pub async fn board_brief(
             .map(|(id, s, deps)| (*id, (*s).into(), deps.as_slice())),
     );
     let mut items = Vec::new();
+    let mut groups = std::collections::BTreeMap::<String, GroupBuilder>::new();
     for (row, (id, status, deps)) in rows.iter().zip(&edges) {
+        let (state, unsatisfied_by) = graph.resolve(deps);
+        let group: Option<String> = row.try_get("item_group")?;
+        if let Some(name) = &group {
+            let g = groups.entry(name.clone()).or_default();
+            g.statuses.push((*status).into());
+            g.activity.observe((*status).into(), state);
+        }
         if !row.try_get::<bool, _>("visible")? {
             continue;
         }
-        let (state, unsatisfied_by) = graph.resolve(deps);
         items.push(BoardBrief {
             id: (*id).into(),
             title: row.try_get("title")?,
@@ -1605,10 +1615,16 @@ pub async fn board_brief(
             dependency_state: state.as_str().into(),
             unsatisfied_by,
             key: row.try_get("item_key")?,
-            group: row.try_get("item_group")?,
+            group,
         });
     }
-    Ok(items)
+    Ok(BoardSnapshot {
+        items,
+        groups: groups
+            .into_iter()
+            .map(|(name, g)| (name, g.finish()))
+            .collect(),
+    })
 }
 
 /// The board item a machine effect created, if it did (idempotent apply).

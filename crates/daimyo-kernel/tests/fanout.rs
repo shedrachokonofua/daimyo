@@ -131,3 +131,30 @@ fn malformed_batches_are_refused() {
         Ok(vec![1, 2, 0])
     );
 }
+
+#[test]
+fn quiescence_and_settlement_are_independent() {
+    use daimyo_kernel::board::{DependencyState::*, Status::*};
+    use daimyo_kernel::fanout::{Activity, group_outcome};
+    let mut activity = Activity::default();
+    for status in [Done, Failed, Canceled] {
+        activity.observe(status, Waiting);
+    }
+    activity.observe(Blocked, Ready);
+    activity.observe(Blocked, Impossible);
+    assert_eq!(activity.impossible, 1);
+    assert!(activity.quiescent());
+    assert!(group_outcome([Blocked]).is_none());
+    for (status, dep) in [
+        (Open, Ready),
+        (Blocked, Waiting),
+        (Open, Waiting),
+        (CancelRequested, Impossible),
+        (InProgress, Ready),
+    ] {
+        let mut next = activity;
+        next.observe(status, dep);
+        assert!(!next.quiescent());
+        assert!(group_outcome([Failed, status]).is_some());
+    }
+}

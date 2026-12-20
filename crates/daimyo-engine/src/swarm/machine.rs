@@ -170,7 +170,10 @@ pub(crate) async fn project(
     let members = machines::swarm_members(conn, swarm)
         .await
         .map_err(unavailable)?;
-    let board = machines::board_brief(conn, swarm, 500)
+    let machines::BoardSnapshot {
+        items: board,
+        groups,
+    } = machines::board_snapshot(conn, swarm, 500)
         .await
         .map_err(unavailable)?;
     let mut by_alias = serde_json::Map::new();
@@ -228,31 +231,6 @@ pub(crate) async fn project(
             })
             .collect();
     world.insert("sandboxes".to_owned(), Value::Object(sandboxes));
-    // Group barriers (INV-BOARD-11): `board.groups.<g>.settled` is the same
-    // rule `board/group_settled` is announced by.
-    let groups: serde_json::Map<String, Value> = machines::board_groups(conn, swarm)
-        .await
-        .map_err(unavailable)?
-        .into_iter()
-        .map(|(group, statuses)| {
-            let statuses: Vec<daimyo_kernel::board::Status> = statuses
-                .iter()
-                .filter_map(|s| daimyo_kernel::board::Status::parse(s))
-                .collect();
-            let count = |s| statuses.iter().filter(|x| **x == s).count();
-            let outcome = daimyo_kernel::fanout::group_outcome(statuses.iter().copied());
-            use daimyo_kernel::board::Status as S;
-            let (done, failed, canceled) = (count(S::Done), count(S::Failed), count(S::Canceled));
-            (
-                group,
-                json!({"total": statuses.len(), "done": done, "failed": failed,
-                       "canceled": canceled,
-                       "pending": statuses.len() - done - failed - canceled,
-                       "settled": outcome.is_some(),
-                       "outcome": outcome.map(|o| o.as_str())}),
-            )
-        })
-        .collect();
     world.insert(
         "board".to_owned(),
         json!({
@@ -967,6 +945,8 @@ pub struct SwarmFlatView {
     pub persistent: bool,
     /// Board items.
     pub board: Vec<machines::BoardBrief>,
+    /// Live group barriers and activity from the same board snapshot.
+    pub board_groups: BTreeMap<String, machines::BoardGroup>,
     /// Leases held or awaited in the swarm's scope.
     pub leases: Vec<daimyo_store::leases::LeaseRow>,
     /// Circular waits among the swarm's lease holders.
@@ -1542,7 +1522,10 @@ impl Swarms {
         let members = machines::swarm_members(&mut conn, id.as_str())
             .await
             .map_err(unavailable)?;
-        let board = machines::board_brief(&mut conn, id.as_str(), 500)
+        let machines::BoardSnapshot {
+            items: board,
+            groups,
+        } = machines::board_snapshot(&mut conn, id.as_str(), 500)
             .await
             .map_err(unavailable)?;
         let workflow_members = daimyo_store::board_members::list(&mut conn, id.as_str())
@@ -1607,6 +1590,7 @@ impl Swarms {
             sandboxes,
             persistent,
             board,
+            board_groups: groups,
             leases,
             deadlocks: cycles(&edges),
         })

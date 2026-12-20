@@ -375,6 +375,7 @@ use crate::state::ApiState;
         SwarmItemDoc,
         CreateSwarmRequest,
         crate::routes::swarms::SwarmMachineDoc,
+        crate::routes::swarms::SwarmFlatViewDoc,
         CreateSwarmMemberRequest,
         PostSwarmMessageRequest,
         CreateSwarmItemRequest,
@@ -473,6 +474,9 @@ mod tests {
     #[test]
     fn swarm_machine_openapi_exposes_call_fencing() {
         let api = serde_json::to_value(super::document()).unwrap();
+        let flat = &api["components"]["schemas"]["SwarmFlatViewDoc"]["properties"];
+        assert!(flat["board"]["items"]["properties"]["dependencyState"].is_object());
+        assert!(flat["boardGroups"]["additionalProperties"]["properties"]["quiescent"].is_object());
         let machine = &api["components"]["schemas"]["SwarmMachineDoc"]["properties"]["machine"];
         assert!(machine.to_string().contains("X-Daimyo-Fence-Token"));
         assert!(machine.to_string().contains("\"fence\""));

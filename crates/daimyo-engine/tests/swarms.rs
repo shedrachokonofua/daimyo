@@ -7968,3 +7968,74 @@ async fn dependency_causes_survive_filters_and_history_windows_without_mutating_
     assert_eq!(window.len(), 2);
     assert!(window.iter().all(|i| i.unsatisfied_by == causes));
 }
+
+#[tokio::test]
+async fn group_activity_is_live_across_groups_and_independent_of_settlement() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let api = h.swarms();
+    let make = async |title: &str, group: &str, blocked_by| {
+        api.create_item(
+            &h.owner(),
+            &swarm.id,
+            &CreateSwarmItem {
+                title: title.into(),
+                group: Some(group.into()),
+                blocked_by,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let root = make("source", "a", vec![]).await;
+    make("independent", "a", vec![]).await;
+    let middle = make("middle", "b", vec![root.id.clone()]).await;
+    make("leaf", "c", vec![middle.id]).await;
+    let before = api.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert_eq!(before.board_groups["a"].runnable, 2);
+    assert_eq!(before.board_groups["c"].waiting, 1);
+    assert!(!before.board_groups["c"].quiescent);
+    api.patch_item(
+        &h.owner(),
+        &swarm.id,
+        &root.id,
+        &PatchSwarmItemReq {
+            version: root.version,
+            status: Some(SwarmItemStatus::Failed),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+    let snap = daimyo_store::machines::board_snapshot(&mut db, swarm.id.as_str(), 0)
+        .await
+        .unwrap();
+    assert_eq!(snap.items.len(), 3);
+    let a = &snap.groups["a"];
+    assert!(a.settled && !a.quiescent);
+    assert_eq!(a.outcome, Some("failed"));
+    for g in ["b", "c"] {
+        let group = &snap.groups[g];
+        assert!(!group.settled && group.quiescent);
+        assert_eq!((group.pending, group.impossible, group.waiting), (1, 1, 0));
+    }
+    let spec=serde_json::from_value(json!({"machine":{"initial":"watch","states":{"watch":{
+        "on":[{"event":{"kind":"signal","name":"probe"},"assign":{
+            "probe":"board.groups.c.quiescent && board.groups.c.impossible == 1 && !board.groups.c.settled && board.items.exists(i, i.title == 'leaf' && i.dependencyState == 'impossible' && size(i.unsatisfiedBy) == 1)"
+        }}]
+    }}}})).unwrap();
+    api.attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    signal_swarm(&h, &swarm.id, "probe").await;
+    until_swarm(&h, &swarm.id, "live projection", |v| {
+        v.machine.as_ref().is_some_and(|m| m.data["probe"] == true)
+    })
+    .await;
+    make("later", "c", vec![]).await;
+    let after = api.flat_view(&h.owner(), &swarm.id).await.unwrap();
+    assert!(!after.board_groups["c"].quiescent);
+    assert_eq!(after.board_groups["c"].runnable, 1);
+}

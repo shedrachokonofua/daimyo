@@ -139,3 +139,38 @@ pub fn group_outcome(statuses: impl IntoIterator<Item = Status>) -> Option<Group
         None
     }
 }
+
+/// Work that remains in a group, independent of its settlement barrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    /// Running work, including cooperative cancellation still in flight.
+    pub running: usize,
+    /// Open items with all dependencies satisfied.
+    pub runnable: usize,
+    /// Items waiting on still-satisfiable dependencies.
+    pub waiting: usize,
+    /// Idle items obstructed by immutable terminal causes.
+    pub impossible: usize,
+}
+
+impl Activity {
+    /// Count each item once. An explicitly paused, dependency-ready item
+    /// needs an external change to become runnable. It contributes no work.
+    pub fn observe(&mut self, status: Status, deps: crate::board::DependencyState) {
+        use crate::board::DependencyState::*;
+        use Status::*;
+        let count = match (status, deps) {
+            (InProgress | CancelRequested, _) => &mut self.running,
+            (Open, Ready) => &mut self.runnable,
+            (Open | Blocked, Waiting) => &mut self.waiting,
+            (Open | Blocked, Impossible) => &mut self.impossible,
+            (Blocked, Ready) | (Done | Failed | Canceled, _) => return,
+        };
+        *count = count.saturating_add(1);
+    }
+
+    /// A live observation. An open group may gain work later.
+    pub fn quiescent(&self) -> bool {
+        self.running == 0 && self.runnable == 0 && self.waiting == 0
+    }
+}

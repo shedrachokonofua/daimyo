@@ -1568,11 +1568,15 @@ pub struct SwarmMachineDoc {
 }
 
 fn machine_schema() -> utoipa::openapi::schema::Schema {
+    inline_schema::<daimyo_types::machine::MachineDef>()
+}
+
+fn inline_schema<T: schemars::JsonSchema>() -> utoipa::openapi::schema::Schema {
     let schema = schemars::generate::SchemaSettings::draft2020_12()
         .with(|s| s.inline_subschemas = true)
         .into_generator()
-        .into_root_schema_for::<daimyo_types::machine::MachineDef>();
-    serde_json::from_value(schema.to_value()).expect("the machine schema is OpenAPI 3.1")
+        .into_root_schema_for::<T>();
+    serde_json::from_value(schema.to_value()).expect("the generated schema is OpenAPI 3.1")
 }
 
 /// `PUT /v1/swarms/{id}/machine`.
@@ -1719,6 +1723,25 @@ pub async fn post_swarm_inbox(
     }
 }
 
+/// Live board projections in the flat view. Other diagnostics are additive.
+#[derive(utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct SwarmFlatViewDoc {
+    #[schema(schema_with=brief_schema)]
+    board: Value,
+    #[schema(schema_with=groups_schema)]
+    board_groups: Value,
+}
+
+fn brief_schema() -> utoipa::openapi::schema::Schema {
+    inline_schema::<Vec<daimyo_types::swarm::BoardBrief>>()
+}
+
+fn groups_schema() -> utoipa::openapi::schema::Schema {
+    inline_schema::<std::collections::BTreeMap<String, daimyo_types::swarm::BoardGroup>>()
+}
+
 /// `GET /v1/swarms/{id}/view`: the swarm on one screen.
 ///
 /// The swarm, its machine, members with their session and machine state,
@@ -1729,7 +1752,7 @@ pub async fn post_swarm_inbox(
     tag = "swarms",
     params(("id" = String, Path, description = "Swarm id")),
     responses(
-        (status = 200, description = "The flat swarm view.", body = Object),
+        (status = 200, description = "The flat swarm view.", body = SwarmFlatViewDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),

@@ -488,3 +488,62 @@ mod tests {
         assert_eq!(xml.matches("</swarm_message>").count(), 1);
     }
 }
+
+/// One board item, brief.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BoardBrief {
+    /// Id.
+    pub id: String,
+    /// Title.
+    pub title: String,
+    /// Status.
+    pub status: String,
+    /// Assignee alias.
+    pub assignee: Option<String>,
+    /// The role pool it waits for, when requested as `role:<name>`.
+    pub role: Option<String>,
+    /// CAS version.
+    pub version: i64,
+    /// Satisfaction of blockedBy, independent of this item's own status.
+    pub dependency_state: String,
+    /// Sorted terminal causes, at most 32 distinct item IDs.
+    pub unsatisfied_by: Vec<String>,
+    /// Blockers.
+    pub blocked_by: Vec<String>,
+    /// Key, unique in the swarm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Group.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+}
+
+/// Live work and the independent INV-BOARD-11 barrier.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct BoardGroup {
+    /// All items.
+    pub total: usize,
+    /// Finished successfully.
+    pub done: usize,
+    /// Failed items.
+    pub failed: usize,
+    /// Canceled items.
+    pub canceled: usize,
+    /// Nonterminal items.
+    pub pending: usize,
+    /// Whether the settlement barrier has been reached.
+    pub settled: bool,
+    /// Current outcome under INV-BOARD-11.
+    pub outcome: Option<&'static str>,
+    /// In progress or cancel requested.
+    pub running: usize,
+    /// Open and dependency-ready.
+    pub runnable: usize,
+    /// Blocked on potentially satisfiable dependencies.
+    pub waiting: usize,
+    /// Obstructed by failed or canceled prerequisites.
+    pub impossible: usize,
+    /// No running, runnable or waiting work.
+    pub quiescent: bool,
+}
