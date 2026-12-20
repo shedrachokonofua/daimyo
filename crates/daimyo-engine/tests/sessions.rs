@@ -14626,6 +14626,7 @@ async fn machine_launch_retry_recovery_is_visit_fenced_and_single_completion() {
         "aba",
         "superseded",
         "visit",
+        "definition",
         "blocked",
     ] {
         let session = h
@@ -14676,6 +14677,7 @@ async fn machine_launch_retry_recovery_is_visit_fenced_and_single_completion() {
             "aba" => Some(
                 "UPDATE leases SET fencing_token=nextval('lease_fencing_tokens') WHERE holder_instance=$1",
             ),
+            "definition" => Some("UPDATE machine_instances SET def_hash='upgraded' WHERE id=$1"),
             "visit" => Some(
                 "UPDATE machine_instances SET snapshot=jsonb_set(snapshot,'{visit}','42') WHERE id=$1",
             ),
@@ -14711,7 +14713,10 @@ async fn machine_launch_retry_recovery_is_visit_fenced_and_single_completion() {
                 .await
                 .unwrap();
         }
-        sqlx::query("UPDATE machine_turn_attempts SET retry_at=now() WHERE task_id=$1 AND retry_at IS NOT NULL").bind(&task).execute(&mut db).await.unwrap();
+        // Stale visits and definitions must settle before the backoff expires.
+        if !matches!(case, "visit" | "definition") {
+            sqlx::query("UPDATE machine_turn_attempts SET retry_at=now() WHERE task_id=$1 AND retry_at IS NOT NULL").bind(&task).execute(&mut db).await.unwrap();
+        }
         // No completion hook or in-memory scheduler. Two reconcilers race on the same durable task.
         let (a, b) = tokio::join!(
             daimyo_engine::machine_host::tick(&h.deps),

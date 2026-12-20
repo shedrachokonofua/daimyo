@@ -1229,7 +1229,8 @@ pub async fn ended_turns(
          JOIN tasks t ON t.id = mi.turn_task
          LEFT JOIN machine_turn_attempts a ON a.task_id=t.id
          WHERE mi.status = 'active' AND (a.retry_at IS NULL OR a.canceled OR a.retry_at<=now()
-            OR a.request->'visit' IS DISTINCT FROM mi.snapshot->'visit' OR a.request->>'state'<>mi.state)
+            OR a.request->'visit' IS DISTINCT FROM mi.snapshot->'visit' OR a.request->>'state'<>mi.state
+            OR a.request->>'definition'<>mi.def_hash)
          AND t.state IN
          ('succeeded','needs_review','failed','canceled','timed_out','lost') LIMIT $1",
     )
