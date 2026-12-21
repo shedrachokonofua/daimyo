@@ -59,7 +59,7 @@ pub async fn get(conn: &mut PgConnection, swarm: &str) -> Result<Option<(String,
 /// continuation's transaction.
 pub async fn transfer(conn: &mut PgConnection, from: &str, to: &str) -> Result<u64> {
     let moved: Vec<(String, String, String, String)> = sqlx::query_as(
-        "UPDATE swarms SET owner_run_id = $2 \
+        "UPDATE swarms SET owner_run_id = $2, updated_at = now() \
          WHERE owner_run_id = $1 AND owner_run_id <> $2 AND state <> 'closed' \
          RETURNING id, org_id, project, origin_workflow_run_id",
     )
