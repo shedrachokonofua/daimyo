@@ -1152,3 +1152,96 @@ fn groups_expose_lease_requirements_to_host_scans() {
     assert_eq!(caps::withheld_grants(&m, &[]), vec!["write"]);
     assert!(caps::withheld_grants(&m, &["branch".into()]).is_empty());
 }
+
+#[test]
+fn pending_context_survives_a_carry_transition_for_exactly_one_turn() {
+    for (from, to, policy) in [
+        ("idle", "studying", ContextPolicy::Isolated),
+        ("dormant", "clarifying", ContextPolicy::Compact),
+    ] {
+        let def = serde_json::from_value(json!({
+            "initial": from,
+            "states": {
+                (from): {"context": policy, "on": [
+                    {"event":{"kind":"signal","name":"wake"}, "to":to, "actions":[{"runTurn":{}}]}
+                ]},
+                (to): {"on": [
+                    {"event":{"kind":"turnEnded"}, "actions":[{"runTurn":{}}]}
+                ]}
+            }
+        }))
+        .unwrap();
+        let mut h = Harness::start(def, Value::Null).unwrap();
+        assert_eq!(h.snapshot.pending_context, Some(policy));
+        h.send(item(EventKind::Signal, Some("wake"), Value::Null))
+            .unwrap();
+        assert_eq!(h.state(), to);
+        assert!(
+            matches!(h.turns().as_slice(), [Effect::RunTurn {context, ..}] if *context == policy)
+        );
+        assert_eq!(h.snapshot.pending_context, None);
+        h.end_turn("succeeded", Value::Null).unwrap();
+        assert!(matches!(
+            h.turns().as_slice(),
+            [
+                _,
+                Effect::RunTurn {
+                    context: ContextPolicy::Carry,
+                    ..
+                }
+            ]
+        ));
+    }
+}
+
+#[test]
+fn pending_context_only_escalates_across_turnless_visits() {
+    use ContextPolicy::{Carry, Compact, Isolated};
+    let def = serde_json::from_value(json!({
+        "initial":"carry",
+        "states":{
+            "carry":{"on":[{"event":{"kind":"signal","name":"next"},"to":"compact"}]},
+            "compact":{"context":"compact","on":[{"event":{"kind":"signal","name":"next"},"to":"bridge"}]},
+            "bridge":{"on":[{"event":{"kind":"signal","name":"next"},"to":"isolated"}]},
+            "isolated":{"context":"isolated","on":[
+                {"event":{"kind":"signal","name":"next"},"to":"carry"},
+                {"event":{"kind":"signal","name":"weaker"},"to":"compact"}
+            ]}
+        }
+    })).unwrap();
+    let mut h = Harness::start(def, Value::Null).unwrap();
+    assert_eq!(h.snapshot.pending_context, None);
+    for (signal, state, expected) in [
+        ("next", "compact", Compact),
+        ("next", "bridge", Compact),
+        ("next", "isolated", Isolated),
+        ("next", "carry", Isolated),
+        ("next", "compact", Isolated),
+        ("next", "bridge", Isolated),
+        ("next", "isolated", Isolated),
+        ("weaker", "compact", Isolated),
+    ] {
+        h.send(item(EventKind::Signal, Some(signal), Value::Null))
+            .unwrap();
+        assert_eq!(h.state(), state);
+        assert_eq!(h.snapshot.pending_context, Some(expected));
+    }
+    assert!(h.turns().is_empty());
+    h.send(item(EventKind::Message, None, json!({"text":"continue"})))
+        .unwrap();
+    assert!(matches!(
+        h.turns().as_slice(),
+        [Effect::RunTurn {
+            context: Isolated,
+            ..
+        }]
+    ));
+    assert_eq!(h.snapshot.pending_context, None);
+    h.end_turn("succeeded", Value::Null).unwrap();
+    h.send(item(EventKind::Message, None, json!({"text":"again"})))
+        .unwrap();
+    assert!(matches!(
+        h.turns().as_slice(),
+        [_, Effect::RunTurn { context: Carry, .. }]
+    ));
+}

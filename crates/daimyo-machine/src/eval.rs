@@ -40,8 +40,8 @@ pub struct Snapshot {
     pub transitions: u64,
     /// Whether the host has a turn in flight.
     pub turn_in_flight: bool,
-    /// A context policy the next turn must apply (set on entering a state
-    /// whose policy is not `carry`).
+    /// Strongest context policy entered since the last turn. Only
+    /// `run_turn` consumes it. Carry is represented by absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_context: Option<ContextPolicy>,
     /// The instance reached a terminal state (or failed).
@@ -1285,8 +1285,16 @@ fn enter(
 ) -> Result<(), String> {
     decision.snapshot.state = name.to_owned();
     decision.snapshot.visit += 1;
-    decision.snapshot.pending_context =
-        (state.context != ContextPolicy::Carry).then_some(state.context);
+    // Turnless visits can strengthen the next turn's policy but never relax it.
+    use ContextPolicy::{Carry, Compact, Isolated};
+    decision.snapshot.pending_context = match (
+        decision.snapshot.pending_context.unwrap_or_default(),
+        state.context,
+    ) {
+        (Isolated, _) | (_, Isolated) => Some(Isolated),
+        (Compact, _) | (_, Compact) => Some(Compact),
+        (Carry, Carry) => None,
+    };
     let capabilities = state_capabilities(def, state, host)?;
     decision.effects.push(Effect::EnterState {
         state: name.to_owned(),
