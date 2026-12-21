@@ -11,7 +11,7 @@
 # in org-personal task pods and copied into the pod's writable workspace home
 # at startup so concurrent pods never contend on SQLite WAL/locks.
 
-ARG BUN_IMAGE=docker.io/oven/bun:1.3.14-slim
+ARG BUN_IMAGE=docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643
 ARG NODE_IMAGE=docker.io/library/node:22-bookworm-slim
 
 FROM ${BUN_IMAGE} AS bun

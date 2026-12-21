@@ -12,7 +12,7 @@
 # The `verify` stage runs the real Strands runner end to end against a fake
 # OpenAI Chat Completions server and a fake MCP server.
 
-FROM docker.io/oven/bun:1.4.4-slim AS runtime
+FROM docker.io/oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS runtime
 ARG KUBECTL_VERSION=v1.36.5
 ARG TARGETARCH=amd64
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \

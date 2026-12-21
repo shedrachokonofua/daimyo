@@ -17,7 +17,7 @@
 # Rebuilt by the `build:ci` job when this directory changes; check/test jobs
 # run on the image that change produced (via `needs`, optional when skipped).
 
-FROM docker.io/library/rust:1.97-bookworm
+FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -30,7 +30,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         util-linux \
         postgresql-client
 
-COPY --from=docker.io/library/nats:2.11-alpine /usr/local/bin/nats-server /usr/local/bin/nats-server
+COPY --from=docker.io/library/nats:2.15-alpine@sha256:fa092d225d8f01cf6a2e8dd0cb51f2dc9457a4cabc47996c18eb1c0bd79aa523 /usr/local/bin/nats-server /usr/local/bin/nats-server
 
 ARG HELM_VERSION=3.19.1
 RUN curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-$(dpkg --print-architecture).tar.gz" \
