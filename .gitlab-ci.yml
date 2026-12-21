@@ -57,7 +57,7 @@ variables:
   RUST_BACKTRACE: "1"
   # The runner uses if-not-present. Select ci-image@1’s content tag so a
   # cached :latest cannot silently leave a node without rsync or mold.
-  DAIMYO_CI_INPUTS: "2cd649a3b52b772d"
+  DAIMYO_CI_INPUTS: "18e0705234b76da1"
   DAIMYO_CI_TAG: "in-$DAIMYO_CI_INPUTS"
 
 # Cancel superseded pipelines before they compete for runners and the shared
