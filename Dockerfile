@@ -145,7 +145,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Its toolchain (wasi-sdk, cmake, componentize-py's glibc 2.39) is newer than
 # the bookworm builder's, so this stage is separate from `cacher`/`builder`.
 # ---------------------------------------------------------------------------
-FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS components
+FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS components-base
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -153,23 +153,75 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get install -y --no-install-recommends \
        ca-certificates curl perl pkg-config unzip xz-utils
 RUN rustup target add wasm32-wasip1 wasm32-wasip2
-COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
-# Only target/components leaves this step: the toolchains, every command's
-# build tree and the cargo caches would otherwise be committed into the
-# layer, which overflowed the buildah runner's scratch disk (pipelines 9128
-# and 9152, "no space left on device" while committing this step).
+
+# Standalone heavy commands (git/libgit2, jq, rg, sqlite3) depend only on
+# `tools/` and their own `commands/<name>/` directories — cached across
+# `crates/`, `agents/`, `wit/`, and `commands/js/` changes.
+FROM components-base AS components-static
+COPY --from=molecule-source /src/.daimyo-sources/molecule/tools/ /molecule/tools/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/git/ /molecule/commands/git/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/jq/ /molecule/commands/jq/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/rg/ /molecule/commands/rg/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/sqlite3/ /molecule/commands/sqlite3/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/root/.cache \
-    --mount=type=cache,target=/root/.npm \
     cd /molecule \
     && bash tools/fetch-tool.sh wasi-sdk \
     && bash tools/fetch-tool.sh cmake \
-    && scripts/build-components.sh \
-    && mv target/components /tmp/components \
-    && rm -rf target .tools commands/*/target commands/*/.tools commands/*/node_modules \
-    && mkdir target \
-    && mv /tmp/components target/components
+    && bash commands/git/build.sh \
+    && bash commands/jq/build.sh \
+    && bash commands/rg/build.sh \
+    && bash commands/sqlite3/build.sh \
+    && mkdir -p /out \
+    && cp -a target/components/. /out/ \
+    && rm -rf target .tools commands/*/target commands/*/.tools
+
+# Python3 command depends only on `commands/python3/` and `wit/`.
+FROM components-base AS components-python3
+COPY --from=molecule-source /src/.daimyo-sources/molecule/wit/ /molecule/wit/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/python3/ /molecule/commands/python3/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/root/.cache \
+    cd /molecule \
+    && bash commands/python3/build.sh \
+    && mkdir -p /out \
+    && cp -a target/components/. /out/ \
+    && rm -rf target .tools commands/*/target commands/*/.tools
+
+# JS/Code Mode command depends only on `commands/js/` and `wit/`.
+FROM components-base AS components-js
+COPY --from=molecule-source /src/.daimyo-sources/molecule/wit/ /molecule/wit/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/js/ /molecule/commands/js/
+RUN --mount=type=cache,target=/root/.cache \
+    --mount=type=cache,target=/root/.npm \
+    cd /molecule \
+    && bash commands/js/build.sh \
+    && mkdir -p /out \
+    && cp -a target/components/. /out/ \
+    && rm -rf target .tools commands/*/target commands/*/.tools commands/*/node_modules
+
+# Workspace-coupled Rust components (`bash`, `coreutils`, `molecule-agent`).
+FROM components-base AS components-agent
+COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/root/.cache \
+    cd /molecule \
+    && bash commands/bash/build.sh \
+    && bash commands/coreutils/build.sh \
+    && bash agents/molecule-agent/build.sh \
+    && mkdir -p /out \
+    && cp -a target/components/. /out/ \
+    && rm -rf target .tools commands/*/target commands/*/.tools
+
+FROM components-base AS components
+RUN mkdir -p /molecule/target/components
+COPY --from=components-static /out/ /molecule/target/components/
+COPY --from=components-python3 /out/ /molecule/target/components/
+COPY --from=components-js /out/ /molecule/target/components/
+COPY --from=components-agent /out/ /molecule/target/components/
 # The agent is not a command: molecule's Registry loads every top-level
 # .wasm as a command, so the agent moves to agents/, which the runner indexes
 # by sha256. The pin file next to it is what operators copy into the chart's
