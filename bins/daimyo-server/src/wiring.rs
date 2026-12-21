@@ -149,6 +149,7 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
         agent_call_limits: config.agent_calls,
         sidecar_image: config.launcher.sidecar_image.clone(),
         runner_image: config.harness.runner_image(),
+        harness_max_concurrent: config.harness.max_concurrent.clone(),
         git_identity_email_domain: config.git.identity_email_domain.clone(),
         snapshot_timeout: std::time::Duration::from_secs(
             config.launcher.snapshot_timeout_secs.max(1),

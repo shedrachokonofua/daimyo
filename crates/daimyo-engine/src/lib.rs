@@ -61,7 +61,7 @@ pub async fn refresh_background_session_spend_for_test(
 }
 pub use config::{
     Caps, DEFAULT_DELPHI_COLLECTION_PREFIX, DEFAULT_DELPHI_TIMEOUT_MS, DelphiConfig, EngineConfig,
-    SearchBackendKind, SearchConfig, WorkspacePvcConfig,
+    SearchBackendKind, SearchConfig, WorkspacePvcConfig, default_harness_max_concurrent,
 };
 pub use datasets::{DatasetEntry, DatasetWritten, list_datasets, read_dataset, write_dataset};
 pub use deps::{AuthzSource, EngineDeps, SandboxCleaner, TaskTerminal};

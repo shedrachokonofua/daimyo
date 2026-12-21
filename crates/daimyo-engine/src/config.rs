@@ -1,7 +1,15 @@
 //! Timing, caps and defaults the engine runs with (§8.5, §17).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Default cluster-wide concurrency caps per harness kind (`agy: 4`),
+/// shared across all orgs and swarms so subscription-backed CLI harnesses
+/// overflow cleanly to Molecule fallback agents instead of saturating quota.
+pub fn default_harness_max_concurrent() -> BTreeMap<String, u32> {
+    BTreeMap::from([("agy".to_owned(), 4)])
+}
 
 /// Which search engine backs `memory_search`, `recall_search`, and
 /// `recall_query`'s `semantic_score()`.
@@ -296,6 +304,10 @@ pub struct EngineConfig {
     /// Internal concurrent active-task ceiling for lightweight Wasm-backed
     /// tasks (SPEC-0005 Stage 1A; intentionally kept out of `Org` CRDs).
     pub quota_default_molecule_tasks: u32,
+    /// Cluster-wide concurrency caps per harness kind (e.g. `agy: 4`).
+    /// Swarm role pools overflow to the next entry in `RoleSpec.agents` once
+    /// a harness reaches its cap across all orgs and swarms.
+    pub harness_max_concurrent: BTreeMap<String, u32>,
     /// Per-parent agent-call budgets, also enforced on direct API/MCP creation.
     pub agent_call_limits: daimyo_types::grants::AgentCallLimits,
     /// Image of the `daimyo-sidecar` injected into every task pod (§8.3).
@@ -396,6 +408,7 @@ impl Default for EngineConfig {
             quota_default_concurrent_tasks: 10,
             quota_default_molecule_sessions: 64,
             quota_default_molecule_tasks: 64,
+            harness_max_concurrent: default_harness_max_concurrent(),
             agent_call_limits: Default::default(),
             sidecar_image: String::new(),
             runner_image: None,

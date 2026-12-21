@@ -302,6 +302,13 @@ data:
     "molecule" = {{ $agentComponent | quote }}
     {{- end }}
     {{- end }}
+    {{- $harnessMaxConcurrent := (.Values.config.harness).maxConcurrent | default dict }}
+    {{- if $harnessMaxConcurrent }}
+    [harness.maxConcurrent]
+    {{- range $kind, $limit := $harnessMaxConcurrent }}
+    {{ $kind | quote }} = {{ $limit }}
+    {{- end }}
+    {{- end }}
     {{- if .Values.molecule.enabled }}
 
     [molecule]

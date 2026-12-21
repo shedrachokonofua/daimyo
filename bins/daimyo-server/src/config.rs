@@ -845,12 +845,29 @@ pub struct SandboxWarmPoolSection {
 /// `harness.image` (`HarnessImageMissing` when neither exists). The key
 /// `workflow-runner` pins the built-in runner that executes script
 /// workflows (§11.5).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct HarnessSection {
     /// Image per key, `name@sha256:<hex>`: a harness kind or `workflow-runner`.
     #[serde(default, deserialize_with = "deserialize_images")]
     pub images: BTreeMap<String, String>,
+    /// Cluster-wide concurrency caps per harness kind (e.g. `agy = 4`).
+    /// Defaults to `agy = 4` so subscription-backed CLI harnesses overflow
+    /// cleanly to Molecule fallback agents across all orgs and swarms.
+    #[serde(
+        default = "daimyo_engine::default_harness_max_concurrent",
+        deserialize_with = "deserialize_max_concurrent"
+    )]
+    pub max_concurrent: BTreeMap<String, u32>,
+}
+
+impl Default for HarnessSection {
+    fn default() -> Self {
+        Self {
+            images: BTreeMap::new(),
+            max_concurrent: daimyo_engine::default_harness_max_concurrent(),
+        }
+    }
 }
 
 impl HarnessSection {
@@ -883,6 +900,28 @@ where
         }
     }
     Ok(images)
+}
+
+/// Accepts only known harness kinds with a positive concurrency cap.
+fn deserialize_max_concurrent<'de, D>(deserializer: D) -> Result<BTreeMap<String, u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let caps = BTreeMap::<String, u32>::deserialize(deserializer)?;
+    for (key, limit) in &caps {
+        let known = HarnessKind::ALL.iter().any(|kind| kind.as_str() == key);
+        if !known {
+            return Err(serde::de::Error::custom(format!(
+                "unknown harness.maxConcurrent key {key:?}: want a harness kind"
+            )));
+        }
+        if *limit == 0 {
+            return Err(serde::de::Error::custom(format!(
+                "harness.maxConcurrent.{key} must be >= 1"
+            )));
+        }
+    }
+    Ok(caps)
 }
 
 /// The molecule runner pool (SPEC-0003 §13).

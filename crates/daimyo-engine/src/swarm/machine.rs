@@ -54,6 +54,14 @@ fn quota_cooldowns() -> &'static Mutex<BTreeMap<(String, String), Instant>> {
     COOLDOWNS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// Global cluster-wide quota cooldown deadlines per shared subscription harness
+/// kind (e.g. `agy`), so a single `429` / `RESOURCE_EXHAUSTED` cools the
+/// shared account across all swarms and orgs immediately.
+fn harness_quota_cooldowns() -> &'static Mutex<BTreeMap<String, Instant>> {
+    static COOLDOWNS: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    COOLDOWNS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 /// Whether a turn failure message represents quota or rate-limit exhaustion.
 pub fn is_quota_exhausted_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
@@ -74,6 +82,16 @@ pub fn is_agent_in_quota_cooldown(swarm: &str, agent: &str) -> bool {
         .is_some_and(|until| *until > now)
 }
 
+/// Whether `harness` (e.g. `"agy"`) is currently in global quota cooldown.
+pub fn is_harness_in_quota_cooldown(harness: &str) -> bool {
+    let now = Instant::now();
+    let mut map = harness_quota_cooldowns()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, until| *until > now);
+    map.get(harness).is_some_and(|until| *until > now)
+}
+
 /// Marks `agent` in `swarm` as quota-exhausted for `cooldown` (exposed for tests and failover).
 pub fn mark_agent_quota_cooldown(swarm: &str, agent: &str, cooldown: Duration) {
     let mut map = quota_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
@@ -83,11 +101,28 @@ pub fn mark_agent_quota_cooldown(swarm: &str, agent: &str, cooldown: Duration) {
     );
 }
 
+/// Marks `harness` as globally quota-exhausted for `cooldown`.
+pub fn mark_harness_quota_cooldown(harness: &str, cooldown: Duration) {
+    let mut map = harness_quota_cooldowns()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.insert(harness.to_owned(), Instant::now() + cooldown);
+}
+
 /// Clears a quota cooldown entry (for tests).
 #[cfg(test)]
 pub fn clear_agent_quota_cooldown(swarm: &str, agent: &str) {
     let mut map = quota_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
     map.remove(&(swarm.to_owned(), agent.to_owned()));
+}
+
+/// Clears a global harness quota cooldown entry (for tests).
+#[cfg(test)]
+pub fn clear_harness_quota_cooldown(harness: &str) {
+    let mut map = harness_quota_cooldowns()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(harness);
 }
 
 /// Records quota exhaustion for a swarm member's backing agent and releases any
@@ -103,6 +138,23 @@ pub(crate) async fn record_agent_quota_exhausted(
     let Ok(mut conn) = deps.store.engine_conn().await else {
         return;
     };
+    // Shared-subscription harnesses (`agy`) share one upstream account across
+    // all swarms and orgs, so cool down the harness globally as well.
+    if let Ok(Some(kind)) = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT a.spec->'harness'->>'kind' \
+         FROM swarms sw \
+         JOIN agents a ON a.org_id = sw.org_id AND a.name = $2 \
+         WHERE sw.id = $1",
+    )
+    .bind(swarm)
+    .bind(agent)
+    .fetch_optional(&mut *conn)
+    .await
+    .map(|row| row.flatten())
+        && kind == "agy"
+    {
+        mark_harness_quota_cooldown(&kind, DEFAULT_QUOTA_COOLDOWN);
+    }
     let released = sqlx::query(
         "UPDATE swarm_items \
          SET status = 'open', assignee = NULL, lease_owner = NULL, lease_expires_at = NULL, \
@@ -135,6 +187,74 @@ pub(crate) async fn record_agent_quota_exhausted(
             warn!(%swarm, %agent, %alias, %err, "failed to release board items on quota exhaustion");
         }
     }
+}
+
+/// Resolves each candidate agent's `harness.kind` in `swarm`'s org and counts
+/// cluster-wide active sessions + non-session tasks per `harness.kind` across
+/// all orgs (using an RLS-bypassing `engine_conn`).
+async fn load_global_harness_state(
+    conn: &mut sqlx::PgConnection,
+    swarm: &str,
+    agents: &[String],
+) -> Result<(BTreeMap<String, String>, BTreeMap<String, u32>), sqlx::Error> {
+    let mut agent_harnesses = BTreeMap::new();
+    if !agents.is_empty() {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT a.name, a.spec->'harness'->>'kind' \
+             FROM swarms sw \
+             JOIN agents a ON a.org_id = sw.org_id \
+             WHERE sw.id = $1 \
+               AND a.name = ANY($2::text[]) \
+               AND a.spec->'harness'->>'kind' IS NOT NULL",
+        )
+        .bind(swarm)
+        .bind(agents)
+        .fetch_all(&mut *conn)
+        .await?;
+        for (name, kind) in rows {
+            agent_harnesses.insert(name, kind);
+        }
+    }
+
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT harness_kind, SUM(cnt)::bigint AS total FROM ( \
+           SELECT a.spec->'harness'->>'kind' AS harness_kind, COUNT(*)::bigint AS cnt \
+           FROM sessions s \
+           JOIN agents a ON a.org_id = s.org_id AND a.name = s.agent \
+           WHERE a.spec->'harness'->>'kind' IS NOT NULL \
+             AND ( \
+               (s.state = 'hot' AND s.evict_requested_at IS NULL) \
+               OR (s.state = 'cold' AND ( \
+                 s.created_at > NOW() - INTERVAL '60 seconds' \
+                 OR EXISTS ( \
+                   SELECT 1 FROM tasks t \
+                   WHERE t.session_id = s.id \
+                     AND t.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') \
+                 ) \
+               )) \
+             ) \
+           GROUP BY 1 \
+           UNION ALL \
+           SELECT a.spec->'harness'->>'kind' AS harness_kind, COUNT(*)::bigint AS cnt \
+           FROM tasks t \
+           JOIN agents a ON a.org_id = t.org_id AND a.name = t.agent \
+           WHERE t.session_id IS NULL \
+             AND t.state IN ('pending', 'admitted', 'starting', 'running', 'canceling') \
+             AND a.spec->'harness'->>'kind' IS NOT NULL \
+           GROUP BY 1 \
+         ) q \
+         GROUP BY harness_kind",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut global_by_harness = BTreeMap::new();
+    for (kind, total) in counts {
+        let clamped = u32::try_from(total.max(0)).unwrap_or(u32::MAX);
+        global_by_harness.insert(kind, clamped);
+    }
+
+    Ok((agent_harnesses, global_by_harness))
 }
 
 /// One candidate agent inside a role pool's ordered priority list.
@@ -216,9 +336,36 @@ impl RoleSpec {
         swarm: &str,
         active_by_agent: &BTreeMap<String, u32>,
     ) -> Option<RoleAgentSpec> {
+        let empty_str = BTreeMap::new();
+        let empty_u32 = BTreeMap::new();
+        self.select_entry_with_limits(swarm, active_by_agent, &empty_str, &empty_u32, &empty_u32)
+    }
+
+    /// Selects the highest-priority entry not currently in per-swarm or global
+    /// harness quota cooldown, below its per-entry `max` cap, and below any
+    /// cluster-wide harness concurrency cap (`EngineConfig::harness_max_concurrent`).
+    pub fn select_entry_with_limits(
+        &self,
+        swarm: &str,
+        active_by_agent: &BTreeMap<String, u32>,
+        agent_harnesses: &BTreeMap<String, String>,
+        global_by_harness: &BTreeMap<String, u32>,
+        harness_caps: &BTreeMap<String, u32>,
+    ) -> Option<RoleAgentSpec> {
         for entry in self.entries() {
             if is_agent_in_quota_cooldown(swarm, entry.agent.as_str()) {
                 continue;
+            }
+            if let Some(harness) = agent_harnesses.get(entry.agent.as_str()) {
+                if is_harness_in_quota_cooldown(harness) {
+                    continue;
+                }
+                if let Some(&global_cap) = harness_caps.get(harness) {
+                    let global_active = global_by_harness.get(harness).copied().unwrap_or(0);
+                    if global_active >= global_cap {
+                        continue;
+                    }
+                }
             }
             if let Some(cap) = entry.max {
                 let current = active_by_agent
@@ -717,8 +864,23 @@ pub(crate) async fn apply_effect(
             for m in members.iter().filter(|m| alias_in_role(&m.alias, role)) {
                 *active_by_agent.entry(m.agent.clone()).or_default() += 1;
             }
+            let candidate_agents: Vec<String> = spec
+                .entries()
+                .into_iter()
+                .map(|e| e.agent.as_str().to_owned())
+                .collect();
+            let (agent_harnesses, global_by_harness) =
+                load_global_harness_state(conn, swarm.as_str(), &candidate_agents)
+                    .await
+                    .map_err(|e| e.to_string())?;
             let entry = spec
-                .select_entry(swarm.as_str(), &active_by_agent)
+                .select_entry_with_limits(
+                    swarm.as_str(),
+                    &active_by_agent,
+                    &agent_harnesses,
+                    &global_by_harness,
+                    &deps.cfg.harness_max_concurrent,
+                )
                 .ok_or_else(|| {
                     format!("role `{role}` has no available agent (capped or cooling down)")
                 })?;
@@ -906,16 +1068,31 @@ async fn reconcile_pools(
         .map_err(|e: daimyo_types::ids::IdError| {
             Problem::new(ProblemKind::Internal).with_detail(e.to_string())
         })?;
-    let (members, board) = {
+    let candidate_agents: Vec<String> = roles
+        .values()
+        .flat_map(|spec| spec.entries())
+        .map(|entry| entry.agent.as_str().to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (members, board, agent_harnesses, mut global_by_harness) = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
-        (
-            machines::swarm_members(&mut conn, swarm.as_str())
+        let members = machines::swarm_members(&mut conn, swarm.as_str())
+            .await
+            .map_err(unavailable)?;
+        let board = daimyo_store::swarm_roles::pool_items(&mut conn, swarm.as_str())
+            .await
+            .map_err(unavailable)?;
+        let mut all_agents: BTreeSet<String> = candidate_agents.into_iter().collect();
+        for m in &members {
+            all_agents.insert(m.agent.clone());
+        }
+        let all_agents_vec: Vec<String> = all_agents.into_iter().collect();
+        let (agent_harnesses, global_by_harness) =
+            load_global_harness_state(&mut conn, swarm.as_str(), &all_agents_vec)
                 .await
-                .map_err(unavailable)?,
-            daimyo_store::swarm_roles::pool_items(&mut conn, swarm.as_str())
-                .await
-                .map_err(unavailable)?,
-        )
+                .map_err(unavailable)?;
+        (members, board, agent_harnesses, global_by_harness)
     };
     let swarms_api = Swarms::new(deps.clone());
     let taken: BTreeSet<String> = members.iter().map(|m| m.alias.clone()).collect();
@@ -926,6 +1103,12 @@ async fn reconcile_pools(
         .filter_map(|i| i.assignee.as_deref())
         .collect();
     let mut changed = false;
+    let member_cooled = |agent: &str| {
+        is_agent_in_quota_cooldown(swarm.as_str(), agent)
+            || agent_harnesses
+                .get(agent)
+                .is_some_and(|h| is_harness_in_quota_cooldown(h))
+    };
     for (role, spec) in roles {
         let pool: Vec<_> = members
             .iter()
@@ -938,7 +1121,13 @@ async fn reconcile_pools(
         let mut size = u32::try_from(pool.len()).unwrap_or(u32::MAX);
         // `min`: always this many (selecting highest-priority non-cooled agent).
         while size < spec.min {
-            let Some(entry) = spec.select_entry(swarm.as_str(), &active_by_agent) else {
+            let Some(entry) = spec.select_entry_with_limits(
+                swarm.as_str(),
+                &active_by_agent,
+                &agent_harnesses,
+                &global_by_harness,
+                &deps.cfg.harness_max_concurrent,
+            ) else {
                 break;
             };
             let alias = next_alias(role, &taken);
@@ -948,6 +1137,9 @@ async fn reconcile_pools(
                     *active_by_agent
                         .entry(entry.agent.as_str().to_owned())
                         .or_default() += 1;
+                    if let Some(harness) = agent_harnesses.get(entry.agent.as_str()) {
+                        *global_by_harness.entry(harness.clone()).or_default() += 1;
+                    }
                 }
                 // Another engine replica recruited this alias concurrently.
                 Err(p) if p.kind == ProblemKind::Conflict => {}
@@ -959,7 +1151,7 @@ async fn reconcile_pools(
         // Board-by-role dispatch to idle members that are not in quota cooldown.
         let mut idle: Vec<&str> = pool
             .iter()
-            .filter(|m| !is_agent_in_quota_cooldown(swarm.as_str(), &m.agent))
+            .filter(|m| !member_cooled(&m.agent))
             .map(|m| m.alias.as_str())
             .filter(|a| !busy.contains(a))
             .collect();
@@ -999,12 +1191,8 @@ async fn reconcile_pools(
         // the whole pool). INV-BOARD-6.
         // Cooled members do not count against active capacity either, so
         // queued items can trigger fallback recruitment up to `max`.
-        let healthy_size = u32::try_from(
-            pool.iter()
-                .filter(|m| !is_agent_in_quota_cooldown(swarm.as_str(), &m.agent))
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
+        let healthy_size = u32::try_from(pool.iter().filter(|m| !member_cooled(&m.agent)).count())
+            .unwrap_or(u32::MAX);
         let grow = if spec.scale_on.as_deref() == Some("board") {
             daimyo_kernel::pool::growth(queued.len(), capacity, healthy_size, spec.max())
         } else {
@@ -1013,7 +1201,13 @@ async fn reconcile_pools(
         // `scaleOn: board`: grow by what waits, up to `max`.
         if grow > 0 {
             for _ in 0..grow {
-                let Some(entry) = spec.select_entry(swarm.as_str(), &active_by_agent) else {
+                let Some(entry) = spec.select_entry_with_limits(
+                    swarm.as_str(),
+                    &active_by_agent,
+                    &agent_harnesses,
+                    &global_by_harness,
+                    &deps.cfg.harness_max_concurrent,
+                ) else {
                     break;
                 };
                 let alias = next_alias(role, &taken);
@@ -1023,6 +1217,9 @@ async fn reconcile_pools(
                         *active_by_agent
                             .entry(entry.agent.as_str().to_owned())
                             .or_default() += 1;
+                        if let Some(harness) = agent_harnesses.get(entry.agent.as_str()) {
+                            *global_by_harness.entry(harness.clone()).or_default() += 1;
+                        }
                     }
                     Err(p) if p.kind == ProblemKind::Conflict => {}
                     Err(p) => return Err(p),
@@ -1997,5 +2194,67 @@ mod tests {
         ));
 
         clear_agent_quota_cooldown(swarm, "agy-builder");
+    }
+
+    #[test]
+    fn role_agents_global_harness_cap_and_cooldown_failover() {
+        let spec: RoleSpec = serde_json::from_value(json!({
+            "agents": [
+                { "agent": "builder-agy", "operation": "study", "max": 2 },
+                { "agent": "builder", "operation": "study" }
+            ],
+            "min": 0,
+            "max": 6,
+            "scaleOn": "board"
+        }))
+        .unwrap();
+
+        let swarm_a = "swm-global-cap-test-a";
+        let swarm_b = "swm-global-cap-test-b";
+        clear_agent_quota_cooldown(swarm_a, "builder-agy");
+        clear_agent_quota_cooldown(swarm_b, "builder-agy");
+        clear_harness_quota_cooldown("agy");
+
+        let harnesses = BTreeMap::from([
+            ("builder-agy".to_owned(), "agy".to_owned()),
+            ("builder".to_owned(), "molecule".to_owned()),
+        ]);
+        let caps = crate::default_harness_max_concurrent();
+        assert_eq!(caps.get("agy"), Some(&4));
+
+        let local_empty = BTreeMap::new();
+
+        // 1. Below global cap (3 < 4): primary selected.
+        let global_3 = BTreeMap::from([("agy".to_owned(), 3)]);
+        assert_eq!(
+            spec.select_entry_with_limits(swarm_b, &local_empty, &harnesses, &global_3, &caps)
+                .unwrap()
+                .agent
+                .as_str(),
+            "builder-agy"
+        );
+
+        // 2. At global cap (4 >= 4): overflows to Molecule builder even with 0 local members.
+        let global_4 = BTreeMap::from([("agy".to_owned(), 4)]);
+        assert_eq!(
+            spec.select_entry_with_limits(swarm_b, &local_empty, &harnesses, &global_4, &caps)
+                .unwrap()
+                .agent
+                .as_str(),
+            "builder"
+        );
+
+        // 3. Global agy quota cooldown overflows across all swarms immediately.
+        mark_harness_quota_cooldown("agy", Duration::from_secs(60));
+        assert!(is_harness_in_quota_cooldown("agy"));
+        assert_eq!(
+            spec.select_entry_with_limits(swarm_b, &local_empty, &harnesses, &local_empty, &caps)
+                .unwrap()
+                .agent
+                .as_str(),
+            "builder"
+        );
+
+        clear_harness_quota_cooldown("agy");
     }
 }
