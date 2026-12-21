@@ -1,19 +1,19 @@
 diff --git a/crates/molecule/src/react.rs b/crates/molecule/src/react.rs
-index 125f5f9..44fd306 100644
+index 6d16bb0..40de2ff 100644
 --- a/crates/molecule/src/react.rs
 +++ b/crates/molecule/src/react.rs
 @@ -86,7 +86,7 @@ pub enum ContentBlock {
  }
-
+ 
  /// Rich output returned by a [`ToolHost`] invocation.
 -#[derive(Debug, Clone, PartialEq, Eq, Default)]
 +#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
  pub struct ToolResultData {
      pub text: String,
      pub blocks: Vec<ContentBlock>,
-@@ -264,14 +264,26 @@ pub struct StreamPiece {
+@@ -266,14 +266,26 @@ pub struct StreamPiece {
  }
-
+ 
  /// What the model produced in one turn.
 -#[derive(Debug, Clone, PartialEq, Eq, Default)]
 +#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -24,7 +24,7 @@ index 125f5f9..44fd306 100644
      pub reasoning_blocks_json: Option<String>,
      pub tool_calls: Vec<ToolCall>,
  }
-
+ 
 +/// The model response and per-call receipts at the last durable boundary.
 +/// A started call has an interrupted result until its actual result commits.
 +#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,8 +39,8 @@ index 125f5f9..44fd306 100644
  /// Tool boundary. `invoke` returns the observation text; `Err` is an error
  /// observation, not a loop failure.
  pub trait ToolHost {
-@@ -708,13 +719,16 @@ pub fn run_resumed(
-     let initial_seen_agents_md = stored.seen_agents_md;
+@@ -725,13 +737,16 @@ fn run_resumed_inner(
+     let pinned_mcp_instructions = stored.pinned_mcp_instructions;
      let initial_fold_passes = stored.fold_passes;
      tools.restore_session_state(&initial_read_ledger, &initial_seen_agents_md);
 +    let mut resume = stored.progress;
@@ -62,7 +62,7 @@ index 125f5f9..44fd306 100644
      }
      let mut stuck = StuckTracker::with_failure_limit(config.max_identical_failures);
      let mut plan: Option<String> = stored.plan;
-@@ -727,6 +741,14 @@ pub fn run_resumed(
+@@ -744,6 +759,14 @@ fn run_resumed_inner(
      let mut turns_used: u32 = 0;
      let mut msg_seq: u32 = 0;
      let mut in_repair = false;
@@ -74,10 +74,10 @@ index 125f5f9..44fd306 100644
 +            .saturating_sub(u32::from(saved.turn.is_some() && !in_repair));
 +        msg_seq = turns_used;
 +    }
-
+ 
      let session_extras =
          |tools: &dyn ToolHost, fold_passes: u32| -> (BTreeMap<String, u64>, Vec<String>) {
-@@ -778,7 +800,10 @@ pub fn run_resumed(
+@@ -795,7 +818,10 @@ fn run_resumed_inner(
          }
          // Run once per outer step, before budgeting context. Recovery retries
          // and schema repairs must not trigger additional routing requests.
@@ -89,7 +89,7 @@ index 125f5f9..44fd306 100644
              let call = ToolCall {
                  id: format!("auto_skill_{}_{}", history.len(), turns_used),
                  name: "load_skill".into(),
-@@ -803,6 +828,7 @@ pub fn run_resumed(
+@@ -822,6 +848,7 @@ fn run_resumed_inner(
                      std::slice::from_ref(&call),
                      config.plan_enabled,
                      &mut gate,
@@ -97,7 +97,7 @@ index 125f5f9..44fd306 100644
                      &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
                  );
                  if let Some(Some(obs)) = results.pop() {
-@@ -909,7 +935,12 @@ pub fn run_resumed(
+@@ -929,7 +956,12 @@ fn run_resumed_inner(
          let mut image_chunk = crate::compaction::DEFAULT_IMAGE_EVICT_CHUNK;
          let mut recovery_attempt = 0u8;
          let mut text_block;
@@ -110,7 +110,7 @@ index 125f5f9..44fd306 100644
              let mut coalescer = DeltaCoalescer::default();
              text_block = None;
              history = crate::compaction::evict_images_chunked(&history, image_budget, image_chunk);
-@@ -1078,6 +1109,27 @@ pub fn run_resumed(
+@@ -1098,6 +1130,28 @@ fn run_resumed_inner(
                  }
              }
          };
@@ -126,6 +126,7 @@ index 125f5f9..44fd306 100644
 +            pending_call_ids: Vec::new(),
 +            read_ledger: ledger,
 +            seen_agents_md: seen,
++            pinned_mcp_instructions: pinned_mcp_instructions.clone(),
 +            progress: Some(Progress {
 +                turn: Some(turn.clone()),
 +                results: receipts,
@@ -138,7 +139,7 @@ index 125f5f9..44fd306 100644
          if let Some(reasoning) = &turn.reasoning
              && !reasoning.is_empty()
          {
-@@ -1159,6 +1211,7 @@ pub fn run_resumed(
+@@ -1183,6 +1237,7 @@ fn run_resumed_inner(
                  steers: &mut steers,
                  canceled: &mut canceled,
              },
@@ -146,7 +147,7 @@ index 125f5f9..44fd306 100644
              &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
          );
          let mut stop = false;
-@@ -1197,6 +1250,13 @@ pub fn run_resumed(
+@@ -1221,6 +1276,13 @@ fn run_resumed_inner(
              plan: plan.clone(),
              stub_passes: compaction.stub_passes,
              fold_passes: compaction.fold_passes,
@@ -160,7 +161,7 @@ index 125f5f9..44fd306 100644
              pending_call_ids: pending.clone(),
              read_ledger: read_ledger.clone(),
              seen_agents_md: seen_agents_md.clone(),
-@@ -1644,6 +1704,7 @@ fn finish_pending_with_extras(
+@@ -1670,6 +1732,7 @@ fn finish_pending_with_extras(
              plan,
              stub_passes: compaction.stub_passes,
              fold_passes: compaction.fold_passes,
@@ -168,7 +169,7 @@ index 125f5f9..44fd306 100644
              pending_call_ids: pending,
              read_ledger,
              seen_agents_md,
-@@ -1698,25 +1759,58 @@ fn run_calls(
+@@ -1725,25 +1788,58 @@ fn run_calls(
      calls: &[ToolCall],
      plan_enabled: bool,
      gate: &mut Gate<'_>,
@@ -228,7 +229,7 @@ index 125f5f9..44fd306 100644
              gate.sink.tool_call(&calls[idx]);
              if *gate.canceled || !can_run() {
                  continue;
-@@ -1742,6 +1836,7 @@ fn run_calls(
+@@ -1769,6 +1865,7 @@ fn run_calls(
              poll_after_result(gate);
          }
          for idx in batch {
@@ -236,7 +237,7 @@ index 125f5f9..44fd306 100644
              report_result(gate.sink, &calls[idx], results[idx].as_ref());
          }
      }
-@@ -5376,7 +5471,7 @@ mod loop_tests {
+@@ -5456,7 +5553,7 @@ mod loop_tests {
          }
          #[derive(Default)]
          struct RecordingSink {
@@ -245,7 +246,7 @@ index 125f5f9..44fd306 100644
              reasonings: Vec<String>,
          }
          impl EventSink for RecordingSink {
-@@ -5387,7 +5482,7 @@ mod loop_tests {
+@@ -5467,7 +5564,7 @@ mod loop_tests {
              }
              fn checkpoint(&mut self, state: &SessionState) {
                  assert!(!state.history.is_empty());
@@ -254,7 +255,7 @@ index 125f5f9..44fd306 100644
              }
          }
          struct AllowAll;
-@@ -5424,9 +5519,61 @@ mod loop_tests {
+@@ -5504,9 +5601,61 @@ mod loop_tests {
          assert_eq!(out.status, Status::Completed);
          assert_eq!(out.answer, "recovered");
          assert_eq!(
@@ -316,9 +317,9 @@ index 125f5f9..44fd306 100644
 +        }
          assert_eq!(sink.reasonings, vec!["thinking step 1"]);
      }
-
+ 
 diff --git a/crates/molecule/src/session.rs b/crates/molecule/src/session.rs
-index 87071d8..0d87159 100644
+index 2a99314..a790b51 100644
 --- a/crates/molecule/src/session.rs
 +++ b/crates/molecule/src/session.rs
 @@ -26,6 +26,9 @@ pub struct SessionState {
@@ -331,7 +332,7 @@ index 87071d8..0d87159 100644
      /// File path -> content hash recorded by `ReadLedger` so resumed turns
      /// can edit/overwrite unchanged files without re-reading them first.
      #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-@@ -139,6 +142,7 @@ mod tests {
+@@ -145,6 +148,7 @@ mod tests {
              plan: Some("1. read".to_string()),
              stub_passes: 1,
              fold_passes: 0,

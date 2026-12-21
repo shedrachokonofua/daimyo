@@ -3186,6 +3186,16 @@ impl Turn {
                 );
             }
         }
+        let snapshot = self
+            .run
+            .mcp
+            .capabilities_snapshot(
+                self.run.doc.tools.bash.enabled(),
+                self.run.doc.files_enabled(),
+                false,
+            )
+            .await;
+        self.emit_capabilities_snapshot(snapshot).await;
         match outcome.status {
             Status::Completed => {
                 if let Some(details) = turn_ask.take_blocked_details() {
@@ -3270,6 +3280,11 @@ impl Turn {
         self.run.record(&self.task_id, update, true).await;
     }
 
+    async fn emit_capabilities_snapshot(&self, snapshot: Value) {
+        let update = capabilities_snapshot_event(&self.task_id, &self.context_id, snapshot);
+        self.run.record(&self.task_id, update, true).await;
+    }
+
     async fn emit_status(&self, state: TaskState, data: Option<Value>) {
         let update = status_event(&self.task_id, &self.context_id, state, data, false);
         self.run.record(&self.task_id, update, true).await;
@@ -3344,6 +3359,27 @@ fn settle_max_turns(operation: &crate::harness::Operation, answer: String) -> Te
 fn failed(message: String) -> Terminal {
     let budget = message.to_ascii_lowercase().contains("budget");
     Terminal::Failed { message, budget }
+}
+
+fn capabilities_snapshot_event(task_id: &str, context_id: &str, snapshot: Value) -> StreamResult {
+    StreamResult::ArtifactUpdate(TaskArtifactUpdateEvent {
+        kind: KIND_ARTIFACT_UPDATE.to_owned(),
+        task_id: task_id.to_owned(),
+        context_id: context_id.to_owned(),
+        artifact: Artifact {
+            artifact_id: "capabilities_snapshot".to_owned(),
+            name: Some("capabilities_snapshot".to_owned()),
+            description: Some(
+                "Secret-free effective capability summary for this task run.".to_owned(),
+            ),
+            parts: vec![Part::data(snapshot).expect("capabilities_snapshot is a json object")],
+            metadata: None,
+            extensions: Vec::new(),
+        },
+        append: Some(false),
+        last_chunk: Some(true),
+        metadata: None,
+    })
 }
 
 fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -> StreamResult {

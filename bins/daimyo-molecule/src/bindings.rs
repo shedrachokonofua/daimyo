@@ -20,7 +20,8 @@ use daimyo_types::tool_files::{FILE_KEY, McpFileRule, OUT_KEY};
 use daimyo_types::tool_policy::ToolDecision;
 use molecule_host::hooks::{
     ApprovalPayload, Control, ControlSource, DeltaKind, Event, EventSink, GitConnection, GitRemote,
-    GitService, PolicyHook, PolicyVerdict, ToolCall, ToolOutput, ToolProvider, ToolSpec,
+    GitService, PolicyHook, PolicyVerdict, ServerInstructions, ToolCall, ToolInvocation,
+    ToolOutput, ToolProvider, ToolSpec,
 };
 use molecule_mcp::{
     CallInterceptor, McpCredential, McpServerConfig, McpToolProvider, MetaToolNames,
@@ -1166,6 +1167,100 @@ impl McpTools {
         Ok(specs)
     }
 
+    /// Returns a secret-free structured summary of this run's effective
+    /// capabilities (configured MCP servers, availability, resolved tools with
+    /// `readOnly` hints, whether server instructions were supplied, Daimyo
+    /// built-in tools, and execution flags) suitable for cross-agent auditing
+    /// (e.g. supplying an Investigator's capability boundary to a blind Reviewer)
+    /// without exposing URLs, tokens, or credentials.
+    pub async fn capabilities_snapshot(
+        &self,
+        shell_enabled: bool,
+        files_enabled: bool,
+        remote_workspace: bool,
+    ) -> Value {
+        let current = self.grants.current();
+        let mut configured_servers: Vec<String> = current
+            .file
+            .grants
+            .iter()
+            .filter_map(|grant| match grant {
+                IssuedGrant::Mcp { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        configured_servers.sort();
+        configured_servers.dedup();
+
+        let granted = self.inner.granted_tools().await;
+        let instructions_servers: std::collections::HashSet<String> = self
+            .inner
+            .server_instructions()
+            .into_iter()
+            .map(|entry| entry.server)
+            .collect();
+
+        let mut mcp_servers = Vec::with_capacity(configured_servers.len());
+        for server in &configured_servers {
+            let mut tools: Vec<Value> = granted
+                .iter()
+                .filter(|g| g.server == *server)
+                .map(|g| {
+                    let read_only = g.tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+                    json!({
+                        "name": g.tool.name.as_ref(),
+                        "readOnly": read_only,
+                    })
+                })
+                .collect();
+            tools.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+            let available = !tools.is_empty()
+                || current.file.grants.iter().any(|grant| match grant {
+                    IssuedGrant::Mcp { name, upstream, .. } if name == server => {
+                        let key =
+                            crate::mcp_cache::McpCacheKey::new(self.scope.clone(), name, upstream);
+                        self.cache.peek(&key).is_some()
+                    }
+                    _ => false,
+                });
+            mcp_servers.push(json!({
+                "server": server,
+                "status": if available { "available" } else { "unavailable" },
+                "instructionsPresent": instructions_servers.contains(server),
+                "toolCount": tools.len(),
+                "tools": tools,
+            }));
+        }
+
+        let mut daimyo_specs = Vec::new();
+        self.append_daimyo_specs(&mut daimyo_specs);
+        let mut daimyo_tools: Vec<String> = daimyo_specs.into_iter().map(|s| s.name).collect();
+        daimyo_tools.sort();
+
+        json!({
+            "version": 1,
+            "scope": self.scope.as_str(),
+            "agent": self.agent_name,
+            "mcpServers": mcp_servers,
+            "daimyoTools": daimyo_tools,
+            "execution": {
+                "shellEnabled": shell_enabled,
+                "filesEnabled": files_enabled,
+                "remoteWorkspace": remote_workspace,
+            }
+        })
+    }
+
+    fn is_daimyo_local_tool(name: &str) -> bool {
+        matches!(
+            name,
+            crate::memory::MEMORY_SEARCH_TOOL
+                | ASK_USER_TOOL
+                | UPLOAD_ARTIFACT_TOOL
+                | MCP_CODE_MODE
+        ) || name.starts_with(AGENTS_PREFIX)
+    }
+
     /// Resumes a paused MRTR / task elicitation using the user's next-turn reply.
     pub async fn resume_pending_mrtr(
         &self,
@@ -1192,6 +1287,10 @@ impl ToolProvider for CommandMcpTools {
         self.0.list_all_direct().await
     }
 
+    async fn server_instructions(&self) -> Vec<ServerInstructions> {
+        self.0.inner.server_instructions()
+    }
+
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
         let out = self.invoke_rich(name, args_json).await?;
         if out.is_error {
@@ -1206,6 +1305,36 @@ impl ToolProvider for CommandMcpTools {
         }
         self.0.invoke_rich(name, args_json).await
     }
+
+    async fn invoke_batch_for_job(
+        &self,
+        calls: Vec<ToolInvocation>,
+        job: Option<molecule_host::hooks::JobIdentity>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        let mut results: Vec<Option<Result<ToolOutput, String>>> = vec![None; calls.len()];
+        let mut allowed = Vec::with_capacity(calls.len());
+        let mut allowed_idx = Vec::with_capacity(calls.len());
+        for (idx, call) in calls.into_iter().enumerate() {
+            if call.name == MCP_CODE_MODE {
+                results[idx] = Some(Err(format!(
+                    "recursive {MCP_CODE_MODE} is not permitted inside Code Mode"
+                )));
+            } else {
+                allowed_idx.push(idx);
+                allowed.push(call);
+            }
+        }
+        if !allowed.is_empty() {
+            let batch = self.0.invoke_batch_for_job(allowed, job).await;
+            for (idx, res) in allowed_idx.into_iter().zip(batch) {
+                results[idx] = Some(res);
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("missing batch result".to_owned())))
+            .collect()
+    }
 }
 
 /// Shareable handle to [`McpTools`] implementing [`ToolProvider`] and enabling
@@ -1216,6 +1345,10 @@ pub struct SharedMcpTools(pub Arc<McpTools>);
 impl ToolProvider for SharedMcpTools {
     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
         self.0.list().await
+    }
+
+    async fn server_instructions(&self) -> Vec<ServerInstructions> {
+        self.0.inner.server_instructions()
     }
 
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
@@ -1242,6 +1375,43 @@ impl ToolProvider for SharedMcpTools {
             out,
         ))
     }
+
+    async fn invoke_batch_for_job(
+        &self,
+        calls: Vec<ToolInvocation>,
+        job: Option<molecule_host::hooks::JobIdentity>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        let meta: Vec<(String, String)> = calls
+            .iter()
+            .map(|c| (c.name.clone(), c.args_json.clone()))
+            .collect();
+        let batch = if calls.iter().any(|c| c.name == MCP_CODE_MODE) {
+            let mut out = Vec::with_capacity(calls.len());
+            for c in calls {
+                out.push(
+                    self.invoke_rich(c.name, c.args_json)
+                        .await
+                        .map_err(|e| format!("{e:#}")),
+                );
+            }
+            return out;
+        } else {
+            self.0.invoke_batch_for_job(calls, job).await
+        };
+        meta.into_iter()
+            .zip(batch)
+            .map(|((name, args_json), res)| {
+                res.map(|out| {
+                    crate::result_enrich::enrich_tool_output(
+                        &name,
+                        &args_json,
+                        self.0.timezone.as_deref(),
+                        out,
+                    )
+                })
+            })
+            .collect()
+    }
 }
 
 #[async_trait::async_trait]
@@ -1252,12 +1422,43 @@ impl ToolProvider for McpTools {
         Ok(specs)
     }
 
+    async fn server_instructions(&self) -> Vec<ServerInstructions> {
+        self.inner.server_instructions()
+    }
+
     async fn invoke(&self, name: String, args_json: String) -> anyhow::Result<String> {
         let out = self.invoke_rich(name, args_json).await?;
         if out.is_error {
             anyhow::bail!(out.text);
         }
         Ok(out.text)
+    }
+
+    async fn invoke_batch_for_job(
+        &self,
+        calls: Vec<ToolInvocation>,
+        _job: Option<molecule_host::hooks::JobIdentity>,
+    ) -> Vec<Result<ToolOutput, String>> {
+        let mut results = Vec::with_capacity(calls.len());
+        let mut i = 0;
+        while i < calls.len() {
+            if Self::is_daimyo_local_tool(&calls[i].name) {
+                let res = self
+                    .invoke_rich(calls[i].name.clone(), calls[i].args_json.clone())
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                results.push(res);
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < calls.len() && !Self::is_daimyo_local_tool(&calls[i].name) {
+                i += 1;
+            }
+            let slice: Vec<ToolInvocation> = calls[start..i].to_vec();
+            results.extend(self.inner.invoke_batch_rich(slice).await);
+        }
+        results
     }
 
     async fn invoke_rich(&self, name: String, args_json: String) -> anyhow::Result<ToolOutput> {
@@ -3163,11 +3364,15 @@ mod tests {
             assert_eq!(listed, [MCP_SEARCH, MCP_CALL]);
             let catalog = &specs[0].description;
             assert!(
-                catalog.contains("\n- web: search\n- notes: notes_get"),
+                catalog.contains("\n- web: search()\n- notes: notes_get()"),
                 "{catalog}"
             );
-            // Names only: no tool's description or schema rides along.
-            assert!(!catalog.contains("a tool"), "{catalog}");
+            // Compact signatures only: no tool's verbose description or full JSON schema rides along.
+            let inventory = catalog
+                .split("On-demand MCP tools by server:")
+                .nth(1)
+                .unwrap();
+            assert!(!inventory.contains("a tool"), "{inventory}");
         })
         .await;
     }
@@ -3223,6 +3428,7 @@ mod tests {
                 serde_json::json!([{
                     "server": "notes",
                     "tool": "notes_get",
+                    "signature": "notes_get(args: Record<string, unknown>): unknown",
                     "description": "a tool",
                     "parameters": {"type": "object"},
                 }])
@@ -4795,5 +5001,45 @@ mod tests {
                 block: Some(0),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn capabilities_snapshot_reports_effective_tools_without_leaking_secrets() {
+        bounded(async {
+            let (fake, url) = fake_mcp("inspect", std::time::Duration::ZERO).await;
+            let (down, down_url) = fake_mcp("unreachable", std::time::Duration::ZERO).await;
+            down.failing_lists
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let secret_token = "super-secret-bearer-token-999";
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![
+                mcp_grant("meridian", &url, Some(&format!("Bearer {secret_token}"))),
+                mcp_grant("offline", &down_url, None),
+            ])));
+            let mcp = mcp_tools(grants).with_agent_name("investigator");
+            let snapshot = mcp.capabilities_snapshot(true, false, false).await;
+            let serialized = snapshot.to_string();
+            assert!(
+                !serialized.contains(secret_token),
+                "snapshot must never contain credentials: {serialized}"
+            );
+            assert!(
+                !serialized.contains(url.as_str()),
+                "snapshot must never leak upstream URLs: {serialized}"
+            );
+            assert_eq!(snapshot["agent"], "investigator");
+            assert_eq!(snapshot["execution"]["shellEnabled"], true);
+            assert_eq!(snapshot["execution"]["filesEnabled"], false);
+            let servers = snapshot["mcpServers"].as_array().unwrap();
+            assert_eq!(servers.len(), 2);
+            let meridian = servers.iter().find(|s| s["server"] == "meridian").unwrap();
+            let offline = servers.iter().find(|s| s["server"] == "offline").unwrap();
+            assert_eq!(meridian["status"], "available");
+            assert_eq!(meridian["toolCount"], 1);
+            assert_eq!(meridian["tools"][0]["name"], "inspect");
+            assert_eq!(offline["status"], "unavailable");
+            assert_eq!(offline["toolCount"], 0);
+            assert_eq!(FakeMcp::count(&fake.lists), 1);
+        })
+        .await;
     }
 }

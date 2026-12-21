@@ -154,12 +154,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
        ca-certificates curl perl pkg-config unzip xz-utils
 RUN rustup target add wasm32-wasip1 wasm32-wasip2
 
-# Standalone heavy commands (git/libgit2, jq, rg, sqlite3) depend only on
-# `tools/` and their own `commands/<name>/` directories — cached across
-# `crates/`, `agents/`, `wit/`, and `commands/js/` changes.
+# Standalone heavy commands (jq, rg, sqlite3) depend only on `tools/` and their
+# own `commands/<name>/` directories — cached across `crates/`, `agents/`,
+# `wit/`, and `commands/js/` changes.
 FROM components-base AS components-static
 COPY --from=molecule-source /src/.daimyo-sources/molecule/tools/ /molecule/tools/
-COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/git/ /molecule/commands/git/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/jq/ /molecule/commands/jq/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/rg/ /molecule/commands/rg/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/sqlite3/ /molecule/commands/sqlite3/
@@ -168,11 +167,26 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/root/.cache \
     cd /molecule \
     && bash tools/fetch-tool.sh wasi-sdk \
-    && bash tools/fetch-tool.sh cmake \
-    && bash commands/git/build.sh \
     && bash commands/jq/build.sh \
     && bash commands/rg/build.sh \
     && bash commands/sqlite3/build.sh \
+    && mkdir -p /out \
+    && cp -a target/components/. /out/ \
+    && rm -rf target .tools commands/*/target commands/*/.tools
+
+# Git command (libgit2 + git2) depends on `tools/`, `wit/`, and `commands/git/`,
+# and builds in parallel with `components-static`, `components-python3`, `components-js`.
+FROM components-base AS components-git
+COPY --from=molecule-source /src/.daimyo-sources/molecule/tools/ /molecule/tools/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/wit/ /molecule/wit/
+COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/git/ /molecule/commands/git/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/root/.cache \
+    cd /molecule \
+    && bash tools/fetch-tool.sh wasi-sdk \
+    && bash tools/fetch-tool.sh cmake \
+    && bash commands/git/build.sh \
     && mkdir -p /out \
     && cp -a target/components/. /out/ \
     && rm -rf target .tools commands/*/target commands/*/.tools
@@ -219,6 +233,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM components-base AS components
 RUN mkdir -p /molecule/target/components
 COPY --from=components-static /out/ /molecule/target/components/
+COPY --from=components-git /out/ /molecule/target/components/
 COPY --from=components-python3 /out/ /molecule/target/components/
 COPY --from=components-js /out/ /molecule/target/components/
 COPY --from=components-agent /out/ /molecule/target/components/
