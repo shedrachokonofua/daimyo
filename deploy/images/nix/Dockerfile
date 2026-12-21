@@ -10,7 +10,7 @@
 # Build from deploy/images/nix:
 #   buildah bud --platform linux/amd64 -f deploy/images/nix/Dockerfile deploy/images/nix
 
-FROM docker.io/library/alpine:3.25 AS fetch
+FROM docker.io/library/alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS fetch
 
 # Official Hydra `buildStatic.nix-cli.x86_64-linux` (Nix 2.34.10, static musl)
 # published on cache.nixos.org and verified by SHA-256 below.
@@ -37,7 +37,7 @@ RUN set -eux; \
     /dist/bin/nix --version | grep -Fq "${NIX_VERSION}"; \
     rm -f /tmp/nix.nar.zst /tmp/extract-nar.py
 
-FROM docker.io/library/busybox:1.38-musl AS runtime
+FROM docker.io/library/busybox:1.38-musl@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c AS runtime
 
 COPY --from=fetch /dist /dist
 COPY install-nix.sh /install-nix

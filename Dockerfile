@@ -26,7 +26,7 @@
 
 # ---------------------------------------------------------------------------
 # Both native dependencies and guest WIT come from this one prepared tree.
-FROM docker.io/library/rust:1.97-bookworm AS molecule-source
+FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS molecule-source
 ARG MOLECULE_GIT_URL=https://github.com/shedrachokonofua/molecule.git
 WORKDIR /src
 COPY scripts/prepare-molecule.sh scripts/prepare-molecule.sh
@@ -36,7 +36,7 @@ RUN MOLECULE_GIT_URL="$MOLECULE_GIT_URL" bash scripts/prepare-molecule.sh
 # ---------------------------------------------------------------------------
 # Planner: dependency recipe for the chef layer.
 # ---------------------------------------------------------------------------
-FROM docker.io/library/rust:1.97-bookworm AS planner
+FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS planner
 WORKDIR /src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -51,7 +51,7 @@ RUN cargo chef prepare --recipe-path /tmp/recipe.json
 # ---------------------------------------------------------------------------
 # Cacher: third-party deps compiled once, reused across source edits.
 # ---------------------------------------------------------------------------
-FROM docker.io/library/rust:1.97-bookworm AS cacher
+FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS cacher
 WORKDIR /src
 ENV SQLX_OFFLINE=true \
     CARGO_TERM_COLOR=never
@@ -145,7 +145,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Its toolchain (wasi-sdk, cmake, componentize-py's glibc 2.39) is newer than
 # the bookworm builder's, so this stage is separate from `cacher`/`builder`.
 # ---------------------------------------------------------------------------
-FROM docker.io/library/rust:1.99.0-trixie AS components
+FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS components
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -215,18 +215,18 @@ USER nonroot
 EXPOSE 8080 9090
 ENTRYPOINT ["/daimyo-server"]
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS sidecar
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS sidecar
 COPY --from=builder-sidecar /src/target/release/daimyo-sidecar /daimyo-sidecar
 COPY --from=builder-sidecar /src/target/release/daimyo-exec /daimyo-exec
 USER nonroot
 ENTRYPOINT ["/daimyo-sidecar"]
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS ctl
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS ctl
 COPY --from=builder-ctl /src/target/release/daimyoctl /daimyoctl
 USER nonroot
 ENTRYPOINT ["/daimyoctl"]
 
-FROM gcr.io/distroless/cc-debian12:nonroot AS molecule
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS molecule
 COPY --from=builder-molecule /src/target/release/daimyo-molecule /usr/local/bin/daimyo-molecule
 COPY --from=precompiled-components /opt/molecule/components/ /opt/molecule/components/
 USER nonroot
