@@ -138,10 +138,15 @@ export type HarnessDriver = {
   readonly kind: HarnessKind;
   /**
    * Whether the prompt must spell out a structured operation's output
-   * schema. Claude Code enforces it by itself (its `StructuredOutput`
-   * tool); omp's prompt carries the schema.
+   * schema. Claude Code and agy enforce it via `--json-schema`; omp's prompt
+   * carries the schema.
    */
   readonly schemaInPrompt: boolean;
+  /**
+   * Whether the runner performs a one-shot schema repair turn when a structured
+   * operation's answer fails validation (defaults to `schemaInPrompt`).
+   */
+  readonly schemaRepair?: boolean;
   /** Whether the CLI enforces `maxTurns` itself; otherwise the runner stops it from {@link Observation.turns}. */
   readonly nativeMaxTurns: boolean;
   /** Writes skills, MCP config, and instructions. Idempotent. */
@@ -892,7 +897,8 @@ function agyDriver(ctx: DriverContext): HarnessDriver {
 
   return {
     kind: "agy",
-    schemaInPrompt: true,
+    schemaInPrompt: false,
+    schemaRepair: true,
     nativeMaxTurns: false,
     prepare() {
       mkdirSync(configDir, { recursive: true });

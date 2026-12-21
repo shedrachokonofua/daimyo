@@ -678,7 +678,8 @@ async function runTurn(
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
   try {
     const answer = await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, reasoningEffort);
-    if (!operation.structured || !driver.schemaInPrompt || ctx.cancelled) return answer;
+    const shouldRepair = driver.schemaRepair ?? driver.schemaInPrompt;
+    if (!operation.structured || !shouldRepair || ctx.cancelled) return answer;
     const problem = answerProblem(operation.outputSchema, answer);
     if (problem === undefined) return answer;
     await ctx.emit({ type: "reasoning", text: `${driver.kind}: ${problem}; asking for the answer once more` });

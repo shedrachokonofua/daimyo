@@ -178,4 +178,61 @@ describe("agy harness", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("passes --json-schema without duplicating schema in prompt and repairs invalid structured output", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-agy-schema-"));
+    const promptsPath = join(dir, "prompts.jsonl");
+    const binary = fakeAgyBinary(dir, `
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const rl = createInterface({ input: process.stdin });
+      let turn = 0;
+      for await (const line of rl) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        const content = String(msg?.message?.content ?? "");
+        turn += 1;
+        appendFileSync(${JSON.stringify(promptsPath)}, JSON.stringify({ argv: process.argv.slice(2), content }) + "\\n");
+        if (turn === 1) {
+          console.log(JSON.stringify({ event: "result", result: { conversation_id: "c-schema", status: "SUCCESS", response: "not-json", duration_seconds: 0.1, num_turns: 1 } }));
+        } else {
+          console.log(JSON.stringify({ event: "result", result: { conversation_id: "c-schema", status: "SUCCESS", response: '{"ok":true}', structured_output: { ok: true }, duration_seconds: 0.1, num_turns: 2 } }));
+        }
+      }
+    `);
+    const config = parseHarnessConfig({
+      harness: {
+        kind: "agy",
+        model: "gemini-helium-high",
+        tools: { bash: true, files: true, web: false },
+        operations: [{
+          name: "check",
+          inputSchema: { type: "object" },
+          outputSchema: { type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } },
+          structured: true,
+        }],
+      },
+    });
+    const workspace = join(dir, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const agent = createHarnessAgent({
+      config,
+      workspace,
+      binary,
+      env: { ...process.env, DAIMYO_MODEL_BASE_URL: undefined },
+    });
+    try {
+      const res = await runTurn(agent, "run check", { operation: "check", session: { id: "s-schema", turn: 1, resumed: false } });
+      expect(res.state).toBe("completed");
+      expect(res.terminal?.["result"]).toEqual({ ok: true });
+      const calls = readFileSync(promptsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { argv: string[]; content: string });
+      expect(calls).toHaveLength(2);
+      expect(calls[0]!.argv).toContain("--json-schema");
+      expect(calls[0]!.content).not.toContain("JSON Schema");
+      expect(calls[1]!.content).toContain("JSON");
+    } finally {
+      await agent.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
