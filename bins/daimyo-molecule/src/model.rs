@@ -1542,6 +1542,17 @@ fn openai_blocks_value(fallback_text: &str, blocks: &[ContentBlock]) -> Value {
     Value::Array(parts)
 }
 
+fn parse_reasoning_blocks(raw: Option<&str>) -> Option<Vec<Value>> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let Value::Array(blocks) = serde_json::from_str(raw).ok()? else {
+        return None;
+    };
+    (!blocks.is_empty()).then_some(blocks)
+}
+
 fn openai_messages(
     messages: &[Message],
     replay_reasoning: bool,
@@ -1559,11 +1570,16 @@ fn openai_messages(
                         msg["content"] = Value::String(m.content.clone());
                     }
                     if !m.tool_calls.is_empty() {
-                        if replay_reasoning
-                            && let Some(reasoning) = m.reasoning.as_deref()
-                            && !reasoning.is_empty()
-                        {
-                            msg["reasoning_content"] = Value::String(reasoning.to_owned());
+                        if replay_reasoning {
+                            if let Some(blocks) =
+                                parse_reasoning_blocks(m.reasoning_blocks_json.as_deref())
+                            {
+                                msg["thinking_blocks"] = Value::Array(blocks);
+                            } else if let Some(reasoning) = m.reasoning.as_deref()
+                                && !reasoning.is_empty()
+                            {
+                                msg["reasoning_content"] = Value::String(reasoning.to_owned());
+                            }
                         }
                         msg["tool_calls"] = Value::Array(
                             m.tool_calls
@@ -1702,11 +1718,17 @@ fn parse_sse_frame(frame: &str) -> anyhow::Result<Option<SseEvent>> {
     Ok(Some(SseEvent { event, data }))
 }
 
+enum OpenThinkingBlock {
+    Thinking { thinking: String, signature: String },
+    Redacted { data: String },
+}
+
 #[derive(Default)]
 struct Accumulated {
     response_id: Option<String>,
     text: String,
     reasoning: String,
+    open_thinking: BTreeMap<u32, OpenThinkingBlock>,
     tool_calls: Vec<ToolCall>,
     input_tokens: u64,
     output_tokens: u64,
@@ -1801,6 +1823,95 @@ impl Accumulated {
         Ok(())
     }
 
+    fn push_thinking_blocks(&mut self, blocks: &[Value]) {
+        for block in blocks {
+            let idx = block
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            match block.get("type").and_then(Value::as_str) {
+                Some("thinking") => {
+                    let text = block
+                        .get("thinking")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let sig = block
+                        .get("signature")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if text.is_empty() && sig.is_empty() {
+                        continue;
+                    }
+                    match self.open_thinking.entry(idx) {
+                        std::collections::btree_map::Entry::Occupied(mut e) => {
+                            if let OpenThinkingBlock::Thinking {
+                                thinking,
+                                signature,
+                            } = e.get_mut()
+                            {
+                                thinking.push_str(text);
+                                signature.push_str(sig);
+                            } else {
+                                e.insert(OpenThinkingBlock::Thinking {
+                                    thinking: text.to_owned(),
+                                    signature: sig.to_owned(),
+                                });
+                            }
+                        }
+                        std::collections::btree_map::Entry::Vacant(e) => {
+                            e.insert(OpenThinkingBlock::Thinking {
+                                thinking: text.to_owned(),
+                                signature: sig.to_owned(),
+                            });
+                        }
+                    }
+                }
+                Some("redacted_thinking") => {
+                    if let Some(data) = block.get("data").and_then(Value::as_str)
+                        && !data.is_empty()
+                    {
+                        self.open_thinking.insert(
+                            idx,
+                            OpenThinkingBlock::Redacted {
+                                data: data.to_owned(),
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn take_reasoning_blocks_json(&mut self) -> Option<String> {
+        let mut finalized = Vec::new();
+        for (_, block) in std::mem::take(&mut self.open_thinking) {
+            match block {
+                OpenThinkingBlock::Thinking {
+                    thinking,
+                    signature,
+                } if !signature.is_empty() => {
+                    finalized.push(serde_json::json!({
+                        "type": "thinking",
+                        "thinking": thinking,
+                        "signature": signature,
+                    }));
+                }
+                OpenThinkingBlock::Redacted { data } if !data.is_empty() => {
+                    finalized.push(serde_json::json!({
+                        "type": "redacted_thinking",
+                        "data": data,
+                    }));
+                }
+                _ => {}
+            }
+        }
+        (!finalized.is_empty())
+            .then(|| serde_json::to_string(&finalized).ok())
+            .flatten()
+    }
+
     fn completion(&mut self, fallback_id: Option<&str>) -> anyhow::Result<Completion> {
         self.close_tools()?;
         let id = self
@@ -1808,6 +1919,7 @@ impl Accumulated {
             .take()
             .or_else(|| fallback_id.map(str::to_owned))
             .unwrap_or_default();
+        let reasoning_blocks_json = self.take_reasoning_blocks_json();
         Ok(Completion {
             id,
             message: Message {
@@ -1816,6 +1928,7 @@ impl Accumulated {
                 blocks: Vec::new(),
                 reasoning: (!self.reasoning.is_empty())
                     .then(|| std::mem::take(&mut self.reasoning)),
+                reasoning_blocks_json,
                 tool_calls: std::mem::take(&mut self.tool_calls),
                 tool_call_id: None,
                 is_error: false,
@@ -1936,6 +2049,13 @@ fn map_openai_event(event: &str, data: &Value, acc: &mut Accumulated) -> Mapped 
                 });
             }
         }
+    }
+    if let Some(blocks) = choice
+        .pointer("/delta/thinking_blocks")
+        .or_else(|| choice.pointer("/delta/provider_specific_fields/thinking_blocks"))
+        .and_then(Value::as_array)
+    {
+        acc.push_thinking_blocks(blocks);
     }
     let reasoning = choice
         .pointer("/delta/reasoning_content")
@@ -2265,6 +2385,7 @@ mod tests {
                 content: prompt.to_owned(),
                 blocks: Vec::new(),
                 reasoning: None,
+                reasoning_blocks_json: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 is_error: false,
@@ -2989,6 +3110,7 @@ mod tests {
             content: String::new(),
             blocks: Vec::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: "call_1".to_owned(),
                 name: "read_file".to_owned(),
@@ -3002,6 +3124,7 @@ mod tests {
             content: "contents".to_owned(),
             blocks: Vec::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: Vec::new(),
             tool_call_id: Some("call_1".to_owned()),
             is_error: false,
@@ -3270,6 +3393,7 @@ mod tests {
             content: String::new(),
             blocks: Vec::new(),
             reasoning: Some("chain of thought for tool".to_owned()),
+            reasoning_blocks_json: None,
             tool_calls: vec![ToolCall {
                 id: "call_1".to_owned(),
                 name: "read".to_owned(),
@@ -3283,6 +3407,7 @@ mod tests {
             content: "file contents".to_owned(),
             blocks: Vec::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: Vec::new(),
             tool_call_id: Some("call_1".to_owned()),
             is_error: false,
@@ -3293,6 +3418,7 @@ mod tests {
             content: "done".to_owned(),
             blocks: Vec::new(),
             reasoning: Some("plain turn reasoning".to_owned()),
+            reasoning_blocks_json: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             is_error: false,
@@ -3319,6 +3445,106 @@ mod tests {
         assert_eq!(bodies[1]["model"], "moira/claude");
         assert!(bodies[1]["messages"][1].get("reasoning_content").is_none());
         assert!(bodies[1]["messages"][3].get("reasoning_content").is_none());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn thinking_blocks_streamed_reassembled_and_replayed_on_primary_only() {
+        let seen_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sb = seen_bodies.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let sb = sb.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_owned();
+                    sb.lock().unwrap().push(body);
+                    if model == "moira/strong" && sb.lock().unwrap().len() == 1 {
+                        // Turn 1: stream split signed thinking block + redacted block + unsigned block.
+                        let sse = concat!(
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"step 1 \",\"thinking_blocks\":[{\"type\":\"thinking\",\"thinking\":\"step 1 \",\"index\":0}]}}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"step 2\",\"thinking_blocks\":[{\"type\":\"thinking\",\"thinking\":\"step 2\",\"index\":0}]}}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\",\"thinking_blocks\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig_valid_0\",\"index\":0}]}}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"thinking_blocks\":[{\"type\":\"redacted_thinking\",\"data\":\"opaque_1\",\"index\":1}]}}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"thinking_blocks\":[{\"type\":\"thinking\",\"thinking\":\"unsigned\",\"index\":2}]}}]}\n\n",
+                            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            sse.to_owned(),
+                        )
+                    } else if model == "moira/strong" {
+                        // Turn 2 primary returns 429 so fallback runs and we inspect both bodies.
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            r#"{"error":{"message":"rate limit"}}"#.to_owned(),
+                        )
+                    } else {
+                        let sse = concat!(
+                            "data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        (
+                            StatusCode::OK,
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            sse.to_owned(),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base = format!("http://{addr}/v1");
+
+        let provider = test_provider(base, "moira/strong", vec!["moira/balanced"]);
+
+        // Turn 1: stream thinking_blocks and verify reassembly.
+        let mut s1 = provider.complete(simple_request("plan")).await.unwrap();
+        while s1.next_delta().await.unwrap().is_some() {}
+        let c1 = s1.finish().await.unwrap();
+        assert_eq!(c1.message.reasoning.as_deref(), Some("step 1 step 2"));
+        let parsed: Value =
+            serde_json::from_str(c1.message.reasoning_blocks_json.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            parsed,
+            json!([
+                {"type": "thinking", "thinking": "step 1 step 2", "signature": "sig_valid_0"},
+                {"type": "redacted_thinking", "data": "opaque_1"}
+            ])
+        );
+
+        // Turn 2: feed Turn 1's assistant message + tool observation back in.
+        let mut req2 = simple_request("plan");
+        req2.messages.push(c1.message);
+        req2.messages.push(Message {
+            role: Role::Tool,
+            content: "file contents".to_owned(),
+            blocks: Vec::new(),
+            reasoning: None,
+            reasoning_blocks_json: None,
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+            is_error: false,
+        });
+        let mut s2 = provider.complete(req2).await.unwrap();
+        while s2.next_delta().await.unwrap().is_some() {}
+        assert_eq!(s2.finish().await.unwrap().message.content, "done");
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        // Primary attempt (bodies[1]) replays signed thinking_blocks and omits duplicate reasoning_content.
+        assert_eq!(bodies[1]["model"], "moira/strong");
+        assert_eq!(bodies[1]["messages"][1]["thinking_blocks"], parsed);
+        assert!(bodies[1]["messages"][1].get("reasoning_content").is_none());
+        // Fallback attempt (bodies[2]) strips both thinking_blocks and reasoning_content.
+        assert_eq!(bodies[2]["model"], "moira/balanced");
+        assert!(bodies[2]["messages"][1].get("thinking_blocks").is_none());
+        assert!(bodies[2]["messages"][1].get("reasoning_content").is_none());
         server.abort();
     }
 
@@ -3568,6 +3794,7 @@ mod tests {
             content: String::new(),
             blocks: Vec::new(),
             reasoning: None,
+            reasoning_blocks_json: None,
             tool_calls: vec![
                 ToolCall {
                     id: "h1".to_owned(),

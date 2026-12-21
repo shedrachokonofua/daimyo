@@ -11,7 +11,7 @@ index 125f5f9..44fd306 100644
  pub struct ToolResultData {
      pub text: String,
      pub blocks: Vec<ContentBlock>,
-@@ -264,13 +264,24 @@ pub struct StreamPiece {
+@@ -264,14 +264,26 @@ pub struct StreamPiece {
  }
 
  /// What the model produced in one turn.
@@ -20,6 +20,8 @@ index 125f5f9..44fd306 100644
  pub struct Turn {
      pub text: String,
      pub reasoning: Option<String>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub reasoning_blocks_json: Option<String>,
      pub tool_calls: Vec<ToolCall>,
  }
 
@@ -252,7 +254,7 @@ index 125f5f9..44fd306 100644
              }
          }
          struct AllowAll;
-@@ -5424,9 +5519,60 @@ mod loop_tests {
+@@ -5424,9 +5519,61 @@ mod loop_tests {
          assert_eq!(out.status, Status::Completed);
          assert_eq!(out.answer, "recovered");
          assert_eq!(
@@ -287,6 +289,7 @@ index 125f5f9..44fd306 100644
 +                Ok(Turn {
 +                    text: "recovered".into(),
 +                    reasoning: None,
++                    reasoning_blocks_json: None,
 +                    tool_calls: vec![],
 +                })
 +            }
