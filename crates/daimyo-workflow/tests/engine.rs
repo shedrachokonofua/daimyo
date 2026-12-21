@@ -5894,6 +5894,28 @@ async fn an_owned_swarm_follows_the_continuation_and_closes_at_the_real_end() {
         Some(next.clone()),
         "the successor owns the swarm"
     );
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let events: Vec<Value> = sqlx::query_scalar(
+        "SELECT payload FROM swarm_events WHERE swarm_id=$1 AND kind='swarm.state'",
+    )
+    .bind(&swarm)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        events,
+        vec![json!({"action":"ownershipTransferred","swarmId":swarm,
+        "originWorkflowRunId":first,"fromOwnerRunId":first,"ownerRunId":next})]
+    );
+    let published: Vec<Value> = sqlx::query_scalar(
+        "SELECT event #> '{data,payload}' FROM outbox WHERE event #>> '{data,swarm}'=$1",
+    )
+    .bind(&swarm)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(published, events);
+    tx.commit().await.unwrap();
     assert!(
         w.launcher.inner.lock().unwrap().owners_ended.is_empty(),
         "a continuation is not an end"

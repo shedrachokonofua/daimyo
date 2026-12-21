@@ -5528,6 +5528,105 @@ async fn set_run_state(h: &SwarmHarness, run: &str, state: &str) {
     tx.commit().await.unwrap();
 }
 
+#[tokio::test]
+async fn swarm_ownership_events_preserve_origin_and_do_not_restart_idle() {
+    use daimyo_engine::swarm::maybe_emit_idle_by_id;
+    use daimyo_store::swarm_ownership::transfer;
+
+    let h = SwarmHarness::new().await;
+    let swarms = h.swarms();
+    let first = workflow_run(&h, "running").await;
+    let second = workflow_run(&h, "running").await;
+    let third = workflow_run(&h, "running").await;
+    let create = |key: &str, owner| CreateSwarm {
+        org: h.org.clone(),
+        project: h.project.clone(),
+        members: vec![h.member("recon", None, false)],
+        idempotency_key: key.into(),
+        owner_run_id: owner,
+        ..Default::default()
+    };
+    let plain = swarms
+        .create(&h.owner(), &create("plain", None))
+        .await
+        .unwrap();
+    let plain_events = swarms
+        .recent_events(&h.owner(), &plain.id, 20)
+        .await
+        .unwrap();
+    assert_eq!(plain_events[0].payload, json!({"state":"open"}));
+    let doc = serde_json::to_value(&plain).unwrap();
+    for key in ["originWorkflowRunId", "ownerRunId", "onParentClose"] {
+        assert!(doc.get(key).is_none());
+    }
+
+    let owned = swarms
+        .create(&h.owner(), &create("owned", Some(first.clone())))
+        .await
+        .unwrap();
+    let id = &owned.id;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    maybe_emit_idle_by_id(&mut tx, id).await;
+    tx.commit().await.unwrap();
+    let before = swarms.recent_events(&h.owner(), id, 20).await.unwrap();
+    assert_eq!(before[0].kind, SwarmEventKind::State);
+    assert_eq!(
+        before[0].payload,
+        json!({"state":"open","originWorkflowRunId":first,
+        "ownerRunId":first,"onParentClose":"cancel"})
+    );
+    assert_eq!(before.last().unwrap().kind, SwarmEventKind::Idle);
+
+    // Lost handoff rolls back the row, sequence and durable receipt together.
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    assert_eq!(transfer(&mut tx, &first, &second).await.unwrap(), 1);
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        swarms.recent_events(&h.owner(), id, 20).await.unwrap(),
+        before
+    );
+
+    for (from, to) in [(&first, &second), (&second, &third)] {
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        assert_eq!(transfer(&mut tx, from, to).await.unwrap(), 1);
+        assert_eq!(transfer(&mut tx, from, to).await.unwrap(), 0);
+        maybe_emit_idle_by_id(&mut tx, id).await;
+        tx.commit().await.unwrap();
+        let flat = swarms.flat_view(&h.owner(), id).await.unwrap();
+        assert_eq!(flat.swarm["originWorkflowRunId"], first);
+        assert_eq!(flat.swarm["ownerRunId"], *to);
+        let events = swarms.recent_events(&h.owner(), id, 20).await.unwrap();
+        let event = events.last().unwrap();
+        assert_eq!(event.kind, SwarmEventKind::State);
+        assert_eq!(
+            event.payload,
+            json!({"action":"ownershipTransferred","swarmId":id,
+            "originWorkflowRunId":first,"fromOwnerRunId":from,"ownerRunId":to})
+        );
+        assert!(daimyo_store::machines::swarm_event_item("swarm.state", &event.payload).is_none());
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.kind == SwarmEventKind::Idle)
+                .count(),
+            1
+        );
+    }
+    for replacement in [None, Some(&third)] {
+        let mut db = h.deps.store.engine_conn().await.unwrap();
+        let err = sqlx::query("UPDATE swarms SET origin_workflow_run_id=$2 WHERE id=$1")
+            .bind(id.as_str())
+            .bind(replacement)
+            .execute(&mut *db)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+    }
+}
+
 // INV-SWARM-OWN-1: a swarm owned by a workflow run closes when the run
 // ends (`cancel`, the default with an owner), cascading like an owner
 // close; `abandon` outlives it; a continuation hands it on; a crash between
@@ -8375,6 +8474,13 @@ async fn owned_step_recovery_and_key_collision_are_atomic() {
         .await
         .unwrap();
     assert_eq!(view.owner_run_id.as_deref(), Some(run.as_str()));
+    let events = h
+        .swarms()
+        .recent_events(&h.owner(), &view.id, 20)
+        .await
+        .unwrap();
+    assert_eq!(events[0].payload["onParentClose"], "abandon");
+    assert_eq!(events[0].payload["originWorkflowRunId"], run);
     assert_eq!(view.metadata["label"], "blue");
     assert_eq!(view.metadata["workflowRunId"], run);
     assert_eq!(view.members.len(), 1);

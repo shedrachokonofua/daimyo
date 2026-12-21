@@ -492,6 +492,11 @@ mod tests {
     fn swarm_machine_openapi_exposes_board_activity_receipts_and_call_fencing() {
         let api = serde_json::to_value(super::document()).unwrap();
         let flat = &api["components"]["schemas"]["SwarmFlatViewDoc"]["properties"];
+        assert_eq!(flat["swarm"]["$ref"], "#/components/schemas/SwarmDoc");
+        let swarm = &api["components"]["schemas"]["SwarmDoc"]["properties"];
+        for key in ["originWorkflowRunId", "ownerRunId", "onParentClose"] {
+            assert!(swarm[key].is_object(), "{key}");
+        }
         assert!(flat["board"]["items"]["properties"]["dependencyState"].is_object());
         assert!(flat["boardGroups"]["additionalProperties"]["properties"]["quiescent"].is_object());
         let machine = &api["components"]["schemas"]["SwarmMachineDoc"]["properties"]["machine"];

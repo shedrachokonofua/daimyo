@@ -288,7 +288,8 @@ impl FromStr for SwarmItemStatus {
 /// Event kinds recorded in `swarm_events` and streamed over SSE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum SwarmEventKind {
-    /// Swarm lifecycle transition (`open` -> `closing` -> `closed`).
+    /// Swarm lifecycle transition or an `ownershipTransferred` action
+    /// that changes the owning workflow run without changing lifecycle state.
     #[serde(rename = "swarm.state")]
     State,
     /// Message posted to the swarm log (and optionally addressed to members or owner).

@@ -491,6 +491,9 @@ pub struct SwarmView {
     /// Accounting binding / backing `Budget` resource for this swarm (§8.3 / §0.2 item 9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// First recorded workflow owner, stable across continuation handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_workflow_run_id: Option<String>,
     /// The workflow run that owns the swarm, when one does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_run_id: Option<String>,
@@ -1061,7 +1064,15 @@ impl Swarms {
             OWNER_ALIAS,
             author_kind,
             &author_principal,
-            json!({ "state": SwarmState::Open.as_str() }),
+            match &req.owner_run_id {
+                Some(run) => json!({
+                    "state": SwarmState::Open.as_str(),
+                    "originWorkflowRunId": run,
+                    "ownerRunId": run,
+                    "onParentClose": close_policy.as_str(),
+                }),
+                None => json!({ "state": SwarmState::Open.as_str() }),
+            },
             true,
         )
         .await
@@ -4018,12 +4029,13 @@ async fn load_swarm_view(
         .iter()
         .map(member_view_of)
         .collect::<Result<Vec<_>, _>>()?;
-    let (owner_run_id, on_parent_close) =
+    let (origin_workflow_run_id, owner_run_id, on_parent_close) =
         match daimyo_store::swarm_ownership::get(conn, id.as_str())
             .await
             .map_err(unavailable)?
         {
-            Some((Some(run), policy)) => (
+            Some((origin, run, policy)) => (
+                Some(origin),
                 Some(run),
                 Some(if policy == "cancel" {
                     daimyo_types::crd::ClosePolicy::Cancel
@@ -4031,7 +4043,7 @@ async fn load_swarm_view(
                     daimyo_types::crd::ClosePolicy::Abandon
                 }),
             ),
-            _ => (None, None),
+            None => (None, None, None),
         };
     Ok(SwarmView {
         id,
@@ -4058,6 +4070,7 @@ async fn load_swarm_view(
         ended_at: row.ended_at,
         key: row.swarm_key.clone(),
         accounting,
+        origin_workflow_run_id,
         owner_run_id,
         on_parent_close,
         members,

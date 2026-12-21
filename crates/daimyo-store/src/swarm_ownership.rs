@@ -3,7 +3,10 @@
 
 use sqlx::PgConnection;
 
-use crate::Result;
+use daimyo_types::swarm::{SwarmAuthorKind, SwarmEventKind};
+use serde_json::json;
+
+use crate::{Result, store::parse_id, swarms};
 
 /// A run a new swarm may be owned by: its state, and the principal that
 /// started it. `None` when no such run is in `(org, project)`. Takes a share
@@ -41,28 +44,53 @@ pub async fn set(
     Ok(())
 }
 
-/// A swarm's owner run and close policy.
-pub async fn get(conn: &mut PgConnection, swarm: &str) -> Result<Option<(Option<String>, String)>> {
-    Ok(
-        sqlx::query_as("SELECT owner_run_id, close_policy FROM swarms WHERE id = $1")
-            .bind(swarm)
-            .fetch_optional(conn)
-            .await?,
+/// A swarm's original run, current owner run and close policy.
+pub async fn get(conn: &mut PgConnection, swarm: &str) -> Result<Option<(String, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT origin_workflow_run_id, owner_run_id, close_policy FROM swarms \
+         WHERE id = $1 AND owner_run_id IS NOT NULL",
     )
+    .bind(swarm)
+    .fetch_optional(conn)
+    .await?)
 }
 
 /// Hands every unclosed swarm of `from` to its continuation `to`, in the
 /// continuation's transaction.
 pub async fn transfer(conn: &mut PgConnection, from: &str, to: &str) -> Result<u64> {
-    Ok(sqlx::query(
-        "UPDATE swarms SET owner_run_id = $2, updated_at = now() \
-         WHERE owner_run_id = $1 AND state <> 'closed'",
+    let moved: Vec<(String, String, String, String)> = sqlx::query_as(
+        "UPDATE swarms SET owner_run_id = $2 \
+         WHERE owner_run_id = $1 AND owner_run_id <> $2 AND state <> 'closed' \
+         RETURNING id, org_id, project, origin_workflow_run_id",
     )
     .bind(from)
     .bind(to)
-    .execute(conn)
-    .await?
-    .rows_affected())
+    .fetch_all(&mut *conn)
+    .await?;
+    let count = moved.len() as u64;
+    for (id, org, project, origin) in moved {
+        let swarm = parse_id("swarm", id)?;
+        swarms::append_event(
+            conn,
+            &swarm,
+            &parse_id("org", org)?,
+            &parse_id("project", project)?,
+            SwarmEventKind::State,
+            "engine",
+            SwarmAuthorKind::Engine,
+            "engine",
+            json!({
+                "action": "ownershipTransferred",
+                "swarmId": swarm,
+                "originWorkflowRunId": origin,
+                "fromOwnerRunId": from,
+                "ownerRunId": to,
+            }),
+            true,
+        )
+        .await?;
+    }
+    Ok(count)
 }
 
 /// Open swarms with an owner, each with its close policy and its owner's

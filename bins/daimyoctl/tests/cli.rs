@@ -1583,6 +1583,9 @@ async fn swarms_and_session_alarms_cli_round_trip() {
             "project": "inquest",
             "owner": "user:alice",
             "state": state,
+            "originWorkflowRunId": "first",
+            "ownerRunId": "second",
+            "onParentClose": "cancel",
             "ttl": 7200,
             "expiresAt": "2026-12-08T12:00:00Z",
             "budgetUsd": 5.0,
@@ -1897,6 +1900,11 @@ async fn swarms_and_session_alarms_cli_round_trip() {
     )
     .unwrap();
     assert_eq!(created["id"], swarm_id);
+    let fetched: Value =
+        serde_json::from_str(&run_cli(&["swarms", "get", swarm_id]).await).unwrap();
+    assert_eq!(fetched["originWorkflowRunId"], "first");
+    assert_eq!(fetched["ownerRunId"], "second");
+    assert_eq!(fetched["onParentClose"], "cancel");
 
     let listed: Value = serde_json::from_str(
         &run_cli(&[

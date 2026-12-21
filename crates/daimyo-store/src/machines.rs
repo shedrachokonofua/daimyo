@@ -1297,6 +1297,8 @@ pub fn swarm_event_item(kind: &str, payload: &Value) -> Option<(&'static str, Op
         )),
         "swarm.approval" => Some(("approval", action.map(str::to_owned))),
         "swarm.idle" => Some(("external", Some("idle".to_owned()))),
+        // Ownership receipts are observable without re-entering the controller.
+        "swarm.state" if action == Some("ownershipTransferred") => None,
         "swarm.state" => Some((
             "external",
             payload

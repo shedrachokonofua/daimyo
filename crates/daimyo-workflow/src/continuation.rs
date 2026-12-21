@@ -120,7 +120,8 @@ pub async fn handoff(
     .execute(&mut *c)
     .await
     .map_err(into_problem)?;
-    // Owned swarms follow the chain: a continuation never closes them.
+    // Transfer ownership and publish each swarm.state receipt atomically
+    // with the successor. A continuation never closes the swarms.
     daimyo_store::swarm_ownership::transfer(c, &run.id, &id)
         .await
         .map_err(into_problem)?;

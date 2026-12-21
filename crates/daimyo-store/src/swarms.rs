@@ -884,13 +884,16 @@ pub async fn messages(
         .collect()
 }
 
-/// Returns the kind of the latest event recorded on `swarm`, if any.
+/// Last event relevant to idle detection. Handing off ownership does
+/// not interrupt an idle interval, even across several continuations.
 pub async fn last_event_kind(
     conn: &mut PgConnection,
     swarm: &SwarmId,
 ) -> Result<Option<SwarmEventKind>> {
     let kind: Option<String> = sqlx::query_scalar!(
-        "SELECT kind FROM swarm_events WHERE swarm_id = $1 ORDER BY seq DESC LIMIT 1",
+        "SELECT kind FROM swarm_events WHERE swarm_id = $1
+           AND (kind <> 'swarm.state' OR payload->>'action' IS DISTINCT FROM 'ownershipTransferred')
+           ORDER BY seq DESC LIMIT 1",
         swarm.as_str()
     )
     .fetch_optional(conn)

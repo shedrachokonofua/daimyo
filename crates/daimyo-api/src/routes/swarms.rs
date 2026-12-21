@@ -458,6 +458,9 @@ pub struct SwarmDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
     pub accounting: Option<daimyo_types::budget::AccountingBinding>,
+    /// First recorded workflow owner, stable across continuation handoffs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_workflow_run_id: Option<String>,
     /// The workflow run that owns the swarm, when one does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_run_id: Option<String>,
@@ -489,7 +492,9 @@ pub struct SwarmEventDoc {
     pub author_kind: SwarmAuthorKind,
     /// Verified principal subject (`user:...`, `service:...`, `session:...`, or `"engine"`).
     pub author_principal: String,
-    /// Structured event payload.
+    /// Owned swarm.state open events include originWorkflowRunId, ownerRunId
+    /// and onParentClose. An ownershipTransferred action carries swarmId,
+    /// originWorkflowRunId, fromOwnerRunId and ownerRunId without changing state.
     #[schema(value_type = Object)]
     pub payload: Value,
     /// Recording timestamp.
@@ -1467,6 +1472,7 @@ pub fn swarm_doc(view: &SwarmView) -> SwarmDoc {
         ended_at: view.ended_at,
         key: view.key.clone(),
         accounting: view.accounting.clone(),
+        origin_workflow_run_id: view.origin_workflow_run_id.clone(),
         owner_run_id: view.owner_run_id.clone(),
         on_parent_close: view.on_parent_close,
         members: view.members.iter().map(member_doc).collect(),
@@ -1731,6 +1737,7 @@ pub async fn post_swarm_inbox(
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
 pub struct SwarmFlatViewDoc {
+    swarm: SwarmDoc,
     #[schema(schema_with=brief_schema)]
     board: Value,
     #[schema(schema_with=groups_schema)]

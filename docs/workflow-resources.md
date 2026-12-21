@@ -56,6 +56,40 @@ Ownership follows workflow continuation. The final run ending closes
 `cancel` swarms (the default), including on success. Choose `abandon`
 to let a swarm outlive the chain under its own budget and expiry.
 
+## Track ownership across continuations
+
+Use `originWorkflowRunId` to correlate an owned swarm with the run that
+created it, even if that run was already partway through a chain.
+`ownerRunId` identifies the current lifecycle owner. Both fields appear
+in the swarm view and under `swarm` in the flat machine view. Unowned
+swarms omit both fields and `onParentClose`.
+
+Observe `swarm.state` in the swarm event stream or the durable
+`daimyo.swarm.v1` feed. An owned swarm opens with this payload.
+
+```json
+{"state":"open","originWorkflowRunId":"run-A","ownerRunId":"run-A","onParentClose":"cancel"}
+```
+
+A continuation appends one event per unclosed swarm in the same transaction
+as the handoff. Its payload identifies the transfer without reporting a
+second open or waking the swarm machine.
+
+```json
+{"action":"ownershipTransferred","swarmId":"pool","originWorkflowRunId":"run-A","fromOwnerRunId":"run-B","ownerRunId":"run-C"}
+```
+
+Use the swarm ID and sequence to deduplicate replayed events. A transfer
+alone leaves the current idle interval intact. Closure still uses
+`state: closed`.
+
+Migration 0143 records the owner at migration time for existing swarms.
+Earlier transfers cannot be reconstructed from that column. The database
+also pins the first owner for older writers. During a rolling upgrade,
+older replicas can read the event kind but do not emit ownership details
+or ignore transfers when checking idle. Consumers should tolerate missing
+fields and repeated idle hints until all replicas have upgraded.
+
 ## Choose a lease resource
 
 A plain key such as `deploy/staging` is literal. Prefix the declaration with

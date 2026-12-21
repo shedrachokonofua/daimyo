@@ -3112,6 +3112,12 @@ struct SwarmDoc {
     ended_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_workflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_parent_close: Option<String>,
     #[serde(default)]
     members: Vec<SwarmMemberDoc>,
 }
@@ -3227,6 +3233,7 @@ fn print_swarm_event(ev: &SwarmEventDoc, format: Format) {
             let body = ev.payload.get("body").and_then(Value::as_str).unwrap_or("");
             format!("to=[{to}] {}", truncate(body, 120))
         }
+        "swarm.state" if ev.payload.get("ownerRunId").is_some() => ev.payload.to_string(),
         "swarm.state" => {
             let state = ev
                 .payload
