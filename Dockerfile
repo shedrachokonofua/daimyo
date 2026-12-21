@@ -209,7 +209,7 @@ RUN /src/target/release/daimyo-molecule --precompile /opt/molecule/components \
 # ---------------------------------------------------------------------------
 # Runtimes: one distroless target per binary.
 # ---------------------------------------------------------------------------
-FROM gcr.io/distroless/cc-debian12:nonroot AS server
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS server
 COPY --from=builder-server /src/target/release/daimyo-server /daimyo-server
 USER nonroot
 EXPOSE 8080 9090
