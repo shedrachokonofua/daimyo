@@ -1569,17 +1569,22 @@ fn openai_messages(
                     if !m.content.is_empty() {
                         msg["content"] = Value::String(m.content.clone());
                     }
+                    let has_thinking_blocks = if replay_reasoning
+                        && let Some(blocks) =
+                            parse_reasoning_blocks(m.reasoning_blocks_json.as_deref())
+                    {
+                        msg["thinking_blocks"] = Value::Array(blocks);
+                        true
+                    } else {
+                        false
+                    };
                     if !m.tool_calls.is_empty() {
-                        if replay_reasoning {
-                            if let Some(blocks) =
-                                parse_reasoning_blocks(m.reasoning_blocks_json.as_deref())
-                            {
-                                msg["thinking_blocks"] = Value::Array(blocks);
-                            } else if let Some(reasoning) = m.reasoning.as_deref()
-                                && !reasoning.is_empty()
-                            {
-                                msg["reasoning_content"] = Value::String(reasoning.to_owned());
-                            }
+                        if replay_reasoning
+                            && !has_thinking_blocks
+                            && let Some(reasoning) = m.reasoning.as_deref()
+                            && !reasoning.is_empty()
+                        {
+                            msg["reasoning_content"] = Value::String(reasoning.to_owned());
                         }
                         msg["tool_calls"] = Value::Array(
                             m.tool_calls
@@ -3545,6 +3550,38 @@ mod tests {
         assert_eq!(bodies[2]["model"], "moira/balanced");
         assert!(bodies[2]["messages"][1].get("thinking_blocks").is_none());
         assert!(bodies[2]["messages"][1].get("reasoning_content").is_none());
+
+        // Text-only assistant turn (no tool_calls) also replays signed thinking_blocks on primary
+        // and omits them on fallback, matching Anthropic Messages API / pi-ai semantics.
+        let text_only_msgs = vec![
+            Message {
+                role: Role::User,
+                content: "summarize".to_owned(),
+                blocks: Vec::new(),
+                reasoning: None,
+                reasoning_blocks_json: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
+            },
+            Message {
+                role: Role::Assistant,
+                content: "summary".to_owned(),
+                blocks: Vec::new(),
+                reasoning: Some("step 1 step 2".to_owned()),
+                reasoning_blocks_json: Some(parsed.to_string()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                is_error: false,
+            },
+        ];
+        let wire_names = WireToolNames::default();
+        let primary_wire = openai_messages(&text_only_msgs, true, &wire_names);
+        assert_eq!(primary_wire[1]["thinking_blocks"], parsed);
+        assert!(primary_wire[1].get("reasoning_content").is_none());
+        let fallback_wire = openai_messages(&text_only_msgs, false, &wire_names);
+        assert!(fallback_wire[1].get("thinking_blocks").is_none());
+        assert!(fallback_wire[1].get("reasoning_content").is_none());
         server.abort();
     }
 

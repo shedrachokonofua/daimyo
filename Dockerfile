@@ -216,7 +216,25 @@ RUN --mount=type=cache,target=/root/.cache \
     && cp -a target/components/. /out/ \
     && rm -rf target .tools commands/*/target commands/*/.tools commands/*/node_modules
 
-# Workspace-coupled Rust components (`bash`, `coreutils`, `molecule-agent`).
+# uutils coreutils (`coreutils@=0.12.0` wasm32-wasip2) is pinned independently
+# of molecule sources so crates/molecule or molecule-agent edits never trigger
+# a 30+ minute coreutils or molecule-host recompile.
+FROM components-base AS components-coreutils
+ARG WASMTIME_VERSION=48.0.3
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    cargo install coreutils@=0.12.0 --locked --no-default-features --features feat_wasm \
+      --target wasm32-wasip2 --root /opt/coreutils-wasm \
+    && mkdir -p /out \
+    && cp /opt/coreutils-wasm/bin/coreutils.wasm /out/coreutils.wasm \
+    && curl -fsSL "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/wasmtime-v${WASMTIME_VERSION}-x86_64-linux.tar.xz" \
+       | tar -xJ -C /tmp --strip-components=1 "wasmtime-v${WASMTIME_VERSION}-x86_64-linux/wasmtime" \
+    && /tmp/wasmtime run /out/coreutils.wasm --list | grep -v -x coreutils > /out/coreutils.names \
+    && test -s /out/coreutils.names \
+    && rm -rf /tmp/wasmtime /opt/coreutils-wasm
+
+# Workspace-coupled Rust components (`bash`, `molecule-agent`) — builds in ~2m
+# without touching coreutils or molecule-host.
 FROM components-base AS components-agent
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -224,7 +242,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/root/.cache \
     cd /molecule \
     && bash commands/bash/build.sh \
-    && bash commands/coreutils/build.sh \
     && bash agents/molecule-agent/build.sh \
     && mkdir -p /out \
     && cp -a target/components/. /out/ \
@@ -236,6 +253,7 @@ COPY --from=components-static /out/ /molecule/target/components/
 COPY --from=components-git /out/ /molecule/target/components/
 COPY --from=components-python3 /out/ /molecule/target/components/
 COPY --from=components-js /out/ /molecule/target/components/
+COPY --from=components-coreutils /out/ /molecule/target/components/
 COPY --from=components-agent /out/ /molecule/target/components/
 # The agent is not a command: molecule's Registry loads every top-level
 # .wasm as a command, so the agent moves to agents/, which the runner indexes
