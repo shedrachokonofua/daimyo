@@ -1,0 +1,181 @@
+import { describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Agent } from "../src/agent.ts";
+import { agyDeniedTools } from "../src/harness/drivers.ts";
+import { createHarnessAgent, parseHarnessConfig } from "../src/harness/index.ts";
+import { statusDataOf, statusOf, type Frame } from "./frames.ts";
+
+function fakeAgyBinary(dir: string, script: string): string {
+  const path = join(dir, "fake-agy");
+  writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${join(dir, "fake-agy.ts")}" "$@"\n`);
+  writeFileSync(join(dir, "fake-agy.ts"), script);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+async function runTurn(
+  agent: Agent,
+  prompt: string,
+  opts: { operation?: string; session?: { id: string; turn: number; resumed: boolean } } = {},
+): Promise<{ state: unknown; events: Array<Record<string, unknown>>; terminal: Record<string, unknown> | null }> {
+  const task: Record<string, unknown> = {
+    id: `task-${crypto.randomUUID().slice(0, 8)}`,
+    org: "personal",
+    project: "personal",
+    agent: "agy-builder",
+    revision: "r-1",
+    configVersion: 0,
+    deadline: new Date(Date.now() + 60_000).toISOString(),
+    trigger: { kind: "api", by: "user:shdrch" },
+  };
+  if (opts.session) task["session"] = { history: [], ...opts.session };
+  const res = await agent.fetch(
+    new Request("http://agent/", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/stream",
+        params: {
+          message: {
+            kind: "message",
+            role: "user",
+            messageId: `msg-${crypto.randomUUID().slice(0, 8)}`,
+            contextId: opts.session?.id,
+            parts: [{ kind: "data", data: { operation: opts.operation ?? "chat", input: { prompt }, task } }],
+          },
+        },
+      }),
+    }),
+  );
+  const text = await res.text();
+  const frames: Frame[] = [];
+  for (const block of text.split(/\r?\n\r?\n/)) {
+    const data = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+    if (data) frames.push(JSON.parse(data) as Frame);
+  }
+  const events: Array<Record<string, unknown>> = [];
+  let state: unknown = null;
+  let terminal: Record<string, unknown> | null = null;
+  for (const frame of frames) {
+    const resObj = frame.result;
+    if (resObj["kind"] === "status-update") {
+      const status = statusOf(frame);
+      state = status["state"];
+      const final = resObj["final"] === true;
+      const msg = status["message"] as Record<string, unknown> | undefined;
+      if (msg && Array.isArray(msg["parts"]) && msg["parts"].length > 0) {
+        const d = statusDataOf(frame) as Record<string, unknown>;
+        if (final) terminal = d;
+        else events.push(d);
+      }
+    }
+  }
+  return { state, events, terminal };
+}
+
+describe("agy harness", () => {
+  test("parses agy config and builds deny rules for disabled tool groups", () => {
+    const config = parseHarnessConfig({
+      harness: {
+        kind: "agy",
+        model: "gemini-helium-high",
+        reasoningEffort: "high",
+        tools: { bash: false, files: false, web: false },
+        operations: [{ name: "chat", inputSchema: {}, outputSchema: {}, structured: false }],
+      },
+    });
+    expect(config.kind).toBe("agy");
+    const denied = agyDeniedTools(config);
+    expect(denied).toContain("run_command(*)");
+    expect(denied).toContain("write_to_file(*)");
+    expect(denied).toContain("search_web(*)");
+  });
+
+  test("runs without DAIMYO_MODEL_BASE_URL, writes mcp_config/settings/GEMINI.md, and handles multi-turn + quota errors", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-agy-test-"));
+    const authSeed = join(dir, "auth-seed");
+    mkdirSync(authSeed, { recursive: true });
+    writeFileSync(join(authSeed, "seed-marker.txt"), "seeded");
+    const logPath = join(dir, "invocations.jsonl");
+
+    const binary = fakeAgyBinary(dir, `
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ argv: process.argv.slice(2), home: process.env.HOME }) + "\\n");
+      const convId = "conv-agy-123";
+      console.log(JSON.stringify({ event: "init", conversation_id: convId, init: { model: "gemini-helium-high", cwd: process.cwd(), tools: ["call_mcp_tool"], permission_mode: "always-proceed" } }));
+      const rl = createInterface({ input: process.stdin });
+      let turn = 0;
+      for await (const line of rl) {
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        const content = String(msg?.message?.content ?? "");
+        turn += 1;
+        if (content.includes("TRIGGER_QUOTA")) {
+          console.log(JSON.stringify({ event: "result", result: { conversation_id: convId, status: "ERROR", response: "", error: "RESOURCE_EXHAUSTED: Gemini weekly quota exceeded", duration_seconds: 0.1, num_turns: turn, usage: { input_tokens: 10, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 10 } } }));
+          continue;
+        }
+        console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 1, state: "ACTIVE", step_type: "tool", tool_name: "daimyo_board_read", tool_info: { args: { item: "1" } } } }));
+        console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 1, state: "DONE", step_type: "tool", tool_name: "daimyo_board_read", tool_info: { output: "ok" } } }));
+        console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 2, state: "ACTIVE", step_type: "agent_response", text_delta: "reply:" } }));
+        console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: convId, step_index: 2, state: "DONE", step_type: "agent_response", text_delta: content + ":" + turn } }));
+        console.log(JSON.stringify({ event: "result", result: { conversation_id: convId, status: "SUCCESS", response: "reply:" + content + ":" + turn, duration_seconds: 0.2, num_turns: turn, usage: { input_tokens: 50, output_tokens: 10, thinking_tokens: 5, cache_read_tokens: 0, total_tokens: 60 } } }));
+      }
+    `);
+
+    const config = parseHarnessConfig({
+      harness: {
+        kind: "agy",
+        model: "gemini-helium-high",
+        systemPrompt: "Use MCP sandbox tools only.",
+        tools: { bash: false, files: false, web: false },
+        operations: [{ name: "chat", inputSchema: {}, outputSchema: {}, structured: false }],
+      },
+    });
+    const workspace = join(dir, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const agent = createHarnessAgent({
+      config,
+      workspace,
+      binary,
+      mcpServers: [{ name: "daimyo", url: "http://127.0.0.1:9999/mcp" }],
+      env: { ...process.env, DAIMYO_AGY_AUTH_DIR: authSeed, DAIMYO_MODEL_BASE_URL: undefined },
+    });
+    try {
+      const t1 = await runTurn(agent, "hello", { session: { id: "sess-1", turn: 1, resumed: false } });
+      expect(t1.state).toBe("completed");
+      expect((t1.terminal?.["result"] as Record<string, unknown>)?.["text"]).toBe("reply:hello:1");
+      expect(t1.events.some((e) => e["type"] === "tool_call" && e["name"] === "daimyo_board_read")).toBe(true);
+
+      // Second turn on same session reuses the warm agy stream-json process (turn == 2).
+      const t2 = await runTurn(agent, "again", { session: { id: "sess-1", turn: 2, resumed: false } });
+      expect(t2.state).toBe("completed");
+      expect((t2.terminal?.["result"] as Record<string, unknown>)?.["text"]).toBe("reply:again:2");
+
+      // Quota exhaustion error carries typed quota_exhausted prefix.
+      const t3 = await runTurn(agent, "TRIGGER_QUOTA", { session: { id: "sess-1", turn: 3, resumed: false } });
+      expect(t3.state).toBe("failed");
+      expect(JSON.stringify(t3.terminal)).toContain("quota_exhausted");
+
+      // Verify seeded auth, GEMINI.md, mcp_config.json, settings.json, and single process spawn.
+      const home = join(workspace, ".daimyo", "harness", "agy-home");
+      expect(existsSync(join(home, ".gemini", "antigravity-cli", "seed-marker.txt"))).toBe(true);
+      expect(readFileSync(join(home, ".gemini", "GEMINI.md"), "utf8")).toBe("Use MCP sandbox tools only.");
+      const mcp = JSON.parse(readFileSync(join(home, ".gemini", "config", "mcp_config.json"), "utf8"));
+      expect(mcp.mcpServers.daimyo.serverUrl).toBe("http://127.0.0.1:9999/mcp");
+      const invocations = readFileSync(logPath, "utf8").trim().split("\n");
+      expect(invocations.length).toBe(1);
+    } finally {
+      await agent.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -2609,6 +2609,21 @@ impl Guard {
             self.transition_turn(task, turn, events, input, patch)
                 .await?;
         }
+        if let Terminal::Failed { message, .. } = &terminal
+            && crate::swarm::machine::is_quota_exhausted_error(message)
+            && let (Some(swarm_id), Some(alias)) = (
+                self.row.swarm_id.as_deref(),
+                self.row.swarm_alias.as_deref(),
+            )
+        {
+            crate::swarm::machine::record_agent_quota_exhausted(
+                &self.deps,
+                swarm_id,
+                &self.row.agent,
+                alias,
+            )
+            .await;
+        }
         self.settle_terminal(task).await;
         Ok(TurnFlow::Ended)
     }

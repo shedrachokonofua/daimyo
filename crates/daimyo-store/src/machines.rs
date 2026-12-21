@@ -1459,6 +1459,8 @@ pub async fn push_effect(
 pub struct MemberProjection {
     /// Alias.
     pub alias: String,
+    /// Agent backing this member session.
+    pub agent: String,
     /// Its session.
     pub session_id: String,
     /// Session state (`hot`, `cold`, …).
@@ -1476,7 +1478,7 @@ pub struct MemberProjection {
 /// The open members of a swarm with their machine state (#11).
 pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<MemberProjection>> {
     let rows = sqlx::query(
-        "SELECT s.swarm_alias, s.id, s.state, s.last_activity_at, mi.state AS machine_state, \
+        "SELECT s.swarm_alias, s.agent, s.id, s.state, s.last_activity_at, mi.state AS machine_state, \
          mi.status AS machine_status, mi.turn_task FROM sessions s \
          LEFT JOIN machine_instances mi ON mi.host_kind = 'session' AND mi.host_id = s.id \
          WHERE s.swarm_id = $1 AND s.state <> 'closed' AND s.swarm_alias IS NOT NULL \
@@ -1489,6 +1491,7 @@ pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<M
         .map(|row| {
             Ok(MemberProjection {
                 alias: row.try_get("swarm_alias")?,
+                agent: row.try_get("agent")?,
                 session_id: row.try_get("id")?,
                 session_state: row.try_get("state")?,
                 last_activity_at: row.try_get("last_activity_at")?,

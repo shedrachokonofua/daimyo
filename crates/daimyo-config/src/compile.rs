@@ -3521,6 +3521,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agy_harness_compiles_without_model_grant_and_accepts_xhigh() {
+        let mut spec = harness_agent();
+        spec.grants.clear();
+        let harness = spec.harness.as_mut().unwrap();
+        harness.kind = HarnessKind::Agy;
+        harness.model = "gemini-helium-high".to_owned();
+        harness.reasoning_effort = Some("xhigh".to_owned());
+        harness.image = Some(format!("registry.example/daimyo-harness-agy@{DIGEST}"));
+        let compiled = compile(&spec)
+            .await
+            .expect("agy compiles without any LiteLLM model grant");
+        assert_eq!(compiled.harness, Some(HarnessKind::Agy));
+        assert_eq!(compiled.config_contents["harness"]["kind"], "agy");
+        assert_eq!(
+            compiled.config_contents["harness"]["model"],
+            "gemini-helium-high"
+        );
+        assert_eq!(
+            compiled.config_contents["harness"]["reasoningEffort"],
+            "xhigh"
+        );
+    }
+
+    #[tokio::test]
     async fn molecule_limits_compile_and_validate() {
         let mut spec = molecule_agent();
         let compiled = compile_molecule(&spec).await.unwrap();

@@ -858,3 +858,96 @@ export async function* fromClaudeStreamJson(lines: AsyncIterable<unknown>): Asyn
   yield { frame: "result", result: finalResult };
 }
 
+const AGY_QUOTA_RE = /resource_exhausted|quota[ _-]?exhausted|usage limit|rate[ _-]?limit|too many requests|\b429\b/i;
+
+/** Whether an Antigravity CLI error message indicates quota/rate-limit exhaustion. */
+export function isAgyQuotaError(message: string): boolean {
+  return AGY_QUOTA_RE.test(message);
+}
+
+/**
+ * Adapter for Google Antigravity CLI (`agy --output-format stream-json`).
+ *
+ * Maps `init`, `step_update` (`agent_response`, `tool`, `checkpoint`), and
+ * terminal `result` NDJSON frames to Daimyo's §13.4 vocabulary events.
+ */
+export async function* fromAgyStreamJson(lines: AsyncIterable<unknown>): AsyncGenerator<AdapterOutput> {
+  let finalResult: unknown = "";
+  const delta = deltaEmitter();
+  const openedTools = new Set<string>();
+  const toolCalls = new Map<string, ToolCall>();
+  const msgIds = new Map<number, string>();
+  const responseText = new Map<number, string>();
+
+  for await (const line of lines) {
+    const frame = record(line);
+    if (!frame) continue;
+    const event = stringField(frame, "event");
+
+    if (event === "step_update") {
+      const step = record(frame["step_update"]);
+      if (!step) continue;
+      const stepType = stringField(step, "step_type");
+      const state = stringField(step, "state");
+      const stepIndex = typeof step["step_index"] === "number" ? step["step_index"] : 0;
+
+      if (stepType === "agent_response") {
+        let msg = msgIds.get(stepIndex);
+        if (msg === undefined) {
+          msg = crypto.randomUUID();
+          msgIds.set(stepIndex, msg);
+        }
+        const chunk = stringField(step, "text_delta") ?? "";
+        if (chunk) {
+          responseText.set(stepIndex, (responseText.get(stepIndex) ?? "") + chunk);
+          const emitted = delta(msg, 0, "text", chunk);
+          if (emitted) yield { frame: "event", event: emitted };
+        }
+        if (state === "DONE") {
+          const text = responseText.get(stepIndex) ?? "";
+          if (text) yield { frame: "event", event: { type: "text", text, msg, block: 0 } };
+        }
+      } else if (stepType === "tool") {
+        const name = stringField(step, "tool_name") ?? "tool";
+        const id = `agy-step-${stepIndex}`;
+        const info = record(step["tool_info"]);
+        const args = info?.["args"] ?? info?.["input"] ?? {};
+        if (!openedTools.has(id)) {
+          openedTools.add(id);
+          toolCalls.set(id, { name, args });
+          yield { frame: "event", event: { type: "tool_call", id, name, args } };
+        }
+        if (state === "DONE") {
+          const isError = info?.["is_error"] === true || info?.["error"] !== undefined;
+          const output = info?.["output"] ?? info?.["result"] ?? info?.["error"] ?? "";
+          yield {
+            frame: "event",
+            event: {
+              type: "tool_result",
+              id,
+              ok: !isError,
+              summary: summarizeToolResult(output, isError),
+              ...fullToolResult(toolCalls.get(id), output),
+            },
+          };
+        }
+      }
+    } else if (event === "result") {
+      const res = record(frame["result"]);
+      if (!res) break;
+      const status = stringField(res, "status") ?? "ERROR";
+      if (status !== "SUCCESS") {
+        const err = stringField(res, "error") ?? status;
+        yield { frame: "event", event: { type: "reasoning", text: `agy error: ${err}` } };
+        finalResult = "";
+      } else if (res["structured_output"] !== undefined && res["structured_output"] !== null) {
+        finalResult = res["structured_output"];
+      } else {
+        finalResult = typeof res["response"] === "string" ? res["response"] : "";
+      }
+      break;
+    }
+  }
+  yield { frame: "result", result: finalResult };
+}
+

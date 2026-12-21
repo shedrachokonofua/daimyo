@@ -14,7 +14,7 @@
  */
 
 /** The agent harness runtime the agent runs on. */
-export type HarnessKind = "claude-code" | "omp" | "strands";
+export type HarnessKind = "claude-code" | "omp" | "strands" | "agy";
 
 /** The policy a built-in tool group carries (§9.4). */
 export type ToolPolicyName = "allow" | "deny" | "ask" | "auto";
@@ -128,7 +128,7 @@ export function effectiveOperationHarness(
   };
 }
 
-const KINDS: readonly HarnessKind[] = ["claude-code", "omp", "strands"];
+const KINDS: readonly HarnessKind[] = ["claude-code", "omp", "strands", "agy"];
 
 function object(value: unknown, what: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {

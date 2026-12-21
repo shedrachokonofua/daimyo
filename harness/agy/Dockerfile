@@ -1,0 +1,70 @@
+# daimyo-harness-agy: the TypeScript SDK harness runner driving unmodified
+# Google Antigravity CLI (`agy`) headless via stream-json for personal-org
+# declarative agents.
+#
+# Build from the repository root:
+#   buildah bud -f harness/agy/Dockerfile .
+#
+# Unlike claude-code/omp, `agy` authenticates directly with the operator's
+# personal Google Antigravity CLI subscription (never proxied through LiteLLM).
+# Personal credentials are mounted read-only (e.g. /mnt/agy-auth) exclusively
+# in org-personal task pods and copied into the pod's writable workspace home
+# at startup so concurrent pods never contend on SQLite WAL/locks.
+
+ARG BUN_IMAGE=docker.io/oven/bun:1.3.14-slim
+ARG NODE_IMAGE=docker.io/library/node:22-bookworm-slim
+
+FROM ${BUN_IMAGE} AS bun
+
+FROM ${NODE_IMAGE} AS runtime
+ARG AGY_VERSION=1.6.1
+ARG AGY_URL="https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.1-5833254750781440/linux-x64/cli_linux_x64.tar.gz"
+ARG AGY_SHA512="30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0"
+ARG KUBECTL_VERSION=v1.36.5
+ARG TARGETARCH=amd64
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl git jq procps ripgrep libsecret-1-0 dbus-x11
+RUN set -eux; \
+    curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl"; \
+    curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${TARGETARCH}/kubectl.sha256"; \
+    echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum -c -; \
+    rm -f /tmp/kubectl.sha256; \
+    chmod 0755 /usr/local/bin/kubectl; \
+    kubectl version --client
+RUN set -eux; \
+    curl -fsSLo /tmp/agy.tar.gz "${AGY_URL}"; \
+    echo "${AGY_SHA512}  /tmp/agy.tar.gz" | sha512sum -c -; \
+    tar -xzf /tmp/agy.tar.gz -C /tmp antigravity; \
+    install -m 0755 /tmp/antigravity /usr/local/bin/agy; \
+    rm -f /tmp/agy.tar.gz /tmp/antigravity; \
+    agy --version
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+WORKDIR /opt/daimyo/sdk
+COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
+RUN --mount=type=cache,target=/root/.bun/install/cache \
+    bun install --frozen-lockfile --production
+COPY sdk/typescript/daimyo-agent-sdk/src ./src
+RUN mkdir -p /workspace && chown 65534:65534 /workspace
+USER 65534:65534
+ENV HOME=/workspace/.daimyo/harness/agy-home \
+    DAIMYO_WORKSPACE=/workspace \
+    BUN_RUNTIME_TRANSPILER_CACHE_PATH=0
+WORKDIR /workspace
+EXPOSE 8080
+CMD ["bun", "/opt/daimyo/sdk/src/harness/main.ts"]
+
+FROM runtime AS verify
+USER root
+COPY sdk/typescript/daimyo-agent-sdk/tests /opt/daimyo/sdk/tests
+COPY sdk/typescript/daimyo-agent-sdk/fixtures /opt/daimyo/sdk/fixtures
+WORKDIR /opt/daimyo/sdk
+RUN HOME=/tmp bun test tests/harness.test.ts tests/harness-agy.test.ts \
+    && agy --version > /agy-verified
+
+FROM runtime
+COPY --from=verify /agy-verified /opt/daimyo/agy-verified

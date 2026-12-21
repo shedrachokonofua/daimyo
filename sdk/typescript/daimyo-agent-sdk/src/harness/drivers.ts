@@ -15,14 +15,17 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   claudeModelError,
+  fromAgyStreamJson,
   fromClaudeStreamJson,
   fromPiOmp,
+  isAgyQuotaError,
   piOmpModelError,
   type AdapterOutput,
 } from "../adapters.ts";
 import type { McpServer } from "../env.ts";
-import { claudeMcpConfig, piOmpMcpJson } from "../mcp.ts";
+import { agyMcpConfig, claudeMcpConfig, piOmpMcpJson } from "../mcp.ts";
 import { TOOL_GROUPS, resolveTools, type HarnessConfig, type HarnessKind } from "./config.ts";
+import { createAgySession } from "./agy-session.ts";
 import { createClaudeSession } from "./claude-session.ts";
 import { createOmpSession } from "./omp-session.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
@@ -158,6 +161,11 @@ export type HarnessDriver = {
 export function createDriver(ctx: DriverContext): HarnessDriver {
   if (ctx.config.kind === "strands") {
     throw new Error('harness kind "strands" runs in-process via harness/strands, not a CLI driver');
+  }
+  if (ctx.config.kind === "agy") {
+    const driver = agyDriver(ctx);
+    driver.sessionProtocol = (turn) => createAgySession(driver.invocation(turn), turn);
+    return driver;
   }
   const driver = ctx.config.kind === "claude-code" ? claudeDriver(ctx) : ompDriver(ctx);
   driver.sessionProtocol = (turn) => ctx.config.kind === "claude-code"
@@ -800,6 +808,184 @@ function ompDriver(ctx: DriverContext): HarnessDriver {
       }
       // A call that never completed is retried in a new `turn_start`.
       if (failure !== undefined || record["stopReason"] === "aborted") into.turns -= 1;
+    },
+  };
+}
+
+/**
+ * Antigravity CLI (`agy 1.6.1`) built-in tools per declared group (§6.3).
+ *
+ * Disabled groups are denied via `permissions.deny` in the inline settings file
+ * passed to `--settings`, so an agent configured for hands-in-sandbox (all
+ * local groups false) can execute tools only through its granted MCP servers.
+ */
+export const AGY_TOOL_GROUPS = {
+  bash: ["run_command", "command_status", "send_command_input"],
+  files: [
+    "view_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "sed_file",
+    "list_dir",
+    "find_by_name",
+    "grep_search",
+    "notebook_edit",
+    "notebook_execution",
+  ],
+  web: [
+    "search_web",
+    "read_url_content",
+    "open_browser_url",
+    "browser_subagent",
+    "browser_click_element",
+    "browser_drag_pixel_to_pixel",
+    "browser_get_dom",
+    "browser_get_network_request",
+    "browser_input",
+    "browser_list_network_requests",
+    "browser_mouse_down",
+    "browser_mouse_up",
+    "browser_move_mouse",
+    "browser_press_key",
+    "browser_refresh_page",
+    "browser_resize_window",
+    "browser_scroll",
+    "browser_scroll_dom",
+    "browser_select_option",
+    "capture_browser_console_logs",
+    "capture_browser_screenshot",
+    "click_browser_pixel",
+    "execute_browser_javascript",
+    "list_browser_pages",
+    "read_browser_page",
+  ],
+} as const;
+
+/** `permissions.deny` patterns for every built-in group the agent disabled. */
+export function agyDeniedTools(config: HarnessConfig): string[] {
+  const resolved = resolveTools(config.tools);
+  return TOOL_GROUPS
+    .filter((group) => !resolved[group].enabled)
+    .flatMap((group) => AGY_TOOL_GROUPS[group].map((name) => `${name}(*)`));
+}
+
+/**
+ * Google Antigravity CLI (`agy --no-server --input-format stream-json --output-format stream-json`).
+ *
+ * - Auth: uses the operator's personal Google Antigravity CLI subscription
+ *   directly (never routed through LiteLLM). If a read-only auth directory
+ *   is mounted (default `/mnt/agy-auth` or `DAIMYO_AGY_AUTH_DIR`), `prepare()`
+ *   seeds the pod's writable `$HOME/.gemini/antigravity-cli` once at boot.
+ * - MCP: writes `$HOME/.gemini/config/mcp_config.json` from `DAIMYO_MCP_SERVERS`.
+ * - Tools: denies disabled built-in groups via `--settings` `permissions.deny`.
+ * - Sessions: keeps the stream-json worker warm across turns and resumes
+ *   across restarts via `--conversation <conversation_id>`.
+ */
+function agyDriver(ctx: DriverContext): HarnessDriver {
+  const home = join(ctx.stateDir, "agy-home");
+  const geminiDir = join(home, ".gemini");
+  const configDir = join(geminiDir, "config");
+  const cliDir = join(geminiDir, "antigravity-cli");
+  const mcpPath = join(configDir, "mcp_config.json");
+  const settingsPath = join(ctx.stateDir, "agy-settings.json");
+
+  return {
+    kind: "agy",
+    schemaInPrompt: false,
+    nativeMaxTurns: false,
+    prepare() {
+      mkdirSync(configDir, { recursive: true });
+      mkdirSync(cliDir, { recursive: true });
+      // Seed personal OAuth state from a read-only mount into writable workspace
+      // home once so concurrent pods never contend on SQLite WAL/locks.
+      const authSeed = ctx.env["DAIMYO_AGY_AUTH_DIR"] ?? "/mnt/agy-auth";
+      if (authSeed && existsSync(authSeed)) {
+        for (const entry of readdirSync(authSeed, { withFileTypes: true })) {
+          const src = join(authSeed, entry.name);
+          const dst = join(cliDir, entry.name);
+          if (!existsSync(dst)) {
+            cpSync(src, dst, { recursive: true });
+          }
+        }
+      }
+      installSkills(join(configDir, "skills"), ctx.config);
+      if (ctx.config.systemPrompt !== undefined) {
+        writeFileSync(join(geminiDir, "GEMINI.md"), ctx.config.systemPrompt);
+      }
+    },
+    invocation(turn) {
+      writeFileSync(mcpPath, agyMcpConfig(ctx.mcpServers));
+      const deny = agyDeniedTools(ctx.config);
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          trustedWorkspaces: [ctx.workspace],
+          ...(deny.length > 0 ? { permissions: { deny } } : {}),
+        }, null, 2),
+      );
+      const model = turn.model ?? ctx.config.model;
+      const reasoningEffort = turn.reasoningEffort ?? ctx.config.reasoningEffort;
+      const argv = [
+        ctx.binary ?? "agy",
+        "--no-server",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--model",
+        model,
+        "--dangerously-skip-permissions",
+        "--settings",
+        settingsPath,
+      ];
+      if (reasoningEffort !== undefined) argv.push("--effort", reasoningEffort);
+      if (turn.outputSchema !== undefined) argv.push("--json-schema", JSON.stringify(turn.outputSchema));
+      if (turn.resume !== undefined) argv.push("--conversation", turn.resume);
+      return {
+        argv,
+        cwd: ctx.workspace,
+        stdin: JSON.stringify({ event: "user", message: { content: turn.prompt } }) + "\n",
+        env: definedEnv({
+          ...ctx.env,
+          HOME: home,
+          XDG_CONFIG_HOME: join(home, ".config"),
+          XDG_CACHE_HOME: join(home, ".cache"),
+          ...(ctx.config.timezone !== undefined ? { TZ: ctx.config.timezone } : {}),
+        }),
+      };
+    },
+    adapt: fromAgyStreamJson,
+    observe(line, into) {
+      const event = line["event"];
+      if (event === "init" && typeof line["conversation_id"] === "string") {
+        into.sessionId = line["conversation_id"];
+      }
+      if (event === "step_update") {
+        const step = line["step_update"];
+        if (typeof step === "object" && step !== null) {
+          const rec = step as Record<string, unknown>;
+          if (typeof rec["conversation_id"] === "string") into.sessionId = rec["conversation_id"];
+          if (rec["step_type"] === "agent_response" && rec["state"] === "DONE") into.turns += 1;
+        }
+        return;
+      }
+      if (event !== "result") return;
+      into.answered = true;
+      const res = line["result"];
+      if (typeof res !== "object" || res === null) return;
+      const rec = res as Record<string, unknown>;
+      if (typeof rec["conversation_id"] === "string") into.sessionId = rec["conversation_id"];
+      if (rec["structured_output"] !== undefined && rec["structured_output"] !== null) {
+        into.structured = rec["structured_output"];
+      }
+      const status = typeof rec["status"] === "string" ? rec["status"] : "ERROR";
+      if (status !== "SUCCESS") {
+        const detail = typeof rec["error"] === "string" && rec["error"].trim()
+          ? rec["error"]
+          : status;
+        into.error = isAgyQuotaError(detail) ? `quota_exhausted: agy: ${detail}` : `agy: ${detail}`;
+      }
     },
   };
 }

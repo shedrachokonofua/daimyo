@@ -21,11 +21,11 @@ export { AgentCallError, AgentClient, ArtifactClient, SandboxClient, TERMINAL_ST
 export type { ExecEvent, ExecSpec, TaskDoc, SandboxInfo, SandboxSpec } from "./clients.ts";
 export { TaskContext, parseTaskScope, parseSessionScope } from "./context.ts";
 export type { TaskScope, SessionCheckpoint, SessionHistoryEntry, SessionScope } from "./context.ts";
-export { fromClaudeStreamJson, fromPiOmp } from "./adapters.ts";
+export { fromAgyStreamJson, fromClaudeStreamJson, fromPiOmp, isAgyQuotaError } from "./adapters.ts";
 export type { AdapterOutput } from "./adapters.ts";
 export { createHarnessAgent, parseHarnessConfig } from "./harness/index.ts";
 export type { HarnessConfig, HarnessKind, HarnessOperation, HarnessRunnerOptions } from "./harness/index.ts";
-export { claudeMcpConfig, mcpServersFromEnv, piOmpMcpJson } from "./mcp.ts";
+export { agyMcpConfig, claudeMcpConfig, mcpServersFromEnv, piOmpMcpJson } from "./mcp.ts";
 export {
   API_URL,
   CONFIG,

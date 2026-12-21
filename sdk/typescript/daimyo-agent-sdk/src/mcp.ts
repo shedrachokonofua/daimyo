@@ -87,3 +87,18 @@ export function piOmpMcpJson(servers: McpServer[], generation?: string, nativeId
   }
   return JSON.stringify({ mcpServers }, null, 2);
 }
+
+/**
+ * Antigravity CLI (`~/.gemini/config/mcp_config.json`) config JSON:
+ * `{"mcpServers": {name: {serverUrl, timeoutSeconds}}}`.
+ *
+ * Points at the sidecar's localhost Streamable HTTP endpoints; credentials
+ * remain in the sidecar.
+ */
+export function agyMcpConfig(servers: McpServer[]): string {
+  const mcpServers: Record<string, { serverUrl: string; timeoutSeconds: number }> = {};
+  for (const server of servers) {
+    mcpServers[server.name] = { serverUrl: server.url, timeoutSeconds: 1800 };
+  }
+  return JSON.stringify({ mcpServers }, null, 2);
+}

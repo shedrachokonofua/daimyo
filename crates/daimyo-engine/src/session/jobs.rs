@@ -1074,7 +1074,7 @@ pub fn capability(compiled: &daimyo_config::CompiledRevision) -> BackgroundJobCa
             | daimyo_types::crd::HarnessKind::Molecule
             | daimyo_types::crd::HarnessKind::Strands,
         ) => JobKind::NATIVE.to_vec(),
-        None => return unsupported,
+        Some(daimyo_types::crd::HarnessKind::Agy) | None => return unsupported,
     };
     if !compiled.calls.is_empty() {
         kinds.push(JobKind::AgentCall);

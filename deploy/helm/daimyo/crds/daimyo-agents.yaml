@@ -663,6 +663,7 @@ spec:
                     - omp
                     - molecule
                     - strands
+                    - agy
                     type: string
                   maxIdenticalFailures:
                     description: Identical failures before stopping; unset uses the Molecule default.

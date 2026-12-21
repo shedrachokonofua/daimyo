@@ -16,8 +16,8 @@
 //! retirement past `min`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use daimyo_authz::Action;
@@ -44,17 +44,133 @@ use crate::machine_host::{self, MachineView};
 /// `host_kind` of a swarm machine.
 pub const HOST: &str = "swarm";
 
-/// One declared role pool (#15).
+/// Default cooldown after a role agent hits quota exhaustion (`RESOURCE_EXHAUSTED` / `429`).
+const DEFAULT_QUOTA_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+/// Per-`(swarm, agent)` quota cooldown deadlines. Kept in memory alongside the
+/// level-triggered role reconciler; a restart safely re-probes on the next turn.
+fn quota_cooldowns() -> &'static Mutex<BTreeMap<(String, String), Instant>> {
+    static COOLDOWNS: OnceLock<Mutex<BTreeMap<(String, String), Instant>>> = OnceLock::new();
+    COOLDOWNS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Whether a turn failure message represents quota or rate-limit exhaustion.
+pub fn is_quota_exhausted_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("quota_exhausted")
+        || lower.contains("resource_exhausted")
+        || lower.contains("quota exceeded")
+        || lower.contains("usage limit")
+        || lower.contains("rate_limit")
+        || lower.contains("rate limit")
+}
+
+/// Whether `agent` in `swarm` is currently cooling down after quota exhaustion.
+pub fn is_agent_in_quota_cooldown(swarm: &str, agent: &str) -> bool {
+    let now = Instant::now();
+    let mut map = quota_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, until| *until > now);
+    map.get(&(swarm.to_owned(), agent.to_owned()))
+        .is_some_and(|until| *until > now)
+}
+
+/// Marks `agent` in `swarm` as quota-exhausted for `cooldown` (exposed for tests and failover).
+pub fn mark_agent_quota_cooldown(swarm: &str, agent: &str, cooldown: Duration) {
+    let mut map = quota_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        (swarm.to_owned(), agent.to_owned()),
+        Instant::now() + cooldown,
+    );
+}
+
+/// Clears a quota cooldown entry (for tests).
+#[cfg(test)]
+pub fn clear_agent_quota_cooldown(swarm: &str, agent: &str) {
+    let mut map = quota_cooldowns().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&(swarm.to_owned(), agent.to_owned()));
+}
+
+/// Records quota exhaustion for a swarm member's backing agent and releases any
+/// active board items assigned to `alias` back to `open` (unassigned) so the
+/// role pool reconciler can immediately fail over to the next agent in `RoleSpec.agents`.
+pub(crate) async fn record_agent_quota_exhausted(
+    deps: &Arc<EngineDeps>,
+    swarm: &str,
+    agent: &str,
+    alias: &str,
+) {
+    mark_agent_quota_cooldown(swarm, agent, DEFAULT_QUOTA_COOLDOWN);
+    let Ok(mut conn) = deps.store.engine_conn().await else {
+        return;
+    };
+    let released = sqlx::query(
+        "UPDATE swarm_items \
+         SET status = 'open', assignee = NULL, lease_owner = NULL, lease_expires_at = NULL, \
+             version = version + 1, updated_at = NOW() \
+         WHERE swarm_id = $1 AND assignee = $2 AND status IN ('open', 'in_progress')",
+    )
+    .bind(swarm)
+    .bind(alias)
+    .execute(&mut *conn)
+    .await;
+    match released {
+        Ok(res) if res.rows_affected() > 0 => {
+            warn!(
+                %swarm,
+                %agent,
+                %alias,
+                released = res.rows_affected(),
+                "swarm member hit quota exhaustion; cooled agent and released assigned board items for failover"
+            );
+        }
+        Ok(_) => {
+            warn!(
+                %swarm,
+                %agent,
+                %alias,
+                "swarm member hit quota exhaustion; cooled agent for role failover"
+            );
+        }
+        Err(err) => {
+            warn!(%swarm, %agent, %alias, %err, "failed to release board items on quota exhaustion");
+        }
+    }
+}
+
+/// One candidate agent inside a role pool's ordered priority list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct RoleSpec {
-    /// The agent members of this role run.
+pub struct RoleAgentSpec {
+    /// The agent to recruit for this priority tier.
     pub agent: AgentName,
-    /// Their session operation.
+    /// Its session operation.
     pub operation: OperationName,
     /// The endpoint (`stable` when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// Optional cap on concurrent members backed by this agent entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+}
+
+/// One declared role pool (#15).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSpec {
+    /// Single-agent shorthand; omit when `agents` is supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentName>,
+    /// Single-agent operation shorthand; omit when `agents` is supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationName>,
+    /// The endpoint (`stable` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Ordered priority list of agents for this role (e.g. `[agy-builder, molecule-builder]`).
+    /// When present, the reconciler recruits from the highest-priority entry not in quota
+    /// cooldown and below its per-entry `max`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<RoleAgentSpec>,
     /// Members kept at all times.
     #[serde(default)]
     pub min: u32,
@@ -75,6 +191,47 @@ pub struct RoleSpec {
 impl RoleSpec {
     fn max(&self) -> u32 {
         self.max.unwrap_or(self.min).max(self.min)
+    }
+
+    /// Priority-ordered candidate agents for this role.
+    pub fn entries(&self) -> Vec<RoleAgentSpec> {
+        if !self.agents.is_empty() {
+            return self.agents.clone();
+        }
+        match (&self.agent, &self.operation) {
+            (Some(agent), Some(operation)) => vec![RoleAgentSpec {
+                agent: agent.clone(),
+                operation: operation.clone(),
+                endpoint: self.endpoint.clone(),
+                max: None,
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Selects the highest-priority entry not currently in quota cooldown and
+    /// below its per-entry `max` cap.
+    pub fn select_entry(
+        &self,
+        swarm: &str,
+        active_by_agent: &BTreeMap<String, u32>,
+    ) -> Option<RoleAgentSpec> {
+        for entry in self.entries() {
+            if is_agent_in_quota_cooldown(swarm, entry.agent.as_str()) {
+                continue;
+            }
+            if let Some(cap) = entry.max {
+                let current = active_by_agent
+                    .get(entry.agent.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                if current >= cap {
+                    continue;
+                }
+            }
+            return Some(entry);
+        }
+        None
     }
 }
 
@@ -123,6 +280,16 @@ pub fn validate_roles(roles: &BTreeMap<String, RoleSpec>) -> Vec<String> {
     for (name, spec) in roles {
         if let Err(e) = super::validate_swarm_alias(name) {
             out.push(format!("roles.{name}: {e}"));
+        }
+        if spec.agents.is_empty() && (spec.agent.is_none() || spec.operation.is_none()) {
+            out.push(format!(
+                "roles.{name}: set either agent+operation or a non-empty agents list"
+            ));
+        }
+        if !spec.agents.is_empty() && (spec.agent.is_some() || spec.operation.is_some()) {
+            out.push(format!(
+                "roles.{name}: set either agent+operation or agents, not both"
+            ));
         }
         if spec.max.is_some_and(|max| max < spec.min) {
             out.push(format!("roles.{name}: max is less than min"));
@@ -543,21 +710,36 @@ pub(crate) async fn apply_effect(
             let spec = roles
                 .get(role)
                 .ok_or_else(|| format!("role `{role}` is not declared"))?;
+            let members = machines::swarm_members(conn, swarm.as_str())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut active_by_agent: BTreeMap<String, u32> = BTreeMap::new();
+            for m in members.iter().filter(|m| alias_in_role(&m.alias, role)) {
+                *active_by_agent.entry(m.agent.clone()).or_default() += 1;
+            }
+            let entry = spec
+                .select_entry(swarm.as_str(), &active_by_agent)
+                .ok_or_else(|| {
+                    format!("role `{role}` has no available agent (capped or cooling down)")
+                })?;
             let alias = match body["alias"].as_str() {
                 Some(alias) => alias.to_owned(),
                 None => {
-                    let taken: BTreeSet<String> = machines::swarm_members(conn, swarm.as_str())
-                        .await
-                        .map_err(|e| e.to_string())?
-                        .into_iter()
-                        .map(|m| m.alias)
-                        .collect();
+                    let taken: BTreeSet<String> = members.into_iter().map(|m| m.alias).collect();
                     next_alias(role, &taken)
                 }
             };
-            recruit(&swarms_api, &principal, &swarm, spec, &alias, Some(&key))
-                .await
-                .map_err(problem)
+            recruit(
+                &swarms_api,
+                &principal,
+                &swarm,
+                spec,
+                &entry,
+                &alias,
+                Some(&key),
+            )
+            .await
+            .map_err(problem)
         }
         "retire" => {
             let swarm = host_swarm(conn, instance).await?;
@@ -577,6 +759,7 @@ async fn recruit(
     principal: &Principal,
     swarm: &SwarmId,
     spec: &RoleSpec,
+    entry: &RoleAgentSpec,
     alias: &str,
     idempotency_key: Option<&str>,
 ) -> Result<Value, Problem> {
@@ -585,9 +768,9 @@ async fn recruit(
             principal,
             swarm,
             &CreateSwarmMember {
-                agent: spec.agent.clone(),
-                operation: spec.operation.clone(),
-                endpoint: spec.endpoint.clone(),
+                agent: entry.agent.clone(),
+                operation: entry.operation.clone(),
+                endpoint: entry.endpoint.clone(),
                 alias: Some(alias.to_owned()),
                 idle_ttl: spec.idle_ttl.map(|d| Duration::from_secs(d.as_secs())),
                 turn_budget_usd: None,
@@ -599,7 +782,7 @@ async fn recruit(
             },
         )
         .await?;
-    Ok(json!({"recruited": member.alias}))
+    Ok(json!({"recruited": member.alias, "agent": entry.agent.as_str()}))
 }
 
 /// Per-loop positions. These scans are level-triggered, so a restart
@@ -748,12 +931,24 @@ async fn reconcile_pools(
             .iter()
             .filter(|m| alias_in_role(&m.alias, role))
             .collect();
+        let mut active_by_agent: BTreeMap<String, u32> = BTreeMap::new();
+        for m in &pool {
+            *active_by_agent.entry(m.agent.clone()).or_default() += 1;
+        }
         let mut size = u32::try_from(pool.len()).unwrap_or(u32::MAX);
-        // `min`: always this many.
+        // `min`: always this many (selecting highest-priority non-cooled agent).
         while size < spec.min {
+            let Some(entry) = spec.select_entry(swarm.as_str(), &active_by_agent) else {
+                break;
+            };
             let alias = next_alias(role, &taken);
-            match recruit(&swarms_api, &principal, &swarm, spec, &alias, None).await {
-                Ok(_) => changed = true,
+            match recruit(&swarms_api, &principal, &swarm, spec, &entry, &alias, None).await {
+                Ok(_) => {
+                    changed = true;
+                    *active_by_agent
+                        .entry(entry.agent.as_str().to_owned())
+                        .or_default() += 1;
+                }
                 // Another engine replica recruited this alias concurrently.
                 Err(p) if p.kind == ProblemKind::Conflict => {}
                 Err(p) => return Err(p),
@@ -761,12 +956,10 @@ async fn reconcile_pools(
             taken.insert(alias);
             size += 1;
         }
-        // Board-by-role dispatch to idle members. A member still booting
-        // (recruited on an earlier pass, its session not yet hot) holds no
-        // item, so it is idle here: it takes a queued item and counts as
-        // capacity, and a slow boot never triggers a second recruit.
+        // Board-by-role dispatch to idle members that are not in quota cooldown.
         let mut idle: Vec<&str> = pool
             .iter()
+            .filter(|m| !is_agent_in_quota_cooldown(swarm.as_str(), &m.agent))
             .map(|m| m.alias.as_str())
             .filter(|a| !busy.contains(a))
             .collect();
@@ -804,17 +997,33 @@ async fn reconcile_pools(
         // Busy members are not capacity: one builder waiting on CI must not
         // stop a second from being recruited (it did when this subtracted
         // the whole pool). INV-BOARD-6.
+        // Cooled members do not count against active capacity either, so
+        // queued items can trigger fallback recruitment up to `max`.
+        let healthy_size = u32::try_from(
+            pool.iter()
+                .filter(|m| !is_agent_in_quota_cooldown(swarm.as_str(), &m.agent))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
         let grow = if spec.scale_on.as_deref() == Some("board") {
-            daimyo_kernel::pool::growth(queued.len(), capacity, size, spec.max())
+            daimyo_kernel::pool::growth(queued.len(), capacity, healthy_size, spec.max())
         } else {
             0
         };
         // `scaleOn: board`: grow by what waits, up to `max`.
         if grow > 0 {
             for _ in 0..grow {
+                let Some(entry) = spec.select_entry(swarm.as_str(), &active_by_agent) else {
+                    break;
+                };
                 let alias = next_alias(role, &taken);
-                match recruit(&swarms_api, &principal, &swarm, spec, &alias, None).await {
-                    Ok(_) => changed = true,
+                match recruit(&swarms_api, &principal, &swarm, spec, &entry, &alias, None).await {
+                    Ok(_) => {
+                        changed = true;
+                        *active_by_agent
+                            .entry(entry.agent.as_str().to_owned())
+                            .or_default() += 1;
+                    }
                     Err(p) if p.kind == ProblemKind::Conflict => {}
                     Err(p) => return Err(p),
                 }
@@ -1733,5 +1942,60 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(swarm_turn_actions(&def).len(), 2);
+    }
+
+    #[test]
+    fn role_agents_priority_cap_and_quota_cooldown_failover() {
+        let spec: RoleSpec = serde_json::from_value(json!({
+            "agents": [
+                { "agent": "agy-builder", "operation": "chat", "max": 2 },
+                { "agent": "molecule-builder", "operation": "chat", "max": 4 }
+            ],
+            "min": 0,
+            "max": 4,
+            "scaleOn": "board"
+        }))
+        .unwrap();
+        let mut roles = BTreeMap::new();
+        roles.insert("builder".to_owned(), spec.clone());
+        assert!(validate_roles(&roles).is_empty());
+
+        let swarm = "swm-failover-unit-test";
+        clear_agent_quota_cooldown(swarm, "agy-builder");
+        clear_agent_quota_cooldown(swarm, "molecule-builder");
+
+        // 1. Primary selected while below its cap and healthy.
+        let mut counts = BTreeMap::new();
+        assert_eq!(
+            spec.select_entry(swarm, &counts).unwrap().agent.as_str(),
+            "agy-builder"
+        );
+
+        // 2. Primary at its per-entry cap overflows to fallback.
+        counts.insert("agy-builder".to_owned(), 2);
+        assert_eq!(
+            spec.select_entry(swarm, &counts).unwrap().agent.as_str(),
+            "molecule-builder"
+        );
+
+        // 3. Primary in quota cooldown fails over immediately even at 0 active.
+        counts.clear();
+        mark_agent_quota_cooldown(swarm, "agy-builder", Duration::from_secs(60));
+        assert!(is_agent_in_quota_cooldown(swarm, "agy-builder"));
+        assert_eq!(
+            spec.select_entry(swarm, &counts).unwrap().agent.as_str(),
+            "molecule-builder"
+        );
+
+        // 4. Typed quota exhaustion detection.
+        assert!(is_quota_exhausted_error(
+            "quota_exhausted: agy: RESOURCE_EXHAUSTED"
+        ));
+        assert!(is_quota_exhausted_error("429 usage limit reached"));
+        assert!(!is_quota_exhausted_error(
+            "compilation failed with exit code 1"
+        ));
+
+        clear_agent_quota_cooldown(swarm, "agy-builder");
     }
 }

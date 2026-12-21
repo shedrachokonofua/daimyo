@@ -1614,20 +1614,36 @@ pub enum HarnessKind {
     /// AWS Strands (`@strands-agents/harness`), running in-process on Bun with
     /// native MCP, Monty programmatic tool calling, interventions and sessions.
     Strands,
+    /// Google Antigravity CLI (`agy --input-format stream-json --output-format stream-json`),
+    /// self-authenticated via the operator's personal Google Antigravity CLI subscription.
+    Agy,
 }
 
 impl HarnessKind {
     /// Every harness kind, in declaration order.
-    pub const ALL: [HarnessKind; 4] = [Self::ClaudeCode, Self::Omp, Self::Molecule, Self::Strands];
+    pub const ALL: [HarnessKind; 5] = [
+        Self::ClaudeCode,
+        Self::Omp,
+        Self::Molecule,
+        Self::Strands,
+        Self::Agy,
+    ];
 
-    /// The wire name: `claude-code`, `omp`, `molecule` or `strands`.
+    /// The wire name: `claude-code`, `omp`, `molecule`, `strands` or `agy`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
             Self::Omp => "omp",
             Self::Molecule => "molecule",
             Self::Strands => "strands",
+            Self::Agy => "agy",
         }
+    }
+
+    /// Whether the harness routes model calls through a LiteLLM `model` grant.
+    /// `agy` authenticates directly with Google Antigravity OAuth and never uses LiteLLM.
+    pub fn requires_model_grant(self) -> bool {
+        self != Self::Agy
     }
 
     /// Whether the kind runs as wasm instances in the molecule runner pool
@@ -1668,20 +1684,28 @@ impl HarnessKind {
     /// Supported named reasoning effort levels for CLI harnesses (`omp`, `claude-code`).
     pub const CLI_REASONING_EFFORT_LEVELS: [&'static str; 3] = ["low", "medium", "high"];
 
+    /// Supported named reasoning effort levels for Google Antigravity CLI (`agy`).
+    pub const AGY_REASONING_EFFORT_LEVELS: [&'static str; 6] =
+        ["none", "low", "medium", "high", "xhigh", "max"];
+
     /// Whether this harness kind supports `reasoningEffort`.
     pub fn supports_reasoning_effort(self) -> bool {
-        matches!(self, Self::Molecule | Self::Omp | Self::ClaudeCode)
+        matches!(
+            self,
+            Self::Molecule | Self::Omp | Self::ClaudeCode | Self::Agy
+        )
     }
 
     /// Validates a `reasoningEffort` value for this harness kind.
     ///
     /// Molecule keeps accepting any non-empty value; `omp` and `claude-code`
-    /// require one of `low`, `medium`, or `high` (§8.6). Other harness kinds
+    /// require one of `low`, `medium`, or `high` (§8.6); `agy` accepts
+    /// `none`, `low`, `medium`, `high`, `xhigh`, or `max`. Other harness kinds
     /// do not support `reasoningEffort`.
     pub fn validate_reasoning_effort(self, effort: &str, field: &str) -> Result<(), String> {
         if !self.supports_reasoning_effort() {
             return Err(format!(
-                "{field} is not supported by the {self} harness; only molecule, omp, and claude-code support reasoningEffort"
+                "{field} is not supported by the {self} harness; only molecule, omp, claude-code, and agy support reasoningEffort"
             ));
         }
         if effort.trim().is_empty() {
@@ -1693,6 +1717,12 @@ impl HarnessKind {
             return Err(format!(
                 "{field} {effort:?} is not supported by the {self} harness; expected one of {}",
                 Self::CLI_REASONING_EFFORT_LEVELS.join(", ")
+            ));
+        }
+        if self == Self::Agy && !Self::AGY_REASONING_EFFORT_LEVELS.contains(&effort) {
+            return Err(format!(
+                "{field} {effort:?} is not supported by the {self} harness; expected one of {}",
+                Self::AGY_REASONING_EFFORT_LEVELS.join(", ")
             ));
         }
         Ok(())
@@ -3861,7 +3891,7 @@ spec:
         let harness = &spec["properties"]["harness"];
         assert_eq!(
             harness["properties"]["kind"]["enum"],
-            json!(["claude-code", "omp", "molecule", "strands"])
+            json!(["claude-code", "omp", "molecule", "strands", "agy"])
         );
         assert_eq!(
             harness["properties"]["systemPrompt"]["x-kubernetes-preserve-unknown-fields"],

@@ -259,13 +259,23 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
             }
         }
     }
-    let granted = !primary.trim().is_empty() && model_is_granted(agent, primary);
-    if !granted {
+    if harness.kind.requires_model_grant() {
+        let granted = !primary.trim().is_empty() && model_is_granted(agent, primary);
+        if !granted {
+            conditions.push(not_ready(
+                ConditionReason::HarnessModelNotGranted,
+                format!(
+                    "harness model {:?} is not in any model grant's models",
+                    primary
+                ),
+            ));
+        }
+    } else if primary.trim().is_empty() {
         conditions.push(not_ready(
-            ConditionReason::HarnessModelNotGranted,
+            ConditionReason::HarnessUnsupported,
             format!(
-                "harness model {:?} is not in any model grant's models",
-                primary
+                "{} harness requires a non-empty harness.model",
+                harness.kind
             ),
         ));
     }
@@ -299,6 +309,16 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
     }
 
     for alias in harness.primary_fallbacks() {
+        if !harness.kind.requires_model_grant() {
+            conditions.push(not_ready(
+                ConditionReason::HarnessUnsupported,
+                format!(
+                    "harness fallback models are not supported by the {} harness; use swarm role failover instead",
+                    harness.kind
+                ),
+            ));
+            break;
+        }
         let granted = agent
             .grants
             .iter()
@@ -389,16 +409,26 @@ fn validate(agent: &AgentSpec, harness: &HarnessSpec) -> Vec<Condition> {
         let Some(ov) = &op.harness else {
             continue;
         };
-        if let Some(model) = &ov.model
-            && !model_is_granted(agent, model)
-        {
-            conditions.push(not_ready(
-                ConditionReason::HarnessModelNotGranted,
-                format!(
-                    "operation {} harness.model {:?} is not in any model grant's models",
-                    op.name, model
-                ),
-            ));
+        if let Some(model) = &ov.model {
+            if harness.kind.requires_model_grant() {
+                if !model_is_granted(agent, model) {
+                    conditions.push(not_ready(
+                        ConditionReason::HarnessModelNotGranted,
+                        format!(
+                            "operation {} harness.model {:?} is not in any model grant's models",
+                            op.name, model
+                        ),
+                    ));
+                }
+            } else if model.trim().is_empty() {
+                conditions.push(not_ready(
+                    ConditionReason::HarnessUnsupported,
+                    format!(
+                        "operation {} harness.model must not be empty for the {} harness",
+                        op.name, harness.kind
+                    ),
+                ));
+            }
         }
         if let Some(temperature) = ov.temperature {
             validate_temperature(

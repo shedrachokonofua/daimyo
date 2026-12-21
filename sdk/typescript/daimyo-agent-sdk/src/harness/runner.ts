@@ -423,7 +423,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   const env = options.env ?? process.env;
   const cwd = options.workspace ?? workspace() ?? process.cwd();
   const stateDir = options.stateDir ?? join(cwd, ".daimyo", "harness");
-  const baseUrl = options.modelBaseUrl ?? modelBaseUrl();
+  const baseUrl = options.modelBaseUrl ?? modelBaseUrl() ?? (config.kind === "agy" ? "" : undefined);
   if (baseUrl === undefined) throw new Error("DAIMYO_MODEL_BASE_URL is not set: a harness agent needs a model grant");
   // Task pods run with a read-only root filesystem (§8.3): only the
   // workspace is writable, so the CLI's home and temp dirs live in the
@@ -438,9 +438,18 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   if (claudeJobs && [config.model, ...Object.values(config.models ?? {})].includes(CLAUDE_SUBAGENT_MODEL_ALIAS)) {
     throw new Error("the configured model collides with the native subagent admission alias");
   }
-  const proxy = startModelProxy(baseUrl, claudeJobs
-    ? { subagentModel: { alias: CLAUDE_SUBAGENT_MODEL_ALIAS, target: config.models?.subagent ?? config.model } }
-    : {});
+  const proxy: ModelProxy = baseUrl
+    ? startModelProxy(baseUrl, claudeJobs
+      ? { subagentModel: { alias: CLAUDE_SUBAGENT_MODEL_ALIAS, target: config.models?.subagent ?? config.model } }
+      : {})
+    : {
+      url: "",
+      hold: () => Symbol("noop"),
+      discard: () => {},
+      release: () => {},
+      watch: () => () => {},
+      stop: () => {},
+    };
   const mcpServers = options.mcpServers ?? mcpServersFromEnv(env["DAIMYO_MCP_SERVERS"]);
   const driver = createDriver({
     config,
