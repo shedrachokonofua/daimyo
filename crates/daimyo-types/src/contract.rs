@@ -307,12 +307,16 @@ pub enum AgentEvent {
         /// What happened to the file.
         kind: FileChangeKind,
     },
-    /// An artifact was stored.
+    /// An artifact was stored or emitted inline (e.g. `capabilities_snapshot`).
     Artifact {
         /// Artifact name.
         name: String,
-        /// URI the artifact was stored at.
+        /// URI the artifact was stored at (empty when inline-only without object storage).
+        #[serde(default)]
         uri: String,
+        /// Optional inline JSON payload for structured A2A data artifacts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
     },
     /// A resumable checkpoint.
     Checkpoint {
@@ -666,6 +670,15 @@ mod tests {
                 AgentEvent::Artifact {
                     name: "kit".into(),
                     uri: "s3://b/kit".into(),
+                    data: None,
+                },
+                "artifact",
+            ),
+            (
+                AgentEvent::Artifact {
+                    name: "capabilities_snapshot".into(),
+                    uri: "/v1/tasks/t1/artifacts/capabilities_snapshot.json".into(),
+                    data: Some(json!({"agent": "investigator", "mcpServers": []})),
                 },
                 "artifact",
             ),

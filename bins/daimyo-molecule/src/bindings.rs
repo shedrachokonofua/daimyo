@@ -4519,6 +4519,7 @@ mod tests {
             AgentEvent::Artifact {
                 name: "summary.md".to_owned(),
                 uri: format!("/v1/tasks/{task_id}/artifacts/summary.md"),
+                data: None,
             }
         );
         let rec = art_rx.try_recv().unwrap();

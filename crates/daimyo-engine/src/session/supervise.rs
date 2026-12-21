@@ -2442,7 +2442,7 @@ impl Guard {
                                 }
                             }
                         }
-                        StreamItem::Event(event) => {
+                        StreamItem::Event(mut event) => {
                             if self.replay_skip > 0 {
                                 self.replay_skip -= 1;
                                 continue;
@@ -2462,6 +2462,23 @@ impl Guard {
                             if let daimyo_types::contract::AgentEvent::Checkpoint { label, state } = &event
                                 && label != "steer_delivered" {
                                 self.note_checkpoint(label, state).await?;
+                            }
+                            if let daimyo_types::contract::AgentEvent::Artifact {
+                                name,
+                                uri,
+                                data: Some(payload),
+                            } = &mut event
+                                && uri.is_empty()
+                                && let Some(stored_uri) = crate::artifacts::persist_inline_artifact(
+                                    &self.deps,
+                                    turn,
+                                    task,
+                                    name,
+                                    payload,
+                                )
+                                .await
+                            {
+                                *uri = stored_uri;
                             }
                             let mut data = serde_json::to_value(&event).expect("agent event serializes");
                             if matches!(event, daimyo_types::contract::AgentEvent::Text { .. } | daimyo_types::contract::AgentEvent::Reasoning { .. }) {

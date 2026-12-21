@@ -187,6 +187,68 @@ where
     })
 }
 
+/// Best-effort archival of an inline JSON artifact emitted on the A2A stream
+/// (for example `capabilities_snapshot`). Returns the API artifact URI when
+/// stored in the org bucket, or `None` when artifact storage is unconfigured
+/// or unavailable so the stream relay never fails.
+pub(crate) async fn persist_inline_artifact(
+    deps: &EngineDeps,
+    row: &daimyo_store::tasks::TaskRow,
+    task: &TaskId,
+    name: &str,
+    payload: &serde_json::Value,
+) -> Option<String> {
+    let archive = deps.archive.as_ref()?;
+    let filename = if name.contains('.') {
+        name.to_owned()
+    } else {
+        format!("{name}.json")
+    };
+    if daimyo_archive::validate_name(&filename).is_err() {
+        return None;
+    }
+    let bucket = match crate::journal::org_bucket(deps, &row.org_id).await {
+        Ok(Some(bucket)) => bucket,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(%task, name = %filename, error = %err, "inline artifact org bucket lookup failed");
+            return None;
+        }
+    };
+    let bytes = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(%task, name = %filename, error = %err, "inline artifact serialization failed");
+            return None;
+        }
+    };
+    let project = daimyo_types::ids::ProjectName::new(&row.project).ok()?;
+    let agent = daimyo_types::ids::AgentName::new(&row.agent).ok()?;
+    let key = daimyo_archive::TaskKey {
+        project,
+        agent,
+        task: task.clone(),
+        created_at: row.created_at,
+    };
+    let stream = futures::stream::once(async move { Ok(Bytes::from(bytes)) });
+    match archive
+        .put_artifact(
+            &bucket,
+            &key,
+            &filename,
+            stream,
+            daimyo_archive::MAX_ARTIFACT_BYTES,
+        )
+        .await
+    {
+        Ok(_) => Some(format!("/v1/tasks/{task}/artifacts/{filename}")),
+        Err(err) => {
+            tracing::warn!(%task, name = %filename, error = %err, "persisting inline artifact failed");
+            None
+        }
+    }
+}
+
 /// Authorizes and streams one artifact back.
 pub async fn read_artifact(
     deps: &EngineDeps,

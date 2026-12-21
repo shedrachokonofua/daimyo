@@ -1141,7 +1141,10 @@ impl Supervisor {
     ///
     /// An event a resubscribe replays that is already stored is dropped: it
     /// was relayed before the stream was reopened.
-    async fn relay(&mut self, event: daimyo_types::contract::AgentEvent) -> Result<(), StepError> {
+    async fn relay(
+        &mut self,
+        mut event: daimyo_types::contract::AgentEvent,
+    ) -> Result<(), StepError> {
         if self.skip_replayed > 0 {
             self.skip_replayed -= 1;
             return Ok(());
@@ -1150,6 +1153,20 @@ impl Supervisor {
         // A stored event is progress: the next severing starts its backoff
         // over instead of counting toward the unresponsive bound (§8.5).
         self.reattached = 0;
+        if let daimyo_types::contract::AgentEvent::Artifact {
+            name,
+            uri,
+            data: Some(payload),
+        } = &mut event
+            && uri.is_empty()
+            && let Ok(task_id) = self.task_id()
+            && let Some(stored_uri) = crate::artifacts::persist_inline_artifact(
+                &self.deps, &self.row, &task_id, name, payload,
+            )
+            .await
+        {
+            *uri = stored_uri;
+        }
         let data = serde_json::to_value(&event).expect("agent event serializes");
         let bytes = serde_json::to_vec(&data)
             .expect("agent event serializes")

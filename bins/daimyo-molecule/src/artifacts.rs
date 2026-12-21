@@ -589,6 +589,7 @@ impl ArtifactUploader {
             let _ = tx.send(AgentEvent::Artifact {
                 name: name.clone(),
                 uri: uri.clone(),
+                data: None,
             });
         }
         if let Some(tx) = artifact_tx {
@@ -819,6 +820,7 @@ mod tests {
             AgentEvent::Artifact {
                 name: "report.json".to_owned(),
                 uri: expected_uri.clone(),
+                data: None,
             }
         );
         let rec = art_rx.try_recv().unwrap();

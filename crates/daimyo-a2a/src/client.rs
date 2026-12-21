@@ -372,7 +372,14 @@ where
                     }
                     StreamResult::Task(_) => {}
                     StreamResult::Message(_) => {}
-                    StreamResult::ArtifactUpdate(_) => {}
+                    StreamResult::ArtifactUpdate(event) => {
+                        if let Some(item) = map_artifact(&event) {
+                            return Some((
+                                Ok(StreamItem::Event(item)),
+                                (responses, started, finished),
+                            ));
+                        }
+                    }
                     StreamResult::StatusUpdate(event) => match map_status(&event) {
                         Ok(MapOutcome::Event(item)) => {
                             return Some((
@@ -407,6 +414,46 @@ enum MapOutcome {
     TextDelta(AgentEvent),
     Terminal(Terminal),
     Ignore,
+}
+
+/// Maps an A2A `artifact-update` frame carrying inline structured JSON data
+/// (such as `capabilities_snapshot`) into an [`AgentEvent::Artifact`].
+///
+/// Ignores non-final chunks, `null` or missing data parts, the terminal
+/// `"result"` artifact (already carried on [`Terminal::Completed`]), and
+/// uploaded-artifact mirrors (`{uri, key, size, archived}`) whose
+/// [`AgentEvent::Artifact`] was already emitted on the status stream.
+fn map_artifact(event: &crate::protocol::TaskArtifactUpdateEvent) -> Option<AgentEvent> {
+    if event.last_chunk == Some(false) {
+        return None;
+    }
+    let name = event
+        .artifact
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(event.artifact.artifact_id.as_str());
+    if name.is_empty() || name == "result" {
+        return None;
+    }
+    let obj = event.artifact.parts.iter().find_map(|part| match part {
+        Part::Data {
+            data: Some(obj), ..
+        } => Some(obj),
+        _ => None,
+    })?;
+    if obj.get("uri").and_then(Value::as_str).is_some()
+        && obj.contains_key("key")
+        && obj.contains_key("size")
+        && obj.contains_key("archived")
+    {
+        return None;
+    }
+    Some(AgentEvent::Artifact {
+        name: name.to_owned(),
+        uri: String::new(),
+        data: Some(Value::Object(obj.clone())),
+    })
 }
 
 /// Maps one status update.
@@ -772,5 +819,82 @@ mod tests {
                 StreamItem::Terminal(Terminal::Canceled)
             ]
         ));
+    }
+
+    #[tokio::test]
+    async fn inline_artifact_update_maps_capabilities_snapshot_and_skips_uploaded_mirror() {
+        let frames = vec![
+            frame(json!({
+                "kind": "task",
+                "id": "a2a-2",
+                "contextId": "c-2",
+                "status": {"state": "submitted"}
+            })),
+            // Uploaded-artifact mirror (already emitted on status stream): must be ignored.
+            frame(json!({
+                "kind": "artifact-update",
+                "taskId": "a2a-2",
+                "contextId": "c-2",
+                "artifact": {
+                    "artifactId": "report.md",
+                    "name": "report.md",
+                    "parts": [{"kind": "data", "data": {
+                        "name": "report.md",
+                        "uri": "/v1/tasks/t1/artifacts/report.md",
+                        "key": "k",
+                        "size": 42,
+                        "archived": true
+                    }}]
+                },
+                "append": false,
+                "lastChunk": true
+            })),
+            // Inline capabilities_snapshot artifact: must become AgentEvent::Artifact with data.
+            frame(json!({
+                "kind": "artifact-update",
+                "taskId": "a2a-2",
+                "contextId": "c-2",
+                "artifact": {
+                    "artifactId": "capabilities_snapshot",
+                    "name": "capabilities_snapshot",
+                    "parts": [{"kind": "data", "data": {
+                        "agent": "inquest-telemetry",
+                        "execution": {"shellEnabled": false, "filesEnabled": false},
+                        "mcpServers": [{"server": "clickstack", "available": true}]
+                    }}]
+                },
+                "append": false,
+                "lastChunk": true
+            })),
+            frame(json!({
+                "kind": "status-update",
+                "taskId": "a2a-2",
+                "contextId": "c-2",
+                "status": {
+                    "state": "completed",
+                    "message": {
+                        "kind": "message",
+                        "role": "agent",
+                        "parts": [{"kind": "data", "data": {"result": {"ok": true}}}],
+                        "messageId": "m-done"
+                    }
+                },
+                "final": true
+            })),
+        ];
+        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames))
+            .map(|item| item.expect("no malformed item"))
+            .collect()
+            .await;
+        assert_eq!(items.len(), 3);
+        match &items[1] {
+            StreamItem::Event(AgentEvent::Artifact { name, uri, data }) => {
+                assert_eq!(name, "capabilities_snapshot");
+                assert_eq!(uri, "");
+                let payload = data.as_ref().expect("inline data payload");
+                assert_eq!(payload["agent"], "inquest-telemetry");
+            }
+            other => panic!("expected capabilities_snapshot artifact event, got {other:?}"),
+        }
     }
 }
