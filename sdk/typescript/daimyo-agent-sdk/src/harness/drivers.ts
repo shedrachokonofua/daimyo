@@ -892,7 +892,7 @@ function agyDriver(ctx: DriverContext): HarnessDriver {
 
   return {
     kind: "agy",
-    schemaInPrompt: false,
+    schemaInPrompt: true,
     nativeMaxTurns: false,
     prepare() {
       mkdirSync(configDir, { recursive: true });
