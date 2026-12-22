@@ -6223,8 +6223,12 @@ async fn an_active_turn_renews_grants_and_revokes_the_superseded_set() {
         "renewal happened while the turn was still running"
     );
 
+    // `revoke_where` deletes the external key before marking the row revoked
+    // in Postgres, so wait until both effects are visible.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while harness.keys.deleted() != ["key-1"] {
+        while harness.keys.deleted() != ["key-1"]
+            || open_model_keys(&harness, &created.id).await != ["key-2"]
+        {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })

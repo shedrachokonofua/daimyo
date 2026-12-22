@@ -1332,10 +1332,17 @@ async fn gateway_model_grant_mints_task_token_with_stable_session_allowance_and_
     assert!(task_fallbacks.is_empty());
     let task_claims = signed_claims(task_token.expose());
     let jwks = signer.jwks(&task_ctx.org).await.expect("jwks");
-    assert!(jwks["keys"][0]["kid"].as_str().is_some_and(|k| !k.is_empty()));
+    assert!(
+        jwks["keys"][0]["kid"]
+            .as_str()
+            .is_some_and(|k| !k.is_empty())
+    );
     let expected_task_exp =
         u64::try_from((task_ctx.deadline + chrono::Duration::minutes(5)).timestamp()).unwrap();
-    assert_eq!(task_claims["iss"], "https://daimyo.example.test/orgs/seven30");
+    assert_eq!(
+        task_claims["iss"],
+        "https://daimyo.example.test/orgs/seven30"
+    );
     assert_eq!(task_claims["aud"], "gateway-audience");
     assert_eq!(task_claims["exp"], expected_task_exp);
     assert_eq!(
@@ -1361,7 +1368,10 @@ async fn gateway_model_grant_mints_task_token_with_stable_session_allowance_and_
     let mut task_ctx_rev = task_ctx.clone();
     task_ctx_rev.deadline = Utc::now() + chrono::Duration::hours(2);
     // Revoke succeeds without calling LiteLLM delete.
-    broker.revoke(&mut conn, &task_ctx_rev.workload).await.unwrap();
+    broker
+        .revoke(&mut conn, &task_ctx_rev.workload)
+        .await
+        .unwrap();
     assert!(litellm.received_requests().await.unwrap().is_empty());
 
     // 2. Long-lived session across 8 h renewal + turn-scoped mint inside that session.
@@ -1507,7 +1517,13 @@ async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_sha
     let (broker, _) = gateway_broker(&litellm.uri(), Some(gateway_config()));
 
     // (d) Missing or non-positive/non-finite budgetUsd fails closed.
-    for bad_budget in [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+    for bad_budget in [
+        None,
+        Some(0.0),
+        Some(-1.0),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+    ] {
         let err = broker
             .mint(
                 &store,
@@ -1587,7 +1603,7 @@ async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_sha
     let bg_session = daimyo_types::ids::SessionId::generate();
     bg_ctx.workload = Workload::Session(bg_session.clone());
     bg_ctx.session = Some(bg_session.clone());
-    bg_ctx.revision = parse::<RevisionId>("r-bg-gateway");
+    bg_ctx.revision = parse::<RevisionId>("r-2");
     bg_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
     daimyo_store::sessions::insert(
         &mut conn,
@@ -1640,7 +1656,7 @@ async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_sha
     let missing_session = daimyo_types::ids::SessionId::generate();
     missing_session_ctx.workload = Workload::Session(missing_session.clone());
     missing_session_ctx.session = Some(missing_session);
-    missing_session_ctx.revision = parse::<RevisionId>("r-missing-session");
+    missing_session_ctx.revision = parse::<RevisionId>("r-3");
     missing_session_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
     let err = broker
         .mint(

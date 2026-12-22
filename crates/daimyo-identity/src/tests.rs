@@ -2234,7 +2234,10 @@ async fn allowance_token_matches_gateway_verifier_contract_and_rejects_invalid_c
     assert_eq!(header["alg"], "ES256");
     assert!(header["kid"].as_str().is_some_and(|kid| !kid.is_empty()));
     for forbidden in ["jwk", "jku", "x5c", "x5u"] {
-        assert!(header.get(forbidden).is_none(), "forbidden header {forbidden}");
+        assert!(
+            header.get(forbidden).is_none(),
+            "forbidden header {forbidden}"
+        );
     }
 
     // Verify signature and payload claims matching daimyo-task-claims.json and authenticator.ts.
@@ -2255,7 +2258,11 @@ async fn allowance_token_matches_gateway_verifier_contract_and_rejects_invalid_c
     assert_eq!(verified["agent"], "marrow");
     assert_eq!(verified["run"], session.as_str());
     assert!(verified["revision"].as_str().is_some_and(|s| !s.is_empty()));
-    assert!(verified["operation"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(
+        verified["operation"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
     assert_eq!(verified["trust"], "external");
     assert!(verified["trigger"]["kind"].is_string());
     assert!(verified["trigger"]["by"].is_string());
