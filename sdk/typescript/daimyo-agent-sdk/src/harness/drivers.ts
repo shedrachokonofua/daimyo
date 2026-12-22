@@ -133,6 +133,20 @@ export function newObservation(): Observation {
   return { turns: 0, modelErrors: 0, rejections: 0 };
 }
 
+/** How long a CLI's stream may stay silent mid-turn before the runner treats it as stalled. */
+export type StreamIdleLimits = {
+  /** With no tool call open: the CLI is waiting on its model. */
+  idleMs: number;
+  /** With a tool call open, which may legitimately print nothing until it ends. */
+  toolMs: number;
+};
+
+/**
+ * agy's limits. `toolMs` outlasts the 1-hour approval wait a tool call may
+ * sit in, as the strands runner's MCP timeout does.
+ */
+export const AGY_STREAM_IDLE: StreamIdleLimits = { idleMs: 10 * 60_000, toolMs: 65 * 60_000 };
+
 /** One harness kind. */
 export type HarnessDriver = {
   readonly kind: HarnessKind;
@@ -149,6 +163,8 @@ export type HarnessDriver = {
   readonly schemaRepair?: boolean;
   /** Whether the CLI enforces `maxTurns` itself; otherwise the runner stops it from {@link Observation.turns}. */
   readonly nativeMaxTurns: boolean;
+  /** Silence that marks the CLI's stream as stalled; absent means the runner never judges silence. */
+  readonly streamIdle?: StreamIdleLimits;
   /** Writes skills, MCP config, and instructions. Idempotent. */
   prepare(): void;
   invocation(turn: Turn): Invocation;
@@ -900,6 +916,7 @@ function agyDriver(ctx: DriverContext): HarnessDriver {
     schemaInPrompt: false,
     schemaRepair: true,
     nativeMaxTurns: false,
+    streamIdle: AGY_STREAM_IDLE,
     prepare() {
       mkdirSync(configDir, { recursive: true });
       mkdirSync(cliDir, { recursive: true });

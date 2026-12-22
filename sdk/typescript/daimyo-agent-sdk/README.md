@@ -92,6 +92,11 @@ resume. The runner enforces what a CLI does not: `maxTurns` (omp), failing
 after 10 failed model calls in a row, failing with `budget` when LiteLLM
 reports the budget spent, and ending a structured operation with the answer
 Claude Code's schema check rejected (the engine then fails it with `schema`).
+An agy stream that prints nothing for 10 minutes (65 while a tool call is open,
+above the 1-hour approval wait) is treated as stalled: the runner stops the CLI,
+resumes its conversation in a new process and asks it to check what already
+took effect before finishing. A second stall in the turn, or one before any
+output, fails the turn instead of holding it until the session's deadline.
 CLI state lives under `<workspace>/.daimyo/harness`, so it survives a session
 going cold. `src/harness/main.ts` is the image entrypoint.
 

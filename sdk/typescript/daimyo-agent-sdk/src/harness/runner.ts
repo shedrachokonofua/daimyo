@@ -21,7 +21,8 @@
  * model looping until it runs out of turns. The CLI reaches the model
  * through the runner's {@link startModelProxy}: an upstream answer saying
  * the grant's budget is spent stops the CLI at once and fails the task
- * with reason `budget` (§8.6).
+ * with reason `budget` (§8.6). A CLI with {@link StreamIdleLimits} (agy) whose
+ * stream goes silent mid-turn is stopped and its conversation resumed once.
  *
  * Sessions (§11a): the CLI's native session id is stored per Daimyo session
  * in `<stateDir>/sessions.json` and the next turn resumes it natively. The
@@ -54,14 +55,14 @@ import type { McpServer } from "../env.ts";
 import { askAccepted, askArgs, type AskDetails } from "./ask.ts";
 import { effectiveOperationHarness, needsPermissionEndpoint, resolveTools, type HarnessConfig, type HarnessOperation } from "./config.ts";
 import type { AdapterOutput } from "../adapters.ts";
-import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type Turn } from "./drivers.ts";
+import { CLAUDE_SUBAGENT_MODEL_ALIAS, PLACEHOLDER_KEY, createDriver, newObservation, type HarnessDriver, type ModelLimits, type Observation, type StreamIdleLimits, type Turn } from "./drivers.ts";
 import { memoryBrief, type IndexShown } from "./memory-brief.ts";
 import { answerProblem, fileValues, parseStructured, renderPrompt, schemaRepairPrompt } from "./prompt.ts";
 import { startModelProxy, type ModelProxy, type UpstreamFailure } from "./model-proxy.ts";
 import { awaitPermissionEndpoint, PERMISSION_BASE_URL, PERMISSION_PORT, PERMISSION_WAIT_MS } from "./permission.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 import { TextDeltaBatcher } from "./text-deltas.ts";
-import { SessionProcess, TurnLines, type SessionExit } from "./session-process.ts";
+import { releasePipes, SessionProcess, TurnLines, type SessionExit } from "./session-process.ts";
 import { completionNotice, ENGINE_GENERATION, JOB_GENERATION, type JobListResult } from "../background-jobs.ts";
 import { JobSpool, jobSpoolPath } from "./job-spool.ts";
 import { ompNativeJobs, claudeNativeJobs, observeClaudeTask, ompJobEvent, stampJob, readClaudeOutput, type ClaudeTask, type JobOrigin } from "./native-jobs.ts";
@@ -197,6 +198,8 @@ export type HarnessRunnerOptions = {
   modelLimits?: ReadonlyMap<string, ModelLimits>;
   /** Failed model calls in a row after which a task fails; {@link DEFAULT_MAX_MODEL_ERRORS}. */
   maxModelErrors?: number;
+  /** Overrides the driver's {@link StreamIdleLimits}. */
+  streamIdle?: StreamIdleLimits;
   /**
    * The session whose CLI process is pre-spawned at startup, so the first
    * turn reuses a ready process instead of paying the CLI's cold start.
@@ -467,6 +470,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
   const limits: Limits = {
     maxTurns: config.maxTurns,
     maxModelErrors: options.maxModelErrors ?? DEFAULT_MAX_MODEL_ERRORS,
+    streamIdle: options.streamIdle ?? driver.streamIdle,
   };
   const permission: PermissionRequest = {
     url: options.permission?.url ?? PERMISSION_BASE_URL,
@@ -498,6 +502,7 @@ export function createHarnessAgent(options: HarnessRunnerOptions): Agent {
       const turnLimits: Limits = {
         maxTurns: effective.maxTurns,
         maxModelErrors: limits.maxModelErrors,
+        streamIdle: limits.streamIdle,
       };
       const answer = await runTurn(driver, proxy, sessions, hot, turnLimits, permission, stateDir, operation, ctx, input, env[JOB_GENERATION], nativeHookFor, effective.model, effective.reasoningEffort);
       // A structured answer may name files for its long values (§6.3).
@@ -608,12 +613,12 @@ async function prewarmSessionProcess(
   }
 }
 
-type Limits = { maxTurns?: number; maxModelErrors: number };
+type Limits = { maxTurns?: number; maxModelErrors: number; streamIdle?: StreamIdleLimits };
 /** The decision endpoint a turn is checked against (§9.4). */
 type PermissionRequest = { url: string; waitMs: number; required: boolean };
 
 /** Why the runner stopped a CLI before it finished; `budget` failures end with reason `budget` (§8.6). */
-type Halt = { kind: "failed"; reason: string; budget?: true } | { kind: "schema"; output: unknown };
+type Halt = { kind: "failed"; reason: string; budget?: true; stalled?: true } | { kind: "schema"; output: unknown };
 
 /**
  * How many structured answers a CLI's own schema check may send back before
@@ -642,8 +647,34 @@ function modelFailure(observation: Observation, upstream?: UpstreamFailure): str
   return upstream !== undefined && !error.includes(upstream.message) ? `${error} (upstream ${upstream.status}: ${upstream.message})` : error;
 }
 
+/**
+ * The CLI's stream went silent and the CLI was stopped. `resumable` means the
+ * turn had produced events in a native conversation a new process can pick up.
+ */
+class StreamStalled extends Error {
+  constructor(message: string, readonly resumable: boolean, readonly openCalls: ReadonlyArray<{ name: string; args: unknown }>) {
+    super(message);
+  }
+}
+
+/**
+ * The prompt that continues a conversation whose CLI was restarted after its
+ * stream stalled. The CLI may have kept working unseen, so nothing is assumed
+ * undone.
+ */
+function stalledPrompt(stall: StreamStalled): string {
+  const open = stall.openCalls.map((call) => `${call.name}(${JSON.stringify(call.args)})`).join(", ");
+  return [
+    "[daimyo] Your output stopped arriving mid-turn, so your process was restarted in this same conversation.",
+    "Steps you took after that point, including edits, commits and pushes, may already have taken effect.",
+    ...(open === "" ? [] : [`No result was received for: ${open}.`]),
+    "Check the current state before repeating anything, finish only what is left of the task, then give your complete final answer again, even if you already gave it.",
+  ].join("\n");
+}
+
 /** SIGTERM, then SIGKILL after {@link KILL_GRACE_MS}. */
 function terminate(child: ChildProcess): void {
+  releasePipes(child);
   if (child.exitCode !== null || child.signalCode !== null) return;
   child.kill("SIGTERM");
   setTimeout(() => {
@@ -658,6 +689,10 @@ function terminate(child: ChildProcess): void {
  * a resumable one, a fresh CLI shown the previous reply), and the reply to
  * that is returned whatever it is, so the engine still fails a second miss
  * with `schema`.
+ *
+ * A CLI whose stream stalls is restarted once per turn and told to continue
+ * its conversation; a second stall, or one with nothing to resume, fails the
+ * turn so its session (and swarm) can move on.
  */
 async function runTurn(
   driver: HarnessDriver,
@@ -676,15 +711,26 @@ async function runTurn(
   reasoningEffort: string | undefined,
 ): Promise<unknown> {
   const release = ctx.session === undefined ? undefined : await sessions.exclusive(ctx.session.id);
+  let resumed = false;
+  const run = async (prompt?: string): Promise<unknown> => {
+    try {
+      return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, reasoningEffort, prompt);
+    } catch (error) {
+      if (!(error instanceof StreamStalled) || !error.resumable || resumed || ctx.cancelled) throw error;
+      resumed = true;
+      await ctx.emit({ type: "reasoning", text: `${driver.kind}: restarting the CLI to resume its conversation` });
+      return await run(stalledPrompt(error));
+    }
+  };
   try {
-    const answer = await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, reasoningEffort);
+    const answer = await run();
     const shouldRepair = driver.schemaRepair ?? driver.schemaInPrompt;
     if (!operation.structured || !shouldRepair || ctx.cancelled) return answer;
     const problem = answerProblem(operation.outputSchema, answer);
     if (problem === undefined) return answer;
     await ctx.emit({ type: "reasoning", text: `${driver.kind}: ${problem}; asking for the answer once more` });
     const repair = schemaRepairPrompt(operation.outputSchema, problem, answer);
-    return await runCli(driver, proxy, sessions, hot, limits, permission, stateDir, operation, ctx, input, jobGeneration, nativeHookFor, model, reasoningEffort, repair);
+    return await run(repair);
   } finally {
     release?.();
   }
@@ -692,8 +738,8 @@ async function runTurn(
 
 /**
  * Runs one CLI turn, retaining bidirectional processes for hot sessions.
- * `repair` replaces the rendered prompt with a schema repair request; such a
- * turn places no background completions, which its first turn already did.
+ * `repair` replaces the rendered prompt with a schema repair or stall
+ * recovery request; such a turn places no background completions, which its first turn already did.
  */
 async function runCli(
   driver: HarnessDriver,
@@ -832,8 +878,10 @@ async function runCli(
     await adoptNativeJobs(jobs);
     await Promise.all(jobs.list().filter((job) => !jobs.refused(job.nativeId)).map((job) => jobs.registrationOf(job.nativeId, ctx.signal)));
   };
+  let lastLine = Date.now();
   const onLine = (rec: Record<string, unknown>): void => {
     if (halt !== undefined) return;
+    lastLine = Date.now();
     if (entry !== undefined && entry.admissionHold === undefined) {
       if (entry.jobs !== undefined && rec["type"] === "daimyo_reply_end") {
         // Hold native automatic parent turns while independently routed children continue.
@@ -964,7 +1012,25 @@ async function runCli(
   };
   if (persistent !== undefined && Number.isFinite(deadline)) armDeadline();
 
+  let idleTimer: NodeJS.Timeout | undefined;
+  const watchStream = (idle: StreamIdleLimits): void => {
+    // A CLI that printed its terminal record owes the stream nothing more.
+    if (halt !== undefined || observation.answered === true) return;
+    const limit = openCalls.size > 0 ? idle.toolMs : idle.idleMs;
+    const remaining = lastLine + limit - Date.now();
+    if (remaining <= 0) {
+      const during = openCalls.size > 0 ? ` with ${[...openCalls.values()].map((call) => call.name).join(", ")} open` : "";
+      stop({ kind: "failed", reason: `the output stream stalled: no output for ${Math.round(limit / 1000)}s${during}`, stalled: true });
+      return;
+    }
+    // Look again within `idleMs`: a tool call that ends shortens the limit.
+    idleTimer = setTimeout(() => watchStream(idle), Math.min(remaining, idle.idleMs));
+    idleTimer.unref();
+  };
+  if (limits.streamIdle !== undefined) watchStream(limits.streamIdle);
+
   let text = "";
+  let progressed = false;
   const deltas = new TextDeltaBatcher((event) => ctx.emit(event));
   let exit: Awaited<typeof exited>;
   const jobs = entry?.jobs;
@@ -993,6 +1059,7 @@ async function runCli(
   try {
     for await (const output of adapted) {
       if (output.frame === "event") {
+        progressed = true;
         const ev = output.event;
         const evType = ev["type"];
         if (evType === "tool_call") {
@@ -1018,6 +1085,7 @@ async function runCli(
   } finally {
     clearTimeout(answeredTimer);
     clearTimeout(deadlineTimer);
+    clearTimeout(idleTimer);
     if (pollTimer !== undefined) clearInterval(pollTimer);
     ctx.signal.removeEventListener("abort", cancel);
     unwatch();
@@ -1038,6 +1106,10 @@ async function runCli(
   if (halt?.kind === "failed") {
     await ctx.emit({ type: "reasoning", text: `${driver.kind} error: ${halt.reason}` });
     const message = `${driver.kind}: ${halt.reason}`;
+    if (halt.stalled === true) {
+      const resumable = progressed && resumeKey !== undefined && sessions.get(resumeKey) !== undefined;
+      throw new StreamStalled(message, resumable, [...openCalls.values()]);
+    }
     throw halt.budget === true ? new TaskFailure(message, "budget") : new Error(message);
   }
   if (exit.error !== undefined) throw new Error(persistent === undefined

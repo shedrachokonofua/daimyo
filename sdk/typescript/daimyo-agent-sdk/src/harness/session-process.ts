@@ -1,9 +1,28 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import type { Turn } from "./drivers.ts";
 import type { SessionProtocol } from "./session-protocol.ts";
 
 export type SessionExit = { code: number | null; signal: NodeJS.Signals | null; error?: Error };
+
+/** How long a terminated CLI's pipes may stay open after it exits before they are destroyed. */
+const PIPE_DRAIN_MS = 1_000;
+
+/**
+ * Lets a terminated CLI's `close` event fire even when a process it started
+ * (a dev server) survives it and still holds its stdout or stderr. Without
+ * this, a turn that waits for `close` outlives the CLI that was killed.
+ */
+export function releasePipes(child: ChildProcess): void {
+  const release = (): void => {
+    setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }, PIPE_DRAIN_MS).unref();
+  };
+  if (child.exitCode !== null || child.signalCode !== null) release();
+  else child.once("exit", release);
+}
 
 export class TurnLines implements AsyncIterable<unknown> {
   private items: unknown[] = [];
@@ -198,6 +217,7 @@ export class SessionProcess {
     if (!this.dead) {
       this.dead = true;
       clearTimeout(this.interruptTimer);
+      releasePipes(this.child);
       if (this.child.exitCode === null && this.child.signalCode === null) {
         this.signal("SIGTERM");
         this.killTimer = setTimeout(() => {

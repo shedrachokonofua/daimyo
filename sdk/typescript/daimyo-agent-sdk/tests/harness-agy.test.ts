@@ -235,4 +235,95 @@ describe("agy harness", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  /** An agy whose first `stalls` processes go silent after a tool result, leaving a child on their stdout. */
+  function stallingAgent(dir: string, stalls: number, streamIdle: { idleMs: number; toolMs: number }) {
+    const log = join(dir, "log.jsonl");
+    const binary = fakeAgyBinary(dir, `
+      import { appendFileSync, readFileSync } from "node:fs";
+      import { spawn } from "node:child_process";
+      import { createInterface } from "node:readline";
+      const step = (step_update) => console.log(JSON.stringify({ event: "step_update", step_update: { conversation_id: "conv-stall", ...step_update } }));
+      const tool = (step_index, state, tool_info) => step({ step_index, state, step_type: "tool", tool_name: "run_command", tool_info });
+      for await (const line of createInterface({ input: process.stdin })) {
+        const content = JSON.parse(line).message.content;
+        appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), content }) + "\\n");
+        const run = readFileSync(${JSON.stringify(log)}, "utf8").trim().split("\\n").length;
+        tool(1, "ACTIVE", { args: { command: "build" } });
+        if (content === "quiet tool") await Bun.sleep(4_000);
+        tool(1, "DONE", { output: "x".repeat(2_000_000) });
+        if (run <= ${stalls}) {
+          spawn("sleep", ["60"], { stdio: ["ignore", "inherit", "inherit"] });
+          continue;
+        }
+        console.log(JSON.stringify({ event: "result", result: { conversation_id: "conv-stall", status: "SUCCESS", response: "done" } }));
+      }
+    `);
+    const workspace = join(dir, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const agent = createHarnessAgent({
+      config: parseHarnessConfig({
+        harness: {
+          kind: "agy",
+          model: "gemini-helium-high",
+          tools: { bash: true, files: true, web: false },
+          operations: [{ name: "chat", inputSchema: {}, outputSchema: {}, structured: false }],
+        },
+      }),
+      workspace,
+      binary,
+      streamIdle,
+      env: { ...process.env, DAIMYO_MODEL_BASE_URL: undefined },
+    });
+    const runs = () => readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { argv: string[]; content: string });
+    return { agent, runs };
+  }
+
+  test.concurrent("a silent stream restarts agy in the same conversation and the turn completes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-agy-stall-"));
+    const { agent, runs } = stallingAgent(dir, 1, { idleMs: 3_000, toolMs: 30_000 });
+    try {
+      const res = await runTurn(agent, "build it", { session: { id: "s-stall", turn: 1, resumed: false } });
+      expect(res.state).toBe("completed");
+      expect((res.terminal?.["result"] as Record<string, unknown>)?.["text"]).toBe("done");
+      const [first, second, ...rest] = runs();
+      expect(rest).toEqual([]);
+      expect(first!.argv).not.toContain("--conversation");
+      expect(second!.argv[second!.argv.indexOf("--conversation") + 1]).toBe("conv-stall");
+      expect(second!.content).toContain("Check the current state before repeating anything");
+      expect(second!.content).not.toContain("build it");
+    } finally {
+      await agent.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test.concurrent("a second stall fails the turn and the session still serves the next one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-agy-stall-"));
+    const { agent, runs } = stallingAgent(dir, 2, { idleMs: 3_000, toolMs: 30_000 });
+    try {
+      const res = await runTurn(agent, "build it", { session: { id: "s-stall", turn: 1, resumed: false } });
+      expect(res.state).toBe("failed");
+      expect(JSON.stringify(res.terminal)).toContain("the output stream stalled");
+      expect(runs()).toHaveLength(2);
+      const next = await runTurn(agent, "again", { session: { id: "s-stall", turn: 2, resumed: false } });
+      expect(next.state).toBe("completed");
+    } finally {
+      await agent.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 40_000);
+
+  test.concurrent("a tool call that is quiet for longer than idleMs is not a stall", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-agy-stall-"));
+    const { agent, runs } = stallingAgent(dir, 0, { idleMs: 3_000, toolMs: 30_000 });
+    try {
+      const res = await runTurn(agent, "quiet tool", { session: { id: "s-quiet", turn: 1, resumed: false } });
+      expect(res.state).toBe("completed");
+      expect(runs()).toHaveLength(1);
+    } finally {
+      await agent.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 40_000);
 });
