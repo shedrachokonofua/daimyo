@@ -870,6 +870,7 @@ fn model_grant() -> GrantSpec {
         model: Some(ModelGrant {
             models: vec!["marrow-author".to_owned()],
             budget_usd: Some(5.0),
+            gateway: false,
         }),
         git: None,
         http: None,
@@ -4115,6 +4116,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
                 model: Some(ModelGrant {
                     models: vec!["marrow-author".to_owned()],
                     budget_usd: Some(5.0),
+                    gateway: false,
                 }),
                 git: None,
                 http: None,

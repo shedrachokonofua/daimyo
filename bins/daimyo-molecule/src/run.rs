@@ -2954,14 +2954,23 @@ impl Turn {
                         fallbacks: &[String],
                         cooldowns: &Arc<ModelCooldowns>| {
             let primary = role == "primary";
+            let grant_name = run.doc.model_grants.get(alias).map(String::as_str);
+            let gateway = current.model_gateway(grant_name);
             let inner = ResilientOpenAiProvider::new(ProviderConfig {
+                gateway,
                 client: run.shared.model_client.clone(),
                 upstream_base: model_url.as_str().to_owned(),
                 primary_model: alias.to_owned(),
                 api_key: model_key.expose().to_owned(),
                 org: run.org().to_owned(),
                 temperature: effective.temperature,
-                fallbacks: [(alias.to_owned(), fallbacks.to_vec())].into(),
+                // A gateway grant has no host-side fallback chain, even when an
+                // older grants file still carries one.
+                fallbacks: if gateway {
+                    BTreeMap::new()
+                } else {
+                    [(alias.to_owned(), fallbacks.to_vec())].into()
+                },
                 cooldowns: cooldowns.clone(),
                 model_limits: run.shared.model_limits.clone(),
                 primary_context_window: context_window,
@@ -4372,6 +4381,7 @@ mod tests {
         // 1) Both temperature = 0.0 and reasoning_effort = "high" arrive directly
         //    on the wire without spawning any loopback TCP proxy.
         let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client: client.clone(),
             upstream_base: base_url.clone(),
             primary_model: "foundry/judge".to_owned(),
@@ -4400,6 +4410,7 @@ mod tests {
 
         // 2) temperature = None omits `temperature` on the wire.
         let direct = ResilientOpenAiProvider::new(ProviderConfig {
+            gateway: false,
             client,
             upstream_base: base_url,
             primary_model: "foundry/judge".to_owned(),

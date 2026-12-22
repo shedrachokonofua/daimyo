@@ -69,6 +69,7 @@ fn spec() -> LaunchSpec {
                 upstream: Url::parse("https://litellm.example").unwrap(),
                 token: SecretString::new(GRANTS_TOKEN),
                 fallbacks: Default::default(),
+                gateway: false,
             }],
         ),
         config_bundle: json!({"model": "marrow-author"}),

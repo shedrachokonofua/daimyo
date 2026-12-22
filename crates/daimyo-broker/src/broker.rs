@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use daimyo_identity::{TaskClaims, TaskTokenIssuer};
+use daimyo_identity::{
+    AllowanceCap, AllowanceClaim, AllowanceUnit, TaskClaims, TaskTokenIssuer,
+};
 use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::InterruptedToolCall;
@@ -72,11 +74,41 @@ pub struct S3Upstream {
     pub region: String,
 }
 
+/// Server-level configuration for gateway-mode model grants.
+///
+/// Upstream URL, token audience, and funding domain are deployment
+/// configuration so platform code stays consumer-neutral.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelGatewayConfig {
+    /// Base URL written into gateway model grants.
+    pub upstream: Url,
+    /// `aud` claim on Daimyo task tokens sent to the gateway.
+    pub audience: String,
+    /// `allowance.domain` claim sent to the gateway.
+    pub funding_domain: String,
+}
+
+impl ModelGatewayConfig {
+    /// Rejects empty audience or funding-domain values.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.audience.trim().is_empty() {
+            return Err("modelGateway.audience must not be empty".to_owned());
+        }
+        if self.funding_domain.trim().is_empty() {
+            return Err("modelGateway.fundingDomain must not be empty".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// Where the broker sends model, git and Daimyo API grants.
 #[derive(Clone, Debug)]
 pub struct BrokerConfig {
     /// LiteLLM base URL written into model grants.
     pub litellm_upstream: Url,
+    /// Optional server-configured gateway upstream and token claims for
+    /// `model.gateway: true` grants. `None` refuses gateway model grants.
+    pub model_gateway: Option<ModelGatewayConfig>,
     /// Daimyo API base URL written into the implicit grant.
     pub api_upstream: Url,
     /// Git host base URL used when the org sets no `spec.git.baseUrl` (Q2).
@@ -108,6 +140,7 @@ impl BrokerConfig {
     pub fn new(litellm_upstream: Url, api_upstream: Url, git_upstream: Url) -> Self {
         Self {
             litellm_upstream,
+            model_gateway: None,
             api_upstream,
             git_upstream,
             git_admin_token_secret: None,
@@ -369,8 +402,13 @@ impl Broker {
                 "Kubernetes grant requires the task grants Secret binding".into(),
             ));
         }
-        // Fetch org + revision metadata once on a single Postgres connection
-        // before validating grants or issuing any external RPCs.
+        // Fetch org + revision (+ owning session expiry) once on a single
+        // Postgres connection before validating grants or issuing external RPCs.
+        let owning_session = match (&context.session, &context.workload) {
+            (Some(session_id), _) => Some(session_id),
+            (None, Workload::Session(session_id)) => Some(session_id),
+            (None, Workload::Task(_)) => None,
+        };
         let meta = {
             let mut conn = store.engine_conn().await?;
             let org_row = daimyo_store::orgs::get(&mut conn, context.org.as_str()).await?;
@@ -381,8 +419,18 @@ impl Broker {
                 context.revision.as_str(),
             )
             .await?;
+            let session_expires_at = match owning_session {
+                Some(session_id) => daimyo_store::sessions::get(&mut conn, session_id)
+                    .await?
+                    .map(|row| row.expires_at),
+                None => None,
+            };
             drop(conn);
-            MintMetadata { org_row, rev_row }
+            MintMetadata {
+                org_row,
+                rev_row,
+                session_expires_at,
+            }
         };
         check_grants_with_org(meta.org_row.as_ref(), &context.org, grants)?;
         let recorder = Recorder::new(context);
@@ -514,7 +562,11 @@ impl Broker {
             context.revision.as_str(),
         )
         .await?;
-        let meta = MintMetadata { org_row, rev_row };
+        let meta = MintMetadata {
+            org_row,
+            rev_row,
+            session_expires_at: None,
+        };
         self.tool_policies_from_meta(&meta, context, issued)
     }
 
@@ -575,6 +627,21 @@ impl Broker {
                     &spec.kubernetes,
                 ) {
                     (Some(model), None, None, None, None, None, None) => {
+                        if model.gateway {
+                            let issued = self
+                                .mint_gateway_model_grant(
+                                    store,
+                                    context,
+                                    &spec.name,
+                                    model,
+                                    operation,
+                                    act,
+                                    recorder,
+                                    meta,
+                                )
+                                .await?;
+                            return Ok(issued);
+                        }
                         let shared_user = match &context.shared_user {
                             Some(bound) => Some(bound.clone()),
                             None => session_model_budget_from_row(meta.rev_row.as_ref(), context)?,
@@ -638,6 +705,7 @@ impl Broker {
                             upstream: self.cfg.litellm_upstream.clone(),
                             token,
                             fallbacks,
+                            gateway: false,
                         })
                     }
                     (None, Some(git_grant), None, None, None, None, None) => {
@@ -1106,6 +1174,111 @@ impl Broker {
         }
     }
 
+    /// Mints a gateway-mode model grant authenticated with a Daimyo task token
+    /// carrying a stable `allowance` claim. Never creates a LiteLLM key or
+    /// falls back to LiteLLM.
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_gateway_model_grant(
+        &self,
+        store: &Store,
+        context: &MintContext,
+        grant_name: &str,
+        model: &daimyo_types::crd::ModelGrant,
+        operation: &OperationName,
+        act: Option<Actor>,
+        recorder: &Recorder,
+        meta: &MintMetadata,
+    ) -> Result<IssuedGrant> {
+        let gw = self.cfg.model_gateway.as_ref().ok_or_else(|| {
+            BrokerError::Grant(format!(
+                "grant {grant_name}: model gateway is not configured on this server"
+            ))
+        })?;
+        gw.validate()
+            .map_err(|err| BrokerError::Grant(format!("grant {grant_name}: {err}")))?;
+        let budget_usd = match model.budget_usd {
+            Some(amount) if amount.is_finite() && amount > 0.0 => amount,
+            _ => {
+                return Err(BrokerError::Grant(format!(
+                    "grant {grant_name}: gateway model grant requires a positive finite budgetUsd"
+                )));
+            }
+        };
+        if context.swarm.is_some() {
+            return Err(BrokerError::Grant(format!(
+                "grant {grant_name}: gateway model grants are not supported for swarm members"
+            )));
+        }
+        let has_bg_budget = background_jobs_enabled_from_row(meta.rev_row.as_ref());
+        if context.shared_user.is_some() || context.model_budget_cap_usd.is_some() || has_bg_budget
+        {
+            return Err(BrokerError::Grant(format!(
+                "grant {grant_name}: gateway model grants are not supported with shared Daimyo budgets"
+            )));
+        }
+        let owning_session = match (&context.session, &context.workload) {
+            (Some(session_id), _) => Some(session_id),
+            (None, Workload::Session(session_id)) => Some(session_id),
+            (None, Workload::Task(_)) => None,
+        };
+        let owner_deadline = match owning_session {
+            Some(session_id) => meta.session_expires_at.ok_or_else(|| {
+                BrokerError::Grant(format!(
+                    "grant {grant_name}: session {session_id} is not stored; cannot determine allowance expiry"
+                ))
+            })?,
+            None => context.deadline,
+        };
+        let allowance_exp_dt = owner_deadline + GRANT_GRACE;
+        if allowance_exp_dt <= Utc::now() {
+            return Err(BrokerError::Grant(format!(
+                "grant {grant_name}: owning workload deadline has already expired"
+            )));
+        }
+        let allowance_exp = u64::try_from(allowance_exp_dt.timestamp()).map_err(|_| {
+            BrokerError::Grant(format!(
+                "grant {grant_name}: allowance expiry is before the Unix epoch"
+            ))
+        })?;
+        let allowance = AllowanceClaim {
+            id: model_allowance_id(&context.org, &context.workload, owning_session, grant_name),
+            cap: AllowanceCap {
+                unit: AllowanceUnit::Usd,
+                amount: budget_usd,
+            },
+            exp: allowance_exp,
+            domain: gw.funding_domain.clone(),
+        };
+        let token = self
+            .issuer
+            .issue_with_allowance(
+                TaskClaims {
+                    trust: context.trust,
+                    org: context.org.clone(),
+                    project: context.project.clone(),
+                    agent: context.agent.clone(),
+                    workload: context.workload.clone(),
+                    revision: context.revision.clone(),
+                    operation: operation.clone(),
+                    trigger: context.trigger.clone(),
+                    aud: gw.audience.clone(),
+                    exp: recorder.expires_at,
+                    act,
+                    swarm: None,
+                },
+                allowance,
+            )
+            .await?;
+        recorder.record(store, grant_name, KIND_MODEL, None).await?;
+        Ok(IssuedGrant::Model {
+            name: grant_name.to_owned(),
+            upstream: gw.upstream.clone(),
+            token: SecretString::new(token),
+            fallbacks: BTreeMap::new(),
+            gateway: true,
+        })
+    }
+
     /// Mints a task token for the context's workload with `aud` = `audience`,
     /// expiring at `deadline + GRANT_GRACE`.
     async fn mint_task_token(
@@ -1175,10 +1348,30 @@ pub fn session_user_id(org: &OrgName, session: &SessionId) -> String {
     format!("daimyo-session:{org}:{session}")
 }
 
-/// Org and revision rows pre-fetched once per mint on a single PG connection.
+/// Stable allowance identifier for one gateway model grant.
+///
+/// A turn inside a session uses the owning session ID (never the turn's task
+/// ID) so every re-issue keeps the same allowance ID and renewal never refills
+/// spend.
+pub fn model_allowance_id(
+    org: &OrgName,
+    workload: &Workload,
+    session: Option<&SessionId>,
+    grant_name: &str,
+) -> String {
+    match (session, workload) {
+        (Some(session_id), _) | (None, Workload::Session(session_id)) => {
+            format!("daimyo:{org}:session:{session_id}:{grant_name}")
+        }
+        (None, Workload::Task(task_id)) => format!("daimyo:{org}:task:{task_id}:{grant_name}"),
+    }
+}
+
+/// Org, revision, and optional owning session expiry pre-fetched once per mint.
 struct MintMetadata {
     org_row: Option<daimyo_store::orgs::OrgRow>,
     rev_row: Option<daimyo_store::revisions::RevisionRow>,
+    session_expires_at: Option<DateTime<Utc>>,
 }
 
 /// The pinned session budget a model key must join, when background jobs are enabled.

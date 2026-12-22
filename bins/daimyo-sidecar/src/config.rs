@@ -338,6 +338,9 @@ pub struct ProxyRoute {
     pub files: Vec<McpFileRule>,
     /// Ordered fallback aliases per requested model alias for the model proxy.
     pub fallbacks: std::collections::BTreeMap<String, Vec<String>>,
+    /// The upstream is a model gateway: make one request per logical model call,
+    /// skip local fallback and cooldown, and fail interrupted SSE streams.
+    pub gateway: bool,
 }
 
 /// One loopback listener and the grants it serves.
@@ -444,6 +447,7 @@ impl SidecarConfig {
                     upstream,
                     token,
                     fallbacks,
+                    gateway,
                 } => {
                     let mut route = route(
                         ports::MODEL,
@@ -454,6 +458,7 @@ impl SidecarConfig {
                         None,
                     )?;
                     route.fallbacks = fallbacks.clone();
+                    route.gateway = *gateway;
                     route
                 }
                 IssuedGrant::DaimyoApi {
@@ -702,6 +707,7 @@ fn route(
         tools,
         files: Vec::new(),
         fallbacks: std::collections::BTreeMap::new(),
+        gateway: false,
     })
 }
 
@@ -809,6 +815,7 @@ mod tests {
             upstream: "http://second.internal".parse().unwrap(),
             token: SecretString::new("other"),
             fallbacks: Default::default(),
+            gateway: false,
         });
         let config = SidecarConfig::from_grants(file).unwrap();
         assert_eq!(config.routes().count(), 1);
@@ -1210,6 +1217,7 @@ mod tests {
             upstream: url::Url::parse("http://relative").unwrap(),
             token: SecretString::new("sekrit"),
             fallbacks: Default::default(),
+            gateway: false,
         };
         // `http://relative` is absolute; a scheme-relative URL cannot be a `url::Url`.
         assert!(SidecarConfig::from_grants(file).is_ok());

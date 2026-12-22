@@ -63,6 +63,7 @@ pub async fn start(
                 upstream: model_upstream,
                 token: model,
                 fallbacks: Default::default(),
+                gateway: false,
             },
             IssuedGrant::DaimyoApi {
                 name: API_GRANT.to_owned(),

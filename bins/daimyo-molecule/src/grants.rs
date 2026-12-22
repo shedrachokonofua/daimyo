@@ -43,6 +43,25 @@ impl Current {
         })
     }
 
+    /// Whether the selected model grant targets a model gateway.
+    ///
+    /// Missing grants and older grants files without the field are not gateway
+    /// grants, preserving existing runner resilience behavior.
+    pub fn model_gateway(&self, grant_name: Option<&str>) -> bool {
+        self.file
+            .grants
+            .iter()
+            .find_map(|grant| match grant {
+                IssuedGrant::Model { name, gateway, .. }
+                    if grant_name.is_none_or(|n| n == name) =>
+                {
+                    Some(*gateway)
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
+    }
+
     /// Fallback model aliases declared on the first model grant.
     pub fn model_fallbacks(&self) -> std::collections::BTreeMap<String, Vec<String>> {
         self.file

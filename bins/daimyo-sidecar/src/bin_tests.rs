@@ -199,6 +199,7 @@ fn model_grants(upstream: &str) -> GrantsFile {
             upstream: upstream.parse().unwrap(),
             token: SecretString::new(GRANT_TOKEN),
             fallbacks: Default::default(),
+            gateway: false,
         }],
     )
 }
@@ -1051,6 +1052,7 @@ async fn model_proxy_fails_over_on_429_and_never_fails_over_on_budget_exhausted(
             upstream: format!("http://127.0.0.1:{upstream_port}").parse().unwrap(),
             token: SecretString::new(GRANT_TOKEN),
             fallbacks,
+            gateway: false,
         }],
     );
     let (shutdown, handle, _server) = start(grants).await;

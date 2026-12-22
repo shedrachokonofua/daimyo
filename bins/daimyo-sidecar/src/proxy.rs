@@ -594,6 +594,31 @@ pub async fn forward(
         )
         .await;
     }
+    if route.bind.port() == ports::MODEL && route.gateway && method == http::Method::POST {
+        // The model gateway owns retry, fallback, cooldown and replay for this
+        // grant. Forward one request and never treat an error status as a
+        // trigger to issue another request.
+        let response = forward_plain(
+            route,
+            target,
+            &clients.streaming,
+            upstream_uri,
+            request,
+            method,
+            started,
+        )
+        .await;
+        let is_sse = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("text/event-stream"));
+        return if response.status().is_success() && is_sse {
+            response.map(ProxyBody::gateway)
+        } else {
+            response
+        };
+    }
     if route.bind.port() == ports::MODEL
         && !route.fallbacks.is_empty()
         && method == http::Method::POST
@@ -1300,11 +1325,152 @@ pub struct ProxyBody {
     _git_write_guard: Option<GitWriteGuard>,
 }
 
+/// Incremental observer for a gateway-owned OpenAI SSE response. Bytes are
+/// forwarded unchanged. Only the stream termination state is checked.
+///
+/// A complete `[DONE]` frame is the sole successful end. An upstream error
+/// frame, a bare close after deltas, or EOF between the two LFs of a frame all
+/// produce a body error, so callers cannot treat an interrupted turn as a
+/// completion. Buffering spans reads rather than deciding from a single read.
+struct GatewaySseBody {
+    inner: ProxyBody,
+    buf: Vec<u8>,
+    saw_done: bool,
+    failure: Option<String>,
+    ended: bool,
+}
+
+impl GatewaySseBody {
+    fn new(inner: ProxyBody) -> Self {
+        Self {
+            inner,
+            buf: Vec::new(),
+            saw_done: false,
+            failure: None,
+            ended: false,
+        }
+    }
+
+    fn observe(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+        while let Some(end) = gateway_frame_end(&self.buf) {
+            let frame: Vec<u8> = self.buf.drain(..end).collect();
+            let decoded = String::from_utf8_lossy(&frame);
+            let mut data = Vec::new();
+            for line in decoded.lines() {
+                let line = line.trim_end_matches('\r');
+                if let Some(rest) = line.strip_prefix("data:") {
+                    data.push(rest.strip_prefix(' ').unwrap_or(rest));
+                }
+            }
+            let payload = data.join("\n");
+            let payload = payload.trim();
+            if payload == "[DONE]" {
+                self.saw_done = true;
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
+                continue;
+            };
+            if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+                let code = error
+                    .get("code")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("upstream_error");
+                self.failure = Some(format!("gateway model stream failed ({code}): {error}"));
+            }
+        }
+    }
+}
+
+fn gateway_stream_error(message: String) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        message,
+    ))
+}
+
+/// Index just past the first blank line, accepting LF and CRLF, or `None`
+/// while the frame is partial (including a stream ending after its first LF).
+fn gateway_frame_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    let mut broke = false;
+    while i < buf.len() {
+        let next = match buf[i] {
+            b'\r' if buf.get(i + 1) == Some(&b'\n') => i + 2,
+            b'\r' | b'\n' => i + 1,
+            _ => {
+                broke = false;
+                i += 1;
+                continue;
+            }
+        };
+        if broke {
+            return Some(next);
+        }
+        broke = true;
+        i = next;
+    }
+    None
+}
+
+impl Body for GatewaySseBody {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.ended {
+            return std::task::Poll::Ready(None);
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.observe(data);
+                }
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+            std::task::Poll::Ready(Some(Err(error))) => std::task::Poll::Ready(Some(Err(error))),
+            std::task::Poll::Ready(None) => {
+                self.ended = true;
+                if let Some(message) = self.failure.take() {
+                    return std::task::Poll::Ready(Some(Err(gateway_stream_error(message))));
+                }
+                if self.saw_done && self.buf.is_empty() {
+                    std::task::Poll::Ready(None)
+                } else {
+                    let detail = if self.buf.is_empty() {
+                        "closed before [DONE]".to_owned()
+                    } else {
+                        "closed with an incomplete SSE frame".to_owned()
+                    };
+                    std::task::Poll::Ready(Some(Err(gateway_stream_error(format!(
+                        "gateway model stream {detail}"
+                    )))))
+                }
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.ended
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 enum ProxyBodyInner {
     Upstream(Incoming),
     Once(Option<Frame<Bytes>>),
     /// An SSE stream whose frames the MCP allowlist filters (§9.1).
     Filtered(crate::mcp::FilteredSseBody),
+    /// A gateway-owned model stream whose termination is checked, not repaired.
+    Gateway(Box<GatewaySseBody>),
     Agents(crate::agents::CallBody),
     /// A `tools/call` answer read for how the call ended (§15.4).
     Traced(Box<crate::answer::TracedAnswer>),
@@ -1335,6 +1501,15 @@ impl ProxyBody {
     pub(crate) fn once(bytes: Bytes) -> Self {
         Self {
             inner: ProxyBodyInner::Once(Some(Frame::data(bytes))),
+            _git_write_guard: None,
+        }
+    }
+
+    /// A gateway SSE body, passed through byte-for-byte but failed if it closes
+    /// without a complete `[DONE]` frame or after a gateway error frame.
+    fn gateway(body: Self) -> Self {
+        Self {
+            inner: ProxyBodyInner::Gateway(Box::new(GatewaySseBody::new(body))),
             _git_write_guard: None,
         }
     }
@@ -1393,6 +1568,7 @@ impl ProxyBody {
             ProxyBodyInner::Upstream(body) => body.is_end_stream(),
             ProxyBodyInner::Once(frame) => frame.is_none(),
             ProxyBodyInner::Filtered(body) => body.is_end_stream(),
+            ProxyBodyInner::Gateway(body) => body.is_end_stream(),
             ProxyBodyInner::Agents(body) => body.is_end_stream(),
             ProxyBodyInner::Traced(_) => false,
             #[cfg(test)]
@@ -1415,6 +1591,7 @@ impl Body for ProxyBody {
                 .map_err(|error| error.into()),
             ProxyBodyInner::Once(frame) => std::task::Poll::Ready(frame.take().map(Ok)),
             ProxyBodyInner::Filtered(body) => std::pin::Pin::new(body).poll_frame(cx),
+            ProxyBodyInner::Gateway(body) => std::pin::Pin::new(&mut **body).poll_frame(cx),
             ProxyBodyInner::Agents(body) => std::pin::Pin::new(body).poll_frame(cx),
             ProxyBodyInner::Traced(body) => std::pin::Pin::new(&mut **body).poll_frame(cx),
             #[cfg(test)]
@@ -1432,6 +1609,7 @@ impl Body for ProxyBody {
             }
             ProxyBodyInner::Once(None) => SizeHint::with_exact(0),
             ProxyBodyInner::Filtered(body) => body.size_hint(),
+            ProxyBodyInner::Gateway(body) => body.size_hint(),
             ProxyBodyInner::Agents(body) => body.size_hint(),
             ProxyBodyInner::Traced(body) => body.size_hint(),
             #[cfg(test)]

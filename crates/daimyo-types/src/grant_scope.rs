@@ -213,6 +213,11 @@ fn narrow_one(parent: &GrantSpec, child: &GrantSpec) -> Result<(), String> {
 }
 
 fn narrow_model(name: &str, parent: &ModelGrant, child: &ModelGrant) -> Result<(), String> {
+    if child.gateway != parent.gateway {
+        return Err(format!(
+            "model grant {name:?} gateway mode must match the ceiling"
+        ));
+    }
     if child.models.is_empty() {
         return Err(format!("model grant {name:?} models must not be empty"));
     }
@@ -467,6 +472,7 @@ mod tests {
             model: Some(ModelGrant {
                 models: models.iter().map(|s| (*s).to_owned()).collect(),
                 budget_usd,
+                gateway: false,
             }),
             git: None,
             http: None,
@@ -705,5 +711,30 @@ mod tests {
             allow_push_options: Some(false),
         };
         assert!(read_with_flag.validate().is_err());
+    }
+
+    #[test]
+    fn model_gateway_mode_cannot_change_under_narrowing() {
+        let mut parent = model_spec("models", &["tier/strong"], Some(5.0));
+        parent.model.as_mut().unwrap().gateway = true;
+        let litellm_child = model_spec("models", &["tier/strong"], Some(2.0));
+        assert!(
+            narrow_grants(std::slice::from_ref(&parent), &[litellm_child])
+                .unwrap_err()
+                .contains("gateway mode")
+        );
+
+        let mut gateway_child = model_spec("models", &["tier/strong"], Some(2.0));
+        gateway_child.model.as_mut().unwrap().gateway = true;
+        assert!(narrow_grants(&[parent], &[gateway_child]).is_ok());
+
+        let litellm_parent = model_spec("models", &["tier/strong"], Some(5.0));
+        let mut flipped_child = model_spec("models", &["tier/strong"], Some(2.0));
+        flipped_child.model.as_mut().unwrap().gateway = true;
+        assert!(
+            narrow_grants(&[litellm_parent], &[flipped_child])
+                .unwrap_err()
+                .contains("gateway mode")
+        );
     }
 }

@@ -389,6 +389,7 @@ async fn seed(
                 model: Some(ModelGrant {
                     models: vec!["marrow-author".into()],
                     budget_usd: Some(5.0),
+                    gateway: false,
                 }),
                 git: None,
                 http: None,
@@ -8494,6 +8495,7 @@ fn storage_broker(harness: &Harness) -> Arc<Broker> {
         issuer,
         BrokerConfig {
             litellm_upstream: Url::parse("http://litellm.test").unwrap(),
+            model_gateway: None,
             api_upstream: Url::parse("http://daimyo.test").unwrap(),
             git_upstream: Url::parse("http://git.test").unwrap(),
             git_admin_token_secret: None,

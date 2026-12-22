@@ -718,6 +718,7 @@ impl Rig {
             issuer,
             BrokerConfig {
                 litellm_upstream: Url::parse("http://litellm.test").expect("url"),
+                model_gateway: None,
                 api_upstream: Url::parse("http://daimyo.test").expect("url"),
                 git_upstream: Url::parse("http://git.test").expect("url"),
                 git_admin_token_secret: None,
@@ -896,6 +897,7 @@ async fn seed_agent(
             model: Some(ModelGrant {
                 models: vec!["marrow-author".to_owned()],
                 budget_usd: Some(5.0),
+                gateway: false,
             }),
             git: None,
             http: None,

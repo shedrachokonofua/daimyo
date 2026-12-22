@@ -71,10 +71,15 @@ impl DecisionProvider for Decisions {
         let (base, key) = current
             .model_named(Some(&self.grant))
             .ok_or_else(|| anyhow::anyhow!("decision grant unavailable"))?;
+        let gateway = current.model_gateway(Some(self.names.get(&self.model).unwrap_or(&self.grant)));
         let scope = scope_hash("decision", key.expose());
-        let chain =
+        // A gateway grant owns retry, fallback, and cooldowns.
+        let chain = if gateway {
+            vec![self.model.clone()]
+        } else {
             self.cooldowns
-                .ordered_candidates(base.as_str(), &scope, &self.model, &self.backups);
+                .ordered_candidates(base.as_str(), &scope, &self.model, &self.backups)
+        };
         let deadline = tokio::time::Instant::now() + ROUTE_BUDGET;
         let mut last_failure = RouteErrorKind::Failed;
         for (i, alias) in chain.iter().enumerate() {
@@ -116,6 +121,14 @@ impl DecisionProvider for Decisions {
                 {
                     span.record("molecule.outcome", RouteErrorKind::Rejected.as_outcome());
                     return Err(error);
+                }
+                Ok(Err(error)) if gateway => {
+                    span.record("molecule.outcome", RouteErrorKind::Failed.as_outcome());
+                    return Err(error);
+                }
+                Err(_) if gateway => {
+                    span.record("molecule.outcome", RouteErrorKind::Timeout.as_outcome());
+                    return Err(RouteErrorKind::Timeout.error().into());
                 }
                 Err(_) => RouteErrorKind::Timeout,
                 Ok(Err(_)) => RouteErrorKind::Failed,
@@ -311,6 +324,7 @@ mod tests {
             token: SecretString::new(token),
             upstream: base.parse().unwrap(),
             fallbacks: Default::default(),
+            gateway: false,
         };
         GrantsFile::new(
             Workload::Session(SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
@@ -673,5 +687,62 @@ mod tests {
                 .any(|msg| msg.content.contains("private procedure"))
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn gateway_decision_grant_sends_one_request_without_fallback_or_cooldown() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/v1/decisions",
+            axum::routing::post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let file = GrantsFile::new(
+            Workload::Session(SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
+            vec![IssuedGrant::Model {
+                name: "router".into(),
+                token: SecretString::new("tok-gw"),
+                upstream: base.parse().unwrap(),
+                fallbacks: Default::default(),
+                gateway: true,
+            }],
+        );
+        let cooldowns = Arc::new(ModelCooldowns::new());
+        let decisions = Decisions {
+            client: molecule_reqwest::Client::new(),
+            grants: Arc::new(GrantsCell::new(file)),
+            grant: "router".into(),
+            model: "tier/decision".into(),
+            backups: vec!["tier/backup".into()],
+            names: Default::default(),
+            cooldowns: cooldowns.clone(),
+        };
+        let err = match decisions.score("ctx", &[]).await {
+            Ok(_) => panic!("gateway 503 must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            cooldowns.ordered_candidates(
+                &base,
+                &scope_hash("decision", "tok-gw"),
+                "tier/decision",
+                &["tier/backup".to_owned()],
+            ),
+            vec!["tier/decision".to_owned(), "tier/backup".to_owned()]
+        );
+        assert!(!err.to_string().contains("chain exhausted"), "{err}");
+        server.abort();
     }
 }
