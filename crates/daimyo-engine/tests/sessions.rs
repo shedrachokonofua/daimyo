@@ -15730,7 +15730,8 @@ async fn enable_gateway_on_revision(harness: &Harness) {
         .await
         .unwrap()
         .unwrap();
-    let mut compiled: CompiledAgent = serde_json::from_value(row.compiled).unwrap();
+    let mut compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(row.compiled).unwrap();
     compiled.grants[0].model.as_mut().unwrap().gateway = true;
     sqlx::query(
         "UPDATE revisions SET content_hash = 'hash-gw', compiled = $4 \

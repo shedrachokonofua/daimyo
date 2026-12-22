@@ -662,7 +662,7 @@ pub async fn forward(
                     .and_then(|value| value.to_str().ok())
                     .is_some_and(|value| value.starts_with("text/event-stream"));
                 if status.is_success() && is_sse {
-                    response.map(ProxyBody::gateway)
+                    response.map(|body| ProxyBody::gateway(ProxyBody::upstream(body)))
                 } else {
                     response.map(ProxyBody::upstream)
                 }
