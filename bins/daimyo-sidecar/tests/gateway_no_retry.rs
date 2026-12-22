@@ -163,6 +163,7 @@ fn grants(upstream: &str, gateway: bool) -> GrantsFile {
             token: SecretString::new("tok-sidecar-test"),
             fallbacks: [("tier/strong".to_owned(), vec!["tier/balanced".to_owned()])].into(),
             gateway,
+            models: vec!["tier/strong".into()],
         }],
     )
 }
@@ -354,6 +355,44 @@ async fn unflagged_control_still_fails_over() {
     let bodies = upstream.bodies.lock().unwrap().clone();
     assert!(bodies[0].contains("tier/strong"));
     assert!(bodies[1].contains("tier/balanced"));
+    shutdown.cancel();
+    tokio::task::spawn_blocking(move || sidecar.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn gateway_enforces_effective_model_allowlist() {
+    let _serial = SERVER_TEST_LOCK.lock().await;
+    let (base, upstream) = spawn_upstream().await;
+    let (shutdown, sidecar) = start_sidecar(&base, true).await;
+    *upstream.reply.lock().unwrap() = Reply::Stream(vec![OK.to_vec()]);
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{}/v1/chat/completions", ports::MODEL);
+
+    let denied = client
+        .post(&url)
+        .json(&serde_json::json!({"model": "tier/ungranted", "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    assert_eq!(upstream.requests.load(Ordering::SeqCst), 0);
+
+    let missing_model = client
+        .post(&url)
+        .json(&serde_json::json!({"stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_model.status(), 403);
+    assert_eq!(upstream.requests.load(Ordering::SeqCst), 0);
+
+    let allowed = model_request().await;
+    assert_eq!(allowed.status(), 200);
+    assert_eq!(allowed.bytes().await.unwrap().as_ref(), OK);
+    assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
+
     shutdown.cancel();
     tokio::task::spawn_blocking(move || sidecar.join().unwrap())
         .await

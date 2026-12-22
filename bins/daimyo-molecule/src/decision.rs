@@ -37,6 +37,7 @@ pub(crate) fn router(
     let client = molecule_reqwest::Client::builder()
         .use_rustls_tls()
         .redirect(molecule_reqwest::redirect::Policy::none())
+        .retry(molecule_reqwest::retry::never())
         .build()
         .map_err(|_| tracing::warn!("could not initialize skill routing"))
         .ok()?;
@@ -68,12 +69,12 @@ impl DecisionProvider for Decisions {
 
     async fn score(&self, context: &str, candidates: &[Candidate]) -> Result<Scores> {
         let current = self.grants.current();
-        let (base, key) = current
-            .model_named(Some(&self.grant))
+        let primary_grant = current
+            .model_grant_named(Some(self.names.get(&self.model).unwrap_or(&self.grant)))
             .ok_or_else(|| anyhow::anyhow!("decision grant unavailable"))?;
-        let gateway =
-            current.model_gateway(Some(self.names.get(&self.model).unwrap_or(&self.grant)));
-        let scope = scope_hash("decision", key.expose());
+        let base = primary_grant.upstream;
+        let gateway = primary_grant.gateway;
+        let scope = scope_hash("decision", primary_grant.token.expose());
         // A gateway grant owns retry, fallback, and cooldowns.
         let chain = if gateway {
             vec![self.model.clone()]
@@ -89,9 +90,9 @@ impl DecisionProvider for Decisions {
                 last_failure = RouteErrorKind::Timeout;
                 break;
             }
-            let grant = self.names.get(alias).unwrap_or(&self.grant);
-            let (endpoint, token) = current
-                .model_named(Some(grant))
+            let grant_name = self.names.get(alias).unwrap_or(&self.grant);
+            let resolved = current
+                .model_grant_named(Some(grant_name))
                 .ok_or_else(|| anyhow::anyhow!("decision grant unavailable"))?;
             let span = tracing::info_span!("molecule.decision.attempt", molecule.model.role="decision",
                 gen_ai.request.model=%alias, was_fallback=alias != &self.model,
@@ -105,7 +106,14 @@ impl DecisionProvider for Decisions {
             };
             let result = tokio::time::timeout(
                 budget,
-                self.attempt(endpoint, token.expose(), alias, context, candidates),
+                self.attempt(
+                    resolved.upstream,
+                    resolved.token.expose(),
+                    resolved.gateway,
+                    alias,
+                    context,
+                    candidates,
+                ),
             )
             .instrument(span.clone())
             .await;
@@ -182,11 +190,39 @@ impl std::fmt::Display for DecisionError {
     }
 }
 
+// Typed non-2xx response returned unchanged by a gateway-mode decision grant.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct GatewayError {
+    pub(crate) status: u16,
+    pub(crate) body: String,
+    pub(crate) retry_after: Option<String>,
+    message: String,
+}
+
+impl GatewayError {
+    fn from_response(status: u16, retry_after: Option<String>, body: String) -> Self {
+        let message = match (&retry_after, body.is_empty()) {
+            (Some(ra), false) => format!("gateway HTTP {status} (Retry-After: {ra}): {body}"),
+            (Some(ra), true) => format!("gateway HTTP {status} (Retry-After: {ra})"),
+            (None, false) => format!("gateway HTTP {status}: {body}"),
+            (None, true) => format!("gateway HTTP {status}"),
+        };
+        Self {
+            status,
+            body,
+            retry_after,
+            message,
+        }
+    }
+}
+
 impl Decisions {
     async fn attempt(
         &self,
         base: &url::Url,
         key: &str,
+        gateway: bool,
         alias: &str,
         context: &str,
         candidates: &[Candidate],
@@ -232,6 +268,25 @@ impl Decisions {
             .body(payload.to_string())
             .send()
             .await?;
+        if gateway && !response.status().is_success() {
+            let status = response.status().as_u16();
+            let retry_after = response
+                .headers()
+                .get(molecule_reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                if bytes.len() + chunk.len() > 65536 {
+                    let take = 65536 - bytes.len();
+                    bytes.extend_from_slice(&chunk[..take]);
+                    break;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(GatewayError::from_response(status, retry_after, body).into());
+        }
         if response.status().is_client_error() && !matches!(response.status().as_u16(), 408 | 429) {
             return Err(RouteErrorKind::Rejected.error().into());
         }
@@ -326,6 +381,7 @@ mod tests {
             upstream: base.parse().unwrap(),
             fallbacks: Default::default(),
             gateway: false,
+            models: Vec::new(),
         };
         GrantsFile::new(
             Workload::Session(SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
@@ -717,6 +773,7 @@ mod tests {
                 upstream: base.parse().unwrap(),
                 fallbacks: Default::default(),
                 gateway: true,
+                models: vec!["tier/decision".into()],
             }],
         );
         let cooldowns = Arc::new(ModelCooldowns::new());
@@ -745,5 +802,93 @@ mod tests {
         );
         assert!(!err.to_string().contains("chain exhausted"), "{err}");
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_decision_preserves_typed_error_body_and_retry_after() {
+        for (status, retry_after, code) in [
+            (
+                axum::http::StatusCode::PAYMENT_REQUIRED,
+                None,
+                "allowance_exceeded",
+            ),
+            (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                Some("17"),
+                "rate_limited",
+            ),
+        ] {
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = requests.clone();
+            let body = json!({
+                "error": {
+                    "type": "gateway_error",
+                    "code": code,
+                    "message": format!("refused: {code}"),
+                    "inference_id": "inf_dec_test"
+                }
+            })
+            .to_string();
+            let resp_body = body.clone();
+            let app = axum::Router::new().route(
+                "/v1/decisions",
+                axum::routing::post(move || {
+                    let seen = seen.clone();
+                    let resp_body = resp_body.clone();
+                    async move {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let mut builder = axum::response::Response::builder()
+                            .status(status)
+                            .header(axum::http::header::CONTENT_TYPE, "application/json");
+                        if let Some(ra) = retry_after {
+                            builder = builder.header(axum::http::header::RETRY_AFTER, ra);
+                        }
+                        builder.body(axum::body::Body::from(resp_body)).unwrap()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let file = GrantsFile::new(
+                Workload::Session(SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
+                vec![IssuedGrant::Model {
+                    name: "router".into(),
+                    token: SecretString::new("tok-gw"),
+                    upstream: base.parse().unwrap(),
+                    fallbacks: Default::default(),
+                    gateway: true,
+                    models: vec!["tier/decision".into()],
+                }],
+            );
+            let decisions = Decisions {
+                client: molecule_reqwest::Client::builder()
+                    .redirect(molecule_reqwest::redirect::Policy::none())
+                    .retry(molecule_reqwest::retry::never())
+                    .build()
+                    .unwrap(),
+                grants: Arc::new(GrantsCell::new(file)),
+                grant: "router".into(),
+                model: "tier/decision".into(),
+                backups: vec!["tier/backup".into()],
+                names: Default::default(),
+                cooldowns: Arc::new(ModelCooldowns::new()),
+            };
+            let err = match decisions.score("ctx", &[]).await {
+                Ok(_) => panic!("gateway {status} must fail"),
+                Err(err) => err,
+            };
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let gw_err = err
+                .downcast_ref::<GatewayError>()
+                .expect("typed GatewayError preserved");
+            assert_eq!(gw_err.status, status.as_u16());
+            assert_eq!(gw_err.retry_after.as_deref(), retry_after);
+            assert_eq!(gw_err.body, body);
+            assert!(err.to_string().contains(code), "{err}");
+            server.abort();
+        }
     }
 }

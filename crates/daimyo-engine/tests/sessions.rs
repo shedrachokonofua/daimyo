@@ -15693,6 +15693,238 @@ async fn turns_in_a_lease_group_run_one_at_a_time() {
     engine.await.expect("stops");
     stop_filler.cancel();
     filler.await.unwrap();
+
+async fn gateway_broker(harness: &Harness) -> Arc<Broker> {
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
+    Arc::new(Broker::new(
+        harness.keys.clone(),
+        issuer,
+        BrokerConfig {
+            litellm_upstream: Url::parse("http://litellm.test").unwrap(),
+            model_gateway: Some(daimyo_broker::ModelGatewayConfig {
+                upstream: Url::parse("https://gateway.example.test/v1").unwrap(),
+                audience: "gateway-audience".to_owned(),
+                funding_domain: "daimyo".to_owned(),
+            }),
+            api_upstream: Url::parse("http://daimyo.test").unwrap(),
+            git_upstream: Url::parse("http://git.test").unwrap(),
+            git_admin_token_secret: None,
+            git_identity_email_domain: None,
+            tool_approval_timeout_secs: 0,
+            call_deadline_default: daimyo_engine::EngineConfig::default().deadline_default,
+            agent_call_limits: Default::default(),
+            deskplane_release_url: harness.cleanup.release_url(),
+            storage: None,
+        },
+        Arc::new(StaticSecrets::new()),
+    ))
+}
+
+async fn enable_gateway_on_revision(harness: &Harness) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::revisions::get(&mut conn, ORG, AGENT, "r-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut compiled: CompiledAgent = serde_json::from_value(row.compiled).unwrap();
+    compiled.grants[0].model.as_mut().unwrap().gateway = true;
+    sqlx::query(
+        "UPDATE revisions SET content_hash = 'hash-gw', compiled = $4 \
+         WHERE org_id = $1 AND agent = $2 AND id = $3",
+    )
+    .bind(ORG)
+    .bind(AGENT)
+    .bind("r-1")
+    .bind(serde_json::to_value(&compiled).unwrap())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_turn_scope_removal_holds_before_delivery_and_across_renewal() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    enable_gateway_on_revision(&harness).await;
+    let backend = Arc::new(FakeBackend::new());
+    let base_deps = deps_with(&harness, backend.clone(), false).await;
+    let broker = gateway_broker(&harness).await;
+    let deps = Arc::new(EngineDeps {
+        store: base_deps.store.share(),
+        live: base_deps.live.clone(),
+        backend: base_deps.backend.clone(),
+        broker,
+        archive: base_deps.archive.clone(),
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: {
+            let mut cfg = base_deps.cfg.clone();
+            cfg.poll_interval = Duration::from_secs(60);
+            cfg.lease_renew = Duration::from_secs(10);
+            cfg.grant_handoff = Duration::from_millis(200);
+            cfg
+        },
+        sandbox: base_deps.sandbox.clone(),
+        workflow: base_deps.workflow.clone(),
+        search: base_deps.search.clone(),
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert!(
+        pod_model_token(&backend, &created.id).is_some(),
+        "session launched with gateway model grant"
+    );
+
+    // Turn 1 uses the full session grants.
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-turn-1".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 1 queued");
+    until_turn(&harness, &created.id, |turn| turn.state.is_terminal()).await;
+
+    // Force renewal while Turn 2 runs with the gateway grant removed by grantScope.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET grants_expires_at = now() + interval '30 minutes 2 seconds' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"sleepMs": 6000}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-turn-2-no-model".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                grant_scope: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 2 queued");
+    until_turn(&harness, &created.id, |turn| {
+        turn.state == TaskState::Running
+    })
+    .await;
+    assert_eq!(
+        pod_model_token(&backend, &created.id),
+        None,
+        "gateway grant must be removed before Turn 2 delivery"
+    );
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = harness.row(&created.id).await;
+            if row
+                .grants_expires_at
+                .is_some_and(|at| at > chrono::Utc::now() + chrono::Duration::hours(7))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("renewal completed during Turn 2");
+    assert_eq!(
+        pod_model_token(&backend, &created.id),
+        None,
+        "mid-turn renewal must not restore the gateway grant excluded by Turn 2"
+    );
+
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn gateway_session_with_named_budget_refuses_mint_and_renewal() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    enable_gateway_on_revision(&harness).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO budgets (org_id, id, period, limit_microusd, litellm_user_id, created_by) \
+         VALUES ($1, 'named-gw-budget', 'utc_month', 10000000, 'litellm-user-gw', 'user:tester')",
+    )
+    .bind(ORG)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let backend = Arc::new(FakeBackend::new());
+    let base_deps = deps_with(&harness, backend.clone(), false).await;
+    let broker = gateway_broker(&harness).await;
+    let deps = Arc::new(EngineDeps {
+        store: base_deps.store.share(),
+        live: base_deps.live.clone(),
+        backend: base_deps.backend.clone(),
+        broker,
+        archive: base_deps.archive.clone(),
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: base_deps.cfg.clone(),
+        sandbox: base_deps.sandbox.clone(),
+        workflow: base_deps.workflow.clone(),
+        search: base_deps.search.clone(),
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(None);
+    req.accounting = Some(daimyo_types::budget::AccountingBinding {
+        budget_id: "named-gw-budget".to_owned(),
+        budget_org: None,
+        label: None,
+        operation: None,
+    });
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps.clone());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        pod_model_token(&backend, &created.id),
+        None,
+        "named-budget session must never install gateway model credentials"
+    );
+    shutdown.cancel();
+    engine.await.expect("stops");
 }
 
 use support::log::LogCapture;

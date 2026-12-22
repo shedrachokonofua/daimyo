@@ -68,6 +68,19 @@ pub fn build_model_client() -> anyhow::Result<molecule_reqwest::Client> {
         .build()?)
 }
 
+/// Builds the outbound HTTP client for gateway model grants: no redirects and
+/// no automatic transport retries, so one logical call sends at most one request.
+pub fn build_gateway_model_client() -> anyhow::Result<molecule_reqwest::Client> {
+    Ok(molecule_reqwest::Client::builder()
+        .use_rustls_tls()
+        .redirect(molecule_reqwest::redirect::Policy::none())
+        .retry(molecule_reqwest::retry::never())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .user_agent(MODEL_USER_AGENT)
+        .build()?)
+}
+
 /// Computes a stable, non-secret hash of `(org, api_key)` used to scope
 /// tenant/key-bound cooldowns so one org's exhausted key never blocks another.
 pub fn scope_hash(org: &str, api_key: &str) -> String {
@@ -502,14 +515,18 @@ impl ResilientOpenAiProvider {
             return Ok(self.api_key.clone());
         };
         let current = grants.current();
-        let (base, key) = current
-            .model_named(names.get(alias).map(String::as_str))
+        let grant = current
+            .model_grant_named(names.get(alias).map(String::as_str))
             .ok_or_else(|| anyhow::anyhow!("model grant unavailable"))?;
         anyhow::ensure!(
-            normalize_base(base.as_str()) == self.upstream_base,
+            normalize_base(grant.upstream.as_str()) == self.upstream_base,
             "model gateway changed during turn"
         );
-        Ok(key.expose().to_owned())
+        anyhow::ensure!(
+            grant.gateway == self.gateway,
+            "model gateway mode changed during turn"
+        );
+        Ok(grant.token.expose().to_owned())
     }
 
     fn remaining_deadline(&self) -> Duration {

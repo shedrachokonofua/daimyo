@@ -125,6 +125,7 @@ fn make_spec(
             token: SecretString::new("bench-key"),
             fallbacks: Default::default(),
             gateway: false,
+            models: Vec::new(),
         }],
     );
     LaunchSpec {

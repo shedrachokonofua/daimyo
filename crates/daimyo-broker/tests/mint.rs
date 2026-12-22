@@ -1313,7 +1313,7 @@ async fn gateway_model_grant_mints_task_token_with_stable_session_allowance_and_
         litellm.received_requests().await.unwrap().is_empty(),
         "gateway grant must not call LiteLLM"
     );
-    let (task_upstream, task_token, task_fallbacks, task_gateway) = task_file
+    let (task_upstream, task_token, task_fallbacks, task_gateway, task_models) = task_file
         .grants
         .iter()
         .find_map(|g| match g {
@@ -1322,14 +1322,16 @@ async fn gateway_model_grant_mints_task_token_with_stable_session_allowance_and_
                 token,
                 fallbacks,
                 gateway,
+                models,
                 ..
-            } => Some((upstream, token, fallbacks, *gateway)),
+            } => Some((upstream, token, fallbacks, *gateway, models)),
             _ => None,
         })
         .expect("model grant");
     assert!(task_gateway);
     assert_eq!(task_upstream.as_str(), "https://gateway.example.test/v1");
     assert!(task_fallbacks.is_empty());
+    assert_eq!(task_models, &vec!["tier/strong".to_owned()]);
     let task_claims = signed_claims(task_token.expose());
     let jwks = signer.jwks(&task_ctx.org).await.expect("jwks");
     assert!(
@@ -1672,4 +1674,52 @@ async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_sha
         .to_string();
     assert!(err.contains("is not stored"), "{err}");
 
+    // Stored session bound to a named Daimyo budget (`sessions.budget_id`) fails closed.
+    let mut budgeted_ctx = context();
+    let budgeted_session = daimyo_types::ids::SessionId::generate();
+    budgeted_ctx.workload = Workload::Session(budgeted_session.clone());
+    budgeted_ctx.session = Some(budgeted_session.clone());
+    budgeted_ctx.revision = parse::<RevisionId>("r-1");
+    budgeted_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+    daimyo_store::sessions::insert(
+        &mut conn,
+        &daimyo_store::sessions::NewSession {
+            id: budgeted_session.clone(),
+            org: budgeted_ctx.org.clone(),
+            project: budgeted_ctx.project.clone(),
+            agent: budgeted_ctx.agent.clone(),
+            revision: budgeted_ctx.revision.clone(),
+            turn_operation: operation(),
+            owner: "user:tester".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 3600,
+            max_lifetime_s: 48 * 3600,
+            expires_at: Utc::now() + chrono::Duration::hours(48),
+        },
+    )
+    .await
+    .unwrap();
+    daimyo_store::budgets::set_session_accounting(
+        &mut conn,
+        &budgeted_session,
+        Some("named-budget"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let err = broker
+        .mint(
+            &store,
+            &budgeted_ctx,
+            None,
+            &[gateway_grant(Some(5.0))],
+            &operation(),
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("shared Daimyo budgets"), "{err}");
+    assert!(litellm.received_requests().await.unwrap().is_empty());
 }

@@ -64,6 +64,7 @@ pub async fn start(
                 token: model,
                 fallbacks: Default::default(),
                 gateway: false,
+                models: Vec::new(),
             },
             IssuedGrant::DaimyoApi {
                 name: API_GRANT.to_owned(),

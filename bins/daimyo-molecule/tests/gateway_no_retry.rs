@@ -11,7 +11,7 @@ use std::time::Duration;
 use daimyo_molecule::metrics::RunnerMetrics;
 use daimyo_molecule::model::{
     ModelCallIds, ModelCooldowns, ProviderConfig, ResilientOpenAiProvider, RetryTiming,
-    ServedModelTracker, build_model_client,
+    ServedModelTracker, build_gateway_model_client, build_model_client,
 };
 use daimyo_molecule::model_limits::ModelLimitsCache;
 use molecule_host::hooks::{ChatRequest, Message, ModelProvider, Role, ToolChoice};
@@ -130,7 +130,11 @@ where
 
 fn provider(base: &str, gateway: bool, cooldowns: Arc<ModelCooldowns>) -> ResilientOpenAiProvider {
     ResilientOpenAiProvider::new(ProviderConfig {
-        client: build_model_client().unwrap(),
+        client: if gateway {
+            build_gateway_model_client().unwrap()
+        } else {
+            build_model_client().unwrap()
+        },
         upstream_base: base.to_owned(),
         primary_model: "tier/strong".to_owned(),
         api_key: "tok-test".to_owned(),
@@ -344,4 +348,63 @@ async fn unflagged_control_keeps_the_same_model_retry() {
     assert_eq!(result.unwrap(), "ok");
     assert_eq!(requests.load(Ordering::SeqCst), 2, "legacy retry changed");
     server.abort();
+}
+
+#[tokio::test]
+async fn gateway_does_not_follow_307_or_308_redirects() {
+    for status in [307u16, 308u16] {
+        let target_requests = Arc::new(AtomicUsize::new(0));
+        let target_seen = target_requests.clone();
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!(
+            "http://{}/v1/chat/completions",
+            target_listener.local_addr().unwrap()
+        );
+        let target_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = target_listener.accept().await else {
+                    break;
+                };
+                target_seen.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.write_all(OK).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let origin_requests = Arc::new(AtomicUsize::new(0));
+        let origin_seen = origin_requests.clone();
+        let location = target_url.clone();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_base = format!("http://{}/v1", origin_listener.local_addr().unwrap());
+        let origin_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = origin_listener.accept().await else {
+                    break;
+                };
+                origin_seen.fetch_add(1, Ordering::SeqCst);
+                read_request(&mut socket).await;
+                let response = format!(
+                    "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.flush().await;
+            }
+        });
+
+        let error = run_turn(&origin_base, true, Arc::new(ModelCooldowns::new()))
+            .await
+            .unwrap_err();
+        assert!(error.contains(&status.to_string()), "{status}: {error}");
+        assert_eq!(origin_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(target_requests.load(Ordering::SeqCst), 0);
+
+        origin_server.abort();
+        target_server.abort();
+    }
 }

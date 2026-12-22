@@ -70,6 +70,7 @@ fn spec() -> LaunchSpec {
                 token: SecretString::new(GRANTS_TOKEN),
                 fallbacks: Default::default(),
                 gateway: false,
+                models: Vec::new(),
             }],
         ),
         config_bundle: json!({"model": "marrow-author"}),

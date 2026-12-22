@@ -906,6 +906,8 @@ pub struct Shared {
     pub spawn: SpawnPolicy,
     /// HTTP client for model calls (no total timeout: generations stream).
     pub model_client: molecule_reqwest::Client,
+    /// HTTP client for gateway model calls (no redirects, no automatic retries).
+    pub gateway_model_client: molecule_reqwest::Client,
     /// HTTP client for git remotes (never follows redirects).
     pub git_client: molecule_reqwest::Client,
     /// Streaming HTTP client for `$file`/`$out` tool transfers (§9.6).
@@ -2688,7 +2690,7 @@ impl Turn {
         }
         let current = run.grants.current();
         let effective = run.doc.effective(&operation, &message.task);
-        let Some((model_url, model_key)) = current.model_named(
+        let Some(primary_grant) = current.model_grant_named(
             run.doc
                 .model_grants
                 .get(&effective.model)
@@ -2696,6 +2698,11 @@ impl Turn {
         ) else {
             return failed("the run holds no model grant".to_owned());
         };
+        let (model_url, model_key, primary_gateway) = (
+            primary_grant.upstream,
+            primary_grant.token,
+            primary_grant.gateway,
+        );
         // Resolve attached memory stores dynamically on every turn from live grants,
         // never fixed at pool or session creation.
         let mem_mounts = match resolve_memory_mounts(&run.dirs.memory, &current.file) {
@@ -2893,7 +2900,11 @@ impl Turn {
             .shared
             .model_limits
             .resolve_context_window(
-                &run.shared.model_client,
+                if primary_gateway {
+                    &run.shared.gateway_model_client
+                } else {
+                    &run.shared.model_client
+                },
                 model_url.as_str(),
                 model_key.expose(),
                 &effective.model,
@@ -2955,13 +2966,20 @@ impl Turn {
                         cooldowns: &Arc<ModelCooldowns>| {
             let primary = role == "primary";
             let grant_name = run.doc.model_grants.get(alias).map(String::as_str);
-            let gateway = current.model_gateway(grant_name);
+            let (role_url, role_key, gateway) = match current.model_grant_named(grant_name) {
+                Some(grant) => (grant.upstream, grant.token, grant.gateway),
+                None => (model_url, model_key, primary_gateway),
+            };
             let inner = ResilientOpenAiProvider::new(ProviderConfig {
                 gateway,
-                client: run.shared.model_client.clone(),
-                upstream_base: model_url.as_str().to_owned(),
+                client: if gateway {
+                    run.shared.gateway_model_client.clone()
+                } else {
+                    run.shared.model_client.clone()
+                },
+                upstream_base: role_url.as_str().to_owned(),
                 primary_model: alias.to_owned(),
-                api_key: model_key.expose().to_owned(),
+                api_key: role_key.expose().to_owned(),
                 org: run.org().to_owned(),
                 temperature: effective.temperature,
                 // A gateway grant has no host-side fallback chain, even when an
@@ -4848,6 +4866,7 @@ mod tests {
                 max_concurrency: 4,
             },
             model_client: crate::model::build_model_client().unwrap(),
+            gateway_model_client: crate::model::build_gateway_model_client().unwrap(),
             git_client: molecule_cli::git::client().unwrap(),
             files_client: daimyo_sidecar::proxy::Clients::new(
                 daimyo_sidecar::proxy::tls_config(None).unwrap(),

@@ -200,6 +200,7 @@ fn model_grants(upstream: &str) -> GrantsFile {
             token: SecretString::new(GRANT_TOKEN),
             fallbacks: Default::default(),
             gateway: false,
+            models: Vec::new(),
         }],
     )
 }
@@ -1053,6 +1054,7 @@ async fn model_proxy_fails_over_on_429_and_never_fails_over_on_budget_exhausted(
             token: SecretString::new(GRANT_TOKEN),
             fallbacks,
             gateway: false,
+            models: Vec::new(),
         }],
     );
     let (shutdown, handle, _server) = start(grants).await;

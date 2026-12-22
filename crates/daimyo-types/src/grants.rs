@@ -297,6 +297,10 @@ pub enum IssuedGrant {
         /// logical model call and surface its typed error unchanged.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         gateway: bool,
+        /// Effective model allowlist enforced by the sidecar for gateway grants.
+        /// Empty on LiteLLM grants so existing serialized files stay unchanged.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
     },
     /// A task token for the Daimyo API, proxied on port 15003.
     DaimyoApi {

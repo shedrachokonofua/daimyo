@@ -596,27 +596,82 @@ pub async fn forward(
     }
     if route.bind.port() == ports::MODEL && route.gateway && method == http::Method::POST {
         // The model gateway owns retry, fallback, cooldown and replay for this
-        // grant. Forward one request and never treat an error status as a
-        // trigger to issue another request.
-        let response = forward_plain(
-            route,
-            target,
-            &clients.streaming,
-            upstream_uri,
-            request,
-            method,
-            started,
-        )
-        .await;
-        let is_sse = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"));
-        return if response.status().is_success() && is_sse {
-            response.map(ProxyBody::gateway)
-        } else {
-            response
+        // grant. Enforce the effective model allowlist, forward one request,
+        // and never treat an error status as a trigger to issue another request.
+        let (mut parts, body) = request.into_parts();
+        parts.headers.remove(header::AUTHORIZATION);
+        parts.headers.remove(X_API_KEY);
+        parts.headers.remove(header::HOST);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.remove(header::TRANSFER_ENCODING);
+        route.credential.apply(&mut parts.headers);
+        let collected = match Limited::new(body, MAX_MODEL_FALLBACK_BODY_BYTES)
+            .collect()
+            .await
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(error) => {
+                if error.is::<http_body_util::LengthLimitError>() {
+                    record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
+                    return problem(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+                }
+                record(&method, target, StatusCode::BAD_REQUEST, 0, started);
+                return problem(StatusCode::BAD_REQUEST, "incomplete request body");
+            }
+        };
+        let requested_model = serde_json::from_slice::<serde_json::Value>(&collected)
+            .ok()
+            .and_then(|v| {
+                v.get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        let allowed = requested_model
+            .as_deref()
+            .is_some_and(|model| route.models.iter().any(|allowed| allowed == model));
+        if !allowed {
+            record(&method, target, StatusCode::FORBIDDEN, 0, started);
+            return problem(
+                StatusCode::FORBIDDEN,
+                "requested model is not permitted by this grant",
+            );
+        }
+        let mut req_builder = Request::builder().method(parts.method).uri(upstream_uri);
+        if let Some(headers) = req_builder.headers_mut() {
+            *headers = parts.headers;
+            if let Ok(len) = http::HeaderValue::from_str(&collected.len().to_string()) {
+                headers.insert(header::CONTENT_LENGTH, len);
+            }
+        }
+        let upstream = match req_builder.body(Full::new(collected)) {
+            Ok(req) => req,
+            Err(error) => {
+                tracing::debug!(error = %error, "failed building upstream gateway model request");
+                record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+                return problem(StatusCode::BAD_GATEWAY, "bad gateway");
+            }
+        };
+        return match clients.buffered.request(upstream).await {
+            Ok(response) => {
+                let status = response.status();
+                let bytes = response.body().size_hint().lower();
+                record(&method, target, status, bytes, started);
+                let is_sse = response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.starts_with("text/event-stream"));
+                if status.is_success() && is_sse {
+                    response.map(ProxyBody::gateway)
+                } else {
+                    response.map(ProxyBody::upstream)
+                }
+            }
+            Err(error) => {
+                record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
+                tracing::debug!(error = %error, "upstream gateway model request failed");
+                problem(StatusCode::BAD_GATEWAY, "bad gateway")
+            }
         };
     }
     if route.bind.port() == ports::MODEL

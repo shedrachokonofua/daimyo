@@ -417,17 +417,29 @@ impl Broker {
                 context.revision.as_str(),
             )
             .await?;
-            let session_expires_at = match owning_session {
-                Some(session_id) => daimyo_store::sessions::get(&mut conn, session_id)
-                    .await?
-                    .map(|row| row.expires_at),
-                None => None,
+            let (session_expires_at, session_accounting) = match owning_session {
+                Some(session_id) => {
+                    let expires = daimyo_store::sessions::get(&mut conn, session_id)
+                        .await?
+                        .map(|row| row.expires_at);
+                    let acct =
+                        daimyo_store::budgets::get_session_accounting(&mut conn, session_id)
+                            .await?;
+                    (expires, acct)
+                }
+                None => (None, None),
             };
             drop(conn);
+            let (session_budget_id, session_background_budget_id) = match session_accounting {
+                Some((budget_id, _, background_budget_id)) => (budget_id, background_budget_id),
+                None => (None, None),
+            };
             MintMetadata {
                 org_row,
                 rev_row,
                 session_expires_at,
+                session_budget_id,
+                session_background_budget_id,
             }
         };
         check_grants_with_org(meta.org_row.as_ref(), &context.org, grants)?;
@@ -564,6 +576,8 @@ impl Broker {
             org_row,
             rev_row,
             session_expires_at: None,
+            session_budget_id: None,
+            session_background_budget_id: None,
         };
         self.tool_policies_from_meta(&meta, context, issued)
     }
@@ -640,21 +654,7 @@ impl Broker {
                         };
                         let team_id =
                             org_litellm_team_from_row(meta.org_row.as_ref(), &context.org)?;
-                        let models = match &context.narrowed_models {
-                            Some(allowed) => {
-                                let narrowed: Vec<String> = allowed
-                                    .iter()
-                                    .filter(|alias| model.models.iter().any(|g| g == *alias))
-                                    .cloned()
-                                    .collect();
-                                if narrowed.is_empty() {
-                                    model.models.clone()
-                                } else {
-                                    narrowed
-                                }
-                            }
-                            None => model.models.clone(),
-                        };
+                        let models = effective_models(model, context);
                         let allowed_set: std::collections::HashSet<&str> =
                             models.iter().map(String::as_str).collect();
                         let fallbacks: std::collections::BTreeMap<String, Vec<String>> = context
@@ -698,6 +698,7 @@ impl Broker {
                             token,
                             fallbacks,
                             gateway: false,
+                            models: Vec::new(),
                         })
                     }
                     (None, Some(git_grant), None, None, None, None, None) => {
@@ -1206,12 +1207,23 @@ impl Broker {
             (None, Workload::Session(session_id)) => Some(session_id),
             (None, Workload::Task(_)) => None,
         };
+        let has_session_budget =
+            meta.session_budget_id.is_some() || meta.session_background_budget_id.is_some();
         let has_bg_budget =
             owning_session.is_some() && background_jobs_enabled_from_row(meta.rev_row.as_ref());
-        if context.shared_user.is_some() || context.model_budget_cap_usd.is_some() || has_bg_budget
+        if context.shared_user.is_some()
+            || context.model_budget_cap_usd.is_some()
+            || has_bg_budget
+            || has_session_budget
         {
             return Err(BrokerError::Grant(format!(
                 "grant {grant_name}: gateway model grants are not supported with shared Daimyo budgets"
+            )));
+        }
+        let models = effective_models(model, context);
+        if models.is_empty() {
+            return Err(BrokerError::Grant(format!(
+                "grant {grant_name}: gateway model grant requires at least one allowed model"
             )));
         }
         let owner_deadline = match owning_session {
@@ -1269,6 +1281,7 @@ impl Broker {
             token: SecretString::new(token),
             fallbacks: BTreeMap::new(),
             gateway: true,
+            models,
         })
     }
 
@@ -1360,11 +1373,33 @@ pub fn model_allowance_id(
     }
 }
 
-/// Org, revision, and optional owning session expiry pre-fetched once per mint.
+/// Org, revision, and optional owning session metadata pre-fetched once per mint.
 struct MintMetadata {
     org_row: Option<daimyo_store::orgs::OrgRow>,
     rev_row: Option<daimyo_store::revisions::RevisionRow>,
     session_expires_at: Option<DateTime<Utc>>,
+    session_budget_id: Option<String>,
+    session_background_budget_id: Option<String>,
+}
+
+/// Computes the effective model allowlist for a grant, intersected with
+/// `context.narrowed_models` when the harness narrows it.
+fn effective_models(model: &daimyo_types::crd::ModelGrant, context: &MintContext) -> Vec<String> {
+    match &context.narrowed_models {
+        Some(allowed) => {
+            let narrowed: Vec<String> = allowed
+                .iter()
+                .filter(|alias| model.models.iter().any(|g| g == *alias))
+                .cloned()
+                .collect();
+            if narrowed.is_empty() {
+                model.models.clone()
+            } else {
+                narrowed
+            }
+        }
+        None => model.models.clone(),
+    }
 }
 
 /// The pinned session budget a model key must join, when background jobs are enabled.

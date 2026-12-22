@@ -168,10 +168,13 @@ server-configured model gateway instead of LiteLLM. Configure the server with
 
 ```toml
 [modelGateway]
-upstream = "https://gateway.example"
+upstream = "https://gateway.example/v1"
 audience = "gateway-audience"
 fundingDomain = "daimyo"
 ```
+
+Include the base path required by the gateway (for example `/v1`). Molecule
+appends `/chat/completions` directly to `upstream`.
 
 When `model.gateway` is `true`:
 

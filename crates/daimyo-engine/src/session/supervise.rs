@@ -748,6 +748,12 @@ struct Guard {
     /// Earliest retry after a failed snapshot prevented releasing an idle
     /// waiting Molecule runner slot.
     slot_release_retry_after: Option<Instant>,
+    /// Task ID of the turn currently executing on the pod, so mid-turn grant
+    /// renewals preserve the turn's effective grant restrictions (INV-CAPS-4).
+    active_turn: Option<TaskId>,
+    /// True while the live pod holds a turn-scoped grant set narrower than the
+    /// session's grant set.
+    turn_scoped_grants: bool,
     archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
@@ -756,7 +762,13 @@ impl Guard {
     async fn load(
         deps: &Arc<EngineDeps>,
         session: &SessionId,
-        archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
+        /// Task ID of the turn currently executing on the pod, so mid-turn grant
+    /// renewals preserve the turn's effective grant restrictions (INV-CAPS-4).
+    active_turn: Option<TaskId>,
+    /// True while the live pod holds a turn-scoped grant set narrower than the
+    /// session's grant set.
+    turn_scoped_grants: bool,
+    archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
     ) -> Result<Self, String> {
         let mut tx = deps
             .store
@@ -834,6 +846,8 @@ impl Guard {
             capacity_wait: None,
             draining_handoffs: 0,
             slot_release_retry_after: None,
+            active_turn: None,
+            turn_scoped_grants: false,
             archive_tx,
         })
     }
@@ -2479,37 +2493,50 @@ impl Guard {
         }
         let mut resumed = std::mem::take(&mut self.resumed);
         let mut reattach = delivery == Delivery::Adopt;
-        // An outcome retry (§6.4) keeps the turn running on the same pod:
-        // the feedback is now the turn's input, and the next message
-        // carries it.
-        loop {
+        // Track the active turn while it runs so mid-turn grant renewals never
+        // restore gateway authority removed by the turn's scope (INV-CAPS-4).
+        self.active_turn = Some(task.clone());
+        let loop_res = loop {
             let turn_resumed = std::mem::take(&mut resumed);
             let adopted = std::mem::take(&mut reattach);
             let stream = match turn.a2a_task_id.clone() {
                 Some(a2a_task_id) if adopted => {
-                    self.reattach(&client, &mut turn, &a2a_task_id).await?
+                    match self.reattach(&client, &mut turn, &a2a_task_id).await {
+                        Ok(s) => s,
+                        Err(e) => break Err(e),
+                    }
                 }
-                _ => self.send(&client, &turn, turn_resumed).await?,
+                _ => match self.send(&client, &turn, turn_resumed).await {
+                    Ok(s) => s,
+                    Err(e) => break Err(e),
+                },
             };
-            let flow = self
+            let flow = match self
                 .consume(&client, stream, &task, &mut turn, &events, shutdown)
-                .await?;
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => break Err(e),
+            };
             if flow == TurnFlow::Ended {
-                break;
+                break Ok(());
             }
             self.maintain_grants().await;
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|e| e.to_string())?;
-            turn = tasks::get(&mut tx, &task)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("turn {task} disappeared"))?;
-            tx.commit().await.map_err(|e| e.to_string())?;
-        }
+            let mut tx = match self.deps.store.engine_tx().await {
+                Ok(tx) => tx,
+                Err(e) => break Err(e.to_string()),
+            };
+            turn = match tasks::get(&mut tx, &task).await {
+                Ok(Some(t)) => t,
+                Ok(None) => break Err(format!("turn {task} disappeared")),
+                Err(e) => break Err(e.to_string()),
+            };
+            if let Err(e) = tx.commit().await {
+                break Err(e.to_string());
+            }
+        };
+        self.active_turn = None;
+        loop_res?;
         // The turn's last memory writes reach the store before the next turn
         // starts (§11c.3). Best effort and metered.
         self.sync_memory().await;
@@ -2661,9 +2688,15 @@ impl Guard {
     /// LiteLLM virtual key attached to the budget's shared user, records it in
     /// `task_budget_keys`, and pushes the grants file to the live sidecar via
     /// `replace_grants` before delivering the turn input (§8.5).
-    async fn install_turn_budget_grants(&self, turn: &tasks::TaskRow) -> Result<(), String> {
+    ///
+    /// For an unbudgeted turn whose effective grant set differs from the
+    /// session ceiling when gateway model grants are present (or when
+    /// restoring after a prior turn-scoped install), replaces the sidecar's
+    /// grants with the turn's effective set before delivery (INV-CAPS-4).
+    async fn install_turn_budget_grants(&mut self, turn: &tasks::TaskRow) -> Result<(), String> {
         let task_id = turn.task_id().map_err(|e| e.to_string())?;
-        let (acct, turn_gs) = {
+        let session = self.session()?;
+        let (acct, turn_gs, session_gs) = {
             let mut conn = self
                 .deps
                 .store
@@ -2676,10 +2709,10 @@ impl Guard {
             let gs = daimyo_store::grant_state::get_task(&mut conn, &task_id)
                 .await
                 .map_err(|e| e.to_string())?;
-            (acct, gs)
-        };
-        let Some(budget_id) = acct.and_then(|a| a.budget_id) else {
-            return Ok(());
+            let sgs = daimyo_store::grant_state::get_session(&mut conn, &session)
+                .await
+                .map_err(|e| e.to_string())?;
+            (acct, gs, sgs)
         };
         if turn_gs
             .as_ref()
@@ -2687,7 +2720,134 @@ impl Guard {
         {
             return Err("turn grants have been revoked; refusing delivery".to_owned());
         }
+        let session_grants = session_gs
+            .as_ref()
+            .and_then(|s| s.effective_grants.as_deref())
+            .unwrap_or(self.compiled.grants.as_slice());
         let effective_grants = turn_gs.and_then(|s| s.effective_grants);
+        let Some(budget_id) = acct.and_then(|a| a.budget_id) else {
+            let turn_grants = effective_grants.as_deref().unwrap_or(session_grants);
+            let narrowed = daimyo_types::grant_scope::effective_grant_digest(turn_grants)
+                != daimyo_types::grant_scope::effective_grant_digest(session_grants);
+            let needs_install = self.turn_scoped_grants
+                || (narrowed
+                    && (has_gateway_model(session_grants) || has_gateway_model(turn_grants)));
+            if !needs_install {
+                return Ok(());
+            }
+            let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+                return Ok(());
+            };
+            let expires = grant_expiry(self.row.expires_at, Utc::now());
+            let ctx = self.grant_context(expires)?;
+            let operation = self.operation()?;
+            let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
+            let mut set = self
+                .deps
+                .broker
+                .mint_set(
+                    &self.deps.store,
+                    &ctx,
+                    Some(self.row.owner.as_str()),
+                    turn_grants,
+                    &operation,
+                    Some(act),
+                )
+                .await
+                .map_err(|e| format!("minting turn-scoped grants failed: {e}"))?;
+            let live = self
+                .deps
+                .backend
+                .read_grants(&handle)
+                .await
+                .map_err(|e| format!("reading live grants before turn install failed: {e}"))?;
+            if live.revoked {
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ = self
+                        .deps
+                        .broker
+                        .revoke_set(&mut conn, &ctx.workload, &set.id)
+                        .await;
+                }
+                return Err("session grants are revoked; refusing turn delivery".to_owned());
+            }
+            set.file.journal = live.journal;
+            set.file.memory = live.memory;
+            let session_workload = Workload::Session(session.clone());
+            let revoked_before = {
+                let mut conn = self
+                    .deps
+                    .store
+                    .engine_conn()
+                    .await
+                    .map_err(|e| format!("DB unavailable for session grant check: {e}"))?;
+                daimyo_store::grant_state::get_session(&mut conn, &session)
+                    .await
+                    .map_err(|e| format!("session grant_state read failed: {e}"))?
+                    .is_none_or(|s| s.grant_revoked_epoch.is_some())
+            };
+            if revoked_before {
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ = self
+                        .deps
+                        .broker
+                        .revoke_set(&mut conn, &session_workload, &set.id)
+                        .await;
+                }
+                return Err(
+                    "session grants were revoked before installing turn-scoped grants".to_owned(),
+                );
+            }
+            self.deps
+                .backend
+                .replace_grants(&handle, &set.file)
+                .await
+                .map_err(|e| format!("installing turn-scoped grants failed: {e}"))?;
+            let revoked_after = {
+                let mut tx = self
+                    .deps
+                    .store
+                    .engine_tx()
+                    .await
+                    .map_err(|e| format!("DB unavailable after turn grant install: {e}"))?;
+                let revoked = daimyo_store::grant_state::get_session_for_update(&mut tx, &session)
+                    .await
+                    .map_err(|e| format!("session grant_state post-check failed: {e}"))?
+                    .is_none_or(|s| s.grant_revoked_epoch.is_some());
+                if !revoked {
+                    let _ = daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &session)
+                        .await;
+                }
+                let _ = tx.commit().await;
+                revoked
+            };
+            if revoked_after {
+                let empty = daimyo_types::grants::GrantsFile::revoked(session_workload.clone());
+                let fence_res = self.deps.backend.replace_grants(&handle, &empty).await;
+                if let Ok(mut conn) = self.deps.store.engine_conn().await {
+                    let _ = self
+                        .deps
+                        .broker
+                        .revoke_set(&mut conn, &session_workload, &set.id)
+                        .await;
+                    if matches!(
+                        fence_res,
+                        Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
+                    ) {
+                        let _ =
+                            daimyo_store::grant_state::mark_session_drained(&mut conn, &session)
+                                .await;
+                    }
+                }
+                return Err(
+                    "session grants were revoked during turn-scoped grant install".to_owned(),
+                );
+            }
+            self.grants_set = Some(set.id);
+            self.revoke_superseded_at = Some(Instant::now() + self.deps.cfg.grant_handoff);
+            self.turn_scoped_grants = narrowed;
+            return Ok(());
+        };
         let grants = effective_grants
             .as_deref()
             .unwrap_or(self.compiled.grants.as_slice());
@@ -5579,24 +5739,29 @@ impl Guard {
         // chain names them: the file read rule (§11c.2) walks it to the
         // caller the session was opened by.
         let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
-        let grant_state =
-            {
-                let mut conn =
-                    self.deps.store.engine_conn().await.map_err(|e| {
-                        format!("opening connection to read session grant state: {e}")
-                    })?;
-                daimyo_config::egress::check_placement(
-                    &mut conn,
-                    &self.row.org_id,
-                    &self.row.agent,
-                    target_revision.as_str(),
-                    target_compiled,
-                )
-                .await?;
-                daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
+        let (grant_state, turn_grant_state) = {
+            let mut conn = self.deps.store.engine_conn().await.map_err(|e| {
+                format!("opening connection to read session grant state: {e}")
+            })?;
+            daimyo_config::egress::check_placement(
+                &mut conn,
+                &self.row.org_id,
+                &self.row.agent,
+                target_revision.as_str(),
+                target_compiled,
+            )
+            .await?;
+            let session_gs = daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
+                .await
+                .map_err(|e| format!("reading session grant state: {e}"))?;
+            let turn_gs = match self.active_turn.as_ref() {
+                Some(task_id) => daimyo_store::grant_state::get_task(&mut conn, task_id)
                     .await
-                    .map_err(|e| format!("reading session grant state: {e}"))?
+                    .map_err(|e| format!("reading active turn grant state: {e}"))?,
+                None => None,
             };
+            (session_gs, turn_gs)
+        };
         if grant_state
             .as_ref()
             .is_some_and(|state| state.grant_revoked_epoch.is_some())
@@ -5606,15 +5771,34 @@ impl Guard {
                     .to_owned(),
             );
         }
-        let effective_grants = grant_state.and_then(|state| state.effective_grants);
-        if refresh.is_some() && effective_grants.is_some() {
+        if turn_grant_state
+            .as_ref()
+            .is_some_and(|state| state.grant_revoked_epoch.is_some())
+        {
+            return Err(
+                "active turn grants have been revoked; refusing to renew credentials".to_owned(),
+            );
+        }
+        let session_effective = grant_state.and_then(|state| state.effective_grants);
+        if refresh.is_some() && session_effective.is_some() {
             return Err(
                 "session grants are narrowed; refusing to refresh from a newer revision".to_owned(),
             );
         }
-        let grants = effective_grants
+        let session_grants = session_effective
             .as_deref()
             .unwrap_or(target_compiled.grants.as_slice());
+        let turn_effective = turn_grant_state.and_then(|state| state.effective_grants);
+        let grants = match turn_effective.as_deref() {
+            Some(turn_grants)
+                if self.turn_scoped_grants
+                    || has_gateway_model(session_grants)
+                    || has_gateway_model(turn_grants) =>
+            {
+                turn_grants
+            }
+            _ => session_grants,
+        };
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
         let set = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
@@ -6010,6 +6194,9 @@ impl Guard {
         }
         self.grants_set = Some(set.id);
         self.revoke_superseded_at = Some(Instant::now() + self.deps.cfg.grant_handoff);
+        if self.active_turn.is_none() {
+            self.turn_scoped_grants = false;
+        }
         self.row.grants_expires_at = Some(expires);
         if let Some(r) = refresh {
             self.grants_revision = r.revision.clone();
@@ -7016,6 +7203,12 @@ fn grant_candidate_revision(
 }
 
 /// The grant expiry: the session's lifetime, but never more than 8 h out (X5).
+fn has_gateway_model(grants: &[daimyo_types::crd::GrantSpec]) -> bool {
+    grants
+        .iter()
+        .any(|g| g.model.as_ref().is_some_and(|m| m.gateway))
+}
+
 fn grant_expiry(session_expires: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
     session_expires.min(now + chrono_duration(GRANT_WINDOW))
 }
