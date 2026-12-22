@@ -1209,6 +1209,40 @@ async fn swarm_sandboxes_are_declared_on_a_swarm_shared_class_for_named_roles() 
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
+    // Exercise the member route at a checkpoint and again at turn end.
+    // This org has no workspace backend, so neither should contact a pod.
+    use daimyo_store::swarm_sandbox_slots as slots;
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO sandboxes(id,org_id,class,owner_kind,owner,state,image,expires_at,labels,pod)
+        VALUES('sync-test',$1,'swarm-vm','principal','user:test','ready',$2,now()+interval '1 hour','{}','sync-test')")
+        .bind(ORG).bind(image).execute(&mut *tx).await.unwrap();
+    slots::set_pod(&mut tx, &swarm, ORG, "sync-test", 1, 900)
+        .await
+        .unwrap();
+    let slots::Bind::Bound(slot) =
+        slots::bind(&mut tx, &swarm, "sync-test", &builder_sid, "builder-1")
+            .await
+            .unwrap()
+    else {
+        panic!("no member container")
+    };
+    tx.commit().await.unwrap();
+    let sync = format!("/v1/swarms/{swarm}/sandbox/sync");
+    let (status, body) = fx.json_req("POST", &sync, &builder, None, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    assert!(
+        slots::mark_prepared(&mut tx, "sync-test", slot.slot, slot.generation)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    for _ in 0..2 {
+        let (status, body) = fx.json_req("POST", &sync, &builder, None, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"committed": 0}));
+    }
+
     // Dropping the declaration turns the builder's off.
     let (status, _) = fx
         .json_req(

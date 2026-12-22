@@ -16,6 +16,8 @@ use crate::version::VersionId;
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum MountSource {
+    /// Private, versioned session working tree. No external repository grant.
+    Workspace,
     /// A Git repository working tree (`.git` included); Git stays the
     /// publication protocol (D13), the mount is the working copy.
     Repo {
@@ -43,10 +45,11 @@ pub enum MountSource {
 }
 
 impl MountSource {
-    /// The key ceilings match (`repo:<name>`, `fileset:<id>`,
+    /// The key ceilings match (workspace:session, `repo:<name>`, `fileset:<id>`,
     /// `artifact:<id>`, `scratch`, `cache:<name>`).
     pub fn key(&self) -> String {
         match self {
+            MountSource::Workspace => "workspace:session".to_owned(),
             MountSource::Repo { name } => format!("repo:{name}"),
             MountSource::Fileset { id } => format!("fileset:{id}"),
             MountSource::Artifact { id } => format!("artifact:{id}"),
@@ -58,6 +61,7 @@ impl MountSource {
     /// The stored kind name.
     pub fn kind(&self) -> &'static str {
         match self {
+            MountSource::Workspace => "workspace",
             MountSource::Repo { .. } => "repo",
             MountSource::Fileset { .. } => "fileset",
             MountSource::Artifact { .. } => "artifact",
@@ -69,6 +73,7 @@ impl MountSource {
     /// The stored name (`None` for scratch).
     pub fn name(&self) -> Option<&str> {
         match self {
+            MountSource::Workspace => Some("session"),
             MountSource::Repo { name } | MountSource::Cache { name } => Some(name),
             MountSource::Fileset { id } | MountSource::Artifact { id } => Some(id),
             MountSource::Scratch => None,
@@ -79,6 +84,7 @@ impl MountSource {
     pub fn from_parts(kind: &str, name: Option<&str>) -> Option<MountSource> {
         let name = || name.map(str::to_owned);
         Some(match kind {
+            "workspace" if name()? == "session" => MountSource::Workspace,
             "repo" => MountSource::Repo { name: name()? },
             "fileset" => MountSource::Fileset { id: name()? },
             "artifact" => MountSource::Artifact { id: name()? },

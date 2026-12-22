@@ -25,16 +25,17 @@ use daimyo_exec::WORK_DIR;
 use daimyo_exec::proto::{Entry, TargetReply, TargetRequest};
 use daimyo_store::Store;
 use daimyo_store::sandboxes::SandboxRow;
-use daimyo_store::swarm_sandbox_slots::Slot;
+use daimyo_store::swarm_sandbox_slots::{self as slots, Slot};
 use daimyo_store::vfs::{self, Decided, MountRow};
 use daimyo_types::ids::OrgName;
 use daimyo_vfs::backends::journal::JournalBackend;
-use daimyo_vfs::rows::{new_version, table_from_rows};
+use daimyo_vfs::rows::{mount_row, new_version, table_from_rows};
 use daimyo_vfs::tarball::{TarFile, TarWriter, read_tar};
 use daimyo_vfs::{
     Exclusions, FileKind, FileMeta, Filter, MaterializationTarget, TargetTree, VersionId, VfsError,
     WorkspaceBackend,
 };
+use daimyo_vfs::{MountCeiling, MountMode, MountSource, MountSpec};
 
 use super::{ExecEvent, ExecRequest, SandboxService};
 use crate::error::{Result, SandboxError};
@@ -353,7 +354,7 @@ impl SandboxService {
             return Ok(None);
         };
         let mut conn = self.store.engine_conn().await?;
-        let bucket = daimyo_store::orgs::get(&mut conn, org.as_str())
+        let Some(bucket) = daimyo_store::orgs::get(&mut conn, org.as_str())
             .await?
             .and_then(|row| {
                 row.spec
@@ -362,9 +363,10 @@ impl SandboxService {
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned)
             })
-            .ok_or_else(|| SandboxError::Invalid {
-                detail: format!("organization {org} has no storage bucket for its workspaces"),
-            })?;
+            .filter(|b| !b.trim().is_empty())
+        else {
+            return Ok(None);
+        };
         let backend = JournalBackend::for_org_bucket(stores, &bucket).map_err(sandbox_err)?;
         Ok(Some(Arc::new(backend)))
     }
@@ -397,24 +399,27 @@ impl SandboxService {
         pod: &SandboxRow,
         slot: &Slot,
     ) -> Result<usize> {
-        let rows = session_mounts(&self.store, org, session).await?;
-        if !rows.iter().any(materialized) {
+        // A slot prepared by a previous server may already contain edits.
+        // Adopt it on its next call or sync without ever restoring over it.
+        if slot.prepared
+            && (self.workspace_stores.is_none()
+                || session_mounts(&self.store, org, session)
+                    .await?
+                    .iter()
+                    .any(|r| r.path == WORK_MOUNT))
+        {
             return Ok(0);
         }
-        let backend = self
-            .workspace_backend(org)
-            .await?
-            .ok_or_else(|| SandboxError::Invalid {
-                detail: "this server keeps no workspace storage, so the session's mounts cannot \
-                         be materialized in its container"
-                    .to_owned(),
-            })?;
-        materialize(
+        let backend = self.workspace_backend(org).await?;
+        if slot.prepared && backend.is_none() {
+            return Ok(0);
+        }
+        prepare_workspace(
             &self.store,
             org,
             session,
-            &rows,
-            backend.as_ref(),
+            slot,
+            backend.as_deref(),
             &|row, rel| self.target_of(pod, slot, session, row, rel),
         )
         .await
@@ -475,43 +480,137 @@ fn live_here(row: &MountRow, location: &str) -> bool {
 /// The target of one mount at its work-relative directory.
 type TargetOf<'a> = dyn Fn(&MountRow, String) -> MemberTarget + Send + Sync + 'a;
 
-/// Syncs every materialized mount of `rows` into its target, claiming the
-/// live copy of each writable one first.
+/// Serialize the destructive restore with other preparers and the reset
+/// worker across replicas. No SQL transaction spans target or bucket I/O.
+async fn prepare_workspace(
+    store: &Store,
+    org: &OrgName,
+    session: &str,
+    slot: &Slot,
+    backend: Option<&dyn WorkspaceBackend>,
+    target_of: &TargetOf<'_>,
+) -> Result<usize> {
+    let guard = workspace_guard(store, session).await?;
+    let result = tokio::select! {
+        biased;
+        () = guard.lost() => Err(SandboxError::Exec("workspace preparation lock lost".into())),
+        result = materialize(store, org, session, slot, backend, target_of) => result,
+    };
+    guard.release().await?;
+    result
+}
+
+pub(super) async fn workspace_guard(
+    store: &Store,
+    session: &str,
+) -> Result<daimyo_store::AdvisoryLockGuard> {
+    store
+        .try_advisory_lock(daimyo_store::LockKey::member_workspace(session))
+        .await?
+        .ok_or_else(|| {
+            super::swarm_sandbox::retry(
+                daimyo_types::problem::ProblemKind::Conflict,
+                "workspace preparation in progress",
+                1,
+            )
+        })
+}
+
+/// The authorized binding grants exactly this private session source.
+/// Parent filters automatically exclude explicitly mounted subtrees.
+fn workspace_row(org: &OrgName, session: &str, rows: &[MountRow]) -> Result<MountRow> {
+    let mut table = table_from_rows(session, rows).map_err(sandbox_err)?;
+    let mount = table
+        .mount(
+            MountSpec {
+                path: WORK_MOUNT.into(),
+                source: MountSource::Workspace,
+                mode: MountMode::Rw,
+                version: None,
+                exclusions: Exclusions::Workspace,
+            },
+            &[MountCeiling {
+                path: WORK_MOUNT.into(),
+                source: "workspace:session".into(),
+                mode: MountMode::Rw,
+            }],
+        )
+        .map_err(sandbox_err)?;
+    Ok(mount_row(org.as_str(), mount))
+}
+
 async fn materialize(
     store: &Store,
     org: &OrgName,
     session: &str,
-    rows: &[MountRow],
-    backend: &dyn WorkspaceBackend,
+    slot: &Slot,
+    backend: Option<&dyn WorkspaceBackend>,
     target_of: &TargetOf<'_>,
 ) -> Result<usize> {
-    let table = table_from_rows(session, rows).map_err(sandbox_err)?;
-    let mut count = 0;
-    for row in rows.iter().filter(|row| materialized(row)) {
-        let rel = work_relative(&row.path).unwrap_or_default();
-        let filter = table.filter(&row.path).map_err(sandbox_err)?;
-        let target = target_of(row, rel);
+    let mut tx = store.org_tx(org).await?;
+    let prepared = slots::lock_preparation(&mut tx, slot, session)
+        .await?
+        .ok_or_else(|| SandboxError::Exec("workspace binding changed".into()))?;
+    vfs::lock_table(&mut tx, org.as_str(), session).await?;
+    let mut rows = vfs::mounts(&mut tx, org.as_str(), session).await?;
+    let seed = backend.is_some() && !rows.iter().any(|r| r.path == WORK_MOUNT);
+    if prepared && !seed {
+        return Ok(0);
+    }
+    if seed {
+        let root = workspace_row(org, session, &rows)?;
+        let root = vfs::insert_mount(&mut tx, &root)
+            .await?
+            .map_err(|reason| SandboxError::Exec(format!("workspace mount refused: {reason:?}")))?;
+        rows.insert(0, root);
+    }
+    let table = table_from_rows(session, &rows).map_err(sandbox_err)?;
+    let mut plan = Vec::new();
+    for row in rows
+        .iter()
+        .filter(|row| materialized(row) && (!prepared || row.path == WORK_MOUNT))
+    {
+        let backend = backend.ok_or_else(|| SandboxError::Invalid {
+            detail: "session mounts require workspace storage".into(),
+        })?;
+        let target = target_of(row, work_relative(&row.path).unwrap_or_default());
         if row.mode == "rw" {
-            let mut tx = store.org_tx(org).await?;
-            let claimed =
+            let claim =
                 vfs::claim_live(&mut tx, org.as_str(), session, &row.path, target.location())
                     .await?;
-            if !matches!(claimed, Decided::Applied(_)) {
+            if !matches!(claim, Decided::Applied(_)) {
                 return Err(SandboxError::Exec(format!(
-                    "the live copy of mount {} could not be claimed: {claimed:?}",
+                    "cannot claim {}: {claim:?}",
                     row.path
                 )));
             }
-            tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         }
-        let version = row.version.as_deref().and_then(VersionId::parse);
+        if !prepared {
+            plan.push((
+                backend,
+                target,
+                row.version.as_deref().and_then(VersionId::parse),
+                table.filter(&row.path).map_err(sandbox_err)?,
+            ));
+        }
+    }
+    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    for (backend, target, version, filter) in &plan {
         backend
-            .sync(&target, version.as_ref(), &filter)
+            .sync(target, version.as_ref(), filter)
             .await
             .map_err(sandbox_err)?;
-        count += 1;
     }
-    Ok(count)
+    if !prepared {
+        let mut tx = store.org_tx(org).await?;
+        if !slots::mark_prepared(&mut tx, &slot.sandbox_id, slot.slot, slot.generation).await? {
+            return Err(SandboxError::Exec(
+                "workspace binding changed during restore".into(),
+            ));
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+    }
+    Ok(plan.len())
 }
 
 /// Snapshots and commits, fenced by its epoch, every writable mount of
@@ -541,12 +640,18 @@ async fn commit_live(
             .snapshot(base.as_ref(), &target, &filter)
             .await
             .map_err(sandbox_err)?;
+        let record = if !snapshot.diff.is_empty() && Some(&snapshot.version) != base.as_ref() {
+            Some(
+                backend
+                    .record(&snapshot.version)
+                    .await
+                    .map_err(sandbox_err)?,
+            )
+        } else {
+            None
+        };
         let mut tx = store.org_tx(org).await?;
-        if Some(&snapshot.version) != base.as_ref() {
-            let record = backend
-                .record(&snapshot.version)
-                .await
-                .map_err(sandbox_err)?;
+        if let Some(record) = record {
             vfs::record_version(
                 &mut tx,
                 &new_version(
@@ -798,6 +903,247 @@ mod tests {
         .unwrap()
     }
 
+    async fn member_store() -> (Store, OrgName) {
+        let store = store().await;
+        let org = OrgName::new("acme").unwrap();
+        let mut tx = store.engine_tx().await.unwrap();
+        daimyo_store::orgs::upsert(&mut tx, "acme", &serde_json::json!({}), 1)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, \
+             state, idle_ttl_s, max_lifetime_s, expires_at) VALUES ('s1', 'acme', 'p', 'a', \
+             'r1', 'turn', 'user:test', 'hot', 60, 600, now() + interval '1 hour')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+
+        let mut conn = store.engine_conn().await.unwrap();
+        sqlx::query(
+            "INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at)
+            VALUES('sw','acme','p','user:test','open',3600,now()+interval '1 hour')",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        (store, org)
+    }
+
+    async fn bind(store: &Store, id: &str) -> Slot {
+        let mut tx = store.engine_tx().await.unwrap();
+        sqlx::query("INSERT INTO sandboxes(id,org_id,class,owner_kind,owner,state,image,expires_at,labels,pod)
+            VALUES($1,'acme','vm','principal','user:test','ready','image',now()+interval '1 hour','{}',$1)")
+            .bind(id).execute(&mut *tx).await.unwrap();
+        slots::set_pod(&mut tx, "sw", "acme", id, 1, 900)
+            .await
+            .unwrap();
+        let slots::Bind::Bound(slot) = slots::bind(&mut tx, "sw", id, "s1", "builder")
+            .await
+            .unwrap()
+        else {
+            panic!("no slot")
+        };
+        tx.commit().await.unwrap();
+        slot
+    }
+
+    #[tokio::test]
+    async fn member_workspace_survives_eviction_and_fences_the_lost_container() {
+        let (store, org) = member_store().await;
+        let backend = JournalBackend::new(Arc::new(object_store::memory::InMemory::new()), "ws/");
+        let a = bind(&store, "pod-a").await;
+        let disk = Arc::new(Memory::default());
+        let at_a = |row: &MountRow, rel: String| {
+            MemberTarget::new(disk.clone(), rel, location("pod-a", 0, "s1", &row.path))
+        };
+        // A stale first caller must serialize with a competing preparer.
+        let guard = workspace_guard(&store, "s1").await.unwrap();
+        assert!(
+            prepare_workspace(&store, &org, "s1", &a, Some(&backend), &at_a)
+                .await
+                .is_err()
+        );
+        guard.release().await.unwrap();
+        assert_eq!(
+            prepare_workspace(&store, &org, "s1", &a, Some(&backend), &at_a)
+                .await
+                .unwrap(),
+            1
+        );
+        let first = session_mounts(&store, &org, "s1").await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].source_kind, "workspace");
+        assert_eq!(first[0].path, "/work");
+        assert_eq!(first[0].mode, "rw");
+        let files = [
+            ".git/HEAD",
+            ".git/index",
+            "src/dirty.rs",
+            "untracked",
+            "target/debug/app",
+            "ui/node_modules/lib/index.js",
+            ".daimyo/harness/tmp/file",
+        ];
+        for path in files {
+            disk.files.lock().unwrap().insert(
+                path.into(),
+                Entry {
+                    path: path.into(),
+                    content: path.as_bytes().to_vec(),
+                    executable: false,
+                    link: None,
+                },
+            );
+        }
+        // Replaying the stale unprepared binding must not wipe edits or claim again.
+        assert_eq!(
+            materialize(&store, &org, "s1", &a, Some(&backend), &at_a)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(session_mounts(&store, &org, "s1").await.unwrap(), first);
+        assert_eq!(
+            commit_live(&store, &org, "s1", &first, &backend, &at_a, false)
+                .await
+                .unwrap(),
+            1
+        );
+        let saved = session_mounts(&store, &org, "s1").await.unwrap();
+        assert!(saved[0].version.is_some());
+        assert_eq!(
+            commit_live(&store, &org, "s1", &saved, &backend, &at_a, false)
+                .await
+                .unwrap(),
+            0
+        );
+        disk.files
+            .lock()
+            .unwrap()
+            .get_mut("untracked")
+            .unwrap()
+            .content = b"late".to_vec();
+        // Replace without a release or a last sync.
+        let b = bind(&store, "pod-b").await;
+        assert!(
+            session_mounts(&store, &org, "s1").await.unwrap()[0]
+                .live_epoch
+                .is_none()
+        );
+        let replacement = Arc::new(Memory::default());
+        let at_b = |row: &MountRow, rel: String| {
+            MemberTarget::new(
+                replacement.clone(),
+                rel,
+                location("pod-b", 0, "s1", &row.path),
+            )
+        };
+        prepare_workspace(&store, &org, "s1", &b, Some(&backend), &at_b)
+            .await
+            .unwrap();
+        let restored = session_mounts(&store, &org, "s1").await.unwrap();
+        assert!(restored[0].live_epoch > saved[0].live_epoch);
+        assert_eq!(restored[0].version, saved[0].version);
+        {
+            let got = replacement.files.lock().unwrap();
+            assert_eq!(got.len(), 4);
+            for path in &files[..4] {
+                assert_eq!(got[*path].content, path.as_bytes());
+            }
+        }
+        assert!(
+            commit_live(&store, &org, "s1", &saved, &backend, &at_a, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            materialize(&store, &org, "s1", &a, Some(&backend), &at_a)
+                .await
+                .is_err()
+        );
+        assert_eq!(session_mounts(&store, &org, "s1").await.unwrap(), restored);
+        commit_live(&store, &org, "s1", &restored, &backend, &at_b, true)
+            .await
+            .unwrap();
+        assert!(
+            session_mounts(&store, &org, "s1").await.unwrap()[0]
+                .live_epoch
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_bound_member_can_repin_but_only_a_released_workspace_can_rewind() {
+        use daimyo_store::execution::{boundary, upgrade_boundary};
+        let (store, org) = member_store().await;
+        let backend = JournalBackend::new(Arc::new(object_store::memory::InMemory::new()), "ws/");
+        let slot = bind(&store, "pod").await;
+        let disk = Arc::new(Memory::default());
+        let target = |row: &MountRow, rel: String| {
+            MemberTarget::new(disk.clone(), rel, location("pod", 0, "s1", &row.path))
+        };
+        prepare_workspace(&store, &org, "s1", &slot, Some(&backend), &target)
+            .await
+            .unwrap();
+        let mut tx = store.engine_tx().await.unwrap();
+        sqlx::query(
+            "INSERT INTO machine_instances (id, org_id, project, host_kind, host_id, def,
+            def_hash, snapshot, state, ceiling, principal)
+            VALUES ('m','acme','p','session','s1','{}','hash','{}','idle','{}','{}')",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        assert!(boundary(&mut tx, "m").await.unwrap().is_none());
+        let cut = upgrade_boundary(&mut tx, "m").await.unwrap().unwrap();
+        assert_eq!(cut["resources"]["previewOnly"], true);
+        sqlx::query("DELETE FROM swarm_sandbox_slots WHERE session_id='s1'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        assert!(boundary(&mut tx, "m").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn storage_can_be_enabled_after_bind_without_erasing_local_files() {
+        let (store, org) = member_store().await;
+        let slot = bind(&store, "pod").await;
+        let disk = Arc::new(Memory::default());
+        let target = |row: &MountRow, rel: String| {
+            MemberTarget::new(disk.clone(), rel, location("pod", 0, "s1", &row.path))
+        };
+        assert_eq!(
+            materialize(&store, &org, "s1", &slot, None, &target)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(session_mounts(&store, &org, "s1").await.unwrap().is_empty());
+        disk.files.lock().unwrap().insert(
+            "existing".into(),
+            Entry {
+                path: "existing".into(),
+                content: b"mine".to_vec(),
+                executable: false,
+                link: None,
+            },
+        );
+        let backend = JournalBackend::new(Arc::new(object_store::memory::InMemory::new()), "ws/");
+        materialize(&store, &org, "s1", &slot, Some(&backend), &target)
+            .await
+            .unwrap();
+        assert_eq!(disk.files.lock().unwrap()["existing"].content, b"mine");
+        let rows = session_mounts(&store, &org, "s1").await.unwrap();
+        assert_eq!(
+            commit_live(&store, &org, "s1", &rows, &backend, &target, false)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
     fn row(path: &str, kind: &str, mode: &str, version: Option<&VersionId>) -> MountRow {
         MountRow {
             org_id: "acme".into(),
@@ -819,22 +1165,7 @@ mod tests {
     /// writable mount's version; a superseded live copy is refused.
     #[tokio::test]
     async fn a_members_mounts_materialize_at_bind_and_commit_fenced_at_sync_points() {
-        let store = store().await;
-        let org = OrgName::new("acme").unwrap();
-        let mut tx = store.engine_tx().await.unwrap();
-        daimyo_store::orgs::upsert(&mut tx, "acme", &serde_json::json!({}), 1)
-            .await
-            .unwrap();
-        sqlx::query(
-            "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, \
-             state, idle_ttl_s, max_lifetime_s, expires_at) VALUES ('s1', 'acme', 'p', 'a', \
-             'r1', 'turn', 'user:test', 'hot', 60, 600, now() + interval '1 hour')",
-        )
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        tx.commit().await.unwrap();
-
+        let (store, org) = member_store().await;
         let backend = JournalBackend::new(Arc::new(object_store::memory::InMemory::new()), "ws/");
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("README.md"), "v1\n").unwrap();
@@ -862,7 +1193,7 @@ mod tests {
         tx.commit().await.unwrap();
 
         let disks: BTreeMap<String, Arc<Memory>> =
-            ["/work/app", "/work/docs", "/work/tmp", "/data"]
+            ["/work", "/work/app", "/work/docs", "/work/tmp", "/data"]
                 .iter()
                 .map(|p| ((*p).to_owned(), Arc::new(Memory::default())))
                 .collect();
@@ -872,16 +1203,16 @@ mod tests {
                 MemberTarget::new(
                     disks[&row.path].clone(),
                     rel,
-                    location("hp", n as i32, "s1", &row.path),
+                    location(if n == 0 { "hp" } else { "hp2" }, 0, "s1", &row.path),
                 )
             }
         };
 
-        let rows = session_mounts(&store, &org, "s1").await.unwrap();
-        let n = materialize(&store, &org, "s1", &rows, &backend, &at(0))
+        let slot = bind(&store, "hp").await;
+        let n = prepare_workspace(&store, &org, "s1", &slot, Some(&backend), &at(0))
             .await
             .unwrap();
-        assert_eq!(n, 2);
+        assert_eq!(n, 3);
         for path in ["/work/app", "/work/docs"] {
             let files = disks[path].files.lock().unwrap();
             assert_eq!(files["README.md"].content, b"v1\n", "{path}");
@@ -935,7 +1266,8 @@ mod tests {
 
         // A later binding (another container) claims the live copy: the
         // old one is fenced off, whether it acts on stale rows or fresh.
-        materialize(&store, &org, "s1", &after, &backend, &at(1))
+        let replacement = bind(&store, "hp2").await;
+        prepare_workspace(&store, &org, "s1", &replacement, Some(&backend), &at(1))
             .await
             .unwrap();
         disks["/work/app"].files.lock().unwrap().insert(

@@ -71,9 +71,21 @@ pub enum LockKey {
     /// The session log publisher, which copies turn events into session logs
     /// as they happen (§12.2).
     SessionLog,
+    /// Serialize preparation and teardown for a member session across replicas.
+    MemberWorkspace(i64),
 }
 
 impl LockKey {
+    /// A distinct key space from the positive singleton IDs. Collisions
+    /// only serialize unrelated work. The slot and epoch fence writes.
+    pub fn member_workspace(session: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::digest(session.as_bytes());
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        Self::MemberWorkspace(i64::from_be_bytes(bytes))
+    }
+
     /// The stable 64-bit key used with `pg_advisory_lock`.
     pub fn as_i64(self) -> i64 {
         match self {
@@ -91,6 +103,7 @@ impl LockKey {
             LockKey::McpWebhooks => 12,
             LockKey::AuditLinker => 13,
             LockKey::SessionLog => 14,
+            LockKey::MemberWorkspace(key) => key | i64::MIN,
         }
     }
 }

@@ -384,6 +384,18 @@ pub async fn bind(
     }
 }
 
+/// Recheck a binding under the slot lock before claiming its live mounts.
+/// None means the caller observed a superseded generation.
+pub async fn lock_preparation(
+    conn: &mut PgConnection,
+    slot: &Slot,
+    session: &str,
+) -> Result<Option<bool>> {
+    Ok(sqlx::query_scalar("SELECT prepared FROM swarm_sandbox_slots
+        WHERE sandbox_id=$1 AND slot=$2 AND generation=$3 AND session_id=$4 AND state='bound' FOR UPDATE")
+        .bind(&slot.sandbox_id).bind(slot.slot).bind(slot.generation).bind(session).fetch_optional(conn).await?)
+}
+
 /// Records that the holder's mounts are in the container, if the slot is
 /// still bound at `generation`.
 pub async fn mark_prepared(

@@ -24,7 +24,7 @@ pub struct MountRow {
     pub session_id: String,
     /// Absolute mount path.
     pub path: String,
-    /// `repo`, `fileset`, `artifact`, `scratch` or `cache`.
+    /// Workspace, `repo`, `fileset`, `artifact`, `scratch` or `cache`.
     pub source_kind: String,
     /// The repo, file set, artifact or cache name; `None` for scratch.
     pub source_name: Option<String>,

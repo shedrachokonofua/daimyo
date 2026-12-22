@@ -99,7 +99,7 @@ pub fn relative<'a>(root: &str, path: &'a str) -> Option<&'a str> {
 pub struct Ceiling<'a> {
     /// Mount path, or the root a ceiling authorizes mounts beneath.
     pub path: &'a str,
-    /// Source key (`repo:<name>`, `fileset:<id>`, `artifact:<id>`,
+    /// Source key (workspace:session, `repo:<name>`, `fileset:<id>`, `artifact:<id>`,
     /// `scratch`, `cache:<name>`); a ceiling may end in `*` (`repo:*`).
     pub source: &'a str,
     /// The widest access.

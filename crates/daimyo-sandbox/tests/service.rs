@@ -2343,7 +2343,13 @@ async fn swarm_reaper_preserves_live_mounts_then_recycles_after_repeated_exec_fa
     .execute(&mut *conn)
     .await
     .unwrap();
-    slots::bind(&mut conn, "sw", TASK, "s1", "builder")
+    let slots::Bind::Bound(bound) = slots::bind(&mut conn, "sw", TASK, "s1", "builder")
+        .await
+        .unwrap()
+    else {
+        panic!("member slot")
+    };
+    slots::mark_prepared(&mut conn, TASK, bound.slot, bound.generation)
         .await
         .unwrap();
     sqlx::query(

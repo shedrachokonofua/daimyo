@@ -2436,6 +2436,7 @@ pub async fn post_swarm_sandbox_call(
         (status = 200, description = "`{committed}`: how many mounts got a new version.", body = Object),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Not a member session of this swarm.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "Member workspace is being prepared or released.", body = crate::dto::ProblemDoc),
         (status = 503, description = "Storage or the pod is unreachable.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),

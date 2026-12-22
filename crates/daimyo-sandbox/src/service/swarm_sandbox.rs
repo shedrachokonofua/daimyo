@@ -74,7 +74,7 @@ fn refused(kind: ProblemKind, detail: impl Into<String>) -> SandboxError {
     SandboxError::Refused(Box::new(Problem::new(kind).with_detail(detail.into())))
 }
 
-fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) -> SandboxError {
+pub(super) fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) -> SandboxError {
     SandboxError::Refused(Box::new(
         Problem::new(kind)
             .with_detail(detail.into())
@@ -498,18 +498,13 @@ impl SandboxService {
     }
 
     /// Materializes the member's mounts in its container once per bind.
-    /// Calls racing the first one may each sync; syncing is idempotent.
     async fn prepare(&self, member: &Member, pod: &SandboxRow, slot: &Slot) -> Result<()> {
-        if slot.prepared {
-            return Ok(());
+        if slot.sandbox_id != pod.id {
+            return Err(retry(ProblemKind::Conflict, "the swarm pod changed", 1));
         }
         let mounts = self
             .prepare_mounts(&member.org, &member.session, pod, slot)
             .await?;
-        let mut tx = self.store.org_tx(&member.org).await?;
-        swarm_sandbox_slots::mark_prepared(&mut tx, &slot.sandbox_id, slot.slot, slot.generation)
-            .await?;
-        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         if mounts > 0 {
             tracing::info!(
                 org = %member.org, swarm = %member.swarm, session = %member.session,
@@ -543,12 +538,23 @@ impl SandboxService {
             None => None,
         };
         drop(tx);
-        let (Some(slot), Some(pod)) = (held, pod) else {
+        let Some(slot) = held else {
             return Ok(0);
         };
-        if slot.state != SlotState::Bound || pod.state != SandboxState::Ready {
-            return Ok(0);
+        let Some(pod) = pod.filter(|p| p.state == SandboxState::Ready) else {
+            return Err(retry(
+                ProblemKind::Unavailable,
+                "workspace pod unavailable",
+                1,
+            ));
+        };
+        if slot.state != SlotState::Bound {
+            return Err(retry(ProblemKind::Conflict, "workspace releasing", 1));
         }
+        if !slot.prepared {
+            return Err(retry(ProblemKind::Conflict, "workspace not prepared", 1));
+        }
+        self.prepare(&member, &pod, &slot).await?;
         self.sync_mounts(&member.org, &member.session, &pod, &slot, false)
             .await
     }
@@ -891,6 +897,20 @@ impl SandboxService {
 
     /// Fences the slot `releasing`, resets its container, then frees it.
     async fn release(&self, slot: &Slot) -> Result<()> {
+        let Some(session) = slot.session_id.as_deref() else {
+            return Ok(());
+        };
+        let guard = super::swarm_sandbox_vfs::workspace_guard(&self.store, session).await?;
+        let result = tokio::select! {
+            biased;
+            () = guard.lost() => Err(SandboxError::Exec("workspace release lock lost".into())),
+            result = self.release_locked(slot) => result,
+        };
+        guard.release().await?;
+        result
+    }
+
+    async fn release_locked(&self, slot: &Slot) -> Result<()> {
         let org = OrgName::new(&slot.org_id).map_err(|source| {
             daimyo_store::StoreError::invalid_id("org", slot.org_id.clone(), source)
         })?;
@@ -926,14 +946,17 @@ impl SandboxService {
         if let Some(pod) = pod.filter(|pod| pod.state == SandboxState::Ready) {
             // Never reset (or consume the reset budget) while the last
             // writable copy might still be in this container.
-            self.sync_mounts(
-                &org,
-                fenced.session_id.as_deref().unwrap_or(""),
-                &pod,
-                &fenced,
-                true,
-            )
-            .await?;
+            // An interrupted restore is never a valid snapshot.
+            if fenced.prepared {
+                self.sync_mounts(
+                    &org,
+                    fenced.session_id.as_deref().unwrap_or(""),
+                    &pod,
+                    &fenced,
+                    true,
+                )
+                .await?;
+            }
             let mut tx = self.store.org_tx(&org).await?;
             // A slow sync may outlive the original fence. Take a fresh
             // generation before touching the container, even on success.

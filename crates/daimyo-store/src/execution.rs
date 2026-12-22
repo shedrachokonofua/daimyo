@@ -49,7 +49,9 @@ async fn cut(conn: &mut PgConnection, id: &str, upgrade: bool) -> Result<Option<
                     WHERE d.state='active' AND m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id),
                 'docs',(SELECT jsonb_agg(jsonb_build_array(r.store,r.doc,r.seq) ORDER BY r.store,r.doc)
                     FROM data_stores d JOIN doc_crdt r ON r.org_id=d.org_id AND r.store=d.name
-                    WHERE d.state='active' AND m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id)))
+                    WHERE d.state='active' AND m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id))
+                || CASE WHEN $2 AND EXISTS (SELECT FROM vfs_mounts WHERE session_id=s.id AND live_epoch IS NOT NULL)
+                    THEN '{"previewOnly":true}'::jsonb ELSE '{}'::jsonb END)
         FROM machine_instances m LEFT JOIN sessions s ON m.host_kind='session' AND s.id=m.host_id AND s.org_id=m.org_id
         WHERE m.id=$1 AND (m.status='active' OR ($2 AND m.status='faulted')) AND m.turn_task IS NULL
         AND NOT EXISTS (SELECT FROM session_restoring WHERE session_id=s.id)
@@ -61,7 +63,12 @@ async fn cut(conn: &mut PgConnection, id: &str, upgrade: bool) -> Result<Option<
             AND NOT ($2 AND kind='machine' AND machine_key IS NOT NULL))
         AND ($2 OR NOT EXISTS (SELECT FROM leases WHERE holder_instance=m.id))
         AND ($2 OR NOT EXISTS (SELECT FROM machine_timers WHERE instance_id=m.id))
-        AND NOT EXISTS (SELECT FROM vfs_mounts WHERE session_id=s.id AND live_epoch IS NOT NULL)
+        -- A graph-only upgrade keeps the live workspace intact. A rewind
+        -- still requires every writer to have released its mount.
+        AND NOT EXISTS (SELECT FROM vfs_mounts v WHERE v.session_id=s.id AND v.live_epoch IS NOT NULL
+            AND NOT ($2 AND EXISTS (SELECT FROM swarm_sandbox_slots slot
+                WHERE slot.session_id=s.id AND slot.state='bound' AND slot.prepared
+                AND v.live_at='swarm-sandbox:'||slot.sandbox_id||'/'||slot.slot||'/'||s.id||':'||v.path)))
         AND NOT EXISTS (SELECT FROM tasks WHERE session_id=s.id AND ended_at IS NULL)
         "#).bind(id).bind(upgrade).fetch_optional(conn).await?)
 }
