@@ -526,6 +526,10 @@ impl ResilientOpenAiProvider {
             grant.gateway == self.gateway,
             "model gateway mode changed during turn"
         );
+        anyhow::ensure!(
+            grant.allows_model(alias),
+            "requested model {alias} is not permitted by this gateway grant"
+        );
         Ok(grant.token.expose().to_owned())
     }
 
@@ -3152,6 +3156,99 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_model_allowlist_denies_disallowed_and_allows_permitted_alias() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, SeqCst);
+                    ok_sse("ok")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let file = daimyo_types::grants::GrantsFile::new(
+            daimyo_types::workload::Workload::Session(
+                daimyo_types::ids::SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap(),
+            ),
+            vec![daimyo_types::grants::IssuedGrant::Model {
+                name: "gw".into(),
+                token: daimyo_types::grants::SecretString::new("tok-gw"),
+                upstream: base.parse().unwrap(),
+                fallbacks: Default::default(),
+                gateway: true,
+                models: vec!["tier/balanced".into()],
+            }],
+        );
+        let grants = Arc::new(crate::grants::GrantsCell::new(file));
+        let make_provider = |alias: &str, secondary: bool| {
+            ResilientOpenAiProvider::new(ProviderConfig {
+                gateway: true,
+                client: build_model_client().unwrap(),
+                upstream_base: base.clone(),
+                primary_model: alias.to_owned(),
+                api_key: "tok-gw".to_owned(),
+                org: "personal".to_owned(),
+                temperature: None,
+                fallbacks: BTreeMap::new(),
+                cooldowns: Arc::new(ModelCooldowns::new()),
+                model_limits: Arc::new(ModelLimitsCache::new()),
+                primary_context_window: 200_000,
+                default_context_window: 200_000,
+                deadline: Instant::now() + Duration::from_secs(30),
+                metrics: Arc::new(RunnerMetrics::new()),
+                served: ServedModelTracker::new(),
+                call_ids: ModelCallIds::new(),
+                timing: fast_timing(),
+            })
+            .with_grants(grants.clone(), BTreeMap::new(), secondary)
+        };
+
+        let denied = match make_provider("tier/strong", false)
+            .complete(simple_request("hi"))
+            .await
+        {
+            Ok(_) => panic!("disallowed primary model must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            denied
+                .to_string()
+                .contains("not permitted by this gateway grant"),
+            "{denied}"
+        );
+        let denied_secondary = match make_provider("tier/strong", true)
+            .complete(simple_request("hi"))
+            .await
+        {
+            Ok(_) => panic!("disallowed secondary model must fail"),
+            Err(error) => error,
+        };
+        assert!(
+            denied_secondary
+                .to_string()
+                .contains("not permitted by this gateway grant"),
+            "{denied_secondary}"
+        );
+        assert_eq!(requests.load(SeqCst), 0);
+
+        let mut stream = make_provider("tier/balanced", false)
+            .complete(simple_request("hi"))
+            .await
+            .expect("allowed model succeeds");
+        assert_eq!(stream.finish().await.unwrap().message.content, "ok");
+        assert_eq!(requests.load(SeqCst), 1);
+        server.abort();
     }
 
     #[tokio::test]

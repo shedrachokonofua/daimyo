@@ -904,6 +904,11 @@ impl Guard {
                 self.close_expired().await?;
                 return Ok(SuperviseExit::Clean);
             }
+            if self.active_turn.is_none()
+                && let Some(adopted) = self.adopt.first()
+            {
+                self.active_turn = adopted.task_id().ok();
+            }
             self.maintain_grants().await;
             let session = self.session()?;
             self.recover_steers().await?;
@@ -1029,10 +1034,11 @@ impl Guard {
                         crate::session::jobs::reconcile(&self.deps, &session, &url).await?;
                         crate::session::jobs::flush_stops(&self.deps, &session, &url).await?;
                     }
-                    match self
+                    let turn_result = self
                         .drive_turn(&url, turn.clone(), delivery, shutdown)
-                        .await
-                    {
+                        .await;
+                    self.active_turn = None;
+                    match turn_result {
                         Ok(()) => {
                             // The cold-resume span's first turn is over (§15.4): if
                             // no agent event ended it — a canceled turn, a lost pod —
@@ -1624,6 +1630,7 @@ impl Guard {
                     // A pod that outlived the supervisor which drove its turns
                     // still holds them: they finish here instead (§8.5).
                     self.adopt = self.in_flight_turns().await?;
+                    self.active_turn = self.adopt.first().and_then(|turn| turn.task_id().ok());
                     self.restore_live_inputs_state().await?;
                     return Ok(Some(url));
                 }
@@ -2721,34 +2728,17 @@ impl Guard {
         let effective_grants = turn_gs.and_then(|s| s.effective_grants);
         let Some(budget_id) = acct.and_then(|a| a.budget_id) else {
             let turn_grants = effective_grants.as_deref().unwrap_or(session_grants);
-            let narrowed = daimyo_types::grant_scope::effective_grant_digest(turn_grants)
-                != daimyo_types::grant_scope::effective_grant_digest(session_grants);
-            let needs_install = self.turn_scoped_grants
-                || (narrowed
-                    && (has_gateway_model(session_grants) || has_gateway_model(turn_grants)));
-            if !needs_install {
+            let gateway_involved =
+                has_gateway_model(session_grants) || has_gateway_model(turn_grants);
+            if !self.turn_scoped_grants && !gateway_involved {
                 return Ok(());
             }
             let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
                 return Ok(());
             };
-            let expires = grant_expiry(self.row.expires_at, Utc::now());
-            let ctx = self.grant_context(expires)?;
-            let operation = self.operation()?;
-            let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
-            let mut set = self
-                .deps
-                .broker
-                .mint_set(
-                    &self.deps.store,
-                    &ctx,
-                    Some(self.row.owner.as_str()),
-                    turn_grants,
-                    &operation,
-                    Some(act),
-                )
-                .await
-                .map_err(|e| format!("minting turn-scoped grants failed: {e}"))?;
+            let turn_digest = daimyo_types::grant_scope::effective_grant_digest(turn_grants);
+            let narrowed =
+                turn_digest != daimyo_types::grant_scope::effective_grant_digest(session_grants);
             let live = self
                 .deps
                 .backend
@@ -2756,17 +2746,55 @@ impl Guard {
                 .await
                 .map_err(|e| format!("reading live grants before turn install failed: {e}"))?;
             if live.revoked {
-                if let Ok(mut conn) = self.deps.store.engine_conn().await {
-                    let _ = self
-                        .deps
-                        .broker
-                        .revoke_set(&mut conn, &ctx.workload, &set.id)
-                        .await;
-                }
                 return Err("session grants are revoked; refusing turn delivery".to_owned());
             }
+            let live_mismatch = gateway_involved
+                && live.effective_grant_digest.as_deref() != Some(turn_digest.as_str());
+            if !self.turn_scoped_grants && !narrowed && !live_mismatch {
+                return Ok(());
+            }
+            let expires = grant_expiry(self.row.expires_at, Utc::now());
+            let ctx = self.grant_context(expires)?;
+            let operation = self.operation()?;
+            let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
+            let mut set = if turn_grants.iter().any(|grant| grant.kubernetes.is_some()) {
+                let binding = self
+                    .deps
+                    .backend
+                    .grant_binding(&handle)
+                    .await
+                    .map_err(|err| format!("binding the grants Secret: {err}"))?;
+                self.deps
+                    .broker
+                    .mint_set_for_secret(
+                        &self.deps.store,
+                        &ctx,
+                        Some(self.row.owner.as_str()),
+                        turn_grants,
+                        &operation,
+                        Some(act),
+                        &binding,
+                    )
+                    .await
+            } else {
+                self.deps
+                    .broker
+                    .mint_set(
+                        &self.deps.store,
+                        &ctx,
+                        Some(self.row.owner.as_str()),
+                        turn_grants,
+                        &operation,
+                        Some(act),
+                    )
+                    .await
+            }
+            .map_err(|e| format!("minting turn-scoped grants failed: {e}"))?;
             set.file.journal = live.journal;
             set.file.memory = live.memory;
+            if gateway_involved {
+                set.file.effective_grant_digest = Some(turn_digest);
+            }
             let session_workload = Workload::Session(session.clone());
             let revoked_before = {
                 let mut conn = self
@@ -5795,7 +5823,7 @@ impl Guard {
         };
         // The broker records each credential on its own connection as it
         // mints it, so nothing here can roll a live key's row back.
-        let set = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
+        let mut set = if grants.iter().any(|grant| grant.kubernetes.is_some()) {
             // A renewal must only read the live Secret; reserving a replacement
             // would invalidate the current bound token before minting succeeds.
             let binding = if let Some(handle) = self.row.pod_handle.clone().map(Handle) {
@@ -5833,6 +5861,10 @@ impl Guard {
                 .await
         }
         .map_err(|e| e.to_string())?;
+        if has_gateway_model(session_grants) || has_gateway_model(grants) {
+            set.file.effective_grant_digest =
+                Some(daimyo_types::grant_scope::effective_grant_digest(grants));
+        }
         Ok((set, expires))
     }
 
@@ -7196,13 +7228,13 @@ fn grant_candidate_revision(
     Some(stable.to_owned())
 }
 
-/// The grant expiry: the session's lifetime, but never more than 8 h out (X5).
 fn has_gateway_model(grants: &[daimyo_types::crd::GrantSpec]) -> bool {
     grants
         .iter()
         .any(|g| g.model.as_ref().is_some_and(|m| m.gateway))
 }
 
+/// The grant expiry: the session's lifetime, but never more than 8 h out (X5).
 fn grant_expiry(session_expires: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
     session_expires.min(now + chrono_duration(GRANT_WINDOW))
 }

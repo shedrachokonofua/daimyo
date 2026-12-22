@@ -24,7 +24,7 @@ pub struct Current {
     pub policy: Option<Arc<PolicyState>>,
 }
 
-/// Resolved model grant endpoint, credential, and gateway mode.
+/// Resolved model grant endpoint, credential, gateway mode, and allowlist.
 pub struct ModelGrantRef<'a> {
     /// Upstream base URL of the model grant.
     pub upstream: &'a url::Url,
@@ -32,6 +32,18 @@ pub struct ModelGrantRef<'a> {
     pub token: &'a SecretString,
     /// Whether this grant targets a model gateway.
     pub gateway: bool,
+    /// Effective model allowlist enforced for gateway grants.
+    pub models: &'a [String],
+}
+
+impl<'a> ModelGrantRef<'a> {
+    /// Whether this grant permits calling `alias`.
+    ///
+    /// Gateway grants fail closed against `self.models`. Legacy LiteLLM grants
+    /// are enforced upstream by the virtual key.
+    pub fn allows_model(&self, alias: &str) -> bool {
+        !self.gateway || self.models.iter().any(|allowed| allowed == alias)
+    }
 }
 
 impl Current {
@@ -48,11 +60,13 @@ impl Current {
                 upstream,
                 token,
                 gateway,
+                models,
                 ..
             } if grant_name.is_none_or(|n| n == name) => Some(ModelGrantRef {
                 upstream,
                 token,
                 gateway: *gateway,
+                models,
             }),
             _ => None,
         })

@@ -85,6 +85,11 @@ pub struct GrantsFile {
     /// preserves startup listeners unless grants were explicitly revoked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub revoked: bool,
+    /// Digest of the effective `GrantSpec` list installed into the live pod
+    /// for gateway-enabled sessions, so supervisor reloads detect turn-scoped
+    /// grants and restore session grants on the next full-scope turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_grant_digest: Option<String>,
 }
 
 impl GrantsFile {
@@ -106,6 +111,7 @@ impl GrantsFile {
             sandboxes: Vec::new(),
             data_stores: Vec::new(),
             revoked: false,
+            effective_grant_digest: None,
         }
     }
 

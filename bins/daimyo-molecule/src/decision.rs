@@ -72,6 +72,11 @@ impl DecisionProvider for Decisions {
         let primary_grant = current
             .model_grant_named(Some(self.names.get(&self.model).unwrap_or(&self.grant)))
             .ok_or_else(|| anyhow::anyhow!("decision grant unavailable"))?;
+        anyhow::ensure!(
+            primary_grant.allows_model(&self.model),
+            "requested model {} is not permitted by this gateway grant",
+            self.model
+        );
         let base = primary_grant.upstream;
         let gateway = primary_grant.gateway;
         let scope = scope_hash("decision", primary_grant.token.expose());
@@ -94,6 +99,10 @@ impl DecisionProvider for Decisions {
             let resolved = current
                 .model_grant_named(Some(grant_name))
                 .ok_or_else(|| anyhow::anyhow!("decision grant unavailable"))?;
+            anyhow::ensure!(
+                resolved.allows_model(alias),
+                "requested model {alias} is not permitted by this gateway grant"
+            );
             let span = tracing::info_span!("molecule.decision.attempt", molecule.model.role="decision",
                 gen_ai.request.model=%alias, was_fallback=alias != &self.model,
                 molecule.outcome=tracing::field::Empty);
@@ -890,5 +899,61 @@ mod tests {
             assert!(err.to_string().contains(code), "{err}");
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_decision_rejects_model_outside_allowlist_without_upstream_call() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/v1/decisions",
+            axum::routing::post(move || {
+                let seen = seen.clone();
+                async move {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let file = GrantsFile::new(
+            Workload::Session(SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
+            vec![IssuedGrant::Model {
+                name: "router".into(),
+                token: SecretString::new("tok-gw"),
+                upstream: base.parse().unwrap(),
+                fallbacks: Default::default(),
+                gateway: true,
+                models: vec!["tier/balanced".into()],
+            }],
+        );
+        let decisions = Decisions {
+            client: molecule_reqwest::Client::builder()
+                .redirect(molecule_reqwest::redirect::Policy::none())
+                .retry(molecule_reqwest::retry::never())
+                .build()
+                .unwrap(),
+            grants: Arc::new(GrantsCell::new(file)),
+            grant: "router".into(),
+            model: "tier/decision".into(),
+            backups: Vec::new(),
+            names: Default::default(),
+            cooldowns: Arc::new(ModelCooldowns::new()),
+        };
+        let err = match decisions.score("ctx", &[]).await {
+            Ok(_) => panic!("disallowed decision model must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("not permitted by this gateway grant"),
+            "{err}"
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
     }
 }

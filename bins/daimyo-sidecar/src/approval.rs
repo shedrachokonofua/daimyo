@@ -405,6 +405,7 @@ mod tests {
             sandboxes: Vec::new(),
             data_stores: Vec::new(),
             revoked: false,
+            effective_grant_digest: None,
         }
     }
 

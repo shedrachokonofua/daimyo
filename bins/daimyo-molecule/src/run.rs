@@ -2698,6 +2698,12 @@ impl Turn {
         ) else {
             return failed("the run holds no model grant".to_owned());
         };
+        if !primary_grant.allows_model(&effective.model) {
+            return failed(format!(
+                "requested model {} is not permitted by this gateway grant",
+                effective.model
+            ));
+        }
         let (model_url, model_key, primary_gateway) = (
             primary_grant.upstream,
             primary_grant.token,

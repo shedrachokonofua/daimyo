@@ -18166,3 +18166,421 @@ async fn direct_session_does_not_attach_uncompiled_machine_from_mutable_settings
         "session without a machine still queues its first turn normally"
     );
 }
+
+fn pod_has_kubernetes_grant(backend: &FakeBackend, id: &SessionId) -> bool {
+    backend.grants(id.as_str()).is_some_and(|file| {
+        file.grants
+            .iter()
+            .any(|grant| matches!(grant, IssuedGrant::Kubernetes { .. }))
+    })
+}
+
+async fn gateway_deps(harness: &Harness, backend: Arc<FakeBackend>) -> Arc<EngineDeps> {
+    let base_deps = deps_with(harness, backend, false).await;
+    let broker = gateway_broker(harness).await;
+    Arc::new(EngineDeps {
+        store: base_deps.store.share(),
+        live: base_deps.live.clone(),
+        backend: base_deps.backend.clone(),
+        broker,
+        archive: base_deps.archive.clone(),
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: {
+            let mut cfg = base_deps.cfg.clone();
+            cfg.poll_interval = Duration::from_secs(60);
+            cfg.lease_renew = Duration::from_secs(10);
+            cfg.grant_handoff = Duration::from_millis(200);
+            cfg
+        },
+        sandbox: base_deps.sandbox.clone(),
+        workflow: base_deps.workflow.clone(),
+        search: base_deps.search.clone(),
+    })
+}
+
+#[tokio::test]
+async fn gateway_reload_after_restricted_turn_restores_full_scope() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    enable_gateway_on_revision(&harness).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = gateway_deps(&harness, backend.clone()).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert!(pod_model_token(&backend, &created.id).is_some());
+
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 1}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-reload-1-full".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 1 queued");
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-reload-2-restricted".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                grant_scope: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 2 queued");
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        pod_model_token(&backend, &created.id),
+        None,
+        "restricted turn removed the gateway grant"
+    );
+
+    // Replace the supervisor while the live pod stays in place.
+    shutdown.cancel();
+    engine.await.expect("first supervisor stops");
+
+    let (engine, shutdown) = start(deps.clone());
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 3}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-reload-3-full".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("turn 3 queued");
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 3) && turn.state.is_terminal()
+    })
+    .await;
+    assert!(
+        pod_model_token(&backend, &created.id).is_some(),
+        "full-scope turn after supervisor reload must restore the gateway grant"
+    );
+    shutdown.cancel();
+    engine.await.expect("second supervisor stops");
+}
+
+#[tokio::test]
+async fn gateway_adoption_with_renewal_due_keeps_restricted_turn_without_grant() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    enable_gateway_on_revision(&harness).await;
+    let backend = Arc::new(FakeBackend::new());
+    let deps = gateway_deps(&harness, backend.clone()).await;
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 1, "sleepMs": 8000}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-adopt-1-restricted".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                grant_scope: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("restricted turn queued");
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Running
+    })
+    .await;
+    assert_eq!(pod_model_token(&backend, &created.id), None);
+
+    shutdown.cancel();
+    engine.await.expect("first supervisor stops");
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE sessions SET grants_expires_at = now() + interval '30 minutes 2 seconds' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let (engine, shutdown) = start(deps.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let row = harness.row(&created.id).await;
+            if row
+                .grants_expires_at
+                .is_some_and(|at| at > chrono::Utc::now() + chrono::Duration::hours(7))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("renewal completed during adoption");
+    assert_eq!(
+        pod_model_token(&backend, &created.id),
+        None,
+        "renewal during adopted restricted turn must not restore the gateway grant"
+    );
+    shutdown.cancel();
+    engine.await.expect("second supervisor stops");
+}
+
+#[tokio::test]
+async fn gateway_turn_scope_with_kubernetes_grant_uses_secret_binding() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let kube_grant = GrantSpec {
+        name: "kube".into(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: Some(daimyo_types::crd::KubernetesGrant {
+            service_account: "dev".into(),
+        }),
+    };
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE orgs SET spec = jsonb_set(spec, '{kubernetes}', '{\"serviceAccounts\":[\"dev\"]}'::jsonb) \
+         WHERE org_id = $1",
+    )
+    .bind(ORG)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let row = daimyo_store::revisions::get(&mut conn, ORG, AGENT, "r-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(row.compiled).unwrap();
+    compiled.grants[0].model.as_mut().unwrap().gateway = true;
+    compiled.grants.push(kube_grant.clone());
+    sqlx::query(
+        "UPDATE revisions SET content_hash = 'hash-gw-k8s', compiled = $4 \
+         WHERE org_id = $1 AND agent = $2 AND id = $3",
+    )
+    .bind(ORG)
+    .bind(AGENT)
+    .bind("r-1")
+    .bind(serde_json::to_value(&compiled).unwrap())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let api_app = axum::Router::new().route(
+        "/api/v1/namespaces/seven30-tasks/serviceaccounts/dev/token",
+        axum::routing::post(|| async {
+            (
+                axum::http::StatusCode::CREATED,
+                axum::Json(json!({
+                    "apiVersion": "authentication.k8s.io/v1",
+                    "kind": "TokenRequest",
+                    "metadata": {},
+                    "spec": {"audiences": []},
+                    "status": {
+                        "token": "bound-token",
+                        "expirationTimestamp": "2099-01-01T00:00:00Z"
+                    }
+                })),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_uri = format!("http://{}", listener.local_addr().unwrap());
+    let api_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, api_app).await;
+    });
+    let kube_client = kube::Client::try_from(kube::Config::new(api_uri.parse().expect("api uri")))
+        .expect("kube client");
+    let tokens = daimyo_broker::KubernetesTokens::new(
+        kube_client,
+        Url::parse(&api_uri).expect("api url"),
+        "test-cluster-ca".into(),
+    );
+
+    let backend = Arc::new(FakeBackend::new());
+    let base_deps = deps_with(&harness, backend.clone(), false).await;
+    let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
+    let issuer = Arc::new(TaskTokenIssuer::new(
+        Url::parse("https://daimyo.test").unwrap(),
+        signer,
+    ));
+    let broker = Arc::new(
+        Broker::new(
+            harness.keys.clone(),
+            issuer,
+            BrokerConfig {
+                litellm_upstream: Url::parse("http://litellm.test").unwrap(),
+                model_gateway: Some(daimyo_broker::ModelGatewayConfig {
+                    upstream: Url::parse("https://gateway.example.test/v1").unwrap(),
+                    audience: "gateway-audience".to_owned(),
+                    funding_domain: "daimyo".to_owned(),
+                }),
+                api_upstream: Url::parse("http://daimyo.test").unwrap(),
+                git_upstream: Url::parse("http://git.test").unwrap(),
+                git_admin_token_secret: None,
+                git_identity_email_domain: None,
+                tool_approval_timeout_secs: 0,
+                call_deadline_default: daimyo_engine::EngineConfig::default().deadline_default,
+                agent_call_limits: Default::default(),
+                deskplane_release_url: harness.cleanup.release_url(),
+                storage: None,
+            },
+            Arc::new(StaticSecrets::new()),
+        )
+        .with_kubernetes(tokens),
+    );
+    let deps = Arc::new(EngineDeps {
+        store: base_deps.store.share(),
+        live: base_deps.live.clone(),
+        backend: base_deps.backend.clone(),
+        broker,
+        archive: base_deps.archive.clone(),
+        metrics: base_deps.metrics.clone(),
+        a2a_http: base_deps.a2a_http.clone(),
+        authz: base_deps.authz.clone(),
+        cfg: {
+            let mut cfg = base_deps.cfg.clone();
+            cfg.poll_interval = Duration::from_secs(60);
+            cfg.lease_renew = Duration::from_secs(10);
+            cfg.grant_handoff = Duration::from_millis(200);
+            cfg
+        },
+        sandbox: base_deps.sandbox.clone(),
+        workflow: base_deps.workflow.clone(),
+        search: base_deps.search.clone(),
+    });
+    let sessions = Sessions::new(deps.clone());
+    let created = sessions
+        .create(&harness.principal(), &harness.create(None))
+        .await
+        .expect("created");
+    let _listener = daimyo_store::log_wake::LogWake::work(&deps.store, "sessions");
+    daimyo_store::log_wake::listener_attached_for(&deps.store).await;
+    let (engine, shutdown) = start(deps.clone());
+    until_row(&harness, &created.id, |row| row.pod_handle.is_some()).await;
+    assert!(pod_model_token(&backend, &created.id).is_some());
+    assert!(pod_has_kubernetes_grant(&backend, &created.id));
+
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 1}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-k8s-1-narrow".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                grant_scope: Some(vec![kube_grant]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("narrowed turn queued");
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        pod_model_token(&backend, &created.id),
+        None,
+        "narrowed turn removed the gateway grant"
+    );
+    assert!(
+        pod_has_kubernetes_grant(&backend, &created.id),
+        "narrowed turn preserved the Kubernetes grant using the Secret binding"
+    );
+
+    sessions
+        .send(
+            &harness.principal(),
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "gw-k8s-2-full".to_owned(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("full turn queued");
+    until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    assert!(
+        pod_model_token(&backend, &created.id).is_some(),
+        "full-scope turn restored the gateway grant"
+    );
+    assert!(
+        pod_has_kubernetes_grant(&backend, &created.id),
+        "full-scope turn restored the Kubernetes grant using the Secret binding"
+    );
+
+    shutdown.cancel();
+    engine.await.expect("stops");
+    api_server.abort();
+}
