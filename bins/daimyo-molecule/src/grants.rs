@@ -162,7 +162,10 @@ mod tests {
             gateway: true,
             models: vec!["tier/strong".into()],
         };
-        for grants in [vec![litellm.clone(), gateway.clone()], vec![gateway, litellm]] {
+        for grants in [
+            vec![litellm.clone(), gateway.clone()],
+            vec![gateway, litellm],
+        ] {
             let cell = GrantsCell::new(GrantsFile::new(Workload::Task(TaskId::generate()), grants));
             let current = cell.current();
             let l = current.model_grant_named(Some("litellm")).unwrap();

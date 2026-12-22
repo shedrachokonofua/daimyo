@@ -855,6 +855,8 @@ mod tests {
 
     #[test]
     fn mixed_model_grants_with_gateway_are_rejected_in_both_orders() {
+        use daimyo_types::workload::Workload;
+
         let litellm = |name: &str| IssuedGrant::Model {
             name: name.into(),
             upstream: "http://litellm.internal".parse().unwrap(),
