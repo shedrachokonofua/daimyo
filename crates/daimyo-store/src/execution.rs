@@ -58,7 +58,7 @@ async fn cut(conn: &mut PgConnection, id: &str, upgrade: bool) -> Result<Option<
         AND NOT EXISTS (SELECT FROM machine_inbox WHERE instance_id=m.id AND status='pending'
             AND NOT ($2 AND (m.status='faulted' OR (NOT m.needs_pump AND kind IN ('signal','external')))))
         AND NOT EXISTS (SELECT FROM approvals WHERE machine_instance_id=m.id AND state='open'
-            AND NOT ($2 AND m.host_kind='swarm' AND kind='machine' AND machine_key IS NOT NULL))
+            AND NOT ($2 AND kind='machine' AND machine_key IS NOT NULL))
         AND ($2 OR NOT EXISTS (SELECT FROM leases WHERE holder_instance=m.id))
         AND ($2 OR NOT EXISTS (SELECT FROM machine_timers WHERE instance_id=m.id))
         AND NOT EXISTS (SELECT FROM vfs_mounts WHERE session_id=s.id AND live_epoch IS NOT NULL)

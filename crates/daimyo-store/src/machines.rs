@@ -821,7 +821,7 @@ pub async fn repin(
     state: &str,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE machine_instances SET fault=NULL,def = $2, def_hash = $3, revision = $4, snapshot = $5, \
+        "UPDATE machine_instances SET fault=NULL,recovery_hold=false,def = $2, def_hash = $3, revision = $4, snapshot = $5, \
          state = $6, epoch = epoch + 1, version = version + 1, needs_pump = true, updated_at = now() WHERE id = $1",
     )
     .bind(id)
@@ -1010,7 +1010,7 @@ pub async fn claim_calls(
                           AND prior.effect#>>'{mutation,resource}'=machine_effects.effect#>>'{mutation,resource}'))))
                         AND NOT (effect ? 'mutation' AND attempts >= (effect->>'attempts')::int)
                         AND EXISTS(SELECT FROM machine_instances m WHERE m.id=machine_effects.instance_id
-                          AND (m.status<>'faulted' OR (retry_policy='safe' AND (effect ? 'every' OR effect ? 'probeFor'))))
+                          AND NOT m.recovery_hold AND (m.status<>'faulted' OR (retry_policy='safe' AND (effect ? 'every' OR effect ? 'probeFor'))))
                         AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=machine_effects.id)
                         AND (claimed_until IS NULL OR (claimed_until <= now() AND retry_policy <> 'reconcile')) \
                         AND (not_before IS NULL OR not_before <= now()) \

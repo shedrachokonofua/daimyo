@@ -24,11 +24,36 @@ pub async fn lifetime(conn: &mut PgConnection, id: &str, seconds: u64) -> Result
     Ok(())
 }
 
+/// Invalidate dispatch under the host lock, preserving the original fault
+/// and leaving reservations for ambiguous writes until reconciliation.
+pub async fn drain(conn: &mut PgConnection, id: &str, actor: &str) -> Result<Value> {
+    fault(conn, id, "recoveryDrain", None).await?;
+    let changed=sqlx::query("UPDATE machine_instances SET recovery_hold=true,version=version+1 WHERE id=$1 AND NOT recovery_hold")
+        .bind(id).execute(&mut *conn).await?;
+    if changed.rows_affected() > 0 {
+        alert(conn, id, "dispatchStopped", json!({"actor":actor})).await?;
+    }
+    crate::machines::cancel_dispatch(conn, id, None).await?;
+    health(conn, id).await
+}
+
 /// Only expose metadata, never another caller's operation result.
 pub async fn health(conn: &mut PgConnection, id: &str) -> Result<Value> {
     Ok(sqlx::query_scalar("SELECT jsonb_build_object('since',waiting_since,'fault',fault,'deadline',lifetime_at,
+        'waitingFor',jsonb_build_object(
+        'draining',m.recovery_hold,'turn',m.turn_task,
+        'approvals',ARRAY(SELECT id FROM approvals WHERE machine_instance_id=m.id AND state='open' ORDER BY id LIMIT 64),
+        'calls',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect'='call' ORDER BY id LIMIT 64),
+        'effects',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect'<>'call' ORDER BY id LIMIT 64),
+        'boardItems',ARRAY(SELECT b.id FROM board_items b WHERE b.org_id=m.org_id AND b.completion IS NULL
+            AND ((m.host_kind='swarm' AND b.swarm_id=m.host_id) OR (m.host_kind='session' AND EXISTS(
+              SELECT FROM sessions s WHERE s.id=m.host_id AND s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee)))
+            ORDER BY b.id LIMIT 64),
+        'eventKinds',ARRAY(SELECT DISTINCT handler#>>'{event,kind}' FROM jsonb_array_elements(m.def->'states'->m.state->'on') handler ORDER BY 1)),
         'stateDeadline',(SELECT due_at FROM machine_timers WHERE instance_id=m.id AND kind='timeout'),
         'nextCheck',least((SELECT min(probe_at) FROM machine_effects WHERE instance_id=m.id),
+            (SELECT min(not_before) FROM machine_effects WHERE instance_id=m.id AND status='pending' AND NOT uncertain AND isfinite(not_before)),
+            (SELECT min(deadline) FROM machine_operations WHERE instance_id=m.id AND status='unknown' AND NOT escalated),
             (SELECT min(due_at) FROM machine_timers WHERE instance_id=m.id),lifetime_at),
         'operations',coalesce((SELECT jsonb_agg(jsonb_build_object('effect',effect_id,'status',status,'resource',resource,'deadline',deadline))
             FROM machine_operations WHERE instance_id=m.id AND status IN ('pending','unknown')),'[]'),
@@ -73,7 +98,7 @@ pub async fn sweep(conn: &mut PgConnection) -> Result<bool> {
         "SELECT m.id,m.org_id,m.journal_seq,o.effect_id,e.effect
         FROM machine_operations o JOIN machine_instances m ON m.id=o.instance_id
         JOIN machine_effects e ON e.id=o.effect_id
-        WHERE o.status='unknown' AND NOT o.probe_scheduled AND m.status IN ('active','faulted')
+        WHERE o.status='unknown' AND NOT o.probe_scheduled AND NOT m.recovery_hold AND m.status IN ('active','faulted')
         ORDER BY o.effect_id LIMIT 32 FOR UPDATE OF m,o SKIP LOCKED",
     )
     .fetch_all(&mut *conn)
@@ -98,7 +123,7 @@ pub async fn sweep(conn: &mut PgConnection) -> Result<bool> {
     }
     let probes:Vec<(i64,String,String,i64,Option<Value>)>=sqlx::query_as(
         "SELECT e.id,m.id,m.org_id,e.journal_seq,
-            CASE WHEN m.status IN ('active','faulted') AND m.snapshot->'visit'=e.effect->'visit'
+            CASE WHEN NOT m.recovery_hold AND m.status IN ('active','faulted') AND m.snapshot->'visit'=e.effect->'visit'
               AND e.retry_policy='safe' THEN jsonb_set(e.effect,'{every,round}',
                  to_jsonb(least(20,coalesce((e.effect#>>'{every,round}')::int,0)+1))) END
          FROM machine_effects e JOIN machine_instances m ON m.id=e.instance_id WHERE e.probe_at<=now()

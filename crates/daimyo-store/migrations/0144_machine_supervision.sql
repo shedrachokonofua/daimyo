@@ -3,6 +3,7 @@ ALTER TABLE machine_instances
     DROP CONSTRAINT machine_instances_status_check,
     ADD CHECK (status IN ('active','completed','failed','closed','faulted','draining')),
     ADD COLUMN fault jsonb,
+    ADD COLUMN recovery_hold boolean NOT NULL DEFAULT false,
     ADD COLUMN waiting_since timestamptz NOT NULL DEFAULT now(),
     ADD COLUMN lifetime_at timestamptz,
     ADD COLUMN lifetime_reported boolean NOT NULL DEFAULT false;

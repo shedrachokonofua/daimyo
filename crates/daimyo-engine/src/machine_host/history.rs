@@ -40,6 +40,7 @@ pub enum Request {
         checkpoint: i64,
         token: Option<String>,
     },
+    Drain,
     Recover {
         machine: Box<MachineDef>,
         state: String,
@@ -104,6 +105,16 @@ pub(crate) async fn execute(
     };
     match request {
         Request::Recover { .. } => unreachable!(),
+        Request::Drain => {
+            if current.principal != serde_json::to_value(principal).map_err(internal)?
+                || !matches!(current.status.as_str(), "active" | "faulted")
+            {
+                return Err(Problem::new(ProblemKind::PolicyDenied));
+            }
+            daimyo_store::supervision::drain(conn, id, &actor)
+                .await
+                .map_err(unavailable)
+        }
         Request::History { after } => execution::history(conn, id, after)
             .await
             .map_err(unavailable),
@@ -213,34 +224,67 @@ pub(crate) async fn execute(
             .await
         }
         Request::Upgrade { mut machine, token } => {
-            if current.host_kind != "swarm"
+            let session = current.host_kind == "session" && migration.is_some();
+            if (!session && current.host_kind != "swarm")
                 || current.principal != serde_json::to_value(principal).map_err(internal)?
             {
                 return Err(Problem::new(ProblemKind::PolicyDenied)
-                    .with_detail("only the attaching swarm principal may replace its graph"));
+                    .with_detail("only the attaching principal may replace its graph"));
             }
-            crate::swarm::machine::pin_workflow_results(
-                conn,
-                &current.org_id,
-                &current.host_id,
-                &mut machine,
-            )
-            .await?;
-            let spec = crate::swarm::machine::SwarmMachineSpec {
-                machine: (*machine).clone(),
-                roles: Default::default(),
-                input: Value::Null,
-                grants_from: machines::call_grants_from(conn, id)
-                    .await
-                    .map_err(unavailable)?,
-            };
-            let mut issues = daimyo_machine::validate::errors(&daimyo_machine::validate(
-                &machine,
-                &Default::default(),
-            ));
+            let mut env = daimyo_machine::validate::Environment::default();
+            if session {
+                let row =
+                    crate::session::load_row(conn, &current.host_id.parse().map_err(internal)?)
+                        .await?;
+                if current.revision.as_deref() != Some(row.revision.as_str()) {
+                    return Err(conflict("session revision changed"));
+                }
+                let revision = crate::session::load_revision(
+                    conn,
+                    &row.org().map_err(internal)?,
+                    &row.agent.parse().map_err(internal)?,
+                    &row.revision.parse().map_err(internal)?,
+                )
+                .await?;
+                env.operations = revision
+                    .operations
+                    .into_iter()
+                    .map(|op| op.name.to_string())
+                    .collect();
+                env.ceiling = serde_json::from_value(current.ceiling.clone()).map_err(internal)?;
+                if let Some(swarm) = row.swarm_id {
+                    crate::swarm::machine::pin_workflow_results(
+                        conn,
+                        &current.org_id,
+                        &swarm,
+                        &mut machine,
+                    )
+                    .await?;
+                }
+            } else {
+                crate::swarm::machine::pin_workflow_results(
+                    conn,
+                    &current.org_id,
+                    &current.host_id,
+                    &mut machine,
+                )
+                .await?;
+            }
+            let mut issues =
+                daimyo_machine::validate::errors(&daimyo_machine::validate(&machine, &env));
             issues.extend(daimyo_machine::validate::host_gaps(&machine));
-            issues.extend(crate::swarm::machine::swarm_turn_actions(&machine));
-            issues.extend(crate::swarm::machine::validate_calls(&spec));
+            if !session {
+                let spec = crate::swarm::machine::SwarmMachineSpec {
+                    machine: (*machine).clone(),
+                    roles: Default::default(),
+                    input: Value::Null,
+                    grants_from: machines::call_grants_from(conn, id)
+                        .await
+                        .map_err(unavailable)?,
+                };
+                issues.extend(crate::swarm::machine::swarm_turn_actions(&machine));
+                issues.extend(crate::swarm::machine::validate_calls(&spec));
+            }
             if !issues.is_empty() {
                 return Err(
                     Problem::new(ProblemKind::InvalidInput).with_extra("issues", json!(issues))
@@ -331,12 +375,13 @@ pub(crate) async fn execute(
             if !cut["timers"].is_null() || migration.is_some() || current.status == "faulted" {
                 cut["resources"]["previewOnly"] = json!(true);
             }
+            let recovery_visit = snapshot.visit.saturating_add(1);
             let outcome = transition(
                 conn,
                 &current,
                 &machine,
                 snapshot,
-                None,
+                current.revision.as_deref(),
                 &actor,
                 cut,
                 plan,
@@ -352,6 +397,14 @@ pub(crate) async fn execute(
                         .await
                         .map_err(unavailable)?
                         .ok_or_else(|| conflict("event disappeared"))?;
+                    let mut payload = row.payload;
+                    if row.author_kind == "engine"
+                        && (matches!(row.kind.as_str(), "callEnded" | "effectEnded")
+                            || (row.kind == "board" && row.name.as_deref() == Some("effectFailed")))
+                        && payload.get("sourceVisit").is_some()
+                    {
+                        payload["sourceVisit"] = json!(recovery_visit);
+                    }
                     machines::deliver(
                         conn,
                         id,
@@ -360,7 +413,7 @@ pub(crate) async fn execute(
                             id: ulid::Ulid::generate().to_string(),
                             kind: row.kind,
                             name: row.name,
-                            payload: row.payload,
+                            payload,
                             author_kind: row.author_kind,
                             trust: row.trust,
                             sender: row.sender,
@@ -466,6 +519,11 @@ async fn transition(
         || def.states.get(&snapshot.state).is_none_or(|s| s.terminal)
     {
         return Err(conflict("target must retain a waiting state"));
+    }
+    if let Some(schema) = &def.input_schema
+        && !jsonschema::validator_for(&schema.0).is_ok_and(|v| v.is_valid(&snapshot.input))
+    {
+        return Err(conflict("pinned input violates inputSchema"));
     }
     daimyo_machine::eval::check_data(def, &snapshot.data).map_err(|s| conflict(&s))?;
     snapshot.visit = before

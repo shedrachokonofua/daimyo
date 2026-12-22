@@ -33,21 +33,27 @@ states:
 ```
 
 Declare payload JSON schemas in `eventSchemas`, keyed by kind or
-`kind/name`. Machine data uses `data.schema`. The validator walks CEL selections,
+`kind/name`. Machine data uses `data.schema` and immutable input uses
+`inputSchema`. The host supplies contracts for `board`, `members`, `memberList`,
+`leases`, `sandboxes` and engine receipt envelopes. The validator walks CEL selections,
 literal indexes, guards and comparisons with scalar literals. It checks
 declared paths even with `allowUntyped: true`. Use that switch deliberately
 when a projection or payload lacks a schema. This is a partial static check.
 Computed indexes, aliases and general CEL function result types may still
 require runtime checks.
 
-`workflowOutputs` describes the output of each step. The machine pins the
-step/output envelope as the board request's result schema. A literal workflow
-member assignee allows admission to read the workflow's step list and its
-declared swarm step output schemas. Supply contracts for other outputs.
-One graph uses one common workflow result shape for its board requests.
-Avoid mixing incompatible producers. Changing a producer does not rewrite
-outstanding requests.
+`workflowOutputs` supplies shared step contracts.
+`workflowMemberOutputs.<alias>.<step>` supplies an alias-specific contract.
+Declared workflow swarm output schemas take precedence over supplied
+contracts. Dynamic assignees and `requestBoardMany` can select any workflow
+member. Narrow by assignee before reading fields specific to one producer.
+Each evaluated item pins the selected producer's `result.<step>.output`
+envelope. Incompatible workflow success fails the item without publishing
+the invalid result. Producer changes leave existing requests intact.
 
+Validation expands action groups and checks failure coverage in the state
+that receives the receipt, including the destination of a transition.
+A success-only guard needs a failure branch or `onError`.
 Nonterminal states need a timeout or a request for approval on entry.
 `maxLifetime` is measured from creation. Neither transitions nor upgrades
 renew it. `onError` names a fallback state for an unhandled failure receipt.
@@ -88,10 +94,14 @@ A retry of one read cannot spawn a concurrent repeat.
 ```
 
 Use one canonical opaque resource across all producers. Include the desired
-revision and all semantic parameters in `inputs`. A generation is explicit
-on the recorded action. Polls, claims and upgrades never increment it.
-The tenant and these fields determine the operation key. The request,
-grant and protocol are fingerprinted separately. Reusing the key with
+revision and all semantic parameters in `inputs`. Generation defaults to 0.
+Use a fixed integer or CEL such as `data.generation` returning a nonnegative
+integer or a short nonempty string. Only `data`, `input` and derived
+expressions over them are available. The journal records the evaluated
+value. Polls, claims and upgrades never increment it.
+The tenant and these fields determine the operation key. The request
+fingerprint covers target base, method, path, normalized headers, body
+and mutation kind. Grant aliases and host-owned headers are excluded. Reusing the key with
 different parameters faults. A join rechecks authority and path policy.
 A receipt proves historical occurrence only. Read current state and check
 current authority before making a new decision.
@@ -101,8 +111,11 @@ current authority before making a new decision.
 * `deduplicated` requires durable target support for `Idempotency-Key`.
 * `once` never permits a blind resend.
 
-The dispatcher takes the conservative path for all three after ambiguity.
-The resource stays reserved. The host schedules an authorized GET on the
+While retry budget remains, `ensure` repeats its precondition read before
+each write and `deduplicated` reuses the same target key. Other writers
+wait without consuming attempts. Same-key callers join a settled receipt
+after authorization. A `once` ambiguity or exhausted ambiguity leaves the
+resource reserved. A subsequent refusal cannot clear earlier uncertainty. The host schedules an authorized GET on the
 same path for evidence and escalates an unresolved record at its deadline.
 A GET cannot prove that a delayed request will never land. Use the existing
 `reconcile` command with the effect id, result, success flag and evidence
@@ -112,7 +125,9 @@ across machine and process lifetimes.
 
 ## Inspection, children and recovery
 
-Inspect `supervision` in the machine view alongside `accepts`, `pending`,
+`supervision.waitingFor` shows expected event kinds, current turn, recovery
+hold and up to 64 IDs each for approvals, calls, other effects and open
+swarm board items. Inspect it alongside `accepts`, `pending`,
 `timers` and `unapplied`. Alert on nonzero `stalled` or `unknown`, increases
 in `dead_letters`, stale `heartbeat_seconds`, or missing scrapes of
 `daimyo_machine_supervision{measure="…"}`. Machine alerts use the existing
@@ -127,7 +142,15 @@ healthy members alone. Host shutdown stops dispatch. The machine enters `drainin
 operation remains open at shutdown. Its reservation persists until
 reconciliation. Once the last receipt arrives the host finalizes closure.
 
-For the attaching principal, POST to `/v1/swarms/{id}/machine/execution`
+The attaching principal can POST to `/v1/swarms/{id}/machine/execution`
+or `/v1/sessions/{id}/machine/execution`. To stop dispatch before preflight,
+send `{"action":"drain"}`. This immediately holds the controller and
+invalidates pending dispatch. Let running turns finish. Resolve untracked
+ambiguous writes with evidence. Tracked unknown operations retain their
+resource reservation across recovery. Session recovery keeps the current
+agent revision, operation catalog and capability ceiling.
+
+After checking the target, POST to the same endpoint
 with `action: recover`, corrected `machine`, destination `state`, complete
 replacement `data`, and `evidence` from inspecting current reality. Optional
 `redeliver` lists up to 32 original dead-letter ids or ignored turn/approval

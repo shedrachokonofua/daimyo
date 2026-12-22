@@ -2102,7 +2102,7 @@ pub async fn delete_machine_trigger(
 
 /// Inspect or recover the session controller.
 ///
-/// Select an action from history, checkpoint, simulate, replay, restore, reconcile.
+/// Select an action from history, checkpoint, simulate, replay, restore, reconcile, drain, recover. Drain immediately stops dispatch.
 /// Omit the token to preview a change. Reconciliation requires evidence.
 #[utoipa::path(
     post,

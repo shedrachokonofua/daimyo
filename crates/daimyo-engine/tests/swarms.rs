@@ -9178,6 +9178,17 @@ async fn supervision_retries_serialize_and_join_across_authorized_grants() {
  "mutation":{"kind":kind,"resource":"'doc'","operation":"save","inputs":"{'version':1}","generation":"data.generation"}}}],
  "timeout":{"after":"5m","to":"done"},"on":[{"event":{"kind":"callEnded"},"to":"done"}]},"done":{"terminal":true}}}})).unwrap();
             let view = api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+            assert_eq!(
+                view.supervision["waitingFor"]["eventKinds"],
+                json!(["callEnded"])
+            );
+            assert_eq!(
+                view.supervision["waitingFor"]["calls"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
             instances.push(view.instance_id);
         }
         let fake = Target(FakeCalls {
@@ -9303,6 +9314,132 @@ async fn supervision_broken_fallback_dead_letters_and_recovers_the_engine_receip
             "completed"
         );
     }
+}
+
+#[tokio::test]
+async fn supervision_workflow_members_pin_and_enforce_distinct_results() {
+    use daimyo_store::{
+        board_members,
+        workflow_runs::{self, WorkflowRunState},
+    };
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    for alias in ["alpha", "beta"] {
+        daimyo_store::workflows::upsert(&mut conn,h.org.as_str(),h.project.as_str(),alias,&json!({"project":h.project.as_str(),"input":{"schema":{"type":"object"}},"steps":[{"id":alias,"timer":{"until":"'2999-01-01T00:00:00Z'"}}]}),1).await.unwrap();
+        add_workflow_member(&h, swarm.id.as_str(), alias, alias).await;
+    }
+    let spec=serde_json::from_value(json!({"machine":{"version":2,"maxLifetime":"1h","initial":"wait","onError":"done",
+ "workflowOutputs":{"alpha":{"type":"boolean"},"beta":{"type":"string"}},
+ "actionGroups":{"batch":{"actions":[{"requestBoardMany":{"items":"[{'title':'A','key':'a','assignee':'alpha'},{'title':'B','key':'b','assignee':'beta'}]","bind":"items"}}]}},
+ "states":{"wait":{"timeout":{"after":"30m","to":"done"},"enter":[{"use":{"group":"batch"}}]},"done":{"terminal":true}}}})).unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let view = until_swarm(&h, &swarm.id, "workflow fanout", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("items").is_some())
+    })
+    .await;
+    assert_eq!(
+        view.machine.unwrap().supervision["waitingFor"]["boardItems"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for (alias, expected) in [("alpha", "done"), ("beta", "failed")] {
+        let (id, schema): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT id,result_schema FROM board_items WHERE swarm_id=$1 AND assignee=$2",
+        )
+        .bind(swarm.id.as_str())
+        .bind(alias)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+        assert_eq!(schema["required"], json!([alias]));
+        let run = workflow_run(&h, "running").await;
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        board_members::bind_run(&mut tx, &id, &run).await.unwrap();
+        let output = json!({(alias):{"output":true}});
+        assert!(
+            workflow_runs::transition(
+                &mut tx,
+                &run,
+                WorkflowRunState::Running,
+                WorkflowRunState::Succeeded,
+                None,
+                Some(&output),
+                true
+            )
+            .await
+            .unwrap()
+        );
+        let (status, result): (String, Option<serde_json::Value>) =
+            sqlx::query_as("SELECT status,result FROM board_items WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_eq!(status, expected);
+        assert_eq!(result.is_some(), expected == "done");
+        tx.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn supervision_drain_fences_lost_dispatch_and_preserves_the_resource() {
+    use daimyo_engine::machine_host::{calls, history::Request};
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    let graph = json!({"version":2,"maxLifetime":"1h","initial":"writing","onError":"done","states":{
+ "writing":{"enter":[{"call":{"grant":"api","method":"POST","path":"'/v1/write'","mutation":{"kind":"deduplicated","resource":"'doc'","operation":"save","inputs":"1"}}}],
+ "timeout":{"after":"30m","to":"done"}},"done":{"terminal":true}}});
+    let spec = serde_json::from_value(json!({"machine":graph,"grantsFrom":"recon"})).unwrap();
+    api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+    let lost = LostAcknowledgement(tokio::sync::Notify::new());
+    tokio::select! {
+    result=calls::tick(&h.deps,&lost)=>panic!("early completion {result:?}"),
+    ()=lost.0.notified()=>{},
+    ()=tokio::time::sleep(Duration::from_secs(5))=>panic!("no dispatch")
+    }
+    let recover = |token| Request::Recover {
+        machine: serde_json::from_value(graph.clone()).unwrap(),
+        state: "writing".into(),
+        data: json!({}),
+        redeliver: vec![],
+        evidence: "awaiting remote proof".into(),
+        token,
+    };
+    assert!(
+        api.execution(&owner, &swarm.id, recover(None))
+            .await
+            .is_err()
+    );
+    let held = api
+        .execution(&owner, &swarm.id, Request::Drain)
+        .await
+        .unwrap();
+    assert_eq!(held["operations"][0]["status"], "unknown");
+    let plan = api
+        .execution(&owner, &swarm.id, recover(None))
+        .await
+        .unwrap();
+    api.execution(
+        &owner,
+        &swarm.id,
+        recover(Some(plan["token"].as_str().unwrap().into())),
+    )
+    .await
+    .unwrap();
+    let live = api.machine(&owner, &swarm.id).await.unwrap();
+    assert_eq!(live.supervision["operations"], held["operations"]);
+    assert!(!calls::tick(&h.deps, &lost).await.unwrap());
 }
 
 #[tokio::test]

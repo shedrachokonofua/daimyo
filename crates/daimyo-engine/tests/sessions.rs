@@ -14816,3 +14816,63 @@ async fn machine_launch_retry_survives_a_real_supervisor_start_failure() {
         1
     );
 }
+
+#[tokio::test]
+async fn supervision_drain_and_recover_a_waiting_session_without_losing_revision() {
+    use daimyo_engine::machine_host::history::Request;
+    let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 5).await;
+    let mut graph = json!({"initial":"waiting","states":{"waiting":{"messages":"defer","timeout":{"after":"30m","to":"done"}},"done":{"terminal":true}}});
+    with_machine(&h, graph.clone()).await;
+    let api = h.sessions();
+    let owner = h.principal();
+    let session = api.create(&owner, &h.create(None)).await.unwrap();
+    let view = api.machine(&owner, &session.id).await.unwrap();
+    graph["version"] = json!(2);
+    graph["maxLifetime"] = json!("2h");
+    let recover = |token| Request::Recover {
+        machine: serde_json::from_value(graph.clone()).unwrap(),
+        state: "waiting".into(),
+        data: json!({}),
+        evidence: "no remote work".into(),
+        redeliver: vec![],
+        token,
+    };
+    let before = api
+        .execution(&owner, &session.id, recover(None))
+        .await
+        .unwrap();
+    let held = api
+        .execution(&owner, &session.id, Request::Drain)
+        .await
+        .unwrap();
+    assert_eq!(held["waitingFor"]["draining"], true);
+    assert!(
+        api.execution(
+            &owner,
+            &session.id,
+            recover(Some(before["token"].as_str().unwrap().into()))
+        )
+        .await
+        .is_err()
+    );
+    let preview = api
+        .execution(&owner, &session.id, recover(None))
+        .await
+        .unwrap();
+    api.execution(
+        &owner,
+        &session.id,
+        recover(Some(preview["token"].as_str().unwrap().into())),
+    )
+    .await
+    .unwrap();
+    let live = api.machine(&owner, &session.id).await.unwrap();
+    assert_eq!(live.status, "active");
+    assert_eq!(live.supervision["waitingFor"]["draining"], false);
+    assert_eq!(
+        live.supervision["stateDeadline"],
+        view.supervision["stateDeadline"]
+    );
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    assert!(sqlx::query_scalar::<_,bool>("SELECT m.revision=s.revision FROM machine_instances m JOIN sessions s ON s.id=m.host_id WHERE m.id=$1").bind(view.instance_id).fetch_one(&mut *conn).await.unwrap());
+}

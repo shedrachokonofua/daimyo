@@ -2456,7 +2456,7 @@ pub async fn post_swarm_sandbox_sync(
 
 /// Inspect or recover the swarm controller.
 ///
-/// Select an action from history, checkpoint, simulate, replay, restore, reconcile, upgrade, recover.
+/// Select an action from history, checkpoint, simulate, replay, restore, reconcile, drain, recover, upgrade. Drain immediately stops dispatch.
 /// Recover accepts machine, state, data, evidence and optional redeliver (event ids).
 /// Machine views expose supervision with fault, deadlines, operations and recent alerts.
 /// Omit the token to preview a change. Reconciliation requires evidence.
