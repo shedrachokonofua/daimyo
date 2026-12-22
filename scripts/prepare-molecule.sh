@@ -2,7 +2,7 @@
 # Materialize the pinned Molecule source for Cargo and wasm component builds.
 set -euo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-revision=0e73af53a1710426b581b57e3b635a1c2ed360ac
+revision=ad814afe131f9e47b4d7021b2da3bb894a836d5e
 destination="${1:-$root/.daimyo-sources/molecule}"
 if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -d "$destination" ]; }; then
   echo "Refusing non-directory or symlink Molecule source at $destination." >&2
