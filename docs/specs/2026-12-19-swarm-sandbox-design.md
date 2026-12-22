@@ -155,22 +155,48 @@ in its container's work directory: `/work/app` is `/workspace/work/app`.
 Local-only mounts (scratch, caches) and mounts outside `/work` are not
 materialized there.
 
+With workspace storage and an org bucket configured, the server creates
+one writable `workspace:session` journal mount at `/work` (migration 0145)
+unless a mount already owns that path. Explicit mounts keep their sources,
+permissions and nested exclusions. Without storage, an unmounted workspace
+remains local to its container. A prepared container from before the rollout
+is adopted on its next call or sync, preserving its local edits.
+
+The journal includes `.git`, uncommitted source and untracked files. Workspace
+exclusions skip build products such as `target/` and `node_modules/` as well
+as harness scratch paths.
+
 - **At bind.** The first call after a bind prepares the slot (the
   `prepared` flag; every bind starts unprepared). A read-only mount is
   synced to its version. A writable mount's live copy is claimed first
   (`claim_live`, a fresh epoch from the lease fencing sequence) at the
   location `swarm-sandbox:<sandbox>/<slot>/<session>:<path>`, then synced. The
   org's journal backend (`JournalBackend::for_org_bucket`) holds the
-  versions.
-- **Sync points.** At the end of each member turn `daimyo-molecule` calls
-  **`POST /v1/swarms/{id}/sandbox/sync`** (`{committed: n}`). Release is the
-  last sync point. Each writable mount whose live copy is still this
+  versions. A per-session advisory lock serializes preparation and reset.
+  The preparer rechecks the binding generation and prepared flag before
+  claiming mounts, then finishes the restore before admitting tools.
+- **Sync points.** Before writing a model or tool checkpoint and syncing
+  the continuation journal, Molecule checks the workspace through
+  **`POST /v1/swarms/{id}/sandbox/sync`** (`{committed: n}`). A restart
+  during this request resumes from the previous checkpoint.
+  Molecule checks once on startup and after writes or
+  writable commands. A failed or timed-out check (20 seconds) logs a warning
+  and leaves the workspace due for another check at the next boundary.
+  The continuation and remote files commit independently. A saved tool
+  receipt alone does not prove that its file edits survived. Turn end
+  always requests another scan. Release is the last sync point. Each writable mount whose live copy is still this
   container is snapshotted. When it changed, the new version is recorded
   and committed, fenced by the epoch. A container whose live copy was
   claimed elsewhere since cannot commit. At release the live copy is also
   given up. A failed final sync keeps the slot `releasing` for another
   attempt. It blocks reset and automatic recycling and consumes no reset
   attempts. The existing sandbox lifetime and swarm closure rules still apply.
+- **Eviction.** Removing a slot revokes its live claims. The next bind
+  claims a fresh epoch and restores the last committed version, even if
+  the previous pod vanished without a reset. Edits since the last
+  successful sync can be lost. An idle bound member may upgrade its graph
+  in place. Its upgrade checkpoint is preview-only while the mount is live,
+  and rewind still requires release.
 - **The target.** The server is the `daimyo_vfs::MaterializationTarget`
   (`MemberTarget`). It runs `daimyo-exec target` in the container under
   Landlock, with only the work directory writable. The ops are `scan`
@@ -245,8 +271,5 @@ Other runs keep the local `/work`.
 
 ## Not yet
 
-- **A mount producer.** Nothing in the server creates `vfs_mounts` rows
-  yet, so in practice a container starts empty and the agent clones what
-  it needs through the git proxy.
 - **Shared `/nix`.** The store is writable by every member, so one member
   can affect another member's store paths.

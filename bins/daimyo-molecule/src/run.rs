@@ -2159,9 +2159,29 @@ fn cap_forwarded_event(work: &Path, event: AgentEvent, max_bytes: usize) -> Agen
 
 /// One guest checkpoint covers the model response and all tool receipts
 /// seen so far. Never coalesce an intent with its result.
-async fn persist_boundary(run: &Run, turn: Option<u32>, bytes: Vec<u8>) -> anyhow::Result<()> {
+async fn persist_boundary(
+    run: &Run,
+    turn: Option<u32>,
+    bytes: Vec<u8>,
+    member: Option<&crate::swarm_sandbox::SwarmSandbox>,
+    mut cancel: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     if run.retired() || bytes.is_empty() {
         return Ok(());
+    }
+    // Keep the previous continuation visible throughout the remote sync.
+    // Transient failures leave the workspace dirty but still save receipts.
+    if let Some(member) = member {
+        tokio::select! {
+            biased;
+            _ = cancel.wait_for(|c| *c) => return Ok(()),
+            result = member.checkpoint() => if let Err(error) = result {
+                tracing::warn!(%error, "member workspace sync unconfirmed; saving continuation and retrying sync at next boundary");
+            }
+        }
+        if run.retired() || *cancel.borrow() {
+            return Ok(());
+        }
     }
     let work = run.dirs.work.clone();
     tokio::task::spawn_blocking(move || write_checkpoint(&work, turn, &bytes)).await??;
@@ -3050,7 +3070,10 @@ impl Turn {
                     }
                     if checkpoint_failure.is_none()
                         && !*cancel.borrow()
-                        && let Err(error) = persist_boundary(run, turn_number, bytes).await
+                        && let Err(error) = persist_boundary(
+                            run, turn_number, bytes, swarm_sandbox.as_deref(), cancel.clone(),
+                        ).await
+                        && !run.retired() && !*cancel.borrow()
                     {
                         turn_cancel.cancel();
                         handle.cancel("checkpoint failed");
@@ -4582,8 +4605,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[tokio::test]
-    async fn start_turn_deduplicates_by_message_id_and_rejects_conflicting_payload() {
+    fn task_run() -> (PathBuf, Arc<Run>, daimyo_types::ids::TaskId) {
         let base = std::env::temp_dir().join(format!("mol-idemp-{}", ulid::Ulid::generate()));
         let dirs = RunDirs::at(base.clone());
         std::fs::create_dir_all(&dirs.work).unwrap();
@@ -4655,6 +4677,63 @@ mod tests {
             .unwrap(),
         );
 
+        (base, run, task_id)
+    }
+
+    #[tokio::test]
+    async fn mid_turn_boundary_keeps_prior_receipt_during_workspace_sync_and_on_cancel() {
+        let (base, run, _) = task_run();
+        let (member, started) = crate::swarm_sandbox::tests::blocked_workspace().await;
+        let (tx, cancel) = watch::channel(false);
+        write_checkpoint(&run.dirs.work, None, b"prior").unwrap();
+        let path = run.dirs.work.join(task_checkpoint_path());
+        let persist = persist_boundary(&run, None, b"next".to_vec(), Some(&member), cancel);
+        let interrupt = async {
+            started.notified().await;
+            assert_eq!(std::fs::read(&path).unwrap(), b"prior");
+            tx.send(true).unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (saved, ()) = tokio::join!(persist, interrupt);
+            saved.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"prior");
+        run.retire().await;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn mid_turn_boundary_keeps_the_continuation_and_retries_member_sync() {
+        let (base, run, _) = task_run();
+        let (member, syncs) = crate::swarm_sandbox::tests::flaky_workspace().await;
+        let (_tx, cancel) = watch::channel(false);
+        for (bytes, calls) in [("", 0), ("intent", 1), ("receipt", 2), ("model", 2)] {
+            persist_boundary(
+                &run,
+                None,
+                bytes.as_bytes().to_vec(),
+                Some(&member),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(syncs(), calls);
+            if !bytes.is_empty() {
+                assert_eq!(
+                    std::fs::read(run.dirs.work.join(task_checkpoint_path())).unwrap(),
+                    bytes.as_bytes()
+                );
+            }
+        }
+        run.retire().await;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn start_turn_deduplicates_by_message_id_and_rejects_conflicting_payload() {
+        let (base, run, task_id) = task_run();
         let revision = daimyo_types::ids::RevisionId::from_number(1).unwrap();
         let deadline = Utc::now() + chrono::TimeDelta::minutes(5);
         let make_msg = |msg_id: &str, prompt: &str| {

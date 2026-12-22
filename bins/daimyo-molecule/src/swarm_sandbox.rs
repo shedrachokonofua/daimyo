@@ -10,6 +10,7 @@
 //! with a per-command token scoped to the member's own grants.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -57,6 +58,10 @@ pub struct SwarmSandbox {
     swarm: String,
     info: RemoteWorkspaceInfo,
     client: reqwest::Client,
+    // A fresh runner can inherit edits from a previous turn. A completed
+    // scan only covers operations observed before that scan started.
+    revision: AtomicU64,
+    synced: AtomicU64,
 }
 
 /// The run's member container when the run is a swarm member session of a
@@ -104,6 +109,8 @@ impl SwarmSandbox {
                 commands: describe.commands,
             },
             client,
+            revision: AtomicU64::new(1),
+            synced: AtomicU64::new(0),
         }))
     }
 
@@ -121,7 +128,19 @@ impl SwarmSandbox {
                 .timeout(timeout)
                 .json(req)
                 .send()
-                .await?;
+                .await;
+            // Even a failed command or a lost response can leave edits.
+            if matches!(
+                req,
+                Request::Write { .. }
+                    | Request::Exec {
+                        read_only: false,
+                        ..
+                    }
+            ) {
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            let response = response?;
             let status = response.status();
             if status.is_success() {
                 return Ok(response.json().await?);
@@ -147,13 +166,28 @@ impl SwarmSandbox {
     /// A sync point: the server commits what changed in the member's
     /// writable workspace mounts in its container. Returns how many did.
     pub async fn sync(&self) -> anyhow::Result<u64> {
+        self.sync_with_timeout(SYNC_TIMEOUT).await
+    }
+
+    /// Bound the time a guest waits for a checkpoint. A timeout, failure
+    /// or cancellation leaves the revision dirty for the next boundary.
+    pub async fn checkpoint(&self) -> anyhow::Result<()> {
+        let revision = self.revision.load(Ordering::Acquire);
+        if revision != self.synced.load(Ordering::Acquire) {
+            self.sync_with_timeout(Duration::from_secs(20)).await?;
+            self.synced.store(revision, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    async fn sync_with_timeout(&self, timeout: Duration) -> anyhow::Result<u64> {
         let (base, token) = self.auth.endpoint()?;
         let url = base.join(&format!("v1/swarms/{}/sandbox/sync", self.swarm))?;
         let response = self
             .client
             .post(url)
             .bearer_auth(token)
-            .timeout(SYNC_TIMEOUT)
+            .timeout(timeout)
             .send()
             .await?;
         let status = response.status();
@@ -162,7 +196,9 @@ impl SwarmSandbox {
             anyhow::bail!("sandbox/sync answered {status}: {body}");
         }
         let body: Value = response.json().await?;
-        Ok(body["committed"].as_u64().unwrap_or(0))
+        body["committed"]
+            .as_u64()
+            .ok_or_else(|| anyhow::anyhow!("sandbox/sync returned no commit count"))
     }
 
     async fn fs_call(&self, req: Request) -> Result<Reply, RemoteFsError> {
@@ -302,7 +338,7 @@ impl RemoteWorkspace for SwarmSandbox {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -328,6 +364,8 @@ mod tests {
         seen: Mutex<Vec<Value>>,
         enabled: bool,
         syncs: AtomicUsize,
+        fail_sync_once: bool,
+        block_sync: Option<Arc<tokio::sync::Notify>>,
     }
 
     struct Auth(Url);
@@ -447,6 +485,13 @@ mod tests {
     async fn sync(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
         assert!(authorized(&headers));
         let n = fake.syncs.fetch_add(1, Ordering::SeqCst);
+        if let Some(started) = &fake.block_sync {
+            started.notify_one();
+            return std::future::pending().await;
+        }
+        if n == 0 && fake.fail_sync_once {
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         Json(json!({"committed": n + 1})).into_response()
     }
 
@@ -477,6 +522,57 @@ mod tests {
             .await
             .unwrap();
         assert!(member.is_none());
+    }
+
+    pub(crate) async fn blocked_workspace() -> (SwarmSandbox, Arc<tokio::sync::Notify>) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let fake = Arc::new(Fake {
+            enabled: true,
+            block_sync: Some(started.clone()),
+            ..Fake::default()
+        });
+        let member = SwarmSandbox::probe(Arc::new(Auth(serve(fake).await)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap();
+        (member, started)
+    }
+
+    pub(crate) async fn flaky_workspace() -> (SwarmSandbox, impl Fn() -> usize) {
+        let fake = Arc::new(Fake {
+            enabled: true,
+            fail_sync_once: true,
+            ..Fake::default()
+        });
+        let member = SwarmSandbox::probe(Arc::new(Auth(serve(fake.clone()).await)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap();
+        (member, move || fake.syncs.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn checkpoint_retries_a_failed_sync_and_skips_clean_boundaries() {
+        let (member, syncs) = flaky_workspace().await;
+        assert!(member.checkpoint().await.is_err());
+        member.checkpoint().await.unwrap();
+        member.checkpoint().await.unwrap();
+        assert_eq!(syncs(), 2);
+        member
+            .call(
+                &Request::Write {
+                    path: "dirty".into(),
+                    content: b"edit".to_vec(),
+                    expect: None,
+                },
+                OP_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        member.checkpoint().await.unwrap();
+        assert_eq!(syncs(), 3);
+        // Turn end still scans unconditionally, including background edits.
+        assert_eq!(member.sync().await.unwrap(), 4);
     }
 
     #[tokio::test]
