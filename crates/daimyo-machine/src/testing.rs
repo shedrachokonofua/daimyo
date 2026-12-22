@@ -144,6 +144,15 @@ impl Harness {
     /// Runs until no decision makes progress (at most 256 steps).
     pub fn run(&mut self) -> Result<&mut Self, String> {
         for _ in 0..256 {
+            if self.def.supervised()
+                && self.decisions.last().is_some_and(|d| {
+                    d.settled
+                        .iter()
+                        .any(|s| s.status == eval::Settlement::DeadLetter)
+                })
+            {
+                return Ok(self);
+            }
             let decision = eval::evaluate(&self.def, &self.snapshot, &self.inbox, &self.host)?;
             if !decision.progressed() {
                 return Ok(self);

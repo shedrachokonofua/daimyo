@@ -7,6 +7,12 @@ use std::sync::Mutex;
 /// Free variables, statically selected local fields, and calls to derived().
 #[derive(Default)]
 pub struct References {
+    /// Scalar types implied by comparisons with literals.
+    pub comparisons: Vec<(Vec<String>, &'static str)>,
+    /// A bare selection used as the entire expression.
+    pub selection: Option<Vec<String>>,
+    /// Static field paths rooted at free variables, including literal string indexes.
+    pub paths: BTreeSet<Vec<String>>,
     /// Unbound identifiers, excluding comprehension variables.
     pub roots: BTreeSet<String>,
     /// Names passed to derived.
@@ -18,7 +24,10 @@ pub struct References {
 impl Expr {
     /// Inspect parsed CEL, including macro bodies, without rewriting source.
     pub fn binding_references(&self) -> Result<References, String> {
-        let mut refs = References::default();
+        let mut refs = References {
+            selection: path_of(self.program.expression()),
+            ..Default::default()
+        };
         refs.walk(self.program.expression(), &[])?;
         Ok(refs)
     }
@@ -26,6 +35,12 @@ impl Expr {
 
 impl References {
     fn walk(&mut self, e: &IdedExpr, bound: &[&str]) -> Result<(), String> {
+        if let Some(path) = path_of(e)
+            && path.len() > 1
+            && !bound.contains(&path[0].as_str())
+        {
+            self.paths.insert(path);
+        }
         match &e.expr {
             Node::Ident(n) if !bound.contains(&n.as_str()) => {
                 if n == "local" || n == "derived" {
@@ -49,6 +64,28 @@ impl References {
                 }
             }
             Node::Call(c) => {
+                if matches!(
+                    c.func_name.as_str(),
+                    "_==_" | "_!=_" | "_<_" | "_>_" | "_<=_" | "_>=_"
+                ) && let [lhs, rhs] = c.args.as_slice()
+                {
+                    for (field, value) in [(lhs, rhs), (rhs, lhs)] {
+                        if let Some(path) = path_of(field)
+                            && !bound.contains(&path[0].as_str())
+                            && let Node::Literal(literal) = &value.expr
+                        {
+                            let kind = match literal {
+                                LiteralValue::Boolean(_) => "boolean",
+                                LiteralValue::Int(_)
+                                | LiteralValue::UInt(_)
+                                | LiteralValue::Double(_) => "number",
+                                LiteralValue::String(_) => "string",
+                                _ => continue,
+                            };
+                            self.comparisons.push((path, kind));
+                        }
+                    }
+                }
                 if let Some(target) = &c.target {
                     self.walk(target, bound)?
                 }
@@ -159,4 +196,25 @@ impl Scope {
             })
             .expect("derived is reserved");
     }
+}
+
+fn path_of(e: &IdedExpr) -> Option<Vec<String>> {
+    let (base, field) = match &e.expr {
+        Node::Ident(n) => return Some(vec![n.clone()]),
+        Node::Select(s) => (&*s.operand, s.field.clone()),
+        Node::Call(c) if c.func_name == "_[_]" => {
+            let [base, key] = c.args.as_slice() else {
+                return None;
+            };
+            let field = match &key.expr {
+                Node::Literal(LiteralValue::String(s)) => s.inner().to_owned(),
+                _ => "*".to_owned(),
+            };
+            (base, field)
+        }
+        _ => return None,
+    };
+    let mut p = path_of(base)?;
+    p.push(field);
+    Some(p)
 }

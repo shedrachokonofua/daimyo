@@ -339,6 +339,12 @@ pub enum Effect {
     /// `callEnded` named `name` (INV-CALL-1). Every expression is already
     /// evaluated: the effect is the whole request.
     Call {
+        /// Durable semantic identity for external writes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mutation: Option<Value>,
+        /// Visit-scoped read-only polling policy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        every: Option<Value>,
         /// The local lease required at dispatch, if any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fence: Option<String>,
@@ -791,6 +797,28 @@ pub fn evaluate(
     host: &HostContext,
 ) -> Result<Decision, String> {
     let mut decision = evaluate_step(def, snap, pending, host)?;
+    if def.supervised() {
+        // Never commit another winner from a batch containing a poisoned event.
+        if let Some(bad) = decision
+            .settled
+            .iter()
+            .find(|s| s.status == Settlement::DeadLetter)
+            .cloned()
+        {
+            decision.snapshot = snap.clone();
+            if pending
+                .iter()
+                .any(|i| i.id == bad.id && i.kind == EventKind::TurnEnded)
+            {
+                decision.snapshot.turn_in_flight = false;
+            }
+            decision.effects.clear();
+            decision.transition = None;
+            decision.handler = None;
+            decision.settled = vec![bad];
+            return Ok(decision);
+        }
+    }
     for item in pending.iter().filter(|i| i.kind == EventKind::TurnEnded) {
         if !decision.settled.iter().any(|s| s.id == item.id) {
             decision.settle(
@@ -836,6 +864,24 @@ fn evaluate_step(
             decision.trace(&item.id, None, "completed", "the machine has completed");
         }
         return Ok(decision);
+    }
+    if def.supervised() {
+        items.retain(|item| {
+            if item.author_kind == AuthorKind::Engine
+                && matches!(item.kind, EventKind::CallEnded | EventKind::EffectEnded)
+                && item.payload["sourceVisit"]
+                    .as_u64()
+                    .is_some_and(|visit| visit != snap.visit)
+            {
+                decision.settle(
+                    &item.id,
+                    Settlement::Ignored,
+                    Some("late completion from a previous visit".into()),
+                );
+                return false;
+            }
+            true
+        });
     }
     // Hop caps hold across every wake vector (D9).
     let cap = def.hop_limit();
@@ -890,6 +936,35 @@ fn evaluate_step(
         for item in &items {
             if decision.settled.iter().any(|s| s.id == item.id) {
                 continue;
+            }
+            if def.supervised()
+                && item.kind == handler.event.kind
+                && handler
+                    .event
+                    .name
+                    .as_ref()
+                    .is_none_or(|n| name_matches(n, item.name.as_deref()))
+                && handler
+                    .event
+                    .from
+                    .as_ref()
+                    .is_none_or(|from| sender_matches(from, item))
+            {
+                let kind = item.kind.as_str();
+                let key = format!("{kind}/{}", item.name.as_deref().unwrap_or(""));
+                if let Some(schema) = def
+                    .event_schemas
+                    .get(&key)
+                    .or_else(|| def.event_schemas.get(kind))
+                    && !jsonschema::is_valid(&schema.0, &item.payload)
+                {
+                    decision.settle(
+                        &item.id,
+                        Settlement::DeadLetter,
+                        Some("event payload violates pinned schema".into()),
+                    );
+                    continue;
+                }
             }
             match match_item(&handler.event, item, &base) {
                 Ok(None) => candidates.push(*item),
@@ -976,6 +1051,34 @@ fn evaluate_step(
         .filter(|i| !decision.settled.iter().any(|s| s.id == i.id))
         .collect();
     for item in &leftovers {
+        if def.supervised()
+            && item.author_kind == AuthorKind::Engine
+            && ((matches!(
+                item.kind,
+                EventKind::CallEnded | EventKind::EffectEnded | EventKind::TurnEnded
+            ) && (item.payload["ok"] == false
+                || matches!(
+                    item.payload["outcome"].as_str(),
+                    Some("failed" | "lost" | "timed_out")
+                )))
+                || (item.kind == EventKind::Board && item.name.as_deref() == Some("effectFailed"))
+                || (matches!(item.kind, EventKind::Lease | EventKind::Store)
+                    && item.name.as_deref() == Some("refused")))
+        {
+            if let Some(to) = &def.on_error
+                && to != &snap.state
+            {
+                decision.settle(&item.id, Settlement::Consumed, None);
+                transition(def, &mut decision, to, host, Some(item))?;
+                return Ok(decision);
+            }
+            decision.settle(
+                &item.id,
+                Settlement::DeadLetter,
+                Some("unhandled action failure".into()),
+            );
+            return Ok(decision);
+        }
         match item.kind {
             EventKind::Message => match state.messages {
                 MessagePolicy::Run => {
@@ -1577,7 +1680,9 @@ fn resolve(
                     .collect::<Result<_, _>>()?,
                 other => return Err(format!("requestBoard.blockedBy evaluated to {other}")),
             },
-            result_schema: a.result_schema.as_ref().map(|s| s.0.clone()),
+            result_schema: def
+                .workflow_result()
+                .or_else(|| a.result_schema.as_ref().map(|s| s.0.clone())),
             bind: a.bind.clone(),
         },
         Action::Call(a) => call(def, a, scope, host, state_name)?,
@@ -1588,7 +1693,9 @@ fn resolve(
                 eval(&a.items, scope, "requestBoardMany.items")?,
                 a.group.as_deref(),
             )?,
-            result_schema: a.result_schema.as_ref().map(|s| s.0.clone()),
+            result_schema: def
+                .workflow_result()
+                .or_else(|| a.result_schema.as_ref().map(|s| s.0.clone())),
             bind: a.bind.clone(),
         },
         Action::AcquireLease(a) => {
@@ -1684,7 +1791,15 @@ pub fn settle(
         }
         remaining.retain(|i| !decision.settled.iter().any(|s| s.id == i.id));
         snap = decision.snapshot.clone();
+        let fault = def.supervised()
+            && decision
+                .settled
+                .iter()
+                .any(|s| s.status == Settlement::DeadLetter);
         out.push(decision);
+        if fault {
+            break;
+        }
         if snap.completed && remaining.is_empty() {
             break;
         }
@@ -1771,6 +1886,38 @@ pub const MAX_CALL_RETRIES: u32 = 5;
 /// Resolves a `call` (INV-CALL-1): its grant (and MCP tool) within the
 /// state's capabilities, every expression evaluated now, so the effect is
 /// the whole request and the host only carries it out.
+/// Rebuild only the read schedules of a recovered visit. No entry mutation,
+/// turn or approval is reissued. The normal call resolver still checks caps.
+pub fn recovery_probes(
+    def: &MachineDef,
+    snap: &Snapshot,
+    host: &HostContext,
+) -> Result<Vec<Effect>, String> {
+    let scope = scope_of(def, snap);
+    let mut probes = Vec::new();
+    for action in &def.states[&snap.state].enter {
+        if let Action::Call(a) = action
+            && a.every.is_some()
+        {
+            if a.tool.is_some()
+                || a.mutation.is_some()
+                || !matches!(
+                    a.method
+                        .as_deref()
+                        .unwrap_or("GET")
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                )
+            {
+                return Err("recovery probes must be HTTP reads".into());
+            }
+            probes.push(call(def, a, &scope, host, &snap.state)?);
+        }
+    }
+    Ok(probes)
+}
+
 fn call(
     def: &MachineDef,
     a: &daimyo_types::machine::CallAction,
@@ -1834,7 +1981,29 @@ fn call(
             request[key] = value;
         }
     }
+    let mutation = if let Some(m) = &a.mutation {
+        let resource = eval(&m.resource, scope, "mutation.resource")?;
+        if !resource.as_str().is_some_and(|r| {
+            !r.is_empty() && r.len() <= 512 && r == r.trim() && !r.contains(char::is_control)
+        }) {
+            return Err("invalid mutation resource".into());
+        }
+        let inputs = eval(&m.inputs, scope, "mutation.inputs")?;
+        if inputs.is_null() {
+            return Err("missing mutation inputs".into());
+        }
+        Some(
+            json!({"kind":m.kind,"resource":resource,"operation":m.operation,"inputs":inputs,"generation":m.generation}),
+        )
+    } else {
+        None
+    };
     Ok(Effect::Call {
+        mutation,
+        every: a
+            .every
+            .as_ref()
+            .map(|r| json!({"after":r.after.as_secs(),"cap":r.cap.as_secs()})),
         fence: a.fence.clone(),
         name: a.name.clone().unwrap_or_else(|| a.grant.clone()),
         request,
@@ -1842,7 +2011,7 @@ fn call(
             .timeout
             .map_or(CALL_TIMEOUT_SECS, |t| t.as_secs())
             .clamp(1, MAX_CALL_TIMEOUT_SECS),
-        idempotent: a.idempotent,
+        idempotent: a.mutation.is_none() && a.idempotent,
         attempts: 1 + a.retries.unwrap_or(CALL_RETRIES).min(MAX_CALL_RETRIES),
         capabilities,
     })

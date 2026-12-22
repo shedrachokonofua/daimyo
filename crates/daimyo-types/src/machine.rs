@@ -33,6 +33,25 @@ fn is_default_max(value: &u32) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineDef {
+    /// Omitted means legacy language 1. Version 2 opts into supervised execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u8>,
+    /// Payload schemas indexed by event kind or kind/name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub event_schemas: BTreeMap<String, FreeformJson>,
+    /// Explicitly permit paths outside declared contracts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_untyped: bool,
+    /// Workflow step output contracts for board results. The host adds the step/output wrapper.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_outputs: BTreeMap<String, FreeformJson>,
+    /// Absolute lifetime from creation, including time spent recovering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lifetime: Option<Duration>,
+    /// Fallback state for unhandled action failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<String>,
+
     /// Parameterized action sequences.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub action_groups: BTreeMap<String, ActionGroup>,
@@ -65,6 +84,17 @@ pub struct MachineDef {
 }
 
 impl MachineDef {
+    /// Whether the host must supervise decisions.
+    pub fn supervised(&self) -> bool {
+        self.version == Some(2)
+    }
+    /// Contract pinned to each workflow board request.
+    pub fn workflow_result(&self) -> Option<serde_json::Value> {
+        let props: BTreeMap<_,_> = self.workflow_outputs.iter().map(|(step,s)| (step,
+            serde_json::json!({"type":"object","required":["output"],"properties":{"output":s.0}}))).collect();
+        (!props.is_empty()).then(|| serde_json::json!({"type":"object","required":props.keys().collect::<Vec<_>>(),"properties":props}))
+    }
+
     /// The effective causal hop cap.
     pub fn hop_limit(&self) -> u32 {
         self.hop_limit.unwrap_or(DEFAULT_HOP_LIMIT)
@@ -730,6 +760,13 @@ pub enum CallFailure {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CallAction {
+    /// Operation contract for a version 2 write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation: Option<Mutation>,
+    /// Repeat a read-only entry probe until the state visit ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every: Option<Every>,
+
     /// Local lease name. Dispatch requires the original live grant. HTTP
     /// calls carry its authoritative X-Daimyo-Fence-Token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1018,4 +1055,43 @@ pub struct UseAction {
     /// Parameter name to CEL expression.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub args: BTreeMap<String, String>,
+}
+
+/// Durable polling interval with capped exponential backoff.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Every {
+    /// First interval.
+    pub after: Duration,
+    /// Maximum interval.
+    pub cap: Duration,
+}
+
+/// External target contract.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum MutationKind {
+    /// Conditional request guarded by the target's entity tag.
+    Ensure,
+    /// Target durably remembers Idempotency-Key.
+    Deduplicated,
+    /// Never resend after ambiguous dispatch.
+    Once,
+}
+
+/// Logical operation identity, independent of host or effect identity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Mutation {
+    /// Target protocol.
+    pub kind: MutationKind,
+    /// CEL returning the canonical opaque resource.
+    pub resource: String,
+    /// Stable operation name.
+    pub operation: String,
+    /// CEL semantic input, including desired revision.
+    pub inputs: String,
+    /// Explicit generation, pinned in the decision.
+    #[serde(default)]
+    pub generation: u32,
 }

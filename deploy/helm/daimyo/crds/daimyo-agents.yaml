@@ -1246,6 +1246,22 @@ spec:
                                         description: CEL for the HTTP body.
                                         nullable: true
                                         type: string
+                                      every:
+                                        description: Repeat a read-only entry probe until the state visit ends.
+                                        nullable: true
+                                        properties:
+                                          after:
+                                            description: First interval.
+                                            pattern: ^[0-9]+(s|m|h|d)$
+                                            type: string
+                                          cap:
+                                            description: Maximum interval.
+                                            pattern: ^[0-9]+(s|m|h|d)$
+                                            type: string
+                                        required:
+                                        - after
+                                        - cap
+                                        type: object
                                       fence:
                                         description: |-
                                           Local lease name. Dispatch requires the original live grant. HTTP
@@ -1269,6 +1285,38 @@ spec:
                                         description: HTTP method (default `GET`).
                                         nullable: true
                                         type: string
+                                      mutation:
+                                        description: Operation contract for a version 2 write.
+                                        nullable: true
+                                        properties:
+                                          generation:
+                                            default: 0
+                                            description: Explicit generation, pinned in the decision.
+                                            format: uint32
+                                            minimum: 0.0
+                                            type: integer
+                                          inputs:
+                                            description: CEL semantic input, including desired revision.
+                                            type: string
+                                          kind:
+                                            description: Target protocol.
+                                            enum:
+                                            - ensure
+                                            - deduplicated
+                                            - once
+                                            type: string
+                                          operation:
+                                            description: Stable operation name.
+                                            type: string
+                                          resource:
+                                            description: CEL returning the canonical opaque resource.
+                                            type: string
+                                        required:
+                                        - inputs
+                                        - kind
+                                        - operation
+                                        - resource
+                                        type: object
                                       name:
                                         description: The `callEnded` event's name; the grant's name when absent.
                                         nullable: true
@@ -1770,6 +1818,9 @@ spec:
                           type: object
                         description: Parameterized action sequences.
                         type: object
+                      allowUntyped:
+                        description: Explicitly permit paths outside declared contracts.
+                        type: boolean
                       capabilities:
                         description: |-
                           The ceiling every state's capabilities narrow from. `None` means the
@@ -2324,6 +2375,12 @@ spec:
                           type: string
                         description: Lazy, event-independent snapshot expressions.
                         type: object
+                      eventSchemas:
+                        additionalProperties:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        description: Payload schemas indexed by event kind or kind/name.
+                        type: object
                       hopLimit:
                         description: Causal hop cap for events this machine's effects cause; 16 by default.
                         format: uint32
@@ -2333,11 +2390,20 @@ spec:
                       initial:
                         description: The state a new instance starts in.
                         type: string
+                      maxLifetime:
+                        description: Absolute lifetime from creation, including time spent recovering.
+                        nullable: true
+                        pattern: ^[0-9]+(s|m|h|d)$
+                        type: string
                       maxTransitions:
                         description: Committed transitions allowed before `onLimit` (or failure).
                         format: uint32
                         minimum: 0.0
                         type: integer
+                      onError:
+                        description: Fallback state for unhandled action failures.
+                        nullable: true
+                        type: string
                       onLimit:
                         description: State entered when the transition budget runs out.
                         nullable: true
@@ -3078,6 +3144,22 @@ spec:
                                         description: CEL for the HTTP body.
                                         nullable: true
                                         type: string
+                                      every:
+                                        description: Repeat a read-only entry probe until the state visit ends.
+                                        nullable: true
+                                        properties:
+                                          after:
+                                            description: First interval.
+                                            pattern: ^[0-9]+(s|m|h|d)$
+                                            type: string
+                                          cap:
+                                            description: Maximum interval.
+                                            pattern: ^[0-9]+(s|m|h|d)$
+                                            type: string
+                                        required:
+                                        - after
+                                        - cap
+                                        type: object
                                       fence:
                                         description: |-
                                           Local lease name. Dispatch requires the original live grant. HTTP
@@ -3101,6 +3183,38 @@ spec:
                                         description: HTTP method (default `GET`).
                                         nullable: true
                                         type: string
+                                      mutation:
+                                        description: Operation contract for a version 2 write.
+                                        nullable: true
+                                        properties:
+                                          generation:
+                                            default: 0
+                                            description: Explicit generation, pinned in the decision.
+                                            format: uint32
+                                            minimum: 0.0
+                                            type: integer
+                                          inputs:
+                                            description: CEL semantic input, including desired revision.
+                                            type: string
+                                          kind:
+                                            description: Target protocol.
+                                            enum:
+                                            - ensure
+                                            - deduplicated
+                                            - once
+                                            type: string
+                                          operation:
+                                            description: Stable operation name.
+                                            type: string
+                                          resource:
+                                            description: CEL returning the canonical opaque resource.
+                                            type: string
+                                        required:
+                                        - inputs
+                                        - kind
+                                        - operation
+                                        - resource
+                                        type: object
                                       name:
                                         description: The `callEnded` event's name; the grant's name when absent.
                                         nullable: true
@@ -3729,6 +3843,22 @@ spec:
                                               description: CEL for the HTTP body.
                                               nullable: true
                                               type: string
+                                            every:
+                                              description: Repeat a read-only entry probe until the state visit ends.
+                                              nullable: true
+                                              properties:
+                                                after:
+                                                  description: First interval.
+                                                  pattern: ^[0-9]+(s|m|h|d)$
+                                                  type: string
+                                                cap:
+                                                  description: Maximum interval.
+                                                  pattern: ^[0-9]+(s|m|h|d)$
+                                                  type: string
+                                              required:
+                                              - after
+                                              - cap
+                                              type: object
                                             fence:
                                               description: |-
                                                 Local lease name. Dispatch requires the original live grant. HTTP
@@ -3752,6 +3882,38 @@ spec:
                                               description: HTTP method (default `GET`).
                                               nullable: true
                                               type: string
+                                            mutation:
+                                              description: Operation contract for a version 2 write.
+                                              nullable: true
+                                              properties:
+                                                generation:
+                                                  default: 0
+                                                  description: Explicit generation, pinned in the decision.
+                                                  format: uint32
+                                                  minimum: 0.0
+                                                  type: integer
+                                                inputs:
+                                                  description: CEL semantic input, including desired revision.
+                                                  type: string
+                                                kind:
+                                                  description: Target protocol.
+                                                  enum:
+                                                  - ensure
+                                                  - deduplicated
+                                                  - once
+                                                  type: string
+                                                operation:
+                                                  description: Stable operation name.
+                                                  type: string
+                                                resource:
+                                                  description: CEL returning the canonical opaque resource.
+                                                  type: string
+                                              required:
+                                              - inputs
+                                              - kind
+                                              - operation
+                                              - resource
+                                              type: object
                                             name:
                                               description: The `callEnded` event's name; the grant's name when absent.
                                               nullable: true
@@ -4383,6 +4545,19 @@ spec:
                               type: object
                           type: object
                         description: States by name.
+                        type: object
+                      version:
+                        description: Omitted means legacy language 1. Version 2 opts into supervised execution.
+                        format: uint8
+                        maximum: 255.0
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                      workflowOutputs:
+                        additionalProperties:
+                          type: object
+                          x-kubernetes-preserve-unknown-fields: true
+                        description: Workflow step output contracts for board results. The host adds the step/output wrapper.
                         type: object
                     required:
                     - initial

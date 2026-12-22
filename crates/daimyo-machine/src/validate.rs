@@ -48,6 +48,8 @@ pub struct Environment {
 
 #[derive(Default)]
 struct Findings {
+    contracts: BTreeMap<String, serde_json::Value>,
+    strict: bool,
     issues: Vec<Issue>,
     derived: BTreeSet<String>,
     locals: BTreeSet<String>,
@@ -132,6 +134,62 @@ impl Findings {
                 None
             }
             Ok(r) => {
+                'fields: for fields in &r.paths {
+                    let full = fields.join(".");
+                    if self.contracts.contains_key(&full) {
+                        continue;
+                    }
+                    let Some((prefix, mut schema)) = self
+                        .contracts
+                        .iter()
+                        .rev()
+                        .find(|(p, _)| full.starts_with(&format!("{p}.")))
+                    else {
+                        if self.strict
+                            && (matches!(
+                                fields[0].as_str(),
+                                "data" | "input" | "board" | "members" | "leases"
+                            ) || full.starts_with("event.payload."))
+                        {
+                            self.error(path,format!("untyped path {full}; declare a schema or explicitly allowUntyped"));
+                        }
+                        continue;
+                    };
+                    for key in fields.iter().skip(prefix.split('.').count()) {
+                        if let Some(next) = schema["properties"]
+                            .get(key)
+                            .or_else(|| schema.get("items").filter(|_| key == "*"))
+                        {
+                            schema = next;
+                        } else if schema.get("properties").is_some()
+                            || schema.get("type").is_some()
+                            || self.strict
+                        {
+                            self.error(path, format!("invalid schema path {full} at {key}"));
+                            continue 'fields;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(ty) = schema["type"].as_str() {
+                        let actual = if ty == "integer" { "number" } else { ty };
+                        let expected = if r.selection.as_ref() == Some(fields)
+                            && (path.ends_with(".when") || path.ends_with(".filter"))
+                        {
+                            Some("boolean")
+                        } else {
+                            r.comparisons
+                                .iter()
+                                .find(|(p, t)| p == fields && *t != actual)
+                                .map(|(_, t)| *t)
+                        };
+                        if let Some(want) = expected
+                            && want != actual
+                        {
+                            self.error(path, format!("{full} is {ty}, expected {want}"));
+                        }
+                    }
+                }
                 for key in &r.locals {
                     if !self.locals.contains(key) {
                         self.error(path, format!("unknown local.{key}"))
@@ -157,6 +215,37 @@ impl Findings {
 /// Validates `def`. Admission refuses it when any issue is an error.
 pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
     let mut f = Findings::default();
+    if !matches!(def.version, None | Some(1 | 2)) {
+        f.error("version", "expected 1 or 2");
+    }
+    if def.supervised() {
+        f.strict = !def.allow_untyped;
+        if def.max_lifetime.is_none_or(|v| v.as_secs() > 315360000) {
+            f.error("maxLifetime", "required, at most 3650d");
+        }
+        if def
+            .on_error
+            .as_ref()
+            .is_some_and(|s| !def.states.contains_key(s))
+        {
+            f.error("onError", "unknown fallback state");
+        }
+        if let Some(schema) = def.data.as_ref().and_then(|d| d.schema.as_ref()) {
+            f.contracts.insert("data".into(), schema.0.clone());
+        }
+        for (key, schema) in def.event_schemas.iter().chain(&def.workflow_outputs) {
+            if let Err(e) = jsonschema::validator_for(&schema.0) {
+                f.error(key, e.to_string());
+            }
+        }
+    } else if def.max_lifetime.is_some()
+        || def.on_error.is_some()
+        || !def.event_schemas.is_empty()
+        || !def.workflow_outputs.is_empty()
+        || def.allow_untyped
+    {
+        f.error("version", "supervision requires version 2");
+    }
     if def.states.is_empty() {
         f.error("states", "a machine needs at least one state");
         return f.issues;
@@ -268,7 +357,46 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
     }
     for (name, state) in &def.states {
         let at = format!("states.{name}");
+        f.contracts.retain(|key, _| key == "data");
         let out = edges.entry(name.as_str()).or_default();
+        if def.supervised() {
+            if let Some(target) = &def.on_error {
+                out.insert(target.clone());
+            }
+            if !state.terminal
+                && state.timeout.is_none()
+                && !state
+                    .enter
+                    .iter()
+                    .any(|a| matches!(a, Action::RequestApproval(_)))
+            {
+                f.error(&at, "waiting states require timeout or an entry approval");
+            }
+            for action in state
+                .enter
+                .iter()
+                .chain(state.on.iter().flat_map(|h| &h.actions))
+            {
+                let handler = match action {
+                    Action::Call(c) => {
+                        Some(("callEnded", Some(c.name.as_ref().unwrap_or(&c.grant))))
+                    }
+                    Action::RunTurn(_) => Some(("turnEnded", None)),
+                    Action::Alarm(_) | Action::CancelAlarm(_) => continue,
+                    _ => None,
+                };
+                if def.on_error.is_none()
+                    && !handler.is_some_and(|(kind, n)| {
+                        state.on.iter().any(|h| {
+                            h.event.kind.as_str() == kind
+                                && (h.event.name.is_none() || h.event.name.as_ref() == n)
+                        })
+                    })
+                {
+                    f.error(&at, "action requires a failure handler or onError");
+                }
+            }
+        }
         let caps_here = match caps::narrow(
             &machine_caps,
             &state.capabilities.clone().unwrap_or_default(),
@@ -319,6 +447,28 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
         );
         for (i, handler) in state.on.iter().enumerate() {
             let hp = format!("{at}.on[{i}]");
+            if def.supervised() {
+                f.contracts.retain(|key, _| key == "data");
+                let kind = handler.event.kind.as_str();
+                let key = format!("{kind}/{}", handler.event.name.as_deref().unwrap_or(""));
+                if let Some(schema) = def
+                    .event_schemas
+                    .get(&key)
+                    .or_else(|| def.event_schemas.get(kind))
+                {
+                    f.contracts.insert("event.payload".into(), schema.0.clone());
+                }
+                if kind == "board"
+                    && let Some(result) = def.workflow_result()
+                {
+                    for prefix in ["event.payload.result", "event.payload.item.result"] {
+                        f.contracts.insert(prefix.into(), result.clone());
+                    }
+                    f.contracts.entry("event.payload".into()).or_insert_with(
+                        || serde_json::json!({"properties":{"item":{},"result":{}}}),
+                    );
+                }
+            }
             if let Some(filter) = &handler.event.filter {
                 f.cel(&format!("{hp}.event.filter"), filter);
             }
@@ -449,13 +599,14 @@ fn check_actions(
                 ));
             }
             Step::Pop => f.locals = stack.pop().expect("balanced group plan"),
-            Step::Action(a) => check_action(f, &site, a, caps, env),
+            Step::Action(a) => check_action(f, def, &site, a, caps, env),
         }
     }
 }
 
 fn check_action(
     f: &mut Findings,
+    def: &MachineDef,
     at: &str,
     action: &Action,
     caps_here: &Capabilities,
@@ -602,6 +753,44 @@ fn check_action(
                         a.grant
                     ),
                 );
+            }
+            let read = a.tool.is_none()
+                && matches!(
+                    a.method
+                        .as_deref()
+                        .unwrap_or("GET")
+                        .to_ascii_uppercase()
+                        .as_str(),
+                    "GET" | "HEAD" | "OPTIONS"
+                );
+            if !def.supervised() && (a.mutation.is_some() || a.every.is_some()) {
+                f.error(at, "mutation and every require version 2");
+            }
+            if def.supervised() && (read == a.mutation.is_some() || a.tool.is_some()) {
+                f.error(
+                    at,
+                    "version 2 supports HTTP reads and explicitly classified HTTP mutations",
+                );
+            }
+            if let Some(rule) = &a.every
+                && (!read
+                    || !at.contains(".enter[")
+                    || rule.after.as_secs() > rule.cap.as_secs()
+                    || rule.cap.as_secs() > 86400)
+            {
+                f.error(at, "every requires an entry read with after <= cap <= 1d");
+            }
+            if let Some(m) = &a.mutation {
+                f.cel(at, &m.resource);
+                f.cel(at, &m.inputs);
+                if m.operation.trim().is_empty() || m.operation.len() > 128 {
+                    f.error(at, "invalid operation name");
+                }
+                if m.kind == daimyo_types::machine::MutationKind::Ensure
+                    && !a.headers.keys().any(|k| k.eq_ignore_ascii_case("if-match"))
+                {
+                    f.error(at, "ensure requires If-Match");
+                }
             }
             for (role, expr) in [
                 ("path", &a.path),

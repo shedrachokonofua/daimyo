@@ -608,6 +608,7 @@ fn a_call_is_decided_whole_within_the_states_capabilities() {
         attempts,
         idempotent: false,
         capabilities,
+        ..
     } = call
     else {
         unreachable!()
@@ -1244,4 +1245,69 @@ fn pending_context_only_escalates_across_turnless_visits() {
         h.turns().as_slice(),
         [_, Effect::RunTurn { context: Carry, .. }]
     ));
+}
+
+#[test]
+fn supervision_checks_workflow_wrappers_even_in_filters_and_pins_the_contract() {
+    let mut graph = json!({"version":2,"maxLifetime":"1h","initial":"waiting","onError":"done",
+        "workflowOutputs":{"work":{"type":"object","properties":{"outcome":{"type":"string"}}}},
+        "states":{"waiting":{"timeout":{"after":"10m","to":"done"},
+        "enter":[{"requestBoard":{"title":"Inspect"}}],
+        "on":[{"event":{"kind":"board","filter":"event.payload.item.result.outcome == 'ok'"},"to":"done"}]},
+        "done":{"terminal":true}}});
+    let check = |value: &Value| {
+        daimyo_machine::validate::errors(&validate(
+            &serde_json::from_value(value.clone()).unwrap(),
+            &Environment::default(),
+        ))
+    };
+    for bad in [
+        "event.payload.item.result.outcome",
+        "event.payload.item.result['outcome']",
+        "event.payload.item.result.work.outcome",
+    ] {
+        graph["states"]["waiting"]["on"][0]["event"]["filter"] = json!(format!("{bad} == 'ok'"));
+        assert!(check(&graph).iter().any(|s| s.contains("outcome")), "{bad}");
+    }
+    graph["states"]["waiting"]["on"][0]["event"]["filter"] =
+        json!("event.payload.item.result.work.output.outcome == 'ok'");
+    assert_eq!(check(&graph), Vec::<String>::new());
+    let mut wrong = graph.clone();
+    wrong["states"]["waiting"]["on"][0]["event"]["filter"] =
+        json!("event.payload.item.result.work.output.outcome == 3");
+    assert!(!check(&wrong).is_empty());
+    let h = Harness::start(serde_json::from_value(graph.clone()).unwrap(), json!({})).unwrap();
+    assert!(h.effects.iter().any(|e|matches!(e,Effect::RequestBoard{result_schema:Some(s),..} if s["properties"]["work"]["properties"]["output"]["type"]=="object")));
+    graph["states"]["waiting"]["timeout"] = Value::Null;
+    assert!(!check(&graph).is_empty());
+}
+
+#[test]
+fn supervision_chaos_poisoned_batch_cannot_commit_another_winner() {
+    let def: MachineDef = serde_json::from_value(
+        json!({"version":2,"maxLifetime":"1h","initial":"waiting","allowUntyped":true,
+        "states":{"waiting":{"timeout":{"after":"5m","to":"done"},"on":[
+            {"event":{"kind":"signal","filter":"event.payload.ok"},"to":"done"}]},
+        "done":{"terminal":true}}}),
+    )
+    .unwrap();
+    for order in
+        daimyo_machine::testing::permutations(&[json!({"ok":true}), json!({}), json!({"ok":false})])
+    {
+        let h = Harness::start(def.clone(), json!({})).unwrap();
+        let events: Vec<_> = order
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut it = item(EventKind::Signal, Some("x"), v);
+                it.id = i.to_string();
+                it
+            })
+            .collect();
+        let batch = daimyo_machine::settle(&def, &h.snapshot, &events, &h.host, 32).unwrap();
+        assert_eq!(batch.len(), 1);
+        assert!(batch[0].effects.is_empty());
+        assert_eq!(batch[0].snapshot, h.snapshot);
+        assert_eq!(batch[0].settled[0].status, Settlement::DeadLetter);
+    }
 }
