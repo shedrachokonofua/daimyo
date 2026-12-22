@@ -566,7 +566,8 @@ pub struct Commit {
 /// Returns the journal sequence written.
 pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit) -> Result<i64> {
     let seq: Option<i64> = sqlx::query_scalar(
-        "UPDATE machine_instances SET snapshot = $3, state = $4, status = $5, version = version + 1, \
+        "UPDATE machine_instances SET waiting_since=CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN now() ELSE waiting_since END,
+          snapshot = $3, state = $4, status = $5, version = version + 1, \
          journal_seq = journal_seq + 1, needs_pump = needs_pump OR $6, updated_at = now() \
          WHERE id = $1 AND version = $2 RETURNING journal_seq",
     )
@@ -776,6 +777,8 @@ pub async fn owns_call(conn: &mut PgConnection, claim: &EffectRow) -> Result<boo
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT FROM machine_effects WHERE id=$1 AND status='pending'
        AND attempts=$2 AND NOT uncertain AND NOT dispatch_canceled AND claimed_until>clock_timestamp()
+       AND EXISTS(SELECT FROM machine_instances m WHERE m.id=machine_effects.instance_id AND
+          (retry_policy='safe' OR (m.status='active' AND (m.lifetime_at IS NULL OR m.lifetime_at>now()))))
        AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=$1))",
     )
     .bind(claim.id)
@@ -787,8 +790,10 @@ pub async fn owns_call(conn: &mut PgConnection, claim: &EffectRow) -> Result<boo
 /// Closes an instance with its host (no further evaluation).
 pub async fn close(conn: &mut PgConnection, host_kind: &str, host_id: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE machine_instances SET status = 'closed', needs_pump = false, updated_at = now() \
-         WHERE host_kind = $1 AND host_id = $2 AND status = 'active'",
+        "UPDATE machine_instances m SET status = CASE WHEN EXISTS (
+             SELECT FROM machine_operations o WHERE o.instance_id=m.id AND o.status IN ('pending','unknown')
+         ) THEN 'draining' ELSE 'closed' END, needs_pump = false, updated_at = now() \
+         WHERE host_kind = $1 AND host_id = $2 AND (status IN ('active','faulted') OR (def->>'version'='2' AND status='completed'))",
     )
     .bind(host_kind)
     .bind(host_id)
@@ -816,7 +821,7 @@ pub async fn repin(
     state: &str,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE machine_instances SET def = $2, def_hash = $3, revision = $4, snapshot = $5, \
+        "UPDATE machine_instances SET fault=NULL,def = $2, def_hash = $3, revision = $4, snapshot = $5, \
          state = $6, epoch = epoch + 1, version = version + 1, needs_pump = true, updated_at = now() WHERE id = $1",
     )
     .bind(id)
@@ -947,6 +952,7 @@ async fn claim_effects_after(
         "SELECT id, instance_id, journal_seq, ordinal, effect, attempts, retry_policy FROM machine_effects \
          WHERE id > $3 AND status = 'pending' AND ($1::text IS NULL OR instance_id = $1) \
            AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=machine_effects.id)
+           AND NOT EXISTS (SELECT FROM machine_instances m WHERE m.id=machine_effects.instance_id AND m.status IN ('faulted','draining'))
            AND effect->>'effect' IS DISTINCT FROM 'call' \
          ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED",
     )
@@ -991,6 +997,12 @@ pub async fn claim_calls(
          WHERE id IN (SELECT id FROM machine_effects \
                       WHERE status = 'pending' AND effect->>'effect' = 'call' \
                         AND NOT uncertain
+                        AND (NOT effect ? 'mutation' OR NOT EXISTS (
+                          SELECT FROM machine_effects prior WHERE prior.org_id=machine_effects.org_id
+                          AND prior.status='pending' AND prior.effect ? 'mutation' AND prior.id<machine_effects.id
+                          AND prior.effect#>>'{mutation,resource}'=machine_effects.effect#>>'{mutation,resource}'))
+                        AND EXISTS(SELECT FROM machine_instances m WHERE m.id=machine_effects.instance_id
+                          AND (m.status<>'faulted' OR (retry_policy='safe' AND (effect ? 'every' OR effect ? 'probeFor'))))
                         AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=machine_effects.id)
                         AND (claimed_until IS NULL OR (claimed_until <= now() AND retry_policy <> 'reconcile')) \
                         AND (not_before IS NULL OR not_before <= now()) \
@@ -1211,7 +1223,7 @@ pub async fn set_turn_task(conn: &mut PgConnection, id: &str, task: Option<&str>
 /// The instance waiting on `task`, if any.
 pub async fn waiting_on(conn: &mut PgConnection, task: &str) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
-        "SELECT id FROM machine_instances WHERE turn_task = $1 AND status = 'active'",
+        "SELECT id FROM machine_instances WHERE turn_task = $1 AND status IN ('active','faulted')",
     )
     .bind(task)
     .fetch_optional(conn)
@@ -1228,7 +1240,7 @@ pub async fn ended_turns(
         "SELECT mi.id, mi.org_id, t.id, t.state, t.result FROM machine_instances mi \
          JOIN tasks t ON t.id = mi.turn_task
          LEFT JOIN machine_turn_attempts a ON a.task_id=t.id
-         WHERE mi.status = 'active' AND (a.retry_at IS NULL OR a.canceled OR a.retry_at<=now()
+         WHERE mi.status IN ('active','faulted') AND (a.retry_at IS NULL OR a.canceled OR a.retry_at<=now()
             OR a.request->'visit' IS DISTINCT FROM mi.snapshot->'visit' OR a.request->>'state'<>mi.state
             OR a.request->>'definition'<>mi.def_hash)
          AND t.state IN
@@ -1351,7 +1363,7 @@ pub async fn deliver_swarm_event(
     };
     if let Some((item_kind, name)) = swarm_event_item(kind, payload) {
         let instance: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status = 'active'",
+            "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status IN ('active','faulted')",
         )
         .bind(swarm)
         .fetch_optional(&mut *conn)
@@ -1374,7 +1386,7 @@ pub async fn deliver_swarm_event(
         }
         let instance: Option<String> = sqlx::query_scalar(
             "SELECT mi.id FROM sessions s JOIN machine_instances mi \
-             ON mi.host_kind = 'session' AND mi.host_id = s.id AND mi.status = 'active' \
+             ON mi.host_kind = 'session' AND mi.host_id = s.id AND mi.status IN ('active','faulted') \
              WHERE s.swarm_id = $1 AND s.swarm_alias = $2 AND s.state <> 'closed'",
         )
         .bind(swarm)

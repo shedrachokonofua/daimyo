@@ -104,7 +104,7 @@ pub fn delivers(moved: bool, machine_active: bool) -> bool {
 /// Whether a machine in `status` keeps its open approvals: only an active
 /// one does. A closed, completed or failed machine's are canceled.
 pub fn keeps_open(status: &str) -> bool {
-    status == "active"
+    matches!(status, "active" | "faulted")
 }
 
 /// What a `requestApproval` does given the machine's open approvals: a key

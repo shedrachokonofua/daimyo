@@ -11,8 +11,8 @@ pub async fn boundary(conn: &mut PgConnection, id: &str) -> Result<Option<Value>
     cut(conn, id, false).await
 }
 
-/// Repinning a swarm keeps its inbox and approval identities. Only a pump
-/// that reached a fixed point can leave external deliveries parked here.
+/// A repin preserves the inbox, live timers, registered operations and
+/// approval identities. Only a held machine or a settled wait is eligible.
 pub async fn upgrade_boundary(conn: &mut PgConnection, id: &str) -> Result<Option<Value>> {
     cut(conn, id, true).await
 }
@@ -32,8 +32,10 @@ async fn cut(conn: &mut PgConnection, id: &str, upgrade: bool) -> Result<Option<
         SELECT jsonb_build_object(
             'approvals',coalesce((SELECT jsonb_agg(jsonb_build_array(id,machine_key) ORDER BY id)
                 FROM approvals WHERE machine_instance_id=m.id AND state='open'),'[]'),
+            'parkedSignals',(SELECT count(*) FROM machine_inbox WHERE instance_id=m.id AND status='pending' AND kind='signal'),
             'parkedExternal',(SELECT count(*) FROM machine_inbox WHERE instance_id=m.id AND status='pending' AND kind='external'),
-            'epoch',m.epoch,'version',m.version,'journal',m.journal_seq,
+            'timers',(SELECT jsonb_agg(to_jsonb(t) ORDER BY t.name) FROM machine_timers t WHERE t.instance_id=m.id),
+            'lifetime',m.lifetime_at,'epoch',m.epoch,'version',m.version,'journal',m.journal_seq,
             'inbox',m.next_seq-1,'effects',coalesce((SELECT max(seq) FROM execution_history WHERE instance_id=m.id),0),
             'resources',jsonb_build_object(
                 'turn',CASE WHEN s.id IS NOT NULL THEN coalesce((SELECT max(turn) FROM tasks WHERE session_id=s.id AND superseded_at IS NULL),0) END,
@@ -49,15 +51,16 @@ async fn cut(conn: &mut PgConnection, id: &str, upgrade: bool) -> Result<Option<
                     FROM data_stores d JOIN doc_crdt r ON r.org_id=d.org_id AND r.store=d.name
                     WHERE d.state='active' AND m.host_kind='session' AND d.org_id=m.org_id AND d.scope_kind=m.host_kind AND d.scope_id=m.host_id)))
         FROM machine_instances m LEFT JOIN sessions s ON m.host_kind='session' AND s.id=m.host_id AND s.org_id=m.org_id
-        WHERE m.id=$1 AND m.status='active' AND m.turn_task IS NULL
+        WHERE m.id=$1 AND (m.status='active' OR ($2 AND m.status='faulted')) AND m.turn_task IS NULL
         AND NOT EXISTS (SELECT FROM session_restoring WHERE session_id=s.id)
-        AND NOT EXISTS (SELECT FROM machine_effects WHERE instance_id=m.id AND status='pending')
+        AND NOT EXISTS (SELECT FROM machine_effects WHERE instance_id=m.id AND status='pending'
+            AND NOT ($2 AND ((uncertain AND EXISTS(SELECT FROM machine_operations o WHERE o.effect_id=machine_effects.id AND o.status='unknown')) OR (m.status='faulted' AND claimed_until IS NULL AND attempts=0))))
         AND NOT EXISTS (SELECT FROM machine_inbox WHERE instance_id=m.id AND status='pending'
-            AND NOT ($2 AND m.host_kind='swarm' AND NOT m.needs_pump AND kind='external'))
+            AND NOT ($2 AND (m.status='faulted' OR (NOT m.needs_pump AND kind IN ('signal','external')))))
         AND NOT EXISTS (SELECT FROM approvals WHERE machine_instance_id=m.id AND state='open'
             AND NOT ($2 AND m.host_kind='swarm' AND kind='machine' AND machine_key IS NOT NULL))
-        AND NOT EXISTS (SELECT FROM leases WHERE holder_instance=m.id)
-        AND NOT EXISTS (SELECT FROM machine_timers WHERE instance_id=m.id)
+        AND ($2 OR NOT EXISTS (SELECT FROM leases WHERE holder_instance=m.id))
+        AND ($2 OR NOT EXISTS (SELECT FROM machine_timers WHERE instance_id=m.id))
         AND NOT EXISTS (SELECT FROM vfs_mounts WHERE session_id=s.id AND live_epoch IS NOT NULL)
         AND NOT EXISTS (SELECT FROM tasks WHERE session_id=s.id AND ended_at IS NULL)
         "#).bind(id).bind(upgrade).fetch_optional(conn).await?)

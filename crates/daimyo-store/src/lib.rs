@@ -45,6 +45,7 @@ pub mod schedules;
 pub mod session_jobs;
 pub mod session_steers;
 pub mod sessions;
+pub mod supervision;
 pub mod swarm_governance;
 pub mod swarm_ownership;
 pub mod swarm_persistence;

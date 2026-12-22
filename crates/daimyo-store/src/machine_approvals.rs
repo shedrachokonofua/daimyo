@@ -181,7 +181,7 @@ pub async fn sweep_candidates(
          LEFT JOIN machine_instances mi ON mi.id = a.machine_instance_id \
          WHERE a.kind = 'machine' AND a.state = 'open' \
            AND ((a.expires_at IS NOT NULL AND a.expires_at <= $1) \
-                OR mi.id IS NULL OR mi.status <> 'active') \
+                OR mi.id IS NULL OR mi.status NOT IN ('active','faulted')) \
          ORDER BY a.id LIMIT $2",
     )
     .bind(now)
