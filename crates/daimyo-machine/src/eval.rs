@@ -1992,8 +1992,20 @@ fn call(
         if inputs.is_null() {
             return Err("missing mutation inputs".into());
         }
+        use daimyo_types::machine::OperationGeneration;
+        let generation = match &m.generation {
+            OperationGeneration::Number(n) => json!(n),
+            OperationGeneration::Expression(source) => eval(source, scope, "mutation.generation")?,
+        };
+        if !generation.is_u64()
+            && !generation
+                .as_str()
+                .is_some_and(|v| !v.trim().is_empty() && v.len() <= 256)
+        {
+            return Err("mutation.generation must produce a nonnegative integer or a nonempty string of at most 256 bytes".into());
+        }
         Some(
-            json!({"kind":m.kind,"resource":resource,"operation":m.operation,"inputs":inputs,"generation":m.generation}),
+            json!({"kind":m.kind,"resource":resource,"operation":m.operation,"inputs":inputs,"generation":generation}),
         )
     } else {
         None
@@ -2011,7 +2023,9 @@ fn call(
             .timeout
             .map_or(CALL_TIMEOUT_SECS, |t| t.as_secs())
             .clamp(1, MAX_CALL_TIMEOUT_SECS),
-        idempotent: a.mutation.is_none() && a.idempotent,
+        idempotent: a.mutation.as_ref().map_or(a.idempotent, |m| {
+            m.kind != daimyo_types::machine::MutationKind::Once
+        }),
         attempts: 1 + a.retries.unwrap_or(CALL_RETRIES).min(MAX_CALL_RETRIES),
         capabilities,
     })

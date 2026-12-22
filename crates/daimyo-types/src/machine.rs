@@ -1093,5 +1093,31 @@ pub struct Mutation {
     pub inputs: String,
     /// Explicit generation, pinned in the decision.
     #[serde(default)]
-    pub generation: u32,
+    #[schemars(schema_with = "generation_schema")]
+    pub generation: OperationGeneration,
+}
+
+/// A generation comes from the recorded decision, never from the dispatcher.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OperationGeneration {
+    /// A fixed generation, zero by default.
+    Number(u32),
+    /// Snapshot-only CEL returning an integer or nonempty string.
+    Expression(String),
+}
+impl Default for OperationGeneration {
+    fn default() -> Self {
+        Self::Number(0)
+    }
+}
+
+fn generation_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    // kube's structural generator omits the meta-schema and hoists types
+    // out of anyOf. Use its native scalar union there.
+    if generator.settings().meta_schema.is_none() {
+        schemars::json_schema!({"x-kubernetes-int-or-string":true})
+    } else {
+        schemars::json_schema!({"anyOf":[{"type":"integer","minimum":0,"maximum":4294967295u32},{"type":"string"}]})
+    }
 }

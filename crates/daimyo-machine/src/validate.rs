@@ -783,6 +783,12 @@ fn check_action(
             if let Some(m) = &a.mutation {
                 f.cel(at, &m.resource);
                 f.cel(at, &m.inputs);
+                if let daimyo_types::machine::OperationGeneration::Expression(source) =
+                    &m.generation
+                {
+                    let path = format!("{at}.mutation.generation");
+                    check_generation(f, def, &path, source);
+                }
                 if m.operation.trim().is_empty() || m.operation.len() > 128 {
                     f.error(at, "invalid operation name");
                 }
@@ -892,6 +898,37 @@ fn check_action(
                     format!("{at}.storeWrite.op"),
                     "must be put, patch, delete, inc or dec",
                 ),
+            }
+        }
+    }
+}
+
+// Inspect transitive references as well: a derived name must not hide
+// a world projection or event-dependent generation.
+fn check_generation(f: &mut Findings, def: &MachineDef, path: &str, source: &str) {
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![source];
+    while let Some(expr) = todo.pop() {
+        let Some(refs) = f.references(path, expr) else {
+            continue;
+        };
+        if !refs.locals.is_empty()
+            || refs
+                .roots
+                .iter()
+                .any(|s| !matches!(s.as_str(), "data" | "input"))
+        {
+            f.error(
+                path,
+                "generation may depend only on data, input and derived expressions over them",
+            );
+            return;
+        }
+        for name in refs.derived {
+            if let Some(next) = def.derived.get(&name)
+                && seen.insert(name)
+            {
+                todo.push(next);
             }
         }
     }

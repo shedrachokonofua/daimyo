@@ -1292,9 +1292,8 @@ spec:
                                           generation:
                                             default: 0
                                             description: Explicit generation, pinned in the decision.
-                                            format: uint32
-                                            minimum: 0.0
-                                            type: integer
+                                            nullable: true
+                                            x-kubernetes-int-or-string: true
                                           inputs:
                                             description: CEL semantic input, including desired revision.
                                             type: string
@@ -3190,9 +3189,8 @@ spec:
                                           generation:
                                             default: 0
                                             description: Explicit generation, pinned in the decision.
-                                            format: uint32
-                                            minimum: 0.0
-                                            type: integer
+                                            nullable: true
+                                            x-kubernetes-int-or-string: true
                                           inputs:
                                             description: CEL semantic input, including desired revision.
                                             type: string
@@ -3889,9 +3887,8 @@ spec:
                                                 generation:
                                                   default: 0
                                                   description: Explicit generation, pinned in the decision.
-                                                  format: uint32
-                                                  minimum: 0.0
-                                                  type: integer
+                                                  nullable: true
+                                                  x-kubernetes-int-or-string: true
                                                 inputs:
                                                   description: CEL semantic input, including desired revision.
                                                   type: string

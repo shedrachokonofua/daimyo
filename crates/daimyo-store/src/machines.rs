@@ -757,10 +757,10 @@ pub async fn settle_stops(conn: &mut PgConnection, instance: Option<&str>) -> Re
             WHERE id IN (SELECT id FROM ready) AND status='pending' AND uncertain
          ), stopped AS (
             UPDATE machine_effects SET dispatch_canceled=true,
-                status=CASE WHEN retry_policy='reconcile' AND attempts>0 THEN 'pending' ELSE 'failed' END,
-                uncertain=(retry_policy='reconcile' AND attempts>0), claimed_until=NULL,
+                status=CASE WHEN (retry_policy='reconcile' OR effect ? 'mutation') AND attempts>0 THEN 'pending' ELSE 'failed' END,
+                uncertain=((retry_policy='reconcile' OR effect ? 'mutation') AND attempts>0), claimed_until=NULL,
                 error='canceled by host',
-                applied_at=CASE WHEN retry_policy='reconcile' AND attempts>0 THEN NULL ELSE now() END
+                applied_at=CASE WHEN (retry_policy='reconcile' OR effect ? 'mutation') AND attempts>0 THEN NULL ELSE now() END
             WHERE id IN (SELECT id FROM ready) AND status='pending' AND NOT uncertain
          )
          DELETE FROM machine_dispatch_stops WHERE effect_id IN (SELECT id FROM ready)",
@@ -989,7 +989,8 @@ pub async fn claim_calls(
         "WITH expired AS (
             UPDATE machine_effects SET uncertain=true, claimed_until=NULL
             WHERE id IN (SELECT id FROM machine_effects WHERE status='pending'
-                AND effect->>'effect'='call' AND retry_policy='reconcile'
+                AND effect->>'effect'='call' AND (retry_policy='reconcile' OR
+                     (effect ? 'mutation' AND attempts >= (effect->>'attempts')::int))
                 AND claimed_until <= now() ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
          )
          UPDATE machine_effects SET claimed_until = now() + $2 * interval '1 second', \
@@ -997,10 +998,17 @@ pub async fn claim_calls(
          WHERE id IN (SELECT id FROM machine_effects \
                       WHERE status = 'pending' AND effect->>'effect' = 'call' \
                         AND NOT uncertain
-                        AND (NOT effect ? 'mutation' OR NOT EXISTS (
+                        AND (NOT effect ? 'mutation' OR (
+                          NOT EXISTS (SELECT FROM machine_operations o
+                            WHERE o.org_id=machine_effects.org_id AND o.resource=machine_effects.effect#>>'{mutation,resource}'
+                            AND o.status IN ('pending','unknown') AND o.effect_id<>machine_effects.id)
+                          AND (EXISTS(SELECT FROM machine_operations o WHERE o.effect_id=machine_effects.id)
+                               OR NOT EXISTS (
                           SELECT FROM machine_effects prior WHERE prior.org_id=machine_effects.org_id
                           AND prior.status='pending' AND prior.effect ? 'mutation' AND prior.id<machine_effects.id
-                          AND prior.effect#>>'{mutation,resource}'=machine_effects.effect#>>'{mutation,resource}'))
+                          AND EXISTS(SELECT FROM machine_instances pm WHERE pm.id=prior.instance_id AND pm.status='active')
+                          AND prior.effect#>>'{mutation,resource}'=machine_effects.effect#>>'{mutation,resource}'))))
+                        AND NOT (effect ? 'mutation' AND attempts >= (effect->>'attempts')::int)
                         AND EXISTS(SELECT FROM machine_instances m WHERE m.id=machine_effects.instance_id
                           AND (m.status<>'faulted' OR (retry_policy='safe' AND (effect ? 'every' OR effect ? 'probeFor'))))
                         AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id=machine_effects.id)
@@ -1061,9 +1069,39 @@ pub async fn retry_call(
     error: &str,
     backoff: std::time::Duration,
 ) -> Result<()> {
+    release_call(conn, claim, error, backoff, false, false).await
+}
+
+/// An exhausted ambiguous mutation stays reserved until evidence arrives.
+pub async fn park_call(conn: &mut PgConnection, claim: &EffectRow, error: &str) -> Result<()> {
+    release_call(conn, claim, error, std::time::Duration::ZERO, true, false).await
+}
+
+/// Lost the resource reservation race before any send. Undo only this claim.
+pub async fn defer_call(conn: &mut PgConnection, claim: &EffectRow) -> Result<()> {
+    release_call(
+        conn,
+        claim,
+        "resource busy",
+        std::time::Duration::from_secs(2),
+        false,
+        true,
+    )
+    .await
+}
+
+async fn release_call(
+    conn: &mut PgConnection,
+    claim: &EffectRow,
+    error: &str,
+    backoff: std::time::Duration,
+    park: bool,
+    defer: bool,
+) -> Result<()> {
     sqlx::query(
         "UPDATE machine_effects SET error = $2, claimed_until = NULL,
-                uncertain = retry_policy = 'reconcile', \
+                attempts=attempts-CASE WHEN $6 THEN 1 ELSE 0 END,
+                uncertain = $5 OR (NOT $6 AND retry_policy = 'reconcile'), \
                 not_before = now() + $3 * interval '1 second' \
          WHERE id = $1 AND status = 'pending' AND attempts = $4 AND claimed_until > clock_timestamp()
            AND NOT dispatch_canceled
@@ -1073,6 +1111,7 @@ pub async fn retry_call(
     .bind(error)
     .bind(backoff.as_secs_f64())
     .bind(claim.attempts)
+    .bind(park).bind(defer)
     .execute(conn)
     .await?;
     Ok(())

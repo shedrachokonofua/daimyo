@@ -137,6 +137,46 @@ fn keep_pending(failure: &CallFailure, reconcile: bool, attempts_left: bool) -> 
     }
 }
 
+// The grant is an authorization path, not part of the logical request.
+// Match the HTTP transport's defaults and exclude host-owned headers.
+fn request_signature(
+    grant: &daimyo_types::crd::HttpGrant,
+    request: &Value,
+    kind: &Value,
+) -> String {
+    let mut base = grant.base_url.clone();
+    base.set_query(None);
+    base.set_fragment(None);
+    let method = request["method"]
+        .as_str()
+        .unwrap_or("GET")
+        .trim()
+        .to_ascii_uppercase();
+    let path = request["path"].as_str().unwrap_or("/");
+    let mut headers: Vec<_> = request["headers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case("idempotency-key")
+                && !k.eq_ignore_ascii_case("x-daimyo-fence-token")
+        })
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+    // Preserve distinct entries even if a caller repeats a header with
+    // different casing. A map would silently discard one value.
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
+    super::def_hash(&json!([
+        base.as_str().trim_end_matches('/'),
+        method,
+        path,
+        headers,
+        request.get("body").is_some(),
+        request["body"],
+        kind
+    ]))
+}
+
 async fn run_one(
     deps: &Arc<EngineDeps>,
     executor: &dyn CallExecutor,
@@ -217,29 +257,43 @@ async fn run_one(
                         spec["inputs"],
                         spec["generation"]
                     ]));
-                    let signature = super::def_hash(&json!([grant, request, spec["kind"]]));
+                    let signature = request_signature(
+                        grant.http.as_ref().expect("HTTP grant selected above"),
+                        &request,
+                        &spec["kind"],
+                    );
                     let inserted=sqlx::query("INSERT INTO machine_operations(org_id,operation_key,resource,identity_spec,request_hash,instance_id,effect_id,status)
                     VALUES($1,$2,$3,$4,$5,$6,$7,'pending') ON CONFLICT DO NOTHING")
                     .bind(&current.org_id).bind(&dispatch_key).bind(resource).bind(spec).bind(&signature)
                     .bind(&current.id).bind(effect.id).execute(&mut *tx).await.map_err(unavailable)?.rows_affected();
                     if inserted == 0 {
-                        let prior:Option<(String,String,Option<Value>)>=sqlx::query_as("SELECT request_hash,status,result FROM machine_operations WHERE org_id=$1 AND operation_key=$2")
-                         .bind(&current.org_id).bind(&dispatch_key).fetch_optional(&mut *tx).await.map_err(unavailable)?;
-                        break 'dispatch match prior {
-                            Some((hash, _, _)) if hash != signature => {
+                        let prior:Option<(String,String,Option<Value>,i64)>=sqlx::query_as(
+                            "SELECT request_hash,status,result,effect_id FROM machine_operations WHERE org_id=$1 AND operation_key=$2")
+                            .bind(&current.org_id).bind(&dispatch_key).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+                        match prior {
+                            Some((hash, _, _, _)) if hash != signature => {
                                 mismatch = true;
-                                Err(Refused(
+                                break 'dispatch Err(Refused(
                                     "operation identity reused with different parameters".into(),
-                                ))
+                                ));
                             }
-                            Some((_, status, result)) if status == "applied" => {
-                                Ok(result.unwrap_or(Value::Null))
+                            Some((_, status, _, owner))
+                                if status == "pending" && owner == effect.id => {}
+                            Some((_, status, result, _)) if status == "applied" => {
+                                break 'dispatch Ok(result.unwrap_or(Value::Null));
                             }
-                            Some((_, status, _)) if status == "refused" => {
-                                Err(Refused("operation previously refused".into()))
+                            Some((_, status, _, _)) if status == "refused" => {
+                                break 'dispatch Err(Refused(
+                                    "operation previously refused".into(),
+                                ));
                             }
-                            _ => Err(Refused("resource has an unresolved operation".into())),
-                        };
+                            _ => {
+                                machines::defer_call(&mut tx, effect)
+                                    .await
+                                    .map_err(unavailable)?;
+                                return tx.commit().await.map_err(unavailable);
+                            }
+                        }
                     }
                     tx.commit().await.map_err(unavailable)?;
                 }
@@ -273,12 +327,13 @@ async fn run_one(
                         break 'dispatch Err(Refused("ensure requires a strong entity tag".into()));
                     };
                     let probe = json!({"method":"GET","grant":request["grant"],"path":request["path"],"headers":{"If-Match":tag}});
-                    if executor
-                        .call(&call_caller, &grants, &probe, timeout)
-                        .await
-                        .is_err()
+                    if let Err(error) = executor.call(&call_caller, &grants, &probe, timeout).await
                     {
-                        break 'dispatch Err(Refused("precondition probe failed".into()));
+                        // Failure of the read never proves a previous write failed.
+                        break 'dispatch Err(match error {
+                            Refused(e) => Refused(e),
+                            _ => Retryable("precondition probe unavailable".into()),
+                        });
                     }
                 }
                 let request_future = executor.call(&call_caller, &grants, &request, timeout);
@@ -311,6 +366,32 @@ async fn run_one(
     else {
         return Ok(());
     };
+    if body.get("mutation").is_some()
+        && let Err(failure) = &outcome
+    {
+        let ambiguous = matches!(failure, Ambiguous(_));
+        let unresolved:Option<bool>=sqlx::query_scalar(
+            "UPDATE machine_operations SET ambiguous=ambiguous OR $2 WHERE effect_id=$1 AND status='pending'
+             AND EXISTS(SELECT FROM machine_effects WHERE id=$1 AND attempts=$3 AND claimed_until>clock_timestamp()
+                 AND status='pending' AND NOT dispatch_canceled FOR UPDATE)
+             RETURNING ambiguous").bind(effect.id).bind(ambiguous).bind(effect.attempts)
+            .fetch_optional(&mut *tx).await.map_err(unavailable)?;
+        // A refusal on a later attempt (e.g. an ensure precondition now
+        // fails) cannot prove the first dispatch did not take effect.
+        if unresolved == Some(true)
+            && (effect.reconcile || effect.attempts >= attempts || matches!(failure, Refused(_)))
+        {
+            machines::park_call(&mut tx, effect, &failure.to_string())
+                .await
+                .map_err(unavailable)?;
+            if mismatch {
+                daimyo_store::supervision::fault(&mut tx, &instance.id, "operationConflict", None)
+                    .await
+                    .map_err(unavailable)?;
+            }
+            return tx.commit().await.map_err(unavailable);
+        }
+    }
     match outcome {
         Err(failure) if keep_pending(&failure, effect.reconcile, effect.attempts < attempts) => {
             let backoff = Duration::from_secs(1u64 << effect.attempts.clamp(0, 6)).min(MAX_BACKOFF);

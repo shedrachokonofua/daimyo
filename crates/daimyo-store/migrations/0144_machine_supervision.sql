@@ -54,6 +54,7 @@ CREATE TABLE machine_operations (
     effect_id bigint NOT NULL UNIQUE,
     status text NOT NULL CHECK(status IN ('pending','applied','refused','unknown')),
     result jsonb,
+    ambiguous boolean NOT NULL DEFAULT false,
     deadline timestamptz NOT NULL DEFAULT now()+interval '10 minutes',
     escalated boolean NOT NULL DEFAULT false,
     probe_scheduled boolean NOT NULL DEFAULT false,
@@ -70,6 +71,11 @@ GRANT SELECT, INSERT, UPDATE ON machine_operations TO daimyo_api, daimyo_engine;
 
 CREATE FUNCTION machine_operation_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    IF NEW.status='pending' AND NOT NEW.uncertain THEN
+        -- Reclaim after losing the previous worker with no recorded outcome.
+        UPDATE machine_operations SET ambiguous=true WHERE effect_id=NEW.id AND status='pending';
+        RETURN NEW;
+    END IF;
     UPDATE machine_operations SET status=CASE WHEN NEW.uncertain THEN 'unknown'
         WHEN NEW.status='applied' THEN 'applied' ELSE 'refused' END,
         result=NEW.result->'receipt'
@@ -81,7 +87,8 @@ BEGIN
     RETURN NEW;
 END $$;
 CREATE TRIGGER operation_receipt AFTER UPDATE ON machine_effects
-    FOR EACH ROW WHEN (NEW.effect ? 'mutation' AND (NEW.uncertain OR NEW.status<>'pending'))
+    FOR EACH ROW WHEN (NEW.effect ? 'mutation' AND (NEW.uncertain OR NEW.status<>'pending' OR
+        (OLD.claimed_until IS NOT NULL AND NEW.attempts>OLD.attempts)))
     EXECUTE FUNCTION machine_operation_receipt();
 
 -- A repeat is created only after the preceding read settles. Use the original

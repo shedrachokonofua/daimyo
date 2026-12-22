@@ -9118,3 +9118,161 @@ async fn supervision_chaos_worker_crash_after_apply_only_probes_and_escalates() 
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].1["method"], "GET");
 }
+
+#[tokio::test]
+async fn supervision_retries_serialize_and_join_across_authorized_grants() {
+    use daimyo_engine::machine_host::calls;
+    struct Target(FakeCalls);
+    #[async_trait::async_trait]
+    impl calls::CallExecutor for Target {
+        fn authorize_operation(
+            &self,
+            _: &GrantSpec,
+            _: &str,
+        ) -> Result<(), daimyo_types::machine::CallFailure> {
+            Ok(())
+        }
+        async fn call(
+            &self,
+            caller: &calls::CallCaller,
+            grants: &[GrantSpec],
+            request: &serde_json::Value,
+            timeout: Duration,
+        ) -> Result<serde_json::Value, daimyo_types::machine::CallFailure> {
+            if request["method"] == "GET" {
+                self.0.seen.lock().unwrap().push((vec![], request.clone()));
+                return Ok(json!({}));
+            }
+            self.0.call(caller, grants, request, timeout).await
+        }
+    }
+    for kind in ["ensure", "deduplicated"] {
+        let h = SwarmHarness::new().await;
+        give_call_grants(&h, "recon").await;
+        let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+        sqlx::query("UPDATE agents SET spec=jsonb_set(spec,'{grants}',(spec->'grants') || jsonb_build_array(jsonb_set(spec#>'{grants,0}','{name}',to_jsonb('other'::text)))) WHERE org_id=$1 AND name='recon'").bind(h.org.as_str()).execute(&mut conn).await.unwrap();
+        let api = h.swarms();
+        let owner = h.owner();
+        let mut instances = vec![];
+        for (key, grant, revision) in [
+            ("first", "api", 1),
+            ("join", "other", 1),
+            ("next", "api", 2),
+        ] {
+            let swarm = api
+                .create(
+                    &owner,
+                    &CreateSwarm {
+                        org: h.org.clone(),
+                        project: h.project.clone(),
+                        members: vec![h.member("recon", None, false)],
+                        idempotency_key: key.into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let spec=serde_json::from_value(json!({"grantsFrom":"recon","machine":{"version":2,"maxLifetime":"1h","initial":"writing","onError":"done",
+ "data":{"schema":{"type":"object","properties":{"generation":{"type":"integer"}}},"initial":{"generation":revision.to_string()}},
+ "states":{"writing":{"enter":[{"call":{"grant":grant,"method":"POST","path":"'/v1/write'","headers":{"If-Match":"'\"v1\"'"},"retries":1,
+ "mutation":{"kind":kind,"resource":"'doc'","operation":"save","inputs":"{'version':1}","generation":"data.generation"}}}],
+ "timeout":{"after":"5m","to":"done"},"on":[{"event":{"kind":"callEnded"},"to":"done"}]},"done":{"terminal":true}}}})).unwrap();
+            let view = api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+            instances.push(view.instance_id);
+        }
+        let fake = Target(FakeCalls {
+            fail: 1.into(),
+            seen: Default::default(),
+        });
+        assert!(calls::tick(&h.deps, &fake).await.unwrap());
+        assert!(!calls::tick(&h.deps, &fake).await.unwrap());
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT status FROM machine_operations")
+                .fetch_one(&mut conn)
+                .await
+                .unwrap(),
+            "pending"
+        );
+        calls_due_now(&h).await;
+        for _ in 0..3 {
+            assert!(calls::tick(&h.deps, &fake).await.unwrap());
+        }
+        for instance in instances {
+            assert!(sqlx::query_scalar::<_,bool>("SELECT (payload->>'ok')::bool FROM machine_inbox WHERE instance_id=$1 AND kind='callEnded'").bind(instance).fetch_one(&mut conn).await.unwrap());
+        }
+        let seen = fake.0.seen.lock().unwrap();
+        let mut keys = vec![];
+        for (_, request) in seen.iter() {
+            if request["method"] == "POST" {
+                keys.push(&request["headers"]["Idempotency-Key"]);
+            } else {
+                assert_eq!(request["headers"]["If-Match"], "\"v1\"");
+            }
+        }
+        assert_eq!(seen.len(), if kind == "ensure" { 6 } else { 3 });
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], keys[1]);
+        assert_ne!(keys[1], keys[2]);
+    }
+}
+
+#[tokio::test]
+async fn supervision_exhausted_ambiguity_keeps_reservation_until_evidence() {
+    use daimyo_engine::machine_host::{calls, history::Request};
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let mut ids = vec![];
+    for key in ["one", "two"] {
+        let swarm = api
+            .create(
+                &owner,
+                &CreateSwarm {
+                    org: h.org.clone(),
+                    project: h.project.clone(),
+                    members: vec![h.member("recon", None, false)],
+                    idempotency_key: key.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let spec=serde_json::from_value(json!({"grantsFrom":"recon","machine":{
+            "version":2,"maxLifetime":"1h","initial":"writing","onError":"done","states":{
+                "writing":{"enter":[{"call":{"grant":"api","method":"POST","path":"'/v1/write'","body":format!("'{key}'"),"retries":1,
+                    "mutation":{"kind":"deduplicated","resource":"'doc'","operation":"save","inputs":"1"}}}],
+                    "timeout":{"after":"5m","to":"done"}},"done":{"terminal":true}}}})).unwrap();
+        api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+        ids.push(swarm.id);
+    }
+    let fake = FakeCalls {
+        fail: 2.into(),
+        seen: Default::default(),
+    };
+    for _ in 0..2 {
+        calls_due_now(&h).await;
+        assert!(calls::tick(&h.deps, &fake).await.unwrap());
+    }
+    assert!(!calls::tick(&h.deps, &fake).await.unwrap());
+    let view = api.machine(&owner, &ids[0]).await.unwrap();
+    assert!(!view.pending.iter().any(|i| i.kind == "callEnded"));
+    let op = &view.supervision["operations"][0];
+    assert_eq!(op["status"], "unknown");
+    api.execution(
+        &owner,
+        &ids[0],
+        Request::Reconcile {
+            effect: op["effect"].as_i64().unwrap(),
+            ok: true,
+            result: json!({}),
+            evidence: "verified".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(calls::tick(&h.deps, &fake).await.unwrap());
+    let other = api.machine(&owner, &ids[1]).await.unwrap();
+    assert_eq!(other.supervision["fault"]["code"], "operationConflict");
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+}
