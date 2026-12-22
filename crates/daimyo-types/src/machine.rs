@@ -706,6 +706,21 @@ pub struct RequestBoardManyAction {
     pub bind: Option<String>,
 }
 
+/// What one call attempt establishes about the requested operation.
+/// The diagnostic is for the receipt and never drives the retry policy.
+#[derive(Debug, thiserror::Error)]
+pub enum CallFailure {
+    /// Local validation or an explicit, permanent upstream refusal.
+    #[error("{0}")]
+    Refused(String),
+    /// A temporary rejection before the operation ran (e.g. rate limiting).
+    #[error("{0}")]
+    Retryable(String),
+    /// Dispatch may have taken effect. Only replayable calls may retry.
+    #[error("{0}")]
+    Ambiguous(String),
+}
+
 /// `call`: one HTTP request or MCP `tools/call` through a grant, made
 /// out of band by the host (no turn, no LLM) with the host's credential for
 /// the grant, within the state's capabilities. The outcome arrives as

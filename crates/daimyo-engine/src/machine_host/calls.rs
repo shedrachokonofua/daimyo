@@ -16,8 +16,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use CallFailure::{Ambiguous, Refused, Retryable};
 use daimyo_store::machines::{self, EffectRow, InstanceRow};
 use daimyo_types::crd::{AgentTrust, GrantSpec};
+pub use daimyo_types::machine::CallFailure;
 use daimyo_types::machine::{AuthorKind, Capabilities, EventKind};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
@@ -51,14 +53,15 @@ pub struct CallCaller {
 pub trait CallExecutor: Send + Sync {
     /// Calls `request` (`grant`, `method`, `path`, `headers`, `body`,
     /// `tool`, `arguments`) against its grant among `grants`, within
-    /// `timeout`, on behalf of `caller`. Returns the structured result.
+    /// `timeout`, on behalf of `caller`. Report an ambiguous failure whenever
+    /// the target might have applied the request, regardless of retry policy.
     async fn call(
         &self,
         caller: &CallCaller,
         grants: &[GrantSpec],
         request: &Value,
         timeout: Duration,
-    ) -> Result<Value, String>;
+    ) -> Result<Value, CallFailure>;
 }
 
 /// Calls claimed per pass.
@@ -119,8 +122,15 @@ pub async fn run(
     }
 }
 
-/// What stops a call before it is made: it is final, not retried.
-struct Refused(String);
+/// retry_call parks a reconcile claim as uncertain. Only an ambiguous
+/// outcome takes that path, even if the retry budget is exhausted.
+fn keep_pending(failure: &CallFailure, reconcile: bool, attempts_left: bool) -> bool {
+    match failure {
+        Refused(_) => false,
+        Retryable(_) => !reconcile && attempts_left,
+        Ambiguous(_) => reconcile || attempts_left,
+    }
+}
 
 async fn run_one(
     deps: &Arc<EngineDeps>,
@@ -152,12 +162,10 @@ async fn run_one(
                 .map_err(unavailable)?;
             return Ok(());
         }
-        prepare(deps, &mut conn, &instance, body)
-            .await
-            .map(|(grants, token, call_caller)| (instance, grants, token, call_caller))
+        prepare(deps, &mut conn, &instance, body).await
     };
-    let outcome = match &prepared {
-        Ok((_instance, grants, token, call_caller)) => {
+    let outcome = match prepared {
+        Ok((grants, token, call_caller)) => {
             let mut request = body["request"].clone();
             if request["headers"].is_null() {
                 request["headers"] = json!({});
@@ -176,7 +184,7 @@ async fn run_one(
                 }
                 headers.insert("Idempotency-Key".into(), json!(key));
             }
-            let request_future = executor.call(call_caller, grants, &request, timeout);
+            let request_future = executor.call(&call_caller, &grants, &request, timeout);
             tokio::pin!(request_future);
             loop {
                 let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
@@ -188,12 +196,12 @@ async fn run_one(
                 }
                 drop(conn);
                 tokio::select! {
-                    result=&mut request_future => break result.map_err(|e|(e,true)),
+                    result=&mut request_future => break result,
                     ()=tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
             }
         }
-        Err(Refused(reason)) => Err((reason.clone(), false)),
+        Err(failure) => Err(failure),
     };
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     // Serialize settlement with host shutdown and turn cancellation. If a
@@ -206,16 +214,16 @@ async fn run_one(
         return Ok(());
     };
     match outcome {
-        Err((error, true)) if effect.reconcile || effect.attempts < attempts => {
+        Err(failure) if keep_pending(&failure, effect.reconcile, effect.attempts < attempts) => {
             let backoff = Duration::from_secs(1u64 << effect.attempts.clamp(0, 6)).min(MAX_BACKOFF);
-            machines::retry_call(&mut tx, effect, &error, backoff)
+            machines::retry_call(&mut tx, effect, &failure.to_string(), backoff)
                 .await
                 .map_err(unavailable)?;
         }
         outcome => {
             let (ok, result, error) = match outcome {
                 Ok(result) => (true, result, None),
-                Err((error, _)) => (false, Value::Null, Some(error)),
+                Err(failure) => (false, Value::Null, Some(failure.to_string())),
             };
             let summary = json!({"ok": ok, "attempts": effect.attempts});
             if machines::finish_call(&mut tx, effect, &summary, error.as_deref())
@@ -236,7 +244,7 @@ async fn prepare(
     conn: &mut PgConnection,
     instance: &InstanceRow,
     body: &Value,
-) -> Result<(Vec<GrantSpec>, Option<i64>, CallCaller), Refused> {
+) -> Result<(Vec<GrantSpec>, Option<i64>, CallCaller), CallFailure> {
     let refused = |e: Problem| Refused(e.detail.unwrap_or_else(|| format!("{:?}", e.kind)));
     let principal: Principal = serde_json::from_value(instance.principal.clone())
         .map_err(|e| Refused(format!("the machine's principal is unreadable: {e}")))?;
@@ -437,4 +445,25 @@ pub(super) async fn deliver_end(
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguity_outlives_the_retry_budget_only_for_reconcile_claims() {
+        let unknown = Ambiguous("outcome unknown".into());
+        let limited = Retryable("rate limited".into());
+        let refused = Refused("grant denied".into());
+        for attempts_left in [false, true] {
+            assert!(keep_pending(&unknown, true, attempts_left));
+            assert!(!keep_pending(&limited, true, attempts_left));
+            assert!(!keep_pending(&refused, true, attempts_left));
+
+            assert_eq!(keep_pending(&unknown, false, attempts_left), attempts_left);
+            assert_eq!(keep_pending(&limited, false, attempts_left), attempts_left);
+            assert!(!keep_pending(&refused, false, attempts_left));
+        }
+    }
 }

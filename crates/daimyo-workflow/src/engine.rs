@@ -2161,7 +2161,10 @@ impl PendingCall {
                 ),
             )
             .await
-            .unwrap_or_else(|_| Err(graph::CALL_OUTCOME_UNKNOWN.to_owned()))
+            .map_or_else(
+                |_| Err(graph::CALL_OUTCOME_UNKNOWN.to_owned()),
+                |result| result.map_err(|error| error.to_string()),
+            )
         };
 
         let mut tx = deps.store.engine_tx().await.map_err(into_problem)?;

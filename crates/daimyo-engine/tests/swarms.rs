@@ -6341,7 +6341,7 @@ impl daimyo_engine::machine_host::calls::CallExecutor for FakeCalls {
         grants: &[GrantSpec],
         request: &serde_json::Value,
         _timeout: Duration,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, daimyo_types::machine::CallFailure> {
         self.seen.lock().unwrap().push((
             grants.iter().map(|g| g.name.clone()).collect(),
             request.clone(),
@@ -6350,7 +6350,9 @@ impl daimyo_engine::machine_host::calls::CallExecutor for FakeCalls {
         if left > 0 {
             self.fail
                 .store(left - 1, std::sync::atomic::Ordering::SeqCst);
-            return Err("upstream returned status 503".into());
+            return Err(daimyo_types::machine::CallFailure::Ambiguous(
+                "upstream returned status 503".into(),
+            ));
         }
         Ok(json!({"answer": 42, "path": request["path"]}))
     }
@@ -7228,6 +7230,177 @@ async fn execution_restore_fences_old_plans_and_preserves_the_journal() {
         .await
         .unwrap();
     assert_eq!(upgraded["epoch"], 3);
+}
+
+/// Run the production grant executor against a loopback HTTP server. These
+/// grants need no secret or task token.
+struct HttpCalls(reqwest::Client);
+
+#[async_trait::async_trait]
+impl daimyo_engine::machine_host::calls::CallExecutor for HttpCalls {
+    async fn call(
+        &self,
+        _: &daimyo_engine::machine_host::calls::CallCaller,
+        grants: &[GrantSpec],
+        request: &Value,
+        timeout: Duration,
+    ) -> Result<Value, daimyo_types::machine::CallFailure> {
+        daimyo_workflow::call::execute_resolved(
+            &self.0,
+            &daimyo_broker::StaticSecrets::new(),
+            None,
+            None,
+            None,
+            grants,
+            &serde_json::from_value(request.clone()).unwrap(),
+            timeout,
+            "machine",
+        )
+        .await
+        .map(|execution| execution.output)
+    }
+}
+
+#[tokio::test]
+async fn machine_http_refusals_end_once_and_only_ambiguous_writes_need_reconciliation() {
+    use daimyo_engine::machine_host::calls;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let h = SwarmHarness::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        // Hold timeout sockets open until the client abandons the attempt.
+        let mut stalled = Vec::new();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let path = line
+                .strip_prefix("POST /v1/")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            match path {
+                "reset" => socket.set_zero_linger().unwrap(),
+                "timeout" => stalled.push(socket),
+                "short" => socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx").await.unwrap(),
+                code => socket.write_all(format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap(),
+            }
+        }
+    });
+    give_call_grants(&h, "recon").await;
+    let mut db = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE agents SET spec=jsonb_set(spec,'{grants,0,http,baseUrl}',to_jsonb($1::text)) WHERE name='recon'")
+        .bind(base).execute(&mut *db).await.unwrap();
+    drop(db);
+
+    let refused = ["400", "409", "422", "429", "denied"];
+    let ambiguous = ["500", "502", "503", "408", "reset", "timeout", "short"];
+    let retry = ["503", "429", "timeout"];
+    let mut enter = Vec::new();
+    let mut add = |name: String, case: &str, idempotent: bool| {
+        let path = if case == "denied" {
+            "'/outside'".into()
+        } else {
+            format!("'/v1/{case}'")
+        };
+        let timeout = if case == "timeout" { "1s" } else { "10s" };
+        enter.push(json!({"call":{
+            "name":name, "grant":"api", "method":"POST", "path":path,
+            "timeout":timeout, "idempotent":idempotent, "retries":1
+        }}));
+    };
+    for case in refused.iter().chain(&ambiguous) {
+        add(format!("write{case}"), case, false);
+    }
+    for case in retry.iter().chain(["409"].iter()) {
+        add(format!("safe{case}"), case, true);
+    }
+    let spec = serde_json::from_value(json!({"grantsFrom":"recon","machine":{
+        "initial":"write","states":{"write":{"enter":enter,"on":[]}}
+    }}))
+    .unwrap();
+    let id = board_swarm(&h, false).await.id;
+    let instance = h
+        .swarms()
+        .attach_machine(&h.owner(), &id, &spec)
+        .await
+        .unwrap()
+        .instance_id;
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let executor = HttpCalls(daimyo_workflow::default_call_http_client());
+    assert!(calls::tick(&h.deps, &executor).await.unwrap());
+
+    let state = async |name: &str| {
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        sqlx::query_as::<_, (String, bool, i32)>(
+            "SELECT status,uncertain,attempts FROM machine_effects
+             WHERE instance_id=$1 AND effect->>'effect'='call' AND effect->>'name'=$2",
+        )
+        .bind(&instance)
+        .bind(name)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap()
+    };
+    let check_end = async |name: &str, attempts: i32, detail: &str| {
+        assert_eq!(
+            state(name).await,
+            ("failed".into(), false, attempts),
+            "{name}"
+        );
+        let ended = inbox_items(&h, &instance, name).await;
+        assert_eq!(ended.len(), 1, "{name}");
+        let payload = &ended[0].1;
+        assert_eq!(payload["ok"], false);
+        assert_eq!(payload["attempts"], attempts);
+        let error = payload["error"].as_str().unwrap();
+        assert!(error.contains(detail), "{name}: {error}");
+    };
+    for case in refused {
+        check_end(
+            &format!("write{case}"),
+            1,
+            if case == "denied" {
+                "pathPrefixes"
+            } else {
+                case
+            },
+        )
+        .await;
+    }
+    check_end("safe409", 1, "409").await;
+    for case in retry {
+        let name = format!("safe{case}");
+        assert_eq!(state(&name).await, ("pending".into(), false, 1), "{name}");
+        assert!(inbox_items(&h, &instance, &name).await.is_empty());
+    }
+    for case in ambiguous {
+        let name = format!("write{case}");
+        assert_eq!(state(&name).await, ("pending".into(), true, 1), "{name}");
+        assert!(inbox_items(&h, &instance, &name).await.is_empty());
+    }
+    calls_due_now(&h).await;
+    assert!(calls::tick(&h.deps, &executor).await.unwrap());
+    calls_due_now(&h).await;
+    assert!(!calls::tick(&h.deps, &executor).await.unwrap());
+    server.abort();
+    for case in retry {
+        check_end(
+            &format!("safe{case}"),
+            2,
+            if case == "timeout" { "failed" } else { case },
+        )
+        .await;
+    }
+    for case in ambiguous {
+        let name = format!("write{case}");
+        assert_eq!(state(&name).await, ("pending".into(), true, 1), "{name}");
+        assert!(inbox_items(&h, &instance, &name).await.is_empty());
+    }
 }
 
 #[tokio::test]

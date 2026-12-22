@@ -1622,19 +1622,20 @@ impl daimyo_engine::machine_host::calls::CallExecutor for MachineCalls {
         grants: &[daimyo_types::crd::GrantSpec],
         request: &serde_json::Value,
         timeout: std::time::Duration,
-    ) -> Result<serde_json::Value, String> {
-        let resolved: daimyo_workflow::call::ResolvedCall =
-            serde_json::from_value(request.clone()).map_err(|e| format!("call request: {e}"))?;
+    ) -> Result<serde_json::Value, daimyo_types::machine::CallFailure> {
+        use daimyo_types::machine::CallFailure::{Refused, Retryable};
+        let resolved: daimyo_workflow::call::ResolvedCall = serde_json::from_value(request.clone())
+            .map_err(|e| Refused(format!("call request: {e}")))?;
         let openbao_path = {
             let mut conn = self
                 .workflow
                 .store
                 .engine_conn()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| Retryable(e.to_string()))?;
             orgs::get(&mut conn, &caller.org)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| Retryable(e.to_string()))?
                 .and_then(|row| serde_json::from_value::<daimyo_types::crd::OrgSpec>(row.spec).ok())
                 .map(|spec| spec.secrets.openbao_path)
         };
