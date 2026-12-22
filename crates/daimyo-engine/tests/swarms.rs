@@ -7286,6 +7286,8 @@ async fn machine_http_refusals_end_once_and_only_ambiguous_writes_need_reconcili
             match path {
                 "reset" => socket.set_zero_linger().unwrap(),
                 "timeout" => stalled.push(socket),
+                // The status reached the worker, but the declared body was cut short.
+                "409" | "429" => socket.write_all(format!("HTTP/1.1 {path} Error\r\nContent-Length: 10\r\n\r\nx").as_bytes()).await.unwrap(),
                 "short" => socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx").await.unwrap(),
                 code => socket.write_all(format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap(),
             }

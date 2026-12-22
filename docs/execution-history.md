@@ -47,10 +47,10 @@ An HTTP GET, HEAD or OPTIONS call is replayable. For other HTTP methods and MCP 
 | Attempt outcome | Replayable call | Other mutation |
 |---|---|---|
 | Local validation, grant or policy refusal, or HTTP 4xx except 408 and 429 | Fail immediately | Fail immediately |
-| HTTP 429 or temporary failure obtaining credentials before dispatch | Retry within budget | Fail immediately |
+| HTTP 429 or failure resolving grant credentials before dispatch | Retry within budget | Fail immediately |
 | HTTP 408, 5xx, lost connection, timeout during dispatch, incomplete body or malformed declared JSON | Retry within budget | Wait for reconciliation |
 
-A failure that settles delivers one `callEnded` with `ok: false` and an error to an active machine. HTTP 429 explicitly refuses the attempt for rate limiting. A timeout or a broken response leaves the write outcome unknown. A lost or expired claim on a non-replayable mutation also pauses without a receipt, even if no retries remain. Verify the operation at its destination before submitting the result. A late claimant cannot overwrite a newer attempt. MCP tool-list hints are advisory on interrupted harness calls.
+A failure that settles delivers one `callEnded` with `ok: false` and an error to an active machine. A 4xx response other than 408 establishes refusal even if its body is unreadable. HTTP 429 explicitly refuses the attempt for rate limiting. A timeout or a broken response leaves the write outcome unknown. A lost or expired claim on a non-replayable mutation also pauses without a receipt, even if no retries remain. Verify the operation at its destination before submitting the result. A late claimant cannot overwrite a newer attempt. MCP tool-list hints are advisory on interrupted harness calls.
 
 For journaled TypeScript tasks, await `ctx.emit` for tool intent before dispatch and for its result before continuing. The SDK orders posts and fails the next durability boundary if a prior block was lost. Strands calls `ctx.commitModelResponse` after a successful model response. This flushes the preceding blocks with a journal-only marker and leaves the application checkpoint alone. Streaming text deltas stay live-only. Strands and Molecule also save the completed model answer, tool intents and tool results in the journaled workspace. On replacement, the runner resumes the last saved step. A tool with an intent and no result returns an interruption for verification. A model request interrupted before its answer was saved may run again. External CLI harnesses depend on their own resume protocol.
 

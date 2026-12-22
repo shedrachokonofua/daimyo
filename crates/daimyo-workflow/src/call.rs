@@ -241,21 +241,13 @@ pub async fn execute_resolved(
     }
 }
 
-fn permanent_refusal(status: http::StatusCode) -> bool {
-    status.is_client_error()
-        && !matches!(
-            status,
-            http::StatusCode::REQUEST_TIMEOUT | http::StatusCode::TOO_MANY_REQUESTS
-        )
-}
-
 fn is_json(content_type: &str) -> bool {
     let mime = content_type.split(';').next().unwrap_or_default().trim();
     mime == "application/json" || mime.ends_with("+json")
 }
 
-/// A complete upstream response can establish refusal. Any loss of the
-/// response after dispatch, including while reading its body, cannot.
+/// A client refusal is established by the status alone. Losing its error
+/// page affects the diagnostic, not whether the write needs reconciliation.
 async fn send(
     request: reqwest::RequestBuilder,
     description: &str,
@@ -276,20 +268,21 @@ async fn send(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let bytes = read_bounded_body(response).await.map_err(Ambiguous)?;
-    if status.is_success() {
-        return Ok((status, content_type, bytes));
-    }
-
-    let lossy = String::from_utf8_lossy(&bytes);
-    let snippet = truncate_utf8(&lossy, ERROR_SNIPPET_BYTES);
+    let detail = match read_bounded_body(response).await {
+        Ok(bytes) if status.is_success() => return Ok((status, content_type, bytes)),
+        Ok(bytes) => {
+            truncate_utf8(&String::from_utf8_lossy(&bytes), ERROR_SNIPPET_BYTES).to_owned()
+        }
+        Err(error) => error,
+    };
     let message = format!(
-        "{description} returned status {}: {snippet}",
+        "{description} returned status {}: {detail}",
         status.as_u16()
     );
     Err(match status {
+        http::StatusCode::REQUEST_TIMEOUT => Ambiguous(message),
         http::StatusCode::TOO_MANY_REQUESTS => Retryable(message),
-        status if permanent_refusal(status) => Refused(message),
+        status if status.is_client_error() => Refused(message),
         _ => Ambiguous(message),
     })
 }
@@ -331,7 +324,8 @@ async fn execute_http(
         &call.grant,
         timeout,
     )
-    .await?;
+    .await
+    .map_err(Retryable)?;
     let mut headers = build_headers(&call.headers, step_path, auth.as_ref()).map_err(Refused)?;
     if let Some((auth_name, auth_value)) = auth {
         headers.insert(auth_name, auth_value);
@@ -446,7 +440,8 @@ async fn execute_mcp(
         &call.grant,
         timeout,
     )
-    .await?;
+    .await
+    .map_err(Retryable)?;
     let mut headers = build_headers(&call.headers, step_path, auth.as_ref()).map_err(Refused)?;
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     headers
@@ -554,7 +549,7 @@ async fn resolve_auth(
     auth: Option<&GrantAuth>,
     grant_name: &str,
     timeout: Duration,
-) -> Result<Option<(HeaderName, HeaderValue)>, CallFailure> {
+) -> Result<Option<(HeaderName, HeaderValue)>, String> {
     let Some(auth) = auth else {
         return Ok(None);
     };
@@ -566,29 +561,26 @@ async fn resolve_auth(
         } => {
             if let Some(org_prefix) = org_openbao_path {
                 secret.check_in_org(org_prefix).map_err(|reason| {
-                    Refused(format!(
-                        "grant {grant_name:?} secret path is outside org scope: {reason}"
-                    ))
+                    format!("grant {grant_name:?} secret path is outside org scope: {reason}")
                 })?;
             }
-            let secret_val = secrets.read(&secret.path, &secret.key).await.map_err(|_| {
-                Retryable(format!("failed to read secret for grant {grant_name:?}"))
-            })?;
+            let secret_val = secrets
+                .read(&secret.path, &secret.key)
+                .await
+                .map_err(|_| format!("failed to read secret for grant {grant_name:?}"))?;
             let header_name = HeaderName::from_bytes(header.name.to_ascii_lowercase().as_bytes())
                 .map_err(|_| {
-                Refused(format!(
+                format!(
                     "grant {grant_name:?} auth header name {:?} is invalid",
                     header.name
-                ))
+                )
             })?;
             let formatted = match prefix.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
                 Some(prefix) => format!("{prefix} {}", secret_val.expose()),
                 None => secret_val.expose().to_owned(),
             };
             let mut header_value = HeaderValue::from_str(&formatted).map_err(|_| {
-                Refused(format!(
-                    "grant {grant_name:?} secret contains invalid HTTP header bytes"
-                ))
+                format!("grant {grant_name:?} secret contains invalid HTTP header bytes")
             })?;
             header_value.set_sensitive(true);
             Ok(Some((header_name, header_value)))
@@ -601,24 +593,20 @@ async fn resolve_auth(
         } => {
             let client_id = client_id.trim();
             if client_id.is_empty() {
-                return Err(Refused(format!(
+                return Err(format!(
                     "grant {grant_name:?} oauth2ClientCredentials requires a non-empty clientId"
-                )));
+                ));
             }
             if let Some(org_prefix) = org_openbao_path {
                 client_secret.check_in_org(org_prefix).map_err(|reason| {
-                    Refused(format!(
-                        "grant {grant_name:?} secret path is outside org scope: {reason}"
-                    ))
+                    format!("grant {grant_name:?} secret path is outside org scope: {reason}")
                 })?;
             }
             let secret_val = secrets
                 .read(&client_secret.path, &client_secret.key)
                 .await
                 .map_err(|_| {
-                    Retryable(format!(
-                        "failed to read OAuth2 client secret for grant {grant_name:?}"
-                    ))
+                    format!("failed to read OAuth2 client secret for grant {grant_name:?}")
                 })?;
 
             let form_body = {
@@ -645,45 +633,34 @@ async fn resolve_auth(
                 .send()
                 .await
                 .map_err(|err| {
-                    Retryable(format!(
-                        "OAuth2 token request for grant {grant_name:?} failed: {err}"
-                    ))
+                    format!("OAuth2 token request for grant {grant_name:?} failed: {err}")
                 })?;
 
             let status = response.status();
-            let bytes = read_bounded_body(response).await.map_err(Retryable)?;
+            let bytes = read_bounded_body(response).await?;
             if !status.is_success() {
-                // Even if the token exchange timed out, the target request
-                // has not been sent. Never reconcile a credential failure.
-                let message = format!(
+                return Err(format!(
                     "OAuth2 token exchange for grant {grant_name:?} returned status {}",
                     status.as_u16()
-                );
-                return Err(if permanent_refusal(status) {
-                    Refused(message)
-                } else {
-                    Retryable(message)
-                });
+                ));
             }
 
             let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| {
-                Refused(format!(
-                    "OAuth2 token response for grant {grant_name:?} is not valid JSON"
-                ))
+                format!("OAuth2 token response for grant {grant_name:?} is not valid JSON")
             })?;
             let access_token = parsed
                 .get("access_token")
                 .and_then(Value::as_str)
                 .filter(|token| !token.trim().is_empty())
-                .ok_or_else(|| Refused(format!(
+                .ok_or_else(|| {
+                    format!(
                         "OAuth2 token response for grant {grant_name:?} did not contain a non-empty access_token"
-                    )))?;
+                    )
+                })?;
 
-            let mut header_value = HeaderValue::from_str(&format!("Bearer {access_token}"))
-                .map_err(|_| {
-                    Refused(format!(
-                        "OAuth2 access_token for grant {grant_name:?} contains invalid HTTP header bytes"
-                    ))
+            let mut header_value =
+                HeaderValue::from_str(&format!("Bearer {access_token}")).map_err(|_| {
+                    format!("OAuth2 access_token for grant {grant_name:?} contains invalid HTTP header bytes")
                 })?;
             header_value.set_sensitive(true);
             Ok(Some((AUTHORIZATION, header_value)))
@@ -691,28 +668,28 @@ async fn resolve_auth(
         GrantAuth::TaskToken { audience } => {
             let audience = audience.trim();
             if audience.is_empty() {
-                return Err(Refused(format!(
+                return Err(format!(
                     "grant {grant_name:?} taskToken requires a non-empty audience"
-                )));
+                ));
             }
-            let issuer = task_issuer.ok_or_else(|| Refused(format!(
+            let issuer = task_issuer.ok_or_else(|| {
+                format!(
                     "grant {grant_name:?} uses taskToken auth, but no task token issuer is configured"
-                )))?;
+                )
+            })?;
             let id = identity.ok_or_else(|| {
-                Refused(format!(
+                format!(
                     "grant {grant_name:?} uses taskToken auth, but caller identity is unavailable"
-                ))
+                )
             })?;
             let org: OrgName = id
                 .org
                 .parse()
-                .map_err(|err| Refused(format!("invalid org {:?} for taskToken: {err}", id.org)))?;
-            let project: ProjectName = id.project.parse().map_err(|err| {
-                Refused(format!(
-                    "invalid project {:?} for taskToken: {err}",
-                    id.project
-                ))
-            })?;
+                .map_err(|err| format!("invalid org {:?} for taskToken: {err}", id.org))?;
+            let project: ProjectName = id
+                .project
+                .parse()
+                .map_err(|err| format!("invalid project {:?} for taskToken: {err}", id.project))?;
             let ttl = chrono::Duration::from_std(timeout)
                 .unwrap_or_else(|_| chrono::Duration::seconds(60))
                 + chrono::Duration::seconds(60);
@@ -730,20 +707,20 @@ async fn resolve_auth(
                 swarm_id: id.swarm_id.clone(),
             };
             let token = issuer.issue_call_token(claims).await.map_err(|err| {
-                Retryable(format!(
-                    "failed to mint taskToken for grant {grant_name:?}: {err}"
-                ))
+                format!("failed to mint taskToken for grant {grant_name:?}: {err}")
             })?;
             let mut header_value =
-                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Refused(format!(
+                HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                    format!(
                         "minted taskToken for grant {grant_name:?} contains invalid HTTP header bytes"
-                    )))?;
+                    )
+                })?;
             header_value.set_sensitive(true);
             Ok(Some((AUTHORIZATION, header_value)))
         }
-        GrantAuth::Gitlab {} => Err(Refused(format!(
+        GrantAuth::Gitlab {} => Err(format!(
             "grant {grant_name:?} uses auth unsupported by workflow call steps (only `secret`, `oauth2ClientCredentials`, `taskToken`, or unauthenticated grants are supported)"
-        ))),
+        )),
     }
 }
 
@@ -966,53 +943,83 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn token_exchange_failure_never_makes_the_target_write_uncertain() {
+    async fn unreadable_body_preserves_refusals_and_leaves_other_outcomes_ambiguous() {
+        let server = MockServer::start().await;
+        let client = default_http_client();
+        for code in [200, 400, 408, 409, 422, 429, 503] {
+            let route = format!("/{code}");
+            Mock::given(method("POST"))
+                .and(path(&route))
+                .respond_with(ResponseTemplate::new(code).set_body_bytes(vec![
+                    b'x';
+                    MAX_RESPONSE_BYTES
+                        + 1
+                ]))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let failure = send(client.post(format!("{}{route}", server.uri())), "write")
+                .await
+                .unwrap_err();
+            assert!(
+                failure
+                    .to_string()
+                    .contains(&format!("status {code}: call response exceeded")),
+                "{failure}"
+            );
+            assert!(
+                match code {
+                    400 | 409 | 422 => matches!(failure, Refused(_)),
+                    429 => matches!(failure, Retryable(_)),
+                    _ => matches!(failure, Ambiguous(_)),
+                },
+                "{code}: {failure:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn token_exchange_failures_are_retryable_before_http_and_mcp_dispatch() {
         let server = MockServer::start().await;
         let secrets = StaticSecrets::new().insert("orgs/test/api", "key", "private");
+        let client = default_http_client();
         for code in [403, 429, 503] {
             let path_name = format!("/token/{code}");
             Mock::given(method("POST"))
                 .and(path(&path_name))
                 .respond_with(ResponseTemplate::new(code))
-                .expect(1)
+                .expect(2)
                 .mount(&server)
                 .await;
-            let grant = serde_json::from_value(json!({"name":"api","http":{
-                "baseUrl": server.uri(), "pathPrefixes":["/write"],
-                "auth":{"oauth2ClientCredentials":{
-                    "clientId":"agent", "clientSecret":{"path":"orgs/test/api", "key":"key"},
-                    "tokenUrl":format!("{}{path_name}", server.uri())
-                }}
-            }}))
-            .unwrap();
-            let request = ResolvedCall {
-                grant: "api".into(),
-                method: Some("POST".into()),
-                path: Some("/write".into()),
-                ..Default::default()
-            };
-            let failure = execute_resolved(
-                &default_http_client(),
-                &secrets,
-                Some("orgs/test"),
-                None,
-                None,
-                &[grant],
-                &request,
-                DEFAULT_CALL_TIMEOUT,
-                "machine",
-            )
-            .await
-            .unwrap_err();
-            assert!(
-                match code {
-                    403 => matches!(failure, Refused(_)),
-                    _ => matches!(failure, Retryable(_)),
-                },
-                "{failure:?}"
-            );
+            let auth = json!({"oauth2ClientCredentials":{
+                "clientId":"agent", "clientSecret":{"path":"orgs/test/api", "key":"key"},
+                "tokenUrl":format!("{}{path_name}", server.uri())
+            }});
+            let grants: Vec<GrantSpec> = serde_json::from_value(json!([
+                {"name":"api","http":{"baseUrl":server.uri(),"pathPrefixes":["/write"],"auth":auth}},
+                {"name":"tools","mcp":{"url":server.uri(),"auth":auth}}
+            ])).unwrap();
+            for request in [
+                json!({"grant":"api","method":"POST","path":"/write"}),
+                json!({"grant":"tools","tool":"write"}),
+            ] {
+                let failure = execute_resolved(
+                    &client,
+                    &secrets,
+                    Some("orgs/test"),
+                    None,
+                    None,
+                    &grants,
+                    &serde_json::from_value(request).unwrap(),
+                    DEFAULT_CALL_TIMEOUT,
+                    "machine",
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(failure, Retryable(_)), "{failure:?}");
+            }
         }
-        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+        assert_eq!(server.received_requests().await.unwrap().len(), 6);
     }
 
     #[tokio::test]
