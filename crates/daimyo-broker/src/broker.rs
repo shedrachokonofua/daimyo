@@ -1209,18 +1209,19 @@ impl Broker {
                 "grant {grant_name}: gateway model grants are not supported for swarm members"
             )));
         }
-        let has_bg_budget = background_jobs_enabled_from_row(meta.rev_row.as_ref());
+        let owning_session = match (&context.session, &context.workload) {
+            (Some(session_id), _) => Some(session_id),
+            (None, Workload::Session(session_id)) => Some(session_id),
+            (None, Workload::Task(_)) => None,
+        };
+        let has_bg_budget =
+            owning_session.is_some() && background_jobs_enabled_from_row(meta.rev_row.as_ref());
         if context.shared_user.is_some() || context.model_budget_cap_usd.is_some() || has_bg_budget
         {
             return Err(BrokerError::Grant(format!(
                 "grant {grant_name}: gateway model grants are not supported with shared Daimyo budgets"
             )));
         }
-        let owning_session = match (&context.session, &context.workload) {
-            (Some(session_id), _) => Some(session_id),
-            (None, Workload::Session(session_id)) => Some(session_id),
-            (None, Workload::Task(_)) => None,
-        };
         let owner_deadline = match owning_session {
             Some(session_id) => meta.session_expires_at.ok_or_else(|| {
                 BrokerError::Grant(format!(

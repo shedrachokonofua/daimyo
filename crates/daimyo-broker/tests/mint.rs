@@ -1584,7 +1584,29 @@ async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_sha
 
     // (e) Session background jobs budget fails closed.
     let mut bg_ctx = context();
+    let bg_session = daimyo_types::ids::SessionId::generate();
+    bg_ctx.workload = Workload::Session(bg_session.clone());
+    bg_ctx.session = Some(bg_session.clone());
+    bg_ctx.revision = parse::<RevisionId>("r-bg-gateway");
     bg_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+    daimyo_store::sessions::insert(
+        &mut conn,
+        &daimyo_store::sessions::NewSession {
+            id: bg_session,
+            org: bg_ctx.org.clone(),
+            project: bg_ctx.project.clone(),
+            agent: bg_ctx.agent.clone(),
+            revision: bg_ctx.revision.clone(),
+            turn_operation: operation(),
+            owner: "user:tester".to_owned(),
+            state: daimyo_types::session::SessionState::Hot,
+            idle_ttl_s: 3600,
+            max_lifetime_s: 48 * 3600,
+            expires_at: Utc::now() + chrono::Duration::hours(48),
+        },
+    )
+    .await
+    .unwrap();
     daimyo_store::revisions::insert(
         &mut conn,
         bg_ctx.org.as_str(),
@@ -1618,6 +1640,7 @@ async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_sha
     let missing_session = daimyo_types::ids::SessionId::generate();
     missing_session_ctx.workload = Workload::Session(missing_session.clone());
     missing_session_ctx.session = Some(missing_session);
+    missing_session_ctx.revision = parse::<RevisionId>("r-missing-session");
     missing_session_ctx.deadline = Utc::now() + chrono::Duration::hours(2);
     let err = broker
         .mint(

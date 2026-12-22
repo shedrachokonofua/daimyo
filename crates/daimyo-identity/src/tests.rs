@@ -2269,7 +2269,10 @@ async fn allowance_token_matches_gateway_verifier_contract_and_rejects_invalid_c
     assert!(verified.get("swarm_id").is_none());
     assert!(verified.get("swarm_alias").is_none());
     assert!(verified.get("purpose").is_none());
-    assert_eq!(verified["exp"].as_u64().unwrap(), u64::try_from(token_exp.timestamp()).unwrap());
+    assert_eq!(
+        verified["exp"].as_u64().unwrap(),
+        u64::try_from(token_exp.timestamp()).unwrap()
+    );
     assert_eq!(
         verified["allowance"],
         json!({
@@ -2287,13 +2290,48 @@ async fn allowance_token_matches_gateway_verifier_contract_and_rejects_invalid_c
 
     // Invalid allowance shapes fail closed before signing.
     for bad in [
-        crate::AllowanceClaim { id: String::new(), ..allowance.clone() },
-        crate::AllowanceClaim { domain: String::new(), ..allowance.clone() },
-        crate::AllowanceClaim { cap: crate::AllowanceCap { unit: crate::AllowanceUnit::Usd, amount: 0.0 }, ..allowance.clone() },
-        crate::AllowanceClaim { cap: crate::AllowanceCap { unit: crate::AllowanceUnit::Usd, amount: -1.0 }, ..allowance.clone() },
-        crate::AllowanceClaim { cap: crate::AllowanceCap { unit: crate::AllowanceUnit::Usd, amount: f64::NAN }, ..allowance.clone() },
-        crate::AllowanceClaim { cap: crate::AllowanceCap { unit: crate::AllowanceUnit::Usd, amount: f64::INFINITY }, ..allowance.clone() },
+        crate::AllowanceClaim {
+            id: String::new(),
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            domain: String::new(),
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: 0.0,
+            },
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: -1.0,
+            },
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: f64::NAN,
+            },
+            ..allowance.clone()
+        },
+        crate::AllowanceClaim {
+            cap: crate::AllowanceCap {
+                unit: crate::AllowanceUnit::Usd,
+                amount: f64::INFINITY,
+            },
+            ..allowance.clone()
+        },
     ] {
-        assert!(issuer.issue_with_allowance(claims.clone(), bad).await.is_err());
+        assert!(
+            issuer
+                .issue_with_allowance(claims.clone(), bad)
+                .await
+                .is_err()
+        );
     }
 }
