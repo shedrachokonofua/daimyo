@@ -9526,3 +9526,265 @@ async fn supervision_exhausted_ambiguity_keeps_reservation_until_evidence() {
     assert_eq!(other.supervision["fault"]["code"], "operationConflict");
     assert_eq!(fake.seen.lock().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn workflow_member_settlement_publishes_the_item_and_wakes_the_controller_once() {
+    use daimyo_store::{
+        board_members,
+        log_wake::LogWake,
+        workflow_runs::{self, WorkflowRunState},
+    };
+    use daimyo_types::{
+        events::{CloudEvent, swarm_subject},
+        ids::SwarmItemId,
+    };
+    for (case, expected) in [
+        ("succeeded", "done"),
+        ("failed", "failed"),
+        ("timed_out", "failed"),
+        ("canceled", "canceled"),
+        ("schema", "failed"),
+        ("admission", "failed"),
+        ("removed", "failed"),
+        ("faulted", "done"),
+    ] {
+        let h = SwarmHarness::new().await;
+        let api = h.swarms();
+        let mut db = h.deps.store.engine_conn().await.unwrap();
+        let swarm = board_swarm(&h, false).await;
+        let sid = swarm.id.as_str();
+        add_workflow_member(&h, sid, "worker", "deploy").await;
+        let spec = serde_json::from_value(json!({"machine":{"initial":"waiting","states":{
+            "waiting":{"on":[
+                {"event":{"kind":"board","name":"done"},"assign":{"observed":"event.payload.item.result.build.output"},"to":"received"},
+                {"event":{"kind":"board","name":"failed"},"assign":{"observed":"event.payload.item.failure.reason"},"to":"received"},
+                {"event":{"kind":"board","name":"canceled"},"assign":{"observed":"event.payload.item.cancelReason"},"to":"received"}
+            ]},"received":{"on":[]}
+        }}})).unwrap();
+        let machine = api
+            .attach_machine(&h.owner(), &swarm.id, &spec)
+            .await
+            .unwrap();
+        let id = SwarmItemId::generate();
+        let schema = (case == "schema").then(|| json!({"type":"string"}));
+        sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,
+            item_key,item_group,input,metadata,result_schema) VALUES($1,$2,$3,'Build','open','worker',
+            'owner','key','batch','{\"x\":null}','{\"tag\":null}',$4)")
+            .bind(id.as_str()).bind(sid).bind(h.org.as_str()).bind(schema).execute(&mut *db).await.unwrap();
+        let run = workflow_run(&h, "running").await;
+        if !matches!(case, "removed" | "admission") {
+            board_members::bind_run(&mut db, id.as_str(), &run)
+                .await
+                .unwrap();
+        }
+        let mut wake = LogWake::work(&h.deps.store, &format!("swarm:{sid}"));
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        if case == "faulted" {
+            sqlx::query("UPDATE machine_instances SET status='faulted',fault='{}' WHERE id=$1")
+                .bind(&machine.instance_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE machine_instances SET needs_pump=false WHERE id=$1")
+            .bind(&machine.instance_id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let output = json!({"build":{"output":{"ok":true,"note":null}}});
+        match case {
+            "removed" => assert!(board_members::remove(&mut tx, sid, "worker").await.unwrap()),
+            "admission" => board_members::refuse(&mut tx, id.as_str(), "denied")
+                .await
+                .unwrap(),
+            "schema" => assert!(
+                workflow_runs::transition(
+                    &mut tx,
+                    &run,
+                    WorkflowRunState::Running,
+                    WorkflowRunState::Succeeded,
+                    None,
+                    Some(&output),
+                    true
+                )
+                .await
+                .unwrap()
+            ),
+            _ => {
+                sqlx::query(
+                    "UPDATE workflow_runs SET state=$2,output=$3,ended_at=now() WHERE id=$1",
+                )
+                .bind(&run)
+                .bind(if case == "faulted" { "succeeded" } else { case })
+                .bind(&output)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            }
+        }
+        // Replay and a late refusal must both lose to the first completion.
+        sqlx::query("UPDATE workflow_runs SET state=state WHERE id=$1")
+            .bind(&run)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        board_members::refuse(&mut tx, id.as_str(), "late")
+            .await
+            .unwrap();
+        let rows: Vec<(i64, serde_json::Value, String, String, bool)> = sqlx::query_as(
+            "SELECT e.seq,e.payload,i.name,i.dedupe_key,m.needs_pump FROM swarm_events e
+             JOIN machine_instances m ON m.id=$2 JOIN machine_inbox i ON i.instance_id=m.id
+               AND i.payload=e.payload AND i.kind='board'
+             WHERE e.swarm_id=$1 AND e.kind='swarm.item' AND e.payload->'item'->>'id'=$3",
+        )
+        .bind(sid)
+        .bind(&machine.instance_id)
+        .bind(id.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{case}");
+        let (seq, payload, name, key, pump) = &rows[0];
+        assert_eq!(name, expected);
+        assert_eq!(key, &format!("swarm-event:{seq}"));
+        assert!(*pump);
+        tx.commit().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wake.changed())
+            .await
+            .unwrap();
+        let item = api.get_item(&h.owner(), &swarm.id, &id).await.unwrap();
+        assert_eq!(*payload, json!({"action":"updated","item":item}), "{case}");
+        let envelopes:Vec<serde_json::Value>=sqlx::query_scalar(
+            "SELECT event FROM outbox WHERE subject=$1 AND event->'data'->'payload'->'item'->>'id'=$2")
+            .bind(swarm_subject(&h.org,&h.project,&swarm.id)).bind(id.as_str()).fetch_all(&mut *db).await.unwrap();
+        assert_eq!(envelopes.len(), 1);
+        let ce: CloudEvent = serde_json::from_value(envelopes[0].clone()).unwrap();
+        assert_eq!(ce.sequence, *seq);
+        assert_eq!(ce.r#type, "daimyo.swarm.v1");
+        assert_eq!(ce.data["payload"], *payload);
+        if case == "faulted" {
+            continue;
+        }
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        let current = api
+            .flat_view(&h.owner(), &swarm.id)
+            .await
+            .unwrap()
+            .machine
+            .unwrap();
+        assert_eq!(current.state, "received", "{case}");
+        assert_eq!(
+            current.data["observed"],
+            match case {
+                "succeeded" => output["build"]["output"].clone(),
+                "canceled" => json!("run canceled"),
+                "schema" | "admission" => json!("member_refused"),
+                "removed" => json!("member_unavailable"),
+                _ => json!(format!("run_{case}")),
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn workflow_member_item_view_preserves_fields_without_optional_json() {
+    let h = SwarmHarness::new().await;
+    let mut db = h.deps.store.engine_conn().await.unwrap();
+    let view: serde_json::Value = sqlx::query_scalar(
+        "SELECT board_member_item_view(jsonb_populate_record(NULL::board_items, $1))",
+    )
+    .bind(json!({"id":"example","status":"done","blocked_by":[]}))
+    .fetch_one(&mut *db)
+    .await
+    .unwrap();
+    assert_eq!(view["id"], "example");
+    assert_eq!(view["status"], "done");
+    assert!(view.get("result").is_none());
+}
+
+#[tokio::test]
+async fn workflow_member_completion_waits_for_the_swarm_before_locking_the_item() {
+    use daimyo_store::{board_members, swarms};
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let run = workflow_run(&h, "running").await;
+    let id = daimyo_types::ids::SwarmItemId::generate();
+    let mut db = h.deps.store.engine_conn().await.unwrap();
+    sqlx::query(
+        "INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,result_schema)
+        VALUES($1,$2,$3,'Build','open','worker','owner','{\"type\":\"string\"}')",
+    )
+    .bind(id.as_str())
+    .bind(swarm.id.as_str())
+    .bind(h.org.as_str())
+    .execute(&mut *db)
+    .await
+    .unwrap();
+    board_members::bind_run(&mut db, id.as_str(), &run)
+        .await
+        .unwrap();
+
+    for schema_check in [false, true] {
+        let mut host = h.deps.store.engine_tx().await.unwrap();
+        swarms::lock(&mut host, &swarm.id).await.unwrap().unwrap();
+        let mut worker = h.deps.store.engine_tx().await.unwrap();
+        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *worker)
+            .await
+            .unwrap();
+        let finish = async {
+            use daimyo_store::workflow_runs::{WorkflowRunState, transition};
+            if schema_check {
+                transition(
+                    &mut worker,
+                    &run,
+                    WorkflowRunState::Running,
+                    WorkflowRunState::Succeeded,
+                    None,
+                    Some(&json!(42)),
+                    true,
+                )
+                .await
+                .unwrap();
+            } else {
+                sqlx::query("UPDATE workflow_runs SET state='failed',ended_at=now() WHERE id=$1")
+                    .bind(&run)
+                    .execute(&mut *worker)
+                    .await
+                    .unwrap();
+            }
+            worker.rollback().await.unwrap();
+        };
+        let inspect = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *host)
+            .await
+            .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+            sqlx::query("SELECT FROM board_items WHERE id=$1 FOR UPDATE NOWAIT")
+                .bind(id.as_str())
+                .fetch_one(&mut *host)
+                .await
+                .unwrap();
+            host.commit().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(finish, inspect)
+        })
+        .await
+        .unwrap();
+    }
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM swarm_events WHERE swarm_id=$1 AND kind='swarm.item'",
+    )
+    .bind(swarm.id.as_str())
+    .fetch_one(&mut *db)
+    .await
+    .unwrap();
+    assert_eq!(events, 0, "rolled back settlements must not publish");
+}

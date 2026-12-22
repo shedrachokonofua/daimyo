@@ -570,6 +570,9 @@ pub struct SwarmItemView {
     /// Board failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Value>,
+    /// Cancellation detail, when supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
     /// Board completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion: Option<Value>,
@@ -4131,6 +4134,7 @@ fn item_view_of(
         input: row.input.clone(),
         result_schema: row.result_schema.clone(),
         failure: row.failure.clone(),
+        cancel_reason: row.cancel_reason.clone(),
         completion: row.completion.clone(),
         accepted_by: row.accepted_by.clone(),
         accepted_at: row.accepted_at,

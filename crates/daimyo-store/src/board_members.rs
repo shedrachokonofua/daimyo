@@ -81,10 +81,13 @@ pub async fn remove(conn: &mut PgConnection, swarm: &str, alias: &str) -> Result
             .await?;
     if removed.rows_affected() == 1 {
         sqlx::query(
-            "UPDATE board_items SET status = 'failed', \
-             failure = jsonb_build_object('reason', 'member_unavailable'), version = version + 1 \
-             WHERE swarm_id = $1 AND assignee = $2 AND status = 'open' AND member_run_id IS NULL \
-             AND completion IS NULL",
+            "WITH host AS (SELECT id FROM swarms WHERE id=$1 FOR NO KEY UPDATE),
+             settled AS (
+                UPDATE board_items b SET status='failed', updated_at=now(),
+                    failure=jsonb_build_object('reason','member_unavailable'), version=version+1
+                WHERE swarm_id IN (SELECT id FROM host) AND assignee=$2 AND status='open'
+                  AND member_run_id IS NULL AND completion IS NULL RETURNING b AS item
+             ) SELECT publish_board_member_item(item) FROM settled ORDER BY (item).id",
         )
         .bind(swarm)
         .bind(alias)
@@ -158,16 +161,19 @@ pub struct Dispatch {
 
 /// Open items assigned to workflow members and not yet dispatched, in
 /// open swarms (`member::starts_run`: a closed swarm starts no run),
-/// locked for this transaction.
+/// locked for this transaction. Admission can refuse and publish, so
+/// claim the host with the item. Skip either busy row without waiting
+/// while holding locks on earlier candidates.
 pub async fn dispatchable(conn: &mut PgConnection, limit: i64) -> Result<Vec<Dispatch>> {
     let rows = sqlx::query(
         "SELECT b.id, b.org_id, m.project, b.swarm_id, m.alias, m.workflow, b.title, b.input, \
-         b.version, m.principal, b.status, s.state AS swarm_state FROM board_items b \
+         b.version, m.principal, b.status, s.state AS swarm_state FROM swarms s \
+         JOIN board_items b ON b.swarm_id = s.id \
          JOIN swarm_workflow_members m ON m.swarm_id = b.swarm_id AND m.alias = b.assignee \
-         JOIN swarms s ON s.id = b.swarm_id \
          WHERE b.status = 'open' AND b.member_run_id IS NULL AND b.completion IS NULL \
          AND s.state = 'open' \
-         ORDER BY b.created_at LIMIT $1 FOR UPDATE OF b SKIP LOCKED",
+         ORDER BY b.created_at LIMIT $1 \
+         FOR NO KEY UPDATE OF s SKIP LOCKED FOR UPDATE OF b SKIP LOCKED",
     )
     .bind(limit)
     .fetch_all(conn)
@@ -217,9 +223,16 @@ pub async fn bind_run(conn: &mut PgConnection, item: &str, run: &str) -> Result<
 /// Fails an item its member could not start.
 pub async fn refuse(conn: &mut PgConnection, item: &str, detail: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE board_items SET status = 'failed', \
-         failure = jsonb_build_object('reason', 'member_refused', 'detail', $2::text), \
-         version = version + 1 WHERE id = $1 AND completion IS NULL",
+        "WITH host AS (
+            SELECT id FROM swarms WHERE id=(SELECT swarm_id FROM board_items WHERE id=$1)
+            FOR NO KEY UPDATE
+         ), settled AS (
+            UPDATE board_items b SET status='failed', updated_at=now(),
+              failure=jsonb_build_object('reason','member_refused','detail',$2::text),
+              version=version+1
+            WHERE id=$1 AND swarm_id IN (SELECT id FROM host) AND completion IS NULL
+            RETURNING b AS item
+         ) SELECT publish_board_member_item(item) FROM settled",
     )
     .bind(item)
     .bind(detail)

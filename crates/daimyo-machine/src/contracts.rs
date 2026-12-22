@@ -76,6 +76,7 @@ pub fn envelope(kind: &str, name: Option<&str>) -> Option<Value> {
         "board" => {
             let mut board = object("action result:any itemId status verdict");
             let mut i = item();
+            i["properties"]["cancelReason"] = json!({"type":"string"});
             for key in ["result", "input", "metadata", "failure", "completion"] {
                 i["properties"][key] = json!({});
             }

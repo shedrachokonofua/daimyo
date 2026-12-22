@@ -397,10 +397,12 @@ pub async fn transition(
 ) -> Result<bool> {
     // The AFTER trigger copies successful output to the board. Settle an
     // incompatible producer as a failed item first, under the same run lock.
+    // Only lock the run here. Refusal takes the swarm before the item,
+    // matching direct trigger settlement and the swarm host.
     if to == WorkflowRunState::Succeeded {
         let rows:Vec<(String,Value,Option<Value>)>=sqlx::query_as(
         "SELECT b.id,b.result_schema,r.output FROM workflow_runs r JOIN board_items b ON b.member_run_id=r.id
-         WHERE r.id=$1 AND r.state=$2 AND b.completion IS NULL AND b.result_schema IS NOT NULL FOR UPDATE OF r,b")
+         WHERE r.id=$1 AND r.state=$2 AND b.completion IS NULL AND b.result_schema IS NOT NULL ORDER BY b.swarm_id,b.id FOR UPDATE OF r")
          .bind(id).bind(from.as_str()).fetch_all(&mut *conn).await?;
         for (item, schema, prior) in rows {
             if !jsonschema::validator_for(&schema)
