@@ -71,7 +71,8 @@ impl DecisionProvider for Decisions {
         let (base, key) = current
             .model_named(Some(&self.grant))
             .ok_or_else(|| anyhow::anyhow!("decision grant unavailable"))?;
-        let gateway = current.model_gateway(Some(self.names.get(&self.model).unwrap_or(&self.grant)));
+        let gateway =
+            current.model_gateway(Some(self.names.get(&self.model).unwrap_or(&self.grant)));
         let scope = scope_hash("decision", key.expose());
         // A gateway grant owns retry, fallback, and cooldowns.
         let chain = if gateway {

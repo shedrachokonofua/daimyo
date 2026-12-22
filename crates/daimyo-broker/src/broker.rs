@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use daimyo_identity::{
-    AllowanceCap, AllowanceClaim, AllowanceUnit, TaskClaims, TaskTokenIssuer,
-};
+use daimyo_identity::{AllowanceCap, AllowanceClaim, AllowanceUnit, TaskClaims, TaskTokenIssuer};
 use daimyo_store::Store;
 use daimyo_store::grants::{self, GrantRow};
 use daimyo_types::contract::InterruptedToolCall;
@@ -630,13 +628,7 @@ impl Broker {
                         if model.gateway {
                             let issued = self
                                 .mint_gateway_model_grant(
-                                    store,
-                                    context,
-                                    &spec.name,
-                                    model,
-                                    operation,
-                                    act,
-                                    recorder,
+                                    store, context, &spec.name, model, operation, act, recorder,
                                     meta,
                                 )
                                 .await?;
