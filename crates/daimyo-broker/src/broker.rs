@@ -422,9 +422,8 @@ impl Broker {
                     let expires = daimyo_store::sessions::get(&mut conn, session_id)
                         .await?
                         .map(|row| row.expires_at);
-                    let acct =
-                        daimyo_store::budgets::get_session_accounting(&mut conn, session_id)
-                            .await?;
+                    let acct = daimyo_store::budgets::get_session_accounting(&mut conn, session_id)
+                        .await?;
                     (expires, acct)
                 }
                 None => (None, None),
