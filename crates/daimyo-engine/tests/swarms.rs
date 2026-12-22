@@ -6335,6 +6335,13 @@ struct FakeCalls {
 
 #[async_trait::async_trait]
 impl daimyo_engine::machine_host::calls::CallExecutor for FakeCalls {
+    fn authorize_operation(
+        &self,
+        _: &GrantSpec,
+        _: &str,
+    ) -> Result<(), daimyo_types::machine::CallFailure> {
+        Ok(())
+    }
     async fn call(
         &self,
         _caller: &daimyo_engine::machine_host::calls::CallCaller,
@@ -8825,4 +8832,289 @@ async fn owned_step_chain_transfers_swarm_board_and_fence_until_real_end() {
     })
     .await;
     assert!(ready.machine.unwrap().data["token"].as_i64().unwrap() > token);
+}
+
+#[tokio::test]
+async fn supervision_fault_recover_and_redeliver() {
+    use daimyo_engine::machine_host::{DeliverItem, history::Request, tick};
+    for version in [1, 2] {
+        let h = SwarmHarness::new().await;
+        let swarm = board_swarm(&h, false).await;
+        let api = h.swarms();
+        let owner = h.owner();
+        let mut graph = json!({"initial":"waiting","states":{"waiting":{
+            "timeout":{"after":"1h","to":"done"},
+            "on":[{"event":{"kind":"signal","name":"result","filter":"event.payload.result.outcome == 'ok'"},"to":"done"}]},
+            "done":{"terminal":true}}});
+        if version == 2 {
+            graph["version"] = json!(2);
+            graph["allowUntyped"] = json!(true);
+            graph["maxLifetime"] = json!("2h");
+            // Bypass the static result contract and make the fallback itself
+            // incapable of running. Host fault handling must need neither.
+            graph["onError"] = json!("broken");
+            graph["states"]["broken"] = json!({"terminal":true,"enter":[{"emit":{"name":"broken","input":"data.missing.value"}}]});
+        }
+        let spec = serde_json::from_value(json!({"machine":graph})).unwrap();
+        let view = api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+        let signal = DeliverItem {
+            kind: "signal".into(),
+            name: Some("result".into()),
+            input: json!({"result":{"work":{"output":{"outcome":"ok"}}}}),
+            idempotency_key: "receipt".into(),
+        };
+        let first = api.deliver(&owner, &swarm.id, &signal).await.unwrap();
+        assert_eq!(first.item.status, "dead_letter");
+        assert!(
+            api.deliver(&owner, &swarm.id, &signal)
+                .await
+                .unwrap()
+                .duplicate
+        );
+        tick(&h.deps).await.unwrap();
+        let stuck = api.machine(&owner, &swarm.id).await.unwrap();
+        assert_eq!(
+            stuck.status,
+            if version == 2 { "faulted" } else { "active" }
+        );
+        assert!(!stuck.supervision["alerts"].as_array().unwrap().is_empty());
+        let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT FROM machine_alerts WHERE instance_id=$1 AND published)"
+            )
+            .bind(&view.instance_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap()
+        );
+        graph["version"] = json!(2);
+        graph["maxLifetime"] = json!("3h");
+        graph["allowUntyped"] = json!(true);
+        graph["states"]["waiting"]["on"][0]["event"]["filter"] =
+            json!("event.payload.result.work.output.outcome == 'ok'");
+        let recover = |token| Request::Recover {
+            machine: serde_json::from_value(graph.clone()).unwrap(),
+            state: "waiting".into(),
+            data: json!({}),
+            evidence: "verified producer receipt".into(),
+            redeliver: vec![first.item.id.clone()],
+            token,
+        };
+        let plan = api
+            .execution(&owner, &swarm.id, recover(None))
+            .await
+            .unwrap();
+        api.execution(
+            &owner,
+            &swarm.id,
+            recover(Some(plan["token"].as_str().unwrap().to_owned())),
+        )
+        .await
+        .unwrap();
+        let fixed = api.machine(&owner, &swarm.id).await.unwrap();
+        assert_eq!(
+            fixed.supervision["stateDeadline"],
+            view.supervision["stateDeadline"]
+        );
+        if version == 2 {
+            assert_eq!(fixed.supervision["deadline"], view.supervision["deadline"]);
+        }
+        tick(&h.deps).await.unwrap();
+        assert_eq!(
+            api.machine(&owner, &swarm.id).await.unwrap().status,
+            "completed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn supervision_serializes_and_joins_writes_after_ambiguous_dispatch() {
+    use daimyo_engine::machine_host::{calls, history::Request};
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let spec=serde_json::from_value(json!({"grantsFrom":"recon","machine":{"version":2,"maxLifetime":"1h","initial":"writing","onError":"done","states":{
+        "writing":{"enter":[{"call":{"grant":"api","method":"POST","path":"'/v1/write'","mutation":{"kind":"once","resource":"'scope/document'","operation":"update","inputs":"{'revision': 1}"}}}],
+        "timeout":{"after":"30m","to":"done"},"on":[{"event":{"kind":"callEnded"},"to":"done"}]},
+        "done":{"terminal":true}}}})).unwrap();
+    let a = board_swarm(&h, false).await;
+    let b = api
+        .create(
+            &owner,
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                members: vec![h.member("recon", None, false)],
+                idempotency_key: "other".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let first = api.attach_machine(&owner, &a.id, &spec).await.unwrap();
+    api.attach_machine(&owner, &b.id, &spec).await.unwrap();
+    let fake = FakeCalls {
+        fail: 1.into(),
+        seen: Default::default(),
+    };
+    assert!(calls::tick(&h.deps, &fake).await.unwrap());
+    assert!(!calls::tick(&h.deps, &fake).await.unwrap());
+    let view = api.machine(&owner, &a.id).await.unwrap();
+    let op = &view.supervision["operations"][0];
+    assert_eq!(
+        op["status"], "unknown",
+        "{:?} {:?}",
+        first.instance_id, view.supervision
+    );
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert!(calls::tick(&h.deps, &fake).await.unwrap());
+    assert_eq!(fake.seen.lock().unwrap()[1].1["method"], "GET");
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(api.machine(&owner, &a.id).await.unwrap().state, "writing");
+    api.close(&owner, &a.id).await.unwrap();
+    assert_eq!(api.machine(&owner, &a.id).await.unwrap().status, "draining");
+    api.execution(
+        &owner,
+        &a.id,
+        Request::Reconcile {
+            effect: op["effect"].as_i64().unwrap(),
+            ok: true,
+            result: json!({"answer":42}),
+            evidence: "observed revision".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(calls::tick(&h.deps, &fake).await.unwrap());
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+    let joined = api.machine(&owner, &b.id).await.unwrap();
+    assert!(
+        joined
+            .pending
+            .iter()
+            .any(|i| i.kind == "callEnded" && i.payload["result"]["answer"] == 42)
+    );
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(api.machine(&owner, &a.id).await.unwrap().status, "closed");
+}
+
+#[tokio::test]
+async fn supervision_probes_never_overlap_and_deadlines_fire_while_faulted() {
+    use daimyo_engine::machine_host::{calls, tick};
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    let spec=serde_json::from_value(json!({"grantsFrom":"recon","machine":{
+        "version":2,"maxLifetime":"1h","initial":"watch","onError":"done",
+        "states":{"watch":{"enter":[{"call":{"grant":"api","path":"'/v1/status'","every":{"after":"30s","cap":"1m"}}}],
+        "timeout":{"after":"20m","to":"done"}},"done":{"terminal":true}}}})).unwrap();
+    let view = api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+    let fake = FakeCalls {
+        fail: 0.into(),
+        seen: Default::default(),
+    };
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let (one, two) = tokio::join!(calls::tick(&h.deps, &fake), calls::tick(&h.deps, &fake));
+    assert_ne!(one.unwrap(), two.unwrap());
+    assert_eq!(
+        sqlx::query("UPDATE machine_effects SET probe_at=now() WHERE probe_at IS NOT NULL")
+            .execute(&mut conn)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    sqlx::query("UPDATE machine_instances SET lifetime_at=now() WHERE id=$1")
+        .bind(&view.instance_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    tick(&h.deps).await.unwrap();
+    assert!(calls::tick(&h.deps, &fake).await.unwrap());
+    assert!(!calls::tick(&h.deps, &fake).await.unwrap());
+    sqlx::query("UPDATE machine_timers SET due_at=now() WHERE instance_id=$1")
+        .bind(&view.instance_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    tick(&h.deps).await.unwrap();
+    let held = api.machine(&owner, &swarm.id).await.unwrap();
+    assert_eq!(held.status, "faulted");
+    assert_eq!(held.state, "watch");
+    assert_eq!(held.supervision["fault"]["code"], "lifetime");
+    assert!(held.pending.iter().any(|i| i.kind == "timeout"));
+    assert!(held.pending.iter().any(|i| i.kind == "callEnded"));
+    assert_eq!(fake.seen.lock().unwrap().len(), 2);
+}
+
+/// Deliberately never return the acknowledgement. Dropping the worker's future
+/// after this point simulates process loss after the target committed.
+struct LostAcknowledgement(tokio::sync::Notify);
+
+#[async_trait::async_trait]
+impl daimyo_engine::machine_host::calls::CallExecutor for LostAcknowledgement {
+    fn authorize_operation(
+        &self,
+        _: &GrantSpec,
+        _: &str,
+    ) -> Result<(), daimyo_types::machine::CallFailure> {
+        Ok(())
+    }
+    async fn call(
+        &self,
+        _: &daimyo_engine::machine_host::calls::CallCaller,
+        _: &[GrantSpec],
+        request: &serde_json::Value,
+        _: Duration,
+    ) -> Result<serde_json::Value, daimyo_types::machine::CallFailure> {
+        assert_eq!(request["method"], "POST");
+        self.0.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn supervision_chaos_worker_crash_after_apply_only_probes_and_escalates() {
+    use daimyo_engine::machine_host::{calls, tick};
+    let h = SwarmHarness::new().await;
+    give_call_grants(&h, "recon").await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    let spec=serde_json::from_value(json!({"grantsFrom":"recon","machine":{"version":2,"maxLifetime":"1h","initial":"writing","onError":"done","states":{
+        "writing":{"enter":[{"call":{"grant":"api","method":"POST","path":"'/v1/write'","mutation":{"kind":"once","resource":"'scope/document'","operation":"replace","inputs":"{'revision': 2}"}}}],
+        "timeout":{"after":"30m","to":"done"}},"done":{"terminal":true}}}})).unwrap();
+    let machine = api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+    let lost = LostAcknowledgement(tokio::sync::Notify::new());
+    tokio::select! {
+        result=calls::tick(&h.deps,&lost)=>panic!("early completion {result:?}"),
+        ()=lost.0.notified()=>{},
+        ()=tokio::time::sleep(Duration::from_secs(5))=>panic!("no dispatch")
+    }
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("UPDATE machine_effects SET claimed_until=now()-interval '1 second' WHERE instance_id=$1 AND status='pending'").bind(&machine.instance_id).execute(&mut conn).await.unwrap();
+    let replacement = FakeCalls {
+        fail: 0.into(),
+        seen: Default::default(),
+    };
+    assert!(!calls::tick(&h.deps, &replacement).await.unwrap());
+    sqlx::query("UPDATE machine_operations SET deadline=now() WHERE instance_id=$1")
+        .bind(&machine.instance_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        tick(&h.deps).await.unwrap();
+        calls::tick(&h.deps, &replacement).await.unwrap();
+    }
+    let view = api.machine(&owner, &swarm.id).await.unwrap();
+    assert_eq!(view.status, "faulted");
+    assert_eq!(view.supervision["operations"][0]["status"], "unknown");
+    let requests = replacement.seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["method"], "GET");
 }
