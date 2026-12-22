@@ -762,13 +762,7 @@ impl Guard {
     async fn load(
         deps: &Arc<EngineDeps>,
         session: &SessionId,
-        /// Task ID of the turn currently executing on the pod, so mid-turn grant
-    /// renewals preserve the turn's effective grant restrictions (INV-CAPS-4).
-    active_turn: Option<TaskId>,
-    /// True while the live pod holds a turn-scoped grant set narrower than the
-    /// session's grant set.
-    turn_scoped_grants: bool,
-    archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
+        archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
     ) -> Result<Self, String> {
         let mut tx = deps
             .store
