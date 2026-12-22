@@ -22,6 +22,38 @@ pub struct References {
 }
 
 impl Expr {
+    /// Prove a simple receipt guard accepts a failed outcome. Complex
+    /// predicates require a fallback rather than assuming coverage.
+    pub fn accepts_failure(&self, turn: bool) -> bool {
+        let root = &self.program.expression().expr;
+        if let Node::Literal(LiteralValue::Boolean(b)) = root {
+            return *b.inner();
+        }
+        let Node::Call(c) = root else { return false };
+        let field = |e: &IdedExpr| {
+            path_of(e)
+                .is_some_and(|p| p == ["event", "payload", if turn { "outcome" } else { "ok" }])
+        };
+        match (c.func_name.as_str(), c.args.as_slice()) {
+            ("!_", [arg]) => !turn && field(arg),
+            (op @ ("_==_" | "_!=_"), [left, right]) => {
+                [(left, right), (right, left)].iter().any(|(a, b)| {
+                    field(a)
+                        && match &b.expr {
+                            Node::Literal(LiteralValue::Boolean(v)) if !turn => {
+                                *v.inner() == (op == "_!=_")
+                            }
+                            Node::Literal(LiteralValue::String(v)) if turn => {
+                                op == "_==_" && v.inner() == "failed"
+                            }
+                            _ => false,
+                        }
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// Inspect parsed CEL, including macro bodies, without rewriting source.
     pub fn binding_references(&self) -> Result<References, String> {
         let mut refs = References {
@@ -33,22 +65,34 @@ impl Expr {
     }
 }
 
+// Resolve a selection on a comprehension variable back to its list.
+type Bound<'a> = (&'a str, Option<Vec<String>>);
+fn selection(e: &IdedExpr, bound: &[Bound<'_>]) -> Option<Vec<String>> {
+    let mut path = path_of(e)?;
+    if let Some((_, origin)) = bound.iter().rev().find(|(n, _)| *n == path[0]) {
+        let mut source = origin.clone()?;
+        source.push("[]".into());
+        source.extend(path.drain(1..));
+        return Some(source);
+    }
+    Some(path)
+}
+
 impl References {
-    fn walk(&mut self, e: &IdedExpr, bound: &[&str]) -> Result<(), String> {
-        if let Some(path) = path_of(e)
+    fn walk(&mut self, e: &IdedExpr, bound: &[Bound<'_>]) -> Result<(), String> {
+        if let Some(path) = selection(e, bound)
             && path.len() > 1
-            && !bound.contains(&path[0].as_str())
         {
             self.paths.insert(path);
         }
         match &e.expr {
-            Node::Ident(n) if !bound.contains(&n.as_str()) => {
+            Node::Ident(n) if !bound.iter().any(|(v, _)| *v == n) => {
                 if n == "local" || n == "derived" {
                     return Err(format!("use local.field or derived('name'), got {n}"));
                 }
                 self.roots.insert(n.clone());
             }
-            Node::Select(s) if matches!(&s.operand.expr,Node::Ident(n) if n=="local" && !bound.contains(&"local")) =>
+            Node::Select(s) if matches!(&s.operand.expr,Node::Ident(n) if n=="local" && !bound.iter().any(|(v,_)|*v=="local")) =>
             {
                 self.locals.insert(s.field.clone());
             }
@@ -70,8 +114,7 @@ impl References {
                 ) && let [lhs, rhs] = c.args.as_slice()
                 {
                     for (field, value) in [(lhs, rhs), (rhs, lhs)] {
-                        if let Some(path) = path_of(field)
-                            && !bound.contains(&path[0].as_str())
+                        if let Some(path) = selection(field, bound)
                             && let Node::Literal(literal) = &value.expr
                         {
                             let kind = match literal {
@@ -118,11 +161,12 @@ impl References {
                 self.walk(&c.iter_range, bound)?;
                 self.walk(&c.accu_init, bound)?;
                 let mut inner = bound.to_vec();
-                inner.push(&c.accu_var);
+                inner.push((&c.accu_var, None));
                 self.walk(&c.result, &inner)?;
-                inner.push(&c.iter_var);
+                let origin = selection(&c.iter_range, bound);
+                inner.push((&c.iter_var, origin));
                 if let Some(v) = &c.iter_var2 {
-                    inner.push(v)
+                    inner.push((v, None))
                 }
                 self.walk(&c.loop_cond, &inner)?;
                 self.walk(&c.loop_step, &inner)?;

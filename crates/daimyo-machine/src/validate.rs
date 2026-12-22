@@ -139,7 +139,7 @@ impl Findings {
                     if self.contracts.contains_key(&full) {
                         continue;
                     }
-                    let Some((prefix, mut schema)) = self
+                    let Some((prefix, schema)) = self
                         .contracts
                         .iter()
                         .rev()
@@ -148,46 +148,39 @@ impl Findings {
                         if self.strict
                             && (matches!(
                                 fields[0].as_str(),
-                                "data" | "input" | "board" | "members" | "leases"
+                                "data"
+                                    | "input"
+                                    | "board"
+                                    | "members"
+                                    | "leases"
+                                    | "memberList"
+                                    | "sandboxes"
                             ) || full.starts_with("event.payload."))
                         {
                             self.error(path,format!("untyped path {full}; declare a schema or explicitly allowUntyped"));
                         }
                         continue;
                     };
-                    for key in fields.iter().skip(prefix.split('.').count()) {
-                        if let Some(next) = schema["properties"]
-                            .get(key)
-                            .or_else(|| schema.get("items").filter(|_| key == "*"))
-                        {
-                            schema = next;
-                        } else if schema.get("properties").is_some()
-                            || schema.get("type").is_some()
-                            || self.strict
-                        {
-                            self.error(path, format!("invalid schema path {full} at {key}"));
-                            continue 'fields;
-                        } else {
-                            break;
-                        }
+                    let tail = &fields[prefix.split('.').count()..];
+                    if !crate::contracts::accepts(schema, tail, self.strict, None) {
+                        self.error(path, format!("invalid schema path {full}"));
+                        continue 'fields;
                     }
-                    if let Some(ty) = schema["type"].as_str() {
-                        let actual = if ty == "integer" { "number" } else { ty };
-                        let expected = if r.selection.as_ref() == Some(fields)
-                            && (path.ends_with(".when") || path.ends_with(".filter"))
-                        {
-                            Some("boolean")
-                        } else {
-                            r.comparisons
-                                .iter()
-                                .find(|(p, t)| p == fields && *t != actual)
-                                .map(|(_, t)| *t)
-                        };
-                        if let Some(want) = expected
-                            && want != actual
-                        {
-                            self.error(path, format!("{full} is {ty}, expected {want}"));
-                        }
+                    let boolean = r.selection.as_ref() == Some(fields)
+                        && (path.ends_with(".when") || path.ends_with(".filter"));
+                    let mut expected = r
+                        .comparisons
+                        .iter()
+                        .filter(|(p, _)| p == fields)
+                        .map(|(_, ty)| *ty)
+                        .chain(boolean.then_some("boolean"));
+                    if let Some(want) = expected
+                        .find(|ty| !crate::contracts::accepts(schema, tail, self.strict, Some(ty)))
+                    {
+                        self.error(
+                            path,
+                            format!("incompatible type for {full}, expected {want}"),
+                        );
                     }
                 }
                 for key in &r.locals {
@@ -212,6 +205,57 @@ impl Findings {
     }
 }
 
+/// An explicit engine failure handler, shared by admission and receipt routing.
+/// A complex predicate requires an unguarded fallback to prove coverage.
+pub fn handles_failure(
+    state: &daimyo_types::machine::StateDef,
+    kind: &str,
+    name: Option<&str>,
+) -> bool {
+    state.on.iter().any(|h| {
+        h.event.kind.as_str() == kind
+            && h.event
+                .name
+                .as_deref()
+                .is_none_or(|pattern| name.is_some_and(|n| caps::covers(pattern, n)))
+            && h.event.from.as_ref().is_none_or(|from| {
+                from.author_kind
+                    .is_none_or(|author| author == daimyo_types::machine::AuthorKind::Engine)
+            })
+            && h.event.filter.iter().chain(&h.when).all(|expr| {
+                Expr::compile(expr).is_ok_and(|e| e.accepts_failure(kind == "turnEnded"))
+            })
+    })
+}
+
+fn failure_handled(action: &Action, state: &daimyo_types::machine::StateDef) -> bool {
+    let handles = |kind, name| handles_failure(state, kind, name);
+    let receipt = action.notification().and_then(|n| n.name.as_deref());
+    match action {
+        Action::Call(c) => handles("callEnded", Some(c.name.as_ref().unwrap_or(&c.grant))),
+        Action::RunTurn(_) | Action::Interrupt(_) => handles("turnEnded", Some("failed")),
+        Action::AcquireLease(_) => handles("lease", Some("refused")),
+        Action::StoreWrite(_) => handles("store", Some("refused")),
+        Action::RequestBoard(_)
+        | Action::RequestBoardMany(_)
+        | Action::SettleBoard(_)
+        | Action::CancelBoard(_) => {
+            handles("board", Some("effectFailed"))
+                || receipt.is_some_and(|n| handles("effectEnded", Some(n)))
+        }
+        Action::RequestApproval(_) => handles("effectEnded", receipt.or(Some("requestApproval"))),
+        Action::Recruit(_) => handles("effectEnded", receipt.or(Some("recruit"))),
+        Action::Retire(_) => handles("effectEnded", receipt.or(Some("retire"))),
+        Action::Signal(_)
+        | Action::Emit(_)
+        | Action::Steer(_)
+        | Action::Alarm(_)
+        | Action::CancelAlarm(_)
+        | Action::ReleaseLease(_)
+        | Action::Use(_) => true,
+    }
+}
+
 /// Validates `def`. Admission refuses it when any issue is an error.
 pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
     let mut f = Findings::default();
@@ -220,6 +264,9 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
     }
     if def.supervised() {
         f.strict = !def.allow_untyped;
+        if f.strict {
+            f.contracts = crate::contracts::world();
+        }
         if def.max_lifetime.is_none_or(|v| v.as_secs() > 315360000) {
             f.error("maxLifetime", "required, at most 3650d");
         }
@@ -230,18 +277,31 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
         {
             f.error("onError", "unknown fallback state");
         }
+        if let Some(input) = &def.input_schema {
+            if let Err(e) = jsonschema::validator_for(&input.0) {
+                f.error("inputSchema", e.to_string());
+            }
+            f.contracts.insert("input".into(), input.0.clone());
+        }
         if let Some(schema) = def.data.as_ref().and_then(|d| d.schema.as_ref()) {
             f.contracts.insert("data".into(), schema.0.clone());
         }
-        for (key, schema) in def.event_schemas.iter().chain(&def.workflow_outputs) {
+        for (key, schema) in def
+            .event_schemas
+            .iter()
+            .chain(&def.workflow_outputs)
+            .chain(def.workflow_member_outputs.values().flatten())
+        {
             if let Err(e) = jsonschema::validator_for(&schema.0) {
                 f.error(key, e.to_string());
             }
         }
-    } else if def.max_lifetime.is_some()
+    } else if def.input_schema.is_some()
+        || def.max_lifetime.is_some()
         || def.on_error.is_some()
         || !def.event_schemas.is_empty()
         || !def.workflow_outputs.is_empty()
+        || !def.workflow_member_outputs.is_empty()
         || def.allow_untyped
     {
         f.error("version", "supervision requires version 2");
@@ -357,44 +417,43 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
     }
     for (name, state) in &def.states {
         let at = format!("states.{name}");
-        f.contracts.retain(|key, _| key == "data");
+        f.contracts.retain(|key, _| !key.starts_with("event."));
         let out = edges.entry(name.as_str()).or_default();
         if def.supervised() {
             if let Some(target) = &def.on_error {
                 out.insert(target.clone());
             }
-            if !state.terminal
-                && state.timeout.is_none()
-                && !state
-                    .enter
-                    .iter()
-                    .any(|a| matches!(a, Action::RequestApproval(_)))
+            let mut approval = false;
+            for (entry, site, actions, target) in
+                std::iter::once((true, format!("{at}.enter"), &state.enter, name)).chain(
+                    state.on.iter().enumerate().map(|(i, h)| {
+                        (
+                            false,
+                            format!("{at}.on[{i}].actions"),
+                            &h.actions,
+                            h.to.as_ref().unwrap_or(name),
+                        )
+                    }),
+                )
             {
-                f.error(&at, "waiting states require timeout or an entry approval");
-            }
-            for action in state
-                .enter
-                .iter()
-                .chain(state.on.iter().flat_map(|h| &h.actions))
-            {
-                let handler = match action {
-                    Action::Call(c) => {
-                        Some(("callEnded", Some(c.name.as_ref().unwrap_or(&c.grant))))
+                for (path, step) in crate::groups::expand(def, actions, &site).unwrap_or_default() {
+                    let crate::groups::Step::Action(action) = step else {
+                        continue;
+                    };
+                    approval |= entry && matches!(action, Action::RequestApproval(_));
+                    if def.on_error.is_none()
+                        && let Some(receiver) = def.states.get(target)
+                        && !failure_handled(action, receiver)
+                    {
+                        f.error(
+                            path,
+                            format!("action requires a failure handler in {target} or onError"),
+                        );
                     }
-                    Action::RunTurn(_) => Some(("turnEnded", None)),
-                    Action::Alarm(_) | Action::CancelAlarm(_) => continue,
-                    _ => None,
-                };
-                if def.on_error.is_none()
-                    && !handler.is_some_and(|(kind, n)| {
-                        state.on.iter().any(|h| {
-                            h.event.kind.as_str() == kind
-                                && (h.event.name.is_none() || h.event.name.as_ref() == n)
-                        })
-                    })
-                {
-                    f.error(&at, "action requires a failure handler or onError");
                 }
+            }
+            if !state.terminal && state.timeout.is_none() && !approval {
+                f.error(&at, "waiting states require timeout or an entry approval");
             }
         }
         let caps_here = match caps::narrow(
@@ -448,7 +507,7 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
         for (i, handler) in state.on.iter().enumerate() {
             let hp = format!("{at}.on[{i}]");
             if def.supervised() {
-                f.contracts.retain(|key, _| key == "data");
+                f.contracts.retain(|key, _| !key.starts_with("event."));
                 let kind = handler.event.kind.as_str();
                 let key = format!("{kind}/{}", handler.event.name.as_deref().unwrap_or(""));
                 if let Some(schema) = def
@@ -458,8 +517,14 @@ pub fn validate(def: &MachineDef, env: &Environment) -> Vec<Issue> {
                 {
                     f.contracts.insert("event.payload".into(), schema.0.clone());
                 }
+                if f.strict
+                    && let Some(schema) =
+                        crate::contracts::envelope(kind, handler.event.name.as_deref())
+                {
+                    f.contracts.entry("event.payload".into()).or_insert(schema);
+                }
                 if kind == "board"
-                    && let Some(result) = def.workflow_result()
+                    && let Some(result) = crate::contracts::results(def)
                 {
                     for prefix in ["event.payload.result", "event.payload.item.result"] {
                         f.contracts.insert(prefix.into(), result.clone());

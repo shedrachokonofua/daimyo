@@ -2389,6 +2389,11 @@ spec:
                       initial:
                         description: The state a new instance starts in.
                         type: string
+                      inputSchema:
+                        description: Optional machine input contract for typed CEL selections.
+                        nullable: true
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
                       maxLifetime:
                         description: Absolute lifetime from creation, including time spent recovering.
                         nullable: true
@@ -4550,6 +4555,14 @@ spec:
                         minimum: 0.0
                         nullable: true
                         type: integer
+                      workflowMemberOutputs:
+                        additionalProperties:
+                          additionalProperties:
+                            type: object
+                            x-kubernetes-preserve-unknown-fields: true
+                          type: object
+                        description: Pinned workflow step schemas by member alias. Each request selects one producer.
+                        type: object
                       workflowOutputs:
                         additionalProperties:
                           type: object

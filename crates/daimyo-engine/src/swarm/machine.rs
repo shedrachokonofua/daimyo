@@ -484,13 +484,13 @@ pub(crate) async fn pin_workflow_results(
     if !def.supervised() {
         return Ok(());
     }
-    let mut contract = None;
+    let declared = std::mem::take(&mut def.workflow_member_outputs);
     for member in daimyo_store::board_members::list(conn, swarm)
         .await
         .map_err(unavailable)?
     {
         if !daimyo_machine::caps::all_actions(def).any(
-            |a| matches!(a,Action::RequestBoard(r) if r.assignee.as_ref()==Some(&member.alias)),
+            |a| matches!(a,Action::RequestBoardMany(_)) || matches!(a,Action::RequestBoard(r) if r.assignee.as_ref().is_some_and(|s|s==&member.alias || s.starts_with('='))),
         ) {
             continue;
         }
@@ -509,6 +509,7 @@ pub(crate) async fn pin_workflow_results(
                 _ => None,
             };
             let schema = schema
+                .or_else(|| declared.get(&member.alias)?.get(&step.id).cloned())
                 .or_else(|| def.workflow_outputs.get(&step.id).cloned())
                 .or_else(|| def.allow_untyped.then(|| FreeformJson(json!({}))))
                 .ok_or_else(|| {
@@ -519,14 +520,12 @@ pub(crate) async fn pin_workflow_results(
                 })?;
             outputs.insert(step.id, schema);
         }
-        if outputs.is_empty() || contract.as_ref().is_some_and(|old| old != &outputs) {
-            return Err(Problem::new(ProblemKind::InvalidInput)
-                .with_detail("workflow requests require one consistent step output contract"));
+        if outputs.is_empty() {
+            return Err(
+                Problem::new(ProblemKind::InvalidInput).with_detail("workflow member has no steps")
+            );
         }
-        contract = Some(outputs);
-    }
-    if let Some(outputs) = contract {
-        def.workflow_outputs = outputs;
+        def.workflow_member_outputs.insert(member.alias, outputs);
     }
     Ok(())
 }
@@ -789,7 +788,7 @@ pub(crate) async fn apply_effect(
                         assignee: i.assignee.clone().filter(|_| role.is_none()),
                         metadata: Some(json!({"machineEffect": key, "role": role})),
                         input: Some(i.input),
-                        result_schema: result_schema.clone(),
+                        result_schema: i.result_schema.or_else(|| result_schema.clone()),
                         key: Some(i.key),
                         group: i.group,
                         ..Default::default()

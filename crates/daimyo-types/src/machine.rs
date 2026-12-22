@@ -36,6 +36,9 @@ pub struct MachineDef {
     /// Omitted means legacy language 1. Version 2 opts into supervised execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u8>,
+    /// Optional machine input contract for typed CEL selections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<FreeformJson>,
     /// Payload schemas indexed by event kind or kind/name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub event_schemas: BTreeMap<String, FreeformJson>,
@@ -45,6 +48,9 @@ pub struct MachineDef {
     /// Workflow step output contracts for board results. The host adds the step/output wrapper.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workflow_outputs: BTreeMap<String, FreeformJson>,
+    /// Pinned workflow step schemas by member alias. Each request selects one producer.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workflow_member_outputs: BTreeMap<String, BTreeMap<String, FreeformJson>>,
     /// Absolute lifetime from creation, including time spent recovering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lifetime: Option<Duration>,
@@ -89,8 +95,13 @@ impl MachineDef {
         self.version == Some(2)
     }
     /// Contract pinned to each workflow board request.
-    pub fn workflow_result(&self) -> Option<serde_json::Value> {
-        let props: BTreeMap<_,_> = self.workflow_outputs.iter().map(|(step,s)| (step,
+    pub fn workflow_result(&self, alias: Option<&str>) -> Option<serde_json::Value> {
+        let outputs = if self.workflow_member_outputs.is_empty() {
+            &self.workflow_outputs
+        } else {
+            self.workflow_member_outputs.get(alias?)?
+        };
+        let props: BTreeMap<_,_> = outputs.iter().map(|(step,s)| (step,
             serde_json::json!({"type":"object","required":["output"],"properties":{"output":s.0}}))).collect();
         (!props.is_empty()).then(|| serde_json::json!({"type":"object","required":props.keys().collect::<Vec<_>>(),"properties":props}))
     }

@@ -681,6 +681,11 @@ pub fn start_in(
     host: &HostContext,
     world: serde_json::Map<String, Value>,
 ) -> Result<Decision, String> {
+    if let Some(schema) = &def.input_schema
+        && !jsonschema::validator_for(&schema.0).is_ok_and(|v| v.is_valid(&input))
+    {
+        return Err("input violates inputSchema".into());
+    }
     let data = initial_data(def, &input)?;
     check_data(def, &data)?;
     let state = def
@@ -868,7 +873,9 @@ fn evaluate_step(
     if def.supervised() {
         items.retain(|item| {
             if item.author_kind == AuthorKind::Engine
-                && matches!(item.kind, EventKind::CallEnded | EventKind::EffectEnded)
+                && (matches!(item.kind, EventKind::CallEnded | EventKind::EffectEnded)
+                    || (item.kind == EventKind::Board
+                        && item.name.as_deref() == Some("effectFailed")))
                 && item.payload["sourceVisit"]
                     .as_u64()
                     .is_some_and(|visit| visit != snap.visit)
@@ -916,7 +923,13 @@ fn evaluate_step(
                 decision.settle(&item.id, Settlement::Consumed, None);
                 decision.trace(&item.id, None, "timeout", format!("to {}", timeout.to));
                 let to = timeout.to.clone();
-                transition(def, &mut decision, &to, host, Some(item))?;
+                if let Err(error) = transition(def, &mut decision, &to, host, Some(item)) {
+                    if !def.supervised() {
+                        return Err(error);
+                    }
+                    decision.settled.retain(|s| s.id != item.id);
+                    decision.settle(&item.id, Settlement::DeadLetter, Some(error));
+                }
                 return Ok(decision);
             }
             _ => {
@@ -956,7 +969,8 @@ fn evaluate_step(
                     .event_schemas
                     .get(&key)
                     .or_else(|| def.event_schemas.get(kind))
-                    && !jsonschema::is_valid(&schema.0, &item.payload)
+                    && !jsonschema::validator_for(&schema.0)
+                        .is_ok_and(|v| v.is_valid(&item.payload))
                 {
                     decision.settle(
                         &item.id,
@@ -982,7 +996,17 @@ fn evaluate_step(
         if candidates.is_empty() {
             continue;
         }
-        let Some(selected) = select(def, snap, handler, index, candidates, &mut decision)? else {
+        let first = candidates[0];
+        let selected = match select(def, snap, handler, index, candidates, &mut decision) {
+            Ok(s) => s,
+            Err(error) if def.supervised() => {
+                decision.settled.retain(|s| s.id != first.id);
+                decision.settle(&first.id, Settlement::DeadLetter, Some(error));
+                return Ok(decision);
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(selected) = selected else {
             continue;
         };
         let mut scope = event_scope(def, &decision.snapshot, handler, &selected);
@@ -1053,13 +1077,14 @@ fn evaluate_step(
     for item in &leftovers {
         if def.supervised()
             && item.author_kind == AuthorKind::Engine
+            && !(item.kind == EventKind::EffectEnded && item.payload["reportedByBoard"] == true)
             && ((matches!(
                 item.kind,
                 EventKind::CallEnded | EventKind::EffectEnded | EventKind::TurnEnded
             ) && (item.payload["ok"] == false
                 || matches!(
                     item.payload["outcome"].as_str(),
-                    Some("failed" | "lost" | "timed_out")
+                    Some("failed" | "lost" | "timed_out" | "rejected")
                 )))
                 || (item.kind == EventKind::Board && item.name.as_deref() == Some("effectFailed"))
                 || (matches!(item.kind, EventKind::Lease | EventKind::Store)
@@ -1069,7 +1094,13 @@ fn evaluate_step(
                 && to != &snap.state
             {
                 decision.settle(&item.id, Settlement::Consumed, None);
-                transition(def, &mut decision, to, host, Some(item))?;
+                if let Err(error) = transition(def, &mut decision, to, host, Some(item)) {
+                    if !def.supervised() {
+                        return Err(error);
+                    }
+                    decision.settled.retain(|s| s.id != item.id);
+                    decision.settle(&item.id, Settlement::DeadLetter, Some(error));
+                }
                 return Ok(decision);
             }
             decision.settle(
@@ -1099,7 +1130,15 @@ fn evaluate_step(
                             decision.trace(&item.id, None, "policy", "message runs as a turn");
                         }
                         Err(error) => {
-                            decision.settle(&item.id, Settlement::Rejected, Some(error.clone()));
+                            decision.settle(
+                                &item.id,
+                                if def.supervised() {
+                                    Settlement::DeadLetter
+                                } else {
+                                    Settlement::Rejected
+                                },
+                                Some(error.clone()),
+                            );
                             decision.trace(&item.id, None, "policy", error);
                         }
                     }
@@ -1660,31 +1699,36 @@ fn resolve(
                 result: opt(&a.result, "settleBoard.result")?,
             }
         }
-        Action::RequestBoard(a) => Effect::RequestBoard {
-            completion,
-            title: text(&a.title, scope, "requestBoard.title")?,
-            assignee: a
+        Action::RequestBoard(a) => {
+            let assignee = a
                 .assignee
                 .as_ref()
                 .map(|s| text(s, scope, "requestBoard.assignee"))
-                .transpose()?,
-            input: opt(&a.input, "requestBoard.input")?,
-            blocked_by: match opt(&a.blocked_by, "requestBoard.blockedBy")? {
-                Value::Null => Vec::new(),
-                Value::Array(ids) => ids
-                    .into_iter()
-                    .map(|id| match id {
-                        Value::String(id) => Ok(id),
-                        other => Err(format!("requestBoard.blockedBy holds {other}, not an id")),
-                    })
-                    .collect::<Result<_, _>>()?,
-                other => return Err(format!("requestBoard.blockedBy evaluated to {other}")),
-            },
-            result_schema: def
-                .workflow_result()
-                .or_else(|| a.result_schema.as_ref().map(|s| s.0.clone())),
-            bind: a.bind.clone(),
-        },
+                .transpose()?;
+            Effect::RequestBoard {
+                completion,
+                title: text(&a.title, scope, "requestBoard.title")?,
+                input: opt(&a.input, "requestBoard.input")?,
+                blocked_by: match opt(&a.blocked_by, "requestBoard.blockedBy")? {
+                    Value::Null => Vec::new(),
+                    Value::Array(ids) => ids
+                        .into_iter()
+                        .map(|id| match id {
+                            Value::String(id) => Ok(id),
+                            other => {
+                                Err(format!("requestBoard.blockedBy holds {other}, not an id"))
+                            }
+                        })
+                        .collect::<Result<_, _>>()?,
+                    other => return Err(format!("requestBoard.blockedBy evaluated to {other}")),
+                },
+                result_schema: def
+                    .workflow_result(assignee.as_deref())
+                    .or_else(|| a.result_schema.as_ref().map(|s| s.0.clone())),
+                assignee,
+                bind: a.bind.clone(),
+            }
+        }
         Action::Call(a) => call(def, a, scope, host, state_name)?,
         Action::RequestApproval(a) => request_approval(a, scope, host, completion)?,
         Action::RequestBoardMany(a) => Effect::RequestBoardMany {
@@ -1692,9 +1736,19 @@ fn resolve(
             items: fanout_items(
                 eval(&a.items, scope, "requestBoardMany.items")?,
                 a.group.as_deref(),
-            )?,
+            )?
+            .into_iter()
+            .map(|mut item| {
+                item.result_schema = if def.workflow_member_outputs.is_empty() {
+                    None
+                } else {
+                    def.workflow_result(item.assignee.as_deref())
+                };
+                item
+            })
+            .collect(),
             result_schema: def
-                .workflow_result()
+                .workflow_result(None)
                 .or_else(|| a.result_schema.as_ref().map(|s| s.0.clone())),
             bind: a.bind.clone(),
         },
@@ -1811,6 +1865,9 @@ pub fn settle(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FanoutItem {
+    /// Set by the kernel after resolving the member, never by a CEL item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_schema: Option<Value>,
     /// Key, unique in the swarm.
     pub key: String,
     /// Title.

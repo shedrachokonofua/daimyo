@@ -726,4 +726,13 @@ fn machine_language_survives_agent_pruning() {
         "states":{"start":{"on":[{"event":{"kind":"message"},"let":[{"name":"op","value":"derived('op')"}],
         "actions":[{"use":{"group":"work","args":{"name":"local.op"}}}]}]}}});
     check_spec::<daimyo_types::machine::MachineDef>(&value, machine).unwrap();
+    for generation in [serde_json::json!(2), serde_json::json!("input.revision")] {
+        let value = serde_json::json!({"version":2,"initial":"write","maxLifetime":"1h","onError":"done",
+          "inputSchema":{"type":"object","properties":{"revision":{"type":"integer"}}},
+          "workflowMemberOutputs":{"builder":{"work":{"type":"string"}}},
+          "states":{"write":{"timeout":{"after":"10m","to":"done"},"enter":[{"call":{
+           "grant":"api","method":"PUT","mutation":{"kind":"deduplicated","generation":generation,
+           "resource":"'doc'","operation":"update","inputs":"input"}}}]},"done":{"terminal":true}}});
+        check_spec::<daimyo_types::machine::MachineDef>(&value, machine).unwrap();
+    }
 }

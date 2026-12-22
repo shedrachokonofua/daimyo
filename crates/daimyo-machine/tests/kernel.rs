@@ -1311,3 +1311,135 @@ fn supervision_chaos_poisoned_batch_cannot_commit_another_winner() {
         assert_eq!(batch[0].settled[0].status, Settlement::DeadLetter);
     }
 }
+
+fn supervised_errors(graph: &Value) -> Vec<String> {
+    daimyo_machine::validate::errors(&validate(
+        &serde_json::from_value(graph.clone()).unwrap(),
+        &Environment::default(),
+    ))
+}
+
+#[test]
+fn supervision_projections_and_failure_handlers_are_checked_at_destination() {
+    let mut graph = json!({"version":2,"maxLifetime":"2h","initial":"idle",
+ "actionGroups":{"dispatch":{"actions":[{"call":{"grant":"api","name":"lookup","path":"'/x'"}}]}},
+ "states":{"idle":{"timeout":{"after":"1h","to":"done"},"on":[
+ {"event":{"kind":"signal"},"when":"board.groups.wave.quiescent && board.groups.wave.impossible == 0 && members['worker'].busy && memberList[0].alias == 'worker' && leases.build.token > 0 && sandboxes.dev.state == 'ready' && board.items[0].status == 'done' && board.counts.done > 0","to":"busy","actions":[{"use":{"group":"dispatch"}}]},
+ {"event":{"kind":"callEnded"},"to":"done"}]},
+ "busy":{"timeout":{"after":"1h","to":"done"},"on":[{"event":{"kind":"callEnded","name":"lookup"},"when":"!event.payload.ok","to":"done"}]},
+ "done":{"terminal":true}}});
+    assert_eq!(supervised_errors(&graph), Vec::<String>::new());
+    for guard in [
+        "board.groups.x.typo",
+        "members.x.missing",
+        "leases.a.token == 'text'",
+        "memberList[0].unknown",
+        "memberList.exists(m, m.busy == 1)",
+        "board.items.exists(i, i.typo)",
+        "sandboxes.x.unknown",
+        "board.items[0].version == true",
+    ] {
+        let mut bad = graph.clone();
+        bad["states"]["idle"]["on"][0]["when"] = json!(guard);
+        assert!(!supervised_errors(&bad).is_empty(), "{guard}");
+    }
+    for guard in ["event.payload.ok", "event.payload.ok == true"] {
+        graph["states"]["busy"]["on"][0]["when"] = json!(guard);
+        assert!(
+            supervised_errors(&graph)
+                .iter()
+                .any(|e| e.contains("failure handler in busy"))
+        );
+    }
+}
+
+#[test]
+fn supervision_generation_is_decided_before_dispatch() {
+    let mut graph = json!({"version":2,"initial":"write","onError":"done","maxLifetime":"1h",
+ "data":{"schema":{"type":"object","properties":{"generation":{"type":"integer"}}},"initial":{"generation":"2"}},
+ "derived":{"next":"data.generation + 1"},
+ "states":{"write":{"timeout":{"after":"1m","to":"done"},"enter":[{"call":{"grant":"api","method":"POST","path":"'/write'","mutation":{"kind":"deduplicated","resource":"'doc'","operation":"save","inputs":"{'revision':2}","generation":"derived('next')"}}}]},
+ "done":{"terminal":true}}});
+    assert_eq!(supervised_errors(&graph), Vec::<String>::new());
+    let h = Harness::start(serde_json::from_value(graph.clone()).unwrap(), json!({})).unwrap();
+    assert!(h.effects.iter().any(
+        |e| matches!(e,Effect::Call{mutation:Some(m),idempotent:true,..} if m["generation"]==3)
+    ));
+    for expr in ["event.payload.n", "visit", "board.total", "local.counter"] {
+        graph["states"]["write"]["enter"][0]["call"]["mutation"]["generation"] = json!(expr);
+        assert!(
+            supervised_errors(&graph)
+                .iter()
+                .any(|e| e.contains("generation")),
+            "{expr}"
+        );
+    }
+    graph["states"]["write"]["enter"][0]["call"]["mutation"]["generation"] =
+        json!("derived('next')");
+    graph["derived"]["next"] = json!("board.total");
+    assert!(
+        supervised_errors(&graph)
+            .iter()
+            .any(|e| e.contains("generation"))
+    );
+}
+
+#[test]
+fn supervision_fanout_pins_each_workflow_independently() {
+    let graph = json!({"version":2,"initial":"wait","onError":"done","maxLifetime":"1h",
+ "workflowMemberOutputs":{"alpha":{"a":{"type":"string"}},"beta":{"b":{"type":"boolean"}}},
+ "states":{"wait":{"timeout":{"after":"5m","to":"done"},"enter":[{"requestBoardMany":{"items":"[{'key':'a','title':'A','assignee':'alpha'}, {'key':'b','title':'B','assignee':'beta'}]"}}],
+ "on":[{"event":{"kind":"board","filter":"event.payload.item.result.b.output"},"to":"done"}]},
+ "done":{"terminal":true}}});
+    assert_eq!(supervised_errors(&graph), Vec::<String>::new());
+    let h = Harness::start(serde_json::from_value(graph).unwrap(), json!({})).unwrap();
+    let items = h
+        .effects
+        .iter()
+        .find_map(|e| {
+            if let Effect::RequestBoardMany { items, .. } = e {
+                Some(items)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    for (item, id) in items.iter().zip(["a", "b"]) {
+        assert_eq!(
+            item.result_schema.as_ref().unwrap()["required"],
+            json!([id])
+        );
+    }
+}
+
+#[test]
+fn supervision_approval_inside_group_is_a_visible_wait() {
+    let graph = json!({"version":2,"initial":"ask","maxLifetime":"1h","onError":"done",
+ "actionGroups":{"question":{"actions":[{"requestApproval":{"key":"decision","title":"Proceed?"}}]}},
+ "states":{"ask":{"enter":[{"use":{"group":"question"}}],"on":[{"event":{"kind":"approvalResolved"},"when":"event.payload.state == 'resolved'","to":"done"}]},"done":{"terminal":true}}});
+    assert_eq!(supervised_errors(&graph), Vec::<String>::new());
+}
+
+#[test]
+fn supervision_handler_errors_settle_the_original_without_effects() {
+    for broken in [
+        json!({"let":[{"name":"x","value":"event.payload.missing.x"}]}),
+        json!({"assign":{"x":"event.payload.missing.x"}}),
+        json!({"actions":[{"emit":{"name":"early"}},{"emit":{"name":"bad","input":"event.payload.missing.x"}}]}),
+    ] {
+        let mut handler = broken;
+        handler["event"] = json!({"kind":"signal"});
+        handler["to"] = json!("done");
+        let graph:MachineDef=serde_json::from_value(json!({"version":2,"initial":"wait","maxLifetime":"1h","allowUntyped":true,
+            "states":{"wait":{"timeout":{"after":"5m","to":"done"},"on":[handler]},"done":{"terminal":true}}})).unwrap();
+        let h = Harness::start(graph.clone(), Value::Null).unwrap();
+        let event = item(EventKind::Signal, Some("start"), json!({}));
+        let step =
+            daimyo_machine::evaluate(&graph, &h.snapshot, std::slice::from_ref(&event), &h.host)
+                .unwrap();
+        assert_eq!(step.settled[0].status, Settlement::DeadLetter);
+        assert_eq!(step.settled[0].id, event.id);
+        assert_eq!(step.snapshot, h.snapshot);
+        assert!(step.transition.is_none() && step.effects.is_empty());
+    }
+}

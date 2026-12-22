@@ -1998,6 +1998,7 @@ dependencies = [
  "daimyo-types",
  "futures",
  "hex",
+ "jsonschema",
  "rust_decimal",
  "serde",
  "serde_json",

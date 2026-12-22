@@ -9217,6 +9217,119 @@ async fn supervision_retries_serialize_and_join_across_authorized_grants() {
 }
 
 #[tokio::test]
+async fn supervision_broken_fallback_dead_letters_and_recovers_the_engine_receipt() {
+    use daimyo_engine::machine_host::{history::Request, tick};
+    use daimyo_store::machines;
+    for kind in ["board", "callEnded"] {
+        let h = SwarmHarness::new().await;
+        let api = h.swarms();
+        let owner = h.owner();
+        let swarm = board_swarm(&h, false).await;
+        let mut graph = json!({"version":2,"maxLifetime":"2h","initial":"wait","onError":"broken","allowUntyped":true,"states":{
+ "wait":{"timeout":{"after":"1h","to":"done"}},
+ "broken":{"terminal":true,"enter":[{"emit":{"name":"bad","input":"data.missing.value"}}]},"done":{"terminal":true}}});
+        if kind == "board" {
+            // Untyped admission simulates a producer contract bypass.
+            graph["states"]["wait"]["on"] = json!([{"event":{"kind":"board","filter":"event.payload.item.result.outcome == 'ok'"},"to":"done"}]);
+        }
+        let spec = serde_json::from_value(json!({"machine":graph})).unwrap();
+        let view = api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+        let mut tx = h.deps.store.engine_tx().await.unwrap();
+        let id = ulid::Ulid::generate().to_string();
+        machines::deliver(
+            &mut tx,
+            &view.instance_id,
+            h.org.as_str(),
+            &machines::NewItem {
+                id: id.clone(),
+                kind: kind.into(),
+                name: Some("write".into()),
+                payload: if kind == "board" {
+                    json!({"item":{"result":{"work":{"output":{"outcome":"ok"}}}}})
+                } else {
+                    json!({"ok":false})
+                },
+                author_kind: "engine".into(),
+                trust: "private".into(),
+                sender: None,
+                hop: 0,
+                dedupe_key: None,
+            },
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        tick(&h.deps).await.unwrap();
+        let stuck = api.machine(&owner, &swarm.id).await.unwrap();
+        assert_eq!(stuck.status, "faulted");
+        assert_eq!(stuck.supervision["fault"]["eventId"], id);
+        assert!(stuck.supervision["alerts"].as_array().unwrap().len() >= 2);
+        let mut conn = h.deps.store.engine_conn().await.unwrap();
+        assert_eq!(
+            machines::item(&mut conn, &view.instance_id, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "dead_letter"
+        );
+        graph["states"]["wait"]["on"] = if kind == "board" {
+            json!([{"event":{"kind":"board","filter":"event.payload.item.result.work.output.outcome == 'ok'"},"to":"done"}])
+        } else {
+            json!([{"event":{"kind":"callEnded"},"to":"done"}])
+        };
+        let recover = |token| Request::Recover {
+            machine: serde_json::from_value(graph.clone()).unwrap(),
+            state: "wait".into(),
+            data: json!({}),
+            evidence: "checked receipt".into(),
+            redeliver: vec![id.clone()],
+            token,
+        };
+        let plan = api
+            .execution(&owner, &swarm.id, recover(None))
+            .await
+            .unwrap();
+        api.execution(
+            &owner,
+            &swarm.id,
+            recover(Some(plan["token"].as_str().unwrap().into())),
+        )
+        .await
+        .unwrap();
+        tick(&h.deps).await.unwrap();
+        assert_eq!(
+            api.machine(&owner, &swarm.id).await.unwrap().status,
+            "completed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn supervision_board_failure_needs_only_one_handler_even_with_a_named_receipt() {
+    for (kind, name) in [("effectEnded", "write"), ("board", "effectFailed")] {
+        let h = SwarmHarness::new().await;
+        let swarm = board_swarm(&h, false).await;
+        let spec=serde_json::from_value(json!({"machine":{"version":2,"maxLifetime":"1h","initial":"watch","states":{
+            "watch":{"timeout":{"after":"20m","to":"done"},
+            "enter":[{"settleBoard":{"item":"'missing'","outcome":"failed","name":"write"}}],
+            "on":[{"event":{"kind":kind,"name":name},"assign":{"seen":"true"}}]},"done":{"terminal":true}
+        }}})).unwrap();
+        let view = h
+            .swarms()
+            .attach_machine(&h.owner(), &swarm.id, &spec)
+            .await
+            .unwrap();
+        let result = until_swarm(&h, &swarm.id, "failure handler", |v| {
+            v.machine.as_ref().is_some_and(|m| m.data["seen"] == true)
+        })
+        .await;
+        assert_eq!(result.machine.unwrap().status, "active");
+        assert_eq!(inbox_items(&h, &view.instance_id, "write").await.len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn supervision_exhausted_ambiguity_keeps_reservation_until_evidence() {
     use daimyo_engine::machine_host::{calls, history::Request};
     let h = SwarmHarness::new().await;

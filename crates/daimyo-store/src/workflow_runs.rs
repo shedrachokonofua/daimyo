@@ -395,6 +395,26 @@ pub async fn transition(
     output: Option<&Value>,
     ended: bool,
 ) -> Result<bool> {
+    // The AFTER trigger copies successful output to the board. Settle an
+    // incompatible producer as a failed item first, under the same run lock.
+    if to == WorkflowRunState::Succeeded {
+        let rows:Vec<(String,Value,Option<Value>)>=sqlx::query_as(
+        "SELECT b.id,b.result_schema,r.output FROM workflow_runs r JOIN board_items b ON b.member_run_id=r.id
+         WHERE r.id=$1 AND r.state=$2 AND b.completion IS NULL AND b.result_schema IS NOT NULL FOR UPDATE OF r,b")
+         .bind(id).bind(from.as_str()).fetch_all(&mut *conn).await?;
+        for (item, schema, prior) in rows {
+            if !jsonschema::validator_for(&schema)
+                .is_ok_and(|v| v.is_valid(output.or(prior.as_ref()).unwrap_or(&Value::Null)))
+            {
+                crate::board_members::refuse(
+                    conn,
+                    &item,
+                    "workflow output violates pinned result schema",
+                )
+                .await?;
+            }
+        }
+    }
     let result = sqlx::query!(
         r#"
         UPDATE workflow_runs

@@ -270,8 +270,25 @@ async fn notify_completion(
         )
         .await?;
     }
+    // A named board failure can have two receipts, but it is one failure.
+    // Prefer the named receipt for v2 unless only the board handler covers
+    // the failure. The parent always keeps its separate wake.
+    let board_only = if failed_board
+        && instance.def["version"] == 2
+        && let Some(n) = &completion
+    {
+        let state: daimyo_types::machine::StateDef =
+            serde_json::from_value(instance.def["states"][&instance.state].clone())
+                .map_err(unavailable)?;
+        use daimyo_machine::validate::handles_failure;
+        handles_failure(&state, "board", Some("effectFailed"))
+            && !handles_failure(&state, "effectEnded", Some(&n.name))
+    } else {
+        false
+    };
     if failed_board {
-        board_failure(conn, &instance, effect).await?;
+        let local = instance.def["version"] != 2 || completion.is_none() || board_only;
+        board_failure(conn, &instance, effect, local).await?;
     }
     if matches!(instance.status.as_str(), "active" | "faulted")
         && let Some(completion) = completion
@@ -289,6 +306,9 @@ async fn notify_completion(
             "result":result,
             "error":error,
         });
+        if board_only {
+            payload["reportedByBoard"] = json!(true);
+        }
         if let Some(visit) = effect.effect.get("visit") {
             payload["sourceVisit"] = visit.clone();
         }
@@ -315,6 +335,7 @@ async fn board_failure(
     conn: &mut PgConnection,
     instance: &machines::InstanceRow,
     effect: &machines::EffectRow,
+    local: bool,
 ) -> Result<(), Problem> {
     let parent = if instance.host_kind == "session"
         && effect.effect["effect"] == "settleBoard"
@@ -334,12 +355,17 @@ async fn board_failure(
     let item = effect.effect["item"]
         .as_str()
         .and_then(|s| s.parse::<daimyo_types::ids::SwarmItemId>().ok());
-    for recipient in std::iter::once(instance).chain(parent.as_ref()) {
+    for recipient in local.then_some(instance).into_iter().chain(parent.as_ref()) {
         let mut payload = json!({"effectId":effect.id,"effectKey":effect.effect_key(),
             "effect":effect.effect["effect"],"itemId":item,"item":item,
             "attempts":effect.attempts+1,"reason":"retries_exhausted"});
         if recipient.id == instance.id {
             payload["item"] = effect.effect["item"].clone();
+            if instance.def["version"] == 2
+                && let Some(visit) = effect.effect.get("visit")
+            {
+                payload["sourceVisit"] = visit.clone();
+            }
         }
         deliver(
             conn,

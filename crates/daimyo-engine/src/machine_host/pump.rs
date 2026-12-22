@@ -170,7 +170,17 @@ pub(super) async fn pump_locked(
             if let Err(problem) = result {
                 step.rollback().await.map_err(unavailable)?;
                 warn!(instance=%instance.id,kind=?problem.kind,"supervised decision rolled back");
-                let event = decision.settled.first().map(|s| s.id.as_str());
+                let event = decision
+                    .settled
+                    .iter()
+                    .find(|s| s.status.as_str() == "consumed")
+                    .map(|s| s.id.as_str());
+                if let Some(event) = event {
+                    sqlx::query(
+                        "UPDATE machine_inbox SET status='dead_letter',reason='decision application failed',settled_at=now()
+                         WHERE instance_id=$1 AND id=$2 AND status='pending'"
+                    ).bind(&instance.id).bind(event).execute(&mut *conn).await.map_err(unavailable)?;
+                }
                 daimyo_store::supervision::fault(conn, &instance.id, "applyDecision", event)
                     .await
                     .map_err(unavailable)?;
