@@ -226,10 +226,15 @@ pub(super) async fn turn_ended(
     else {
         return Ok(());
     };
-    if instance.status != "active" || instance.turn_task.as_deref() != Some(task) {
+    if !matches!(instance.status.as_str(), "active" | "faulted")
+        || instance.turn_task.as_deref() != Some(task)
+    {
         return Ok(());
     }
-    if state == "failed" && retry_launch(deps, conn, &instance, task).await? {
+    if instance.status == "active"
+        && state == "failed"
+        && retry_launch(deps, conn, &instance, task).await?
+    {
         return Ok(());
     }
     deliver(

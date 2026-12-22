@@ -10,7 +10,7 @@ use daimyo_types::machine::{AuthorKind, Capabilities, ContextPolicy, EventKind, 
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use tracing::warn;
 
 use crate::EngineDeps;
@@ -31,6 +31,9 @@ pub(crate) async fn pump(
     else {
         return Ok(Pumped::default());
     };
+    if instance.status == "faulted" {
+        return Ok(Pumped::default());
+    }
     if instance.status != "active" {
         // Nothing evaluates here again: settle what is pending, then rest.
         machines::reject_pending(conn, &instance.id, &format!("machine {}", instance.status))
@@ -105,6 +108,16 @@ pub(super) async fn pump_locked(
     let mut out = Pumped::default();
     let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
     let mut snap: Snapshot = serde_json::from_value(instance.snapshot.clone()).map_err(internal)?;
+    if def.supervised() {
+        let expired:bool=sqlx::query_scalar("SELECT coalesce(lifetime_at<=clock_timestamp(),false) FROM machine_instances WHERE id=$1")
+            .bind(&instance.id).fetch_one(&mut *conn).await.map_err(unavailable)?;
+        if expired {
+            daimyo_store::supervision::fault(conn, &instance.id, "lifetime", None)
+                .await
+                .map_err(unavailable)?;
+            return Ok(out);
+        }
+    }
     snap.world = world(conn, &instance, host_row).await?;
     let principal: Principal =
         serde_json::from_value(instance.principal.clone()).map_err(internal)?;
@@ -124,6 +137,12 @@ pub(super) async fn pump_locked(
         Ok(decisions) => decisions,
         Err(err) => {
             warn!(instance = %instance.id, error = %err, "machine evaluation failed");
+            if def.supervised() {
+                daimyo_store::supervision::fault(conn, &instance.id, "evaluation", None)
+                    .await
+                    .map_err(unavailable)?;
+                return Ok(out);
+            }
             machines::fail(conn, &instance.id, &err)
                 .await
                 .map_err(unavailable)?;
@@ -133,6 +152,38 @@ pub(super) async fn pump_locked(
     };
     let saturated = decisions.len() >= MAX_STEPS;
     for decision in &decisions {
+        if def.supervised() {
+            // A local refusal must not leave a half-applied journal, a turn
+            // or a partially mutated snapshot behind. Keep the outer lock.
+            let mut step = conn.begin().await.map_err(unavailable)?;
+            let mut applied = Pumped::default();
+            let result = apply_decision(
+                Some(deps),
+                &mut step,
+                &mut instance,
+                host_row,
+                &principal,
+                decision,
+                &mut applied,
+            )
+            .await;
+            if let Err(problem) = result {
+                step.rollback().await.map_err(unavailable)?;
+                warn!(instance=%instance.id,kind=?problem.kind,"supervised decision rolled back");
+                let event = decision.settled.first().map(|s| s.id.as_str());
+                daimyo_store::supervision::fault(conn, &instance.id, "applyDecision", event)
+                    .await
+                    .map_err(unavailable)?;
+                return Ok(out);
+            }
+            step.commit().await.map_err(unavailable)?;
+            out.decisions += applied.decisions;
+            out.turns.extend(applied.turns);
+            if instance.status == "faulted" {
+                return Ok(out);
+            }
+            continue;
+        }
         apply_decision(
             Some(deps),
             conn,
@@ -202,6 +253,15 @@ pub(super) async fn apply_decision(
     decision: &Decision,
     out: &mut Pumped,
 ) -> Result<(), Problem> {
+    let supervised = instance.def["version"] == 2;
+    if supervised && instance.journal_seq == 0 {
+        let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
+        if let Some(span) = def.max_lifetime {
+            daimyo_store::supervision::lifetime(conn, &instance.id, span.as_secs())
+                .await
+                .map_err(unavailable)?;
+        }
+    }
     let mut timers = Vec::new();
     for effect in &decision.effects {
         match effect {
@@ -235,10 +295,13 @@ pub(super) async fn apply_decision(
         .enumerate()
         .filter(|(_, e)| !in_transaction(e, host_row))
         .map(|(i, e)| {
-            (
-                i32::try_from(i).unwrap_or(i32::MAX),
-                serde_json::to_value(e).unwrap_or(Value::Null),
-            )
+            (i32::try_from(i).unwrap_or(i32::MAX), {
+                let mut body = serde_json::to_value(e).unwrap_or(Value::Null);
+                if supervised {
+                    body["visit"] = json!(decision.snapshot.visit);
+                }
+                body
+            })
         })
         .collect();
     let from_state = if instance.state.is_empty() {
@@ -286,6 +349,18 @@ pub(super) async fn apply_decision(
     instance.status = commit.status.clone();
     instance.snapshot = commit.snapshot.clone();
     out.decisions += 1;
+    if supervised
+        && let Some(item) = decision
+            .settled
+            .iter()
+            .find(|s| s.status.as_str() == "dead_letter")
+    {
+        daimyo_store::supervision::fault(conn, &instance.id, "deadLetter", Some(&item.id))
+            .await
+            .map_err(unavailable)?;
+        instance.status = "faulted".into();
+        return Ok(());
+    }
 
     let mut extra = Outbox { seq };
     // A member session's state change reaches its swarm's machine (#11).

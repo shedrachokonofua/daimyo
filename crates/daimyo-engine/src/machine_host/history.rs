@@ -40,6 +40,15 @@ pub enum Request {
         checkpoint: i64,
         token: Option<String>,
     },
+    Recover {
+        machine: Box<MachineDef>,
+        state: String,
+        data: Value,
+        evidence: String,
+        #[serde(default)]
+        redeliver: Vec<String>,
+        token: Option<String>,
+    },
     Upgrade {
         machine: Box<MachineDef>,
         token: Option<String>,
@@ -73,7 +82,28 @@ pub(crate) async fn execute(
         .map_err(unavailable)?
         .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
     let actor = principal.sub();
+    let mut migration = None;
+    let request = match request {
+        Request::Recover {
+            machine,
+            state,
+            data,
+            evidence,
+            redeliver,
+            token,
+        } => {
+            if evidence.trim().is_empty() || evidence.len() > 2048 || redeliver.len() > 32 {
+                return Err(conflict(
+                    "recovery needs probe evidence and at most 32 event ids",
+                ));
+            }
+            migration = Some((state, data, evidence, redeliver));
+            Request::Upgrade { machine, token }
+        }
+        other => other,
+    };
     match request {
+        Request::Recover { .. } => unreachable!(),
         Request::History { after } => execution::history(conn, id, after)
             .await
             .map_err(unavailable),
@@ -137,6 +167,15 @@ pub(crate) async fn execute(
                     }
                     e => unavailable(e),
                 })?;
+            sqlx::query(
+                "UPDATE machine_operations SET result=$2 WHERE effect_id=$1 AND instance_id=$3",
+            )
+            .bind(effect)
+            .bind(&result)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(unavailable)?;
             let key = format!("{}:{}:{}", id, claim.journal_seq, claim.ordinal);
             // An operator can verify a remote outcome after shutdown, but
             // it must never advance a replacement turn.
@@ -173,13 +212,20 @@ pub(crate) async fn execute(
             )
             .await
         }
-        Request::Upgrade { machine, token } => {
+        Request::Upgrade { mut machine, token } => {
             if current.host_kind != "swarm"
                 || current.principal != serde_json::to_value(principal).map_err(internal)?
             {
                 return Err(Problem::new(ProblemKind::PolicyDenied)
                     .with_detail("only the attaching swarm principal may replace its graph"));
             }
+            crate::swarm::machine::pin_workflow_results(
+                conn,
+                &current.org_id,
+                &current.host_id,
+                &mut machine,
+            )
+            .await?;
             let spec = crate::swarm::machine::SwarmMachineSpec {
                 machine: (*machine).clone(),
                 roles: Default::default(),
@@ -203,16 +249,39 @@ pub(crate) async fn execute(
             let mut cut = execution::upgrade_boundary(conn, id)
                 .await
                 .map_err(unavailable)?
-                .ok_or_else(|| conflict("swarm must finish processing new events, effects, timers and leases before upgrade"))?;
+                .ok_or_else(|| {
+                    conflict("drain active work and reconcile untracked dispatches before upgrade")
+                })?;
             let previous: MachineDef =
                 serde_json::from_value(current.def.clone()).map_err(internal)?;
+
+            let mut snapshot: Snapshot =
+                serde_json::from_value(current.snapshot.clone()).map_err(internal)?;
+            let mut plan = json!({"upgrade":current.def_hash, "preserveApprovals":cut["approvals"], "parkedExternal":cut["parkedExternal"]});
+            if let Some((state, data, evidence, ids)) = &migration {
+                snapshot.state = state.clone();
+                snapshot.data = data.clone();
+                plan["recovery"] = json!({"state":state,"dataHash":def_hash(data),"evidence":evidence,"redeliver":ids});
+                for event in ids {
+                    let row = machines::item(conn, id, event)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| conflict("event not found"))?;
+                    if row.status != "dead_letter"
+                        && !(matches!(row.kind.as_str(), "approvalResolved" | "turnEnded")
+                            && row.status == "ignored")
+                    {
+                        return Err(conflict("event cannot be redelivered"));
+                    }
+                }
+            }
             let old = previous
                 .states
                 .get(&current.state)
                 .ok_or_else(|| conflict("missing current state"))?;
             let new = machine
                 .states
-                .get(&current.state)
+                .get(&snapshot.state)
                 .ok_or_else(|| conflict("missing target state"))?;
             // Decisions and form values do not exist yet. Preserve each
             // matcher and guard, including ordered fallback handlers.
@@ -253,12 +322,16 @@ pub(crate) async fn execute(
             }
             // Retain the graph for inspection and replay. A later restore
             // cannot reproduce live approval identities or parked receipts.
-            if cut["approvals"] != json!([]) || cut["parkedExternal"] != 0 {
+            if cut["approvals"] != json!([])
+                || cut["parkedExternal"] != 0
+                || cut["parkedSignals"] != 0
+            {
                 cut["resources"]["previewOnly"] = json!(true);
             }
-            let plan = json!({"upgrade":current.def_hash, "preserveApprovals":cut["approvals"], "parkedExternal":cut["parkedExternal"]});
-            let snapshot = serde_json::from_value(current.snapshot.clone()).map_err(internal)?;
-            transition(
+            if !cut["timers"].is_null() || migration.is_some() || current.status == "faulted" {
+                cut["resources"]["previewOnly"] = json!(true);
+            }
+            let outcome = transition(
                 conn,
                 &current,
                 &machine,
@@ -270,7 +343,36 @@ pub(crate) async fn execute(
                 token.as_deref(),
                 false,
             )
-            .await
+            .await?;
+            if token.is_some()
+                && let Some((_, _, _, ids)) = migration
+            {
+                for event in ids {
+                    let row = machines::item(conn, id, &event)
+                        .await
+                        .map_err(unavailable)?
+                        .ok_or_else(|| conflict("event disappeared"))?;
+                    machines::deliver(
+                        conn,
+                        id,
+                        &current.org_id,
+                        &machines::NewItem {
+                            id: ulid::Ulid::generate().to_string(),
+                            kind: row.kind,
+                            name: row.name,
+                            payload: row.payload,
+                            author_kind: row.author_kind,
+                            trust: row.trust,
+                            sender: row.sender,
+                            hop: row.hop,
+                            dedupe_key: Some(format!("recover:{}:{event}", current.version)),
+                        },
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                }
+            }
+            Ok(outcome)
         }
     }
 }
@@ -287,7 +389,10 @@ pub(crate) async fn upgrade_session(
         .await
         .map_err(unavailable)?
         .ok_or_else(|| Problem::new(ProblemKind::NotFound))?;
-    let cut = quiet(conn, id).await?;
+    let cut = execution::upgrade_boundary(conn, id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| conflict("drain outstanding work first"))?;
     let snapshot = serde_json::from_value(current.snapshot.clone()).map_err(internal)?;
     transition(
         conn,
@@ -319,17 +424,48 @@ async fn transition(
     session_upgrade: bool,
 ) -> Result<Value, Problem> {
     let before: Snapshot = serde_json::from_value(current.snapshot.clone()).map_err(internal)?;
-    if snapshot.completed
-        || snapshot.turn_in_flight
-        || before.turn_in_flight
-        || def
+    if current.def["version"] == 2 && !def.supervised() {
+        return Err(conflict("cannot remove supervision"));
+    }
+    if def
+        .states
+        .get(&snapshot.state)
+        .is_some_and(|s| s.timeout.is_none())
+        && cut["timers"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|t| t["kind"] == "timeout"))
+    {
+        return Err(conflict("cannot remove a live state deadline"));
+    }
+    if def.supervised()
+        && def
             .states
             .get(&snapshot.state)
-            .is_none_or(|s| s.terminal || s.timeout.is_some())
+            .is_some_and(|s| s.timeout.is_none())
+        && cut["approvals"] == json!([])
     {
         return Err(conflict(
-            "target must retain a waiting state without an entry timeout",
+            "a recovered state without a timeout needs an existing open approval",
         ));
+    }
+    if cut["lifetime"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .is_some_and(|t| t <= chrono::Utc::now())
+    {
+        return Err(conflict("machine lifetime exhausted"));
+    }
+    // A held machine captures turnEnded without evaluating it. The cut
+    // already excluded a live turn pointer and all unfinished tasks.
+    if current.status == "faulted" && current.turn_task.is_none() {
+        snapshot.turn_in_flight = false;
+    }
+    if snapshot.completed
+        || snapshot.turn_in_flight
+        || (before.turn_in_flight && current.status != "faulted")
+        || def.states.get(&snapshot.state).is_none_or(|s| s.terminal)
+    {
+        return Err(conflict("target must retain a waiting state"));
     }
     daimyo_machine::eval::check_data(def, &snapshot.data).map_err(|s| conflict(&s))?;
     snapshot.visit = before
@@ -339,7 +475,28 @@ async fn transition(
     snapshot.transitions = before.transitions;
     let graph = serde_json::to_value(def).map_err(internal)?;
     let hash = def_hash(&graph);
-    let expected = def_hash(&json!([actor, current.id, cut, plan, hash, revision]));
+    let host = daimyo_machine::eval::HostContext {
+        now: chrono::Utc::now(),
+        ceiling: serde_json::from_value(current.ceiling.clone()).map_err(internal)?,
+    };
+    let probes =
+        daimyo_machine::eval::recovery_probes(def, &snapshot, &host).map_err(|e| conflict(&e))?;
+    let mut outbox = Vec::new();
+    for (index, probe) in probes.iter().enumerate() {
+        let mut body = serde_json::to_value(probe).map_err(internal)?;
+        body["visit"] = json!(snapshot.visit);
+        if let Some(name) = body["fence"].as_str() {
+            body["fenceToken"] = json!(
+                daimyo_store::leases::active_token(conn, &current.id, name)
+                    .await
+                    .map_err(unavailable)?
+            );
+        }
+        outbox.push((i32::try_from(index).map_err(internal)?, body));
+    }
+    let expected = def_hash(&json!([
+        actor, current.id, cut, plan, hash, revision, outbox
+    ]));
     if !session_upgrade {
         let Some(token) = token else {
             return Ok(
@@ -349,6 +506,23 @@ async fn transition(
         if token != expected {
             return Err(conflict("execution changed; repeat preflight"));
         }
+    }
+    if current.status == "faulted" {
+        sqlx::query("UPDATE machine_effects SET status='failed',dispatch_canceled=true,error='superseded by recovery'
+            WHERE instance_id=$1 AND status='pending' AND NOT uncertain AND attempts=0 AND claimed_until IS NULL")
+            .bind(&current.id).execute(&mut *conn).await.map_err(unavailable)?;
+    }
+    let payload = json!({"state":snapshot.state,"visit":snapshot.visit});
+    if let Some(timeout) = &def.states[&snapshot.state].timeout {
+        sqlx::query("INSERT INTO machine_timers(instance_id,org_id,name,kind,due_at,payload)
+            SELECT id,org_id,'@timeout','timeout',waiting_since+$2*interval '1 second',$3 FROM machine_instances WHERE id=$1
+            ON CONFLICT(instance_id,name) DO UPDATE SET payload=excluded.payload,due_at=machine_timers.due_at")
+            .bind(&current.id).bind(timeout.after.as_secs() as f64).bind(&payload).execute(&mut *conn).await.map_err(unavailable)?;
+    }
+    if let Some(span) = def.max_lifetime {
+        daimyo_store::supervision::lifetime(conn, &current.id, span.as_secs())
+            .await
+            .map_err(unavailable)?;
     }
     let backup = execution::checkpoint(conn, &current.id, &cut)
         .await
@@ -361,8 +535,8 @@ async fn transition(
         from_state: current.state.clone(),
         handler: None,
         settled: vec![],
-        effects: json!([]),
-        outbox: vec![],
+        effects: json!(probes),
+        outbox,
         timers: vec![],
         data: snapshot.data,
         trace: json!([{"plan":plan,"actor":actor,"before":backup,"definition":hash,"revision":revision}]),

@@ -51,6 +51,11 @@ pub struct CallCaller {
 /// Makes one attempt of a machine's call.
 #[async_trait::async_trait]
 pub trait CallExecutor: Send + Sync {
+    /// Check a receipt read against the same transport policy as a dispatch.
+    /// Custom transports must explicitly opt in.
+    fn authorize_operation(&self, _grant: &GrantSpec, _path: &str) -> Result<(), CallFailure> {
+        Err(Refused("transport cannot authorize operation reads".into()))
+    }
     /// Calls `request` (`grant`, `method`, `path`, `headers`, `body`,
     /// `tool`, `arguments`) against its grant among `grants`, within
     /// `timeout`, on behalf of `caller`. Report an ambiguous failure whenever
@@ -153,7 +158,15 @@ async fn run_one(
         else {
             return Ok(());
         };
-        if instance.status != "active" {
+        if instance.status == "faulted"
+            && body.get("every").is_none()
+            && body.get("probeFor").is_none()
+        {
+            return Ok(());
+        }
+        if !matches!(instance.status.as_str(), "active" | "faulted")
+            || (body.get("every").is_some() && body["visit"] != instance.snapshot["visit"])
+        {
             // INV-INBOX-3: a stopped machine hears nothing more; the call
             // is not made.
             let discarded = json!({"discarded": instance.status});
@@ -164,44 +177,129 @@ async fn run_one(
         }
         prepare(deps, &mut conn, &instance, body).await
     };
-    let outcome = match prepared {
-        Ok((grants, token, call_caller)) => {
-            let mut request = body["request"].clone();
-            if request["headers"].is_null() {
-                request["headers"] = json!({});
-            }
-            if let Some(headers) = request["headers"].as_object_mut() {
-                headers.retain(|name, _| {
-                    !name.eq_ignore_ascii_case("idempotency-key")
-                        && !name.eq_ignore_ascii_case("x-daimyo-fence-token")
-                });
-                if let Some(token) = token
-                    && grants
+    let mut mismatch = false;
+    let outcome = 'dispatch: {
+        match prepared {
+            Ok((grants, token, call_caller)) => {
+                let mut request = body["request"].clone();
+                let mut dispatch_key = key.clone();
+                if let Some(spec) = body.get("mutation") {
+                    let Some(grant) = grants
                         .iter()
-                        .any(|g| g.http.is_some() && body["request"]["grant"] == g.name)
-                {
-                    headers.insert("X-Daimyo-Fence-Token".into(), json!(token.to_string()));
+                        .find(|g| g.name == request["grant"] && g.http.is_some())
+                    else {
+                        break 'dispatch Err(Refused("mutation grant unavailable".into()));
+                    };
+                    if let Err(err) =
+                        executor.authorize_operation(grant, request["path"].as_str().unwrap_or("/"))
+                    {
+                        break 'dispatch Err(err);
+                    }
+                    let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+                    let Some(current) = machines::lock(&mut tx, &effect.instance_id)
+                        .await
+                        .map_err(unavailable)?
+                    else {
+                        return Ok(());
+                    };
+                    if current.status != "active"
+                        || !machines::owns_call(&mut tx, effect)
+                            .await
+                            .map_err(unavailable)?
+                    {
+                        return Ok(());
+                    }
+                    let resource = spec["resource"].as_str().unwrap_or_default();
+                    dispatch_key = super::def_hash(&json!([
+                        current.org_id,
+                        resource,
+                        spec["operation"],
+                        spec["inputs"],
+                        spec["generation"]
+                    ]));
+                    let signature = super::def_hash(&json!([grant, request, spec["kind"]]));
+                    let inserted=sqlx::query("INSERT INTO machine_operations(org_id,operation_key,resource,identity_spec,request_hash,instance_id,effect_id,status)
+                    VALUES($1,$2,$3,$4,$5,$6,$7,'pending') ON CONFLICT DO NOTHING")
+                    .bind(&current.org_id).bind(&dispatch_key).bind(resource).bind(spec).bind(&signature)
+                    .bind(&current.id).bind(effect.id).execute(&mut *tx).await.map_err(unavailable)?.rows_affected();
+                    if inserted == 0 {
+                        let prior:Option<(String,String,Option<Value>)>=sqlx::query_as("SELECT request_hash,status,result FROM machine_operations WHERE org_id=$1 AND operation_key=$2")
+                         .bind(&current.org_id).bind(&dispatch_key).fetch_optional(&mut *tx).await.map_err(unavailable)?;
+                        break 'dispatch match prior {
+                            Some((hash, _, _)) if hash != signature => {
+                                mismatch = true;
+                                Err(Refused(
+                                    "operation identity reused with different parameters".into(),
+                                ))
+                            }
+                            Some((_, status, result)) if status == "applied" => {
+                                Ok(result.unwrap_or(Value::Null))
+                            }
+                            Some((_, status, _)) if status == "refused" => {
+                                Err(Refused("operation previously refused".into()))
+                            }
+                            _ => Err(Refused("resource has an unresolved operation".into())),
+                        };
+                    }
+                    tx.commit().await.map_err(unavailable)?;
                 }
-                headers.insert("Idempotency-Key".into(), json!(key));
+                if request["headers"].is_null() {
+                    request["headers"] = json!({});
+                }
+                if let Some(headers) = request["headers"].as_object_mut() {
+                    headers.retain(|name, _| {
+                        !name.eq_ignore_ascii_case("idempotency-key")
+                            && !name.eq_ignore_ascii_case("x-daimyo-fence-token")
+                    });
+                    if let Some(token) = token
+                        && grants
+                            .iter()
+                            .any(|g| g.http.is_some() && body["request"]["grant"] == g.name)
+                    {
+                        headers.insert("X-Daimyo-Fence-Token".into(), json!(token.to_string()));
+                    }
+                    headers.insert("Idempotency-Key".into(), json!(dispatch_key));
+                }
+                // Never issue a conditional mutation without first checking the
+                // same precondition via GET. The target must enforce it again
+                // on the write, since reality can change between requests.
+                if body["mutation"]["kind"] == "ensure" {
+                    let Some(tag) = request["headers"]
+                        .as_object()
+                        .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("if-match")))
+                        .and_then(|(_, v)| v.as_str())
+                        .filter(|v| v.starts_with('"') && v.ends_with('"'))
+                    else {
+                        break 'dispatch Err(Refused("ensure requires a strong entity tag".into()));
+                    };
+                    let probe = json!({"method":"GET","grant":request["grant"],"path":request["path"],"headers":{"If-Match":tag}});
+                    if executor
+                        .call(&call_caller, &grants, &probe, timeout)
+                        .await
+                        .is_err()
+                    {
+                        break 'dispatch Err(Refused("precondition probe failed".into()));
+                    }
+                }
+                let request_future = executor.call(&call_caller, &grants, &request, timeout);
+                tokio::pin!(request_future);
+                loop {
+                    let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+                    if !machines::owns_call(&mut conn, effect)
+                        .await
+                        .map_err(unavailable)?
+                    {
+                        return Ok(());
+                    }
+                    drop(conn);
+                    tokio::select! {
+                        result=&mut request_future => break result,
+                        ()=tokio::time::sleep(Duration::from_secs(1)) => {}
+                    }
+                }
             }
-            let request_future = executor.call(&call_caller, &grants, &request, timeout);
-            tokio::pin!(request_future);
-            loop {
-                let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
-                if !machines::owns_call(&mut conn, effect)
-                    .await
-                    .map_err(unavailable)?
-                {
-                    return Ok(());
-                }
-                drop(conn);
-                tokio::select! {
-                    result=&mut request_future => break result,
-                    ()=tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
+            Err(failure) => Err(failure),
         }
-        Err(failure) => Err(failure),
     };
     let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
     // Serialize settlement with host shutdown and turn cancellation. If a
@@ -225,11 +323,24 @@ async fn run_one(
                 Ok(result) => (true, result, None),
                 Err(failure) => (false, Value::Null, Some(failure.to_string())),
             };
-            let summary = json!({"ok": ok, "attempts": effect.attempts});
+            let mut summary = json!({"ok": ok, "attempts": effect.attempts});
+            if body.get("mutation").is_some() || body.get("probeFor").is_some() {
+                summary["receipt"] = result.clone();
+            }
             if machines::finish_call(&mut tx, effect, &summary, error.as_deref())
                 .await
                 .map_err(unavailable)?
             {
+                if mismatch {
+                    daimyo_store::supervision::fault(
+                        &mut tx,
+                        &instance.id,
+                        "operationConflict",
+                        None,
+                    )
+                    .await
+                    .map_err(unavailable)?;
+                }
                 deliver_end(&mut tx, &instance, effect, &key, ok, result, error).await?;
             }
         }
@@ -423,16 +534,44 @@ pub(super) async fn deliver_end(
     error: Option<String>,
 ) -> Result<(), Problem> {
     let body = &effect.effect;
-    if instance.status != "active" {
+    if let Some(op) = body.get("probeFor") {
+        daimyo_store::supervision::alert(
+            conn,
+            &instance.id,
+            "operationProbe",
+            json!({"effect":op,"ok":ok}),
+        )
+        .await
+        .map_err(unavailable)?;
+        // A read is evidence, never the original mutation's completion.
         return Ok(());
+    }
+    if body.get("every").is_some() && body["visit"] != instance.snapshot["visit"] {
+        return Ok(());
+    }
+    if instance.status == "faulted" {
+        daimyo_store::supervision::alert(
+            conn,
+            &instance.id,
+            "callEnded",
+            json!({"effect":effect.id,"ok":ok}),
+        )
+        .await
+        .map_err(unavailable)?;
+    } else if instance.status != "active" {
+        return Ok(());
+    }
+    let mut payload = json!({"ok": ok, "result": result, "error": error, "attempts": effect.attempts,
+               "grant": body["request"]["grant"], "key": key});
+    if let Some(visit) = body.get("visit") {
+        payload["sourceVisit"] = visit.clone();
     }
     super::deliver(
         conn,
         instance,
         EventKind::CallEnded,
         body["name"].as_str().map(str::to_owned),
-        json!({"ok": ok, "result": result, "error": error, "attempts": effect.attempts,
-               "grant": body["request"]["grant"], "key": key}),
+        payload,
         AuthorKind::Engine,
         // The result is what an outside system said.
         AgentTrust::External,

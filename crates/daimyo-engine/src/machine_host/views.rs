@@ -93,11 +93,13 @@ pub struct AcceptView {
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineView {
+    /// Host deadlines, faults, alerts and open operations.
+    pub supervision: Value,
     /// Instance id.
     pub instance_id: String,
     /// The session.
     pub session_id: String,
-    /// `active`, `completed`, `failed` or `closed`.
+    /// `active`, `faulted`, `draining`, `completed`, `failed` or `closed`.
     pub status: String,
     /// Current state.
     pub state: String,
@@ -325,6 +327,7 @@ pub(crate) async fn view_of(
         .await
         .map_err(unavailable)?;
     Ok(MachineView {
+        supervision:daimyo_store::supervision::health(conn,&instance.id).await.map_err(unavailable)?,
         instance_id: instance.id.clone(),
         session_id: instance.host_id.clone(),
         status: instance.status.clone(),

@@ -268,7 +268,9 @@ pub(crate) async fn close_host(
     machines::cancel_dispatch(conn, &instance.id, None)
         .await
         .map_err(unavailable)?;
-    if instance.status == "active" {
+    // A supervised child may capture results during shutdown, but must
+    // never start another entry action from the closing notification.
+    if instance.status == "active" && instance.def["version"] != 2 {
         deliver(
             conn,
             &instance,

@@ -42,6 +42,38 @@ async fn tick_at(
             .await
             .map_err(unavailable)?;
     }
+    {
+        let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
+        worked |= daimyo_store::supervision::sweep(&mut tx)
+            .await
+            .map_err(unavailable)?;
+        worked |= daimyo_store::supervision::publish(&mut tx)
+            .await
+            .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+        let (stalled, dead, unknown): (i64, i64, i64) = sqlx::query_as(
+            "SELECT
+            (SELECT count(*) FROM machine_instances WHERE status='faulted' OR
+              (status='active' AND needs_pump AND updated_at<now()-interval '1 minute')),
+            (SELECT count(*) FROM machine_alerts WHERE reason='deadLetter'),
+            (SELECT count(*) FROM machine_operations WHERE status='unknown')",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(unavailable)?;
+        for (label, value) in [
+            ("heartbeat_seconds", Utc::now().timestamp()),
+            ("stalled", stalled),
+            ("dead_letters", dead),
+            ("unknown", unknown),
+        ] {
+            deps.metrics
+                .supervision
+                .with_label_values(&[label])
+                .set(value);
+        }
+    }
     // Missed completion hooks.
     let ended = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
@@ -68,6 +100,16 @@ async fn tick_at(
             else {
                 continue;
             };
+            if instance.status == "faulted" {
+                daimyo_store::supervision::alert(
+                    &mut tx,
+                    &instance.id,
+                    "timerElapsed",
+                    json!({"name":timer.name,"at":timer.due_at}),
+                )
+                .await
+                .map_err(unavailable)?;
+            }
             let (kind, name) = if timer.kind == "timeout" {
                 (EventKind::Timeout, None)
             } else {
@@ -203,7 +245,7 @@ async fn notify_completion(
         .map(|v| serde_json::from_value::<daimyo_machine::eval::Completion>(v.clone()))
         .transpose()
         .map_err(unavailable)?;
-    if !failed_board && completion.is_none() {
+    if !failed_board && completion.is_none() && outcome.is_ok() {
         return Ok(());
     }
     // Serialize the active check with shutdown and inbox delivery.
@@ -213,10 +255,25 @@ async fn notify_completion(
     else {
         return Ok(());
     };
+    if instance.def["version"] == 2 && outcome.is_err() && !failed_board && completion.is_none() {
+        deliver(
+            conn,
+            &instance,
+            EventKind::EffectEnded,
+            Some(kind.into()),
+            json!({"ok":false,"error":"exhausted"}),
+            AuthorKind::Engine,
+            AgentTrust::Private,
+            None,
+            0,
+            Some(format!("failed:{}", effect.id)),
+        )
+        .await?;
+    }
     if failed_board {
         board_failure(conn, &instance, effect).await?;
     }
-    if instance.status == "active"
+    if matches!(instance.status.as_str(), "active" | "faulted")
         && let Some(completion) = completion
     {
         let (result, error) = match outcome {
@@ -226,12 +283,15 @@ async fn notify_completion(
                 json!({"code":"retries_exhausted","attempts":effect.attempts+1}),
             ),
         };
-        let payload = json!({
+        let mut payload = json!({
             "correlation":completion.correlation,
             "ok":outcome.is_ok(),
             "result":result,
             "error":error,
         });
+        if let Some(visit) = effect.effect.get("visit") {
+            payload["sourceVisit"] = visit.clone();
+        }
         deliver(
             conn,
             &instance,

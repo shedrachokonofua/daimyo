@@ -1616,6 +1616,21 @@ struct MachineCalls {
 
 #[async_trait]
 impl daimyo_engine::machine_host::calls::CallExecutor for MachineCalls {
+    fn authorize_operation(
+        &self,
+        grant: &daimyo_types::crd::GrantSpec,
+        path: &str,
+    ) -> Result<(), daimyo_types::machine::CallFailure> {
+        use daimyo_types::machine::CallFailure::Refused;
+        let http = grant
+            .http
+            .as_ref()
+            .filter(|h| !h.internal)
+            .ok_or_else(|| Refused("no public HTTP grant".into()))?;
+        daimyo_workflow::call::check_http_path(path, &http.path_prefixes)
+            .map(|_| ())
+            .map_err(Refused)
+    }
     async fn call(
         &self,
         caller: &daimyo_engine::machine_host::calls::CallCaller,

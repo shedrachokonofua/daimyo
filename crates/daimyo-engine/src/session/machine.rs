@@ -154,7 +154,13 @@ impl super::Sessions {
             &caller,
         )
         .await?;
-        if row.state.is_terminal() {
+        if row.state.is_terminal()
+            && !matches!(
+                request,
+                crate::machine_host::history::Request::History { .. }
+                    | crate::machine_host::history::Request::Reconcile { .. }
+            )
+        {
             return Err(super::closed(id));
         }
         let instance = instance_of(&mut tx, &row.id)

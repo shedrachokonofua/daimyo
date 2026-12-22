@@ -322,6 +322,7 @@ pub struct Metrics {
     token_exchanges_total: IntCounterVec,
     outbox_failing_rows: IntGaugeVec,
     outbox_dead_rows_total: IntCounterVec,
+    pub(crate) supervision: IntGaugeVec,
     nats_up: prometheus::IntGauge,
     task_duration_seconds: HistogramVec,
     outbox_lag_seconds: HistogramVec,
@@ -566,6 +567,17 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let supervision = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "daimyo_machine_supervision",
+                "Machine host heartbeat (Unix seconds) and durable backlog counts.",
+            ),
+            &["measure"],
+        )
+        .expect("metric names");
+        registry
+            .register(Box::new(supervision.clone()))
+            .expect("unique metric");
         let nats_up = prometheus::IntGauge::new(
             "daimyo_nats_up",
             "1 when NATS answered the last readiness check, else 0.",
@@ -656,6 +668,7 @@ impl Metrics {
             token_exchanges_total,
             outbox_failing_rows,
             outbox_dead_rows_total,
+            supervision,
             nats_up,
             task_duration_seconds,
             outbox_lag_seconds,

@@ -43,7 +43,7 @@ pub(crate) async fn put_trigger_in(
     name: &str,
     req: &TriggerSubscription,
 ) -> Result<Subscription, Problem> {
-    if instance.status != "active" {
+    if !matches!(instance.status.as_str(), "active" | "faulted") {
         return Err(Problem::new(ProblemKind::Conflict)
             .with_detail(format!("machine {} is {}", instance.id, instance.status)));
     }

@@ -1428,7 +1428,7 @@ impl Sessions {
             return Err(closed(id));
         }
         if let Some(instance) = crate::machine_host::instance_of(&mut tx, &row.id).await?
-            && instance.status == "active"
+            && matches!(instance.status.as_str(), "active" | "faulted")
         {
             // A machine session takes every message through its inbox (#5):
             // the machine's state decides whether it runs, steers, waits or

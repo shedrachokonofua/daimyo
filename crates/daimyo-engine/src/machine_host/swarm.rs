@@ -237,7 +237,7 @@ pub(super) async fn member_target(
         match machines::get_by_host(conn, HOST, session)
             .await
             .map_err(unavailable)?
-            .filter(|t| t.status == "active")
+            .filter(|t| matches!(t.status.as_str(), "active" | "faulted"))
         {
             Some(machine) => Target::Machine(machine.id),
             None => Target::Member(alias.to_owned()),
@@ -261,7 +261,7 @@ pub(super) async fn resolve_target(
         return Ok(machines::get_by_host(conn, "swarm", swarm)
             .await
             .map_err(unavailable)?
-            .filter(|t| t.status == "active")
+            .filter(|t| matches!(t.status.as_str(), "active" | "faulted"))
             .map_or(Target::None, |t| Target::Machine(t.id)));
     }
     if let Some(session) = to.strip_prefix("session:") {
@@ -305,7 +305,7 @@ pub(super) async fn resolve_target(
         if let Some(own) = machines::get_by_host(conn, "swarm", swarm)
             .await
             .map_err(unavailable)?
-            .filter(|t| t.status == "active" && t.id != instance.id)
+            .filter(|t| matches!(t.status.as_str(), "active" | "faulted") && t.id != instance.id)
         {
             targets.push(Target::Machine(own.id));
         }
@@ -324,7 +324,7 @@ pub(super) async fn resolve_target(
         match machines::get_by_host(conn, HOST, &member.id)
             .await
             .map_err(unavailable)?
-            .filter(|t| t.status == "active")
+            .filter(|t| matches!(t.status.as_str(), "active" | "faulted"))
         {
             Some(machine) => Target::Machine(machine.id),
             // A member without a machine hears the signal as a swarm message.

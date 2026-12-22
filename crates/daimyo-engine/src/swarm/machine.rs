@@ -472,6 +472,65 @@ pub fn next_alias(role: &str, taken: &BTreeSet<String>) -> String {
         .expect("an unbounded range has a free alias")
 }
 
+/// Bind the producer's top-level output envelopes before hashing the consumer.
+pub(crate) async fn pin_workflow_results(
+    conn: &mut PgConnection,
+    org: &str,
+    swarm: &str,
+    def: &mut daimyo_types::machine::MachineDef,
+) -> Result<(), Problem> {
+    use daimyo_types::crd::{FreeformJson, StepKind, WorkflowSpec};
+    use daimyo_types::machine::Action;
+    if !def.supervised() {
+        return Ok(());
+    }
+    let mut contract = None;
+    for member in daimyo_store::board_members::list(conn, swarm)
+        .await
+        .map_err(unavailable)?
+    {
+        if !daimyo_machine::caps::all_actions(def).any(
+            |a| matches!(a,Action::RequestBoard(r) if r.assignee.as_ref()==Some(&member.alias)),
+        ) {
+            continue;
+        }
+        let Some(row) = daimyo_store::workflows::get(conn, org, &member.workflow)
+            .await
+            .map_err(unavailable)?
+        else {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("workflow member definition missing"));
+        };
+        let workflow: WorkflowSpec = serde_json::from_value(row.spec).map_err(unavailable)?;
+        let mut outputs = std::collections::BTreeMap::new();
+        for step in workflow.steps {
+            let schema = match step.kind {
+                StepKind::Swarm(s) => s.output_schema,
+                _ => None,
+            };
+            let schema = schema
+                .or_else(|| def.workflow_outputs.get(&step.id).cloned())
+                .or_else(|| def.allow_untyped.then(|| FreeformJson(json!({}))))
+                .ok_or_else(|| {
+                    Problem::new(ProblemKind::InvalidInput).with_detail(format!(
+                        "declare workflowOutputs.{} or explicitly allowUntyped",
+                        step.id
+                    ))
+                })?;
+            outputs.insert(step.id, schema);
+        }
+        if outputs.is_empty() || contract.as_ref().is_some_and(|old| old != &outputs) {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("workflow requests require one consistent step output contract"));
+        }
+        contract = Some(outputs);
+    }
+    if let Some(outputs) = contract {
+        def.workflow_outputs = outputs;
+    }
+    Ok(())
+}
+
 /// Adds `members` and `board` to a machine's world (#11, #14).
 pub(crate) async fn project(
     conn: &mut PgConnection,
@@ -1385,6 +1444,9 @@ impl Swarms {
         swarm: swarms::SwarmRow,
         spec: &SwarmMachineSpec,
     ) -> Result<MachineView, Problem> {
+        let mut pinned = spec.clone();
+        pin_workflow_results(tx, &swarm.org_id, &swarm.id, &mut pinned.machine).await?;
+        let spec = &pinned;
         let issues = daimyo_machine::validate::errors(&daimyo_machine::validate(
             &spec.machine,
             &daimyo_machine::Environment::default(),
@@ -1896,7 +1958,7 @@ impl Swarms {
         authorize_swarm(&self.deps, principal, Action::SwarmPost, &swarm, &caller).await?;
         let instance = machine_host::instance_of_host(&mut tx, HOST, id.as_str())
             .await?
-            .filter(|i| i.status == "active")
+            .filter(|i| matches!(i.status.as_str(), "active" | "faulted"))
             .ok_or_else(|| {
                 Problem::new(ProblemKind::NotFound)
                     .with_detail(format!("swarm {id} runs no active machine"))

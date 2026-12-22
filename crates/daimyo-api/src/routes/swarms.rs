@@ -2456,7 +2456,9 @@ pub async fn post_swarm_sandbox_sync(
 
 /// Inspect or recover the swarm controller.
 ///
-/// Select an action from history, checkpoint, simulate, replay, restore, reconcile, upgrade.
+/// Select an action from history, checkpoint, simulate, replay, restore, reconcile, upgrade, recover.
+/// Recover accepts machine, state, data, evidence and optional redeliver (event ids).
+/// Machine views expose supervision with fault, deadlines, operations and recent alerts.
 /// Omit the token to preview a change. Reconciliation requires evidence.
 #[utoipa::path(
     post,
