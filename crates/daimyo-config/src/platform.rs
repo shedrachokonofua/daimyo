@@ -113,6 +113,7 @@ pub fn is_memory_agent(name: &str) -> bool {
 pub fn runner_spec(image: &str, deadline: std::time::Duration) -> AgentSpec {
     let deadline_secs = deadline.as_secs().max(1);
     AgentSpec {
+        requirements: Vec::new(),
         trust: Default::default(),
         project: ProjectName::new(PLATFORM_PROJECT).expect("platform project name is valid"),
         description: Some("Runs script workflows (spec §11.5).".to_owned()),
@@ -219,6 +220,7 @@ fn memory_agent_spec(
     budget_usd: f64,
 ) -> AgentSpec {
     AgentSpec {
+        requirements: Vec::new(),
         trust: Default::default(),
         project: ProjectName::new(PLATFORM_PROJECT).expect("platform project name is valid"),
         description: Some(description.to_owned()),

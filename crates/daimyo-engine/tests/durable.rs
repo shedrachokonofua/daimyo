@@ -871,6 +871,7 @@ async fn seed_agent(
         json!({"prompt": "be useful"})
     };
     let compiled = CompiledRevision {
+        requirements: Vec::new(),
         session_machine: None,
         trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
@@ -922,6 +923,7 @@ async fn seed_agent(
         project.as_str(),
         AGENT,
         &serde_json::to_value(daimyo_types::crd::AgentSpec {
+            requirements: Vec::new(),
             trust: Default::default(),
             project: project.clone(),
             description: None,
@@ -2389,6 +2391,7 @@ async fn closing_a_session_during_resume_launch_does_not_redeliver_the_canceled_
 
 async fn seed_grader(conn: &mut sqlx::PgConnection, org: &OrgName, project: &ProjectName) {
     let compiled = daimyo_config::CompiledRevision {
+        requirements: Vec::new(),
         session_machine: None,
         trust: Default::default(),
         image: "registry.example/grader@sha256:4f".to_owned(),

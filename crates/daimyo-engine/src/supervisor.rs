@@ -2149,6 +2149,15 @@ impl Supervisor {
             let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
                 StepError::Failed(format!("opening connection to read grant state: {err}"))
             })?;
+            daimyo_config::egress::check_placement(
+                &mut conn,
+                &self.row.org_id,
+                &self.row.agent,
+                &self.row.revision,
+                &self.compiled,
+            )
+            .await
+            .map_err(StepError::Failed)?;
             let gs = daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
                 .await
                 .map_err(|err| StepError::Failed(format!("reading task grant state: {err}")))?;

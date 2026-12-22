@@ -259,6 +259,7 @@ impl BudgetHarness {
         .unwrap();
 
         let compiled = daimyo_config::CompiledRevision {
+            requirements: Vec::new(),
             session_machine: None,
             trust: Default::default(),
             image: "registry.example/worker@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -314,6 +315,7 @@ impl BudgetHarness {
                 .await
                 .unwrap();
             let agent_spec = serde_json::to_value(daimyo_types::crd::AgentSpec {
+                requirements: Vec::new(),
                 trust: Default::default(),
                 project: project.clone(),
                 description: None,

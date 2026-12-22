@@ -675,6 +675,17 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
             Ok(client) => {
                 let controller_store = store.share();
                 let controller_config = daimyo_config::ControllerConfig {
+                    egress: Some(daimyo_config::egress::Config {
+                        enabled: config.controller.grant_egress,
+                        enforcement_confirmed: config.controller.egress_enforcement_confirmed,
+                        api: config.api_upstream.clone(),
+                        git: config.git.default_base_url.clone(),
+                        git_proxy: git_proxy_base.clone(),
+                        storage: Url::parse(&storage.endpoint)
+                            .map_err(|e| Error::Usage(e.to_string()))?,
+                        model: config.litellm.upstream.clone(),
+                        kubernetes: config.kubernetes.api_server.clone(),
+                    }),
                     require_attestations: config.require_attestations,
                     harness_images: config.harness.harness_images(),
                     instance: config.controller.instance.clone(),

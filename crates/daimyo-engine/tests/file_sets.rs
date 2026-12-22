@@ -401,6 +401,7 @@ impl Harness {
         });
 
         let fixed_class = serde_json::to_value(SandboxClassSpec {
+            egress: Vec::new(),
             image: Some(FIXED_IMAGE.to_owned()),
             image_repository: None,
             resources: Resources {

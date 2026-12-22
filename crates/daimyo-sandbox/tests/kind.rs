@@ -183,6 +183,7 @@ async fn seed(store: &Store) {
 
 fn class() -> SandboxClassSpec {
     SandboxClassSpec {
+        egress: Vec::new(),
         image: Some(image()),
         image_repository: None,
         resources: Resources {

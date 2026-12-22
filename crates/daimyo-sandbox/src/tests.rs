@@ -23,6 +23,7 @@ const TASK: &str = "01JAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn class() -> SandboxClassSpec {
     SandboxClassSpec {
+        egress: Vec::new(),
         image: Some(IMAGE.to_owned()),
         image_repository: None,
         resources: Resources {

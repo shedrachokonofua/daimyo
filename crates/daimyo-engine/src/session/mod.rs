@@ -739,7 +739,7 @@ impl Sessions {
                 .with_extra("expectedRevision", json!(expected.as_str()))
                 .with_extra("actualRevision", json!(revision.as_str())));
         }
-        let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        let compiled = placement_revision(&mut tx, &req.org, &req.agent, &revision).await?;
         let narrowed_grants = match &req.grant_scope {
             Some(scope) => {
                 let narrowed = daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
@@ -1200,7 +1200,7 @@ impl Sessions {
             ..Default::default()
         };
         let revision = resolve(&mut tx, &create_probe, endpoint).await?;
-        let compiled = load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        let compiled = placement_revision(&mut tx, &req.org, &req.agent, &revision).await?;
         require_operation(&compiled, &req.operation, &revision)?;
         let spec = agent_spec(&mut tx, &create_probe).await?;
         let sessions_spec = spec.sessions.clone().filter(|sessions| sessions.enabled);
@@ -1785,7 +1785,7 @@ impl Sessions {
         )
         .await
         .map_err(|err| resolve_problem(err, agent.as_str(), "stable"))?;
-        let next = load_revision(&mut tx, &org, &agent, &revision).await?;
+        let next = placement_revision(&mut tx, &org, &agent, &revision).await?;
         let shared_budget = |contents: &serde_json::Value| {
             jobs::opted_in(contents).then(|| {
                 contents
@@ -2381,7 +2381,7 @@ pub(crate) async fn admit_steer(
     let agent = parse::<AgentName>("agent", &row.agent)?;
     let operation = parse::<OperationName>("operation", &running.operation)?;
     let revision = parse::<RevisionId>("revision", &running.revision)?;
-    let compiled = load_revision(conn, &org, &agent, &revision).await?;
+    let compiled = placement_revision(conn, &org, &agent, &revision).await?;
     let spec = require_operation(&compiled, &operation, &revision)?;
     validate_turn_input(&msg.input, msg.trigger, &spec.input_schema, &operation)?;
     let message_id = TaskId::generate().to_string();
@@ -2671,7 +2671,7 @@ pub(crate) async fn queue_turn_inner(
         return Err(closed(&session));
     }
     let revision = parse::<RevisionId>("revision", &row.revision)?;
-    let compiled = load_revision(conn, &org, &agent, &revision).await?;
+    let compiled = placement_revision(conn, &org, &agent, &revision).await?;
     let operation_spec = require_operation(&compiled, &operation, &revision)?;
     validate_turn_input(input, trigger, &operation_spec.input_schema, &operation)?;
     admission::validate_harness_overrides(&compiled, model, reasoning_effort)?;
@@ -3521,6 +3521,7 @@ pub(crate) fn require_operation<'a>(
         })
 }
 
+/// Read-only inspection and cleanup must remain possible without placement.
 pub(crate) async fn load_revision(
     conn: &mut PgConnection,
     org: &OrgName,
@@ -3534,10 +3535,30 @@ pub(crate) async fn load_revision(
             Problem::new(ProblemKind::RevisionNotReady)
                 .with_detail(format!("revision {revision} is gone"))
         })?;
-    serde_json::from_value(row.compiled).map_err(|err| {
+    let compiled = serde_json::from_value(row.compiled).map_err(|err| {
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("revision {revision} did not parse: {err}"))
-    })
+    })?;
+    Ok(compiled)
+}
+
+pub(crate) async fn placement_revision(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    agent: &AgentName,
+    revision: &RevisionId,
+) -> Result<CompiledRevision, Problem> {
+    let compiled = load_revision(conn, org, agent, revision).await?;
+    daimyo_config::egress::check_placement(
+        conn,
+        org.as_str(),
+        agent.as_str(),
+        revision.as_str(),
+        &compiled,
+    )
+    .await
+    .map_err(|detail| Problem::new(ProblemKind::RevisionNotReady).with_detail(detail))?;
+    Ok(compiled)
 }
 
 pub(crate) async fn load_row(

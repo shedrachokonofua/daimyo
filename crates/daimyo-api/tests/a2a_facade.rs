@@ -439,6 +439,7 @@ fn compiled_revision() -> Value {
 /// The agent spec the fixture seeds.
 fn agent_spec() -> AgentSpec {
     AgentSpec {
+        requirements: Vec::new(),
         trust: Default::default(),
         project: ProjectName::new(PROJECT).unwrap(),
         description: Some("An echo agent.".to_owned()),

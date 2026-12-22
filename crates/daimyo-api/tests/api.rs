@@ -658,6 +658,7 @@ fn compiled_revision() -> Value {
 /// The agent spec the fixture seeds.
 fn agent_spec() -> AgentSpec {
     AgentSpec {
+        requirements: Vec::new(),
         trust: Default::default(),
         project: ProjectName::new(PROJECT).unwrap(),
         description: Some("An echo agent.".to_owned()),
@@ -751,6 +752,7 @@ impl tower_service::Service<Request<kube::client::Body>> for NoPods {
 /// The sandbox class spec the fixture seeds.
 fn sandbox_class_spec() -> daimyo_types::crd::SandboxClassSpec {
     daimyo_types::crd::SandboxClassSpec {
+        egress: Vec::new(),
         image: Some("registry.example/daimyo/shell@sha256:abc".to_owned()),
         image_repository: None,
         resources: Resources {

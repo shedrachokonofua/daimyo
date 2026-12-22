@@ -316,6 +316,7 @@ async fn seed_agent(
     trust: daimyo_types::crd::AgentTrust,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        requirements: Vec::new(),
         session_machine: None,
         trust,
         image: "registry.example/agent@sha256:4f".to_owned(),
@@ -367,6 +368,7 @@ async fn seed_agent(
         project.as_str(),
         name,
         &serde_json::to_value(daimyo_types::crd::AgentSpec {
+            requirements: Vec::new(),
             trust,
             project: project.clone(),
             description: None,

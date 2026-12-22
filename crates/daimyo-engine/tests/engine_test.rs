@@ -960,6 +960,7 @@ async fn seed_operation(
     grants: Vec<GrantSpec>,
 ) {
     let compiled = daimyo_config::CompiledRevision {
+        requirements: Vec::new(),
         session_machine: None,
         trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
@@ -2602,6 +2603,45 @@ async fn invalid_input_is_rejected_with_schema_errors() {
 }
 
 #[tokio::test]
+async fn mediated_egress_is_required_at_admission_and_rechecked_before_launch() {
+    let harness = Harness::new(None).await;
+    let admission = harness.admission(Duration::from_secs(30));
+    let principal = harness.principal();
+    let request = harness.request(AGENT, json!({"opportunity": "0550"}));
+    let mut db = harness.store.engine_conn().await.unwrap();
+    sqlx::query("UPDATE revisions SET compiled=jsonb_set(compiled,'{requirements}', '[\"mediated_egress\"]') WHERE org_id=$1 AND agent=$2 AND id='r-1'")
+        .bind(ORG).bind(AGENT).execute(&mut *db).await.unwrap();
+    assert_eq!(
+        admission
+            .create_task(&principal, &request)
+            .await
+            .expect_err("unverified")
+            .kind,
+        ProblemKind::RevisionNotReady
+    );
+    sqlx::query("INSERT INTO agent_egress SELECT org_id,name,generation,ARRAY['r-1'],now()+interval '1 minute' FROM agents WHERE org_id=$1 AND name=$2")
+        .bind(ORG).bind(AGENT).execute(&mut *db).await.unwrap();
+    let created = admission.create_task(&principal, &request).await.unwrap();
+    let tag: String = sqlx::query_scalar("SELECT egress FROM tasks WHERE id=$1")
+        .bind(created.id.as_str())
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(tag, "mediated_egress");
+    sqlx::query("DELETE FROM agent_egress")
+        .execute(&mut *db)
+        .await
+        .unwrap();
+    drop(db);
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.unwrap();
+    assert_eq!(row.state, TaskState::Failed);
+    assert_eq!(harness.backend.count("start"), 0);
+}
+
+#[tokio::test]
 async fn an_unready_revision_is_a_revision_not_ready_problem() {
     let harness = Harness::new(None).await;
     let mut tx = harness.store.engine_tx().await.expect("tx");
@@ -3980,6 +4020,7 @@ async fn launched_tasks_carry_mcp_servers_in_their_env() {
     let harness = Harness::new(None).await;
     let mut tx = harness.store.engine_tx().await.expect("engine transaction");
     let compiled = daimyo_config::CompiledRevision {
+        requirements: Vec::new(),
         session_machine: None,
         trust: Default::default(),
         image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),
@@ -7490,6 +7531,7 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
     {
         let mut conn = harness.store.engine_conn().await.unwrap();
         let agent_spec = serde_json::to_value(daimyo_types::crd::AgentSpec {
+            requirements: Vec::new(),
             trust: Default::default(),
             project: harness.project.clone(),
             description: None,
@@ -7892,6 +7934,7 @@ async fn revocation_handles_stale_cold_lease_waking_lease_and_missing_session_di
     {
         let mut conn = harness.store.engine_conn().await.unwrap();
         let agent_spec = serde_json::to_value(daimyo_types::crd::AgentSpec {
+            requirements: Vec::new(),
             trust: Default::default(),
             project: harness.project.clone(),
             description: None,
@@ -8629,6 +8672,7 @@ async fn revocation_reconciler_one_way_latch_no_pool_deadlock_and_real_fork_impo
     {
         let mut conn = harness.store.engine_conn().await.unwrap();
         let agent_spec = serde_json::to_value(daimyo_types::crd::AgentSpec {
+            requirements: Vec::new(),
             trust: Default::default(),
             project: harness.project.clone(),
             description: None,

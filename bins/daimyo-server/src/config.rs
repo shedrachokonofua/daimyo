@@ -1234,6 +1234,12 @@ pub struct RolesSection {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ControllerSection {
+    /// Install grant-derived Cilium policies in the task namespaces.
+    #[serde(default)]
+    pub grant_egress: bool,
+    /// Trusted installation assertion, never set by an agent.
+    #[serde(default)]
+    pub egress_enforcement_confirmed: bool,
     /// This install's instance name. The controller reconciles only CRs
     /// labelled `daimyo.shdr.ch/instance: <instance>`, so several installs
     /// can share one cluster's CRDs (§18). The chart sets its fullname.
@@ -1245,6 +1251,8 @@ impl Default for ControllerSection {
     fn default() -> Self {
         Self {
             instance: default_instance(),
+            grant_egress: false,
+            egress_enforcement_confirmed: false,
         }
     }
 }

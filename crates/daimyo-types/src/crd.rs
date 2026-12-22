@@ -2192,6 +2192,41 @@ impl AgentSpec {
     }
 }
 
+/// A mandatory, controller-verified execution guarantee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementGuarantee {
+    /// Every reachable upstream requires client authentication.
+    MediatedEgress,
+}
+
+/// One sandbox destination. Service addresses use name.namespace.svc.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SandboxEgress {
+    /// Exact FQDN, cluster service DNS name, IP address or CIDR.
+    pub destination: String,
+    /// Destination port, 1 through 65535.
+    #[schemars(range(min = 1, max = 65535))]
+    pub port: u16,
+    /// Transport, default TCP.
+    #[serde(default)]
+    pub protocol: EgressProtocol,
+}
+
+/// Sandbox egress transport.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum EgressProtocol {
+    /// TCP.
+    #[default]
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
 /// `Agent` spec (§6.1).
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[kube(
@@ -2204,6 +2239,9 @@ impl AgentSpec {
 )]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSpec {
+    /// Mandatory placement guarantees. Missing guarantees prevent execution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<PlacementGuarantee>,
     /// Project the agent belongs to.
     pub project: ProjectName,
     /// Trust boundary of the model running this agent.
@@ -2427,6 +2465,9 @@ pub const WORKSPACE_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 )]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxClassSpec {
+    /// Explicit outbound destinations. No agent or org allowlist is inherited.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress: Vec<SandboxEgress>,
     /// Container image, pinned to a digest (`name@sha256:<hex>`). Exactly one
     /// of `image` and `imageRepository` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2598,6 +2639,10 @@ impl schemars::JsonSchema for SandboxClassSpec {
     description = "`SandboxClass` spec (S1): the image, resources and TTLs of one sandbox class."
 )]
 struct SandboxClassSpecSchema {
+    /// Explicit outbound destinations. No agent or org allowlist is inherited.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 128))]
+    egress: Vec<SandboxEgress>,
     /// Container image, pinned to a digest (`name@sha256:<hex>`). Exactly one
     /// of `image` and `imageRepository` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3445,6 +3490,7 @@ mod tests {
         );
         assert!(
             !SandboxClassSpec {
+                egress: Vec::new(),
                 image: Some("registry.example/daimyo/shell:latest".to_owned()),
                 ..spec.clone()
             }
@@ -3466,11 +3512,13 @@ mod tests {
         );
         // Both or neither is not ready.
         let both = SandboxClassSpec {
+            egress: Vec::new(),
             image_repository: Some("registry.example/daimyo/shell".to_owned()),
             ..spec.clone()
         };
         assert!(!both.image_source_is_ready());
         let neither = SandboxClassSpec {
+            egress: Vec::new(),
             image: None,
             ..spec
         };

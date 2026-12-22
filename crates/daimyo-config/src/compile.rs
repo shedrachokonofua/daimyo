@@ -427,6 +427,9 @@ pub struct CompiledOperation {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompiledRevision {
+    /// Mandatory placement guarantees pinned with the revision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<daimyo_types::crd::PlacementGuarantee>,
     /// Pin the controller graph with the operation and grant contracts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_machine: Option<daimyo_types::machine::MachineDef>,
@@ -976,6 +979,7 @@ pub async fn compile_revision(
     }
 
     Ok(seal(CompiledRevision {
+        requirements: agent.requirements.clone(),
         session_machine: agent
             .sessions
             .as_ref()
@@ -1534,6 +1538,9 @@ fn is_loopback_or_in_cluster(url: &url::Url) -> bool {
 /// resource request is malformed or above its limit (`InvalidSpec`). The
 /// message names every failure; the reason is the first one's.
 pub fn sandbox_class_not_ready(spec: &SandboxClassSpec) -> Option<Condition> {
+    if let Err(error) = crate::egress::validate_class(spec) {
+        return Some(Condition::new("Ready", "False", "InvalidEgress", error));
+    }
     let mut failures: Vec<(&'static str, String)> = Vec::new();
     match (&spec.image, &spec.image_repository) {
         (Some(_), Some(_)) => failures.push((
@@ -1773,6 +1780,7 @@ mod tests {
 
     fn agent(image: &str) -> AgentSpec {
         AgentSpec {
+            requirements: Vec::new(),
             trust: Default::default(),
             project: ProjectName::new("marrow").unwrap(),
             description: None,
@@ -2649,6 +2657,7 @@ mod tests {
 
     fn sandbox_class(max_ttl: &str, default_ttl: &str, workspace: &str) -> SandboxClassSpec {
         SandboxClassSpec {
+            egress: Vec::new(),
             image: Some(format!("registry.example/shell@{DIGEST}")),
             image_repository: None,
             resources: Resources {

@@ -15,6 +15,7 @@ mod bundles;
 mod cel;
 mod compile;
 mod controller;
+pub mod egress;
 mod forms;
 mod harness;
 mod platform;

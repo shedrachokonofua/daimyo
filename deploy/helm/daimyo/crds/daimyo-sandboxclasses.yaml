@@ -24,6 +24,33 @@ spec:
                 description: TTL applied when a caller omits one.
                 pattern: ^[0-9]+(s|m|h|d)$
                 type: string
+              egress:
+                description: Explicit outbound destinations. No agent or org allowlist is inherited.
+                items:
+                  description: One sandbox destination. Service addresses use name.namespace.svc.
+                  properties:
+                    destination:
+                      description: Exact FQDN, cluster service DNS name, IP address or CIDR.
+                      type: string
+                    port:
+                      description: Destination port, 1 through 65535.
+                      format: uint16
+                      maximum: 65535.0
+                      minimum: 1.0
+                      type: integer
+                    protocol:
+                      default: TCP
+                      description: Transport, default TCP.
+                      enum:
+                      - TCP
+                      - UDP
+                      type: string
+                  required:
+                  - destination
+                  - port
+                  type: object
+                maxItems: 128
+                type: array
               env:
                 additionalProperties:
                   type: string

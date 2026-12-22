@@ -38,6 +38,8 @@ data:
     [polling]
     backstopMs = {{ .Values.config.polling.backstopMs }}
     [controller]
+    grantEgress = {{ .Values.config.controller.grantEgress | default false }}
+    egressEnforcementConfirmed = {{ .Values.config.controller.egressEnforcementConfirmed | default false }}
     instance = {{ include "daimyo.instance" . | quote }}
     [database]
     ownerUrl = {{ .Values.config.database.ownerUrl | quote }}

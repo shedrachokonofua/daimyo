@@ -177,6 +177,7 @@ impl CommandHarness {
         .unwrap();
 
         let fixed_class = serde_json::to_value(SandboxClassSpec {
+            egress: Vec::new(),
             image: Some(FIXED_IMAGE.to_owned()),
             image_repository: None,
             resources: Resources {
@@ -195,6 +196,7 @@ impl CommandHarness {
         .unwrap();
 
         let repo_class = serde_json::to_value(SandboxClassSpec {
+            egress: Vec::new(),
             image: None,
             image_repository: Some("registry.example/tools/".to_owned()),
             resources: Resources {
@@ -512,6 +514,7 @@ async fn command_task_validation_image_deadline_grants_and_idempotency() {
 
     // 5. Mutate SandboxClass to a different fixed image; idempotency replay STILL returns `first`!
     let updated_class = serde_json::to_value(SandboxClassSpec {
+        egress: Vec::new(),
         image: Some(OTHER_IMAGE.to_owned()),
         image_repository: None,
         resources: Resources {
@@ -1303,6 +1306,7 @@ async fn command_task_conformance_lost_admit_class_change_restart_replay_one_zer
 
     // 3. Mutate the SandboxClass to OTHER_IMAGE while the task is in flight.
     let mutated_class = serde_json::to_value(SandboxClassSpec {
+        egress: Vec::new(),
         image: Some(OTHER_IMAGE.to_owned()),
         image_repository: None,
         resources: Resources {

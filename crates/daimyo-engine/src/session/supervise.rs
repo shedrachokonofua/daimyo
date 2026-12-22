@@ -1746,6 +1746,22 @@ impl Guard {
         delivery: Delivery,
         shutdown: &CancellationToken,
     ) -> Result<(), String> {
+        if !self.compiled.requirements.is_empty() {
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| e.to_string())?;
+            daimyo_config::egress::check_placement(
+                &mut conn,
+                &turn.org_id,
+                &turn.agent,
+                &turn.revision,
+                &self.compiled,
+            )
+            .await?;
+        }
         let task = turn.task_id().map_err(|e| e.to_string())?;
         if delivery == Delivery::Adopt {
             // Readiness and grant maintenance can outlive a close or cancel.
@@ -4421,6 +4437,14 @@ impl Guard {
                     self.deps.store.engine_conn().await.map_err(|e| {
                         format!("opening connection to read session grant state: {e}")
                     })?;
+                daimyo_config::egress::check_placement(
+                    &mut conn,
+                    &self.row.org_id,
+                    &self.row.agent,
+                    &self.row.revision,
+                    &self.compiled,
+                )
+                .await?;
                 daimyo_store::grant_state::get_session(&mut conn, &self.session()?)
                     .await
                     .map_err(|e| format!("reading session grant state: {e}"))?

@@ -326,6 +326,10 @@ config:
     # wake is missed. Timers and schedules also wake at their next deadline.
     backstopMs: 5000
   controller:
+    # -- Manage per-agent and per-class CiliumNetworkPolicy objects.
+    grantEgress: false
+    # -- Confirm enforcing Cilium, no additive bypass rules and authenticated upstreams.
+    egressEnforcementConfirmed: false
     # -- This install's controller instance. The controller reconciles only
     # Org/Project/Agent/ConfigBundle/SandboxClass/Workflow/Policy CRs labelled
     # `daimyo.shdr.ch/instance: <instance>`; unlabelled CRs are ignored, so

@@ -1,0 +1,130 @@
+---
+source: crates/daimyo-config/src/egress.rs
+expression: "sandbox(\"qa\",\"shell\",&spec,proxy).unwrap()"
+---
+[
+  {
+    "endpointSelector": {
+      "matchLabels": {
+        "daimyo.shdr.ch/org": "qa",
+        "daimyo.shdr.ch/sandbox-class": "shell",
+        "daimyo.shdr.ch/swarm-sandbox": "true"
+      }
+    },
+    "egress": [
+      {
+        "toServices": [
+          {
+            "k8sService": {
+              "serviceName": "git",
+              "namespace": "system"
+            }
+          }
+        ],
+        "toPorts": [
+          {
+            "ports": [
+              {
+                "port": "8082",
+                "protocol": "TCP"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "endpointSelector": {
+      "matchLabels": {
+        "daimyo.shdr.ch/org": "qa",
+        "daimyo.shdr.ch/sandbox-class": "shell"
+      }
+    },
+    "egress": [
+      {
+        "toEndpoints": [
+          {
+            "matchLabels": {
+              "k8s:io.kubernetes.pod.namespace": "kube-system",
+              "k8s:k8s-app": "kube-dns"
+            }
+          }
+        ],
+        "toPorts": [
+          {
+            "ports": [
+              {
+                "port": "53",
+                "protocol": "UDP"
+              },
+              {
+                "port": "53",
+                "protocol": "TCP"
+              }
+            ],
+            "rules": {
+              "dns": [
+                {
+                  "matchPattern": "*"
+                }
+              ]
+            }
+          }
+        ]
+      },
+      {
+        "toServices": [
+          {
+            "k8sService": {
+              "serviceName": "cache",
+              "namespace": "build"
+            }
+          }
+        ],
+        "toPorts": [
+          {
+            "ports": [
+              {
+                "port": "5000",
+                "protocol": "TCP"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "toCIDR": [
+          "10.4.0.0/16"
+        ],
+        "toPorts": [
+          {
+            "ports": [
+              {
+                "port": "123",
+                "protocol": "UDP"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "toFQDNs": [
+          {
+            "matchName": "registry.example.org"
+          }
+        ],
+        "toPorts": [
+          {
+            "ports": [
+              {
+                "port": "443",
+                "protocol": "TCP"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]

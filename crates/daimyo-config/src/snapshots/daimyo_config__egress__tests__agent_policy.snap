@@ -1,0 +1,208 @@
+---
+source: crates/daimyo-config/src/egress.rs
+expression: "policy(\"qa\",\"agent\",\"builder\",a.rules)"
+---
+{
+  "endpointSelector": {
+    "matchLabels": {
+      "daimyo.shdr.ch/org": "qa",
+      "daimyo.shdr.ch/agent": "builder"
+    },
+    "matchExpressions": [
+      {
+        "key": "daimyo.shdr.ch/sandbox",
+        "operator": "DoesNotExist"
+      },
+      {
+        "key": "daimyo.shdr.ch/sandbox-class",
+        "operator": "DoesNotExist"
+      }
+    ]
+  },
+  "egress": [
+    {
+      "toEndpoints": [
+        {
+          "matchLabels": {
+            "k8s:io.kubernetes.pod.namespace": "kube-system",
+            "k8s:k8s-app": "kube-dns"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "53",
+              "protocol": "UDP"
+            },
+            {
+              "port": "53",
+              "protocol": "TCP"
+            }
+          ],
+          "rules": {
+            "dns": [
+              {
+                "matchPattern": "*"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "toServices": [
+        {
+          "k8sService": {
+            "serviceName": "daimyo-api",
+            "namespace": "system"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "8080",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toServices": [
+        {
+          "k8sService": {
+            "serviceName": "tools",
+            "namespace": "team"
+          }
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "9001",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toCIDR": [
+        "10.23.0.1/32"
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "9000",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toCIDR": [
+        "2001:db8::1/128"
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "9090",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toFQDNs": [
+        {
+          "matchName": "api.example.org"
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "443",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toFQDNs": [
+        {
+          "matchName": "gitlab.example.org"
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "8443",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toFQDNs": [
+        {
+          "matchName": "litellm.example.org"
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "443",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toFQDNs": [
+        {
+          "matchName": "tunnel.example.net"
+        }
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "9443",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "toEntities": [
+        "kube-apiserver"
+      ],
+      "toPorts": [
+        {
+          "ports": [
+            {
+              "port": "443",
+              "protocol": "TCP"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

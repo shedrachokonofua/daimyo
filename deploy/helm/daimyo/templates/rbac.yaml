@@ -63,6 +63,11 @@ metadata:
   labels:
     {{- include "daimyo.labels" $ | nindent 4 }}
 rules:
+  {{- if $.Values.config.controller.grantEgress }}
+  - apiGroups: ["cilium.io"]
+    resources: ["ciliumnetworkpolicies"]
+    verbs: ["get", "create", "update", "delete"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "get", "list", "watch", "delete"]

@@ -99,6 +99,19 @@ case "$server" in
   *) printf 'server ClusterRole lacks namespaces get: %s\n' "$server" >&2; failures=$((failures + 1)) ;;
 esac
 
+# Grant-derived egress is opt-in. No cluster-wide Cilium access.
+if printf '%s\n' "$rendered" | grep -q 'ciliumnetworkpolicies'; then
+  echo 'unexpected Cilium permission by default' >&2
+  exit 1
+fi
+enabled="$(render --set config.controller.grantEgress=true)"
+for org in seven30 attaining personal; do
+  printf '%s\n' "$enabled" | grep -F "Role|$org-tasks|" | grep -Fq 'apiGroups: ["cilium.io"] resources: ["ciliumnetworkpolicies"] verbs: ["get", "create", "update", "delete"]'
+done
+[ "$(printf '%s\n' "$enabled" | grep -c ciliumnetworkpolicies)" = 3 ]
+defaults="$(helm template rel "$chart" --namespace daimyo-system --set config.controller.grantEgress=true --show-only templates/grant-egress.yaml)"
+[ "$(printf '%s\n' "$defaults" | grep -Fc 'egress: []')" = 6 ]
+
 if [ "$failures" -ne 0 ]; then
   printf '%s assertion(s) failed; rendered:\n%s\n' "$failures" "$rendered" >&2
   exit 1

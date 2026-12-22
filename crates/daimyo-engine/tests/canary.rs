@@ -277,6 +277,7 @@ async fn seed_revisions(conn: &mut PgConnection, org: &OrgName) {
         ("r-2", json!({"prompt": "be sharper"}), "hash-canary"),
     ] {
         let compiled = daimyo_config::CompiledRevision {
+            requirements: Vec::new(),
             session_machine: None,
             trust: Default::default(),
             image: "registry.gitlab.home.shdr.ch/seven30/marrow@sha256:4f".to_owned(),

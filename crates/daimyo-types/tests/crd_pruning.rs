@@ -339,6 +339,11 @@ fn trust_and_external_host_policy_survive_structural_pruning() {
         &version_schema(crd, "v1alpha1").expect("served version")["properties"]["spec"]
     };
     let agent_schema = spec_schema("Agent");
+    check_spec::<AgentSpec>(
+        &serde_json::json!({"project":"personal","requirements":["mediated_egress"]}),
+        agent_schema,
+    )
+    .expect("placement requirements survive pruning");
     for trust in ["private", "external"] {
         let spec = serde_json::json!({"project": "personal", "trust": trust});
         check_spec::<AgentSpec>(&spec, agent_schema).expect("trust survives pruning");
@@ -677,6 +682,9 @@ fn sandbox_class_env_survives_structural_pruning() {
         "resources": {"cpu": "500m", "memory": "1Gi", "workspace": "2Gi"},
         "defaultTtl": "1h",
         "maxTtl": "24h",
+        "egress":[{"destination":"registry.example.org","port":443,"protocol":"TCP"},
+                  {"destination":"mirror.build.svc","port":8081},
+                  {"destination":"10.24.0.0/16","port":123,"protocol":"UDP"}],
         "env": {
             "HTTP_PROXY": "http://egress.internal:3128",
             "HTTPS_PROXY": "http://egress.internal:3128",

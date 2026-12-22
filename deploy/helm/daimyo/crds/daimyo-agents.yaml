@@ -952,6 +952,14 @@ spec:
                 description: Project the agent belongs to.
                 pattern: ^[a-z][a-z0-9-]{1,30}$
                 type: string
+              requirements:
+                description: Mandatory placement guarantees. Missing guarantees prevent execution.
+                items:
+                  description: A mandatory, controller-verified execution guarantee.
+                  enum:
+                  - mediated_egress
+                  type: string
+                type: array
               resources:
                 default:
                   cpu: '1'

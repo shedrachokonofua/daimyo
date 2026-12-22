@@ -355,7 +355,8 @@ impl Sessions {
         };
         let parent_revision = parse::<daimyo_types::ids::RevisionId>("revision", &parent.revision)?;
         if !held.is_empty() {
-            let compiled = super::load_revision(&mut tx, &org, &agent, &parent_revision).await?;
+            let compiled =
+                super::placement_revision(&mut tx, &org, &agent, &parent_revision).await?;
             crate::memory::check_external_memory(compiled.trust, true)?;
         }
         let attached =

@@ -153,6 +153,24 @@ All amounts are integer micro-USD (`i64`).
 | INV-BUDGET-4 | `budget.rs` `reports_are_one_sided` | `budget` "reports are one-sided" | `budgets.rs` | — | — | `test` |
 | INV-BUDGET-5 | `budget.rs` `turn_caps_are_bounded` | `budget` "turn caps are bounded" | — | — | — | — |
 
+## Grant-derived egress (`INV-EGRESS-*`)
+
+1. **INV-EGRESS-1** — Within a task namespace, an agent selector excludes
+   sandboxes. It covers the union of ready and still-in-use Kata revisions.
+   Molecule grants never widen pod policy. A sandbox receives only its class
+   rules, cluster DNS and, on configured swarm pods, the Git proxy.
+2. **INV-EGRESS-2** — Kata `mediated_egress` requires a verified policy,
+   installation confirmation and client authentication on all direct
+   upstreams across the union. Anonymous HTTP or MCP access anywhere in
+   the union withholds the guarantee for every selected pod (D-3).
+3. **INV-EGRESS-3** — A mandatory guarantee travels with the compiled
+   revision. Admission and launch check a controller receipt bound to org,
+   agent, generation and revision. Missing or expired evidence fails closed.
+   Molecule supplies mediation through the server. The task tag records
+   placement at admission and confers no authority.
+
+See [grant-derived egress](grant-egress.md) for the enforcement boundary.
+
 ## Authorization (`INV-AUTH-*`)
 
 | ID | Kind | Statement | Implementation |

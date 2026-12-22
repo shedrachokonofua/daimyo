@@ -3475,7 +3475,7 @@ async fn insert_member_in_tx(
     )
     .await
     .map_err(|err| resolve_problem(err, req.agent.as_str(), endpoint))?;
-    let compiled = load_revision(conn, &org, &req.agent, &revision).await?;
+    let compiled = crate::session::placement_revision(conn, &org, &req.agent, &revision).await?;
     require_operation(&compiled, &req.operation, &revision)?;
 
     authorize(

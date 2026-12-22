@@ -2436,17 +2436,7 @@ async fn load_revision(
     agent: &AgentName,
     revision: &RevisionId,
 ) -> Result<CompiledRevision, Problem> {
-    let row = revisions::get(conn, org.as_str(), agent.as_str(), revision.as_str())
-        .await
-        .map_err(unavailable)?
-        .ok_or_else(|| {
-            Problem::new(ProblemKind::RevisionNotReady)
-                .with_detail(format!("revision {revision} is gone"))
-        })?;
-    serde_json::from_value(row.compiled).map_err(|err| {
-        Problem::new(ProblemKind::Unavailable)
-            .with_detail(format!("revision {revision} did not parse: {err}"))
-    })
+    crate::session::placement_revision(conn, org, agent, revision).await
 }
 
 pub(crate) async fn load_row(
@@ -2828,6 +2818,7 @@ mod tests {
 
     fn compiled_revision(harness: Option<HarnessKind>) -> CompiledRevision {
         CompiledRevision {
+            requirements: Vec::new(),
             session_machine: None,
             trust: Default::default(),
             image: "img:1".to_owned(),

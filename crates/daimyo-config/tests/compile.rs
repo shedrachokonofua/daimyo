@@ -48,6 +48,7 @@ fn schema() -> Value {
 
 fn agent(image: &str, version: u32) -> daimyo_types::crd::AgentSpec {
     daimyo_types::crd::AgentSpec {
+        requirements: Vec::new(),
         trust: Default::default(),
         project: ProjectName::new("marrow").unwrap(),
         description: None,

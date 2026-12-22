@@ -303,6 +303,7 @@ impl PvcHarness {
 
 async fn seed_agent(conn: &mut PgConnection, org: &OrgName, project: &ProjectName, idle: Duration) {
     let compiled = daimyo_config::CompiledRevision {
+        requirements: Vec::new(),
         session_machine: None,
         trust: Default::default(),
         image: "registry.example/marrow@sha256:4f".to_owned(),
@@ -354,6 +355,7 @@ async fn seed_agent(conn: &mut PgConnection, org: &OrgName, project: &ProjectNam
         project.as_str(),
         AGENT,
         &serde_json::to_value(daimyo_types::crd::AgentSpec {
+            requirements: Vec::new(),
             trust: Default::default(),
             project: project.clone(),
             description: None,

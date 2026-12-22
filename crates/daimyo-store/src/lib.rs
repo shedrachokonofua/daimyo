@@ -16,6 +16,7 @@ pub mod command_tasks;
 pub mod config_bundles;
 pub mod data_stores;
 pub mod deskplane_cleanup;
+pub mod egress;
 pub mod endpoints;
 pub mod event_waits;
 pub mod execution;

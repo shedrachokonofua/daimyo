@@ -120,7 +120,7 @@ impl Sessions {
             ..Default::default()
         };
         let revision = super::resolve(&mut tx, &create, "stable").await?;
-        let compiled = super::load_revision(&mut tx, &req.org, &req.agent, &revision).await?;
+        let compiled = super::placement_revision(&mut tx, &req.org, &req.agent, &revision).await?;
         super::require_operation(&compiled, &req.operation, &revision)?;
         let spec = super::agent_spec(&mut tx, &create).await?;
         if !spec

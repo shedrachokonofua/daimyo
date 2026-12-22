@@ -98,6 +98,8 @@ pub trait OrgCleanupHook: Send + Sync + std::fmt::Debug {
 /// and install scoping (§18).
 #[derive(Clone, Debug)]
 pub struct ControllerConfig {
+    /// Optional task-network policy management.
+    pub egress: Option<crate::egress::Config>,
     /// When true (the default), a revision is `Ready` only if a passing
     /// attestation exists for its image digest and contract; otherwise it
     /// carries `Ready=False` with reason `AttestationMissing`. Revisions on
@@ -126,6 +128,7 @@ impl Default for ControllerConfig {
     /// instance [`DEFAULT_INSTANCE`].
     fn default() -> Self {
         Self {
+            egress: None,
             require_attestations: true,
             attestation_recheck_interval: std::time::Duration::from_secs(300),
             harness_images: HarnessImages::new(),
@@ -1463,10 +1466,10 @@ fn apply_sandbox_class_owned(
     store: Store,
     client: kube::Client,
     class: SandboxClass,
-    _config: ControllerConfig,
+    config: ControllerConfig,
 ) -> WatchFut {
     Box::pin(async move {
-        apply_sandbox_class(&store, client, &class).await?;
+        apply_sandbox_class(&store, client, &class, &config).await?;
         Ok(Settled::Done)
     })
 }
@@ -2011,6 +2014,7 @@ where
     // Every listed or applied object; complete once the list is done.
     let mut live: HashSet<ObjectKey> = HashSet::new();
     let mut live_uids = HashMap::new();
+    let mut deleted_policies = HashSet::<(String, String)>::new();
     let mut listing = false;
     // `(attempt, due)` of the pending resync, if any.
     let mut resync: Option<(u32, Instant)> = None;
@@ -2045,6 +2049,11 @@ where
                         live_uids.remove(&key);
                         live.remove(&key);
                         queue.delete(&object);
+                        if let Some((org,name))=store_key(&key)
+                            && !crate::egress::remove(client.clone(),&config,K::KIND,&org,&name).await {
+                            deleted_policies.insert((org,name));
+                            resync.get_or_insert((1,Instant::now()+retry_delay(1)));
+                        }
                         mark_siblings::<K>(&mut siblings, &key);
                         let uid = object.meta().uid.clone();
                         if let Err(err) = remove_deleted_with_uid::<K>(&store, &key, uid.as_deref()).await {
@@ -2107,6 +2116,15 @@ where
                                 .map(|org| config_namespace(&org)),
                         );
                     }
+                    deleted_policies.extend(removed.iter().cloned());
+                    for (org, name) in std::mem::take(&mut deleted_policies) {
+                        if !live.contains(&(Some(format!("org-{org}")), name.clone()))
+                            && !crate::egress::remove(client.clone(), &config, K::KIND, &org, &name)
+                                .await
+                        {
+                            deleted_policies.insert((org, name));
+                        }
+                    }
                     for (org, name) in removed {
                         if K::KIND == MirroredKind::Org
                             && let Some(hook) = &config.org_cleanup
@@ -2128,7 +2146,8 @@ where
                             "removed the rows of an object deleted while unwatched"
                         );
                     }
-                    None
+                    (!deleted_policies.is_empty())
+                        .then(|| (attempt + 1, Instant::now() + retry_delay(attempt + 1)))
                 }
                 Err(err) => {
                     let attempt = attempt.saturating_add(1);
@@ -2232,7 +2251,26 @@ where
                     None
                 }
             };
-            queue.settle(object, settled, Instant::now());
+            // Recheck drift and renew the short-lived placement receipt
+            // without depending on spec changes or an attestation event.
+            if settled == Some(Settled::Done)
+                && config.egress.as_ref().is_some_and(|c| c.enabled)
+                && matches!(K::KIND, MirroredKind::Agent | MirroredKind::SandboxClass)
+                && matches!(&object, Watched::Valid(_))
+            {
+                let key = object_key(&object);
+                queue.reconciled.remove(&key);
+                queue.retries.insert(
+                    key,
+                    Retry {
+                        object,
+                        attempt: 0,
+                        due: Instant::now() + StdDuration::from_secs(60),
+                    },
+                );
+            } else {
+                queue.settle(object, settled, Instant::now());
+            }
         }
     }
 }
@@ -2669,6 +2707,24 @@ async fn reconcile_live_agent(
         );
         return Ok((Settled::Done, false, outcome));
     }
+    let mut conditions = conditions;
+    if outcome != ReconcileOutcome::Reserved {
+        let network = crate::egress::agent(store, client.clone(), config, &org, agent).await?;
+        if !agent.spec.requirements.is_empty()
+            && !network
+                .iter()
+                .any(|v| v.r#type == "MediatedEgress" && v.status == "True")
+        {
+            conditions.retain(|v| v.r#type != "Ready");
+            conditions.push(Condition::new(
+                "Ready",
+                "False",
+                "PlacementUnsatisfied",
+                "requires mediated_egress",
+            ));
+        }
+        conditions.extend(network);
+    }
     let api: Api<Agent> = Api::namespaced(client.clone(), &namespace);
     let patched =
         patch_status(&api, &name, agent.status.as_ref(), status_from(&conditions)).await?;
@@ -2692,12 +2748,25 @@ pub async fn apply_sandbox_class(
     store: &Store,
     client: kube::Client,
     class: &SandboxClass,
+    config: &ControllerConfig,
 ) -> Result<(), ControllerError> {
     let namespace = class.namespace().unwrap_or_default();
     let org = org_from_namespace(&namespace)?;
     let name = class.name_any();
     let generation = class.metadata.generation.unwrap_or(1);
-    let not_ready = compile::sandbox_class_not_ready(&class.spec);
+    let mut not_ready = compile::sandbox_class_not_ready(&class.spec);
+    let egress = crate::egress::class(client.clone(), config, &org, class).await;
+    if not_ready.is_none()
+        && config.egress.as_ref().is_some_and(|c| c.enabled)
+        && egress.status != "True"
+    {
+        not_ready = Some(Condition::new(
+            "Ready",
+            "False",
+            "EgressUnavailable",
+            "Sandbox egress has not been verified",
+        ));
+    }
     let mut tx = store.engine_tx().await?;
     daimyo_store::sandboxes::upsert_class(
         &mut tx,
@@ -2709,12 +2778,13 @@ pub async fn apply_sandbox_class(
     )
     .await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-    let status = match not_ready {
+    let mut status = match not_ready {
         None => ready_status("sandbox class mirrored"),
         Some(condition) => Status {
             conditions: vec![condition],
         },
     };
+    status.set(egress);
     let api: Api<SandboxClass> = Api::namespaced(client, &namespace);
     patch_status(&api, &name, class.status.as_ref(), status).await?;
     Ok(())
@@ -3086,7 +3156,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::gate_moved;
     use std::collections::BTreeMap;
 
@@ -3534,7 +3604,9 @@ mod tests {
 
     /// A kube client answering requests with `responses` in order (then
     /// 404s), recording each request as `METHOD uri body`.
-    fn scripted(responses: Vec<Value>) -> (kube::Client, mpsc::UnboundedReceiver<String>) {
+    pub(crate) fn scripted(
+        responses: Vec<Value>,
+    ) -> (kube::Client, mpsc::UnboundedReceiver<String>) {
         let (service, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
         handle.allow(64);
         let (tx, rx) = mpsc::unbounded_channel();

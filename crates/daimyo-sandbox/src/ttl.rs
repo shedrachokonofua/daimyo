@@ -68,6 +68,7 @@ mod tests {
 
     fn class() -> SandboxClassSpec {
         SandboxClassSpec {
+            egress: Vec::new(),
             image: Some("registry.example/shell@sha256:abc".to_owned()),
             image_repository: None,
             resources: Resources {

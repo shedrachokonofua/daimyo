@@ -117,6 +117,7 @@ async fn seed(store: &Store, ready: bool) {
         ORG,
         CLASS,
         &serde_json::to_value(&SandboxClassSpec {
+            egress: Vec::new(),
             image: Some("registry.example/daimyo/shell@sha256:abc".to_owned()),
             image_repository: None,
             resources: Resources {
@@ -162,6 +163,7 @@ async fn seed_image_repository_class(store: &Store, name: &str, repository: &str
         ORG,
         name,
         &serde_json::to_value(&SandboxClassSpec {
+            egress: Vec::new(),
             image: None,
             image_repository: Some(repository.to_owned()),
             resources: Resources {
@@ -1782,6 +1784,7 @@ async fn class_env_is_forwarded_to_created_sandbox_pod() {
         ORG,
         "proxied",
         &serde_json::to_value(&SandboxClassSpec {
+            egress: Vec::new(),
             image: Some("registry.example/daimyo/shell@sha256:abc".to_owned()),
             image_repository: None,
             resources: Resources {

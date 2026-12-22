@@ -706,6 +706,7 @@ fn compiled_revision(operation: &str, mounts: &[MemoryMount]) -> Value {
 /// The agent spec the fixture seeds.
 fn agent_spec(project: &str, operation: &str, mounts: &[MemoryMount]) -> AgentSpec {
     AgentSpec {
+        requirements: Vec::new(),
         trust: Default::default(),
         project: ProjectName::new(project).unwrap(),
         description: Some("An echo agent.".to_owned()),
