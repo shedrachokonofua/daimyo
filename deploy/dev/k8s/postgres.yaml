@@ -63,9 +63,10 @@ spec:
               containerPort: 5432
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "daimyo", "-d", "daimyo"]
+              command: ["pg_isready", "-U", "daimyo", "-d", "daimyo", "-t", "7"]
             initialDelaySeconds: 5
             periodSeconds: 5
+            timeoutSeconds: 8
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
