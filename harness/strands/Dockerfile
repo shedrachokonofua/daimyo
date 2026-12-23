@@ -44,6 +44,7 @@ RUN printf '#!/bin/sh\nexec bun /opt/daimyo/sdk/typescript/daimyo-agent-sdk/src/
     && chmod 0755 /usr/local/bin/tool
 
 # CVE-2026-137199: every cross-spawn copy must be >=7.1.2 <8.0.0, and strands must find at least one.
+# This guard keeps cross-spawn versions below 7.1.2 (or outside 7.x) out of the image.
 RUN bun -e ' \
     import { readFileSync } from "node:fs"; \
     const found = Bun.spawnSync(["find", "/", "-xdev", "-path", "*/cross-spawn/package.json", "-print0"], { stdout: "pipe", stderr: "pipe" }); \
