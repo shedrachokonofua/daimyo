@@ -236,6 +236,64 @@ describe("agy harness", () => {
     }
   });
 
+  test("a session turn of another operation answers to its own schema, in the same conversation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "daimyo-agy-switch-"));
+    const spawnsPath = join(dir, "spawns.jsonl");
+    // Like agy, it answers to the schema it was launched with, whatever the prompt asks.
+    const binary = fakeAgyBinary(dir, `
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const argv = process.argv.slice(2);
+      const flag = (name) => argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined;
+      const schema = flag("--json-schema");
+      appendFileSync(${JSON.stringify(spawnsPath)}, JSON.stringify({ schema: schema ?? null, resume: flag("--conversation") ?? null }) + "\\n");
+      console.log(JSON.stringify({ event: "init", conversation_id: "c-switch", init: {} }));
+      for await (const line of createInterface({ input: process.stdin })) {
+        if (!line.trim()) continue;
+        const answer = schema === undefined ? undefined : { [JSON.parse(schema).required[0]]: "x" };
+        console.log(JSON.stringify({ event: "result", result: { conversation_id: "c-switch", status: "SUCCESS", response: answer ? JSON.stringify(answer) : "free text", ...(answer ? { structured_output: answer } : {}), duration_seconds: 0.1, num_turns: 1 } }));
+      }
+    `);
+    const structured = (name: string, field: string) => ({
+      name,
+      inputSchema: { type: "object" },
+      outputSchema: { type: "object", required: [field], properties: { [field]: { type: "string" } }, additionalProperties: false },
+      structured: true,
+    });
+    const config = parseHarnessConfig({
+      harness: {
+        kind: "agy",
+        model: "gemini-helium-high",
+        tools: { bash: true, files: true, web: false },
+        operations: [
+          structured("build", "commit"),
+          structured("review", "verdict"),
+          { name: "chat", inputSchema: {}, outputSchema: {}, structured: false },
+        ],
+      },
+    });
+    const workspace = join(dir, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    const agent = createHarnessAgent({ config, workspace, binary, env: { ...process.env, DAIMYO_MODEL_BASE_URL: undefined } });
+    try {
+      const results: unknown[] = [];
+      for (const [index, operation] of ["build", "build", "review", "chat"].entries()) {
+        const turn = await runTurn(agent, "go", { operation, session: { id: "s-switch", turn: index + 1, resumed: false } });
+        expect(turn.state).toBe("completed");
+        results.push(turn.terminal?.["result"]);
+      }
+      expect(results.slice(0, 3)).toEqual([{ commit: "x" }, { commit: "x" }, { verdict: "x" }]);
+      expect((results[3] as Record<string, unknown>)["text"]).toBe("free text");
+      const spawns = readFileSync(spawnsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { schema: string | null; resume: string | null });
+      // One process per schema: the second build reused the first's, and each switch kept the conversation.
+      expect(spawns.map((s) => s.schema === null ? null : JSON.parse(s.schema).required[0])).toEqual(["commit", "verdict", null]);
+      expect(spawns.map((s) => s.resume)).toEqual([null, "c-switch", "c-switch"]);
+    } finally {
+      await agent.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   /** An agy whose first `stalls` processes go silent after a tool result, leaving a child on their stdout. */
   function stallingAgent(dir: string, stalls: number, streamIdle: { idleMs: number; toolMs: number }) {
     const log = join(dir, "log.jsonl");

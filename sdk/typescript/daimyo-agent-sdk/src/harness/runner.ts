@@ -598,7 +598,7 @@ async function prewarmSessionProcess(
   };
   const entry: HotSession = {
     process: new SessionProcess(prewarmed),
-    // An unstructured turn's key: a structured Claude turn or a model/effort/maxTurns override still respawns.
+    // An unstructured turn's key: a structured Claude Code or agy turn, or a model/effort/maxTurns override still respawns.
     compatibility: JSON.stringify([null, permissionUrl, config.model, config.reasoningEffort ?? null, driver.nativeMaxTurns ? (config.maxTurns ?? null) : null]),
     permissionUrl,
   };
@@ -767,7 +767,9 @@ async function runCli(
   // Validate native state only when spawning: a live prewarm may not have
   // written its transcript yet, and must keep serving its first turn.
   const compatibility = JSON.stringify([
-    driver.kind === "claude-code" && operation.structured ? operation.outputSchema : null,
+    // A CLI that enforces the schema itself takes it at launch (`--json-schema`),
+    // so a process launched for another operation answers in that one's shape.
+    !driver.schemaInPrompt && operation.structured ? operation.outputSchema : null,
     permissionUrl,
     model,
     reasoningEffort ?? null,
