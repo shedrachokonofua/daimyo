@@ -54,14 +54,29 @@ COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sd
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
-# CVE-2026-137199: no directory may hold a cross-spawn older than 7.1.2.
-RUN set -eu; \
-    manifests="$(find / -xdev -path '*/cross-spawn/package.json')"; \
-    for manifest in $manifests; do \
-        version="$(jq -er .version "$manifest")"; \
-        dpkg --compare-versions "$version" ge 7.1.2 \
-            || { echo "old cross-spawn $version: $manifest" >&2; exit 1; }; \
-    done
+# CVE-2026-137199: npm must match NPM_VERSION and any cross-spawn copy must be >=7.1.2 <8.0.0.
+RUN NPM_VERSION="${NPM_VERSION}" bun -e ' \
+    import { readFileSync } from "node:fs"; \
+    const npmRoot = Bun.spawnSync(["npm", "root", "-g"], { stdout: "pipe", stderr: "pipe" }); \
+    if (npmRoot.exitCode !== 0) { console.error("npm root -g failed:", npmRoot.stderr.toString()); process.exit(1); } \
+    const rootDir = npmRoot.stdout.toString().trim(); \
+    if (!rootDir) { console.error("npm root -g returned empty path"); process.exit(1); } \
+    const npmManifest = `${rootDir}/npm/package.json`; \
+    const npmPkg = JSON.parse(readFileSync(npmManifest, "utf8")); \
+    if (npmPkg?.name !== "npm" || npmPkg?.version !== process.env.NPM_VERSION) { \
+        console.error(`unexpected npm ${String(npmPkg?.name)}@${String(npmPkg?.version)}: ${npmManifest}`); process.exit(1); \
+    } \
+    const found = Bun.spawnSync(["find", "/", "-xdev", "-path", "*/cross-spawn/package.json", "-print0"], { stdout: "pipe", stderr: "pipe" }); \
+    if (found.exitCode !== 0) { console.error("find failed:", found.stderr.toString()); process.exit(1); } \
+    const manifests = found.stdout.toString().split("\0").filter(Boolean); \
+    for (const manifest of manifests) { \
+        const pkg = JSON.parse(readFileSync(manifest, "utf8")); \
+        if (typeof pkg?.version !== "string" || !Bun.semver.satisfies(pkg.version, ">=7.1.2 <8.0.0")) { \
+            console.error(`disallowed cross-spawn ${String(pkg?.version)}: ${manifest}`); process.exit(1); \
+        } \
+    } \
+    console.log(`cross-spawn guard ok (npm@${npmPkg.version}, ${manifests.length} cross-spawn copies)`); \
+'
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534
 ENV HOME=/workspace/.daimyo/harness/agy-home \

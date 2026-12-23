@@ -11,7 +11,13 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates perl-base python3
 # CVE-2026-13221, CVE-2026-42496, CVE-2026-8376: fixed in perl-base deb13u1.
-RUN dpkg --compare-versions "$(dpkg-query -W -f='${Version}' perl-base)" ge 5.40.1-6+deb13u1
+RUN set -eu; \
+    status="$(dpkg-query -W -f='${db:Status-Status}' perl-base)"; \
+    test "$status" = installed || { echo "perl-base status is '${status}', expected installed" >&2; exit 1; }; \
+    version="$(dpkg-query -W -f='${Version}' perl-base)"; \
+    test -n "$version" || { echo "perl-base version is empty" >&2; exit 1; }; \
+    dpkg --compare-versions "$version" ge 5.40.1-6+deb13u1 \
+        || { echo "old perl-base ${version}: need >= 5.40.1-6+deb13u1" >&2; exit 1; }
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
