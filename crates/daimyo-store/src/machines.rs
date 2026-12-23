@@ -1269,14 +1269,29 @@ pub async fn waiting_on(conn: &mut PgConnection, task: &str) -> Result<Option<St
     .await?)
 }
 
-/// Instances whose awaited turn already ended (a missed completion hook):
-/// `(instance, org, task, task state, task result)`.
-pub async fn ended_turns(
-    conn: &mut PgConnection,
-    limit: i64,
-) -> Result<Vec<(String, String, String, String, Option<Value>)>> {
+/// A turn that is over while its machine still waits for it.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct EndedTurn {
+    /// The machine instance waiting on the turn.
+    pub instance: String,
+    /// The turn's task.
+    pub task: String,
+    /// The terminal state the task ended in.
+    pub state: String,
+    /// The task's result, when it has one.
+    pub result: Option<Value>,
+    /// Why the task did not succeed.
+    pub failure_reason: Option<String>,
+    /// What went wrong, as stored on the task.
+    pub failure_message: Option<String>,
+}
+
+/// Turns that ended while their machine still waits for them (a missed
+/// completion hook).
+pub async fn ended_turns(conn: &mut PgConnection, limit: i64) -> Result<Vec<EndedTurn>> {
     Ok(sqlx::query_as(
-        "SELECT mi.id, mi.org_id, t.id, t.state, t.result FROM machine_instances mi \
+        "SELECT mi.id AS instance, t.id AS task, t.state, t.result, t.failure_reason, \
+         t.failure_message FROM machine_instances mi \
          JOIN tasks t ON t.id = mi.turn_task
          LEFT JOIN machine_turn_attempts a ON a.task_id=t.id
          WHERE mi.status IN ('active','faulted') AND (a.retry_at IS NULL OR a.canceled OR a.retry_at<=now()

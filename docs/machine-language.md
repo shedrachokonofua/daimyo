@@ -88,6 +88,11 @@ grant ceiling. Retries queue without repeating an interrupt or steering.
 Only the final outcome reaches turnEnded while the machine still owns the
 turn. Apply 0141 before upgrading the server. Enable new language features
 only after every evaluator understands them.
+When a turn did not succeed, turnEnded also carries `error`: the task's failure
+reason and message, as in `budget: Budget has been exceeded`, with secrets
+removed. A handler reads it as `event.payload.error`; use `has()` first, because
+a task without a recorded reason has none, and a successful turn never does. A
+refused turn (outcome `rejected`) carries the refusal there.
 The session machine view and daimyoctl expose turnAttempt with attempt, effectKey and optional retryAt.
 
 ## Reusable actions

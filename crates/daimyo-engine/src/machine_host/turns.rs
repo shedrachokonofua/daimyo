@@ -10,7 +10,7 @@ use daimyo_types::ids::{OperationName, SessionId};
 use daimyo_types::machine::{AuthorKind, Capabilities, ContextPolicy, EventKind, MachineDef};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::Problem;
-use daimyo_types::task::TriggerKind;
+use daimyo_types::task::{TaskState, TriggerKind, fit_failure_message};
 use serde_json::{Value, json};
 use sqlx::{Acquire, PgConnection};
 use tracing::warn;
@@ -194,15 +194,15 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &daimyo_store::task
         else {
             return Ok(());
         };
-        turn_ended(
-            deps,
-            &mut tx,
-            &instance_id,
-            &task.id,
-            &task.state.to_string(),
-            task.result.clone(),
-        )
-        .await?;
+        let turn = machines::EndedTurn {
+            instance: instance_id,
+            task: task.id.clone(),
+            state: task.state.to_string(),
+            result: task.result.clone(),
+            failure_reason: task.failure_reason.map(|reason| reason.to_string()),
+            failure_message: task.failure_message.clone(),
+        };
+        turn_ended(deps, &mut tx, &turn).await?;
         tx.commit().await.map_err(unavailable)?;
         Ok(())
     }
@@ -212,14 +212,42 @@ pub(crate) async fn on_turn_settled(deps: &EngineDeps, task: &daimyo_store::task
     }
 }
 
+/// Why a turn did not succeed, for its `turnEnded` event: `<reason>: <message>`,
+/// or whichever of the two the task has. `None` for a turn that succeeded.
+///
+/// Machines pass this on to prompts, boards and other services, so secrets are
+/// taken out here: a stored message is only cleaned when the API reads it.
+fn turn_error(turn: &machines::EndedTurn) -> Option<String> {
+    if turn.state == TaskState::Succeeded.to_string() {
+        return None;
+    }
+    let message = turn.failure_message.as_deref().map(|message| {
+        let message = crate::redact::failure_message(message);
+        fit_failure_message(&crate::recall_scrub::scrub_secrets(&message))
+    });
+    match (turn.failure_reason.as_deref(), message) {
+        (Some(reason), Some(message)) => Some(format!("{reason}: {message}")),
+        (reason, message) => message.or_else(|| reason.map(str::to_owned)),
+    }
+}
+
+/// Feeds `turnEnded` to the machine that waits on `turn` and clears its turn.
+///
+/// A turn that did not succeed carries `error`. The field is left out
+/// otherwise, never null, because a machine may pin a schema for the event.
 pub(super) async fn turn_ended(
     deps: &EngineDeps,
     conn: &mut PgConnection,
-    instance_id: &str,
-    task: &str,
-    state: &str,
-    result: Option<Value>,
+    turn: &machines::EndedTurn,
 ) -> Result<(), Problem> {
+    let machines::EndedTurn {
+        instance: instance_id,
+        task,
+        state,
+        result,
+        ..
+    } = turn;
+    let (task, state) = (task.as_str(), state.as_str());
     let Some(instance) = machines::lock(conn, instance_id)
         .await
         .map_err(unavailable)?
@@ -237,12 +265,16 @@ pub(super) async fn turn_ended(
     {
         return Ok(());
     }
+    let mut payload = json!({"outcome": state, "result": result, "taskId": task});
+    if let Some(error) = turn_error(turn) {
+        payload["error"] = json!(error);
+    }
     deliver(
         conn,
         &instance,
         EventKind::TurnEnded,
         Some(state.to_owned()),
-        json!({"outcome": state, "result": result, "taskId": task}),
+        payload,
         AuthorKind::Engine,
         AgentTrust::Private,
         None,
@@ -395,4 +427,46 @@ pub(super) async fn retry_authorized(
         )
         .await
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(state: &str, reason: Option<&str>, message: Option<&str>) -> machines::EndedTurn {
+        machines::EndedTurn {
+            instance: "i".to_owned(),
+            task: "t".to_owned(),
+            state: state.to_owned(),
+            result: None,
+            failure_reason: reason.map(str::to_owned),
+            failure_message: message.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_turn_that_did_not_succeed_says_what_its_task_knows() {
+        let error = |state, reason, message| turn_error(&turn(state, reason, message));
+        assert_eq!(
+            error("lost", Some("lost"), Some("the pod disappeared")).as_deref(),
+            Some("lost: the pod disappeared")
+        );
+        assert_eq!(
+            error("timed_out", Some("timeout"), None).as_deref(),
+            Some("timeout")
+        );
+        assert_eq!(error("failed", None, Some("no")).as_deref(), Some("no"));
+        assert_eq!(error("failed", None, None), None);
+        assert_eq!(error("succeeded", None, Some("ignored")), None);
+    }
+
+    #[test]
+    fn an_error_carries_no_secrets() {
+        let message = "sk-live0123456789 refused; Authorization: Bearer abcdef0123456789abcdef; \
+                       password=hunter2hunter2";
+        let error = turn_error(&turn("failed", Some("agent_error"), Some(message))).unwrap();
+        for secret in ["live0123456789", "abcdef0123456789", "hunter2"] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
 }

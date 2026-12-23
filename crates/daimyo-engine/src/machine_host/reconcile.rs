@@ -81,9 +81,9 @@ async fn tick_at(
             .await
             .map_err(unavailable)?
     };
-    for (instance, _org, task, state, result) in ended {
+    for turn in ended {
         let mut tx = deps.store.engine_tx().await.map_err(unavailable)?;
-        turn_ended(deps, &mut tx, &instance, &task, &state, result).await?;
+        turn_ended(deps, &mut tx, &turn).await?;
         tx.commit().await.map_err(unavailable)?;
         worked = true;
     }

@@ -14820,6 +14820,66 @@ async fn machine_launch_retry_survives_a_real_supervisor_start_failure() {
     );
 }
 
+/// A failed turn says why in `turnEnded`, whether the settlement hook or the
+/// reconcile loop delivers it, and without the secrets its message holds.
+#[tokio::test]
+async fn a_machine_hears_why_its_turn_failed() {
+    for hook in [true, false] {
+        let h = Harness::new(Duration::from_secs(600), Duration::from_secs(86400), 5).await;
+        with_machine(
+            &h,
+            json!({
+                "initial": "work",
+                "data": {"initial": {"why": "''"}},
+                "states": {
+                    "work": {"on": [{
+                        "event": {"kind": "turnEnded", "name": "failed"},
+                        "assign": {"why": "event.payload.error"},
+                        "to": "done"
+                    }]},
+                    "done": {"terminal": true}
+                }
+            }),
+        )
+        .await;
+        let session = h
+            .sessions()
+            .create(&h.principal(), &h.create(Some(json!({"n": 5}))))
+            .await
+            .unwrap();
+        if hook {
+            // This engine runs no reconcile loop, so only the hook can deliver.
+            let deps =
+                deps_with_model_keys(&h, Arc::new(FakeBackend::new()), Arc::new(RefusingKeys))
+                    .await;
+            let (engine, shutdown) = start(deps);
+            let done = until_machine(&h, &session.id, "done", |v| v.state == "done").await;
+            shutdown.cancel();
+            engine.await.unwrap();
+            let why = done.data["why"].as_str().unwrap();
+            assert!(why.starts_with("start: "), "{why}");
+            assert!(why.len() > "start: ".len(), "{why}");
+        } else {
+            let task = h.turns(&session.id).await[0].id.clone();
+            let mut db = PgConnection::connect(&h.owner_url).await.unwrap();
+            sqlx::query(
+                "UPDATE tasks SET state='failed', failure_reason='budget', ended_at=now(), \
+                 failure_message='key sk-0123456789abcdef refused, Authorization: Bearer abcdef0123456789abcdef' \
+                 WHERE id=$1",
+            )
+            .bind(&task)
+            .execute(&mut db)
+            .await
+            .unwrap();
+            daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+            let done = until_machine(&h, &session.id, "done", |v| v.state == "done").await;
+            let why = done.data["why"].as_str().unwrap();
+            assert!(why.starts_with("budget: key "), "{why}");
+            assert!(!why.contains("0123456789abcdef"), "{why}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn supervision_drain_and_recover_a_waiting_session_without_losing_revision() {
     use daimyo_engine::machine_host::history::Request;
