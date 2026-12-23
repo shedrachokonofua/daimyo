@@ -1593,3 +1593,166 @@ async fn command_task_launch_recheck_enforces_cedar_and_pre_start_cancel() {
         "second pre-launch cancel check right before start_command must block pod launch"
     );
 }
+
+/// A backend whose waits cost a round trip, as reading a real pod's state does.
+struct RoundTripBackend {
+    inner: Arc<FakeBackend>,
+}
+
+#[async_trait::async_trait]
+impl daimyo_launcher::Backend for RoundTripBackend {
+    async fn prepare_grants(
+        &self,
+        target: &daimyo_launcher::LaunchTarget,
+    ) -> Result<daimyo_types::grants::SecretBinding, daimyo_launcher::LaunchError> {
+        self.inner.prepare_grants(target).await
+    }
+
+    async fn start(
+        &self,
+        spec: &daimyo_launcher::LaunchSpec,
+    ) -> Result<(daimyo_launcher::Handle, Url), daimyo_launcher::LaunchError> {
+        self.inner.start(spec).await
+    }
+
+    async fn start_command(
+        &self,
+        spec: &daimyo_launcher::LaunchSpec,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<daimyo_launcher::Handle, daimyo_launcher::LaunchError> {
+        self.inner.start_command(spec, cmd).await
+    }
+
+    async fn wait_command(
+        &self,
+        handle: &daimyo_launcher::Handle,
+        cmd: &daimyo_types::command_task::CommandTaskSpec,
+    ) -> Result<CommandTaskOutcome, daimyo_launcher::LaunchError> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.inner.wait_command(handle, cmd).await
+    }
+
+    async fn locate(
+        &self,
+        handle: &daimyo_launcher::Handle,
+    ) -> Result<Option<Url>, daimyo_launcher::LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &daimyo_launcher::Handle,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<std::process::Output, daimyo_launcher::LaunchError> {
+        self.inner.exec_in_sidecar(handle, args, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &daimyo_launcher::Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), daimyo_launcher::LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+
+    async fn finish(
+        &self,
+        handle: &daimyo_launcher::Handle,
+    ) -> Result<(), daimyo_launcher::LaunchError> {
+        self.inner.finish(handle).await
+    }
+}
+
+/// Runs a command task whose engine stops while the command runs and comes back
+/// after the deadline. Returns the state it ends in and whether it has a result.
+async fn adopt_past_deadline(command_exits: bool) -> (TaskState, bool) {
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let fake = Arc::new(FakeBackend::new().with_command_gate(gate_rx));
+    let h = CommandHarness::new(Arc::clone(&fake)).await;
+    h.create_budget("b-outage").await;
+    let deps = Arc::new(EngineDeps {
+        store: h.deps.store.clone(),
+        live: None,
+        backend: Arc::new(RoundTripBackend { inner: fake }),
+        broker: h.deps.broker.clone(),
+        archive: None,
+        metrics: h.deps.metrics.clone(),
+        a2a_http: h.deps.a2a_http.clone(),
+        authz: h.deps.authz.clone(),
+        cfg: h.deps.cfg.clone(),
+        sandbox: None,
+        workflow: None,
+        search: h.deps.search.clone(),
+    });
+    let admission = Admission::new(Arc::clone(&deps));
+    let principal = h.principal();
+    let mut request = h.sample_request("b-outage", "k-outage");
+    request.deadline = Duration::from_secs(12);
+    let created = admission
+        .create_command_task(&principal, &request)
+        .await
+        .expect("admitted");
+    let start = || {
+        let shutdown = CancellationToken::new();
+        let engine = Engine::new(Arc::clone(&deps));
+        let stop = shutdown.clone();
+        (
+            shutdown,
+            tokio::spawn(async move { engine.run(stop).await }),
+        )
+    };
+
+    let (shutdown, engine) = start();
+    wait_for_state(&admission, &principal, &created.id, TaskState::Running).await;
+    shutdown.cancel();
+    let _ = engine.await;
+    if command_exits {
+        assert!(chrono::Utc::now() < created.deadline, "exits in time");
+        let _ = gate_tx.send(true);
+    }
+    let left = (created.deadline - chrono::Utc::now())
+        .to_std()
+        .unwrap_or_default();
+    tokio::time::sleep(left + Duration::from_millis(500)).await;
+
+    let (shutdown, engine) = start();
+    let row = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let mut conn = h.store.engine_conn().await.expect("conn");
+            let row = daimyo_store::tasks::get(&mut conn, &created.id)
+                .await
+                .expect("get task")
+                .expect("task exists");
+            drop(conn);
+            if row.state.is_terminal() {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the adopted task ends");
+    shutdown.cancel();
+    let _ = engine.await;
+    (row.state, row.result.is_some())
+}
+
+/// A command that exited while no engine ran keeps its result, even when the
+/// engine returns after the deadline.
+#[tokio::test]
+async fn command_task_result_survives_an_outage_past_its_deadline() {
+    assert_eq!(
+        adopt_past_deadline(true).await,
+        (TaskState::Succeeded, true)
+    );
+}
+
+/// A command still running when it is adopted after its deadline times out.
+#[tokio::test]
+async fn command_task_still_running_when_adopted_past_its_deadline_times_out() {
+    assert_eq!(
+        adopt_past_deadline(false).await,
+        (TaskState::TimedOut, false)
+    );
+}

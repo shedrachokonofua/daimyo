@@ -46,6 +46,10 @@ use crate::view::TaskView;
 /// Poll interval for cancellation while a command task is running.
 const CANCEL_POLL: Duration = Duration::from_millis(200);
 
+/// How long a command adopted after its deadline has to hand over a result it
+/// already finished, before it is timed out and its pod is deleted.
+const ADOPTED_RESULT_GRACE: Duration = Duration::from_secs(20);
+
 /// Request to admit a durable model-free command task (§8.6).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreateCommandTask {
@@ -495,6 +499,7 @@ pub(crate) async fn supervise_command_task(
 
     // 1. Ensure the command pod is started (or re-attach to the persisted handle
     //    when adopting a task after a controller restart!).
+    let adopted = row.backend_handle.is_some();
     let handle = if let Some(raw_handle) = row.backend_handle.clone() {
         Handle(raw_handle)
     } else {
@@ -930,9 +935,14 @@ pub(crate) async fn supervise_command_task(
     let wait_fut = deps.backend.wait_command(&handle, &spec);
     tokio::pin!(wait_fut);
 
-    let remaining = (row.deadline - Utc::now())
-        .to_std()
-        .unwrap_or(Duration::ZERO);
+    // A command may have exited in time while no engine ran. Read its result
+    // before the deadline deletes the pod that holds it.
+    let overdue = if adopted {
+        ADOPTED_RESULT_GRACE
+    } else {
+        Duration::ZERO
+    };
+    let remaining = (row.deadline - Utc::now()).to_std().unwrap_or(overdue);
     let deadline_sleep = tokio::time::sleep(remaining);
     tokio::pin!(deadline_sleep);
 
