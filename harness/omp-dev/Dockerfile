@@ -16,13 +16,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get update \
     && apt-get install -y --no-install-recommends python3 build-essential pkg-config libssl-dev
 
+# Tasks cannot install a toolchain: the root filesystem is read-only. rustup
+# matches a repository's `channel` by its exact text, so every channel pinned in
+# a rust-toolchain.toml that agents build must be listed here first.
 ENV RUSTUP_HOME=/opt/rustup \
     CARGO_HOME=/opt/cargo \
     PATH=/opt/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs \
     && sh /tmp/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain stable \
     && rustup component add rustfmt clippy --toolchain stable \
-    && rustup toolchain install 1.97 --profile minimal --component rustfmt --component clippy \
+    && rustup toolchain install 1.97 1.99.0 1.100.1 --profile minimal --component rustfmt --component clippy \
     && chmod -R a+rX /opt/rustup /opt/cargo \
     && rm /tmp/rustup-init.sh
 
@@ -30,6 +33,7 @@ RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup
 ENV CARGO_HOME=/workspace/.cargo
 USER 65534:65534
 RUN node --version && NODE_DISABLE_COMPILE_CACHE=1 npm --version && python3 --version \
-    && cargo --version && cargo +1.97 --version \
-    && rustfmt --version && cargo clippy --version \
-    && cargo +1.97 fmt --version && cargo +1.97 clippy --version
+    && cargo --version && rustfmt --version && cargo clippy --version \
+    && for v in 1.97 1.99.0 1.100.1; do \
+         cargo +$v --version && cargo +$v fmt --version && cargo +$v clippy --version || exit 1; \
+       done
