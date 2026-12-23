@@ -269,6 +269,25 @@ starts nothing until it is rolled back too. The version of Cicada before this
 one ignores places and goes on with the same swarms. Daimyo itself goes forward
 only: migration 0150 stays, and an image from before it does not start on it.
 
+## Pausing
+
+`capacity: 0` pauses a group: nothing new starts, by the extra places neither,
+urgent or overdue. What runs goes on and ends, and the line keeps its order.
+Work under way still registers and goes on (`continuing`), so an owner's answer
+reaches it.
+
+- The view shows the group with `configured: true, capacity: 0`, and an ask
+  waits. A missing group is absent, or `configured: false` while places are
+  left in it, and an ask gets 404.
+- **`cicada-agents` at 0 is a full stop, not a gentle pause.** It holds the
+  next turn of running work too: intents stop between two turns, and an agent
+  that called another waits for it until the pause is over. To let running
+  intents finish, pause `cicada-triage`, `cicada-investigations` and
+  `cicada-intents` instead.
+- After a pause longer than `overdueAfter`, all that waited so long goes by its
+  waiting time first, not by its priority.
+- A waiting run still has its own deadline: 30 days for Cicada's.
+
 ## Order of building
 
 1. Groups, places of apps, events, the view.

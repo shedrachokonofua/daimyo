@@ -597,7 +597,7 @@ fn a_call_without_a_number_could_end_a_newer_place() {
 }
 
 /// A group of one, with one extra place, three overdue waiters and urgent work
-/// that keeps coming.
+/// that keeps coming. Its owner may pause it once, with capacity 0.
 #[derive(Clone)]
 struct Urgent;
 
@@ -607,6 +607,14 @@ struct Line {
     urgent_waits: u8,
     urgent_runs: u8,
     urgent_left: u8,
+    paused: Pause,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Pause {
+    NotYet,
+    Now,
+    Over,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -622,6 +630,8 @@ enum Move {
     Fill,
     OldEnds(usize),
     UrgentEnds,
+    Pause,
+    GoOn,
 }
 
 impl Model for Urgent {
@@ -634,11 +644,17 @@ impl Model for Urgent {
             urgent_waits: 0,
             urgent_runs: 1,
             urgent_left: 5,
+            paused: Pause::NotYet,
         }]
     }
 
     fn actions(&self, s: &Line, out: &mut Vec<Move>) {
         out.push(Move::Fill);
+        match s.paused {
+            Pause::NotYet => out.push(Move::Pause),
+            Pause::Now => out.push(Move::GoOn),
+            Pause::Over => {}
+        }
         if s.urgent_left > 0 {
             out.push(Move::Urgent);
         }
@@ -659,6 +675,8 @@ impl Model for Urgent {
                 n.urgent_left -= 1;
                 n.urgent_waits += 1;
             }
+            Move::Pause => n.paused = Pause::Now,
+            Move::GoOn => n.paused = Pause::Over,
             Move::UrgentEnds => n.urgent_runs -= 1,
             Move::OldEnds(i) => n.old[i] = Old::Over,
             Move::Fill => {
@@ -681,7 +699,7 @@ impl Model for Urgent {
                     age: 0,
                 }));
                 let rules = Rules {
-                    capacity: 1,
+                    capacity: usize::from(s.paused != Pause::Now),
                     extra: 1,
                     extra_for: &[1, 2],
                     overdue: 10,
@@ -725,10 +743,18 @@ impl Model for Urgent {
                         .all(|w| w[0] != Old::Waits || w[1] == Old::Waits)
                 },
             ),
+            Property::always("a paused group starts nobody", |_: &Urgent, s: &Line| {
+                s.paused != Pause::Now || Urgent.next_state(s, Move::Fill).is_none()
+            }),
+            Property::sometimes(
+                "what ran ends while the group is paused",
+                |_: &Urgent, s: &Line| s.paused == Pause::Now && used(s) == 0,
+            ),
             Property::always("the group never freezes", |m: &Urgent, s: &Line| {
                 let mut a = vec![];
                 m.actions(s, &mut a);
-                a.into_iter().any(|a| m.next_state(s, a).is_some())
+                a.into_iter()
+                    .any(|a| a != Move::Pause && m.next_state(s, a).is_some())
                     || (s.urgent_waits == 0 && s.old.iter().all(|o| *o == Old::Over))
             }),
             Property::sometimes(

@@ -443,7 +443,7 @@ pub struct OrgSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LeaseGroup {
-    /// Places anyone may take. `0` lets nothing new start.
+    /// Places anyone may take. At `0` the group is paused and nothing new starts, by `overflow` neither.
     pub capacity: u32,
     /// The projects that may use it.
     pub projects: Vec<String>,

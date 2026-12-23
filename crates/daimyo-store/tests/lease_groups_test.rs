@@ -419,3 +419,58 @@ async fn a_round_with_200_waiting_is_cheap() {
     println!("a round: median {:?}, slowest {:?}", spent[50], spent[99]);
     assert!(spent[50] < std::time::Duration::from_millis(250));
 }
+
+/// A group of size 0 is paused, its extra place too: what runs goes on and
+/// ends, no one starts, urgent or overdue, and the line stands as it was once
+/// the size is back. Work under way still goes on.
+#[tokio::test]
+async fn a_group_of_size_zero_is_paused() {
+    let mut db = fresh().await;
+    let size = "UPDATE orgs SET spec = jsonb_set(spec, '{leaseGroups,intents,capacity}', $1::jsonb)
+                WHERE org_id = 'personal'";
+    db.ask("runs", INTENTS).await;
+    db.fill().await;
+    db.sql(size, "0").await;
+    db.ask("waits", INTENTS).await;
+    let urgent = Ask {
+        priority: Some(1),
+        ..ask("urgent", INTENTS)
+    };
+    db.put(urgent).await.unwrap();
+    db.ask("overdue", INTENTS).await;
+    db.sql(
+        "UPDATE leases SET created_at = now() - interval '2 days' WHERE holder_key = $1",
+        "overdue",
+    )
+    .await;
+    db.fill().await;
+    assert_eq!(db.state("runs").await, "held");
+    let number = db.number("runs").await;
+    let rested = groups::rest(&mut db.conn, ORG, PROJECT, "runs", number).await;
+    rested.unwrap().unwrap();
+    db.fill().await;
+
+    let view = groups::view(&mut db.conn, ORG, Some(INTENTS))
+        .await
+        .unwrap();
+    assert!(view[0].configured, "paused is not missing");
+    assert_eq!((view[0].spec.capacity, view[0].in_use), (0, 0));
+    let line: Vec<_> = view[0].places.iter().map(|p| p.key.as_deref()).collect();
+    let order = ["overdue", "urgent", "waits", "runs"].map(Some);
+    assert_eq!(line, order, "{:?}", view[0]);
+
+    let goes_on = Ask {
+        continuing: true,
+        ..ask("runs", INTENTS)
+    };
+    db.put(goes_on).await.unwrap();
+    assert_eq!(db.state("runs").await, "held", "it was under way");
+    let number = db.number("runs").await;
+    let ended = groups::remove(&mut db.conn, ORG, PROJECT, "runs", number).await;
+    ended.unwrap().unwrap();
+    db.sql(size, "1").await;
+    db.fill().await;
+    assert_eq!(db.state("overdue").await, "held");
+    assert_eq!(db.state("urgent").await, "held", "in the extra place");
+    assert_eq!(db.state("waits").await, "waiting");
+}

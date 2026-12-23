@@ -202,7 +202,7 @@ pub const DEFAULT_PRIORITY: i16 = 3;
 /// or waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Rules<'a> {
-    /// Places anyone may take.
+    /// Places anyone may take; at 0 the group is paused, extra places and all.
     pub capacity: usize,
     /// Places on top of `capacity`, for the priorities in `extra_for` and for
     /// who is overdue.
@@ -240,10 +240,11 @@ pub struct Waiter<'a> {
 ///    in `waiting`.
 ///
 /// Postconditions:
+/// - a group of capacity 0 gives no place to anyone, overdue or not;
 /// - the places in use never exceed `capacity + extra` by a grant, nor
 ///   `capacity` by one for work that may not take an extra place
 ///   (`INV-LEASE-8`);
-/// - no waiter that may start is left waiting, whoever is before it
+/// - no other waiter that may start is left waiting, whoever is before it
 ///   (`INV-LEASE-6`);
 /// - an overdue waiter is passed over only for one that waited longer
 ///   (`INV-LEASE-9`).
@@ -253,6 +254,9 @@ pub fn places<'a>(
     last: &BTreeMap<&'a str, i64>,
     waiting: &[Waiter<'a>],
 ) -> Vec<usize> {
+    if rules.capacity == 0 {
+        return Vec::new();
+    }
     let mut last = last.clone();
     let mut newest = last.values().copied().max().unwrap_or(0);
     let mut holders: BTreeMap<&str, usize> = BTreeMap::new();

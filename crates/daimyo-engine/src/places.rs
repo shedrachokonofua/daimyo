@@ -2,6 +2,8 @@
 //! the loop that gives free places out (INV-LEASE-8..13,
 //! docs/specs/2026-12-23-lease-groups-design.md).
 
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

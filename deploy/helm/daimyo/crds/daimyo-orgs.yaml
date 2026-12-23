@@ -161,7 +161,7 @@ spec:
                     place is given out until fewer are in use.
                   properties:
                     capacity:
-                      description: Places anyone may take. `0` lets nothing new start.
+                      description: Places anyone may take. At `0` the group is paused and nothing new starts, by `overflow` neither.
                       format: uint32
                       minimum: 0.0
                       type: integer

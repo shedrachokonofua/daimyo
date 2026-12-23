@@ -190,7 +190,7 @@ prop_compose! {
 }
 
 fn may_take_extra(rules: &Rules<'_>, w: &Waiter<'_>) -> bool {
-    w.waited >= rules.overdue || rules.extra_for.contains(&w.priority)
+    rules.capacity > 0 && (w.waited >= rules.overdue || rules.extra_for.contains(&w.priority))
 }
 
 proptest! {
