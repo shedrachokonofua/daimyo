@@ -241,7 +241,8 @@ async fn connect_context(conn: &NatsConn) -> Result<(async_nats::Client, Context
 /// these streams.
 ///
 /// `TASKS` retains `daimyo.<org>.tasks.>`, `daimyo.<org>.sessions.>`,
-/// `daimyo.<org>.sandboxes.>` and `daimyo.<org>.swarms.>` (execution events).
+/// `daimyo.<org>.sandboxes.>`, `daimyo.<org>.swarms.>`, `daimyo.<org>.costs.>`,
+/// `daimyo.<org>.machines.>` and `daimyo.<org>.stores.>` (execution events).
 /// `SESSIONLOG` retains `daimyo.<org>.sessionlog.>`, one subject per session
 /// carrying its whole log in log order. It is a stream of its own because its
 /// messages reuse the CloudEvent ids of the task and session events they
@@ -280,6 +281,8 @@ fn stream_configs(org: &OrgName, policy: &StreamPolicy) -> [Config; 5] {
                 format!("daimyo.{org}.sandboxes.>"),
                 format!("daimyo.{org}.swarms.>"),
                 format!("daimyo.{org}.costs.>"),
+                format!("daimyo.{org}.machines.>"),
+                format!("daimyo.{org}.stores.>"),
             ],
             num_replicas: replicas,
             max_age: policy.tasks_max_age,
@@ -479,6 +482,27 @@ mod tests {
             .map(|config| config.name.as_str())
             .collect();
         assert_eq!(owners, ["SESSIONLOG-alpha"]);
+    }
+
+    #[test]
+    fn machine_and_store_events_land_in_the_tasks_stream() {
+        // Machine events (`machines.<host>`), supervision alerts
+        // (`machines.<project>.<id>.alert`) and data store changes
+        // (`stores.<store>`) go through the outbox, which retries a subject
+        // no stream retains forever.
+        let org = OrgName::new("alpha").expect("org");
+        for subject in [
+            "daimyo.alpha.machines.01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+            "daimyo.alpha.machines.proj.01J9Z8GYB2M3N4P5Q6R7S8T9V0.alert",
+            "daimyo.alpha.stores.quotes",
+        ] {
+            let owners: Vec<_> = stream_configs(&org, &StreamPolicy::default())
+                .into_iter()
+                .filter(|config| config.subjects.iter().any(|s| subjects_overlap(s, subject)))
+                .map(|config| config.name)
+                .collect();
+            assert_eq!(owners, ["TASKS-alpha"], "{subject}");
+        }
     }
 
     #[test]
