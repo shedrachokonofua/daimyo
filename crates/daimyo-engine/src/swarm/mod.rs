@@ -2390,6 +2390,52 @@ impl Swarms {
         Ok(items)
     }
 
+    /// Lists one page of at most `limit` work items matching `filter`, newest
+    /// first, that follow the item `after`. The second value is the id to pass
+    /// as `after` for the next page, `None` on the last one.
+    ///
+    /// Items keep their place while they change, so a walk sees each item
+    /// that matches throughout exactly once. Items created during the walk
+    /// belong before its first page and are not seen.
+    pub async fn list_item_summaries(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        filter: &swarms::ItemFilter,
+        after: Option<&SwarmItemId>,
+        limit: u32,
+    ) -> Result<(Vec<swarms::ItemSummaryRow>, Option<String>), Problem> {
+        let mut tx = self
+            .deps
+            .store
+            .engine_snapshot()
+            .await
+            .map_err(unavailable)?;
+        let row = load_swarm(&mut tx, id).await?;
+        let caller = admission::caller_context(&mut tx, principal).await;
+        authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
+        if let Some(after) = after
+            && swarms::get_item(&mut tx, id, after)
+                .await
+                .map_err(unavailable)?
+                .is_none()
+        {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("the cursor is not one a previous page of this swarm returned"));
+        }
+        let limit = limit.max(1);
+        // One row past the page says whether another follows.
+        let mut items =
+            swarms::list_item_summaries(&mut tx, id, filter, after, i64::from(limit) + 1)
+                .await
+                .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        let more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        let next = items.last().filter(|_| more).map(|item| item.id.clone());
+        Ok((items, next))
+    }
+
     /// Optimistically patches one work item (CAS on `version`, cycle check on
     /// `blockedBy`, assign/unblock wakes with unified hop accounting, and
     /// quiescence check on completion).

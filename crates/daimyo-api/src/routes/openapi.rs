@@ -30,8 +30,8 @@ use crate::routes::sessions::{
 };
 use crate::routes::swarms::{
     CreateSwarmItemRequest, CreateSwarmMemberRequest, CreateSwarmRequest, PatchSwarmItemRequest,
-    PostSwarmMessageRequest, SwarmDeliveryDoc, SwarmDoc, SwarmEventDoc, SwarmItemDoc,
-    SwarmMemberDoc, SwarmMessageDoc,
+    PostSwarmMessageRequest, SwarmDeliveryDoc, SwarmDoc, SwarmEventDoc, SwarmItemDetailDoc,
+    SwarmItemDoc, SwarmItemSummaryDoc, SwarmItemsDoc, SwarmMemberDoc, SwarmMessageDoc,
 };
 use crate::state::ApiState;
 
@@ -373,6 +373,7 @@ use crate::state::ApiState;
         SwarmDeliveryDoc,
         SwarmMessageDoc,
         SwarmItemDoc,
+        SwarmItemDetailDoc, SwarmItemSummaryDoc, SwarmItemsDoc,
         CreateSwarmRequest,
         crate::routes::swarms::SwarmMachineDoc,
         crate::routes::swarms::SwarmFlatViewDoc,

@@ -499,6 +499,7 @@ mod tests {
             crate::swarm::MCP_SWARM_ITEM_CREATE,
             crate::swarm::MCP_SWARM_ITEM_UPDATE,
             crate::swarm::MCP_SWARM_ITEM_LIST,
+            crate::swarm::MCP_SWARM_ITEM_GET,
             crate::alarms::MCP_SESSION_ALARM_SET,
             crate::alarms::MCP_SESSION_ALARM_LIST,
             crate::alarms::MCP_SESSION_ALARM_CANCEL,

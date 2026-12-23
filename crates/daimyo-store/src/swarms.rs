@@ -993,6 +993,85 @@ pub async fn list_items(
     rows.into_iter().map(|row| board_row(&row)).collect()
 }
 
+/// Which of a swarm's work items [`list_item_summaries`] returns; the default
+/// matches all.
+#[derive(Clone, Debug, Default)]
+pub struct ItemFilter {
+    /// Items in this status.
+    pub status: Option<SwarmItemStatus>,
+    /// Items assigned to this member alias.
+    pub assignee: Option<String>,
+    /// Items of this group.
+    pub group: Option<String>,
+    /// Items whose key starts with this text.
+    pub key_prefix: Option<String>,
+}
+
+/// What a list shows of one work item; [`get_item`] reads the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemSummaryRow {
+    /// Item id.
+    pub id: String,
+    /// Key, unique in the swarm.
+    pub key: Option<String>,
+    /// Group behind one barrier.
+    pub group: Option<String>,
+    /// Title.
+    pub title: String,
+    /// Status.
+    pub status: SwarmItemStatus,
+    /// Assigned member alias.
+    pub assignee: Option<String>,
+    /// Creation time.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Lists at most `limit` work items matching `filter`, newest first, that
+/// follow the item `after`. `after` must be an item of `swarm`, whether or not
+/// it matches; an unknown one yields no rows.
+pub async fn list_item_summaries(
+    conn: &mut PgConnection,
+    swarm: &SwarmId,
+    filter: &ItemFilter,
+    after: Option<&SwarmItemId>,
+    limit: i64,
+) -> Result<Vec<ItemSummaryRow>> {
+    let rows = sqlx::query(
+        "SELECT id, item_key, item_group, title, status, assignee, created_at
+         FROM board_items
+         WHERE swarm_id = $1
+           AND ($2::text IS NULL OR status = $2)
+           AND ($3::text IS NULL OR assignee = $3)
+           AND ($4::text IS NULL OR item_group = $4)
+           AND ($5::text IS NULL OR starts_with(item_key, $5))
+           AND ($6::text IS NULL OR (created_at, id) <
+                (SELECT created_at, id FROM board_items WHERE swarm_id = $1 AND id = $6))
+         ORDER BY created_at DESC, id DESC LIMIT $7",
+    )
+    .bind(swarm.as_str())
+    .bind(filter.status.map(|s| s.as_str()))
+    .bind(filter.assignee.as_deref())
+    .bind(filter.group.as_deref())
+    .bind(filter.key_prefix.as_deref())
+    .bind(after.map(SwarmItemId::as_str))
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(ItemSummaryRow {
+                id: row.try_get("id")?,
+                key: row.try_get("item_key")?,
+                group: row.try_get("item_group")?,
+                title: row.try_get("title")?,
+                status: parse_enum("swarm item status", row.try_get("status")?)?,
+                assignee: row.try_get("assignee")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
 /// Optimistically updates one work item when its current `version == expected_version`.
 /// Returns `Ok(None)` when the version did not match (stale CAS).
 pub async fn patch_item_cas(

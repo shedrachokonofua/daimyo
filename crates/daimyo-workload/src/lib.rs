@@ -15,4 +15,5 @@ pub mod api;
 pub mod ask;
 pub mod memory;
 pub mod sandbox;
+pub mod stores;
 pub mod swarm;

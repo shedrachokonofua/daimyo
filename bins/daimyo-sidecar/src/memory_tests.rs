@@ -1583,6 +1583,57 @@ async fn tools_list_advertises_memory_search_then_ask_user() {
     handle.join().unwrap();
 }
 
+#[tokio::test]
+async fn attached_data_stores_offer_their_tools_and_only_them() {
+    let mut grants = GrantsFile::new(
+        daimyo_types::workload::Workload::Task(TASK.parse().unwrap()),
+        vec![IssuedGrant::Mcp {
+            name: "web".into(),
+            upstream: "http://127.0.0.1:9/mcp".parse().unwrap(),
+            credential: None,
+            tools: None,
+            files: None,
+        }],
+    );
+    grants.data_stores = vec![daimyo_types::grants::DataStoreGrant {
+        name: "facts".into(),
+        kind: "state".into(),
+        write: false,
+    }];
+    let (shutdown, handle, _server) = start_sidecar(grants).await;
+    let (_, _, body) = post_mcp(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).await;
+    let names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "data_stores_list",
+            "state_read",
+            "state_query",
+            "state_history",
+            "ask_user"
+        ]
+    );
+    // A write to the read-only store is a tool error the model can read.
+    let (_, _, body) = post_mcp(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "state_write",
+            "arguments": { "store": "facts", "collection": "c", "id": "1", "data": {} },
+        },
+    }))
+    .await;
+    assert_eq!(body["result"]["isError"], true, "{body}");
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
 /// POSTs one JSON-RPC message to the built-in endpoint on port 15006.
 async fn post_mcp(message: &Value) -> (StatusCode, http::HeaderMap, Value) {
     let request = Request::builder()

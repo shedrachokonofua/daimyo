@@ -110,7 +110,7 @@ These are live bugs independent of swarms and ship first:
   - Member tool `ask` approvals copy `swarm.approvers` (if non-empty) into `approvals.assignees` so human approvers resolve directly under `baseline-approval-assignee`.
 - **Workload JWT & Grants:**
   - `TaskTokenClaims` carries optional `swarm_id` and `swarm_alias`, cryptographically signed by the org's ES256 issuer for downstream MCP verification.
-  - `GrantsFile` carries optional `swarm: { id, alias }` so `daimyo-sidecar` and `daimyo-molecule` expose `swarm_post`, `swarm_read`, `swarm_members`, `swarm_item_create`, `swarm_item_update`, `swarm_item_list` on the built-in `daimyo` MCP server **only** for swarm member sessions.
+  - `GrantsFile` carries optional `swarm: { id, alias }` so `daimyo-sidecar` and `daimyo-molecule` expose `swarm_post`, `swarm_read`, `swarm_members`, `swarm_item_create`, `swarm_item_update`, `swarm_item_list` (filtered summaries, newest first, paged), `swarm_item_get` (one item in full) on the built-in `daimyo` MCP server **only** for swarm member sessions.
 - **Control-plane `/mcp`:** `swarm_create`, `swarm_get`, `swarm_post`, `swarm_read`, `swarm_items`, `swarm_close`.
 
 ### 5.5 Spend Ceiling

@@ -61,6 +61,7 @@ tracing-opentelemetry.workspace = true
 kube.workspace = true
 
 [dev-dependencies]
+daimyo-workload.workspace = true
 daimyo-broker.workspace = true
 daimyo-sandbox.workspace = true
 futures.workspace = true

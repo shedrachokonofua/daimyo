@@ -351,6 +351,25 @@ pub async fn grants(
     rows.into_iter().map(attachment_row).collect()
 }
 
+/// The stores a task or session holds ([`grants`]) as `(name, kind, access)`.
+pub async fn granted_stores(
+    conn: &mut PgConnection,
+    org: &str,
+    workload_kind: &str,
+    workload_id: &str,
+) -> Result<Vec<(String, String, String)>> {
+    let mut held = Vec::new();
+    for attachment in grants(conn, org, workload_kind, workload_id).await? {
+        // A store closed since `grants` read it is no longer held.
+        if let Some(row) = get(conn, org, &attachment.store).await?
+            && row.state == "active"
+        {
+            held.push((row.name, row.kind, attachment.access));
+        }
+    }
+    Ok(held)
+}
+
 fn attachment_row(row: sqlx::postgres::PgRow) -> Result<Attachment> {
     Ok(Attachment {
         workload_kind: row.try_get("workload_kind")?,

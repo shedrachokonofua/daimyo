@@ -398,6 +398,7 @@ mod tests {
             session_alarms: false,
             org: None,
             sandboxes: Vec::new(),
+            data_stores: Vec::new(),
             revoked: false,
         }
     }

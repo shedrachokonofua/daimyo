@@ -74,6 +74,11 @@ pub struct GrantsFile {
     /// SandboxClass names the workload may create sandboxes from (WS-9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sandboxes: Vec<String>,
+    /// Data stores attached to the workload, its swarm or its workflow when
+    /// the grants were minted. The control plane authorizes each call against
+    /// the attachments held at that moment. Absent on older grants files.
+    #[serde(default, rename = "dataStores", skip_serializing_if = "Vec::is_empty")]
+    pub data_stores: Vec<DataStoreGrant>,
     /// True when the engine explicitly fenced this workload's grants (revocation).
     ///
     /// Absent/`false` on ordinary startup and credential renewals so the sidecar
@@ -99,6 +104,7 @@ impl GrantsFile {
             session_alarms: false,
             org: None,
             sandboxes: Vec::new(),
+            data_stores: Vec::new(),
             revoked: false,
         }
     }
@@ -183,6 +189,19 @@ impl GrantsFile {
         self.tool_policies = Some(policies);
         self
     }
+}
+
+/// One data store a workload may use through the built-in store tools.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataStoreGrant {
+    /// The store's name.
+    pub name: String,
+    /// `state` or `doc`.
+    pub kind: String,
+    /// Whether the attachment allows writes.
+    #[serde(default)]
+    pub write: bool,
 }
 
 /// Per-parent-turn limits enforced by the built-in agents MCP server.

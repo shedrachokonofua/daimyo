@@ -1424,6 +1424,7 @@ dependencies = [
  "daimyo-supervise",
  "daimyo-types",
  "daimyo-workflow",
+ "daimyo-workload",
  "futures",
  "hex",
  "hmac",

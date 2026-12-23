@@ -428,9 +428,31 @@ impl Broker {
                     // wake themselves later.
                     file.session_alarms = context.session.is_some()
                         && context.trust != daimyo_types::crd::AgentTrust::External;
-                    // Permitted SandboxClass names for non-external workloads (WS-9).
+                    // Permitted SandboxClass names (WS-9) and attached data stores
+                    // (#24) for non-external workloads.
                     if context.trust != daimyo_types::crd::AgentTrust::External {
                         file.sandboxes = revision_sandboxes(meta.rev_row.as_ref(), context)?;
+                        let (kind, id) = match &context.workload {
+                            Workload::Task(task) => ("task", task.as_str()),
+                            Workload::Session(session) => ("session", session.as_str()),
+                        };
+                        let mut conn = store.engine_conn().await?;
+                        file.data_stores = daimyo_store::data_stores::granted_stores(
+                            &mut conn,
+                            context.org.as_str(),
+                            kind,
+                            id,
+                        )
+                        .await?
+                        .into_iter()
+                        .map(
+                            |(name, kind, access)| daimyo_types::grants::DataStoreGrant {
+                                name,
+                                kind,
+                                write: access == "write",
+                            },
+                        )
+                        .collect();
                     }
                     // The policy block is what makes the sidecar enforce tool
                     // permissions at all: without it, only the bare allowlists

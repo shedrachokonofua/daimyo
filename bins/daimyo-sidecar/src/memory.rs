@@ -402,6 +402,7 @@ async fn answer(grants: &GrantsFile, ask: &AskState, message: &Value) -> Option<
                     grants.swarm.is_some(),
                     grants.session_alarms && grants.workload.session().is_some(),
                     &grants.sandboxes,
+                    &grants.data_stores,
                     grants.ask_user != Some(false),
                 )
             }),
@@ -437,6 +438,7 @@ fn tools(
     in_swarm: bool,
     session_alarms: bool,
     sandboxes: &[String],
+    data_stores: &[daimyo_types::grants::DataStoreGrant],
     ask_user: bool,
 ) -> Vec<Value> {
     let mut tools = Vec::new();
@@ -456,6 +458,7 @@ fn tools(
     if !sandboxes.is_empty() {
         tools.extend(daimyo_workload::sandbox::tools(sandboxes));
     }
+    tools.extend(daimyo_workload::stores::tools(data_stores));
     if ask_user {
         tools.push(crate::ask::tool());
     }
@@ -546,6 +549,33 @@ async fn tool_call(grants: &GrantsFile, ask: &AskState, id: Value, params: &Valu
             daimyo_workload::sandbox::sandbox_http_client(),
             &ApiEndpoint::Loopback,
             grants,
+            name,
+            params.get("arguments"),
+        )
+        .await
+        {
+            Ok(text) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": text }], "isError": false }),
+            ),
+            Err(error) => ok_reply(
+                id,
+                json!({ "content": [{ "type": "text", "text": error }], "isError": true }),
+            ),
+        };
+    }
+    if daimyo_workload::stores::is_store_tool(name) {
+        if grants.data_stores.is_empty() {
+            return error_reply(
+                id,
+                METHOD_NOT_FOUND,
+                format!("'{name}' is not available: no data store is attached to this workload"),
+            );
+        }
+        return match daimyo_workload::stores::call(
+            http_client(),
+            &ApiEndpoint::Loopback,
+            &grants.data_stores,
             name,
             params.get("arguments"),
         )

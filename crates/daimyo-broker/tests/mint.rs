@@ -1162,3 +1162,79 @@ async fn mint_populates_sandboxes_from_revision_for_private_and_omits_for_extern
         "external workloads must never receive sandbox grants"
     );
 }
+
+#[tokio::test]
+async fn mint_names_attached_data_stores_for_private_workloads_only() {
+    use daimyo_types::grants::DataStoreGrant;
+    let fix = fixture().await;
+    let (_db, store, mut conn) = fresh_db().await;
+    let ctx = context();
+    let task = ctx.workload.task().expect("a task").to_string();
+    for (name, kind, access) in [
+        ("facts", "state", Some("read")),
+        ("plan", "doc", Some("write")),
+        ("other", "state", None),
+    ] {
+        daimyo_store::data_stores::insert(
+            &mut conn,
+            &daimyo_store::data_stores::NewStore {
+                org_id: ctx.org.as_str(),
+                name,
+                kind,
+                project: ctx.project.as_str(),
+                scope_kind: "project",
+                scope_id: ctx.project.as_str(),
+                owner: "user:shdrch",
+                spec: &json!({}),
+            },
+        )
+        .await
+        .expect("insert store");
+        if let Some(access) = access {
+            daimyo_store::data_stores::attach(
+                &mut conn,
+                ctx.org.as_str(),
+                "task",
+                &task,
+                name,
+                access,
+                None,
+                false,
+                "user:shdrch",
+            )
+            .await
+            .expect("attach store");
+        }
+    }
+    let grant = |name: &str, kind: &str, write| DataStoreGrant {
+        name: name.to_owned(),
+        kind: kind.to_owned(),
+        write,
+    };
+
+    let private = fix
+        .broker
+        .mint(&store, &ctx, None, &[model_grant()], &operation(), None)
+        .await
+        .expect("private mint");
+    assert_eq!(
+        private.data_stores,
+        [grant("facts", "state", false), grant("plan", "doc", true)]
+    );
+
+    let mut external = ctx.clone();
+    external.trust = daimyo_types::crd::AgentTrust::External;
+    let external = fix
+        .broker
+        .mint(
+            &store,
+            &external,
+            None,
+            &[model_grant()],
+            &operation(),
+            None,
+        )
+        .await
+        .expect("external mint");
+    assert!(external.data_stores.is_empty());
+}

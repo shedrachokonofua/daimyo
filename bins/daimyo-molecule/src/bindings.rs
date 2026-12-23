@@ -142,6 +142,7 @@ pub fn classify(name: &str) -> ToolKind {
         | crate::swarm::MCP_SWARM_ITEM_CREATE
         | crate::swarm::MCP_SWARM_ITEM_UPDATE
         | crate::swarm::MCP_SWARM_ITEM_LIST
+        | crate::swarm::MCP_SWARM_ITEM_GET
         | crate::alarms::MCP_SESSION_ALARM_SET
         | crate::alarms::MCP_SESSION_ALARM_LIST
         | crate::alarms::MCP_SESSION_ALARM_CANCEL
@@ -150,6 +151,13 @@ pub fn classify(name: &str) -> ToolKind {
         | crate::sandbox::MCP_SANDBOX_READ_FILE
         | crate::sandbox::MCP_SANDBOX_WRITE_FILE
         | crate::sandbox::MCP_SANDBOX_DELETE
+        | crate::stores::MCP_DATA_STORES_LIST
+        | crate::stores::MCP_STATE_READ
+        | crate::stores::MCP_STATE_QUERY
+        | crate::stores::MCP_STATE_HISTORY
+        | crate::stores::MCP_STATE_WRITE
+        | crate::stores::MCP_DOC_GET
+        | crate::stores::MCP_DOC_PATCH
         | ASK_USER_TOOL
         | UPLOAD_ARTIFACT_TOOL => ToolKind::Orchestration,
         _ => match mcp_name(name) {
@@ -184,6 +192,7 @@ fn is_meta_tool(name: &str) -> bool {
             | crate::swarm::MCP_SWARM_ITEM_CREATE
             | crate::swarm::MCP_SWARM_ITEM_UPDATE
             | crate::swarm::MCP_SWARM_ITEM_LIST
+            | crate::swarm::MCP_SWARM_ITEM_GET
             | crate::alarms::MCP_SESSION_ALARM_SET
             | crate::alarms::MCP_SESSION_ALARM_LIST
             | crate::alarms::MCP_SESSION_ALARM_CANCEL
@@ -192,6 +201,13 @@ fn is_meta_tool(name: &str) -> bool {
             | crate::sandbox::MCP_SANDBOX_READ_FILE
             | crate::sandbox::MCP_SANDBOX_WRITE_FILE
             | crate::sandbox::MCP_SANDBOX_DELETE
+            | crate::stores::MCP_DATA_STORES_LIST
+            | crate::stores::MCP_STATE_READ
+            | crate::stores::MCP_STATE_QUERY
+            | crate::stores::MCP_STATE_HISTORY
+            | crate::stores::MCP_STATE_WRITE
+            | crate::stores::MCP_DOC_GET
+            | crate::stores::MCP_DOC_PATCH
             | ASK_USER_TOOL
             | UPLOAD_ARTIFACT_TOOL
     )
@@ -1121,6 +1137,7 @@ impl McpTools {
             || current.file.swarm.is_some()
             || (current.file.session_alarms && current.file.workload.session().is_some())
             || !current.file.sandboxes.is_empty()
+            || !current.file.data_stores.is_empty()
             || !current.file.calls.is_empty()
     }
 
@@ -1138,6 +1155,7 @@ impl McpTools {
         if !current.file.sandboxes.is_empty() {
             specs.extend(crate::sandbox::tool_specs(&current.file.sandboxes));
         }
+        specs.extend(crate::stores::tool_specs(&current.file.data_stores));
         if current
             .file
             .memory
@@ -1486,6 +1504,9 @@ impl ToolProvider for McpTools {
             }
             other if crate::sandbox::is_sandbox_meta_tool(other) => {
                 crate::sandbox::exec_sandbox_tool(&self.grants, other, &args_json).await
+            }
+            other if crate::stores::is_store_meta_tool(other) => {
+                crate::stores::exec_store_tool(&self.grants, other, &args_json).await
             }
             ASK_USER_TOOL => {
                 let ask = self
@@ -3007,6 +3028,14 @@ mod tests {
             crate::sandbox::MCP_SANDBOX_READ_FILE,
             crate::sandbox::MCP_SANDBOX_WRITE_FILE,
             crate::sandbox::MCP_SANDBOX_DELETE,
+            crate::swarm::MCP_SWARM_ITEM_GET,
+            crate::stores::MCP_DATA_STORES_LIST,
+            crate::stores::MCP_STATE_READ,
+            crate::stores::MCP_STATE_QUERY,
+            crate::stores::MCP_STATE_HISTORY,
+            crate::stores::MCP_STATE_WRITE,
+            crate::stores::MCP_DOC_GET,
+            crate::stores::MCP_DOC_PATCH,
         ] {
             assert_eq!(
                 classify(orch),
@@ -3042,6 +3071,14 @@ mod tests {
             crate::sandbox::MCP_SANDBOX_READ_FILE,
             crate::sandbox::MCP_SANDBOX_WRITE_FILE,
             crate::sandbox::MCP_SANDBOX_DELETE,
+            crate::swarm::MCP_SWARM_ITEM_GET,
+            crate::stores::MCP_DATA_STORES_LIST,
+            crate::stores::MCP_STATE_READ,
+            crate::stores::MCP_STATE_QUERY,
+            crate::stores::MCP_STATE_HISTORY,
+            crate::stores::MCP_STATE_WRITE,
+            crate::stores::MCP_DOC_GET,
+            crate::stores::MCP_DOC_PATCH,
         ] {
             let verdict = policy
                 .check(&ToolCall {

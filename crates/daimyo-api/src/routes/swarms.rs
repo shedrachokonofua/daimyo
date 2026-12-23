@@ -334,6 +334,117 @@ pub struct ListSwarmItemsQuery {
     /// Optional member alias filter.
     #[serde(default)]
     pub assignee: Option<String>,
+    /// Only items of this group. This and the parameters below select the
+    /// paged answer.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Only items whose key starts with this text.
+    #[serde(default)]
+    pub key_prefix: Option<String>,
+    /// Page size, 1 to 200 (default 50).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// The previous page's `nextCursor`.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListSwarmItemsQuery {
+    /// Whether the request asks for one page of summaries.
+    pub(crate) fn paged(&self) -> bool {
+        self.group.is_some()
+            || self.key_prefix.is_some()
+            || self.limit.is_some()
+            || self.cursor.is_some()
+    }
+}
+
+/// One work item in a paged list; `GET /v1/swarms/{id}/items/{item_id}` reads
+/// the rest.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmItemSummaryDoc {
+    /// Item id.
+    pub id: String,
+    /// Key, unique in the swarm.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Group behind one barrier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Short summary title.
+    pub title: String,
+    /// Current status (`open`, `in_progress`, `cancel_requested`, `blocked`, `done`, `failed`, `canceled`).
+    #[schema(value_type = String)]
+    pub status: SwarmItemStatus,
+    /// Assigned member alias, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Creation timestamp.
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: DateTime<Utc>,
+}
+
+/// The answer of `GET /v1/swarms/{id}/items`: every matching item in full as a
+/// bare array, oldest first; or, when the request sets `group`, `keyPrefix`,
+/// `limit` or `cursor`, one page of summaries, newest first.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(untagged)]
+pub enum SwarmItemsDoc {
+    /// Every matching item.
+    All(Vec<SwarmItemDoc>),
+    /// One page of summaries.
+    Page(Page<SwarmItemSummaryDoc>),
+}
+
+/// Reads one page of a swarm's items; `cursor` is one a previous page gave.
+pub(crate) async fn items_page(
+    state: &ApiState,
+    principal: &daimyo_types::principal::Principal,
+    id: &SwarmId,
+    query: ListSwarmItemsQuery,
+) -> Result<Page<SwarmItemSummaryDoc>, daimyo_types::problem::Problem> {
+    let after = crate::dto::decode_cursor(query.cursor)?
+        .map(|position| {
+            position.parse::<SwarmItemId>().map_err(|_| {
+                daimyo_types::problem::Problem::new(
+                    daimyo_types::problem::ProblemKind::InvalidInput,
+                )
+                .with_detail("the cursor is not one a previous page returned")
+            })
+        })
+        .transpose()?;
+    let filter = daimyo_store::swarms::ItemFilter {
+        status: query.status,
+        assignee: query.assignee,
+        group: query.group,
+        key_prefix: query.key_prefix,
+    };
+    let (items, next) = state
+        .swarms()
+        .list_item_summaries(
+            principal,
+            id,
+            &filter,
+            after.as_ref(),
+            query.limit.unwrap_or(50).clamp(1, 200),
+        )
+        .await?;
+    Ok(Page {
+        items: items
+            .into_iter()
+            .map(|item| SwarmItemSummaryDoc {
+                id: item.id,
+                key: item.key,
+                group: item.group,
+                title: item.title,
+                status: item.status,
+                assignee: item.assignee,
+                created_at: item.created_at,
+            })
+            .collect(),
+        next_cursor: crate::dto::encode_cursor(next),
+    })
 }
 
 /// Query parameters of `GET /v1/swarms/{id}/events`.
@@ -599,6 +710,34 @@ pub struct SwarmItemDoc {
     /// Group behind one barrier.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+}
+
+/// One work item in full: what `GET /v1/swarms/{id}/items/{item_id}` answers.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SwarmItemDetailDoc {
+    /// The item as lists show it.
+    #[serde(flatten)]
+    pub item: SwarmItemDoc,
+    /// The input the item was created with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub input: Option<Value>,
+    /// The JSON Schema its result must match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub result_schema: Option<Value>,
+    /// Why it failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub failure: Option<Value>,
+    /// Why it was canceled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
+    /// How it settled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub completion: Option<Value>,
 }
 
 /// `POST /v1/orgs/{org}/projects/{project}/swarms`.
@@ -1026,17 +1165,20 @@ pub async fn create_item(
     }
 }
 
-/// `GET /v1/swarms/{id}/items`.
+/// `GET /v1/swarms/{id}/items`: every matching item in full, oldest first; or
+/// with `group`, `keyPrefix`, `limit` or `cursor`, one page `{items,
+/// nextCursor}` of summaries, newest first.
 #[utoipa::path(
     get,
     path = "/v1/swarms/{id}/items",
     tag = "swarms",
     params(("id" = String, Path, description = "Swarm id"), ListSwarmItemsQuery),
     responses(
-        (status = 200, description = "Work items in the swarm.", body = Vec<SwarmItemDoc>),
+        (status = 200, description = "Work items in the swarm.", body = SwarmItemsDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),
+        (status = 422, description = "Invalid cursor or query parameter.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
@@ -1049,12 +1191,18 @@ pub async fn list_items(
     let Ok(id) = id.parse::<SwarmId>() else {
         return crate::problem_response(not_found("swarm", id));
     };
+    if query.paged() {
+        return match items_page(&state, &principal, &id, query).await {
+            Ok(page) => Json(SwarmItemsDoc::Page(page)).into_response(),
+            Err(problem) => crate::problem_response(problem),
+        };
+    }
     match state
         .swarms()
         .list_items(&principal, &id, query.status, query.assignee.as_deref())
         .await
     {
-        Ok(items) => Json(items.iter().map(item_doc).collect::<Vec<_>>()).into_response(),
+        Ok(items) => Json(SwarmItemsDoc::All(items.iter().map(item_doc).collect())).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }
@@ -1108,7 +1256,7 @@ pub async fn accept_item(
         ("item_id" = String, Path, description = "Work item id"),
     ),
     responses(
-        (status = 200, description = "The work item.", body = SwarmItemDoc),
+        (status = 200, description = "The work item in full.", body = SwarmItemDetailDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such swarm or work item.", body = crate::dto::ProblemDoc),
@@ -1127,7 +1275,15 @@ pub async fn get_item(
         return crate::problem_response(not_found("swarm item", item_id));
     };
     match state.swarms().get_item(&principal, &id, &item_id).await {
-        Ok(item) => Json(item_doc(&item)).into_response(),
+        Ok(item) => Json(SwarmItemDetailDoc {
+            item: item_doc(&item),
+            input: item.input,
+            result_schema: item.result_schema,
+            failure: item.failure,
+            cancel_reason: item.cancel_reason,
+            completion: item.completion,
+        })
+        .into_response(),
         Err(problem) => crate::problem_response(problem),
     }
 }

@@ -4,8 +4,8 @@
 use daimyo_workload::api::ApiEndpoint;
 use daimyo_workload::memory::sync_client;
 use daimyo_workload::swarm::{
-    SWARM_ITEM_CREATE_TOOL, SWARM_ITEM_LIST_TOOL, SWARM_ITEM_UPDATE_TOOL, SWARM_MEMBERS_TOOL,
-    SWARM_POST_TOOL, SWARM_READ_TOOL,
+    SWARM_ITEM_CREATE_TOOL, SWARM_ITEM_GET_TOOL, SWARM_ITEM_LIST_TOOL, SWARM_ITEM_UPDATE_TOOL,
+    SWARM_MEMBERS_TOOL, SWARM_POST_TOOL, SWARM_READ_TOOL,
 };
 use molecule_host::hooks::{ToolOutput, ToolSpec};
 use serde_json::Value;
@@ -24,6 +24,8 @@ pub const MCP_SWARM_ITEM_CREATE: &str = "mcp__daimyo__swarm_item_create";
 pub const MCP_SWARM_ITEM_UPDATE: &str = "mcp__daimyo__swarm_item_update";
 /// Built-in MCP tool name for listing swarm work items.
 pub const MCP_SWARM_ITEM_LIST: &str = "mcp__daimyo__swarm_item_list";
+/// Built-in MCP tool name for reading one swarm work item.
+pub const MCP_SWARM_ITEM_GET: &str = "mcp__daimyo__swarm_item_get";
 
 /// Whether `name` is one of the built-in `mcp__daimyo__swarm_*` meta-tools.
 pub fn is_swarm_meta_tool(name: &str) -> bool {
@@ -39,11 +41,12 @@ pub fn bare_tool_name(name: &str) -> Option<&'static str> {
         MCP_SWARM_ITEM_CREATE => Some(SWARM_ITEM_CREATE_TOOL),
         MCP_SWARM_ITEM_UPDATE => Some(SWARM_ITEM_UPDATE_TOOL),
         MCP_SWARM_ITEM_LIST => Some(SWARM_ITEM_LIST_TOOL),
+        MCP_SWARM_ITEM_GET => Some(SWARM_ITEM_GET_TOOL),
         _ => None,
     }
 }
 
-/// Returns [`ToolSpec`] entries for all 6 built-in swarm tools.
+/// Returns [`ToolSpec`] entries for all 7 built-in swarm tools.
 pub fn tool_specs() -> Vec<ToolSpec> {
     daimyo_workload::swarm::tools()
         .into_iter()
@@ -56,6 +59,7 @@ pub fn tool_specs() -> Vec<ToolSpec> {
                 SWARM_ITEM_CREATE_TOOL => (MCP_SWARM_ITEM_CREATE, "Swarm Create Work Item"),
                 SWARM_ITEM_UPDATE_TOOL => (MCP_SWARM_ITEM_UPDATE, "Swarm Update Work Item"),
                 SWARM_ITEM_LIST_TOOL => (MCP_SWARM_ITEM_LIST, "Swarm List Work Items"),
+                SWARM_ITEM_GET_TOOL => (MCP_SWARM_ITEM_GET, "Swarm Read Work Item"),
                 _ => (MCP_SWARM_POST, "Swarm Tool"),
             };
             ToolSpec {

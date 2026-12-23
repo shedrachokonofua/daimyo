@@ -1,7 +1,7 @@
 //! Built-in runtime swarm coordination tools (SPEC-0005 §5.3).
 //!
 //! Both `daimyo-sidecar` (`/daimyo/mcp`) and `daimyo-molecule` (`mcp__daimyo__*`)
-//! advertise these 6 tools exclusively when [`daimyo_types::grants::GrantsFile::swarm`]
+//! advertise these 7 tools exclusively when [`daimyo_types::grants::GrantsFile::swarm`]
 //! is populated (non-external swarm member sessions). All state mutations go
 //! through the Daimyo control-plane REST API authenticated with the workload's
 //! signed task token carrying `swarm_id` and `swarm_alias`.
@@ -22,10 +22,15 @@ pub const SWARM_MEMBERS_TOOL: &str = "swarm_members";
 pub const SWARM_ITEM_CREATE_TOOL: &str = "swarm_item_create";
 /// Optimistically update a work item (CAS on `version`).
 pub const SWARM_ITEM_UPDATE_TOOL: &str = "swarm_item_update";
-/// List work items in this swarm, optionally filtered by `status` or `assignee`.
+/// List a page of this swarm's work items as summaries, newest first.
 pub const SWARM_ITEM_LIST_TOOL: &str = "swarm_item_list";
+/// Read one work item by id.
+pub const SWARM_ITEM_GET_TOOL: &str = "swarm_item_get";
 
-/// All 6 built-in swarm tool names (without `mcp__daimyo__` prefix).
+/// Work items `swarm_item_list` returns when the caller names no `limit`.
+const ITEM_PAGE: u64 = 50;
+
+/// All 7 built-in swarm tool names (without `mcp__daimyo__` prefix).
 pub const SWARM_TOOLS: &[&str] = &[
     SWARM_POST_TOOL,
     SWARM_READ_TOOL,
@@ -33,6 +38,7 @@ pub const SWARM_TOOLS: &[&str] = &[
     SWARM_ITEM_CREATE_TOOL,
     SWARM_ITEM_UPDATE_TOOL,
     SWARM_ITEM_LIST_TOOL,
+    SWARM_ITEM_GET_TOOL,
 ];
 
 /// Whether `name` is one of the built-in swarm tools (bare name without prefix).
@@ -40,7 +46,7 @@ pub fn is_swarm_tool(name: &str) -> bool {
     SWARM_TOOLS.contains(&name)
 }
 
-/// Returns MCP `tools/list` definitions for all 6 swarm tools.
+/// Returns MCP `tools/list` definitions for all 7 swarm tools.
 pub fn tools() -> Vec<Value> {
     vec![
         json!({
@@ -204,20 +210,54 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": SWARM_ITEM_LIST_TOOL,
-            "description": "List work items in this swarm, optionally filtered by `status` and/or `assignee`.",
+            "description": "List work items in this swarm, newest first, narrowed by `status`, `assignee`, `group` and/or `keyPrefix`. Returns one page `{items, nextCursor}` of summaries (id, key, group, title, status, assignee, createdAt); read one in full with `swarm_item_get`. While `nextCursor` is set more items match: pass it as `cursor` with the same filters to read on.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": ["string", "null"],
-                        "enum": ["open", "in_progress", "blocked", "done", "canceled", null],
+                        "enum": ["open", "in_progress", "cancel_requested", "blocked", "done", "failed", "canceled", null],
                         "description": "Optional status filter."
                     },
                     "assignee": {
                         "type": ["string", "null"],
                         "description": "Optional member alias filter."
+                    },
+                    "group": {
+                        "type": ["string", "null"],
+                        "description": "Optional group filter."
+                    },
+                    "keyPrefix": {
+                        "type": ["string", "null"],
+                        "description": "Only items whose key starts with this text."
+                    },
+                    "limit": {
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Items per page (default 50)."
+                    },
+                    "cursor": {
+                        "type": ["string", "null"],
+                        "description": "The previous page's `nextCursor`."
                     }
                 },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": SWARM_ITEM_GET_TOOL,
+            "description": "Read one work item of this swarm in full by id: description, status, `version`, input, result, metadata and dependencies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Work item ID."
+                    }
+                },
+                "required": ["itemId"],
                 "additionalProperties": false
             }
         }),
@@ -356,15 +396,7 @@ pub async fn call_json(
             api_json(req).await
         }
         SWARM_ITEM_UPDATE_TOOL => {
-            let item_id = args
-                .get("itemId")
-                .or_else(|| args.get("item_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| format!("'{SWARM_ITEM_UPDATE_TOOL}' requires a string 'itemId'"))?;
-            if item_id.contains('/') || item_id.contains("..") || item_id.contains('?') {
-                return Err(format!("invalid 'itemId' '{item_id}'"));
-            }
+            let item_id = item_id(&args, SWARM_ITEM_UPDATE_TOOL)?;
             let version = args.get("version").and_then(Value::as_i64).ok_or_else(|| {
                 format!("'{SWARM_ITEM_UPDATE_TOOL}' requires an integer 'version'")
             })?;
@@ -420,24 +452,48 @@ pub async fn call_json(
             let mut url = endpoint.url(&format!("v1/swarms/{swarm_id}/items"))?;
             {
                 let mut pairs = url.query_pairs_mut();
-                if let Some(status) = args.get("status").filter(|v| !v.is_null()) {
-                    let s = status.as_str().ok_or_else(|| {
-                        format!("'{SWARM_ITEM_LIST_TOOL}' wants a string 'status'")
-                    })?;
-                    pairs.append_pair("status", s);
+                for key in ["status", "assignee", "group", "keyPrefix", "cursor"] {
+                    if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                        let s = value.as_str().ok_or_else(|| {
+                            format!("'{SWARM_ITEM_LIST_TOOL}' wants a string '{key}'")
+                        })?;
+                        pairs.append_pair(key, s);
+                    }
                 }
-                if let Some(assignee) = args.get("assignee").filter(|v| !v.is_null()) {
-                    let s = assignee.as_str().ok_or_else(|| {
-                        format!("'{SWARM_ITEM_LIST_TOOL}' wants a string 'assignee'")
-                    })?;
-                    pairs.append_pair("assignee", s);
-                }
+                let limit = match args.get("limit").filter(|v| !v.is_null()) {
+                    None => ITEM_PAGE,
+                    Some(limit) => limit.as_u64().filter(|n| *n > 0).ok_or_else(|| {
+                        format!("'{SWARM_ITEM_LIST_TOOL}' wants a positive integer 'limit'")
+                    })?,
+                };
+                pairs.append_pair("limit", &limit.min(200).to_string());
             }
             let req = get_url(endpoint, client, url);
             api_json(req).await
         }
+        SWARM_ITEM_GET_TOOL => {
+            let item_id = item_id(&args, SWARM_ITEM_GET_TOOL)?;
+            api_json(endpoint.get(client, &format!("v1/swarms/{swarm_id}/items/{item_id}"))?).await
+        }
         other => Err(format!("unknown swarm tool '{other}'")),
     }
+}
+
+/// The `itemId` argument of `tool`, refused when it is not a plain id.
+fn item_id<'a>(args: &'a Map<String, Value>, tool: &str) -> Result<&'a str, String> {
+    let item_id = args
+        .get("itemId")
+        .or_else(|| args.get("item_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("'{tool}' requires a string 'itemId'"))?;
+    if !item_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!("invalid 'itemId' '{item_id}'"));
+    }
+    Ok(item_id)
 }
 
 fn get_url(
@@ -501,5 +557,52 @@ mod tests {
             .unwrap_err()
             .contains("invalid 'itemId'")
         );
+        for (tool, args, wants) in [
+            (SWARM_ITEM_GET_TOOL, json!({}), "requires a string 'itemId'"),
+            (
+                SWARM_ITEM_GET_TOOL,
+                json!({"itemId": "a%2Fb"}),
+                "invalid 'itemId'",
+            ),
+            (
+                SWARM_ITEM_LIST_TOOL,
+                json!({"limit": 0}),
+                "positive integer 'limit'",
+            ),
+            (
+                SWARM_ITEM_LIST_TOOL,
+                json!({"cursor": 3}),
+                "string 'cursor'",
+            ),
+        ] {
+            let err = call(&client, &endpoint, &grant, tool, Some(&args))
+                .await
+                .expect_err(tool);
+            assert!(err.contains(wants), "{tool}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_list_filter_offers_every_status() {
+        use daimyo_types::swarm::SwarmItemStatus as Status;
+        let defs = tools();
+        let list = defs
+            .iter()
+            .find(|def| def["name"] == SWARM_ITEM_LIST_TOOL)
+            .expect("swarm_item_list");
+        let offered = list["inputSchema"]["properties"]["status"]["enum"]
+            .as_array()
+            .expect("enum");
+        for status in [
+            Status::Open,
+            Status::InProgress,
+            Status::CancelRequested,
+            Status::Blocked,
+            Status::Done,
+            Status::Failed,
+            Status::Canceled,
+        ] {
+            assert!(offered.contains(&json!(status.as_str())), "{status:?}");
+        }
     }
 }

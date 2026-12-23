@@ -781,13 +781,17 @@ fn tool_shape(name: &str) -> (&'static str, Value) {
             }),
         ),
         "swarm_items" => (
-            "Lists work items in a swarm's shared task ledger, optionally filtered by status or assignee.",
+            "Lists work items in a swarm's shared task ledger, optionally filtered by status or assignee. With group, keyPrefix, limit or cursor it answers one page of summaries, newest first; pass its nextCursor as cursor for the next.",
             json!({
                 "type": "object",
                 "properties": {
                     "swarmId": { "type": "string" },
                     "status": { "type": "string", "enum": ["open", "in_progress", "cancel_requested", "blocked", "done", "failed", "canceled"] },
                     "assignee": { "type": "string" },
+                    "group": { "type": "string", "description": "only items of this group" },
+                    "keyPrefix": { "type": "string", "description": "only items whose key starts with this text" },
+                    "limit": { "type": "integer", "description": "page size, 1 to 200 (default 50)" },
+                    "cursor": { "type": "string", "description": "the previous page's nextCursor" },
                 },
                 "required": ["swarmId"],
             }),
@@ -2328,19 +2332,36 @@ struct SwarmItemsArgs {
     #[cfg_attr(test, schemars(with = "Option<String>"))]
     status: Option<daimyo_types::swarm::SwarmItemStatus>,
     assignee: Option<String>,
+    group: Option<String>,
+    key_prefix: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
 
-/// `swarm_items {swarmId, status?, assignee?}`.
+/// `swarm_items {swarmId, status?, assignee?, group?, keyPrefix?, limit?, cursor?}`.
 async fn swarm_items(ctx: &mut ToolCallContext<'_, DaimyoMcp>) -> Result<Value, Problem> {
     let args: SwarmItemsArgs = parse_args(ctx)?;
     let (state, principal) = ctx.service.parts();
+    let query = crate::routes::swarms::ListSwarmItemsQuery {
+        status: args.status,
+        assignee: args.assignee,
+        group: args.group,
+        key_prefix: args.key_prefix,
+        limit: args.limit,
+        cursor: args.cursor,
+    };
+    if query.paged() {
+        return to_value(
+            crate::routes::swarms::items_page(state, principal, &args.swarm_id, query).await?,
+        );
+    }
     let items = state
         .swarms()
         .list_items(
             principal,
             &args.swarm_id,
-            args.status,
-            args.assignee.as_deref(),
+            query.status,
+            query.assignee.as_deref(),
         )
         .await?;
     let docs: Vec<_> = items.iter().map(crate::routes::swarms::item_doc).collect();

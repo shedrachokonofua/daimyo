@@ -1265,3 +1265,249 @@ async fn swarm_sandboxes_are_declared_on_a_swarm_shared_class_for_named_roles() 
         .await;
     assert_eq!(me["enabled"], false);
 }
+
+/// The pod's built-in tools, as a swarm member's runtime calls them.
+#[tokio::test]
+async fn pod_tools_page_the_board_and_use_attached_data_stores() {
+    use daimyo_types::grants::DataStoreGrant;
+    use daimyo_types::swarm::SwarmGrant;
+    use daimyo_workload::{api::ApiEndpoint, stores, swarm};
+
+    let fx = Fixture::new().await;
+    let owner = fx.service_token("metatron");
+    let (status, created) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            &owner,
+            Some("pod-tools"),
+            Some(json!({
+                "ttl": "2h",
+                "members": [{ "agent": AGENT, "operation": OPERATION, "alias": "recon" }],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let swarm_id = created["id"].as_str().unwrap().to_owned();
+    let session = created["members"][0]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let items_path = format!("/v1/swarms/{swarm_id}/items");
+    for n in 0..5 {
+        let (status, item) = fx
+            .json_req(
+                "POST",
+                &items_path,
+                &owner,
+                None,
+                Some(json!({
+                    "title": format!("item {n}"),
+                    "description": "a long brief",
+                    "input": { "n": n },
+                    "key": format!("scan:{n}"),
+                    "group": if n < 3 { "early" } else { "late" },
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{item}");
+    }
+    // Items made in one transaction share a timestamp, so a page boundary can
+    // fall between equal ones.
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    sqlx::query(
+        "UPDATE board_items SET created_at = now() WHERE swarm_id = $1 AND item_key <> 'scan:0'",
+    )
+    .bind(&swarm_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE board_items SET status = 'failed' WHERE swarm_id = $1 AND item_key = 'scan:4'",
+    )
+    .bind(&swarm_id)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let client = reqwest::Client::new();
+    let endpoint = ApiEndpoint::direct(
+        fx.base.to_string().parse().unwrap(),
+        fx.member_token(&swarm_id, "recon", &session).await,
+    );
+    let grant = SwarmGrant {
+        id: swarm_id.parse().unwrap(),
+        alias: "recon".into(),
+        project: ProjectName::new(PROJECT).unwrap(),
+    };
+    let board = async |tool: &str, args: Value| {
+        swarm::call(&client, &endpoint, &grant, tool, Some(&args))
+            .await
+            .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+    };
+
+    // A walk sees every item once, newest first.
+    let mut seen = Vec::new();
+    let mut cursor = Value::Null;
+    loop {
+        let page = board("swarm_item_list", json!({"limit": 2, "cursor": cursor}))
+            .await
+            .unwrap();
+        assert!(page["items"].as_array().unwrap().len() <= 2);
+        seen.extend(page["items"].as_array().unwrap().clone());
+        cursor = page["nextCursor"].clone();
+        if cursor.is_null() {
+            break;
+        }
+    }
+    let mut ids: Vec<_> = seen.iter().map(|i| i["id"].as_str().unwrap()).collect();
+    assert_eq!(seen.last().unwrap()["key"], "scan:0", "the oldest is last");
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!((seen.len(), ids.len()), (5, 5));
+    // Rows are summaries.
+    let mut fields: Vec<_> = seen[0].as_object().unwrap().keys().cloned().collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        ["createdAt", "group", "id", "key", "status", "title"]
+    );
+
+    // Each filter narrows; a pattern character in a prefix is only text.
+    for (filter, wants) in [
+        (json!({"status": "failed"}), 1),
+        (json!({"group": "early"}), 3),
+        (json!({"group": "late", "status": "open"}), 1),
+        (json!({"keyPrefix": "scan:"}), 5),
+        (json!({"keyPrefix": "scan:3"}), 1),
+        (json!({"keyPrefix": "scan_"}), 0),
+        (json!({"assignee": "recon"}), 0),
+    ] {
+        let page = board("swarm_item_list", filter.clone()).await.unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), wants, "{filter}");
+    }
+    // Well formed, but naming no item of this swarm.
+    let foreign = base64::Engine::encode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        "k1:01J9Z8GYB2M3N4P5Q6R7S8T9V0",
+    );
+    for bad in [foreign.as_str(), "nonsense"] {
+        board("swarm_item_list", json!({"cursor": bad}))
+            .await
+            .expect_err("an unknown cursor is refused, not an empty page");
+    }
+
+    // One item in full.
+    let id = seen.last().unwrap()["id"].clone();
+    let full = board("swarm_item_get", json!({"itemId": id}))
+        .await
+        .unwrap();
+    assert_eq!(full["description"], "a long brief");
+    assert_eq!(full["input"], json!({"n": 0}));
+    assert_eq!(full["version"], 1);
+
+    // Callers that ask for no page still get the whole board, oldest first.
+    let (status, all) = fx.json_req("GET", &items_path, &owner, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(all.as_array().map(Vec::len), Some(5), "{all}");
+    assert_eq!(all[0]["key"], "scan:0");
+    assert_eq!(all[0]["description"], "a long brief");
+
+    // Data stores the swarm holds: one to write, one to read.
+    for (body, access) in [
+        (
+            json!({"org": ORG, "project": PROJECT, "name": "facts", "kind": "state",
+                   "spec": {"projections": {"byPrice": {"collection": "q",
+                       "fields": {"price": "price"}, "filter": ["price"], "sort": ["price"]}}}}),
+            "write",
+        ),
+        (
+            json!({"org": ORG, "project": PROJECT, "name": "plan", "kind": "doc"}),
+            "read",
+        ),
+    ] {
+        let name = body["name"].as_str().unwrap().to_owned();
+        let (status, made) = fx
+            .json_req("POST", "/v1/data-stores", &owner, None, Some(body))
+            .await;
+        assert!(status.is_success(), "{made}");
+        let mut tx = fx.store.engine_tx().await.unwrap();
+        daimyo_store::data_stores::attach(
+            &mut tx, ORG, "swarm", &swarm_id, &name, access, None, false, "test",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let mut conn = fx.store.engine_conn().await.unwrap();
+    let held: Vec<_> =
+        daimyo_store::data_stores::granted_stores(&mut conn, ORG, "session", &session)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(name, kind, access)| DataStoreGrant {
+                name,
+                kind,
+                write: access == "write",
+            })
+            .collect();
+    drop(conn);
+    assert_eq!(held.len(), 2, "a member holds its swarm's stores: {held:?}");
+    let store = async |held: &[DataStoreGrant], tool: &str, args: Value| {
+        stores::call(&client, &endpoint, held, tool, Some(&args))
+            .await
+            .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+    };
+
+    let listed = store(&held, "data_stores_list", json!({})).await.unwrap();
+    assert_eq!(listed["items"][0]["name"], "facts");
+    assert_eq!(
+        listed["items"][0]["projections"]["byPrice"]["filter"],
+        json!(["price"])
+    );
+    for (record, price) in [("a:b", 30), ("c", 10)] {
+        let receipt = store(
+            &held,
+            "state_write",
+            json!({"store": "facts", "collection": "q", "id": record,
+                   "data": {"price": price}, "expectedVersion": 0, "reason": null}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(receipt["version"], 1, "{receipt}");
+    }
+    let key = json!({"store": "facts", "collection": "q", "id": "a:b"});
+    let read = store(&held, "state_read", key.clone()).await.unwrap();
+    assert_eq!(read["data"], json!({"price": 30}));
+    let history = store(&held, "state_history", key).await.unwrap();
+    assert_eq!(history["items"].as_array().map(Vec::len), Some(1));
+    // An id with a slash stays one record id, not a path to another route.
+    let slashed = json!({"store": "facts", "collection": "q", "id": "a/history"});
+    let refused = store(&held, "state_read", slashed).await.unwrap_err();
+    assert!(refused.contains("the record is unavailable"), "{refused}");
+    let page = store(
+        &held,
+        "state_query",
+        json!({"store": "facts", "projection": "byPrice",
+               "filter": [{"field": "price", "op": "lt", "value": 20}], "sort": "price"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{page}");
+
+    // The attachment decides, not what the pod's grants file claims.
+    let claims_write = [DataStoreGrant {
+        name: "plan".into(),
+        kind: "doc".into(),
+        write: true,
+    }];
+    let patch = json!({"store": "plan", "doc": "d",
+        "ops": [{"op": "set", "path": "a", "value": 1}]});
+    store(&held, "doc_patch", patch.clone())
+        .await
+        .expect_err("the pod knows the store is read-only");
+    store(&claims_write, "doc_patch", patch)
+        .await
+        .expect_err("the control plane refuses the write");
+}
