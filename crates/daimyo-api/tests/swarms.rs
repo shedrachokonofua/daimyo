@@ -1242,6 +1242,19 @@ async fn swarm_sandboxes_are_declared_on_a_swarm_shared_class_for_named_roles() 
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, json!({"committed": 0}));
     }
+    // Only a sync that ends the turn parks the container.
+    for (query, parked) in [("", false), ("?park=false", false), ("?park=true", true)] {
+        let (status, body) = fx
+            .json_req("POST", &format!("{sync}{query}"), &builder, None, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut conn = fx.store.engine_conn().await.unwrap();
+        let held = slots::held_by(&mut conn, &swarm, &builder_sid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.parked_at.is_some(), parked, "{query}");
+    }
 
     // Dropping the declaration turns the builder's off.
     let (status, _) = fx

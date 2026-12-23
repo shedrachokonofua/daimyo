@@ -2,9 +2,11 @@
 //! swarm, one container per member that may hold one at once.
 //!
 //! A member session of a role the swarm's `sandbox` names binds a free
-//! container on its first call and keeps it until it closes; the sweeper
-//! then kills everything in the container, wipes its work volume and frees
-//! the slot. Every call runs through `daimyo-exec` in the container, which
+//! container on its first call. Between its turns the container is parked and
+//! may be taken for somebody who waits, and it goes when the session closes;
+//! the sweeper then saves the work, kills everything in the container, wipes
+//! its work volume and frees the slot. A member that finds no room waits
+//! ([`super::swarm_launch`] starts the pod). Every call runs through `daimyo-exec` in the container, which
 //! confines the command to the member's work directory (Landlock) before it
 //! runs. The pod comes up on the first bind and goes when the swarm closes
 //! or no slot has been held for the class's idle TTL.
@@ -21,8 +23,10 @@ use daimyo_exec::proto::{Describe, Reply, Request};
 use daimyo_exec::{
     EXIT_SETUP, EXIT_SIGNALED, EXIT_TIMED_OUT, HOME_DIR, SIGNAL_MARKER, TIMEOUT_MARKER, WORK_DIR,
 };
+use daimyo_store::log_wake::{LogWake, notify_work};
 use daimyo_store::sandboxes::{self, OwnerKind, SandboxRow, SandboxState};
 use daimyo_store::swarm_sandbox_slots::{self, Bind, SandboxHead, Slot, SlotState};
+use daimyo_store::workspace_queue::{self as queue, WAKE_TOPIC};
 use daimyo_types::crd::SandboxClassSpec;
 use daimyo_types::ids::OrgName;
 use daimyo_types::principal::Principal;
@@ -32,10 +36,9 @@ use daimyo_types::swarm::{PushFence, SwarmSandboxSpec};
 use daimyo_types::workload::Workload;
 
 use super::{ExecEnvContext, ExecEvent, ExecRequest, SandboxService, resolve_image};
-use crate::backend::SandboxLaunchRequest;
 use crate::error::{Result, SandboxError};
 use crate::exec::Target;
-use crate::manifest::{self, EXEC_BIN, SwarmPodLayout};
+use crate::manifest::{self, EXEC_BIN};
 
 /// The most containers one swarm pod holds.
 pub const MAX_MEMBER_CONTAINERS: u32 = 32;
@@ -51,8 +54,10 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(900);
 const SHORTEST_POD: TimeDelta = TimeDelta::minutes(1);
 /// How long after a swarm pod failed the next call may start another.
 const RELAUNCH_AFTER: TimeDelta = TimeDelta::seconds(30);
-/// How often a caller waiting for the pod looks again.
-const POD_POLL: Duration = Duration::from_millis(500);
+/// How long one request waits for a container before it is told to ask again.
+const HOLD: Duration = Duration::from_secs(20);
+/// How long a waiting request goes without a look when no wake comes.
+const WAIT_BACKSTOP: Duration = Duration::from_secs(3);
 /// How long a file operation may run.
 const OP_TIMEOUT: Duration = Duration::from_secs(120);
 /// The most bytes a file operation's reply may hold.
@@ -87,6 +92,67 @@ pub(super) fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) ->
             .with_detail(detail.into())
             .with_extra("retry_after", json!(after)),
     ))
+}
+
+/// What stands between a member and its container.
+enum Waiting {
+    /// The pod is starting, or waits for room for `reason`.
+    Pod { id: String, reason: Option<String> },
+    /// The pod gives its containers back and a new one follows.
+    Replacement,
+    /// All `slots` containers are held.
+    Slot { slots: i64 },
+    /// The org runs as many sandboxes as it may.
+    Org,
+    /// The member's own earlier container is being reset.
+    Reset,
+}
+
+impl Waiting {
+    /// The answer to a request that waited long enough. `queued` tells the
+    /// caller that asking again gets it there, however long that takes.
+    fn refusal(self) -> SandboxError {
+        let (kind, detail, after) = match self {
+            Self::Pod { id, reason } => (
+                ProblemKind::Unavailable,
+                match reason {
+                    Some(reason) => {
+                        format!(
+                            "the swarm's pod {id} waits for room, and keeps its place: {reason}"
+                        )
+                    }
+                    None => format!("the swarm's pod {id} is starting"),
+                },
+                2,
+            ),
+            Self::Replacement => (
+                ProblemKind::Unavailable,
+                "the swarm's pod is being replaced".to_owned(),
+                5,
+            ),
+            Self::Slot { slots } => (
+                ProblemKind::Conflict,
+                format!("all {slots} member containers of the swarm are in use; you are in line"),
+                2,
+            ),
+            Self::Org => (
+                ProblemKind::Unavailable,
+                "the org runs as many sandboxes as its quota allows".to_owned(),
+                10,
+            ),
+            Self::Reset => (
+                ProblemKind::Conflict,
+                "this session's member container is being reset".to_owned(),
+                2,
+            ),
+        };
+        SandboxError::Refused(Box::new(
+            Problem::new(kind)
+                .with_detail(detail)
+                .with_extra("retry_after", json!(after))
+                .with_extra("queued", json!(true)),
+        ))
+    }
 }
 
 /// How many containers the pod gets: the sum, over the sandbox roles, of each
@@ -207,9 +273,11 @@ pub fn reset_argv() -> Vec<String> {
 pub fn describe(spec: &SwarmSandboxSpec, class: &SandboxClassSpec, nix: bool) -> Describe {
     let shared = class.swarm.clone().unwrap_or_default();
     let mut text = format!(
-        "A Linux container of this swarm's shared pod (sandbox class {}), yours alone while you \
-         are a member. The working directory is {WORK_DIR} and HOME is {HOME_DIR}; both are \
-         wiped when you leave the swarm.",
+        "A Linux container of this swarm's shared pod (sandbox class {}), yours alone during \
+         your turn. The working directory is {WORK_DIR} and HOME is {HOME_DIR}. The working \
+         directory is saved, except build output such as target/ and node_modules/. Between \
+         turns you may get a fresh container: everything else, HOME and running processes \
+         included, is then gone.",
         spec.class
     );
     if let Some(description) = shared.description.as_deref().filter(|d| !d.is_empty()) {
@@ -414,8 +482,7 @@ impl SandboxService {
                 "swarm sandbox calls are for member sessions of a role its `sandbox` names",
             )
         })?;
-        let pod = self.swarm_pod(&member).await?;
-        let slot = self.bind(&member, &pod).await?;
+        let (pod, slot) = self.place(&member).await?;
         let nix = self.member_nix(&member.class);
         self.prepare(&member, &pod, &slot).await?;
         match req {
@@ -533,16 +600,20 @@ impl SandboxService {
     /// A sync point of `principal`'s member container: commits what changed in its
     /// writable mounts as new versions. Returns how many changed; zero
     /// without a bound container.
+    ///
+    /// With `park` the member ended its turn: once everything is saved, its
+    /// container may be taken for somebody who waits.
     pub async fn swarm_sandbox_sync(
         &self,
         principal: &Principal,
+        park: bool,
     ) -> std::result::Result<usize, Problem> {
-        self.swarm_sandbox_sync_inner(principal)
+        self.swarm_sandbox_sync_inner(principal, park)
             .await
             .map_err(Into::into)
     }
 
-    async fn swarm_sandbox_sync_inner(&self, principal: &Principal) -> Result<usize> {
+    async fn swarm_sandbox_sync_inner(&self, principal: &Principal, park: bool) -> Result<usize> {
         let Some(member) = self.member(principal).await? else {
             return Ok(0);
         };
@@ -576,9 +647,15 @@ impl SandboxService {
         let service = self.clone();
         detached(async move {
             let _turn = turn;
-            service
+            let changed = service
                 .sync_mounts(&member.org, &member.session, &pod, &slot, false)
-                .await
+                .await?;
+            if park {
+                let mut tx = service.store.org_tx(&member.org).await?;
+                swarm_sandbox_slots::park(&mut tx, &slot).await?;
+                tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+            }
+            Ok(changed)
         })
         .await
     }
@@ -595,10 +672,31 @@ impl SandboxService {
         turn
     }
 
-    /// The swarm's ready swarm pod, creating it (and waiting for it) when
-    /// it has none, or only a failed or deleted one.
-    async fn swarm_pod(&self, member: &Member) -> Result<SandboxRow> {
-        let deadline = tokio::time::Instant::now() + self.launch_timeout + Duration::from_secs(30);
+    /// The member's container and the pod it is in, starting the pod and
+    /// waiting for either as long as a request may wait ([`HOLD`]). The
+    /// member's place is kept in between its requests.
+    async fn place(&self, member: &Member) -> Result<(SandboxRow, Slot)> {
+        let mut wake = LogWake::work(&self.store, WAKE_TOPIC);
+        let deadline = tokio::time::Instant::now() + HOLD;
+        loop {
+            let waiting = match self.swarm_pod(member).await? {
+                Ok(pod) => match self.bind(member, &pod).await? {
+                    Ok(slot) => return Ok((pod, slot)),
+                    Err(waiting) => waiting,
+                },
+                Err(waiting) => waiting,
+            };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(waiting.refusal());
+            }
+            let _ = tokio::time::timeout(left.min(WAIT_BACKSTOP), wake.changed()).await;
+        }
+    }
+
+    /// The swarm's ready swarm pod, or what to wait for: starts one when it
+    /// has none, or only a failed or deleted one.
+    async fn swarm_pod(&self, member: &Member) -> Result<std::result::Result<SandboxRow, Waiting>> {
         loop {
             let mut tx = self.store.org_tx(&member.org).await?;
             let head = swarm_sandbox_slots::lock(&mut tx, &member.swarm)
@@ -617,18 +715,12 @@ impl SandboxService {
                 None => None,
             };
             match current {
-                Some(row) if row.state == SandboxState::Ready => return Ok(row),
+                Some(row) if row.state == SandboxState::Ready => return Ok(Ok(row)),
                 Some(row) if row.state == SandboxState::Creating => {
-                    drop(tx);
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(retry(
-                            ProblemKind::Unavailable,
-                            format!("the swarm's swarm pod {} is still starting", row.id),
-                            10,
-                        ));
-                    }
-                    tokio::time::sleep(POD_POLL).await;
-                    continue;
+                    queue::want(&mut tx, &member.swarm, &member.session).await?;
+                    let reason = queue::waiting_reason(&mut tx, &row.id).await?;
+                    tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                    return Ok(Err(Waiting::Pod { id: row.id, reason }));
                 }
                 // A pod that failed lately is not relaunched on every call:
                 // a bad image or an unschedulable pod would otherwise start
@@ -700,7 +792,10 @@ impl SandboxService {
                 ),
             });
         }
-        self.enforce_quota(&mut tx, &member.org).await?;
+        match self.enforce_quota(&mut tx, &member.org).await {
+            Err(SandboxError::Quota { .. }) => return Err(Waiting::Org.refusal()),
+            other => other?,
+        }
         let max_ttl = TimeDelta::from_std(class.max_ttl.to_std()).unwrap_or(TimeDelta::MAX);
         let expires_at = head.expires_at.min(Utc::now() + max_ttl);
         let ttl = expires_at - Utc::now();
@@ -738,53 +833,24 @@ impl SandboxService {
             idle_s,
         )
         .await?;
+        queue::begin_launch(&mut tx, member.org.as_str(), &member.swarm, &id).await?;
+        queue::want(&mut tx, &member.swarm, &member.session).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         tracing::info!(
             org = %member.org, swarm = %member.swarm, sandbox = %id, containers,
             "starting a swarm pod"
         );
 
-        let service = self.clone();
-        let (org, swarm, class_name, class) = (
-            member.org.clone(),
-            member.swarm.clone(),
-            member.spec.class.clone(),
-            class.clone(),
-        );
-        tokio::spawn(async move {
-            let req = SandboxLaunchRequest {
-                org: &org,
-                id: &id,
-                class: &class_name,
-                image: &image,
-                custom_image: false,
-                resources: &class.resources,
-                ttl_seconds: (ttl + super::UNSAVED_GRACE).num_seconds(),
-                expires_at,
-                owner_task: None,
-                env: &class.env,
-                nix: class.nix,
-                runtime_class: class.runtime_class_name.as_deref(),
-                swarm_pod: Some(SwarmPodLayout {
-                    swarm: &swarm,
-                    containers,
-                    shared: &shared,
-                }),
-            };
-            let result = match service.backend.launch(&req).await {
-                Ok(pod) => service.mark_ready(&id, &org, &pod).await.map(|_| ()),
-                Err(err) => Err(err),
-            };
-            if let Err(err) = result {
-                tracing::warn!(%org, %swarm, sandbox = %id, error = %err, "the swarm pod did not start");
-                service.fail(&id, &org).await;
-            }
-        });
+        self.spawn_launch(member.org.clone(), id);
         Ok(())
     }
 
     /// The slot the member holds, binding a free one on first use.
-    async fn bind(&self, member: &Member, pod: &SandboxRow) -> Result<Slot> {
+    async fn bind(
+        &self,
+        member: &Member,
+        pod: &SandboxRow,
+    ) -> Result<std::result::Result<Slot, Waiting>> {
         let mut tx = self.store.org_tx(&member.org).await?;
         let bind = swarm_sandbox_slots::bind(
             &mut tx,
@@ -795,28 +861,12 @@ impl SandboxService {
         )
         .await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-        match bind {
+        Ok(match bind {
             Bind::Bound(slot) => Ok(slot),
-            Bind::Releasing(_) => Err(retry(
-                ProblemKind::Conflict,
-                "this session's member container is being reset; retry shortly",
-                2,
-            )),
-            Bind::Draining => Err(retry(
-                ProblemKind::Unavailable,
-                "the swarm's pod is being replaced; retry shortly",
-                10,
-            )),
-            Bind::Full { slots } => Err(retry(
-                ProblemKind::Conflict,
-                format!(
-                    "all {slots} member containers of swarm {} are held by other members; one \
-                     frees when its member closes",
-                    member.swarm
-                ),
-                30,
-            )),
-        }
+            Bind::Releasing(_) => Err(Waiting::Reset),
+            Bind::Draining => Err(Waiting::Replacement),
+            Bind::Full { slots } => Err(Waiting::Slot { slots }),
+        })
     }
 
     /// Runs `argv` in the slot's container and collects its output, each
@@ -908,8 +958,10 @@ impl SandboxService {
     /// One sweep: reset and free the slots of members that are gone, and
     /// retire closed, idle or fully drained pods.
     pub async fn sweep_swarm_pods(&self) -> Result<()> {
+        self.adopt_launches().await?;
         let mut conn = self.store.engine_conn().await?;
         let now = Utc::now();
+        swarm_sandbox_slots::park_cold(&mut conn).await?;
         let slots =
             swarm_sandbox_slots::to_release(&mut conn, now - RELEASE_STUCK, SWEEP_BATCH).await?;
         drop(conn);
@@ -955,15 +1007,7 @@ impl SandboxService {
         })?;
         let mut tx = self.store.org_tx(&org).await?;
         let fenced = match slot.state {
-            SlotState::Bound => {
-                swarm_sandbox_slots::begin_release(
-                    &mut tx,
-                    &slot.sandbox_id,
-                    slot.slot,
-                    slot.generation,
-                )
-                .await?
-            }
+            SlotState::Bound => swarm_sandbox_slots::begin_release(&mut tx, slot).await?,
             SlotState::Releasing => {
                 swarm_sandbox_slots::retry_release(
                     &mut tx,
@@ -1128,6 +1172,7 @@ impl SandboxService {
         }
         let mut tx = self.store.org_tx(&org).await?;
         swarm_sandbox_slots::clear_pod(&mut tx, swarm, sandbox).await?;
+        notify_work(&mut tx, WAKE_TOPIC).await?;
         tx.commit().await.map_err(daimyo_store::StoreError::from)?;
         tracing::info!(%org, %swarm, %sandbox, "retired a swarm pod");
         Ok(())

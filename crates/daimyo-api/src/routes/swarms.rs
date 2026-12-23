@@ -2580,14 +2580,26 @@ pub async fn post_swarm_sandbox_call(
     }
 }
 
+/// The query of a sandbox sync.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SandboxSyncQuery {
+    /// The member's turn is over.
+    #[serde(default)]
+    park: bool,
+}
+
 /// `POST /v1/swarms/{id}/sandbox/sync`: a sync point of the calling member's
 /// container. What changed in its writable workspace mounts there is committed
-/// as their next versions; `{committed: n}`.
+/// as their next versions; `{committed: n}`. `park=true` says the member's turn
+/// is over, so that its container may be given to a member who waits.
 #[utoipa::path(
     post,
     path = "/v1/swarms/{id}/sandbox/sync",
     tag = "swarms",
-    params(("id" = String, Path, description = "Swarm id")),
+    params(
+        ("id" = String, Path, description = "Swarm id"),
+        ("park" = Option<bool>, Query, description = "The member's turn is over."),
+    ),
     responses(
         (status = 200, description = "`{committed}`: how many mounts got a new version.", body = Object),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
@@ -2601,11 +2613,16 @@ pub async fn post_swarm_sandbox_sync(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
     Path(id): Path<String>,
+    Query(query): Query<SandboxSyncQuery>,
 ) -> Response {
     if let Err(response) = own_swarm(&principal, &id) {
         return response;
     }
-    match state.sandbox().swarm_sandbox_sync(&principal).await {
+    match state
+        .sandbox()
+        .swarm_sandbox_sync(&principal, query.park)
+        .await
+    {
         Ok(committed) => Json(serde_json::json!({ "committed": committed })).into_response(),
         Err(problem) => crate::problem_response(problem),
     }

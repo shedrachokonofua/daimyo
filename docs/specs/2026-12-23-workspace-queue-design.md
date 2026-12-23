@@ -45,7 +45,8 @@ image) still fails the start.
 At the end of a turn Molecule asks for a sync with `park=true`. When the save
 succeeded and none of its calls still runs, the container is *parked*: still
 the member's, but first to go. The member's next call takes it back with
-everything in it. The sweeper parks the container of a `cold` session itself,
+everything in it, and a call that comes while the save still runs keeps it
+from being parked (`calls`). The sweeper parks the container of a `cold` session itself,
 in case the runner died.
 
 A parked container is released (saved again, reset, freed):
@@ -55,6 +56,9 @@ A parked container is released (saved again, reset, freed):
   of the pod is in use. The longest parked pods go first, and only as many as
   there are starts waiting;
 - otherwise after the class's `idleTtl`.
+
+A member refused by the org's own sandbox quota also gets `queued: true`, but
+does not make parked containers yield early: they go after `idleTtl`.
 
 So a warm container costs nothing when there is room and yields when there is
 not. After a release the next turn starts from the saved workspace: files

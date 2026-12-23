@@ -10,7 +10,7 @@
 //! with a per-command token scoped to the member's own grants.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -28,6 +28,9 @@ use crate::grants::GrantsCell;
 /// How long a call keeps retrying while the pod starts or the member's
 /// container is being reset.
 const RETRY_FOR: Duration = Duration::from_secs(300);
+/// How long a call keeps asking while the server says it is queued: the swarm's
+/// pod waits for room, or every container is in use.
+const QUEUE_FOR: Duration = Duration::from_secs(2 * 3600);
 /// Added to a command's own timeout for the HTTP round trip.
 const ROUND_TRIP: Duration = Duration::from_secs(60);
 /// The timeout of a file operation's request.
@@ -62,6 +65,24 @@ pub struct SwarmSandbox {
     // scan only covers operations observed before that scan started.
     revision: AtomicU64,
     synced: AtomicU64,
+    // Calls under way, those of background jobs included.
+    running: AtomicUsize,
+}
+
+/// Counts a call for as long as it lives, also when it is dropped midway.
+struct Running<'a>(&'a AtomicUsize);
+
+impl<'a> Running<'a> {
+    fn start(calls: &'a AtomicUsize) -> Self {
+        calls.fetch_add(1, Ordering::AcqRel);
+        Self(calls)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The run's member container when the run is a swarm member session of a
@@ -111,12 +132,14 @@ impl SwarmSandbox {
             client,
             revision: AtomicU64::new(1),
             synced: AtomicU64::new(0),
+            running: AtomicUsize::new(0),
         }))
     }
 
     /// Sends one call, retrying while the pod starts or the container is
     /// being reset.
     async fn call(&self, req: &Request, timeout: Duration) -> anyhow::Result<Reply> {
+        let _running = Running::start(&self.running);
         let started = Instant::now();
         loop {
             let (base, token) = self.auth.endpoint()?;
@@ -152,10 +175,13 @@ impl SwarmSandbox {
                 .unwrap_or("no detail")
                 .to_owned();
             let retry_after = problem["retry_after"].as_u64();
-            let transient = status == StatusCode::SERVICE_UNAVAILABLE
+            let queued = problem["queued"] == true;
+            let transient = queued
+                || status == StatusCode::SERVICE_UNAVAILABLE
                 || (status == StatusCode::CONFLICT && retry_after.is_some_and(|after| after <= 10));
+            let limit = if queued { QUEUE_FOR } else { RETRY_FOR };
             match retry_after {
-                Some(after) if transient && started.elapsed() < RETRY_FOR => {
+                Some(after) if transient && started.elapsed() < limit => {
                     tokio::time::sleep(Duration::from_secs(after.clamp(1, 10))).await;
                 }
                 _ => anyhow::bail!("swarm sandbox: {detail} ({status})"),
@@ -166,7 +192,15 @@ impl SwarmSandbox {
     /// A sync point: the server commits what changed in the member's
     /// writable workspace mounts in its container. Returns how many did.
     pub async fn sync(&self) -> anyhow::Result<u64> {
-        self.sync_with_timeout(SYNC_TIMEOUT).await
+        self.sync_with_timeout(SYNC_TIMEOUT, false).await
+    }
+
+    /// The sync point at the end of a turn. Unless a background job still
+    /// runs a command, it also lets the server give the container to somebody
+    /// who waits; the next call gets it, or a fresh one with the same files.
+    pub async fn end_turn(&self) -> anyhow::Result<u64> {
+        let idle = self.running.load(Ordering::Acquire) == 0;
+        self.sync_with_timeout(SYNC_TIMEOUT, idle).await
     }
 
     /// Bound the time a guest waits for a checkpoint. A timeout, failure
@@ -174,15 +208,19 @@ impl SwarmSandbox {
     pub async fn checkpoint(&self) -> anyhow::Result<()> {
         let revision = self.revision.load(Ordering::Acquire);
         if revision != self.synced.load(Ordering::Acquire) {
-            self.sync_with_timeout(Duration::from_secs(20)).await?;
+            self.sync_with_timeout(Duration::from_secs(20), false)
+                .await?;
             self.synced.store(revision, Ordering::Release);
         }
         Ok(())
     }
 
-    async fn sync_with_timeout(&self, timeout: Duration) -> anyhow::Result<u64> {
+    async fn sync_with_timeout(&self, timeout: Duration, park: bool) -> anyhow::Result<u64> {
         let (base, token) = self.auth.endpoint()?;
-        let url = base.join(&format!("v1/swarms/{}/sandbox/sync", self.swarm))?;
+        let mut url = base.join(&format!("v1/swarms/{}/sandbox/sync", self.swarm))?;
+        if park {
+            url.set_query(Some("park=true"));
+        }
         let response = self
             .client
             .post(url)
@@ -364,6 +402,8 @@ pub(crate) mod tests {
         seen: Mutex<Vec<Value>>,
         enabled: bool,
         syncs: AtomicUsize,
+        parks: AtomicUsize,
+        queued_calls: usize,
         fail_sync_once: bool,
         block_sync: Option<Arc<tokio::sync::Notify>>,
     }
@@ -403,7 +443,15 @@ pub(crate) mod tests {
         Json(body): Json<Value>,
     ) -> Response {
         assert!(authorized(&headers));
-        if fake.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+        let call = fake.calls.fetch_add(1, Ordering::SeqCst);
+        if call > 0 && call <= fake.queued_calls {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"detail": "you are in line", "retry_after": 1, "queued": true})),
+            )
+                .into_response();
+        }
+        if call == 0 {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({"title": "Unavailable", "detail": "the pod is starting", "retry_after": 1})),
@@ -482,8 +530,15 @@ pub(crate) mod tests {
         Json(reply).into_response()
     }
 
-    async fn sync(State(fake): State<Arc<Fake>>, headers: HeaderMap) -> Response {
+    async fn sync(
+        State(fake): State<Arc<Fake>>,
+        uri: axum::http::Uri,
+        headers: HeaderMap,
+    ) -> Response {
         assert!(authorized(&headers));
+        if uri.query() == Some("park=true") {
+            fake.parks.fetch_add(1, Ordering::SeqCst);
+        }
         let n = fake.syncs.fetch_add(1, Ordering::SeqCst);
         if let Some(started) = &fake.block_sync {
             started.notify_one();
@@ -573,6 +628,31 @@ pub(crate) mod tests {
         assert_eq!(syncs(), 3);
         // Turn end still scans unconditionally, including background edits.
         assert_eq!(member.sync().await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_queued_call_keeps_asking_and_a_running_one_keeps_the_container() {
+        let fake = Arc::new(Fake {
+            enabled: true,
+            queued_calls: 2,
+            ..Fake::default()
+        });
+        let member = SwarmSandbox::probe(Arc::new(Auth(serve(fake.clone()).await)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap();
+        member
+            .write_file(&ctx(), "a", b"a".to_vec(), None)
+            .await
+            .unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+
+        let job = Running::start(&member.running);
+        member.end_turn().await.unwrap();
+        assert_eq!(fake.parks.load(Ordering::SeqCst), 0);
+        drop(job);
+        member.end_turn().await.unwrap();
+        assert_eq!(fake.parks.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

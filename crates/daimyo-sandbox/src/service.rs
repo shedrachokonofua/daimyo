@@ -33,6 +33,7 @@ use crate::manifest;
 
 #[cfg(test)]
 mod kata_exec_tests;
+mod swarm_launch;
 mod swarm_sandbox;
 mod swarm_sandbox_vfs;
 pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, container_count};
@@ -41,6 +42,8 @@ pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, container_count};
 pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 /// How often the reaper looks for expired sandboxes.
 pub const REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the swarm sandbox sweep lets wakes gather.
+const SWEEP_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long past its launch timeout a `creating` sandbox waits before the
 /// reaper resolves it: a launch still alive fails its own row at
 /// its launch timeout, so the margin only covers that failure (G18).
@@ -703,7 +706,10 @@ impl SandboxService {
         let stale_before = Utc::now()
             - TimeDelta::seconds((self.launch_timeout + STALE_CREATE_MARGIN).as_secs() as i64);
         let mut tx = self.store.engine_tx().await?;
-        let stale = sandboxes::list_creating_before(&mut tx, stale_before).await?;
+        let mut stale = sandboxes::list_creating_before(&mut tx, stale_before).await?;
+        // The start of a swarm pod may wait for room, and is adopted, not failed.
+        let launching = daimyo_store::workspace_queue::launching(&mut tx).await?;
+        stale.retain(|row| !launching.contains(&row.id));
         drop(tx);
         let mut by_org: BTreeMap<String, Vec<SandboxRow>> = BTreeMap::new();
         for row in stale {
@@ -1448,9 +1454,18 @@ impl SandboxService {
     /// Releases and retires swarm sandboxes until `shutdown`. A release saves
     /// a whole workspace, so it runs beside [`Self::reap_loop`], not in it.
     async fn sweep_loop(&self, shutdown: &CancellationToken) {
+        let mut wake = daimyo_store::log_wake::LogWake::work(
+            &self.store,
+            daimyo_store::workspace_queue::WAKE_TOPIC,
+        );
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
+                () = wake.changed() => {
+                    // One sweep for a burst of changes.
+                    tokio::time::sleep(SWEEP_PAUSE).await;
+                    wake.drain();
+                }
                 () = tokio::time::sleep(REAPER_INTERVAL) => {}
             }
             if let Err(err) = self.sweep_swarm_pods().await {

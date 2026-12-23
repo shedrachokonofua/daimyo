@@ -251,16 +251,21 @@ async fn release_is_fenced_by_generation_and_frees_the_slot_for_the_next_member(
 
     // A stale generation cannot start a release.
     assert!(
-        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, slot.slot, slot.generation - 1)
-            .await
-            .unwrap()
-            .is_none()
+        swarm_sandbox_slots::begin_release(
+            &mut conn,
+            &swarm_sandbox_slots::Slot {
+                generation: slot.generation - 1,
+                ..slot.clone()
+            },
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
-    let releasing =
-        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, slot.slot, slot.generation)
-            .await
-            .unwrap()
-            .expect("release starts");
+    let releasing = swarm_sandbox_slots::begin_release(&mut conn, &slot)
+        .await
+        .unwrap()
+        .expect("release starts");
     assert_eq!(releasing.state, SlotState::Releasing);
     assert!(releasing.generation > slot.generation);
     // While it resets, its holder cannot rebind and nobody else gets it.
@@ -354,7 +359,7 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
         .await
         .unwrap()
         .unwrap();
-    swarm_sandbox_slots::begin_release(&mut conn, &sandbox, stuck_slot.slot, stuck_slot.generation)
+    swarm_sandbox_slots::begin_release(&mut conn, &stuck_slot)
         .await
         .unwrap()
         .unwrap();
@@ -441,11 +446,10 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
         .await
         .unwrap();
     assert_eq!(found, vec![last.clone()], "its open member is saved first");
-    let releasing =
-        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, last.slot, last.generation)
-            .await
-            .unwrap()
-            .unwrap();
+    let releasing = swarm_sandbox_slots::begin_release(&mut conn, &last)
+        .await
+        .unwrap()
+        .unwrap();
     let failed = swarm_sandbox_slots::fail_save(&mut conn, &releasing, "no room")
         .await
         .unwrap()
@@ -546,11 +550,10 @@ async fn a_pod_near_its_end_takes_no_new_member_and_gives_its_slots_back() {
             .unwrap(),
         vec![held.clone()]
     );
-    let releasing =
-        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, held.slot, held.generation)
-            .await
-            .unwrap()
-            .unwrap();
+    let releasing = swarm_sandbox_slots::begin_release(&mut conn, &held)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         swarm_sandbox_slots::to_retire(&mut conn, now, 10)
             .await
@@ -597,7 +600,7 @@ async fn failed_resets_drain_admissions_then_retire_only_after_other_holders_syn
             .await
             .unwrap(),
     );
-    let mut attempt = slots::begin_release(&mut conn, &sandbox, first.slot, first.generation)
+    let mut attempt = slots::begin_release(&mut conn, &first)
         .await
         .unwrap()
         .unwrap();
@@ -638,13 +641,14 @@ async fn failed_resets_drain_admissions_then_retire_only_after_other_holders_syn
     );
     tx.commit().await.unwrap();
     assert_eq!(admission.await.unwrap(), Bind::Draining);
+    let again = bound(
+        slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+            .await
+            .unwrap(),
+    );
     assert_eq!(
-        bound(
-            slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
-                .await
-                .unwrap()
-        ),
-        active
+        (again.slot, again.generation),
+        (active.slot, active.generation)
     );
     let future = Utc::now() + ChronoDuration::hours(1);
     assert!(
@@ -677,7 +681,7 @@ async fn failed_resets_drain_admissions_then_retire_only_after_other_holders_syn
 
     // A different holder is still syncing. Reclaiming a crashed sync many
     // times must never consume the reset budget or permit pod deletion.
-    let mut syncing = slots::begin_release(&mut conn, &sandbox, active.slot, active.generation)
+    let mut syncing = slots::begin_release(&mut conn, &active)
         .await
         .unwrap()
         .unwrap();
@@ -734,7 +738,7 @@ async fn a_successful_reset_clears_failures_across_tenants() {
                 .await
                 .unwrap(),
         );
-        let release = slots::begin_release(&mut conn, &sandbox, held.slot, held.generation)
+        let release = slots::begin_release(&mut conn, &held)
             .await
             .unwrap()
             .unwrap();

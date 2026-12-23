@@ -3120,7 +3120,7 @@ impl Turn {
         // its container.
         if let Some(member) = &swarm_sandbox
             && !run.retired()
-            && let Err(error) = member.sync().await
+            && let Err(error) = member.end_turn().await
         {
             tracing::warn!(%error, "syncing the member's workspace from its container failed");
         }

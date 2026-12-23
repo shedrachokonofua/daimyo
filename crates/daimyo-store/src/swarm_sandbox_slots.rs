@@ -38,6 +38,35 @@ macro_rules! unsaved {
     };
 }
 
+/// SQL: the pods to give up because a start waits for room: running, nobody
+/// at work in them, and none of their own members waiting. Pods with nothing
+/// left to release come first, then the longest parked. As many as there are
+/// starts waiting, less the pods already on their way out (a deleted pod takes
+/// a while to leave its node).
+macro_rules! spare_pods {
+    () => {
+        "(SELECT sp.id FROM swarms sw JOIN sandboxes sp ON sp.id = sw.sandbox_pod \
+          CROSS JOIN LATERAL ( \
+              SELECT bool_or(sh.state = 'bound' AND sh.parked_at IS NULL) AS busy, \
+                     bool_or(sh.state <> 'free') AS held, \
+                     max(coalesce(sh.parked_at, sh.updated_at)) AS since \
+              FROM swarm_sandbox_slots sh WHERE sh.sandbox_id = sp.id) u \
+          WHERE sp.state = 'ready' AND NOT u.busy \
+            AND NOT EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = sw.id \
+                            AND o.seen_at > now() - interval '30 seconds') \
+          ORDER BY u.held, u.since, sp.id \
+          LIMIT greatest(0, \
+              (SELECT count(*) FROM swarm_pod_launches l \
+               JOIN sandboxes q ON q.id = l.sandbox_id AND q.state = 'creating' \
+               WHERE l.waiting_for IN ('node', 'quota') \
+                 AND EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = l.swarm_id \
+                             AND o.seen_at > now() - interval '10 minutes')) \
+            - (SELECT count(*) FROM sandboxes g WHERE g.labels->>'swarmSandbox' = 'true' \
+               AND g.state IN ('deleting', 'deleted') \
+               AND g.updated_at > now() - interval '1 minute')))"
+    };
+}
+
 /// A slot's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +115,10 @@ pub struct Slot {
     pub save_failures: i32,
     /// Why the last of them failed.
     pub save_error: Option<String>,
+    /// Since when its holder is between turns, if it is.
+    pub parked_at: Option<DateTime<Utc>>,
+    /// Calls its holder made so far; fences [`park`] against a later one.
+    pub calls: i64,
     /// The last change.
     pub updated_at: DateTime<Utc>,
 }
@@ -114,7 +147,7 @@ pub struct Rescue {
 macro_rules! slot_columns {
     () => {
         "sandbox_id, slot, swarm_id, org_id, state, session_id, alias, generation, prepared, \
-         save_failures, save_error, updated_at"
+         save_failures, save_error, parked_at, calls, updated_at"
     };
 }
 
@@ -131,6 +164,8 @@ fn slot(row: sqlx::postgres::PgRow) -> Result<Slot> {
         prepared: row.try_get("prepared")?,
         save_failures: row.try_get("save_failures")?,
         save_error: row.try_get("save_error")?,
+        parked_at: row.try_get("parked_at")?,
+        calls: row.try_get("calls")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -361,6 +396,11 @@ pub async fn bind(
     .bind(session)
     .execute(&mut *attempt)
     .await?;
+    if held_by(&mut attempt, swarm, session).await?.is_some() {
+        // At work. A release that chose the parked slot either has it by
+        // now, or finds it no longer parked.
+        touch(&mut attempt, swarm, session).await?;
+    }
     if let Some(held) = held_by(&mut attempt, swarm, session).await? {
         attempt.commit().await?;
         return Ok(match held.state {
@@ -391,8 +431,13 @@ pub async fn bind(
         attempt.commit().await?;
         return Ok(Bind::Draining);
     }
+    if !crate::workspace_queue::slot_turn(&mut attempt, swarm, sandbox, session).await? {
+        crate::workspace_queue::want(&mut attempt, swarm, session).await?;
+        attempt.commit().await?;
+        return full(conn, sandbox).await;
+    }
     let bound = sqlx::query(concat!(
-        "UPDATE swarm_sandbox_slots SET state = 'bound', session_id = $3, alias = $4, \
+        "UPDATE swarm_sandbox_slots SET state = 'bound', parked_at = NULL, session_id = $3, alias = $4, \
                 generation = generation + 1, prepared = false, updated_at = now() \
          WHERE (sandbox_id, slot) = ( \
              SELECT sandbox_id, slot FROM swarm_sandbox_slots \
@@ -409,18 +454,14 @@ pub async fn bind(
     .await;
     match bound {
         Ok(Some(row)) => {
+            crate::workspace_queue::served(&mut attempt, swarm, session).await?;
             attempt.commit().await?;
             Ok(Bind::Bound(slot(row)?))
         }
         Ok(None) => {
+            crate::workspace_queue::want(&mut attempt, swarm, session).await?;
             attempt.commit().await?;
-            let slots: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM swarm_sandbox_slots WHERE sandbox_id = $1",
-            )
-            .bind(sandbox)
-            .fetch_one(conn)
-            .await?;
-            Ok(Bind::Full { slots })
+            full(conn, sandbox).await
         }
         // The same session bound concurrently: answer with its slot.
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
@@ -436,6 +477,63 @@ pub async fn bind(
             Err(e.into())
         }
     }
+}
+
+async fn full(conn: &mut PgConnection, sandbox: &str) -> Result<Bind> {
+    let slots =
+        sqlx::query_scalar("SELECT count(*) FROM swarm_sandbox_slots WHERE sandbox_id = $1")
+            .bind(sandbox)
+            .fetch_one(conn)
+            .await?;
+    Ok(Bind::Full { slots })
+}
+
+/// Counts a call of the holder and ends its parking.
+async fn touch(conn: &mut PgConnection, swarm: &str, session: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE swarm_sandbox_slots SET parked_at = NULL, calls = calls + 1, updated_at = now() \
+         WHERE swarm_id = $1 AND session_id = $2 AND state = 'bound'",
+    )
+    .bind(swarm)
+    .bind(session)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Parks a bound slot whose holder ended its turn, if it is still at the
+/// generation of `held` and no call came since `held` was read: it stays the holder's until somebody waits.
+pub async fn park(conn: &mut PgConnection, held: &Slot) -> Result<bool> {
+    let parked = sqlx::query(
+        "UPDATE swarm_sandbox_slots SET parked_at = now(), updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
+           AND parked_at IS NULL AND calls = $4",
+    )
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(held.calls)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        == 1;
+    if parked {
+        crate::log_wake::notify_work(conn, crate::workspace_queue::WAKE_TOPIC).await?;
+    }
+    Ok(parked)
+}
+
+/// Parks the slots of members whose session is cold: no runner is left that
+/// could still end their turn. For the sweeper.
+pub async fn park_cold(conn: &mut PgConnection) -> Result<u64> {
+    Ok(sqlx::query(
+        "UPDATE swarm_sandbox_slots h SET parked_at = now(), updated_at = now() \
+         FROM sessions s WHERE s.id = h.session_id AND s.state = 'cold' AND s.pod_handle IS NULL \
+           AND h.state = 'bound' AND h.parked_at IS NULL",
+    )
+    .execute(conn)
+    .await?
+    .rows_affected())
 }
 
 /// Recheck a binding under the slot lock before claiming its live mounts.
@@ -471,25 +569,23 @@ pub async fn mark_prepared(
         == 1)
 }
 
-/// Starts releasing a bound slot, if it is still at `generation`: the slot
+/// Starts releasing a bound slot, if it is still at the generation of `held`
+/// and parked or not as it was there (a holder back at work keeps it): the slot
 /// turns `releasing` and its generation moves on, so execs checked against
 /// the binding are refused from here on.
-pub async fn begin_release(
-    conn: &mut PgConnection,
-    sandbox: &str,
-    slot_no: i32,
-    generation: i64,
-) -> Result<Option<Slot>> {
+pub async fn begin_release(conn: &mut PgConnection, held: &Slot) -> Result<Option<Slot>> {
     sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots SET state = 'releasing', generation = generation + 1, \
          save_failures = 0, save_error = NULL, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
+           AND parked_at IS NOT DISTINCT FROM $4 \
          RETURNING ",
         slot_columns!()
     ))
-    .bind(sandbox)
-    .bind(slot_no)
-    .bind(generation)
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(held.parked_at)
     .fetch_optional(conn)
     .await?
     .map(slot)
@@ -497,7 +593,8 @@ pub async fn begin_release(
 }
 
 /// Records one failed save of a releasing slot and returns the slot as it
-/// stands, or `None` when the release is no longer the caller's. Consumes the generation, like [`fail_reset`].
+/// stands, or `None` when the release is no longer the caller's. Consumes the
+/// generation, like [`fail_reset`].
 pub async fn fail_save(conn: &mut PgConnection, held: &Slot, error: &str) -> Result<Option<Slot>> {
     sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots SET save_failures = save_failures + 1, save_error = $4, \
@@ -613,8 +710,8 @@ pub async fn finish_release(
     slot_no: i32,
     generation: i64,
 ) -> Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL, reset_failures = 0, \
+    let freed = sqlx::query(
+        "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL, parked_at = NULL, reset_failures = 0, \
          save_failures = 0, save_error = NULL, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' AND reset_failures < $4",
     )
@@ -622,18 +719,23 @@ pub async fn finish_release(
     .bind(slot_no)
     .bind(generation)
     .bind(RESET_FAILURE_LIMIT)
-    .execute(conn)
+    .execute(&mut *conn)
     .await?
     .rows_affected()
-        == 1)
+        == 1;
+    if freed {
+        crate::log_wake::notify_work(conn, crate::workspace_queue::WAKE_TOPIC).await?;
+    }
+    Ok(freed)
 }
 
 /// Slots to release: bound to a session that is closed, gone, or no longer
 /// the swarm's member; bound in a running pod that is about to go (its swarm
 /// is no longer open, dropped its sandbox or names another class, or the pod
-/// nears its end), so that the work is saved first; or releasing since before
-/// `stuck_before` (a release that failed or died midway). Across orgs; for
-/// the sweeper.
+/// nears its end), so that the work is saved first; parked past the pod's
+/// idle time, or parked while somebody waits for its room; or releasing since
+/// before `stuck_before` (a release that failed or died midway). Across orgs;
+/// for the sweeper.
 pub async fn to_release(
     conn: &mut PgConnection,
     stuck_before: DateTime<Utc>,
@@ -641,7 +743,7 @@ pub async fn to_release(
 ) -> Result<Vec<Slot>> {
     sqlx::query(concat!(
         "SELECT h.sandbox_id, h.slot, h.swarm_id, h.org_id, h.state, h.session_id, h.alias, \
-                h.generation, h.prepared, h.save_failures, h.save_error, h.updated_at \
+                h.generation, h.prepared, h.save_failures, h.save_error, h.parked_at, h.calls, h.updated_at \
          FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
          JOIN swarms w ON w.id = h.swarm_id JOIN sandboxes p ON p.id = h.sandbox_id \
          WHERE (h.state = 'bound' AND (s.id IS NULL OR s.state = 'closed' \
@@ -650,6 +752,16 @@ pub async fn to_release(
                 AND (w.state <> 'open' OR w.sandbox IS NULL \
                      OR p.class <> w.sandbox->>'class' OR ",
         draining!("now()"),
+        ")) \
+            OR (h.state = 'bound' AND p.state = 'ready' AND h.parked_at IS NOT NULL AND ( \
+                h.parked_at < now() - make_interval(secs => coalesce(w.sandbox_idle_s, 900)) \
+                OR (EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = h.swarm_id \
+                            AND o.session_id <> h.session_id \
+                            AND o.seen_at > now() - interval '30 seconds') \
+                    AND NOT EXISTS (SELECT 1 FROM swarm_sandbox_slots f \
+                                    WHERE f.sandbox_id = h.sandbox_id AND f.state = 'free')) \
+                OR h.sandbox_id IN ",
+        spare_pods!(),
         ")) \
             OR (h.state = 'releasing' AND h.updated_at < $1 AND h.reset_failures < $3) \
          ORDER BY h.updated_at LIMIT $2"
@@ -692,7 +804,8 @@ pub async fn retry_release(
 /// its sandbox, the pod is gone or failed over 30 seconds ago (so a failing
 /// pod is not relaunched on every call), the declaration now names another class,
 /// a reset exhausted its budget and every other slot is free or exhausted,
-/// the pod nears its end, or no slot has been held for the pod's idle time.
+/// the pod nears its end, no slot has been held for the pod's idle time, a
+/// start waits for its room, or it never ran and nobody waits for it any more.
 /// A running pod with an unsaved slot is never among them: [`to_release`]
 /// saves it first. `(swarm, org, sandbox)`, across orgs.
 pub async fn to_retire(
@@ -719,12 +832,26 @@ pub async fn to_retire(
                              OR (s.state = 'failed' AND s.updated_at < $1 - interval '30 seconds'))) \
              OR (SELECT bool_and(h.reset_failures >= $3) FROM swarm_sandbox_slots h
                  WHERE h.sandbox_id = w.sandbox_pod AND h.state <> 'free')
+             OR EXISTS (SELECT 1 FROM sandboxes p WHERE p.id = w.sandbox_pod \
+                        AND p.state = 'creating' \
+                        AND p.created_at < $1 - interval '10 minutes' \
+                        AND NOT EXISTS (SELECT 1 FROM swarm_sandbox_slots h \
+                                        WHERE h.sandbox_id = p.id AND h.state <> 'free') \
+                        AND NOT EXISTS (SELECT 1 FROM swarm_sandbox_waits o \
+                                        WHERE o.swarm_id = w.id \
+                                          AND o.seen_at > $1 - interval '10 minutes')) \
              OR ( \
                NOT EXISTS (SELECT 1 FROM swarm_sandbox_slots h \
                            WHERE h.sandbox_id = w.sandbox_pod AND h.state <> 'free') \
-               AND coalesce((SELECT max(h.updated_at) FROM swarm_sandbox_slots h \
-                             WHERE h.sandbox_id = w.sandbox_pod), w.updated_at) \
-                   < $1 - make_interval(secs => coalesce(w.sandbox_idle_s, 900)))) \
+               AND NOT EXISTS (SELECT 1 FROM sandboxes p \
+                               WHERE p.id = w.sandbox_pod AND p.state = 'creating') \
+               AND (greatest((SELECT max(h.updated_at) FROM swarm_sandbox_slots h \
+                              WHERE h.sandbox_id = w.sandbox_pod), \
+                             (SELECT p.updated_at FROM sandboxes p WHERE p.id = w.sandbox_pod)) \
+                    < $1 - make_interval(secs => coalesce(w.sandbox_idle_s, 900)) \
+                    OR w.sandbox_pod IN ",
+        spare_pods!(),
+        "))) \
          ORDER BY w.id LIMIT $2"
     ))
     .bind(now)

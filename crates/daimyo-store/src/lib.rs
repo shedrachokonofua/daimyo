@@ -64,6 +64,7 @@ pub mod workflow_steps;
 pub mod workflow_trigger_batches;
 pub mod workflow_trigger_keys;
 pub mod workflows;
+pub mod workspace_queue;
 
 mod error;
 mod lock;

@@ -112,14 +112,19 @@ once against the org's sandbox quota.
   when the class has Nix.
 - **Expiry.** `min(swarm expiry, now + maxTtl)`.
 
-The sandbox reaper's sweep (every 15 s) deletes the pod in any of these cases,
+A pod that finds no room waits for it instead of failing, and a member holds
+its container for a turn, not for life: see
+[waiting for a workspace](2026-12-23-workspace-queue-design.md).
+
+The sandbox reaper's sweep (every 15 s, and on a wake) deletes the pod in any of these cases,
 once no slot holds unsaved work:
 
 - the swarm is no longer open;
 - the swarm drops its `sandbox`;
 - the declaration now names another class;
 - the pod failed or is gone;
-- no slot has been held for `idleTtl`.
+- no slot has been held for `idleTtl`, or a start waits for the pod's room;
+- it never came up and no member has asked for it for ten minutes.
 
 The next call creates a fresh pod.
 
@@ -133,10 +138,10 @@ Each container is a `swarm_sandbox_slots` slot:
   one session serialize on an advisory lock, and a unique index backs that up.
 - **Generation.** Every bind and every release start bumps the slot's
   `generation`. A stale release cannot start or finish (fencing).
-- **All slots held.** The call answers 409 with the count and
-  `retry_after: 30`. The member's container is never shared.
+- **All slots held.** The call waits in line, and after 20 seconds answers 409
+  with the count, `retry_after: 2` and `queued: true`. The member's container is never shared.
 - **Release.** Once the member session is closed (or gone, or moved to
-  another swarm), the sweeper fences the slot `releasing`. It then runs
+  another swarm), or its container is parked and wanted, the sweeper fences the slot `releasing`. It then runs
   `daimyo-exec reset` in the container, which kills every process but init
   and empties `/workspace`, `/tmp` and `/var/tmp`. Then it frees the slot.
   The sweeper renews the generation after sync and bounds reset to 90
@@ -253,9 +258,9 @@ with a matching swarm identity):
   - `matches`
   - `notFound`, `tooLarge`, `conflict`, `failed`
 
-  Byte fields are base64. A pod that is starting answers 503 with
-  `retry_after`, and a member whose container is being reset gets 409 with
-  `retry_after: 2`.
+  Byte fields are base64. A pod that is still starting after 20 seconds answers
+  503, and a member whose container is being reset gets 409, both with
+  `retry_after` and `queued: true`: asking again gets there.
 
 Each call is a `pods/exec` of `daimyo-exec` in the member's container:
 
