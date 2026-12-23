@@ -3,6 +3,7 @@
 //! cancellation, and recovery by ID after an engine restart.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use daimyo_authz::Authorizer;
@@ -1402,8 +1403,6 @@ async fn command_task_conformance_lost_admit_class_change_restart_replay_one_zer
 ///    `start_command`, ending `Canceled` with 0 `start_command` calls!
 #[tokio::test]
 async fn command_task_launch_recheck_enforces_cedar_and_pre_start_cancel() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     struct ToggleAuthz {
         forbid_project: Arc<AtomicBool>,
     }
@@ -1594,9 +1593,44 @@ async fn command_task_launch_recheck_enforces_cedar_and_pre_start_cancel() {
     );
 }
 
-/// A backend whose waits cost a round trip, as reading a real pod's state does.
+/// A backend whose waits cost a round trip, as reading a real pod's state does,
+/// and whose starts take as long as given.
 struct RoundTripBackend {
     inner: Arc<FakeBackend>,
+    start_takes: Duration,
+    starts: AtomicUsize,
+}
+
+impl RoundTripBackend {
+    fn new(inner: Arc<FakeBackend>, start_takes: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            start_takes,
+            starts: AtomicUsize::new(0),
+        })
+    }
+}
+
+/// The harness's dependencies with another backend and engine config.
+fn deps_with(
+    h: &CommandHarness,
+    backend: Arc<RoundTripBackend>,
+    cfg: EngineConfig,
+) -> Arc<EngineDeps> {
+    Arc::new(EngineDeps {
+        store: h.deps.store.clone(),
+        live: None,
+        backend,
+        broker: h.deps.broker.clone(),
+        archive: None,
+        metrics: h.deps.metrics.clone(),
+        a2a_http: h.deps.a2a_http.clone(),
+        authz: h.deps.authz.clone(),
+        cfg,
+        sandbox: None,
+        workflow: None,
+        search: h.deps.search.clone(),
+    })
 }
 
 #[async_trait::async_trait]
@@ -1620,6 +1654,8 @@ impl daimyo_launcher::Backend for RoundTripBackend {
         spec: &daimyo_launcher::LaunchSpec,
         cmd: &daimyo_types::command_task::CommandTaskSpec,
     ) -> Result<daimyo_launcher::Handle, daimyo_launcher::LaunchError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(self.start_takes).await;
         self.inner.start_command(spec, cmd).await
     }
 
@@ -1671,20 +1707,8 @@ async fn adopt_past_deadline(command_exits: bool) -> (TaskState, bool) {
     let fake = Arc::new(FakeBackend::new().with_command_gate(gate_rx));
     let h = CommandHarness::new(Arc::clone(&fake)).await;
     h.create_budget("b-outage").await;
-    let deps = Arc::new(EngineDeps {
-        store: h.deps.store.clone(),
-        live: None,
-        backend: Arc::new(RoundTripBackend { inner: fake }),
-        broker: h.deps.broker.clone(),
-        archive: None,
-        metrics: h.deps.metrics.clone(),
-        a2a_http: h.deps.a2a_http.clone(),
-        authz: h.deps.authz.clone(),
-        cfg: h.deps.cfg.clone(),
-        sandbox: None,
-        workflow: None,
-        search: h.deps.search.clone(),
-    });
+    let backend = RoundTripBackend::new(fake, Duration::ZERO);
+    let deps = deps_with(&h, backend, h.deps.cfg.clone());
     let admission = Admission::new(Arc::clone(&deps));
     let principal = h.principal();
     let mut request = h.sample_request("b-outage", "k-outage");
@@ -1755,4 +1779,43 @@ async fn command_task_still_running_when_adopted_past_its_deadline_times_out() {
         adopt_past_deadline(false).await,
         (TaskState::TimedOut, false)
     );
+}
+
+/// A command whose start outlasts the lease stays with the replica that starts
+/// it: a second replica looking for lost tasks does not start it again.
+#[tokio::test]
+async fn a_command_start_that_outlasts_the_lease_happens_once() {
+    let h = CommandHarness::new(Arc::new(FakeBackend::new())).await;
+    h.create_budget("b-slow").await;
+    let backend = RoundTripBackend::new(Arc::new(FakeBackend::new()), Duration::from_secs(4));
+    let principal = h.principal();
+    let engines: Vec<_> = ["replica-a", "replica-b"]
+        .into_iter()
+        .map(|replica| {
+            let cfg = EngineConfig {
+                replica_id: replica.to_owned(),
+                lease_ttl: Duration::from_secs(1),
+                lease_renew: Duration::from_millis(250),
+                ..h.deps.cfg.clone()
+            };
+            let deps = deps_with(&h, Arc::clone(&backend), cfg);
+            let shutdown = CancellationToken::new();
+            let (engine, stop) = (Engine::new(deps), shutdown.clone());
+            (
+                shutdown,
+                tokio::spawn(async move { engine.run(stop).await }),
+            )
+        })
+        .collect();
+    let admission = Admission::new(h.deps.clone());
+    let created = admission
+        .create_command_task(&principal, &h.sample_request("b-slow", "k-slow"))
+        .await
+        .expect("admitted");
+    wait_for_state(&admission, &principal, &created.id, TaskState::Succeeded).await;
+    for (shutdown, engine) in engines {
+        shutdown.cancel();
+        let _ = engine.await;
+    }
+    assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
 }

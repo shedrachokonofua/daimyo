@@ -40,6 +40,7 @@ use crate::admission::{self, IDEMPOTENCY_SCOPE};
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
 use crate::machine::{TaskInput, next_state};
+use crate::outcome::Heart;
 use crate::supervisor::SuperviseOutcome;
 use crate::view::TaskView;
 
@@ -462,7 +463,37 @@ pub(crate) async fn create_command_task(
 
 /// Supervises a durable model-free command task from `Admitted`/`Starting`/`Running`
 /// through completion, cancellation, deadline, or graceful shutdown/adoption (§8.6).
+///
+/// The lease is renewed all along, the launch included: once it lapses, the
+/// adoption scan hands the task to another supervisor, which starts the command
+/// again. Both futures are polled all the time, so neither holds a database
+/// connection while the other waits for one.
 pub(crate) async fn supervise_command_task(
+    deps: Arc<EngineDeps>,
+    task: TaskId,
+    spec: CommandTaskSpec,
+    shutdown: CancellationToken,
+) -> SuperviseOutcome {
+    let heart = Heart::Task {
+        task: task.clone(),
+        owner: deps.cfg.replica_id.clone(),
+    };
+    let renewing = async {
+        let mut tick = tokio::time::interval(deps.cfg.lease_renew);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            heart.beat(&deps).await;
+        }
+    };
+    tokio::select! {
+        outcome = supervise_leased(Arc::clone(&deps), task, spec, shutdown) => outcome,
+        never = renewing => never,
+    }
+}
+
+/// [`supervise_command_task`] under a lease its caller renews.
+async fn supervise_leased(
     deps: Arc<EngineDeps>,
     task: TaskId,
     spec: CommandTaskSpec,
@@ -989,14 +1020,6 @@ pub(crate) async fn supervise_command_task(
                     )
                     .await;
                     return SuperviseOutcome::Terminal(TaskState::Canceled);
-                }
-                // Renew our lease while the command runs.
-                if let Ok(mut tx) = deps.store.engine_tx().await {
-                    let expires = Utc::now()
-                        + chrono::Duration::from_std(deps.cfg.lease_ttl)
-                            .unwrap_or_else(|_| chrono::Duration::seconds(30));
-                    let _ = tasks::renew_lease(&mut tx, &task, &deps.cfg.replica_id, expires).await;
-                    let _ = tx.commit().await;
                 }
             }
             result = &mut wait_fut => {
