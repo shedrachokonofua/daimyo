@@ -35,7 +35,7 @@ pub const MAX_ARCHIVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// Bytes and digest of one packed workspace.
 #[derive(Debug)]
 pub struct Packed {
-    /// The spool file holding the tar.zst. Removed by [`Packed::remove`].
+    /// The spool file holding the tar.zst. Removed with this value.
     pub path: PathBuf,
     /// Size of the archive object, in bytes.
     pub bytes: u64,
@@ -49,6 +49,15 @@ impl Packed {
     /// Deletes the spool file. Idempotent.
     pub fn remove(&self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// A caller that stops waiting, such as a save that ran out of time, never
+/// gets to [`Packed::remove`]. Its archive would stay and count towards the
+/// run's disk limit.
+impl Drop for Packed {
+    fn drop(&mut self) {
+        self.remove();
     }
 }
 

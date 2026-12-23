@@ -672,7 +672,7 @@ impl SharedJournal {
             manifest.updated = now_rfc3339();
             manifest
         };
-        let dirty: HashSet<String> = packed.changed_files.into_iter().collect();
+        let dirty: HashSet<String> = packed.changed_files.iter().cloned().collect();
         match self.commit_manifest(&candidate).await {
             Ok(manifest_sha256) => {
                 let mut state = self.lock_state();

@@ -475,3 +475,24 @@ mod large_transfer {
         assert_eq!(hash_file(&original), hash_file(&restored));
     }
 }
+
+/// A save that runs out of time is dropped in the middle of its upload.
+#[tokio::test]
+async fn an_abandoned_upload_leaves_no_archive_behind() {
+    let src = TempDir::new("abandoned-src");
+    let spool = TempDir::new("abandoned-spool");
+    std::fs::write(src.path().join("notes.txt"), b"unsaved").unwrap();
+    // Accepts the upload and never answers.
+    let store = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/save", store.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let packed = archive::pack(src.path(), spool.path()).unwrap();
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 1);
+
+    let save = async move { snapshot::upload(&url, &packed).await };
+    let limit = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(limit, save).await.is_err());
+
+    assert_eq!(std::fs::read_dir(spool.path()).unwrap().count(), 0);
+}
