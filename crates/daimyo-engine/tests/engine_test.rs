@@ -1260,6 +1260,7 @@ async fn cancellation_drains_final_events_past_live_deltas() {
         calls: Mutex::new(Vec::new()),
         located: Mutex::new(Vec::new()),
         gone: std::sync::atomic::AtomicBool::new(false),
+        discard_takes: Duration::ZERO,
     });
     let base = harness.deps_with_backend(Duration::from_secs(30), backend);
     let mut cfg = base.cfg.clone();
@@ -3743,6 +3744,8 @@ struct ScriptedBackend {
     /// When each `locate` ran, on the tokio clock.
     located: Mutex<Vec<tokio::time::Instant>>,
     gone: std::sync::atomic::AtomicBool,
+    /// How long clearing an unrecorded launch takes.
+    discard_takes: Duration,
 }
 
 impl ScriptedBackend {
@@ -3757,6 +3760,7 @@ impl ScriptedBackend {
             calls: Mutex::new(Vec::new()),
             located: Mutex::new(Vec::new()),
             gone: std::sync::atomic::AtomicBool::new(false),
+            discard_takes: Duration::ZERO,
         }
     }
 
@@ -3777,6 +3781,15 @@ impl ScriptedBackend {
 
 #[async_trait]
 impl Backend for ScriptedBackend {
+    async fn discard_unrecorded(
+        &self,
+        _namespace: &str,
+        _workload: &daimyo_types::workload::Workload,
+    ) -> Result<(), LaunchError> {
+        tokio::time::sleep(self.discard_takes).await;
+        Ok(())
+    }
+
     async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.calls.lock().expect("lock").push("start".to_owned());
         Ok((
@@ -6076,6 +6089,38 @@ async fn a_live_stream_that_keeps_breaking_waits_out_its_deadline() {
         backend.count("locate") >= 1,
         "a live instance is checked before the stream is reopened"
     );
+}
+
+/// Preparing a launch for longer than the lease keeps the claim, so no second
+/// supervisor launches the task too (§8.5).
+#[tokio::test]
+async fn a_launch_prepared_for_longer_than_the_lease_starts_once() {
+    let harness = Harness::new(None).await;
+    let mut backend = ScriptedBackend::new(Mode::Echo).await;
+    backend.discard_takes = LEASE_TTL * 3;
+    let backend = Arc::new(backend);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            // The severings keep the first launch busy past a second one.
+            &harness.request(
+                AGENT,
+                json!({
+                    "mode": "flap",
+                    "sever": 3,
+                    "nonce": ulid::Ulid::generate().to_string(),
+                }),
+            ),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded);
+    assert_eq!(backend.count("start"), 1, "the task was launched once");
 }
 
 /// Three transport failures with the instance alive reopen the recorded task
@@ -9543,4 +9588,27 @@ async fn persist_handle_if_not_revoked_aborts_when_revoked_during_scoped_install
 
     shutdown.cancel();
     let _ = engine.await;
+}
+
+/// Many launches prepared at once share few database connections. None may sit
+/// on one while its lease renewal waits for another.
+#[tokio::test]
+async fn many_launches_at_once_leave_each_other_connections() {
+    let harness = Harness::new(Some(40)).await;
+    let admission = harness.admission(LEASE_TTL);
+    let mut tasks = Vec::new();
+    for _ in 0..40 {
+        let request = harness.request(AGENT, json!({}));
+        let created = admission.create_task(&harness.principal(), &request).await;
+        tasks.push(created.expect("admitted").id);
+    }
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let started = std::time::Instant::now();
+    for task in &tasks {
+        assert_eq!(harness.terminal(task).await.state, TaskState::Succeeded);
+    }
+    let took = started.elapsed();
+    shutdown.cancel();
+    engine.await.expect("stops");
+    println!("40 launches in {took:?}");
 }

@@ -404,17 +404,13 @@ impl Supervisor {
             // though no handle was recorded. Remove them before replacing
             // credentials, or AlreadyExists would reuse the revoked Secret.
             let namespace = daimyo_types::crd::tasks_namespace(&self.context.org);
-            if let Err(err) = self
+            let workload = Workload::Task(self.context.id.clone());
+            let discard = self
                 .deps
                 .backend
-                .discard_unrecorded_for(
-                    runtime,
-                    &namespace,
-                    &Workload::Task(self.context.id.clone()),
-                )
-                .instrument(tracing::info_span!("prepare.discard", ?runtime))
-                .await
-            {
+                .discard_unrecorded_for(runtime, &namespace, &workload)
+                .instrument(tracing::info_span!("prepare.discard", ?runtime));
+            if let Err(err) = self.holding_lease(discard).await {
                 return self
                     .fail_start(format!("cleaning the unrecorded launch failed: {err}"))
                     .await;
@@ -456,7 +452,9 @@ impl Supervisor {
             .await
         }
         .instrument(tracing::info_span!("prepare.memory"));
-        let (mint_res, files_res, memory_res) = tokio::join!(mint_fut, inputs_fut, memory_fut);
+        let (mint_res, files_res, memory_res) = self
+            .holding_lease(async { tokio::join!(mint_fut, inputs_fut, memory_fut) })
+            .await;
         let minted = match mint_res {
             Ok(minted) => minted,
             // A mint or superseded-set revocation failure ends the start;
@@ -2483,6 +2481,29 @@ impl Supervisor {
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         Ok(message)
+    }
+
+    /// Runs one launch step while renewing the lease.
+    ///
+    /// A step that outlasts the lease would let the claim loop hand the task to
+    /// a second supervisor, and both would launch it. The step always runs to
+    /// its end, so credentials it mints can still be revoked.
+    ///
+    /// Both are polled all the time: a step that stood still with a database
+    /// connection while its renewal waited for one could empty the pool.
+    async fn holding_lease<T>(&self, step: impl Future<Output = T>) -> T {
+        let renewing = async {
+            let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                heartbeat.tick().await;
+                self.touch_lease().await;
+            }
+        };
+        tokio::select! {
+            done = step => done,
+            never = renewing => never,
+        }
     }
 
     /// Extends the task's lease while this supervisor owns it.
