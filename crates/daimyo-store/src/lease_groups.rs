@@ -632,7 +632,15 @@ pub async fn put(
     let mut now = lock_place(conn, &id).await?;
     let new = now.is_none();
     // Work from before the group had a limit: its swarm runs already.
-    let runs = ask.continuing && new && swarm.is_some();
+    let runs = ask.continuing
+        && new
+        && swarm.is_some()
+        && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM leases WHERE follows_swarm = $1)",
+        )
+        .bind(swarm)
+        .fetch_one(&mut *conn)
+        .await?;
     if new {
         if ask.continuing && !runs {
             return Ok(Err(Refusal::NotResting));
@@ -705,7 +713,7 @@ pub async fn put(
         "UPDATE leases SET priority = COALESCE($2, priority),
              fairness_key = COALESCE($3, fairness_key), since = LEAST(COALESCE($4, since), now()),
              wake = CASE WHEN status = 'waiting' THEN COALESCE($5, wake) ELSE wake END,
-             expires_at = CASE WHEN $6 AND status <> 'resting' AND ttl_secs IS NOT NULL
+             expires_at = CASE WHEN status <> 'resting' AND ttl_secs IS NOT NULL
                                THEN now() + make_interval(secs => ttl_secs)
                                ELSE expires_at END
          WHERE id = $1",
@@ -715,7 +723,6 @@ pub async fn put(
     .bind(ask.fairness_key)
     .bind(ask.since)
     .bind(&ask.wake)
-    .bind(true)
     .execute(&mut *conn)
     .await?;
     // Asked again without a number, a place keeps what it follows: the run that

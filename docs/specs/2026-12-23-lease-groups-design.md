@@ -169,7 +169,8 @@ group is back under. It is allowed for
 
 - a key whose place in this group rests: one that held it before and gave it
   back or lost it. A handover to another group does not carry that over;
-- a new key that follows a swarm which is already open. This registers work
+- a new key that follows a swarm which is already open and has no place. This
+  registers work
   from before the limit. It opens no way around the line: whoever may create
   swarms can create one without a place anyway, and registering it only makes
   it count. It is an event of its own, so that it is seen.

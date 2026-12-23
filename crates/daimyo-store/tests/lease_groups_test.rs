@@ -266,6 +266,12 @@ async fn new_work_cannot_call_itself_continuing() {
         ..continuing("old", INTENTS)
     };
     assert_eq!(db.put(old).await.unwrap().state, "held");
+    let twice = Ask {
+        follows: Some(Follows::Swarm("old".to_owned())),
+        ..continuing("twice", INTENTS)
+    };
+    let refused = db.put(twice).await;
+    assert_eq!(refused, Err(Refusal::NotResting), "one place a swarm");
     let view = groups::view(&mut db.conn, ORG, Some(INTENTS)).await;
     assert_eq!(view.unwrap()[0].in_use, 2);
     assert!(db.events().await.contains(&"registered old -".to_owned()));
