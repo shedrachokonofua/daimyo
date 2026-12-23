@@ -43,6 +43,16 @@ COPY harness/strands/continuation.ts harness/strands/main.ts harness/strands/str
 RUN printf '#!/bin/sh\nexec bun /opt/daimyo/sdk/typescript/daimyo-agent-sdk/src/tool.ts "$@"\n' > /usr/local/bin/tool \
     && chmod 0755 /usr/local/bin/tool
 
+# CVE-2026-137199: no directory may hold a cross-spawn older than 7.1.2.
+RUN set -eu; \
+    manifests="$(find / -xdev -path '*/cross-spawn/package.json')"; \
+    test -n "$manifests" || { echo "no cross-spawn found, so the check proves nothing" >&2; exit 1; }; \
+    for manifest in $manifests; do \
+        version="$(jq -er .version "$manifest")"; \
+        dpkg --compare-versions "$version" ge 7.1.2 \
+            || { echo "old cross-spawn $version: $manifest" >&2; exit 1; }; \
+    done
+
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534
 ENV HOME=/workspace/.daimyo/harness/home \

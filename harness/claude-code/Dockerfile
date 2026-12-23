@@ -29,6 +29,8 @@ ARG CLAUDE_CODE_VERSION=2.1.123
 # minor and checksum-verified; bump deliberately.
 ARG KUBECTL_VERSION=v1.36.5
 ARG TARGETARCH=amd64
+# The base image's npm 10 bundles cross-spawn 7.0.6; npm 11 does not use it.
+ARG NPM_VERSION=11.21.3
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -42,6 +44,9 @@ RUN set -eux; \
     kubectl version --client
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN --mount=type=cache,target=/root/.npm \
+    npm install --global --no-fund --no-audit "npm@${NPM_VERSION}" \
+    && npm --version
+RUN --mount=type=cache,target=/root/.npm \
     npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && claude --version
 COPY harness/claude-code/install-native-jobs.ts /opt/daimyo/install-claude-native-jobs.ts
@@ -52,6 +57,14 @@ COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sd
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
+# CVE-2026-137199: no directory may hold a cross-spawn older than 7.1.2.
+RUN set -eu; \
+    manifests="$(find / -xdev -path '*/cross-spawn/package.json')"; \
+    for manifest in $manifests; do \
+        version="$(jq -er .version "$manifest")"; \
+        dpkg --compare-versions "$version" ge 7.1.2 \
+            || { echo "old cross-spawn $version: $manifest" >&2; exit 1; }; \
+    done
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534
 ENV HOME=/workspace/.daimyo/harness/home \

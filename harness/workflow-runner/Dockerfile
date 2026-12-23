@@ -9,7 +9,9 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
     && apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates python3
+    && apt-get install -y --no-install-recommends ca-certificates perl-base python3
+# CVE-2026-13221, CVE-2026-42496, CVE-2026-8376: fixed in perl-base deb13u1.
+RUN dpkg --compare-versions "$(dpkg-query -W -f='${Version}' perl-base)" ge 5.40.1-6+deb13u1
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
