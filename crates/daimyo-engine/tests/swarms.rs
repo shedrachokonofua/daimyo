@@ -5937,6 +5937,158 @@ async fn standalone_roles_scale_a_swarm_without_a_machine() {
     );
 }
 
+/// `n` swarms whose only role keeps one `recon` member, with `recon` on a
+/// harness that `cap` members may use cluster-wide.
+async fn capped_pools(cap: u32, n: usize, min: u32) -> (SwarmHarness, Vec<SwarmId>) {
+    let mut h = SwarmHarness::new().await;
+    Arc::get_mut(&mut h.deps)
+        .expect("deps are not shared yet")
+        .cfg
+        .harness_max_concurrent = [("strands".to_owned(), cap)].into();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE agents SET spec = jsonb_set(spec, '{harness}', '{\"kind\":\"strands\",\"model\":\"m\"}') \
+         WHERE name = 'recon'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let mut swarms = Vec::new();
+    for i in 0..n {
+        let swarm = h
+            .swarms()
+            .create(
+                &h.owner(),
+                &CreateSwarm {
+                    org: h.org.clone(),
+                    project: h.project.clone(),
+                    budget_usd: Some(5.0),
+                    member_turn_budget_usd: Some(1.0),
+                    members: vec![h.member("auth", None, false)],
+                    idempotency_key: format!("k-capped-{i}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let roles = serde_json::from_value(json!({
+            "builder": {"agent": "recon", "operation": "say", "min": min}
+        }))
+        .unwrap();
+        h.swarms()
+            .put_roles(&h.owner(), &swarm.id, &roles)
+            .await
+            .expect("roles");
+        swarms.push(swarm.id);
+    }
+    (h, swarms)
+}
+
+async fn all_builders(h: &SwarmHarness, swarms: &[SwarmId]) -> usize {
+    let mut total = 0;
+    for id in swarms {
+        total += builders(&h.swarms().flat_view(&h.owner(), id).await.unwrap());
+    }
+    total
+}
+
+/// Ticks once and returns how many harness counts it read.
+async fn counts_in_a_tick(h: &SwarmHarness) -> u64 {
+    let before = h.deps.metrics.harness_load_counts_total.get();
+    daimyo_engine::machine_host::tick(&h.deps)
+        .await
+        .expect("tick");
+    h.deps.metrics.harness_load_counts_total.get() - before
+}
+
+// Regression: every pool of every pass counted the whole cluster's sessions,
+// staffed pools included, which was three quarters of the database's work.
+#[tokio::test]
+async fn harness_counts_follow_recruiting_not_the_number_of_pools() {
+    let (h, swarms) = capped_pools(2, 6, 1).await;
+    // Six pools want a member in one pass and the cap admits two.
+    let counts = counts_in_a_tick(&h).await;
+    assert_eq!(
+        all_builders(&h, &swarms).await,
+        2,
+        "the cap holds in a pass"
+    );
+    assert_eq!(counts, 3, "one per recruit, one that found the cap reached");
+    // Four pools stay held back: they share what the pass saw.
+    for _ in 0..3 {
+        assert_eq!(counts_in_a_tick(&h).await, 1);
+    }
+    assert_eq!(all_builders(&h, &swarms).await, 2);
+
+    // A member that leaves frees its slot for exactly one pool.
+    let staffed = {
+        let mut staffed = None;
+        for id in &swarms {
+            let v = h.swarms().flat_view(&h.owner(), id).await.unwrap();
+            if builders(&v) == 1 {
+                staffed = Some(id.clone());
+                break;
+            }
+        }
+        staffed.expect("a staffed swarm")
+    };
+    h.swarms()
+        .remove_member(&h.owner(), &staffed, "builder-1")
+        .await
+        .expect("removed");
+    assert_eq!(all_builders(&h, &swarms).await, 1);
+    counts_in_a_tick(&h).await;
+    assert_eq!(all_builders(&h, &swarms).await, 2);
+}
+
+#[tokio::test]
+async fn a_pool_that_needs_no_member_reads_no_harness_count() {
+    let (h, swarms) = capped_pools(4, 2, 1).await;
+    counts_in_a_tick(&h).await;
+    assert_eq!(all_builders(&h, &swarms).await, 2);
+    for _ in 0..3 {
+        assert_eq!(counts_in_a_tick(&h).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn two_replicas_staff_one_pool_within_the_harness_cap() {
+    let (h, swarms) = capped_pools(2, 1, 4).await;
+    let (a, b) = tokio::join!(
+        daimyo_engine::machine_host::tick(&h.deps),
+        daimyo_engine::machine_host::tick(&h.deps)
+    );
+    a.expect("tick");
+    b.expect("tick");
+    for _ in 0..3 {
+        counts_in_a_tick(&h).await;
+    }
+    assert_eq!(all_builders(&h, &swarms).await, 2);
+}
+
+#[tokio::test]
+async fn an_unreadable_harness_count_recruits_nobody_until_it_reads() {
+    let (h, swarms) = capped_pools(2, 1, 1).await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("ALTER TABLE sessions RENAME COLUMN evict_requested_at TO evict_requested_at_gone")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let before = h.deps.metrics.harness_load_counts_total.get();
+    let _ = daimyo_engine::machine_host::tick(&h.deps).await;
+    assert!(
+        h.deps.metrics.harness_load_counts_total.get() > before,
+        "the pass tried to count"
+    );
+    sqlx::query("ALTER TABLE sessions RENAME COLUMN evict_requested_at_gone TO evict_requested_at")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(all_builders(&h, &swarms).await, 0);
+    counts_in_a_tick(&h).await;
+    assert_eq!(all_builders(&h, &swarms).await, 1);
+}
+
 // `requestBoard.resultSchema` reaches the item like a workflow board
 // request's: a `done` result must satisfy it; a schema that does not
 // compile is refused when the machine is attached.

@@ -189,33 +189,33 @@ pub(crate) async fn record_agent_quota_exhausted(
     }
 }
 
-/// Resolves each candidate agent's `harness.kind` in `swarm`'s org and counts
-/// cluster-wide active sessions + non-session tasks per `harness.kind` across
-/// all orgs (using an RLS-bypassing `engine_conn`).
-async fn load_global_harness_state(
-    conn: &mut sqlx::PgConnection,
+/// The `harness.kind` of each of `agents` in `swarm`'s org.
+async fn load_agent_harnesses(
+    conn: &mut PgConnection,
     swarm: &str,
     agents: &[String],
-) -> Result<(BTreeMap<String, String>, BTreeMap<String, u32>), sqlx::Error> {
-    let mut agent_harnesses = BTreeMap::new();
-    if !agents.is_empty() {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT a.name, a.spec->'harness'->>'kind' \
-             FROM swarms sw \
-             JOIN agents a ON a.org_id = sw.org_id \
-             WHERE sw.id = $1 \
-               AND a.name = ANY($2::text[]) \
-               AND a.spec->'harness'->>'kind' IS NOT NULL",
-        )
-        .bind(swarm)
-        .bind(agents)
-        .fetch_all(&mut *conn)
-        .await?;
-        for (name, kind) in rows {
-            agent_harnesses.insert(name, kind);
-        }
-    }
+) -> Result<BTreeMap<String, String>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT a.name, a.spec->'harness'->>'kind' \
+         FROM swarms sw \
+         JOIN agents a ON a.org_id = sw.org_id \
+         WHERE sw.id = $1 \
+           AND a.name = ANY($2::text[]) \
+           AND a.spec->'harness'->>'kind' IS NOT NULL",
+    )
+    .bind(swarm)
+    .bind(agents)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
 
+/// Counts active sessions and non-session tasks per `harness.kind`, across
+/// every swarm and org because the caps are cluster-wide (needs an
+/// RLS-bypassing `engine_conn`).
+async fn load_harness_counts(
+    conn: &mut PgConnection,
+) -> Result<BTreeMap<String, u32>, sqlx::Error> {
     let counts: Vec<(String, i64)> = sqlx::query_as(
         "SELECT harness_kind, SUM(cnt)::bigint AS total FROM ( \
            SELECT a.spec->'harness'->>'kind' AS harness_kind, COUNT(*)::bigint AS cnt \
@@ -248,13 +248,66 @@ async fn load_global_harness_state(
     .fetch_all(&mut *conn)
     .await?;
 
-    let mut global_by_harness = BTreeMap::new();
-    for (kind, total) in counts {
-        let clamped = u32::try_from(total.max(0)).unwrap_or(u32::MAX);
-        global_by_harness.insert(kind, clamped);
+    Ok(counts
+        .into_iter()
+        .map(|(kind, total)| (kind, u32::try_from(total.max(0)).unwrap_or(u32::MAX)))
+        .collect())
+}
+
+/// What one reconcile pass has seen of the cluster-wide harness load.
+///
+/// The count is read only for a role that wants a member and may pick an
+/// agent whose harness is capped. A pool the caps hold back is refused on
+/// what the pass already saw; whatever is about to be recruited is chosen on
+/// a count read just before, which includes this pass's earlier recruits and
+/// other replicas'. The cap is not locked: two replicas that count at the
+/// same moment can each recruit.
+#[derive(Default)]
+struct HarnessLoad {
+    seen: Option<BTreeMap<String, u32>>,
+}
+
+impl HarnessLoad {
+    async fn count(
+        &mut self,
+        deps: &EngineDeps,
+        conn: &mut PgConnection,
+    ) -> Result<&BTreeMap<String, u32>, sqlx::Error> {
+        deps.metrics.harness_load_counts_total.inc();
+        let counts = load_harness_counts(conn).await?;
+        Ok(self.seen.insert(counts))
     }
 
-    Ok((agent_harnesses, global_by_harness))
+    /// The entry to recruit for `spec` now, or `None` when every candidate is
+    /// capped or cooling down.
+    async fn select(
+        &mut self,
+        deps: &EngineDeps,
+        conn: &mut PgConnection,
+        swarm: &str,
+        spec: &RoleSpec,
+        active_by_agent: &BTreeMap<String, u32>,
+        agent_harnesses: &BTreeMap<String, String>,
+    ) -> Result<Option<RoleAgentSpec>, sqlx::Error> {
+        let caps = &deps.cfg.harness_max_concurrent;
+        let pick = |counts: &BTreeMap<String, u32>| {
+            spec.select_entry_with_limits(swarm, active_by_agent, agent_harnesses, counts, caps)
+        };
+        let capped = spec.entries().iter().any(|entry| {
+            agent_harnesses
+                .get(entry.agent.as_str())
+                .is_some_and(|harness| caps.contains_key(harness))
+        });
+        if !capped {
+            return Ok(pick(&BTreeMap::new()));
+        }
+        if let Some(seen) = &self.seen
+            && pick(seen).is_none()
+        {
+            return Ok(None);
+        }
+        Ok(pick(self.count(deps, conn).await?))
+    }
 }
 
 /// One candidate agent inside a role pool's ordered priority list.
@@ -927,18 +980,20 @@ pub(crate) async fn apply_effect(
                 .into_iter()
                 .map(|e| e.agent.as_str().to_owned())
                 .collect();
-            let (agent_harnesses, global_by_harness) =
-                load_global_harness_state(conn, swarm.as_str(), &candidate_agents)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            let entry = spec
-                .select_entry_with_limits(
+            let agent_harnesses = load_agent_harnesses(conn, swarm.as_str(), &candidate_agents)
+                .await
+                .map_err(|e| e.to_string())?;
+            let entry = HarnessLoad::default()
+                .select(
+                    deps,
+                    conn,
                     swarm.as_str(),
+                    spec,
                     &active_by_agent,
                     &agent_harnesses,
-                    &global_by_harness,
-                    &deps.cfg.harness_max_concurrent,
                 )
+                .await
+                .map_err(|e| e.to_string())?
                 .ok_or_else(|| {
                     format!("role `{role}` has no available agent (capped or cooling down)")
                 })?;
@@ -1043,6 +1098,7 @@ pub(crate) async fn reconcile(deps: &Arc<EngineDeps>, scan: &mut Scan) -> Result
     scan.pools = page(&mut pools, usize::from(PAGE), |p| {
         (p.swarm.clone(), p.machine)
     });
+    let mut load = HarnessLoad::default();
     for row in pools {
         let roles: BTreeMap<String, RoleSpec> =
             serde_json::from_value(row.roles).unwrap_or_default();
@@ -1050,7 +1106,7 @@ pub(crate) async fn reconcile(deps: &Arc<EngineDeps>, scan: &mut Scan) -> Result
             principal: &row.principal,
             swarm: &row.swarm,
         };
-        match reconcile_pools(deps, pool, &roles).await {
+        match reconcile_pools(deps, pool, &roles, &mut load).await {
             Ok(changed) => worked |= changed,
             Err(problem) => warn!(swarm = %row.swarm, ?problem, "swarm role pool reconcile failed"),
         }
@@ -1117,6 +1173,7 @@ async fn reconcile_pools(
     deps: &Arc<EngineDeps>,
     pool_of: Pool<'_>,
     roles: &BTreeMap<String, RoleSpec>,
+    load: &mut HarnessLoad,
 ) -> Result<bool, Problem> {
     let principal: Principal = serde_json::from_value(pool_of.principal.clone())
         .map_err(|e| Problem::new(ProblemKind::Internal).with_detail(e.to_string()))?;
@@ -1126,14 +1183,7 @@ async fn reconcile_pools(
         .map_err(|e: daimyo_types::ids::IdError| {
             Problem::new(ProblemKind::Internal).with_detail(e.to_string())
         })?;
-    let candidate_agents: Vec<String> = roles
-        .values()
-        .flat_map(|spec| spec.entries())
-        .map(|entry| entry.agent.as_str().to_owned())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let (members, board, agent_harnesses, mut global_by_harness) = {
+    let (members, board, agent_harnesses) = {
         let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
         let members = machines::swarm_members(&mut conn, swarm.as_str())
             .await
@@ -1141,16 +1191,30 @@ async fn reconcile_pools(
         let board = daimyo_store::swarm_roles::pool_items(&mut conn, swarm.as_str())
             .await
             .map_err(unavailable)?;
-        let mut all_agents: BTreeSet<String> = candidate_agents.into_iter().collect();
-        for m in &members {
-            all_agents.insert(m.agent.clone());
-        }
-        let all_agents_vec: Vec<String> = all_agents.into_iter().collect();
-        let (agent_harnesses, global_by_harness) =
-            load_global_harness_state(&mut conn, swarm.as_str(), &all_agents_vec)
+        // Harnesses decide who is recruited and who takes queued work. A
+        // pool at `min` with nothing queued for it does neither.
+        let staffing = roles.iter().any(|(role, spec)| {
+            let size = members
+                .iter()
+                .filter(|m| alias_in_role(&m.alias, role))
+                .count();
+            size < spec.min as usize || board.iter().any(|item| item.waits_for(role))
+        });
+        let agent_harnesses = if staffing {
+            let agents: BTreeSet<String> = roles
+                .values()
+                .flat_map(RoleSpec::entries)
+                .map(|entry| entry.agent.as_str().to_owned())
+                .chain(members.iter().map(|m| m.agent.clone()))
+                .collect();
+            let agents: Vec<String> = agents.into_iter().collect();
+            load_agent_harnesses(&mut conn, swarm.as_str(), &agents)
                 .await
-                .map_err(unavailable)?;
-        (members, board, agent_harnesses, global_by_harness)
+                .map_err(unavailable)?
+        } else {
+            BTreeMap::new()
+        };
+        (members, board, agent_harnesses)
     };
     let swarms_api = Swarms::new(deps.clone());
     let taken: BTreeSet<String> = members.iter().map(|m| m.alias.clone()).collect();
@@ -1179,13 +1243,20 @@ async fn reconcile_pools(
         let mut size = u32::try_from(pool.len()).unwrap_or(u32::MAX);
         // `min`: always this many (selecting highest-priority non-cooled agent).
         while size < spec.min {
-            let Some(entry) = spec.select_entry_with_limits(
-                swarm.as_str(),
-                &active_by_agent,
-                &agent_harnesses,
-                &global_by_harness,
-                &deps.cfg.harness_max_concurrent,
-            ) else {
+            let picked = {
+                let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+                load.select(
+                    deps,
+                    &mut conn,
+                    swarm.as_str(),
+                    spec,
+                    &active_by_agent,
+                    &agent_harnesses,
+                )
+                .await
+                .map_err(unavailable)?
+            };
+            let Some(entry) = picked else {
                 break;
             };
             let alias = next_alias(role, &taken);
@@ -1195,9 +1266,6 @@ async fn reconcile_pools(
                     *active_by_agent
                         .entry(entry.agent.as_str().to_owned())
                         .or_default() += 1;
-                    if let Some(harness) = agent_harnesses.get(entry.agent.as_str()) {
-                        *global_by_harness.entry(harness.clone()).or_default() += 1;
-                    }
                 }
                 // Another engine replica recruited this alias concurrently.
                 Err(p) if p.kind == ProblemKind::Conflict => {}
@@ -1214,12 +1282,7 @@ async fn reconcile_pools(
             .filter(|a| !busy.contains(a))
             .collect();
         let capacity = idle.len();
-        let queued: Vec<_> = board
-            .iter()
-            .filter(|i| {
-                i.status == "open" && i.assignee.is_none() && i.role.as_deref() == Some(role)
-            })
-            .collect();
+        let queued: Vec<_> = board.iter().filter(|i| i.waits_for(role)).collect();
         for item in &queued {
             let Some(alias) = idle.pop() else { break };
             let id: SwarmItemId = item.id.parse().map_err(|e: daimyo_types::ids::IdError| {
@@ -1259,13 +1322,20 @@ async fn reconcile_pools(
         // `scaleOn: board`: grow by what waits, up to `max`.
         if grow > 0 {
             for _ in 0..grow {
-                let Some(entry) = spec.select_entry_with_limits(
-                    swarm.as_str(),
-                    &active_by_agent,
-                    &agent_harnesses,
-                    &global_by_harness,
-                    &deps.cfg.harness_max_concurrent,
-                ) else {
+                let picked = {
+                    let mut conn = deps.store.engine_conn().await.map_err(unavailable)?;
+                    load.select(
+                        deps,
+                        &mut conn,
+                        swarm.as_str(),
+                        spec,
+                        &active_by_agent,
+                        &agent_harnesses,
+                    )
+                    .await
+                    .map_err(unavailable)?
+                };
+                let Some(entry) = picked else {
                     break;
                 };
                 let alias = next_alias(role, &taken);
@@ -1275,9 +1345,6 @@ async fn reconcile_pools(
                         *active_by_agent
                             .entry(entry.agent.as_str().to_owned())
                             .or_default() += 1;
-                        if let Some(harness) = agent_harnesses.get(entry.agent.as_str()) {
-                            *global_by_harness.entry(harness.clone()).or_default() += 1;
-                        }
                     }
                     Err(p) if p.kind == ProblemKind::Conflict => {}
                     Err(p) => return Err(p),

@@ -84,6 +84,13 @@ pub struct PoolItem {
     pub version: i64,
 }
 
+impl PoolItem {
+    /// Whether the item is queued for any member of `role`.
+    pub fn waits_for(&self, role: &str) -> bool {
+        self.status == "open" && self.assignee.is_none() && self.role.as_deref() == Some(role)
+    }
+}
+
 /// Keep the same oldest-first order as the board view.
 pub async fn pool_items(conn: &mut PgConnection, swarm: &str) -> Result<Vec<PoolItem>> {
     Ok(sqlx::query_as(

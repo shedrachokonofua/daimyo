@@ -323,6 +323,8 @@ pub struct Metrics {
     outbox_failing_rows: IntGaugeVec,
     outbox_dead_rows_total: IntCounterVec,
     pub(crate) supervision: IntGaugeVec,
+    /// Cluster-wide harness counts read to staff a role under a harness cap.
+    pub harness_load_counts_total: prometheus::IntCounter,
     nats_up: prometheus::IntGauge,
     task_duration_seconds: HistogramVec,
     outbox_lag_seconds: HistogramVec,
@@ -578,6 +580,14 @@ impl Metrics {
         registry
             .register(Box::new(supervision.clone()))
             .expect("unique metric");
+        let harness_load_counts_total = prometheus::IntCounter::new(
+            "daimyo_harness_load_counts_total",
+            "Cluster-wide harness counts read to staff a role under a harness cap.",
+        )
+        .expect("metric names are valid");
+        registry
+            .register(Box::new(harness_load_counts_total.clone()))
+            .expect("unique metric");
         let nats_up = prometheus::IntGauge::new(
             "daimyo_nats_up",
             "1 when NATS answered the last readiness check, else 0.",
@@ -669,6 +679,7 @@ impl Metrics {
             outbox_failing_rows,
             outbox_dead_rows_total,
             supervision,
+            harness_load_counts_total,
             nats_up,
             task_duration_seconds,
             outbox_lag_seconds,
