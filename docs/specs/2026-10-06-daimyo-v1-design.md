@@ -1307,6 +1307,7 @@ The contract for consumers: the payload `sequence` is authoritative. Apply event
 
 One durable pull consumer per org on `TRIGGERS` and on task and workflow state subjects. For each message the consumer evaluates every `Agent` and `Workflow` trigger and every open `event_waits` row whose subject matches, using their CEL filters; it starts tasks and workflow runs with the message ID as idempotency key, completes matching event waits, commits, and only then acknowledges the message. Trigger and wait subjects (with NATS `*`/`>` wildcards for triggers, exact for waits) match the NATS subject the message arrived on, never the CloudEvent `subject` attribute: the attribute is a resource path (`agents/<agent>/tasks/<id>`) the publisher chooses. A trigger on `daimyo.<org>.tasks.<project>.<agent>.>` with filter `event.data.state == "succeeded"` fires when a task of that agent succeeds.
 
+The triggers are read before messages are fetched. While they cannot be read, nothing is fetched, so messages stay in the stream without using up deliveries. An event for a trigger with `batchWindow` joins each batch once (`idempotency_keys`, scope `workflow_trigger_batches`), so a redelivery after the batch started its run opens no second one.
 
 ### 12.6 Schedules
 

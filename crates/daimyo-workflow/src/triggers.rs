@@ -24,7 +24,7 @@ use async_nats::jetstream::consumer::{AckPolicy, DeliverPolicy};
 use chrono::Utc;
 use daimyo_store::log_wake::LogWake;
 use daimyo_store::workflow_trigger_batches::{self, EnqueueTriggerBatch};
-use daimyo_store::{agents, orgs, workflows};
+use daimyo_store::{agents, idempotency, orgs, workflows};
 use daimyo_types::crd::{AgentSpec, MAX_BATCH_MAX_EVENTS, TriggerOverlap, WorkflowSpec};
 use daimyo_types::events::CloudEvent;
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
@@ -52,6 +52,9 @@ const BATCH: usize = 32;
 const FETCH_WAIT: Duration = Duration::from_secs(1);
 /// Cap on redeliveries before JetStream quarantines a poison message.
 const MAX_DELIVER: i64 = 10;
+/// Idempotency scope of `<event>/<workflow>/<trigger index>`: the batch the
+/// event was added to.
+const BATCHED_SCOPE: &str = "workflow_trigger_batches";
 /// How long an unacknowledged message waits before redelivery.
 const ACK_WAIT: Duration = Duration::from_secs(30);
 
@@ -233,7 +236,11 @@ impl TriggerConsumer {
         &self,
         org: &OrgName,
     ) -> Result<usize, crate::error::TriggerError> {
-        let triggers = self.load_triggers(org).await;
+        // Before the claim, which takes the batches out of the table.
+        let triggers = self
+            .load_triggers(org)
+            .await
+            .map_err(|err| crate::error::TriggerError::Store(err.to_string()))?;
         self.flush_due_batches_with(org, &triggers).await
     }
 
@@ -461,6 +468,17 @@ impl TriggerConsumer {
         org: &OrgName,
         consumer: async_nats::jetstream::consumer::PullConsumer,
     ) -> usize {
+        // The org's triggers are loaded once per batch and shared by the
+        // messages in it. They come before the fetch: while they cannot be
+        // read, the messages stay in the stream and spend none of their
+        // `MAX_DELIVER` deliveries. The next round tries again.
+        let triggers = match self.load_triggers(org).await {
+            Ok(triggers) => triggers,
+            Err(err) => {
+                warn!(org = %org, error = %err, "triggers not read; events stay queued");
+                return 0;
+            }
+        };
         let Ok(mut batch) = consumer
             .fetch()
             .max_messages(BATCH)
@@ -470,9 +488,6 @@ impl TriggerConsumer {
         else {
             return 0;
         };
-        // The org's triggers are loaded once per batch and shared by the
-        // messages in it.
-        let triggers = self.load_triggers(org).await;
         let mut handled = 0;
         while let Some(message) = batch.next().await {
             let Ok(message) = message else {
@@ -491,19 +506,14 @@ impl TriggerConsumer {
     }
 
     /// Loads the org's agent and workflow trigger sets for one batch.
-    async fn load_triggers(&self, org: &OrgName) -> LoadedTriggers {
-        let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            return LoadedTriggers::default();
-        };
-        let agent_rows = agents::list(&mut tx, org.as_str())
-            .await
-            .unwrap_or_default();
-        let workflow_rows = workflows::list_by_org(&mut tx, org.as_str())
-            .await
-            .unwrap_or_default();
-        let machine_rows = daimyo_store::machine_triggers::active(&mut tx, org.as_str())
-            .await
-            .unwrap_or_default();
+    ///
+    /// A failure is never an empty set: an event no trigger matches is
+    /// acknowledged and gone.
+    async fn load_triggers(&self, org: &OrgName) -> daimyo_store::Result<LoadedTriggers> {
+        let mut tx = self.deps.store.engine_tx().await?;
+        let agent_rows = agents::list(&mut tx, org.as_str()).await?;
+        let workflow_rows = workflows::list_by_org(&mut tx, org.as_str()).await?;
+        let machine_rows = daimyo_store::machine_triggers::active(&mut tx, org.as_str()).await?;
         drop(tx);
         let mut loaded = LoadedTriggers {
             machines: machine_rows,
@@ -532,7 +542,7 @@ impl TriggerConsumer {
                 .workflows
                 .push((row.name, spec.project, spec.triggers));
         }
-        loaded
+        Ok(loaded)
     }
 
     /// Handles one message that arrived on the NATS `subject`: triggers, then
@@ -606,6 +616,17 @@ impl TriggerConsumer {
                     let Ok(mut tx) = self.deps.store.engine_tx().await else {
                         return false;
                     };
+                    // A redelivered event is already in a batch, which may have
+                    // started its run and be gone.
+                    let once = format!("{}/{name}/{trigger_index}", event.id);
+                    match idempotency::get(&mut tx, org.as_str(), BATCHED_SCOPE, &once).await {
+                        Ok(None) => {}
+                        Ok(Some(_)) => continue,
+                        Err(err) => {
+                            warn!(org = %org, workflow = %name, error = %err, "trigger batch not read; leaving unacked");
+                            return false;
+                        }
+                    }
                     let row = match workflow_trigger_batches::enqueue_trigger_batch(
                         &mut tx,
                         &EnqueueTriggerBatch {
@@ -634,6 +655,13 @@ impl TriggerConsumer {
                             return false;
                         }
                     };
+                    if let Err(err) =
+                        idempotency::insert(&mut tx, org.as_str(), BATCHED_SCOPE, &once, &row.id)
+                            .await
+                    {
+                        warn!(org = %org, workflow = %name, error = %err, "failed to record a batched trigger event; leaving unacked");
+                        return false;
+                    }
                     if let Err(err) = tx.commit().await {
                         warn!(
                             org = %org,

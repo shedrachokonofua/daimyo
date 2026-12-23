@@ -1668,3 +1668,145 @@ async fn machine_trigger_subscriptions_deliver_matching_events_once() {
         Some(format!("trigger:pushes:{}", wanted.id).as_str())
     );
 }
+
+/// Runs `during` while the org's triggers cannot be read, although every other
+/// query works.
+async fn with_unreadable_triggers<T>(world: &World, during: impl Future<Output = T>) -> T {
+    let rename = async |sql: &'static str| {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        sqlx::query(sql).execute(&mut *tx).await.expect("rename");
+        tx.commit().await.expect("commit");
+    };
+    rename("ALTER TABLE agents RENAME TO agents_away").await;
+    let out = during.await;
+    rename("ALTER TABLE agents_away RENAME TO agents").await;
+    out
+}
+
+async fn runs_of(world: &World, workflow: &str) -> usize {
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    workflow_runs::list_by_workflow(&mut tx, world.org.as_str(), workflow, None, 10)
+        .await
+        .expect("list")
+        .len()
+}
+
+fn ext_event(world: &World, subject: &str) -> CloudEvent {
+    CloudEvent::new(
+        format!("/orgs/{}/webhooks/ci", world.org),
+        subject.to_owned(),
+        "daimyo.ext.v1",
+        1,
+        json!({"alert": "cpu"}),
+    )
+}
+
+/// An event that arrives while the triggers cannot be read stays in the queue
+/// and starts its run afterwards.
+#[tokio::test]
+async fn an_event_waits_while_the_triggers_cannot_be_read() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.ci", world.org);
+    world
+        .mirror_workflow(
+            "started",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{"subject": subject.clone()}],
+                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+    world.publish(&ext_event(&world, &subject), &subject).await;
+    let taken = with_unreadable_triggers(&world, async {
+        let mut taken = 0;
+        for _ in 0..3 {
+            taken += consumer.poll_org(&world.org).await.expect("poll");
+        }
+        taken
+    })
+    .await;
+    assert_eq!(
+        taken, 0,
+        "no delivery is spent on an event nobody can match"
+    );
+    world.drain(&consumer, 1).await;
+    assert_eq!(runs_of(&world, "started").await, 1);
+}
+
+/// A stored batch survives a flush during which the triggers cannot be read.
+#[tokio::test]
+async fn a_batch_waits_while_the_triggers_cannot_be_read() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.ci", world.org);
+    world
+        .mirror_workflow(
+            "batched",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{"subject": subject.clone(), "batchWindow": "1s"}],
+                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let event = serde_json::to_value(ext_event(&world, &subject)).expect("event");
+    let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+    daimyo_store::workflow_trigger_batches::enqueue_trigger_batch(
+        &mut tx,
+        &daimyo_store::workflow_trigger_batches::EnqueueTriggerBatch {
+            id: &ulid::Ulid::generate().to_string(),
+            org: world.org.as_str(),
+            workflow: "batched",
+            project: "siege",
+            trigger_index: 0,
+            trigger_key: "default",
+            event: &event,
+            now: past,
+            flush_at: past,
+            max_events: 20,
+        },
+    )
+    .await
+    .expect("enqueue");
+    tx.commit().await.expect("commit");
+    let flushed = with_unreadable_triggers(&world, consumer.flush_due_batches(&world.org)).await;
+    assert!(flushed.is_err(), "the failure is reported: {flushed:?}");
+    assert_eq!(
+        consumer.flush_due_batches(&world.org).await.expect("flush"),
+        1
+    );
+    assert_eq!(runs_of(&world, "batched").await, 1);
+}
+
+/// An event delivered again after its batch started a run does not open
+/// another batch.
+#[tokio::test]
+async fn a_redelivered_event_starts_no_second_batch() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.ci", world.org);
+    world
+        .mirror_workflow(
+            "batched",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{
+                    "subject": subject.clone(), "batchWindow": "5m", "batchMaxEvents": 1
+                }],
+                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+    let event = ext_event(&world, &subject);
+    for delivery in 1..=2 {
+        world.publish(&event, &subject).await;
+        world.drain(&consumer, delivery).await;
+        assert_eq!(runs_of(&world, "batched").await, 1, "delivery {delivery}");
+    }
+}
