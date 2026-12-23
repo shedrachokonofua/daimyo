@@ -22,6 +22,8 @@ ARG AGY_URL="https://storage.googleapis.com/antigravity-public/antigravity-cli/1
 ARG AGY_SHA512="30b9f46b8d3574f6b264ea4599d98ef026e32b46e0bcb1605221d8e2796968adf7ab5e5fafefde73719bca5fc3cc481fdc2716061d0463c76961533e3ebcf2c0"
 ARG KUBECTL_VERSION=v1.36.5
 ARG TARGETARCH=amd64
+# The base image's npm 10 bundles cross-spawn 7.0.6; npm 11 does not use it.
+ARG NPM_VERSION=11.21.3
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
@@ -44,11 +46,37 @@ RUN set -eux; \
     rm -f /tmp/agy.tar.gz /tmp/antigravity; \
     agy --version
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN --mount=type=cache,target=/root/.npm \
+    npm install --global --no-fund --no-audit "npm@${NPM_VERSION}" \
+    && npm --version
 WORKDIR /opt/daimyo/sdk
 COPY sdk/typescript/daimyo-agent-sdk/package.json sdk/typescript/daimyo-agent-sdk/bun.lock ./
 RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
+# CVE-2026-137199: npm must match NPM_VERSION and any cross-spawn copy must be >=7.1.2 <8.0.0.
+RUN NPM_VERSION="${NPM_VERSION}" bun -e ' \
+    import { readFileSync } from "node:fs"; \
+    const npmRoot = Bun.spawnSync(["npm", "root", "-g"], { stdout: "pipe", stderr: "pipe" }); \
+    if (npmRoot.exitCode !== 0) { console.error("npm root -g failed:", npmRoot.stderr.toString()); process.exit(1); } \
+    const rootDir = npmRoot.stdout.toString().trim(); \
+    if (!rootDir) { console.error("npm root -g returned empty path"); process.exit(1); } \
+    const npmManifest = `${rootDir}/npm/package.json`; \
+    const npmPkg = JSON.parse(readFileSync(npmManifest, "utf8")); \
+    if (npmPkg?.name !== "npm" || npmPkg?.version !== process.env.NPM_VERSION) { \
+        console.error(`unexpected npm ${String(npmPkg?.name)}@${String(npmPkg?.version)}: ${npmManifest}`); process.exit(1); \
+    } \
+    const found = Bun.spawnSync(["find", "/", "-xdev", "-path", "*/cross-spawn/package.json", "-print0"], { stdout: "pipe", stderr: "pipe" }); \
+    if (found.exitCode !== 0) { console.error("find failed:", found.stderr.toString()); process.exit(1); } \
+    const manifests = found.stdout.toString().split("\0").filter(Boolean); \
+    for (const manifest of manifests) { \
+        const pkg = JSON.parse(readFileSync(manifest, "utf8")); \
+        if (typeof pkg?.version !== "string" || !Bun.semver.satisfies(pkg.version, ">=7.1.2 <8.0.0")) { \
+            console.error(`disallowed cross-spawn ${String(pkg?.version)}: ${manifest}`); process.exit(1); \
+        } \
+    } \
+    console.log(`cross-spawn guard ok (npm@${npmPkg.version}, ${manifests.length} cross-spawn copies)`); \
+'
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534
 ENV HOME=/workspace/.daimyo/harness/agy-home \

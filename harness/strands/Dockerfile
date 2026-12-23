@@ -43,6 +43,22 @@ COPY harness/strands/continuation.ts harness/strands/main.ts harness/strands/str
 RUN printf '#!/bin/sh\nexec bun /opt/daimyo/sdk/typescript/daimyo-agent-sdk/src/tool.ts "$@"\n' > /usr/local/bin/tool \
     && chmod 0755 /usr/local/bin/tool
 
+# CVE-2026-137199: every cross-spawn copy must be >=7.1.2 <8.0.0, and strands must find at least one.
+RUN bun -e ' \
+    import { readFileSync } from "node:fs"; \
+    const found = Bun.spawnSync(["find", "/", "-xdev", "-path", "*/cross-spawn/package.json", "-print0"], { stdout: "pipe", stderr: "pipe" }); \
+    if (found.exitCode !== 0) { console.error("find failed:", found.stderr.toString()); process.exit(1); } \
+    const manifests = found.stdout.toString().split("\0").filter(Boolean); \
+    if (manifests.length === 0) { console.error("no cross-spawn found, so the check proves nothing"); process.exit(1); } \
+    for (const manifest of manifests) { \
+        const pkg = JSON.parse(readFileSync(manifest, "utf8")); \
+        if (typeof pkg?.version !== "string" || !Bun.semver.satisfies(pkg.version, ">=7.1.2 <8.0.0")) { \
+            console.error(`disallowed cross-spawn ${String(pkg?.version)}: ${manifest}`); process.exit(1); \
+        } \
+    } \
+    console.log(`cross-spawn guard ok (${manifests.length} copies)`); \
+'
+
 RUN mkdir -p /workspace && chown 65534:65534 /workspace
 USER 65534:65534
 ENV HOME=/workspace/.daimyo/harness/home \
