@@ -55,6 +55,7 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
     bun install --frozen-lockfile --production
 COPY sdk/typescript/daimyo-agent-sdk/src ./src
 # CVE-2026-137199: npm must match NPM_VERSION and any cross-spawn copy must be >=7.1.2 <8.0.0.
+# This guard keeps npm 10 and cross-spawn versions below 7.1.2 (or outside 7.x) out of the image.
 RUN NPM_VERSION="${NPM_VERSION}" bun -e ' \
     import { readFileSync } from "node:fs"; \
     const npmRoot = Bun.spawnSync(["npm", "root", "-g"], { stdout: "pipe", stderr: "pipe" }); \

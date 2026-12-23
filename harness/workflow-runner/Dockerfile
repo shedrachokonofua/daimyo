@@ -11,6 +11,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates perl-base python3
 # CVE-2026-13221, CVE-2026-42496, CVE-2026-8376: fixed in perl-base deb13u1.
+# This guard keeps perl-base versions below 5.40.1-6+deb13u1 out of the image.
 RUN set -eu; \
     status="$(dpkg-query -W -f='${db:Status-Status}' perl-base)"; \
     test "$status" = installed || { echo "perl-base status is '${status}', expected installed" >&2; exit 1; }; \
