@@ -915,8 +915,18 @@ async fn command_task_persists_result_before_pod_teardown() {
     });
 
     let done = wait_for_state(&admission, &principal, &created.id, TaskState::Succeeded).await;
-    // Give teardown a moment after Succeeded is persisted.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Teardown follows the persisted result, so wait for it rather than for a fixed time.
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while observer
+            .observed_states_at_finish
+            .lock()
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     shutdown.cancel();
     let _ = handle.await;
 
