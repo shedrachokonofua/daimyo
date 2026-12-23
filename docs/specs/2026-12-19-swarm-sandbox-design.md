@@ -203,6 +203,18 @@ as harness scratch paths.
   (hashes; it skips the workspace exclusions, and the server's filter still
   decides what is covered), `put`, `remove` and `pull`. Links are content
   and are never followed, as with `LocalDir`.
+- **Transport.** Kata loses the end of an exec's stdin, or everything past
+  the next 32 KiB of its stdout, once that stdin is closed. So no operation
+  depends on that end. A request up to 32 KiB travels in argv with no exec
+  stdin; `pull` and `remove` are cut to fit (24 KiB of paths, 16 MiB of
+  bodies). A larger request (`put`, a big `write`) states its length: the
+  container reads that many bytes and closes the command's stdin itself,
+  while the exec stdin stays open until the output has drained. Each
+  operation is also bounded inside the container (`timeout`), because
+  aborting an exec leaves its process running.
+- **A caller that leaves.** A sync or a restore runs to its end even when the
+  request that asked for it is gone (a checkpoint waits only 20 seconds). The
+  next sync of the session waits for it and then saves what is new.
 
 ## Calls
 

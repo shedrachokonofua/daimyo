@@ -1,0 +1,334 @@
+//! Workspace saves over a fake `pods/exec` that breaks the way Kata
+//! Containers does: once the client closes an exec's stdin, the command never
+//! sees that end and at most 32 KiB more of its stdout arrive.
+//!
+//! The commands themselves run for real, with a Python stand-in for the
+//! Linux-only `daimyo-exec target`.
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use chrono::Utc;
+use daimyo_exec::proto::{TargetReply, TargetRequest};
+use daimyo_store::Store;
+use daimyo_store::sandboxes::{OwnerKind, SandboxRow, SandboxState};
+use daimyo_vfs::backends::journal::JournalBackend;
+use daimyo_vfs::{Exclusions, Filter, WorkspaceBackend};
+use futures::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+use super::swarm_sandbox_vfs::{BODY_BATCH, ExecRunner, MemberTarget, TargetRunner};
+use super::{SandboxConfig, SandboxService};
+use crate::manifest::EXEC_BIN;
+
+const HELPER: &str = r#"
+import base64, hashlib, json, os, signal, sys
+work, req = os.environ["FAKE_WORK"], json.loads(sys.stdin.buffer.read())
+if os.path.exists(work + ".die"): os.remove(work + ".die"); os.kill(os.getpid(), signal.SIGKILL)
+root = os.path.join(work, req["root"])
+b64 = lambda b: base64.b64encode(b).decode()
+read = lambda p: open(os.path.join(root, p), "rb").read()
+if req["op"] == "scan":
+    out = {"result": "tree", "entries": []}
+    for d, _, files in os.walk(root):
+        for f in files:
+            p = os.path.relpath(os.path.join(d, f), root); body = read(p)
+            out["entries"].append({"path": p, "size": len(body), "sha256": hashlib.sha256(body).hexdigest()})
+    out["entries"].sort(key=lambda e: e["path"])
+elif req["op"] == "pull":
+    out = {"result": "entries", "entries": [{"path": p, "content": b64(read(p))} for p in req["paths"]]}
+elif req["op"] == "put":
+    for e in req["entries"]:
+        p = os.path.join(root, e["path"]); os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "wb").write(base64.b64decode(e["content"]))
+    out = {"result": "done"}
+elif req["op"] == "remove":
+    for p in req["paths"]: os.remove(os.path.join(root, p))
+    out = {"result": "done"}
+sys.stdout.write(json.dumps(out) + "\n")
+"#;
+
+/// Kata's cap on what still arrives once an exec's stdin was closed.
+const AFTER_CLOSE: usize = 32 * 1024;
+
+struct Kata {
+    dir: tempfile::TempDir,
+    execs: AtomicUsize,
+    /// Execs that attached a stdin.
+    with_stdin: AtomicUsize,
+    /// Execs whose stdin the client closed before the output had ended.
+    closed_early: AtomicUsize,
+}
+
+impl Kata {
+    async fn start() -> (Arc<Self>, SandboxService) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("work")).unwrap();
+        std::fs::write(dir.path().join("helper.py"), HELPER).unwrap();
+        let kata = Arc::new(Self {
+            dir,
+            execs: AtomicUsize::new(0),
+            with_stdin: AtomicUsize::new(0),
+            closed_early: AtomicUsize::new(0),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let served = kata.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(served.clone().serve(stream));
+            }
+        });
+        let kube = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
+        // An exec touches no table, so the shared database will do.
+        let database = std::env::var("DAIMYO_TEST_DATABASE_URL")
+            .expect("DAIMYO_TEST_DATABASE_URL must point to the dev Postgres");
+        let store = Store::connect(&database, &database).await.unwrap();
+        (
+            kata,
+            SandboxService::new(kube, store, SandboxConfig::default()),
+        )
+    }
+
+    fn work(&self) -> PathBuf {
+        self.dir.path().join("work")
+    }
+
+    #[allow(clippy::result_large_err)]
+    async fn serve(self: Arc<Self>, stream: TcpStream) {
+        let mut asked = String::new();
+        let socket =
+            tokio_tungstenite::accept_hdr_async(stream, |req: &Request, mut res: Response| {
+                asked = format!("http://pod{}", req.uri());
+                res.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    "v5.channel.k8s.io".parse().unwrap(),
+                );
+                Ok(res)
+            })
+            .await
+            .unwrap();
+        let work = self.work();
+        let helper = format!("python3' '{}", self.dir.path().join("helper.py").display());
+        let mut argv = Vec::new();
+        let mut stdin = false;
+        for (name, value) in url::Url::parse(&asked).unwrap().query_pairs() {
+            match &*name {
+                "command" => argv.push(value.replace(EXEC_BIN, &helper)),
+                "stdin" => stdin = value == "true",
+                _ => {}
+            }
+        }
+        self.execs.fetch_add(1, Ordering::SeqCst);
+        self.with_stdin
+            .fetch_add(usize::from(stdin), Ordering::SeqCst);
+        let mut child = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("FAKE_WORK", &work)
+            .stdin(if stdin { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let (mut to_client, mut from_client) = socket.split();
+        for channel in 0..4u8 {
+            let _ = to_client.send(Message::binary(vec![channel])).await;
+        }
+        let mut child_in = child.stdin.take();
+        let closed = Arc::new(AtomicBool::new(false));
+        let sees_close = closed.clone();
+        let input = tokio::spawn(async move {
+            while let Some(Ok(message)) = from_client.next().await {
+                match message.into_data().as_ref() {
+                    // The end of stdin is lost: the child's stays open.
+                    [255, 0] => sees_close.store(true, Ordering::SeqCst),
+                    [0, data @ ..] => {
+                        if let Some(child_in) = &mut child_in {
+                            let _ = child_in.write_all(data).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut late = 0;
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let n = stdout.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            if closed.load(Ordering::SeqCst) {
+                late += n;
+                if late > AFTER_CLOSE {
+                    // Nothing more arrives, and the command blocks on its pipe.
+                    std::future::pending::<()>().await;
+                }
+            }
+            let mut frame = vec![1];
+            frame.extend_from_slice(&buf[..n]);
+            if to_client.send(Message::binary(frame)).await.is_err() {
+                return;
+            }
+        }
+        self.closed_early
+            .fetch_add(usize::from(closed.load(Ordering::SeqCst)), Ordering::SeqCst);
+        let mut frame = vec![2];
+        stderr.read_to_end(&mut frame).await.unwrap();
+        let _ = to_client.send(Message::binary(frame)).await;
+        let code = child.wait().await.unwrap().code().unwrap_or(-1);
+        let mut frame = vec![3];
+        frame.extend(
+            serde_json::to_vec(&if code == 0 {
+                json!({"status": "Success"})
+            } else {
+                json!({"status": "Failure", "reason": "NonZeroExitCode", "details": {
+                    "causes": [{"reason": "ExitCode", "message": code.to_string()}]}})
+            })
+            .unwrap(),
+        );
+        let _ = to_client.send(Message::binary(frame)).await;
+        let _ = to_client.close().await;
+        input.abort();
+    }
+}
+
+fn runner(service: &SandboxService) -> Arc<ExecRunner> {
+    Arc::new(ExecRunner {
+        service: service.clone(),
+        pod: SandboxRow {
+            id: "x".into(),
+            org_id: "acme".into(),
+            class: "vm".into(),
+            owner_kind: OwnerKind::Principal,
+            owner: "user:test".into(),
+            state: SandboxState::Ready,
+            image: Some("image".into()),
+            expires_at: Utc::now(),
+            labels: json!({}),
+            pod: Some("sandbox-x".into()),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            failure_message: None,
+        },
+        slot: 0,
+    })
+}
+
+fn target(service: &SandboxService) -> MemberTarget {
+    MemberTarget::new(runner(service), String::new(), "swarm-sandbox:x".into())
+}
+
+fn backend() -> JournalBackend {
+    JournalBackend::new(Arc::new(object_store::memory::InMemory::new()), "ws/")
+}
+
+async fn within<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), work)
+        .await
+        .expect("a save hung")
+}
+
+/// The save that hung: more changed paths than fit argv.
+#[tokio::test]
+async fn a_save_of_two_thousand_new_files_completes_without_an_exec_stdin() {
+    let (kata, service) = Kata::start().await;
+    let filter = Filter::new(Exclusions::Workspace);
+    let deep = kata.work().join("packages/a-long-directory-name/src");
+    std::fs::create_dir_all(&deep).unwrap();
+    for n in 0..2000 {
+        std::fs::write(
+            deep.join(format!("file-{n:04}.rs")),
+            format!("// {n}\n").repeat(9),
+        )
+        .unwrap();
+    }
+    std::fs::write(kata.work().join("big.bin"), vec![7u8; 3 * BODY_BATCH / 2]).unwrap();
+    let backend = backend();
+    let saved = within(backend.snapshot(None, &target(&service), &filter))
+        .await
+        .unwrap();
+    assert_eq!(saved.diff.added.len(), 2001);
+    assert_eq!(kata.with_stdin.load(Ordering::SeqCst), 0);
+    assert!(kata.execs.load(Ordering::SeqCst) > 4, "one unbounded pull");
+
+    // Restoring it elsewhere needs large requests, whose stdin must work too.
+    let (other, elsewhere) = Kata::start().await;
+    within(backend.sync(&target(&elsewhere), Some(&saved.version), &filter))
+        .await
+        .unwrap();
+    assert!(other.with_stdin.load(Ordering::SeqCst) > 0);
+    assert_eq!(other.closed_early.load(Ordering::SeqCst), 0);
+    for file in ["big.bin", "packages/a-long-directory-name/src/file-1999.rs"] {
+        assert_eq!(
+            std::fs::read(other.work().join(file)).unwrap(),
+            std::fs::read(kata.work().join(file)).unwrap()
+        );
+    }
+}
+
+/// Request and reply both past Kata's limit, in one exec.
+#[tokio::test]
+async fn a_large_request_gets_its_whole_reply() {
+    let (kata, service) = Kata::start().await;
+    let paths: Vec<String> = (0..3000).map(|n| format!("some-file-{n:05}")).collect();
+    for path in &paths {
+        std::fs::write(kata.work().join(path), path).unwrap();
+    }
+    let reply = within(runner(&service).run(TargetRequest::Pull {
+        root: String::new(),
+        paths: paths.clone(),
+    }))
+    .await
+    .unwrap();
+    let TargetReply::Entries { entries } = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(entries.len(), paths.len());
+    assert_eq!(kata.with_stdin.load(Ordering::SeqCst), 1);
+    assert_eq!(kata.closed_early.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_killed_helper_fails_the_save_and_the_next_one_succeeds() {
+    let (kata, service) = Kata::start().await;
+    let filter = Filter::new(Exclusions::Workspace);
+    std::fs::write(kata.work().join("a"), "a").unwrap();
+    std::fs::write(kata.dir.path().join("work.die"), "").unwrap();
+    let backend = backend();
+    let failed = within(backend.snapshot(None, &target(&service), &filter))
+        .await
+        .unwrap_err();
+    assert!(failed.to_string().contains("exited"), "{failed}");
+    let saved = within(backend.snapshot(None, &target(&service), &filter))
+        .await
+        .unwrap();
+    assert_eq!(saved.diff.added, ["a"]);
+}
+
+/// The guest ends a helper nobody waits for.
+#[test]
+fn a_bounded_command_is_killed_in_the_container() {
+    let argv = crate::exec::bounded_argv(
+        ["sleep", "60"].map(str::to_owned).to_vec(),
+        Duration::from_secs(1),
+    );
+    let started = std::time::Instant::now();
+    let status = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(124));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}

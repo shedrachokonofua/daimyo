@@ -9,9 +9,9 @@
 //! runs. The pod comes up on the first bind and goes when the swarm closes
 //! or no slot has been held for the class's idle TTL.
 
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
 
-use bytes::Bytes;
 use chrono::{TimeDelta, Utc};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ use daimyo_types::workload::Workload;
 use super::{ExecEnvContext, ExecEvent, ExecRequest, SandboxService, resolve_image};
 use crate::backend::SandboxLaunchRequest;
 use crate::error::{Result, SandboxError};
-use crate::exec::{BoxStream, Target};
+use crate::exec::Target;
 use crate::manifest::{self, EXEC_BIN, SwarmPodLayout};
 
 /// The most containers one swarm pod holds.
@@ -59,6 +59,8 @@ const SHELL_GRACE: Duration = Duration::from_secs(15);
 const SHELL_MAX: Duration = Duration::from_secs(4 * 3600);
 /// Slots and pods the sweeper handles per pass.
 const SWEEP_BATCH: i64 = 64;
+/// Slots released at once, so one slow save does not hold up the others.
+const RELEASE_CONCURRENCY: usize = 8;
 
 /// A member session entitled to a member container, as [`SandboxService::member`] found it.
 struct Member {
@@ -166,30 +168,23 @@ pub fn op_argv(class: &SandboxClassSpec, nix: bool, read_only: bool) -> Vec<Stri
     argv
 }
 
-/// Maximum JSON request size inlined into argv (avoiding Kubernetes exec stdin)
-/// so Kata Containers' exec stdin-EOF half-close bug cannot truncate replies > 32 KiB.
-const INLINE_STDIN_MAX: usize = 32 * 1024;
+/// The largest JSON request passed in argv instead of on the exec's stdin.
+pub(super) const INLINE_STDIN_MAX: usize = 32 * 1024;
 
-/// Passes a small UTF-8 `input` (no NUL bytes, no secrets) to `argv` via an
-/// in-container shell pipe so Kubernetes `pods/exec` can run with `stdin: false`.
-/// Large payloads (such as big file writes, whose JSON replies are tiny) fall
-/// back to Kubernetes `stdin`.
+/// Passes a small UTF-8 `input` (no NUL bytes, no secrets) to `argv` through
+/// a pipe in the container, so the exec needs no stdin at all. A larger one is
+/// returned for [`crate::exec::exec_framed`].
 pub(super) fn inline_stdin_argv(argv: Vec<String>, input: Vec<u8>) -> (Vec<String>, Vec<u8>) {
-    if !input.is_empty()
-        && input.len() <= INLINE_STDIN_MAX
-        && !input.contains(&0)
-        && let Ok(text) = String::from_utf8(input.clone())
-    {
-        let mut wrapped = Vec::with_capacity(argv.len() + 4);
-        wrapped.push("sh".to_owned());
-        wrapped.push("-c".to_owned());
-        wrapped.push("req=$1; shift; printf %s \"$req\" | exec \"$@\"".to_owned());
-        wrapped.push("_".to_owned());
-        wrapped.push(text);
-        wrapped.extend(argv);
-        return (wrapped, Vec::new());
+    if input.is_empty() || input.len() > INLINE_STDIN_MAX || input.contains(&0) {
+        return (argv, input);
     }
-    (argv, input)
+    match String::from_utf8(input) {
+        Ok(text) => (
+            crate::exec::wrap_argv("req=$1; shift; printf %s \"$req\" | \"$@\"", text, argv),
+            Vec::new(),
+        ),
+        Err(err) => (argv, err.into_bytes()),
+    }
 }
 
 /// The argv that ends a member's tenancy of a container: kill every
@@ -305,6 +300,16 @@ fn shell_reply(mut out: Collected) -> Result<Reply> {
         truncated: out.truncated,
         timed_out: out.timed_out,
     })
+}
+
+/// Runs `work` in a task of its own, so that a caller that goes away (a
+/// checkpoint's short timeout) does not throw away a half-done transfer.
+async fn detached<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    tokio::spawn(work)
+        .await
+        .map_err(|err| SandboxError::Exec(format!("workspace task ended: {err}")))?
 }
 
 impl SandboxService {
@@ -449,8 +454,9 @@ impl SandboxService {
                 let input = serde_json::to_vec(&op).map_err(|err| SandboxError::Invalid {
                     detail: err.to_string(),
                 })?;
-                let (argv, stdin) =
-                    inline_stdin_argv(op_argv(&member.class, nix, read_only), input);
+                let argv =
+                    crate::exec::bounded_argv(op_argv(&member.class, nix, read_only), OP_TIMEOUT);
+                let (argv, stdin) = inline_stdin_argv(argv, input);
                 let out = self
                     .run_in(
                         principal,
@@ -502,9 +508,13 @@ impl SandboxService {
         if slot.sandbox_id != pod.id {
             return Err(retry(ProblemKind::Conflict, "the swarm pod changed", 1));
         }
-        let mounts = self
-            .prepare_mounts(&member.org, &member.session, pod, slot)
-            .await?;
+        let mounts = {
+            let (service, org, session) =
+                (self.clone(), member.org.clone(), member.session.clone());
+            let (pod, slot) = (pod.clone(), slot.clone());
+            detached(async move { service.prepare_mounts(&org, &session, &pod, &slot).await })
+                .await?
+        };
         if mounts > 0 {
             tracing::info!(
                 org = %member.org, swarm = %member.swarm, session = %member.session,
@@ -555,8 +565,29 @@ impl SandboxService {
             return Err(retry(ProblemKind::Conflict, "workspace not prepared", 1));
         }
         self.prepare(&member, &pod, &slot).await?;
-        self.sync_mounts(&member.org, &member.session, &pod, &slot, false)
-            .await
+        // One save of a session at a time here: a caller that gave up waiting
+        // leaves its save running, and the next one starts from its result.
+        let turn = self.sync_turn(&member.session).lock_owned().await;
+        let service = self.clone();
+        detached(async move {
+            let _turn = turn;
+            service
+                .sync_mounts(&member.org, &member.session, &pod, &slot, false)
+                .await
+        })
+        .await
+    }
+
+    /// The lock ordering this process's saves of `session`.
+    fn sync_turn(&self, session: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.syncs.lock().unwrap_or_else(PoisonError::into_inner);
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(session).and_then(Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::default();
+        turns.insert(session.to_owned(), Arc::downgrade(&turn));
+        turn
     }
 
     /// The swarm's ready swarm pod, creating it (and waiting for it) when
@@ -824,9 +855,6 @@ impl SandboxService {
                 })
                 .await?;
         }
-        let stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>> = (!stdin
-            .is_empty())
-        .then(|| Box::pin(futures::stream::iter([Ok(Bytes::from(stdin))])) as _);
         let pods = self.pods(&member_org(pod)?);
         let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
         let target = Target {
@@ -835,7 +863,11 @@ impl SandboxService {
             pod: pod.pod.as_deref().unwrap_or(""),
             container: &container,
         };
-        let result = crate::exec::exec(target, &req, &hidden_env, stdin, timeout).await;
+        let result = if stdin.is_empty() {
+            crate::exec::exec(target, &req, &hidden_env, None, timeout).await
+        } else {
+            crate::exec::exec_framed(target, &req, &hidden_env, stdin.into(), timeout).await
+        };
         let mut events = self.on_pod(pod, result).await?;
         let mut out = Collected::default();
         while let Some(event) = events.next().await {
@@ -876,14 +908,16 @@ impl SandboxService {
         let slots =
             swarm_sandbox_slots::to_release(&mut conn, now - RELEASE_STUCK, SWEEP_BATCH).await?;
         drop(conn);
-        for slot in slots {
-            if let Err(err) = self.release(&slot).await {
-                tracing::warn!(
-                    sandbox = %slot.sandbox_id, slot = slot.slot, error = %err,
-                    "releasing a member container failed"
-                );
-            }
-        }
+        futures::stream::iter(slots)
+            .for_each_concurrent(RELEASE_CONCURRENCY, |slot| async move {
+                if let Err(err) = self.release(&slot).await {
+                    tracing::warn!(
+                        sandbox = %slot.sandbox_id, slot = slot.slot, error = %err,
+                        "releasing a member container failed"
+                    );
+                }
+            })
+            .await;
         let mut conn = self.store.engine_conn().await?;
         let retire = swarm_sandbox_slots::to_retire(&mut conn, now, SWEEP_BATCH).await?;
         drop(conn);

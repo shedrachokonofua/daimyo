@@ -1897,10 +1897,12 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tracing",
  "ulid 3.0.0",
+ "url",
  "wiremock",
 ]
 

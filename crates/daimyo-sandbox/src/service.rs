@@ -31,6 +31,8 @@ use crate::error::{Result, SandboxError};
 use crate::exec::{BoxStream, Target};
 use crate::manifest;
 
+#[cfg(test)]
+mod kata_exec_tests;
 mod swarm_sandbox;
 mod swarm_sandbox_vfs;
 pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, container_count};
@@ -326,7 +328,11 @@ pub struct SandboxService {
     /// member's mounts can be materialized in its container
     /// ([`Self::with_workspace_stores`]).
     workspace_stores: Option<Arc<daimyo_archive::ObjectStores>>,
+    /// The running workspace saves of this process, by session.
+    syncs: Arc<std::sync::Mutex<SyncTurns>>,
 }
+
+type SyncTurns = std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>;
 
 impl SandboxService {
     /// Builds a service with no org policies: only the Cedar baseline applies.
@@ -358,6 +364,7 @@ impl SandboxService {
             member_exec_env: None,
             nix,
             workspace_stores: None,
+            syncs: Arc::default(),
         }
     }
 
@@ -399,6 +406,7 @@ impl SandboxService {
             member_exec_env: None,
             nix: false,
             workspace_stores: None,
+            syncs: Arc::default(),
         }
     }
 
@@ -751,7 +759,9 @@ impl SandboxService {
                     tracing::info!("sandbox reaper holds its lock");
                     let lost = tokio::select! {
                         () = guard.lost() => true,
-                        () = self.reap_loop(&shutdown) => false,
+                        _ = async {
+                            tokio::join!(self.reap_loop(&shutdown), self.sweep_loop(&shutdown))
+                        } => false,
                     };
                     if !lost {
                         if let Err(err) = guard.release().await {
@@ -1396,6 +1406,17 @@ impl SandboxService {
             }
             if let Err(err) = self.reap_orphans().await {
                 tracing::warn!(error = %err, "orphan sandbox pod pass failed");
+            }
+        }
+    }
+
+    /// Releases and retires swarm sandboxes until `shutdown`. A release saves
+    /// a whole workspace, so it runs beside [`Self::reap_loop`], not in it.
+    async fn sweep_loop(&self, shutdown: &CancellationToken) {
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(REAPER_INTERVAL) => {}
             }
             if let Err(err) = self.sweep_swarm_pods().await {
                 tracing::warn!(error = %err, "swarm sandbox sweep failed");

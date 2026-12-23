@@ -13,11 +13,11 @@
 //! in one container: `daimyo-exec target` scans, puts, removes and pulls
 //! files there under the member's own Landlock policy.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use futures::StreamExt;
 
 use daimyo_archive::journal::{EXCLUDED_WORKSPACE_DIRS, EXCLUDED_WORKSPACE_PATHS};
@@ -39,15 +39,20 @@ use daimyo_vfs::{MountCeiling, MountMode, MountSource, MountSpec};
 
 use super::{ExecEvent, ExecRequest, SandboxService};
 use crate::error::{Result, SandboxError};
-use crate::exec::{BoxStream, Target};
+use crate::exec::Target;
 use crate::manifest::{self, EXEC_BIN};
 
 /// The agent's view of the work root, where member mounts live.
 const WORK_MOUNT: &str = "/work";
-/// The most bytes of file bodies one `put` carries.
-const PUT_BATCH: usize = 16 * 1024 * 1024;
-/// How long one target operation may run.
-const TARGET_TIMEOUT: Duration = Duration::from_secs(600);
+/// The most bytes of file bodies one `put` or `pull` carries, past which only
+/// a single larger file takes it.
+pub(super) const BODY_BATCH: usize = 16 * 1024 * 1024;
+/// The most JSON bytes of paths one `pull` or `remove` names, so that the
+/// request fits [`super::swarm_sandbox::INLINE_STDIN_MAX`].
+const PATH_BATCH: usize = 24 * 1024;
+/// How long one target operation may run. Every operation is one batch, so
+/// this bounds a stall, not the size of a workspace.
+const TARGET_TIMEOUT: Duration = Duration::from_secs(180);
 /// The most bytes a target operation's reply may hold.
 const TARGET_REPLY_CAP: usize = 512 * 1024 * 1024;
 
@@ -110,6 +115,8 @@ pub struct MemberTarget {
     runner: Arc<dyn TargetRunner>,
     root: String,
     location: String,
+    /// File sizes of the last scan, by which `read` cuts its batches.
+    sizes: Mutex<HashMap<String, u64>>,
 }
 
 impl MemberTarget {
@@ -119,7 +126,35 @@ impl MemberTarget {
             runner,
             root,
             location,
+            sizes: Mutex::default(),
         }
+    }
+
+    /// Cuts `paths` into requests of bounded path and body bytes.
+    fn batches(&self, paths: Vec<String>) -> Vec<Vec<String>> {
+        let sizes = self.sizes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut batches = Vec::new();
+        let mut batch = Vec::new();
+        let (mut named, mut body) = (0, 0);
+        for path in paths {
+            let name = serde_json::to_string(&path).map_or(path.len(), |json| json.len()) + 1;
+            let size = sizes
+                .get(&path)
+                .map_or(0, |size| usize::try_from(*size).unwrap_or(usize::MAX));
+            if !batch.is_empty()
+                && (named + name > PATH_BATCH || size.saturating_add(body) > BODY_BATCH)
+            {
+                batches.push(std::mem::take(&mut batch));
+                (named, body) = (0, 0);
+            }
+            named += name;
+            body = size.saturating_add(body);
+            batch.push(path);
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+        batches
     }
 
     async fn call(&self, req: TargetRequest) -> daimyo_vfs::Result<TargetReply> {
@@ -149,6 +184,8 @@ impl MaterializationTarget for MemberTarget {
         let TargetReply::Tree { entries } = reply else {
             return Err(vfs_err(&self.location, "a scan answered no tree"));
         };
+        *self.sizes.lock().unwrap_or_else(PoisonError::into_inner) =
+            entries.iter().map(|e| (e.path.clone(), e.size)).collect();
         Ok(entries
             .into_iter()
             .filter(|e| filter.covers_file(&e.path))
@@ -181,7 +218,7 @@ impl MaterializationTarget for MemberTarget {
                 link: file.meta.link,
                 content: file.body,
             });
-            if bytes >= PUT_BATCH {
+            if bytes >= BODY_BATCH {
                 self.call(TargetRequest::Put {
                     root: self.root.clone(),
                     entries: std::mem::take(&mut batch),
@@ -201,20 +238,19 @@ impl MaterializationTarget for MemberTarget {
     }
 
     async fn remove(&self, paths: Vec<String>) -> daimyo_vfs::Result<()> {
-        if paths.is_empty() {
-            return Ok(());
+        for paths in self.batches(paths) {
+            self.call(TargetRequest::Remove {
+                root: self.root.clone(),
+                paths,
+            })
+            .await?;
         }
-        self.call(TargetRequest::Remove {
-            root: self.root.clone(),
-            paths,
-        })
-        .await
-        .map(|_| ())
+        Ok(())
     }
 
     async fn read(&self, paths: Vec<String>) -> daimyo_vfs::Result<Vec<u8>> {
         let mut tar = TarWriter::new();
-        if !paths.is_empty() {
+        for paths in self.batches(paths) {
             let reply = self
                 .call(TargetRequest::Pull {
                     root: self.root.clone(),
@@ -243,10 +279,10 @@ impl MaterializationTarget for MemberTarget {
 
 /// `daimyo-exec target` in one member container, over `pods/exec`, under
 /// Landlock with the work directory alone writable.
-struct ExecRunner {
-    service: SandboxService,
-    pod: SandboxRow,
-    slot: i32,
+pub(super) struct ExecRunner {
+    pub(super) service: SandboxService,
+    pub(super) pod: SandboxRow,
+    pub(super) slot: i32,
 }
 
 #[async_trait]
@@ -255,6 +291,7 @@ impl TargetRunner for ExecRunner {
         let input = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         let mut argv = vec![EXEC_BIN.to_owned(), "target".to_owned()];
         argv.extend(["--work".to_owned(), WORK_DIR.to_owned()]);
+        let argv = crate::exec::bounded_argv(argv, TARGET_TIMEOUT);
         let (argv, input) = super::swarm_sandbox::inline_stdin_argv(argv, input);
         let stdout = self
             .service
@@ -303,10 +340,11 @@ impl SandboxService {
             pod: pod.pod.as_deref().unwrap_or(""),
             container: &container,
         };
-        let stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>> = (!stdin
-            .is_empty())
-        .then(|| Box::pin(futures::stream::iter([Ok(Bytes::from(stdin))])) as _);
-        let mut events = crate::exec::exec(target, &req, &[], stdin, timeout).await?;
+        let mut events = if stdin.is_empty() {
+            crate::exec::exec(target, &req, &[], None, timeout).await?
+        } else {
+            crate::exec::exec_framed(target, &req, &[], stdin.into(), timeout).await?
+        };
         let (mut stdout, mut stderr, mut exit) = (Vec::new(), Vec::new(), None);
         let mut over = false;
         while let Some(event) = events.next().await {
@@ -333,14 +371,12 @@ impl SandboxService {
         }
         if over {
             return Err(SandboxError::Exec(format!(
-                "{} answered over {cap} bytes",
-                req.command.get(1).map_or("daimyo-exec", String::as_str)
+                "daimyo-exec answered over {cap} bytes"
             )));
         }
         if exit != Some(0) {
             return Err(SandboxError::Exec(format!(
-                "{} exited {exit:?}: {}",
-                req.command.get(1).map_or("daimyo-exec", String::as_str),
+                "daimyo-exec exited {exit:?}: {}",
                 String::from_utf8_lossy(&stderr).trim()
             )));
         }

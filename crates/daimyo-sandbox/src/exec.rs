@@ -95,6 +95,77 @@ pub async fn exec(
     stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
     timeout: std::time::Duration,
 ) -> Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>> {
+    let keep_stdin_open = !hidden_env.is_empty() && stdin.is_none();
+    exec_inner(target, req, hidden_env, stdin, keep_stdin_open, timeout).await
+}
+
+/// Runs `req` with exactly `input` on its stdin.
+///
+/// The command never depends on the end of the Kubernetes exec stdin: the
+/// guest shell reads `input.len()` bytes and closes the command's stdin
+/// itself, and the exec stdin stays open until stdout and stderr have
+/// drained. Kata Containers loses either the end of an exec's stdin or every
+/// byte of stdout past the first 32 KiB once that stdin is closed.
+pub async fn exec_framed(
+    target: Target<'_>,
+    req: &ExecRequest,
+    hidden_env: &[(String, String)],
+    input: Bytes,
+    timeout: std::time::Duration,
+) -> Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>> {
+    let req = ExecRequest {
+        command: framed_argv(req.command.clone(), input.len()),
+        ..req.clone()
+    };
+    let stdin = Box::pin(futures::stream::iter([Ok(input)]));
+    exec_inner(target, &req, hidden_env, Some(stdin), true, timeout).await
+}
+
+/// Wraps `argv` so that it reads `len` bytes of the exec's stdin and then
+/// sees the end of its own.
+pub(crate) fn framed_argv(argv: Vec<String>, len: usize) -> Vec<String> {
+    wrap_argv(
+        "n=$1; shift; head -c \"$n\" | \"$@\"",
+        len.to_string(),
+        argv,
+    )
+}
+
+/// Wraps `argv` so that the guest itself ends it after `limit`. Aborting an
+/// exec leaves its process running in the container, so a helper nobody
+/// waits for any more would otherwise stay there blocked.
+pub(crate) fn bounded_argv(argv: Vec<String>, limit: std::time::Duration) -> Vec<String> {
+    wrap_argv(
+        "t=$1; shift; command -v timeout >/dev/null 2>&1 && exec timeout -k 5 \"$t\" \"$@\"; \
+         exec \"$@\"",
+        limit.as_secs().max(1).to_string(),
+        argv,
+    )
+}
+
+/// `sh -c script _ first argv…`.
+pub(crate) fn wrap_argv(script: &str, first: String, argv: Vec<String>) -> Vec<String> {
+    let mut wrapped = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        script.to_owned(),
+        "_".to_owned(),
+        first,
+    ];
+    wrapped.extend(argv);
+    wrapped
+}
+
+/// [`exec`] and [`exec_framed`]; with `keep_stdin_open` the exec's stdin
+/// stays open until its output has drained.
+async fn exec_inner(
+    target: Target<'_>,
+    req: &ExecRequest,
+    hidden_env: &[(String, String)],
+    stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>>,
+    keep_stdin_open: bool,
+    timeout: std::time::Duration,
+) -> Result<BoxStream<std::result::Result<ExecEvent, SandboxError>>> {
     if req.command.is_empty() {
         return Err(SandboxError::Invalid {
             detail: "command is empty".to_owned(),
@@ -109,8 +180,10 @@ pub async fn exec(
     // exec stdin stream open until stdout/stderr finish draining: closing exec
     // stdin early triggers a Kata Containers stream half-close bug that
     // truncates stdout at 32 KiB.
-    let keep_stdin_open = stdin_prelude.is_some() && stdin.is_none();
-    if keep_stdin_open && let Some(script) = argv.get_mut(2) {
+    if keep_stdin_open
+        && stdin.is_none()
+        && let Some(script) = argv.get_mut(2)
+    {
         script.push_str(" </dev/null");
     }
     let stdin: Option<BoxStream<std::result::Result<Bytes, SandboxError>>> =
