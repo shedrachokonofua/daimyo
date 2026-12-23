@@ -411,6 +411,9 @@ impl Supervisor {
         let task = self.task_id()?;
         let failed = |err: daimyo_store::StoreError| StepError::Failed(err.to_string());
         let mut wake = LogWake::task(&self.deps.store, task.as_str());
+        // One clock for the whole wait: wakes must not put off the renewal.
+        let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             wake.drain();
             let mut tx = self.deps.store.engine_tx().await.map_err(failed)?;
@@ -438,7 +441,7 @@ impl Supervisor {
                     return Ok(Some(SuperviseOutcome::LostLease));
                 }
                 () = wake.changed() => {}
-                () = tokio::time::sleep(self.deps.cfg.lease_renew) => {
+                _ = heartbeat.tick() => {
                     if !self.touch_lease().await {
                         return Ok(Some(SuperviseOutcome::LostLease));
                     }

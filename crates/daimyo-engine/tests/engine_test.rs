@@ -10148,3 +10148,37 @@ async fn a_project_without_a_group_is_as_before() {
     engine.await.expect("stops");
     assert_eq!((row.state, row.deadline), (TaskState::Succeeded, deadline));
 }
+
+/// A launch that is prepared for longer than the lease keeps both its lease and
+/// its place: each task starts once, and never two at a time.
+#[tokio::test]
+async fn a_slow_launch_keeps_its_place() {
+    let harness = Harness::new(None).await;
+    let _filler = limit_turns(&harness, json!([harness.project.as_str()]), 1).await;
+    let mut backend = ScriptedBackend::new(Mode::Echo).await;
+    backend.discard_takes = LEASE_TTL * 3;
+    let backend = Arc::new(backend);
+    let deps = harness.deps_with_backend(LEASE_TTL, backend.clone());
+    let admission = Admission::new(deps.clone());
+    let mut tasks = Vec::new();
+    for _ in 0..2 {
+        let input = json!({"mode": "echo", "nonce": ulid::Ulid::generate().to_string()});
+        let created = admission
+            .create_task(&harness.principal(), &harness.request(AGENT, input))
+            .await
+            .expect("admitted");
+        tasks.push(created.id);
+    }
+    let (engine, shutdown) = start_engine(deps);
+    until_places(&harness, "held", 1).await;
+    while places_in(&harness, "held").await + places_in(&harness, "waiting").await > 0 {
+        assert!(places_in(&harness, "held").await <= 1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for task in &tasks {
+        assert_eq!(harness.terminal(task).await.state, TaskState::Succeeded);
+    }
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(backend.count("start"), 2, "each was launched once");
+}
