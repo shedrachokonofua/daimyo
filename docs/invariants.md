@@ -65,6 +65,12 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-LEASE-5 | S | Fencing: tokens strictly increase across grants (one database sequence); a fenced write commits only while a lease with that resource and token is `held`, so a zombie holder's write is refused. | `leases.rs` `grant`, `lock_fence` (via `daimyo-engine/src/stores/mod.rs` `check_fence`) |
 | INV-LEASE-6 | L | No stranded waiter: every release, expiry and acquire promotes its scope under the scope's advisory lock, so a waiter that fits is granted in the same transaction. | `leases.rs` `acquire`, `release`, `heartbeat_and_expire`, `lock_scope(s)` |
 | INV-LEASE-7 | S | Deadlock reporting: a cycle in the wait-for graph (waiting instance → holding instance over conflicting resources) is reported. | `daimyo-kernel/src/lease.rs` `cycles`; `leases.rs` `wait_edges`; `daimyo-engine/src/swarm/machine.rs` `detect_deadlocks` |
+| INV-LEASE-8 | S | Size: places in a lease group are given only while fewer count than its capacity, plus the overflow for the priorities that may use it. Only work that already runs may exceed it. | `daimyo-kernel/src/lease.rs` `places`; `daimyo-store/src/lease_groups.rs` `fill`, `put` |
+| INV-LEASE-9 | L | Order: who waited longest once overdue, then priority, then the key with the fewest places, then the key served longest ago, then the oldest. An overdue waiter is passed over only by a longer wait, so nobody starves. | `daimyo-kernel/src/lease.rs` `places` |
+| INV-LEASE-10 | L | Waiting costs nothing: a turn in line uses no deadline, lifetime or quota, and a turn that waits for a person or an agent it called does not count, so a group cannot freeze. | `daimyo-store/src/lease_groups.rs` `begin`, `blocked`; `tasks.rs` `begun` |
+| INV-LEASE-11 | S | A turn of a project in a turn group starts only with a place, and its place ends in the statement that ends the turn. | `lease_groups.rs` `stand`; migration 0150 `release_turn_place`; `daimyo-engine/src/supervisor.rs` `take_place`, `session/supervise.rs` `stand` |
+| INV-LEASE-12 | S | A call that names an older ask of a key changes nothing, and new work cannot pass the line by calling itself continuing. | `lease_groups.rs` `put`, `rest`, `remove` |
+| INV-LEASE-13 | S | A run is told of each grant exactly once. | `daimyo-workflow/src/grants.rs` `tell_next` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|
@@ -75,6 +81,12 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-LEASE-5 | — | `leases` "tokens increase", "fenced writes are ordered", "a zombie token is refused after expiry" | `swarms.rs` `a_fenced_write_commits_only_while_its_lease_is_held`; `machines_test.rs` `a_fenced_write_and_a_release_race_without_a_zombie_write` | `swarms.rs` (live) | — | `test` |
 | INV-LEASE-6 | `lease.rs` `promotion_strands_no_waiter_that_fits` (decision side) | `leases` "no waiter that fits is stranded", "no lock cycle" (**D4**) | `swarms.rs` `concurrent_lease_release_and_acquire_never_strand_a_waiter`, `the_lease_sweep_never_waits_on_a_busy_instance` | — | — | `test` |
 | INV-LEASE-7 | `lease.rs` `cycles_are_real`, `a_closed_walk_is_reported` | `leases` "no machine waits forever" | `swarms.rs` `leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported` | — | — | `test` |
+| INV-LEASE-8 | `lease.rs` `places_fill_the_group_exactly` | `lease-groups` "a grant never passes the size"; `lease-places` "the capacity holds unless work under way went on" | `lease_groups_test.rs` `places_are_never_lost_or_given_twice`; `engine_test.rs` `two_hundred_requests_wait_in_line` | — | — | `test` |
+| INV-LEASE-9 | `lease.rs` `places_go_in_the_order_the_rules_say`, `nobody_starves` | `lease-groups` "nobody overdue is passed over"; `lease-urgent`; `lease-turns` | `lease_groups_test.rs`; `engine_test.rs` `a_caller_leaves_its_place_to_the_agent_it_waits_for` | — | — | `test` |
+| INV-LEASE-10 | — | `lease-groups` "the group never freezes" (a parent that kept its place freezes it) | `engine_test.rs` `a_caller_leaves_its_place_to_the_agent_it_waits_for`; `sessions.rs` `turns_in_a_lease_group_run_one_at_a_time` | — | — | `test` |
+| INV-LEASE-11 | — | `lease-places` "no swarm starts without a place", "nothing freezes and nothing leaks" | `engine_test.rs` `a_place_survives_a_restart_and_ends_with_its_turn`, `a_project_without_a_group_is_as_before` | — | — | `test` |
+| INV-LEASE-12 | — | `lease-places` "a late call never touches a newer place" (fails without numbers), "only work under way goes on" | `lease_groups_test.rs` `new_work_cannot_call_itself_continuing`; `daimyo-api/tests/swarms.rs` `places_in_a_lease_group_http_roundtrip` | — | — | `test` |
+| INV-LEASE-13 | — | — | `daimyo-workflow/tests/engine.rs` `a_run_is_told_once_of_its_place` | — | — | `test` |
 
 ## Board and task settlement (`INV-BOARD-*`)
 
@@ -316,6 +328,7 @@ per counterexample.
 |---|---|---|---|---|---|
 | `inbox` | one instance (`working → retrying → done`, turn + timeout), two clients delivering the same `dedupe_key`, one timer, one pump crash between commit and dispatch, a stop | 5,422 | 21,412 | 16 | 14,318 states; fails "a duplicate delivery gets a receipt", "no lost wakeup", "no lock cycle", "quiescence settles everything" |
 | `leases` | two machines, one scope (`a`: `r` then `q`; `b`: `q` then shared `r/x`), one close, one back-off each, one extra pump each, the expiry sweep with rollback, outbox dispatch, fenced writes with every remembered token | 23,047 | 57,992 | 24 | 23,127 states; fails "no lock cycle" |
+@@MODELS@@
 | `board` | one item, two members, two attempts, lease expiry, cooperative cancel, CAS against stale reads, the `board_settle` trigger | 494,801 | 3,315,432 | 27 | — (no defect) |
 | `budget` | parent `p` (10) over leaves `a` (8) and `b` (6), asks of 5, cost readings {0, 3, 7}, a provider reading of 9 | 8,178 | 36,738 | 14 | — (no defect) |
 | `grants` | one store, one attached recipient, a read and a write call, one detach, one close (direct or by host scope) | 43 | 81 | 9 | 160 states; fails "no write outlives its revocation", "no live grant without authority" |

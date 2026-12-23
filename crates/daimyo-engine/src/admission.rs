@@ -729,6 +729,11 @@ impl Admission {
             ))
             .await?;
         }
+        // In line from the first moment: it must not use up the task quota while
+        // it waits.
+        daimyo_store::lease_groups::stand(&mut tx, &task)
+            .await
+            .map_err(unavailable)?;
         // The Cedar decision (step 2) already audited this allow on the canonical
         // operation resource; a second `agent::invoke` row would duplicate it (§15.2).
         tx.commit().await.map_err(unavailable)?;

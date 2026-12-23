@@ -2,6 +2,7 @@
 use crate::{admission::validate_input, error::into_problem, events::emit_run, graph, signals};
 use chrono::Utc;
 use daimyo_expr::Scope;
+use daimyo_store::lease_groups::{self, Ranked};
 use daimyo_store::{
     workflow_runs::{self, NewWorkflowRun, WorkflowRunRow},
     workflows,
@@ -97,7 +98,7 @@ pub async fn handoff(
     )
     .await
     .map_err(into_problem)?;
-    daimyo_store::lease_groups::inherit_run_rank(c, &run.id, &id)
+    lease_groups::inherit_run_rank(c, Ranked::Run(&run.id), &id)
         .await
         .map_err(into_problem)?;
     workflow_runs::set_spec_hash(c, &id, &hash)

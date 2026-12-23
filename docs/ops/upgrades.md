@@ -5,6 +5,29 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Lease groups (migration 0150)
+
+Branch `feat/org-leases`; design in
+`docs/specs/2026-12-23-lease-groups-design.md`. An Org may size named
+groups in `spec.leaseGroups`. An Org without any behaves as before.
+
+1. Apply `deploy/helm/daimyo/crds/daimyo-orgs.yaml` first: Helm does not
+   upgrade CRDs, and the API server drops a field it does not know.
+2. Roll out. Migration 0150 removes no data. It adds nullable columns, one
+   table, one view and triggers on `tasks`, `swarms` and `workflow_runs`;
+   redefines the generated column `leases.holder_machine_id`, which rewrites
+   that small table; and builds a partial index on `workflow_steps`, which
+   blocks writes there while it runs. The server restarts as in any release;
+   turns are adopted.
+3. Add `leaseGroups` to the Org, after the app that uses them is out.
+
+To undo it, remove `leaseGroups`: waiting turns go on at once and nothing
+running is touched. An image from before migration 0150 does not start on the
+newer schema, so the code itself is only rolled forward.
+
+Watch `daimyo_lease_group_wait_seconds` and `daimyo_lease_group_places` by org
+and group, and `GET /v1/orgs/{org}/lease-groups` for who waits and why.
+
 ## MCP discovery and unattended agents
 
 Apply the Agent and Workflow CRDs in `deploy/helm/daimyo/crds/` first.

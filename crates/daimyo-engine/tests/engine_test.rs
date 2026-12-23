@@ -9967,3 +9967,184 @@ async fn until_state(harness: &Harness, task: &TaskId, state: TaskState) {
     }
     panic!("{task} never reached {state:?}");
 }
+
+/// Puts the project's turns into a group and starts the loop that gives its
+/// places out.
+async fn limit_turns(
+    harness: &Harness,
+    projects: Value,
+    capacity: u32,
+) -> tokio_util::sync::DropGuard {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE orgs SET spec = spec || $1")
+        .bind(json!({"leaseGroups": {"agents": {
+            "capacity": capacity, "projects": projects, "lifetime": "turn"}}}))
+        .execute(&mut *tx)
+        .await
+        .expect("group");
+    tx.commit().await.expect("group");
+    let stop = CancellationToken::new();
+    let filler = daimyo_engine::places::run(harness.deps(LEASE_TTL), stop.clone());
+    tokio::spawn(filler);
+    stop.drop_guard()
+}
+
+async fn places_in(harness: &Harness, status: &str) -> i64 {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query_scalar("SELECT count(*) FROM leases WHERE status = $1")
+        .bind(status)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count")
+}
+
+async fn until_places(harness: &Harness, status: &str, n: i64) {
+    for _ in 0..200 {
+        if places_in(harness, status).await == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "{} places are {status}, not {n}",
+        places_in(harness, status).await
+    );
+}
+
+/// The server stops with a turn in line, with a place it has not used yet, and
+/// at work. Whatever comes next, a restart, a cancel or a lost runner, the turn
+/// ends as it would without a group, and its place is free for the next.
+#[tokio::test]
+async fn a_place_survives_a_restart_and_ends_with_its_turn() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum At {
+        InLine,
+        Granted,
+        Running,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        GoesOn,
+        Canceled,
+        RunnerLost,
+    }
+    use At::*;
+    use Then::*;
+    for (at, then, ends) in [
+        (InLine, GoesOn, TaskState::Succeeded),
+        (InLine, Canceled, TaskState::Canceled),
+        (Granted, GoesOn, TaskState::Succeeded),
+        (Granted, Canceled, TaskState::Canceled),
+        (Running, GoesOn, TaskState::Succeeded),
+        (Running, Canceled, TaskState::Canceled),
+        (Running, RunnerLost, TaskState::Lost),
+    ] {
+        let harness = Harness::new(None).await;
+        let projects = json!([harness.project.as_str()]);
+        let filler = limit_turns(&harness, projects, 1).await;
+        let admission = harness.admission(LEASE_TTL);
+        let user = harness.principal();
+        let mut filler = Some(filler);
+        if at == InLine {
+            // Nobody gives places out until the server is back.
+            filler = None;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let task = admission
+            .create_task(&user, &harness.request(AGENT, json!({"sleepMs": 1_500})))
+            .await
+            .expect("admitted")
+            .id;
+        match at {
+            InLine => assert_eq!(places_in(&harness, "waiting").await, 1),
+            Granted => until_places(&harness, "held", 1).await,
+            Running => {
+                let (engine, _shutdown) = start_engine(harness.deps(LEASE_TTL));
+                harness.wait_for_state(&task, TaskState::Running).await;
+                engine.abort();
+                let _ = engine.await;
+            }
+        }
+        match then {
+            GoesOn => {}
+            Canceled => {
+                admission.cancel(&user, &task, None).await.expect("cancel");
+            }
+            RunnerLost => harness.backend.vanish(),
+        }
+        if filler.is_none() {
+            let projects = json!([harness.project.as_str()]);
+            filler = Some(limit_turns(&harness, projects, 1).await);
+        }
+        let (engine, shutdown) = start_engine(harness.deps(LEASE_TTL));
+        let row = harness.terminal(&task).await;
+        assert_eq!(row.state, ends, "{at:?} {then:?}: {row:?}");
+        assert_eq!(places_in(&harness, "waiting").await, 0, "{at:?} {then:?}");
+        assert_eq!(places_in(&harness, "held").await, 0, "{at:?} {then:?}");
+        shutdown.cancel();
+        engine.await.expect("stops");
+        drop(filler);
+    }
+}
+
+/// 200 requests at once, for an org that may run ten tasks: none is refused
+/// for waiting, no more than ten run, and all of them do.
+#[tokio::test]
+async fn two_hundred_requests_wait_in_line() {
+    let harness = Harness::new(Some(10)).await;
+    let _filler = limit_turns(&harness, json!([harness.project.as_str()]), 10).await;
+    let admission = harness.admission(LEASE_TTL);
+    let user = harness.principal();
+    for n in 0..200 {
+        let request = harness.request(AGENT, json!({}));
+        let created = admission.create_task(&user, &request).await;
+        created.unwrap_or_else(|problem| panic!("request {n}: {problem:?}"));
+    }
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let mut most = 0;
+    let started = std::time::Instant::now();
+    loop {
+        let held = places_in(&harness, "held").await;
+        most = most.max(held);
+        if held == 0 && places_in(&harness, "waiting").await == 0 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(120), "{held} held");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    println!("200 turns through 10 places in {:?}", started.elapsed());
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(most, 10);
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let done: i64 = sqlx::query_scalar("SELECT count(*) FROM tasks WHERE state = 'succeeded'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+    assert_eq!(done, 200);
+}
+
+/// A project outside the group: no place, no wait, and the task quota refuses
+/// as before.
+#[tokio::test]
+async fn a_project_without_a_group_is_as_before() {
+    let harness = Harness::new(Some(1)).await;
+    let _filler = limit_turns(&harness, json!(["another"]), 1).await;
+    let admission = harness.admission(LEASE_TTL);
+    let user = harness.principal();
+    let request = harness.request(AGENT, json!({"sleepMs": 500}));
+    let task = admission.create_task(&user, &request).await.expect("first");
+    let refused = admission
+        .create_task(&user, &harness.request(AGENT, json!({})))
+        .await
+        .expect_err("over the quota");
+    assert_eq!(refused.kind, ProblemKind::QuotaExceeded);
+    let deadline = harness.row(&task.id).await.deadline;
+    let (engine, shutdown) = start_engine(harness.deps(LEASE_TTL));
+    harness.wait_for_state(&task.id, TaskState::Running).await;
+    assert_eq!(places_in(&harness, "held").await, 0);
+    let row = harness.terminal(&task.id).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!((row.state, row.deadline), (TaskState::Succeeded, deadline));
+}

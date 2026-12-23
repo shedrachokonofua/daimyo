@@ -148,7 +148,9 @@ missing group from an unwanted one. So the app says what it needs. An ask
 fails with 404 `no_lease_group`. The turn group is never asked for, so the app
 looks for its names in the view when it starts and at each regular look: 200
 without one of them means it is not configured (or not permitted), any other
-status is an error. Either way it reports itself unhealthy and starts nothing.
+status is an error. Either way it stays up, lets running work go on, starts nothing
+new and says so loudly. It does not fail its health check: a restart would not
+help.
 
 **Late calls.** Every ask, handover and return gets a new `number`. A call that
 names an older one is refused.
@@ -205,6 +207,17 @@ they called. It goes on without asking again, so the group can be above its
 capacity for a moment. What a turn waited is added to its deadline, its
 session's and swarm's lifetime, and its workflow step's timeout.
 
+A turn joins the line in the transaction that admits it. While it waits it
+counts for no task or session quota, so a burst is not refused with 429.
+
+**Known limits.**
+
+- A turn that polls for work it started keeps its place; only one that calls
+  an agent and waits gives it back.
+- A turn that has its place and waits for cluster capacity keeps it.
+- The wait is not added to a machine state's timeout, a workflow run's own
+  deadline, or the deadline of a caller.
+
 ## The four limits
 
 | Limit | Key | Ends | Priority |
@@ -212,7 +225,7 @@ session's and swarm's lifetime, and its workflow step's timeout.
 | triage | the `cicada-triage` run | `DELETE` at the decision, not at the run's end: the run can wait days for the owner or an intent place | person 1, else 3 |
 | investigations | the intent | follows the investigation's swarm | person 1, high 2, normal 3 |
 | intents | the intent | `rest` when stuck or waiting for the owner; `DELETE` when live and checked | the same |
-| agents | each turn by itself; `fairnessKey` = intent, set on the swarm | the turn's end | set on the swarm |
+| agents | each turn by itself; the intent's key, from its place | the turn's end | the intent's, from its place |
 
 A triage batch takes its exclusive workflow lease first and its place second.
 The other way round, waiting batches would fill the group. It sends the
@@ -240,8 +253,8 @@ From `daimyo-lease-needs.md`, by its numbers.
 
 1. Apply the new Org CRD, then roll out Daimyo. Without `leaseGroups` nothing
    changes.
-2. Roll out Cicada. It reports itself unhealthy and starts nothing new until
-   the groups exist; what runs goes on.
+2. Roll out Cicada. It says loudly that the groups are missing and starts
+   nothing new until they exist; what runs goes on.
 3. Add the groups to the Org. Each running intent and investigation is
    registered by Cicada's next look, with `continuing` and its swarm. Until
    then up to five new ones can start beside them, so Cicada registers before

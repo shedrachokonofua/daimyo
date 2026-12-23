@@ -11,6 +11,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use daimyo_authz::{Action, Authorizer, AuthzContext, AuthzRequest, ListDecision, Resource};
 use daimyo_store::idempotency;
+use daimyo_store::lease_groups::{self, Ranked};
+use daimyo_store::sessions;
 use daimyo_store::workflow_runs::{self, NewWorkflowRun, WorkflowRunFilter, WorkflowRunRow};
 use daimyo_store::workflow_steps;
 use daimyo_store::workflow_trigger_keys::{self, TriggerKeyAcquire};
@@ -19,6 +21,7 @@ use daimyo_types::crd::WorkflowSpec;
 use daimyo_types::ids::{OrgName, ProjectName, is_dns_label};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
+use daimyo_types::workload::Workload;
 use sqlx::PgConnection;
 
 use crate::engine::{self, WorkflowDeps};
@@ -278,6 +281,20 @@ impl WorkflowAdmission {
         )
         .await
         .map_err(into_problem)?;
+        // An agent's run has the rank of the turn that starts it.
+        let turn = match principal.workload() {
+            Some(Workload::Task(task)) => Some(task.to_string()),
+            Some(Workload::Session(session)) => sessions::running_turn(&mut tx, session)
+                .await
+                .map_err(into_problem)?
+                .map(|turn| turn.id),
+            None => None,
+        };
+        if let Some(turn) = turn {
+            lease_groups::inherit_run_rank(&mut tx, Ranked::Task(&turn), &id)
+                .await
+                .map_err(into_problem)?;
+        }
         if let Some(hash) = spec_hash.as_deref() {
             workflow_runs::set_spec_hash(tx, &id, hash)
                 .await

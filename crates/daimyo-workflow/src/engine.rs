@@ -18,6 +18,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use daimyo_store::approvals::{self, ApprovalState, NewApproval};
 use daimyo_store::event_waits::{self, EventWaitRow};
+use daimyo_store::lease_groups::{self, Ranked};
 use daimyo_store::log_wake::LogWake;
 use daimyo_store::orgs;
 use daimyo_store::timers::{self, KIND_SESSION_ALARM, KIND_WORKFLOW_STEP};
@@ -2906,7 +2907,7 @@ async fn start_child(
     )
     .await
     .map_err(into_problem)?;
-    daimyo_store::lease_groups::inherit_run_rank(conn, &parent.id, &id)
+    lease_groups::inherit_run_rank(conn, Ranked::Run(&parent.id), &id)
         .await
         .map_err(into_problem)?;
     if let Some(hash) = child_spec_hash.as_deref() {

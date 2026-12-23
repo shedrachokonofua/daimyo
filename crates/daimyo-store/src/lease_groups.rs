@@ -106,16 +106,25 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
             join(conn, &org, &group, task).await?;
             Ok(Standing::Wait)
         }
-        (Some(group), Some(now), _) => {
-            if now != group {
-                sqlx::query(
-                    "UPDATE leases SET scope_id = $2, resource = $2
-                     WHERE holder_task_id = $1 AND status = 'waiting'",
-                )
-                .bind(task.as_str())
-                .bind(&group)
-                .execute(&mut *conn)
-                .await?;
+        (Some(group), Some(_), _) => {
+            // Its group, and what ranks it, may have changed since it joined:
+            // a workflow names the task of a step after it was admitted.
+            let rank = ranks(conn, &[task.to_string()])
+                .await?
+                .remove(task.as_str())
+                .unwrap_or_else(Rank::unset);
+            let moved = sqlx::query(
+                "UPDATE leases SET scope_id = $2, resource = $2, priority = $3, fairness_key = $4
+                 WHERE holder_task_id = $1 AND status = 'waiting'
+                   AND (scope_id, priority, fairness_key) IS DISTINCT FROM ($2, $3, $4)",
+            )
+            .bind(task.as_str())
+            .bind(&group)
+            .bind(rank.priority)
+            .bind(rank.key)
+            .execute(&mut *conn)
+            .await?;
+            if moved.rows_affected() > 0 {
                 notify_work(conn, WAKE_TOPIC).await?;
             }
             Ok(Standing::Wait)
@@ -457,16 +466,14 @@ async fn end_due(conn: &mut PgConnection, org: &str, group: &str) -> Result<()> 
 }
 
 async fn end(conn: &mut PgConnection, id: &str, status: &str, why: Option<&str>) -> Result<()> {
-    {
-        event(conn, id, "ended", Some(why.unwrap_or("expired"))).await?;
-        let sql = if status == "held" {
-            "UPDATE leases SET status = 'resting', ttl_secs = NULL, ends = 'forgotten',
-                 expires_at = now() + interval '7 days' WHERE id = $1"
-        } else {
-            "DELETE FROM leases WHERE id = $1"
-        };
-        sqlx::query(sql).bind(id).execute(&mut *conn).await?;
-    }
+    event(conn, id, "ended", Some(why.unwrap_or("expired"))).await?;
+    let sql = if status == "held" {
+        "UPDATE leases SET status = 'resting', ttl_secs = NULL, ends = 'forgotten',
+             expires_at = now() + interval '7 days' WHERE id = $1"
+    } else {
+        "DELETE FROM leases WHERE id = $1"
+    };
+    sqlx::query(sql).bind(id).execute(conn).await?;
     Ok(())
 }
 
@@ -1077,17 +1084,17 @@ pub async fn rank_set_by(
         .unwrap_or_default())
 }
 
-/// Gives a new run the rank of the run that starts it.
-pub async fn inherit_run_rank(conn: &mut PgConnection, from: &str, to: &str) -> Result<()> {
-    sqlx::query(
-        "UPDATE workflow_runs r SET priority = p.priority, fairness_key = p.fairness_key
-         FROM workflow_runs p WHERE r.id = $2 AND p.id = $1
-           AND num_nonnulls(p.priority, p.fairness_key) > 0",
-    )
-    .bind(from)
-    .bind(to)
-    .execute(conn)
-    .await?;
+/// Gives a new run the rank of the run or turn that starts it.
+pub async fn inherit_run_rank(conn: &mut PgConnection, from: Ranked<'_>, to: &str) -> Result<()> {
+    let (priority, key) = rank_set_by(conn, from).await?;
+    if priority.is_some() || key.is_some() {
+        sqlx::query("UPDATE workflow_runs SET priority = $2, fairness_key = $3 WHERE id = $1")
+            .bind(to)
+            .bind(priority)
+            .bind(key)
+            .execute(conn)
+            .await?;
+    }
     Ok(())
 }
 
