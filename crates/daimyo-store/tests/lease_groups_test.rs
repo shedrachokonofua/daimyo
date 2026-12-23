@@ -277,6 +277,50 @@ async fn new_work_cannot_call_itself_continuing() {
     assert!(db.events().await.contains(&"registered old -".to_owned()));
 }
 
+/// The groups may exist before the app that asks for places. What it started
+/// without one is not held up, counts as soon as it is registered, also above
+/// the capacity, and keeps new work waiting until it is back under it.
+#[tokio::test]
+async fn groups_may_come_before_the_app_that_uses_them() {
+    let mut db = fresh().await;
+    let running = ["one", "two", "three"];
+    for swarm in running {
+        db.swarm(swarm).await;
+    }
+    db.fill().await;
+    let view = groups::view(&mut db.conn, ORG, Some(INTENTS)).await;
+    assert_eq!(view.unwrap()[0].in_use, 0, "nobody asked yet");
+
+    for swarm in running {
+        let registered = db
+            .put(Ask {
+                follows: Some(Follows::Swarm(swarm.to_owned())),
+                continuing: true,
+                ..ask(swarm, INTENTS)
+            })
+            .await;
+        assert_eq!(registered.unwrap().state, "held");
+    }
+    db.put(Ask {
+        priority: Some(1),
+        ..ask("new", INTENTS)
+    })
+    .await
+    .unwrap();
+    // One place and one extra for priority 1: the last of the three has to be
+    // the only one left before it starts.
+    for (swarm, then) in [("one", "waiting"), ("two", "held")] {
+        db.fill().await;
+        assert_eq!(db.state("new").await, "waiting");
+        let number = db.number(swarm).await;
+        let ended = groups::remove(&mut db.conn, ORG, PROJECT, swarm, number).await;
+        assert_eq!(ended.unwrap(), Ok(()));
+        db.fill().await;
+        assert_eq!(db.state("new").await, then);
+    }
+    assert_eq!(db.state("three").await, "held");
+}
+
 /// A place whose app forgets it ends with what it follows, or when nobody
 /// asks, and says why. A continued run takes it along.
 #[tokio::test]

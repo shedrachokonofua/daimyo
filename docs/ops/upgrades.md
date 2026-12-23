@@ -19,7 +19,8 @@ groups in `spec.leaseGroups`. An Org without any behaves as before.
    that small table; and builds a partial index on `workflow_steps`, which
    blocks writes there while it runs. The server restarts as in any release;
    turns are adopted.
-3. Add `leaseGroups` to the Org, after the app that uses them is out.
+3. Add `leaseGroups` to the Org, before or after the app that uses them is
+   out. The app registers what already runs.
 
 `capacity: 0` pauses a group: nothing new starts, and what runs ends by
 itself. On the group of agent turns it is a full stop: the next turn of

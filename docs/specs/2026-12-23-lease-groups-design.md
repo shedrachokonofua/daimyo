@@ -253,12 +253,12 @@ From `daimyo-lease-needs.md`, by its numbers.
 
 1. Apply the new Org CRD, then roll out Daimyo. Without `leaseGroups` nothing
    changes.
-2. Roll out Cicada. It says loudly that the groups are missing and starts
-   nothing new until they exist; what runs goes on.
-3. Add the groups to the Org. Each running intent and investigation is
-   registered by Cicada's next look, with `continuing` and its swarm. Until
-   then up to five new ones can start beside them, so Cicada registers before
-   it asks for anything new.
+2. Add the groups to the Org, with `cicada-agents` high at first. The Cicada
+   from before asks for no places, so nothing is limited yet.
+3. Roll out Cicada. It registers each running intent and investigation, with
+   `continuing` and its swarm, before it asks for anything new. In the other
+   order it says loudly that the groups are missing and starts nothing new
+   until they exist.
 4. Turns that already run take no place. The agent limit holds once they have
    ended.
 
