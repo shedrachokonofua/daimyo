@@ -1594,6 +1594,10 @@ async fn places_in_a_lease_group_http_roundtrip() {
     assert_eq!(group["places"][1]["key"], "b");
     assert_eq!(group["places"][1]["position"], 1);
 
+    let (st, _) = fx
+        .json_req("GET", "/v1/orgs/other/lease-groups", &cicada, None, None)
+        .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "not an org without groups");
     // An agent of the swarm gets itself no place, and sees nobody's.
     let session = created["members"][0]["sessionId"].as_str().unwrap();
     let agent = fx

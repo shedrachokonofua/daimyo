@@ -201,6 +201,8 @@ fn answer<T: Serialize>(result: Result<T, daimyo_types::problem::Problem>) -> Re
     responses(
         (status = 200, description = "The groups of the projects the caller may start swarms in.", body = LeaseGroupsDoc),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not permitted.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "The token is for another org.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
