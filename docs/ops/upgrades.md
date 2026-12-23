@@ -7,7 +7,7 @@ are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 
 ## Lease groups (migration 0150)
 
-Branch `feat/org-leases`; design in
+Checklist: `docs/ops/lease-groups-rollout.md`; design:
 `docs/specs/2026-12-23-lease-groups-design.md`. An Org may size named
 groups in `spec.leaseGroups`. An Org without any behaves as before.
 
