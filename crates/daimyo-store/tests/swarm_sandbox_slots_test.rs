@@ -420,8 +420,8 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
         retire,
         vec![(swarm.clone(), ORG.to_owned(), sandbox.clone())]
     );
-    // A closed swarm's pod goes at once.
-    bound(
+    // A closed swarm's pod goes once its members' work is out of it.
+    let last = bound(
         swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &alive, "builder-1")
             .await
             .unwrap(),
@@ -431,6 +431,48 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
         .execute(&mut conn)
         .await
         .unwrap();
+    assert!(
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let found = swarm_sandbox_slots::to_release(&mut conn, now, 10)
+        .await
+        .unwrap();
+    assert_eq!(found, vec![last.clone()], "its open member is saved first");
+    let releasing =
+        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, last.slot, last.generation)
+            .await
+            .unwrap()
+            .unwrap();
+    let failed = swarm_sandbox_slots::fail_save(&mut conn, &releasing, "no room")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (failed.save_failures, failed.save_error.as_deref()),
+        (1, Some("no room"))
+    );
+    assert!(
+        swarm_sandbox_slots::fail_save(&mut conn, &releasing, "again")
+            .await
+            .unwrap()
+            .is_none(),
+        "a late failure of an earlier attempt counts nothing"
+    );
+    assert!(
+        swarm_sandbox_slots::to_retire(&mut conn, Utc::now(), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a failed save keeps the pod"
+    );
+    assert!(
+        swarm_sandbox_slots::finish_release(&mut conn, &sandbox, last.slot, failed.generation)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         swarm_sandbox_slots::to_retire(&mut conn, Utc::now(), 10)
             .await
@@ -454,6 +496,76 @@ async fn the_sweeper_finds_gone_holders_stuck_resets_and_idle_pods() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_pod_near_its_end_takes_no_new_member_and_gives_its_slots_back() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let swarm = swarm(&mut conn).await;
+    swarm_sandbox_slots::declare(
+        &mut conn,
+        &swarm,
+        Some(&json!({"class": "swarm-vm", "roles": ["builder"]})),
+        Some(&json!({})),
+    )
+    .await
+    .unwrap();
+    let sandbox = pod(&mut conn, &swarm, 2).await;
+    let a = member(&mut conn, &swarm, "builder-1").await;
+    let b = member(&mut conn, &swarm, "builder-2").await;
+    let held = bound(
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &a, "builder-1")
+            .await
+            .unwrap(),
+    );
+    let now = Utc::now();
+    assert!(
+        swarm_sandbox_slots::to_release(&mut conn, now, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query(
+        "UPDATE sandboxes SET created_at = now() - interval '4 hours', \
+         expires_at = now() + interval '10 minutes', state = 'ready'",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        swarm_sandbox_slots::bind(&mut conn, &swarm, &sandbox, &b, "builder-2")
+            .await
+            .unwrap(),
+        Bind::Draining
+    );
+    assert_eq!(
+        swarm_sandbox_slots::to_release(&mut conn, now, 10)
+            .await
+            .unwrap(),
+        vec![held.clone()]
+    );
+    let releasing =
+        swarm_sandbox_slots::begin_release(&mut conn, &sandbox, held.slot, held.generation)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        swarm_sandbox_slots::to_retire(&mut conn, now, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    swarm_sandbox_slots::finish_release(&mut conn, &sandbox, held.slot, releasing.generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        swarm_sandbox_slots::to_retire(&mut conn, now, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }
 

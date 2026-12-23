@@ -45,6 +45,9 @@ pub const REAPER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 /// reaper resolves it: a launch still alive fails its own row at
 /// its launch timeout, so the margin only covers that failure (G18).
 const STALE_CREATE_MARGIN: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long an expired swarm pod is kept while a member's work in it is not
+/// saved. Its `activeDeadlineSeconds` allows for it.
+pub(crate) const UNSAVED_GRACE: TimeDelta = TimeDelta::hours(1);
 /// Fallback `retry_after` when nothing more specific is known (§16).
 pub const DEFAULT_RETRY_AFTER: u64 = 30;
 /// The idempotency scope sandbox creates share (§10.1).
@@ -328,6 +331,9 @@ pub struct SandboxService {
     /// member's mounts can be materialized in its container
     /// ([`Self::with_workspace_stores`]).
     workspace_stores: Option<Arc<daimyo_archive::ObjectStores>>,
+    /// One bucket for every org's workspaces, instead of the orgs' own
+    /// ([`Self::with_workspace_bucket`]).
+    workspace_bucket: Option<Arc<dyn object_store::ObjectStore>>,
     /// The running workspace saves of this process, by session.
     syncs: Arc<std::sync::Mutex<SyncTurns>>,
 }
@@ -364,6 +370,7 @@ impl SandboxService {
             member_exec_env: None,
             nix,
             workspace_stores: None,
+            workspace_bucket: None,
             syncs: Arc::default(),
         }
     }
@@ -389,6 +396,12 @@ impl SandboxService {
         self
     }
 
+    /// Keeps every org's session workspaces in `bucket`.
+    pub fn with_workspace_bucket(mut self, bucket: Arc<dyn object_store::ObjectStore>) -> Self {
+        self.workspace_bucket = Some(bucket);
+        self
+    }
+
     /// Builds a service backed by a caller-supplied [`SandboxBackend`].
     pub fn with_backend(
         kube: kube::Client,
@@ -406,6 +419,7 @@ impl SandboxService {
             member_exec_env: None,
             nix: false,
             workspace_stores: None,
+            workspace_bucket: None,
             syncs: Arc::default(),
         }
     }
@@ -615,6 +629,9 @@ impl SandboxService {
         drop(tx);
         let mut reaped = 0;
         for row in &expired {
+            if self.keeps_unsaved_work(row).await? {
+                continue;
+            }
             match self.destroy(row).await {
                 Ok(()) => reaped += 1,
                 Err(err) => {
@@ -623,6 +640,24 @@ impl SandboxService {
             }
         }
         Ok(reaped)
+    }
+
+    /// Whether an expired sandbox is a running swarm pod that still holds
+    /// unsaved work and has [`UNSAVED_GRACE`] left to save it in.
+    async fn keeps_unsaved_work(&self, row: &SandboxRow) -> Result<bool> {
+        if row.state != SandboxState::Ready {
+            return Ok(false);
+        }
+        let mut conn = self.store.engine_conn().await?;
+        if !daimyo_store::swarm_sandbox_slots::unsaved(&mut conn, &row.id).await? {
+            return Ok(false);
+        }
+        let keep = Utc::now() < row.expires_at + UNSAVED_GRACE;
+        if !keep {
+            tracing::error!(org = %row.org_id, sandbox = %row.id,
+                "an expired swarm pod goes with work that could neither be saved nor archived");
+        }
+        Ok(keep)
     }
 
     /// Deletes sandbox pods no live row accounts for and returns how many.

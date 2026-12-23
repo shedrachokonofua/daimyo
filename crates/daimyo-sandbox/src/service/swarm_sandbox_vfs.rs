@@ -28,7 +28,7 @@ use daimyo_store::sandboxes::SandboxRow;
 use daimyo_store::swarm_sandbox_slots::{self as slots, Slot};
 use daimyo_store::vfs::{self, Decided, MountRow};
 use daimyo_types::ids::OrgName;
-use daimyo_vfs::backends::journal::JournalBackend;
+use daimyo_vfs::backends::journal::{DEFAULT_PREFIX, JournalBackend};
 use daimyo_vfs::rows::{mount_row, new_version, table_from_rows};
 use daimyo_vfs::tarball::{TarFile, TarWriter, read_tar};
 use daimyo_vfs::{
@@ -36,10 +36,11 @@ use daimyo_vfs::{
     WorkspaceBackend,
 };
 use daimyo_vfs::{MountCeiling, MountMode, MountSource, MountSpec};
+use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
 
 use super::{ExecEvent, ExecRequest, SandboxService};
 use crate::error::{Result, SandboxError};
-use crate::exec::Target;
+use crate::exec::{BoxStream, Target};
 use crate::manifest::{self, EXEC_BIN};
 
 /// The agent's view of the work root, where member mounts live.
@@ -50,11 +51,89 @@ pub(super) const BODY_BATCH: usize = 16 * 1024 * 1024;
 /// The most JSON bytes of paths one `pull` or `remove` names, so that the
 /// request fits [`super::swarm_sandbox::INLINE_STDIN_MAX`].
 const PATH_BATCH: usize = 24 * 1024;
+/// The size of one part of an archive upload.
+const UPLOAD_PART: usize = 8 * 1024 * 1024;
 /// How long one target operation may run. Every operation is one batch, so
 /// this bounds a stall, not the size of a workspace.
 const TARGET_TIMEOUT: Duration = Duration::from_secs(180);
 /// The most bytes a target operation's reply may hold.
 const TARGET_REPLY_CAP: usize = 512 * 1024 * 1024;
+
+/// How long archiving an unsavable work directory may take.
+const RESCUE_TIMEOUT: Duration = Duration::from_secs(900);
+/// Where those archives go in an org's bucket.
+const RESCUE_PREFIX: &str = "workspace-rescues/";
+
+/// Archives the work directory on stdout, leaving out what no save covers.
+fn rescue_argv() -> Vec<String> {
+    let mut argv = vec!["tar".to_owned()];
+    argv.extend(
+        EXCLUDED_WORKSPACE_DIRS
+            .iter()
+            .map(|name| format!("--exclude={name}")),
+    );
+    argv.extend(
+        EXCLUDED_WORKSPACE_PATHS
+            .iter()
+            .map(|path| format!("--exclude=./{path}")),
+    );
+    argv.extend(["-cz", "-C", WORK_DIR, "."].map(str::to_owned));
+    argv
+}
+
+/// Streams an exec's stdout into `key` and returns its size once the bucket
+/// confirms it. Anything less than a whole archive is an error.
+async fn store_archive(
+    bucket: &dyn ObjectStore,
+    key: &str,
+    mut events: BoxStream<std::result::Result<ExecEvent, SandboxError>>,
+) -> Result<u64> {
+    let failed = |err: &dyn std::fmt::Display| {
+        SandboxError::Exec(format!("keeping an unsaved workspace: {err}"))
+    };
+    let path = object_store::path::Path::from(key);
+    let upload = bucket.put_multipart(&path).await.map_err(|e| failed(&e))?;
+    let mut upload = WriteMultipart::new_with_chunk_size(upload, UPLOAD_PART);
+    let (mut sent, mut stderr, mut exit) = (0u64, Vec::new(), None);
+    let copied = async {
+        while let Some(event) = events.next().await {
+            match event? {
+                ExecEvent::Stdout { data, encoding } => {
+                    let data = super::swarm_sandbox::chunk(data, encoding);
+                    upload.wait_for_capacity(4).await.map_err(|e| failed(&e))?;
+                    upload.write(&data);
+                    sent += data.len() as u64;
+                }
+                ExecEvent::Stderr { data, encoding } => super::swarm_sandbox::push_capped(
+                    &mut stderr,
+                    &super::swarm_sandbox::chunk(data, encoding),
+                    8192,
+                    &mut false,
+                ),
+                ExecEvent::Exit { exit_code, .. } => exit = exit_code,
+            }
+        }
+        // 1: a file changed while it was read. The archive is whole.
+        if !matches!(exit, Some(0 | 1)) || sent == 0 {
+            return Err(failed(&format_args!(
+                "tar exited {exit:?}: {}",
+                String::from_utf8_lossy(&stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(err) = copied {
+        let _ = upload.abort().await;
+        return Err(err);
+    }
+    upload.finish().await.map_err(|e| failed(&e))?;
+    let stored = bucket.head(&path).await.map_err(|e| failed(&e))?.size;
+    if stored != sent {
+        return Err(failed(&format_args!("stored {stored} of {sent} bytes")));
+    }
+    Ok(sent)
+}
 
 /// The work-relative directory of a mount at `path`, or `None` for a
 /// mount outside `/work`.
@@ -386,6 +465,17 @@ impl SandboxService {
     /// The org's workspace backend, or `None` when the server keeps no
     /// workspace storage.
     async fn workspace_backend(&self, org: &OrgName) -> Result<Option<Arc<dyn WorkspaceBackend>>> {
+        Ok(self
+            .workspace_bucket(org)
+            .await?
+            .map(|bucket| Arc::new(JournalBackend::new(bucket, DEFAULT_PREFIX)) as _))
+    }
+
+    /// The bucket that keeps the org's workspaces, if there is one.
+    async fn workspace_bucket(&self, org: &OrgName) -> Result<Option<Arc<dyn ObjectStore>>> {
+        if let Some(bucket) = &self.workspace_bucket {
+            return Ok(Some(bucket.clone()));
+        }
         let Some(stores) = &self.workspace_stores else {
             return Ok(None);
         };
@@ -403,8 +493,82 @@ impl SandboxService {
         else {
             return Ok(None);
         };
-        let backend = JournalBackend::for_org_bucket(stores, &bucket).map_err(sandbox_err)?;
-        Ok(Some(Arc::new(backend)))
+        let bucket = stores.for_bucket(&bucket).map_err(|err| {
+            SandboxError::Exec(format!("workspace: opening the org bucket: {err}"))
+        })?;
+        Ok(Some(bucket))
+    }
+
+    /// Keeps the work directory of a slot whose save keeps failing as one
+    /// archive in the org's bucket, then gives up its live mounts, whose
+    /// version stays the last one saved. `tar` writes straight to the bucket:
+    /// nothing is hashed, held in memory or sent to the container, so this
+    /// works where the ordinary save cannot.
+    pub(super) async fn rescue(
+        &self,
+        org: &OrgName,
+        pod: &SandboxRow,
+        slot: &Slot,
+        reason: &str,
+    ) -> Result<()> {
+        let bucket = self
+            .workspace_bucket(org)
+            .await?
+            .ok_or_else(|| SandboxError::Invalid {
+                detail: "cannot keep an unsaved workspace without workspace storage".to_owned(),
+            })?;
+        let session = slot.session_id.as_deref().unwrap_or("");
+        let id = ulid::Ulid::generate().to_string();
+        let key = format!("{RESCUE_PREFIX}{session}/{id}.tar.gz");
+        let pods = self.pods(org);
+        let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
+        let target = Target {
+            pods: &pods,
+            sandbox: &pod.id,
+            pod: pod.pod.as_deref().unwrap_or(""),
+            container: &container,
+        };
+        let req = ExecRequest {
+            command: crate::exec::bounded_argv(rescue_argv(), RESCUE_TIMEOUT),
+            cwd: None,
+            env: Vec::new(),
+            timeout_seconds: Some(RESCUE_TIMEOUT.as_secs()),
+            git_fence: None,
+        };
+        let events = crate::exec::exec(target, &req, &[], None, RESCUE_TIMEOUT).await?;
+        let bytes = store_archive(bucket.as_ref(), &key, events).await?;
+
+        let rows = session_mounts(&self.store, org, session).await?;
+        let mut tx = self.store.org_tx(org).await?;
+        slots::record_rescue(
+            &mut tx,
+            org.as_str(),
+            &slot.swarm_id,
+            &slots::Rescue {
+                id,
+                session_id: session.to_owned(),
+                alias: slot.alias.clone(),
+                sandbox_id: pod.id.clone(),
+                object_key: key.clone(),
+                bytes: i64::try_from(bytes).unwrap_or(i64::MAX),
+                reason: reason.to_owned(),
+            },
+        )
+        .await?;
+        for row in &rows {
+            let here = location(&pod.id, slot.slot, session, &row.path);
+            if live_here(row, &here) {
+                let epoch = row.live_epoch.unwrap_or_default();
+                vfs::release_live(&mut tx, org.as_str(), session, &row.path, &here, epoch).await?;
+            }
+        }
+        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+        tracing::error!(
+            %org, swarm = %slot.swarm_id, %session, sandbox = %pod.id, slot = slot.slot,
+            %key, bytes, %reason,
+            "a member workspace could not be saved; its files are kept as an archive"
+        );
+        Ok(())
     }
 
     fn target_of(
@@ -438,7 +602,7 @@ impl SandboxService {
         // A slot prepared by a previous server may already contain edits.
         // Adopt it on its next call or sync without ever restoring over it.
         if slot.prepared
-            && (self.workspace_stores.is_none()
+            && ((self.workspace_stores.is_none() && self.workspace_bucket.is_none())
                 || session_mounts(&self.store, org, session)
                     .await?
                     .iter()
@@ -735,7 +899,7 @@ async fn commit_live(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -939,7 +1103,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn member_store() -> (Store, OrgName) {
+    pub(in crate::service) async fn member_store() -> (Store, OrgName) {
         let store = store().await;
         let org = OrgName::new("acme").unwrap();
         let mut tx = store.engine_tx().await.unwrap();
@@ -967,7 +1131,7 @@ mod tests {
         (store, org)
     }
 
-    async fn bind(store: &Store, id: &str) -> Slot {
+    pub(in crate::service) async fn bind(store: &Store, id: &str) -> Slot {
         let mut tx = store.engine_tx().await.unwrap();
         sqlx::query("INSERT INTO sandboxes(id,org_id,class,owner_kind,owner,state,image,expires_at,labels,pod)
             VALUES($1,'acme','vm','principal','user:test','ready','image',now()+interval '1 hour','{}',$1)")

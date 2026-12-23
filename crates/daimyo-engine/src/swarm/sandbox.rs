@@ -154,9 +154,23 @@ impl Swarms {
             out["slots"] = json!(
                 slots
                     .iter()
-                    .map(|s| json!({"slot": s.slot, "state": s.state, "alias": s.alias}))
+                    .map(|s| {
+                        let mut slot = json!({"slot": s.slot, "state": s.state, "alias": s.alias});
+                        if let Some(error) = &s.save_error {
+                            slot["saveFailures"] = json!(s.save_failures);
+                            slot["saveError"] = json!(error);
+                        }
+                        slot
+                    })
                     .collect::<Vec<_>>()
             );
+        }
+        let rescues =
+            swarm_sandbox_slots::rescues(&mut tx, principal.org().as_str(), swarm.id.as_str())
+                .await
+                .map_err(unavailable)?;
+        if !rescues.is_empty() {
+            out["rescues"] = json!(rescues);
         }
         Ok(out)
     }

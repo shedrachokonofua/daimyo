@@ -14,6 +14,30 @@ use crate::Result;
 /// A slot that exhausts its reset budget stays fenced until pod retirement.
 pub const RESET_FAILURE_LIMIT: i32 = 3;
 
+/// After this many failed saves of one release, the sweeper archives the work
+/// directory instead ([`Rescue`]).
+pub const SAVE_FAILURE_LIMIT: i32 = 3;
+
+/// SQL: the pod `p` is close to its end, so its slots are given back while
+/// there is still time to save them. A short-lived pod gets a shorter margin.
+macro_rules! draining {
+    ($now:literal) => {
+        concat!(
+            "p.expires_at < ",
+            $now,
+            " + least(interval '15 minutes', (p.expires_at - p.created_at) / 8)"
+        )
+    };
+}
+
+/// SQL: slot `h` may hold work that is saved nowhere else. A slot whose resets
+/// failed was saved before its first reset.
+macro_rules! unsaved {
+    () => {
+        "(h.state = 'bound' OR (h.state = 'releasing' AND h.reset_failures = 0))"
+    };
+}
+
 /// A slot's state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,14 +82,39 @@ pub struct Slot {
     pub generation: i64,
     /// The holder's mounts are materialized in the container.
     pub prepared: bool,
+    /// Failed saves of the current release.
+    pub save_failures: i32,
+    /// Why the last of them failed.
+    pub save_error: Option<String>,
     /// The last change.
     pub updated_at: DateTime<Utc>,
+}
+
+/// A work directory that could not be saved as a workspace version, kept as
+/// a gzipped tar in the org's bucket.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rescue {
+    /// Its id.
+    pub id: String,
+    /// The member session whose work it is.
+    pub session_id: String,
+    /// The member's alias.
+    pub alias: Option<String>,
+    /// The pod it came from.
+    pub sandbox_id: String,
+    /// The object in the org's bucket.
+    pub object_key: String,
+    /// Its size.
+    pub bytes: i64,
+    /// Why the ordinary save failed.
+    pub reason: String,
 }
 
 macro_rules! slot_columns {
     () => {
         "sandbox_id, slot, swarm_id, org_id, state, session_id, alias, generation, prepared, \
-         updated_at"
+         save_failures, save_error, updated_at"
     };
 }
 
@@ -80,6 +129,8 @@ fn slot(row: sqlx::postgres::PgRow) -> Result<Slot> {
         alias: row.try_get("alias")?,
         generation: row.try_get("generation")?,
         prepared: row.try_get("prepared")?,
+        save_failures: row.try_get("save_failures")?,
+        save_error: row.try_get("save_error")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -277,7 +328,7 @@ pub enum Bind {
     Bound(Slot),
     /// The session's earlier slot is still being reset.
     Releasing(Slot),
-    /// The pod is draining after repeated reset failures.
+    /// The pod is draining: near its end, or after repeated reset failures.
     Draining,
     /// Every slot of the pod is held.
     Full {
@@ -325,10 +376,13 @@ pub async fn bind(
         .bind(sandbox)
         .execute(&mut *attempt)
         .await?;
-    let draining: bool = sqlx::query_scalar(
+    let draining: bool = sqlx::query_scalar(concat!(
         "SELECT EXISTS (SELECT 1 FROM swarm_sandbox_slots
-                        WHERE sandbox_id = $1 AND reset_failures >= $2)",
-    )
+                        WHERE sandbox_id = $1 AND reset_failures >= $2)
+             OR EXISTS (SELECT 1 FROM sandboxes p WHERE p.id = $1 AND ",
+        draining!("now()"),
+        ")"
+    ))
     .bind(sandbox)
     .bind(RESET_FAILURE_LIMIT)
     .fetch_one(&mut *attempt)
@@ -426,9 +480,13 @@ pub async fn begin_release(
     slot_no: i32,
     generation: i64,
 ) -> Result<Option<Slot>> {
-    sqlx::query(concat!("UPDATE swarm_sandbox_slots SET state = 'releasing', generation = generation + 1, updated_at = now() \
+    sqlx::query(concat!(
+        "UPDATE swarm_sandbox_slots SET state = 'releasing', generation = generation + 1, \
+         save_failures = 0, save_error = NULL, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
-         RETURNING ", slot_columns!()))
+         RETURNING ",
+        slot_columns!()
+    ))
     .bind(sandbox)
     .bind(slot_no)
     .bind(generation)
@@ -436,6 +494,90 @@ pub async fn begin_release(
     .await?
     .map(slot)
     .transpose()
+}
+
+/// Records one failed save of a releasing slot and returns the slot as it
+/// stands, or `None` when the release is no longer the caller's. Consumes the generation, like [`fail_reset`].
+pub async fn fail_save(conn: &mut PgConnection, held: &Slot, error: &str) -> Result<Option<Slot>> {
+    sqlx::query(concat!(
+        "UPDATE swarm_sandbox_slots SET save_failures = save_failures + 1, save_error = $4, \
+                generation = generation + 1, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' \
+         RETURNING ",
+        slot_columns!()
+    ))
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(error)
+    .fetch_optional(conn)
+    .await?
+    .map(slot)
+    .transpose()
+}
+
+/// Records an archive of a work directory that could not be saved.
+pub async fn record_rescue(
+    conn: &mut PgConnection,
+    org: &str,
+    swarm: &str,
+    rescue: &Rescue,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO workspace_rescues \
+             (id, org_id, swarm_id, session_id, alias, sandbox_id, object_key, bytes, reason) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(&rescue.id)
+    .bind(org)
+    .bind(swarm)
+    .bind(&rescue.session_id)
+    .bind(&rescue.alias)
+    .bind(&rescue.sandbox_id)
+    .bind(&rescue.object_key)
+    .bind(rescue.bytes)
+    .bind(&rescue.reason)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The archives kept for a swarm's members, newest first.
+pub async fn rescues(conn: &mut PgConnection, org: &str, swarm: &str) -> Result<Vec<Rescue>> {
+    sqlx::query(
+        "SELECT id, session_id, alias, sandbox_id, object_key, bytes, reason \
+         FROM workspace_rescues WHERE org_id = $1 AND swarm_id = $2 \
+         ORDER BY created_at DESC LIMIT 100",
+    )
+    .bind(org)
+    .bind(swarm)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(Rescue {
+            id: row.try_get("id")?,
+            session_id: row.try_get("session_id")?,
+            alias: row.try_get("alias")?,
+            sandbox_id: row.try_get("sandbox_id")?,
+            object_key: row.try_get("object_key")?,
+            bytes: row.try_get("bytes")?,
+            reason: row.try_get("reason")?,
+        })
+    })
+    .collect()
+}
+
+/// Whether a slot of `sandbox` may hold work that is saved nowhere else.
+pub async fn unsaved(conn: &mut PgConnection, sandbox: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT EXISTS (SELECT 1 FROM swarm_sandbox_slots h WHERE h.sandbox_id = $1 AND ",
+        unsaved!(),
+        ")"
+    ))
+    .bind(sandbox)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// Record one failed post-sync reset. Consume the generation so a late
@@ -472,7 +614,8 @@ pub async fn finish_release(
     generation: i64,
 ) -> Result<bool> {
     Ok(sqlx::query(
-        "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL, reset_failures = 0, updated_at = now() \
+        "UPDATE swarm_sandbox_slots SET state = 'free', session_id = NULL, alias = NULL, reset_failures = 0, \
+         save_failures = 0, save_error = NULL, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' AND reset_failures < $4",
     )
     .bind(sandbox)
@@ -486,22 +629,31 @@ pub async fn finish_release(
 }
 
 /// Slots to release: bound to a session that is closed, gone, or no longer
-/// the swarm's member, or releasing for longer than `stuck_after` (a reset
-/// that died midway). Across orgs; for the sweeper.
+/// the swarm's member; bound in a running pod that is about to go (its swarm
+/// is no longer open, dropped its sandbox or names another class, or the pod
+/// nears its end), so that the work is saved first; or releasing since before
+/// `stuck_before` (a release that failed or died midway). Across orgs; for
+/// the sweeper.
 pub async fn to_release(
     conn: &mut PgConnection,
     stuck_before: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<Slot>> {
-    sqlx::query(
+    sqlx::query(concat!(
         "SELECT h.sandbox_id, h.slot, h.swarm_id, h.org_id, h.state, h.session_id, h.alias, \
-                h.generation, h.prepared, h.updated_at \
+                h.generation, h.prepared, h.save_failures, h.save_error, h.updated_at \
          FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
+         JOIN swarms w ON w.id = h.swarm_id JOIN sandboxes p ON p.id = h.sandbox_id \
          WHERE (h.state = 'bound' AND (s.id IS NULL OR s.state = 'closed' \
                                        OR s.swarm_id IS DISTINCT FROM h.swarm_id)) \
+            OR (h.state = 'bound' AND p.state = 'ready' \
+                AND (w.state <> 'open' OR w.sandbox IS NULL \
+                     OR p.class <> w.sandbox->>'class' OR ",
+        draining!("now()"),
+        ")) \
             OR (h.state = 'releasing' AND h.updated_at < $1 AND h.reset_failures < $3) \
-         ORDER BY h.updated_at LIMIT $2",
-    )
+         ORDER BY h.updated_at LIMIT $2"
+    ))
     .bind(stuck_before)
     .bind(limit)
     .bind(RESET_FAILURE_LIMIT)
@@ -540,17 +692,28 @@ pub async fn retry_release(
 /// its sandbox, the pod is gone or failed over 30 seconds ago (so a failing
 /// pod is not relaunched on every call), the declaration now names another class,
 /// a reset exhausted its budget and every other slot is free or exhausted,
-/// or no slot has been held for the pod's idle time. `(swarm, org, sandbox)`, across orgs.
+/// the pod nears its end, or no slot has been held for the pod's idle time.
+/// A running pod with an unsaved slot is never among them: [`to_release`]
+/// saves it first. `(swarm, org, sandbox)`, across orgs.
 pub async fn to_retire(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<(String, String, String)>> {
     // bool_and is NULL when every slot is free, so idle TTL still applies.
-    Ok(sqlx::query_as(
+    Ok(sqlx::query_as(concat!(
         "SELECT w.id, w.org_id, w.sandbox_pod FROM swarms w \
-         WHERE w.sandbox_pod IS NOT NULL AND ( \
+         WHERE w.sandbox_pod IS NOT NULL \
+           AND NOT EXISTS (SELECT 1 FROM swarm_sandbox_slots h \
+                           JOIN sandboxes p ON p.id = h.sandbox_id \
+                           WHERE h.sandbox_id = w.sandbox_pod AND p.state = 'ready' AND ",
+        unsaved!(),
+        ") AND ( \
              w.state <> 'open' OR w.sandbox IS NULL \
+             OR EXISTS (SELECT 1 FROM sandboxes p WHERE p.id = w.sandbox_pod \
+                        AND p.state = 'ready' AND ",
+        draining!("$1"),
+        ") \
              OR EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = w.sandbox_pod \
                         AND (s.state = 'deleted' OR s.class <> w.sandbox->>'class' \
                              OR (s.state = 'failed' AND s.updated_at < $1 - interval '30 seconds'))) \
@@ -562,8 +725,8 @@ pub async fn to_retire(
                AND coalesce((SELECT max(h.updated_at) FROM swarm_sandbox_slots h \
                              WHERE h.sandbox_id = w.sandbox_pod), w.updated_at) \
                    < $1 - make_interval(secs => coalesce(w.sandbox_idle_s, 900)))) \
-         ORDER BY w.id LIMIT $2",
-    )
+         ORDER BY w.id LIMIT $2"
+    ))
     .bind(now)
     .bind(limit)
     .bind(RESET_FAILURE_LIMIT)

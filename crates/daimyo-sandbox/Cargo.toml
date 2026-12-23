@@ -32,6 +32,7 @@ serde_json.workspace = true
 bytes.workspace = true
 base64.workspace = true
 ulid.workspace = true
+object_store.workspace = true
 sqlx.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
@@ -40,7 +41,6 @@ thiserror.workspace = true
 [dev-dependencies]
 http.workspace = true
 insta.workspace = true
-object_store.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 tokio-tungstenite.workspace = true

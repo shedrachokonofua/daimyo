@@ -12,25 +12,36 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use chrono::Utc;
+use daimyo_exec::WORK_DIR;
 use daimyo_exec::proto::{TargetReply, TargetRequest};
 use daimyo_store::Store;
 use daimyo_store::sandboxes::{OwnerKind, SandboxRow, SandboxState};
+use daimyo_store::swarm_sandbox_slots as slots;
+use daimyo_types::ids::OrgName;
 use daimyo_vfs::backends::journal::JournalBackend;
 use daimyo_vfs::{Exclusions, Filter, WorkspaceBackend};
 use futures::{SinkExt, StreamExt};
+use object_store::ObjectStoreExt;
+use object_store::memory::InMemory;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
+use super::swarm_sandbox_vfs::tests::member_store;
 use super::swarm_sandbox_vfs::{BODY_BATCH, ExecRunner, MemberTarget, TargetRunner};
 use super::{SandboxConfig, SandboxService};
 use crate::manifest::EXEC_BIN;
 
 const HELPER: &str = r#"
-import base64, hashlib, json, os, signal, sys
-work, req = os.environ["FAKE_WORK"], json.loads(sys.stdin.buffer.read())
+import base64, hashlib, json, os, shutil, signal, sys, time
+work = os.environ["FAKE_WORK"]
+if sys.argv[1] == "reset":
+    shutil.rmtree(work); os.mkdir(work); sys.exit(0)
+if os.path.exists(work + ".stall"): time.sleep(600)
+if os.path.exists(work + ".broken"): sys.exit("the helper is broken")
+req = json.loads(sys.stdin.buffer.read())
 if os.path.exists(work + ".die"): os.remove(work + ".die"); os.kill(os.getpid(), signal.SIGKILL)
 root = os.path.join(work, req["root"])
 b64 = lambda b: base64.b64encode(b).decode()
@@ -69,6 +80,13 @@ struct Kata {
 
 impl Kata {
     async fn start() -> (Arc<Self>, SandboxService) {
+        // An exec touches no table, so the shared database will do.
+        let database = std::env::var("DAIMYO_TEST_DATABASE_URL")
+            .expect("DAIMYO_TEST_DATABASE_URL must point to the dev Postgres");
+        Self::start_on(Store::connect(&database, &database).await.unwrap()).await
+    }
+
+    async fn start_on(store: Store) -> (Arc<Self>, SandboxService) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("work")).unwrap();
         std::fs::write(dir.path().join("helper.py"), HELPER).unwrap();
@@ -87,10 +105,6 @@ impl Kata {
             }
         });
         let kube = kube::Client::try_from(kube::Config::new(url.parse().unwrap())).unwrap();
-        // An exec touches no table, so the shared database will do.
-        let database = std::env::var("DAIMYO_TEST_DATABASE_URL")
-            .expect("DAIMYO_TEST_DATABASE_URL must point to the dev Postgres");
-        let store = Store::connect(&database, &database).await.unwrap();
         (
             kata,
             SandboxService::new(kube, store, SandboxConfig::default()),
@@ -99,6 +113,16 @@ impl Kata {
 
     fn work(&self) -> PathBuf {
         self.dir.path().join("work")
+    }
+
+    /// Turns a fault of the helper on or off.
+    fn fault(&self, name: &str, on: bool) {
+        let flag = self.dir.path().join(format!("work.{name}"));
+        if on {
+            std::fs::write(flag, "").unwrap();
+        } else {
+            std::fs::remove_file(flag).unwrap();
+        }
     }
 
     #[allow(clippy::result_large_err)]
@@ -121,7 +145,11 @@ impl Kata {
         let mut stdin = false;
         for (name, value) in url::Url::parse(&asked).unwrap().query_pairs() {
             match &*name {
-                "command" => argv.push(value.replace(EXEC_BIN, &helper)),
+                "command" => argv.push(
+                    value
+                        .replace(EXEC_BIN, &helper)
+                        .replace(WORK_DIR, &work.display().to_string()),
+                ),
                 "stdin" => stdin = value == "true",
                 _ => {}
             }
@@ -231,7 +259,7 @@ fn target(service: &SandboxService) -> MemberTarget {
 }
 
 fn backend() -> JournalBackend {
-    JournalBackend::new(Arc::new(object_store::memory::InMemory::new()), "ws/")
+    JournalBackend::new(Arc::new(InMemory::new()), "ws/")
 }
 
 async fn within<T>(work: impl Future<Output = T>) -> T {
@@ -305,7 +333,7 @@ async fn a_killed_helper_fails_the_save_and_the_next_one_succeeds() {
     let (kata, service) = Kata::start().await;
     let filter = Filter::new(Exclusions::Workspace);
     std::fs::write(kata.work().join("a"), "a").unwrap();
-    std::fs::write(kata.dir.path().join("work.die"), "").unwrap();
+    kata.fault("die", true);
     let backend = backend();
     let failed = within(backend.snapshot(None, &target(&service), &filter))
         .await
@@ -331,4 +359,198 @@ fn a_bounded_command_is_killed_in_the_container() {
         .unwrap();
     assert_eq!(status.code(), Some(124));
     assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// A member `s1` with a prepared container in a running pod, its workspace
+/// bucket, and one saved and one unsaved file.
+async fn member() -> (Arc<Kata>, SandboxService, Arc<InMemory>, Store) {
+    let (store, org) = member_store().await;
+    let (kata, service) = Kata::start_on(store.share()).await;
+    let bucket = Arc::new(InMemory::new());
+    let service = service.with_workspace_bucket(bucket.clone());
+    let slot = super::swarm_sandbox_vfs::tests::bind(&store, "x").await;
+    sqlx::query("UPDATE swarms SET sandbox = $1")
+        .bind(json!({"class": "vm", "roles": ["builder"]}))
+        .execute(&mut *store.engine_conn().await.unwrap())
+        .await
+        .unwrap();
+    let pod = pod(&store).await;
+    service
+        .prepare_mounts(&org, "s1", &pod, &slot)
+        .await
+        .unwrap();
+    let slot = held(&store).await;
+    std::fs::write(kata.work().join("saved"), "saved").unwrap();
+    service
+        .sync_mounts(&org, "s1", &pod, &slot, false)
+        .await
+        .unwrap();
+    std::fs::create_dir(kata.work().join("target")).unwrap();
+    std::fs::write(kata.work().join("target/built"), "built").unwrap();
+    std::fs::write(kata.work().join("unsaved"), "unsaved").unwrap();
+    (kata, service, bucket, store)
+}
+
+async fn pod(store: &Store) -> SandboxRow {
+    let mut conn = store.engine_conn().await.unwrap();
+    daimyo_store::sandboxes::get(&mut conn, "x")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn held(store: &Store) -> slots::Slot {
+    let mut conn = store.engine_conn().await.unwrap();
+    slots::slots(&mut conn, "x").await.unwrap().remove(0)
+}
+
+async fn sql(store: &Store, statement: &'static str) {
+    sqlx::query(statement)
+        .execute(&mut *store.engine_conn().await.unwrap())
+        .await
+        .unwrap();
+}
+
+const AGE: &str = "UPDATE swarm_sandbox_slots SET updated_at = now() - interval '3 minutes'";
+
+/// What a restore of the member's committed workspace holds.
+async fn restored(store: &Store, bucket: Arc<InMemory>) -> Vec<String> {
+    let mut tx = store.org_tx(&OrgName::new("acme").unwrap()).await.unwrap();
+    let rows = daimyo_store::vfs::mounts(&mut tx, "acme", "s1")
+        .await
+        .unwrap();
+    assert!(rows[0].live_at.is_none(), "{rows:?}");
+    let version = daimyo_vfs::VersionId::parse(rows[0].version.as_deref().unwrap()).unwrap();
+    let (kata, service) = Kata::start().await;
+    JournalBackend::new(bucket, daimyo_vfs::backends::journal::DEFAULT_PREFIX)
+        .sync(
+            &target(&service),
+            Some(&version),
+            &Filter::new(Exclusions::Workspace),
+        )
+        .await
+        .unwrap();
+    let mut files: Vec<String> = std::fs::read_dir(kata.work())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn a_workspace_that_cannot_be_saved_is_archived_and_its_container_freed() {
+    let (kata, service, bucket, store) = member().await;
+    kata.fault("broken", true);
+    sql(&store, "UPDATE sessions SET state = 'closed'").await;
+    for failures in 1..slots::SAVE_FAILURE_LIMIT {
+        within(service.sweep_swarm_pods()).await.unwrap();
+        let slot = held(&store).await;
+        assert_eq!(slot.state, slots::SlotState::Releasing);
+        assert_eq!(slot.save_failures, failures);
+        assert!(slot.save_error.unwrap().contains("the helper is broken"));
+        assert!(kata.work().join("unsaved").exists(), "nothing is reset");
+        sql(&store, AGE).await;
+    }
+    within(service.sweep_swarm_pods()).await.unwrap();
+    assert_eq!(held(&store).await.state, slots::SlotState::Free);
+    assert_eq!(std::fs::read_dir(kata.work()).unwrap().count(), 0);
+
+    let mut conn = store.engine_conn().await.unwrap();
+    let rescue = slots::rescues(&mut conn, "acme", "sw")
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(rescue.session_id, "s1");
+    assert!(rescue.reason.contains("the helper is broken"));
+    let archive = kata.dir.path().join("rescue.tar.gz");
+    let body = bucket
+        .get(&rescue.object_key.as_str().into())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(body.len() as i64, rescue.bytes);
+    std::fs::write(&archive, body).unwrap();
+    let listed = std::process::Command::new("tar")
+        .args(["-tzf", archive.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(listed.stdout).unwrap();
+    assert!(listed.contains("./unsaved") && listed.contains("./saved"));
+    assert!(!listed.contains("built"), "{listed}");
+    // The last good save stands.
+    assert_eq!(restored(&store, bucket).await, ["saved"]);
+}
+
+/// With nowhere to keep it, the work stays where it is.
+#[tokio::test]
+async fn a_container_is_not_reset_while_its_archive_fails_too() {
+    let (kata, service, _, store) = member().await;
+    kata.fault("broken", true);
+    // `tar` fails: there is no such directory any more.
+    let away = kata.dir.path().join("away");
+    std::fs::rename(kata.work(), &away).unwrap();
+    sql(&store, "UPDATE sessions SET state = 'closed'").await;
+    for _ in 0..=slots::SAVE_FAILURE_LIMIT {
+        within(service.sweep_swarm_pods()).await.unwrap();
+        sql(&store, AGE).await;
+    }
+    assert_eq!(held(&store).await.state, slots::SlotState::Releasing);
+    assert!(
+        slots::rescues(&mut store.engine_conn().await.unwrap(), "acme", "sw")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Once the fault clears, the ordinary save goes through.
+    std::fs::rename(&away, kata.work()).unwrap();
+    kata.fault("broken", false);
+    within(service.sweep_swarm_pods()).await.unwrap();
+    assert_eq!(held(&store).await.state, slots::SlotState::Free);
+}
+
+/// A closed swarm used to lose its pod whether or not the save had worked.
+#[tokio::test]
+async fn closing_a_swarm_and_expiry_wait_for_unsaved_work() {
+    let (kata, service, bucket, store) = member().await;
+    kata.fault("broken", true);
+    sql(&store, "UPDATE swarms SET state = 'closed'").await;
+    within(service.sweep_swarm_pods()).await.unwrap();
+    assert_eq!(pod(&store).await.state, SandboxState::Ready);
+    sql(
+        &store,
+        "UPDATE sandboxes SET expires_at = now() - interval '5 minutes'",
+    )
+    .await;
+    assert_eq!(service.reap_expired().await.unwrap(), 0);
+    assert_eq!(pod(&store).await.state, SandboxState::Ready);
+
+    kata.fault("broken", false);
+    sql(&store, AGE).await;
+    within(service.sweep_swarm_pods()).await.unwrap();
+    assert_eq!(restored(&store, bucket).await, ["saved", "unsaved"]);
+    // Now the sweep deletes it (the fake cluster refuses the delete itself).
+    assert_eq!(pod(&store).await.state, SandboxState::Deleting);
+}
+
+/// The server dies while it saves; another replica finishes the release.
+#[tokio::test]
+async fn a_save_cut_off_by_a_restart_is_finished_by_the_next_sweep() {
+    let (kata, service, bucket, store) = member().await;
+    kata.fault("stall", true);
+    sql(&store, "UPDATE sessions SET state = 'closed'").await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), service.sweep_swarm_pods())
+            .await
+            .is_err()
+    );
+    assert_eq!(held(&store).await.state, slots::SlotState::Releasing);
+    assert!(kata.work().join("unsaved").exists());
+    kata.fault("stall", false);
+    sql(&store, AGE).await;
+    within(service.sweep_swarm_pods()).await.unwrap();
+    assert_eq!(held(&store).await.state, slots::SlotState::Free);
+    assert_eq!(restored(&store, bucket).await, ["saved", "unsaved"]);
 }

@@ -2442,7 +2442,7 @@ pub async fn put_swarm_sandbox_declaration(
     tag = "swarms",
     params(("id" = String, Path, description = "Swarm id")),
     responses(
-        (status = 200, description = "`{swarm, sandbox, pod?, slots?}`.", body = Object),
+        (status = 200, description = "`{swarm, sandbox, pod?, slots?, rescues?}`.", body = Object),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "No such swarm.", body = crate::dto::ProblemDoc),

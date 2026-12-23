@@ -44,6 +44,11 @@ const RELEASE_STUCK: TimeDelta = TimeDelta::minutes(2);
 /// Bound the whole reset, including attaching to Kubernetes, inside the
 /// renewed release fence so a stalled exec can be counted before a retry.
 const RESET_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long the whole final save of a release may take. A longer one fails
+/// and is tried again; what it already stored is not sent twice.
+const SAVE_TIMEOUT: Duration = Duration::from_secs(900);
+/// The shortest life worth starting a pod for.
+const SHORTEST_POD: TimeDelta = TimeDelta::minutes(1);
 /// How long after a swarm pod failed the next call may start another.
 const RELAUNCH_AFTER: TimeDelta = TimeDelta::seconds(30);
 /// How often a caller waiting for the pod looks again.
@@ -699,7 +704,7 @@ impl SandboxService {
         let max_ttl = TimeDelta::from_std(class.max_ttl.to_std()).unwrap_or(TimeDelta::MAX);
         let expires_at = head.expires_at.min(Utc::now() + max_ttl);
         let ttl = expires_at - Utc::now();
-        if ttl <= TimeDelta::zero() {
+        if ttl < SHORTEST_POD.min(max_ttl) {
             return Err(refused(
                 ProblemKind::Conflict,
                 format!("swarm {} has no time left", member.swarm),
@@ -754,7 +759,7 @@ impl SandboxService {
                 image: &image,
                 custom_image: false,
                 resources: &class.resources,
-                ttl_seconds: ttl.num_seconds(),
+                ttl_seconds: (ttl + super::UNSAVED_GRACE).num_seconds(),
                 expires_at,
                 owner_task: None,
                 env: &class.env,
@@ -799,8 +804,8 @@ impl SandboxService {
             )),
             Bind::Draining => Err(retry(
                 ProblemKind::Unavailable,
-                "the swarm sandbox is draining after repeated reset failures; retry shortly",
-                30,
+                "the swarm's pod is being replaced; retry shortly",
+                10,
             )),
             Bind::Full { slots } => Err(retry(
                 ProblemKind::Conflict,
@@ -981,15 +986,24 @@ impl SandboxService {
             // Never reset (or consume the reset budget) while the last
             // writable copy might still be in this container.
             // An interrupted restore is never a valid snapshot.
-            if fenced.prepared {
-                self.sync_mounts(
-                    &org,
-                    fenced.session_id.as_deref().unwrap_or(""),
-                    &pod,
-                    &fenced,
-                    true,
-                )
-                .await?;
+            if fenced.prepared
+                && let Err(err) = self.save(&org, &pod, &fenced).await
+            {
+                let mut tx = self.store.org_tx(&org).await?;
+                let failed =
+                    swarm_sandbox_slots::fail_save(&mut tx, &fenced, &err.to_string()).await?;
+                tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                let Some(failed) = failed else {
+                    return Err(err);
+                };
+                tracing::warn!(%org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
+                    slot = slot.slot, session = ?slot.session_id, failures = failed.save_failures,
+                    error = %err, "a member workspace could not be saved");
+                fenced = failed;
+                if fenced.save_failures < swarm_sandbox_slots::SAVE_FAILURE_LIMIT {
+                    return Err(err);
+                }
+                self.rescue(&org, &pod, &fenced, &err.to_string()).await?;
             }
             let mut tx = self.store.org_tx(&org).await?;
             // A slow sync may outlive the original fence. Take a fresh
@@ -1042,6 +1056,23 @@ impl SandboxService {
             "released a member container"
         );
         Ok(())
+    }
+
+    /// The last save of a slot that is being given back.
+    async fn save(&self, org: &OrgName, pod: &SandboxRow, slot: &Slot) -> Result<()> {
+        let session = slot.session_id.as_deref().unwrap_or("");
+        tokio::time::timeout(
+            SAVE_TIMEOUT,
+            self.sync_mounts(org, session, pod, slot, true),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(SandboxError::Exec(format!(
+                "the save took over {}s",
+                SAVE_TIMEOUT.as_secs()
+            )))
+        })
+        .map(|_| ())
     }
 
     async fn reset_container(&self, org: &OrgName, pod: &SandboxRow, slot: &Slot) -> Result<()> {

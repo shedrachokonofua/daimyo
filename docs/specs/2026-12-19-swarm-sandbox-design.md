@@ -112,7 +112,8 @@ once against the org's sandbox quota.
   when the class has Nix.
 - **Expiry.** `min(swarm expiry, now + maxTtl)`.
 
-The sandbox reaper's sweep (every 15 s) deletes the pod in any of these cases:
+The sandbox reaper's sweep (every 15 s) deletes the pod in any of these cases,
+once no slot holds unsaved work:
 
 - the swarm is no longer open;
 - the swarm drops its `sandbox`;
@@ -188,9 +189,23 @@ as harness scratch paths.
   container is snapshotted. When it changed, the new version is recorded
   and committed, fenced by the epoch. A container whose live copy was
   claimed elsewhere since cannot commit. At release the live copy is also
-  given up. A failed final sync keeps the slot `releasing` for another
-  attempt. It blocks reset and automatic recycling and consumes no reset
-  attempts. The existing sandbox lifetime and swarm closure rules still apply.
+  given up.
+- **A final save that fails.** The slot stays `releasing` with its files
+  untouched, `GET /v1/swarms/{id}/sandbox` shows `saveFailures` and
+  `saveError`, and the sweeper tries again after two minutes. After three
+  failures it keeps the whole work directory (minus the workspace exclusions)
+  as one archive, `workspace-rescues/<session>/<id>.tar.gz` in the org's
+  bucket, written by `tar` straight from the container. Only when the bucket
+  confirms its size is the container reset and freed. `rescues` in the same
+  answer lists the archives with the reason; a person restores one by hand,
+  since the session's workspace stays at its last saved version. If the
+  archive fails too, the container is left as it is and both are tried again.
+- **No pod goes with unsaved work in it.** A running pod whose swarm closes,
+  drops its sandbox or changes class, or that is near its end (15 minutes, or
+  an eighth of a shorter life), takes no new member and has its slots
+  released first; it is deleted once they are. A pod past its expiry is kept
+  for up to an hour more for this. After that it is deleted with an error in
+  the log: neither way of saving has worked for over an hour by then.
 - **Eviction.** Removing a slot revokes its live claims. The next bind
   claims a fresh epoch and restores the last committed version, even if
   the previous pod vanished without a reset. Edits since the last
