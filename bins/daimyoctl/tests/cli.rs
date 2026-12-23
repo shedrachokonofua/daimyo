@@ -65,10 +65,11 @@ async fn file_and_memory_lists_forward_opaque_cursors() {
     })
     .unwrap();
 
+    // Named here, so that a `DAIMYO_ORG` of the shell does not count.
     for args in [
-        vec!["files", "ls", "--cursor", cursor],
-        vec!["memory", "ls", "notes", "--cursor", cursor],
-        vec!["memory", "log", "notes", "--cursor", cursor],
+        vec!["--org", "qa", "files", "ls", "--cursor", cursor],
+        vec!["--org", "qa", "memory", "ls", "notes", "--cursor", cursor],
+        vec!["--org", "qa", "memory", "log", "notes", "--cursor", cursor],
     ] {
         let result = match parse(&args).command {
             Command::Files { action } => {
