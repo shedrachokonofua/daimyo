@@ -22,9 +22,9 @@ pub struct LeaseRow {
     pub id: String,
     /// Org.
     pub org_id: String,
-    /// `org`, `project` or `swarm`.
+    /// `org`, `project`, `swarm` or `group`.
     pub scope_kind: String,
-    /// The org, project or swarm id.
+    /// The org, project or swarm id, or the group's name.
     pub scope_id: String,
     /// The resource key.
     pub resource: String,
@@ -144,7 +144,12 @@ pub fn grantable(
 
 /// Serializes every change to one scope's leases (acquire, promote,
 /// release, expiry) for the rest of the transaction. Re-entrant within it.
-async fn lock_scope(conn: &mut PgConnection, org: &str, kind: &str, id: &str) -> Result<()> {
+pub(crate) async fn lock_scope(
+    conn: &mut PgConnection,
+    org: &str,
+    kind: &str,
+    id: &str,
+) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 16))")
         .bind(format!("lease:{org}:{kind}:{id}"))
         .execute(conn)
@@ -173,7 +178,7 @@ async fn held_in(
     .collect()
 }
 
-async fn grant(conn: &mut PgConnection, id: &str) -> Result<LeaseRow> {
+pub(crate) async fn grant(conn: &mut PgConnection, id: &str) -> Result<LeaseRow> {
     lease(
         sqlx::query(concat!(
             "UPDATE leases SET status = 'held', fencing_token = nextval('lease_fencing_tokens'), \
@@ -569,7 +574,8 @@ pub struct LeaseSweep {
 }
 
 /// Renews the held leases of live instances (auto-heartbeat) and removes
-/// expired leases. Lock every scope needing promotion in one global order
+/// expired leases, but for apps' places ([`crate::lease_groups::fill`]).
+/// Lock every scope needing promotion in one global order
 /// across machine expiry and workflow release.
 pub async fn heartbeat_and_expire(
     conn: &mut PgConnection,
@@ -585,7 +591,7 @@ pub async fn heartbeat_and_expire(
     .await?;
     let mut scopes: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT DISTINCT org_id, scope_kind, scope_id FROM leases WHERE status = 'held' \
-         AND expires_at IS NOT NULL AND expires_at <= $1",
+         AND holder_key IS NULL AND expires_at IS NOT NULL AND expires_at <= $1",
     )
     .bind(now)
     .fetch_all(&mut *conn)
@@ -593,7 +599,7 @@ pub async fn heartbeat_and_expire(
     scopes.extend(workflow_releases(conn).await?);
     let scopes = lock_scopes(conn, scopes).await?;
     let expired=sqlx::query(concat!(
-        "DELETE FROM leases WHERE status = 'held' AND expires_at IS NOT NULL AND expires_at <= $1 RETURNING ",
+        "DELETE FROM leases WHERE status = 'held' AND holder_key IS NULL AND expires_at IS NOT NULL AND expires_at <= $1 RETURNING ",
         lease_columns!()
     ))
     .bind(now)

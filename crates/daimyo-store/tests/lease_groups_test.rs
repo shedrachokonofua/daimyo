@@ -1,0 +1,415 @@
+//! Lease groups on a real Postgres: the places apps hold by their own key, the
+//! turns of agents, and what ends them
+//! (docs/specs/2026-12-23-lease-groups-design.md).
+//!
+//! Needs `DAIMYO_TEST_DATABASE_URL` (see `audit_ledger.rs`).
+
+use chrono::{DateTime, Duration, Utc};
+use daimyo_store::lease_groups::{self as groups, Ask, Follows, Place, Refusal};
+use serde_json::{Value, json};
+use sqlx::Connection;
+use sqlx::postgres::PgConnection;
+
+const ORG: &str = "personal";
+const PROJECT: &str = "cicada";
+const INTENTS: &str = "intents";
+const INVESTIGATIONS: &str = "investigations";
+const AGENTS: &str = "agents";
+
+struct Db {
+    _db: daimyo_store::TestDatabase,
+    url: String,
+    conn: PgConnection,
+}
+
+/// An org with one intent place (and one extra for priority 1), one
+/// investigation place and one agent place.
+async fn fresh() -> Db {
+    let base = std::env::var("DAIMYO_TEST_DATABASE_URL").expect("DAIMYO_TEST_DATABASE_URL");
+    let db = daimyo_store::TestDatabase::create(&base).await.unwrap();
+    let url = db.url.clone();
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    let spec = json!({"leaseGroups": {
+        INTENTS: {"capacity": 1, "projects": [PROJECT],
+                  "overflow": {"capacity": 1, "priorities": [1]}},
+        INVESTIGATIONS: {"capacity": 1, "projects": [PROJECT]},
+        AGENTS: {"capacity": 1, "projects": [PROJECT], "lifetime": "turn"},
+    }});
+    sqlx::query("INSERT INTO orgs (org_id, spec) VALUES ($1, $2)")
+        .bind(ORG)
+        .bind(spec)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    Db { _db: db, url, conn }
+}
+
+fn ask<'a>(key: &'a str, group: &'a str) -> Ask<'a> {
+    Ask {
+        org: ORG,
+        project: PROJECT,
+        key,
+        group,
+        number: None,
+        priority: None,
+        fairness_key: None,
+        since: None,
+        follows: None,
+        wake: None,
+        continuing: false,
+    }
+}
+
+impl Db {
+    async fn put(&mut self, ask: Ask<'_>) -> Result<Place, Refusal> {
+        groups::put(&mut self.conn, &ask).await.unwrap()
+    }
+
+    async fn ask(&mut self, key: &str, group: &str) -> Place {
+        self.put(ask(key, group)).await.unwrap()
+    }
+
+    /// What the engine's loop does on a wake.
+    async fn fill(&mut self) {
+        let mut tx = self.conn.begin().await.unwrap();
+        for (org, group) in groups::wanted(&mut tx).await.unwrap() {
+            groups::fill(&mut tx, &org, &group).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    async fn state(&mut self, key: &str) -> String {
+        groups::place(&mut self.conn, ORG, PROJECT, key)
+            .await
+            .unwrap()
+            .map_or("none".to_owned(), |place| place.state)
+    }
+
+    async fn number(&mut self, key: &str) -> i64 {
+        let place = groups::place(&mut self.conn, ORG, PROJECT, key).await;
+        place.unwrap().unwrap().number.unwrap()
+    }
+
+    async fn sql(&mut self, text: &'static str, id: &str) {
+        sqlx::query(text)
+            .bind(id)
+            .execute(&mut self.conn)
+            .await
+            .unwrap();
+    }
+
+    /// `kind key reason` of each place event so far.
+    async fn events(&mut self) -> Vec<String> {
+        let events: Vec<Value> = sqlx::query_scalar(
+            "SELECT event->'data' FROM outbox WHERE event->>'type' = 'daimyo.place.v1' ORDER BY id",
+        )
+        .fetch_all(&mut self.conn)
+        .await
+        .unwrap();
+        let text = |event: &Value, field: &str| event[field].as_str().unwrap_or("-").to_owned();
+        events
+            .iter()
+            .map(|e| [text(e, "kind"), text(e, "key"), text(e, "reason")].join(" "))
+            .collect()
+    }
+
+    async fn run(&mut self, id: &str) {
+        self.sql(
+            "INSERT INTO workflow_runs(id, org_id, project, workflow, generation, input, state,
+                 trigger, principal)
+             VALUES ($1, 'personal', 'cicada', 'intent', 1, '{}', 'running', '{}', 'owner')",
+            id,
+        )
+        .await;
+    }
+
+    async fn swarm(&mut self, id: &str) {
+        self.sql(
+            "INSERT INTO swarms (id, org_id, project, owner, state, ttl_s, expires_at, max_hops,
+                 max_members, approvers, metadata)
+             VALUES ($1, 'personal', 'cicada', 'owner', 'open', 3600, now() + interval '1 hour',
+                 6, 32, '{}', '{}')",
+            id,
+        )
+        .await;
+    }
+}
+
+/// Granted exactly once, a place follows its work from an investigation to an
+/// intent, from a run to a swarm, through a rest and back, and ends for good.
+#[tokio::test]
+async fn a_place_goes_with_its_work() {
+    let mut db = fresh().await;
+    db.run("run").await;
+    let asked = ask("a", INVESTIGATIONS);
+    let first = db
+        .put(Ask {
+            follows: Some(Follows::Run("run".to_owned())),
+            wake: Some(json!({"run": "run", "name": "wake"})),
+            ..asked.clone()
+        })
+        .await
+        .unwrap();
+    assert_eq!((first.state.as_str(), first.position), ("waiting", Some(1)));
+    db.fill().await;
+    db.fill().await;
+    assert_eq!(db.put(asked).await.unwrap().state, "held");
+    assert_eq!(db.events().await, ["granted a -"]);
+    let told = groups::untold(&mut db.conn).await.unwrap().unwrap();
+    assert_eq!(Some(told.number), first.number);
+    assert_eq!(groups::untold(&mut db.conn).await.unwrap(), None);
+
+    // Handed over, it waits in the other group and holds nothing meanwhile.
+    db.ask("other", INTENTS).await;
+    db.fill().await;
+    let to = Ask {
+        number: first.number,
+        ..ask("a", INTENTS)
+    };
+    let second = db.put(to.clone()).await.unwrap();
+    assert_eq!(second.state, "waiting");
+    assert_eq!(second.since, first.since);
+    assert_ne!(second.number, first.number);
+    assert_eq!(
+        db.put(to).await,
+        Err(Refusal::Number(second.number.unwrap()))
+    );
+    db.ask("b", INVESTIGATIONS).await;
+    db.fill().await;
+    assert_eq!(db.state("b").await, "held");
+    assert_eq!(db.state("a").await, "waiting");
+
+    // No swarm without a held place; with one, the place outlives the run.
+    let mut tx = db.conn.begin().await.unwrap();
+    let carried = groups::carry(&mut tx, ORG, PROJECT, "a", "swarm").await;
+    assert_eq!(carried.unwrap(), Err(Refusal::NotHeld));
+    tx.rollback().await.unwrap();
+    let other = db.number("other").await;
+    let removed = groups::remove(&mut db.conn, ORG, PROJECT, "other", other).await;
+    assert_eq!(removed.unwrap(), Ok(()));
+    db.fill().await;
+    db.swarm("swarm").await;
+    let carried = groups::carry(&mut db.conn, ORG, PROJECT, "a", "swarm").await;
+    assert_eq!(carried.unwrap(), Ok(()));
+    db.sql(
+        "UPDATE workflow_runs SET state = 'succeeded' WHERE id = $1",
+        "run",
+    )
+    .await;
+    db.fill().await;
+    assert_eq!(db.state("a").await, "held");
+
+    // At rest it lets another in, and goes on at once above the capacity.
+    let number = db.number("a").await;
+    let stale = groups::rest(&mut db.conn, ORG, PROJECT, "a", number - 1).await;
+    assert_eq!(stale.unwrap(), Err(Refusal::Number(number)));
+    let rested = groups::rest(&mut db.conn, ORG, PROJECT, "a", number).await;
+    assert_eq!(rested.unwrap().unwrap().state, "resting");
+    db.ask("c", INTENTS).await;
+    db.fill().await;
+    assert_eq!(db.state("c").await, "held");
+    let go_on = Ask {
+        continuing: true,
+        ..ask("a", INTENTS)
+    };
+    assert_eq!(db.put(go_on.clone()).await.unwrap().state, "held");
+    let again = db.put(go_on).await.unwrap();
+    assert_eq!(again.state, "held");
+    let late = groups::remove(&mut db.conn, ORG, PROJECT, "a", number).await;
+    assert_eq!(late.unwrap(), Err(Refusal::Number(again.number.unwrap())));
+
+    // Nothing new starts until the group is back under its capacity.
+    db.ask("d", INTENTS).await;
+    let number = db.number("c").await;
+    let removed = groups::remove(&mut db.conn, ORG, PROJECT, "c", number).await;
+    assert_eq!(removed.unwrap(), Ok(()));
+    db.fill().await;
+    assert_eq!(db.state("d").await, "waiting");
+    let removed = groups::remove(&mut db.conn, ORG, PROJECT, "a", again.number.unwrap()).await;
+    assert_eq!(removed.unwrap(), Ok(()));
+    db.fill().await;
+    assert_eq!(db.state("d").await, "held");
+    let events = db.events().await;
+    assert_eq!(events.iter().filter(|e| *e == "continued a -").count(), 1);
+    assert!(!events.iter().any(|e| e.starts_with("ended")), "{events:?}");
+}
+
+/// Only work that held a place in the group goes on without waiting.
+#[tokio::test]
+async fn new_work_cannot_call_itself_continuing() {
+    let mut db = fresh().await;
+    let continuing = |key, group| Ask {
+        continuing: true,
+        ..ask(key, group)
+    };
+    let refused = db.put(continuing("new", INTENTS)).await;
+    assert_eq!(refused, Err(Refusal::NotResting));
+    db.ask("a", INVESTIGATIONS).await;
+    db.ask("b", INVESTIGATIONS).await;
+    db.fill().await;
+    let refused = db.put(continuing("b", INVESTIGATIONS)).await;
+    assert_eq!(refused, Err(Refusal::NotResting), "it still waits");
+    let number = db.number("a").await;
+    groups::rest(&mut db.conn, ORG, PROJECT, "a", number)
+        .await
+        .unwrap()
+        .unwrap();
+    let refused = db.put(continuing("a", INTENTS)).await;
+    assert_eq!(refused, Err(Refusal::NotResting), "it held one elsewhere");
+
+    // Work from before the limit is counted at once, by its running swarm.
+    db.ask("c", INTENTS).await;
+    db.fill().await;
+    db.swarm("old").await;
+    let old = Ask {
+        follows: Some(Follows::Swarm("old".to_owned())),
+        ..continuing("old", INTENTS)
+    };
+    assert_eq!(db.put(old).await.unwrap().state, "held");
+    let view = groups::view(&mut db.conn, ORG, Some(INTENTS)).await;
+    assert_eq!(view.unwrap()[0].in_use, 2);
+    assert!(db.events().await.contains(&"registered old -".to_owned()));
+}
+
+/// A place whose app forgets it ends with what it follows, or when nobody
+/// asks, and says why. A continued run takes it along.
+#[tokio::test]
+async fn a_forgotten_place_ends_and_says_why() {
+    let mut db = fresh().await;
+    db.run("first").await;
+    db.run("next").await;
+    let of_run = |key, run: &str| Ask {
+        follows: Some(Follows::Run(run.to_owned())),
+        ..ask(key, INTENTS)
+    };
+    db.put(of_run("held", "first")).await.unwrap();
+    db.fill().await;
+    db.sql(
+        "UPDATE workflow_runs SET state = 'continued', successor_run_id = 'next' WHERE id = $1",
+        "first",
+    )
+    .await;
+    db.put(of_run("waits", "next")).await.unwrap();
+    db.fill().await;
+    assert_eq!(db.state("held").await, "held");
+    db.sql(
+        "UPDATE workflow_runs SET state = 'failed' WHERE id = $1",
+        "next",
+    )
+    .await;
+    let gone = db.put(of_run("late", "next")).await;
+    assert_eq!(gone, Err(Refusal::Over));
+    db.ask("asks", INTENTS).await;
+    db.fill().await;
+    assert_eq!(db.state("held").await, "resting");
+    assert_eq!(db.state("waits").await, "none");
+    assert_eq!(db.state("asks").await, "held");
+    db.sql(
+        "UPDATE leases SET expires_at = now() WHERE holder_key = $1",
+        "asks",
+    )
+    .await;
+    db.fill().await;
+    let mut events = db.events().await;
+    events.retain(|e| e.starts_with("ended"));
+    events.sort();
+    assert_eq!(
+        events,
+        [
+            "ended asks expired",
+            "ended held run_ended",
+            "ended waits run_ended"
+        ]
+    );
+}
+
+/// Many ask, go and are cancelled at once from several connections, and the
+/// group is never over its capacity, nor is a free place left while one waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn places_are_never_lost_or_given_twice() {
+    let mut db = fresh().await;
+    sqlx::query("UPDATE orgs SET spec = jsonb_set(spec, '{leaseGroups,intents,capacity}', '4')")
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    let mut workers = Vec::new();
+    for worker in 0..8 {
+        let url = db.url.clone();
+        workers.push(tokio::spawn(async move {
+            let mut conn = PgConnection::connect(&url).await.unwrap();
+            for turn in 0..15 {
+                let key = format!("{worker}-{turn}");
+                let mut number = groups::put(&mut conn, &ask(&key, INTENTS))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .number
+                    .unwrap();
+                for round in 0..200 {
+                    let mut tx = conn.begin().await.unwrap();
+                    groups::fill(&mut tx, ORG, INTENTS).await.unwrap();
+                    tx.commit().await.unwrap();
+                    let place = groups::place(&mut conn, ORG, PROJECT, &key).await;
+                    let place = place.unwrap().unwrap();
+                    number = place.number.unwrap();
+                    // Every third gives up while it waits.
+                    if place.state == "held" || (turn % 3 == 0 && round > 1) {
+                        break;
+                    }
+                }
+                let used = groups::view(&mut conn, ORG, Some(INTENTS)).await.unwrap()[0].in_use;
+                assert!(used <= 4, "{used} places in use");
+                let removed = groups::remove(&mut conn, ORG, PROJECT, &key, number).await;
+                removed.unwrap().unwrap();
+            }
+        }));
+    }
+    for worker in workers {
+        worker.await.unwrap();
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM leases")
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    for key in ["a", "b", "c", "d", "e"] {
+        db.ask(key, INTENTS).await;
+    }
+    db.fill().await;
+    let view = groups::view(&mut db.conn, ORG, Some(INTENTS))
+        .await
+        .unwrap();
+    assert_eq!((view[0].in_use, view[0].count("waiting")), (4, 1));
+}
+
+/// 200 wait: one round that gives out a place stays cheap.
+#[tokio::test]
+async fn a_round_with_200_waiting_is_cheap() {
+    let mut db = fresh().await;
+    let since: DateTime<Utc> = Utc::now() - Duration::hours(1);
+    for n in 0..200 {
+        let (key, fair) = (format!("k{n}"), format!("f{}", n % 40));
+        db.put(Ask {
+            priority: Some(n % 5 + 1),
+            fairness_key: Some(&fair),
+            since: Some(since),
+            ..ask(&key, INTENTS)
+        })
+        .await
+        .unwrap();
+    }
+    let mut spent = Vec::new();
+    for _ in 0..100 {
+        let start = std::time::Instant::now();
+        db.fill().await;
+        spent.push(start.elapsed());
+        db.sql(
+            "DELETE FROM leases WHERE scope_id = $1 AND status = 'held'",
+            INTENTS,
+        )
+        .await;
+    }
+    spent.sort();
+    println!("a round: median {:?}, slowest {:?}", spent[50], spent[99]);
+    assert!(spent[50] < std::time::Duration::from_millis(250));
+}

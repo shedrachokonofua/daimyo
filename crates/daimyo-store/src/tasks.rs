@@ -352,8 +352,9 @@ async fn record_parent(
     agent_call: bool,
 ) -> Result<()> {
     sqlx::query("UPDATE tasks SET parent_task_id = $2, agent_call = $3 WHERE id = $1 AND parent_task_id IS NULL")
-        .bind(task.as_str()).bind(parent.as_str()).bind(agent_call).execute(conn).await?;
-    Ok(())
+        .bind(task.as_str()).bind(parent.as_str()).bind(agent_call).execute(&mut *conn).await?;
+    // The caller's place counts no more while it waits for this task.
+    crate::log_wake::notify_work(conn, crate::lease_groups::WAKE_TOPIC).await
 }
 
 /// Lists one parent's children, retaining the ordinary scope and keyset filters.
@@ -980,18 +981,24 @@ pub async fn lock_admission(conn: &mut PgConnection, org: &OrgName) -> Result<()
     Ok(())
 }
 
+/// Leaves out turns that wait for a place in a lease group: they use nothing
+/// yet, and that limit queues work instead of refusing it (INV-LEASE-10).
+macro_rules! begun {
+    () => {
+        "AND NOT EXISTS (SELECT FROM leases l
+             WHERE l.holder_task_id = tasks.id AND l.begun_at IS NULL)"
+    };
+}
+
 /// Counts the non-terminal tasks of an org (§8.2 quota check).
 pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
-    let count = sqlx::query_scalar!(
-        r#"
-        SELECT count(*) AS "count!"
-        FROM tasks
-        WHERE org_id = $1 AND state = ANY($2::text[])
-        "#,
-        org.as_str(),
-        &states
-    )
+    let count = sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM tasks WHERE org_id = $1 AND state = ANY($2) ",
+        begun!()
+    ))
+    .bind(org.as_str())
+    .bind(&states)
     .fetch_one(conn)
     .await?;
     Ok(count)
@@ -1005,16 +1012,13 @@ pub async fn count_active_by_org_runtime(
     runtime: &str,
 ) -> Result<i64> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
-    let count = sqlx::query_scalar!(
-        r#"
-        SELECT count(*) AS "count!"
-        FROM tasks
-        WHERE org_id = $1 AND runtime = $2 AND state = ANY($3::text[])
-        "#,
-        org.as_str(),
-        runtime,
-        &states
-    )
+    let count = sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM tasks WHERE org_id = $1 AND runtime = $2 AND state = ANY($3) ",
+        begun!()
+    ))
+    .bind(org.as_str())
+    .bind(runtime)
+    .bind(&states)
     .fetch_one(conn)
     .await?;
     Ok(count)
@@ -1094,16 +1098,13 @@ pub async fn count_active_by_project(
     project: &ProjectName,
 ) -> Result<i64> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
-    let count = sqlx::query_scalar!(
-        r#"
-        SELECT count(*) AS "count!"
-        FROM tasks
-        WHERE org_id = $1 AND project = $2 AND state = ANY($3::text[])
-        "#,
-        org.as_str(),
-        project.as_str(),
-        &states
-    )
+    let count = sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM tasks WHERE org_id = $1 AND project = $2 AND state = ANY($3) ",
+        begun!()
+    ))
+    .bind(org.as_str())
+    .bind(project.as_str())
+    .bind(&states)
     .fetch_one(conn)
     .await?;
     Ok(count)
@@ -1116,16 +1117,13 @@ pub async fn count_active_by_agent(
     agent: &AgentName,
 ) -> Result<i64> {
     let states: Vec<String> = ACTIVE_STATES.iter().map(|s| s.to_string()).collect();
-    let count = sqlx::query_scalar!(
-        r#"
-        SELECT count(*) AS "count!"
-        FROM tasks
-        WHERE org_id = $1 AND agent = $2 AND state = ANY($3::text[])
-        "#,
-        org.as_str(),
-        agent.as_str(),
-        &states
-    )
+    let count = sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM tasks WHERE org_id = $1 AND agent = $2 AND state = ANY($3) ",
+        begun!()
+    ))
+    .bind(org.as_str())
+    .bind(agent.as_str())
+    .bind(&states)
     .fetch_one(conn)
     .await?;
     Ok(count)

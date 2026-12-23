@@ -97,6 +97,9 @@ pub async fn handoff(
     )
     .await
     .map_err(into_problem)?;
+    daimyo_store::lease_groups::inherit_run_rank(c, &run.id, &id)
+        .await
+        .map_err(into_problem)?;
     workflow_runs::set_spec_hash(c, &id, &hash)
         .await
         .map_err(into_problem)?;

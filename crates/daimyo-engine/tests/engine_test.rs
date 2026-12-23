@@ -421,6 +421,7 @@ impl Harness {
             external_agents: Default::default(),
             token_exchange: Vec::new(),
             litellm: None,
+            lease_groups: Default::default(),
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),
@@ -9849,4 +9850,120 @@ async fn many_launches_at_once_leave_each_other_connections() {
     shutdown.cancel();
     engine.await.expect("stops");
     println!("40 launches in {took:?}");
+}
+
+/// One place for all turns. A caller that waits for the agent it called leaves
+/// it the place, so the two cannot block each other; a third waits until both
+/// are done, past its own deadline, and goes in the order of its priority.
+#[tokio::test]
+async fn a_caller_leaves_its_place_to_the_agent_it_waits_for() {
+    let harness = Harness::new(None).await;
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let object = json!({"type":"object"});
+    seed_agent(
+        &mut tx,
+        &harness.org,
+        &harness.project,
+        "caller",
+        object,
+        vec!["marrow.say".into()],
+    )
+    .await;
+    sqlx::query("UPDATE orgs SET spec = spec || $1")
+        .bind(json!({"leaseGroups": {"agents": {
+            "capacity": 1, "projects": [harness.project.as_str()], "lifetime": "turn"}}}))
+        .execute(&mut *tx)
+        .await
+        .expect("group");
+    tx.commit().await.expect("seed");
+    let deps = harness.deps_with_backend_and_authz(
+        LEASE_TTL,
+        harness.backend.clone() as Arc<dyn Backend>,
+        harness.permitting_task_invoke(),
+    );
+    let admission = Admission::new(deps.clone());
+    let stop_filler = CancellationToken::new();
+    tokio::spawn(daimyo_engine::places::run(
+        deps.clone(),
+        stop_filler.clone(),
+    ));
+    let (engine, shutdown) = start_engine(deps);
+    let user = harness.principal();
+    let parent = admission
+        .create_task(&user, &harness.request("caller", json!({"sleepMs": 4_000})))
+        .await
+        .expect("parent");
+    until_state(&harness, &parent.id, TaskState::Running).await;
+    let mut late = harness.request(AGENT, json!({}));
+    late.deadline = Some(Duration::from_secs(1));
+    let late = admission.create_task(&user, &late).await.expect("late");
+    let urgent = admission
+        .create_task(&user, &harness.request(AGENT, json!({})))
+        .await
+        .expect("urgent");
+    let mut in_line = 0;
+    for _ in 0..200 {
+        let mut tx = harness.store.engine_tx().await.expect("tx");
+        in_line = sqlx::query_scalar("SELECT count(*) FROM leases WHERE status = 'waiting'")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count");
+        if in_line == 2 {
+            break;
+        }
+        drop(tx);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(in_line, 2i64);
+    let rank = serde_json::from_value(json!({"priority": 1})).unwrap();
+    admission
+        .rank(&user, &urgent.id, &rank)
+        .await
+        .expect("ranked");
+    let caller = Principal::Workload {
+        trust: Default::default(),
+        org: harness.org.clone(),
+        project: harness.project.clone(),
+        agent: AgentName::new("caller").unwrap(),
+        workload: Workload::Task(parent.id.clone()),
+        revision: RevisionId::from_number(1).unwrap(),
+        act: None,
+        swarm: None,
+    };
+    let denied = admission.rank(&caller, &parent.id, &rank).await;
+    assert_eq!(denied.unwrap_err().kind, ProblemKind::PolicyDenied);
+    let child = admission
+        .create_task(&caller, &harness.request(AGENT, json!({})))
+        .await
+        .expect("child");
+    let child = harness.terminal(&child.id).await;
+    let (urgent, late) = (
+        harness.terminal(&urgent.id).await,
+        harness.terminal(&late.id).await,
+    );
+    let parent = harness.terminal(&parent.id).await;
+    shutdown.cancel();
+    stop_filler.cancel();
+    engine.await.expect("stops");
+    for task in [&parent, &child, &urgent, &late] {
+        assert_eq!(task.state, TaskState::Succeeded, "{task:?}");
+    }
+    assert!(child.ended_at < parent.ended_at);
+    assert!(urgent.ended_at < late.ended_at, "priority goes first");
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM leases")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+    assert_eq!(left, 0);
+}
+
+async fn until_state(harness: &Harness, task: &TaskId, state: TaskState) {
+    for _ in 0..200 {
+        if harness.row(task).await.state == state {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{task} never reached {state:?}");
 }

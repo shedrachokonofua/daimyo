@@ -14,6 +14,8 @@ use daimyo_a2a::{A2aClient, A2aError, A2aStream, StreamItem, Terminal};
 use daimyo_broker::MintContext;
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::{Handle, JournalRestore, LaunchSpec, LaunchTarget};
+use daimyo_store::lease_groups::{self, Standing};
+use daimyo_store::log_wake::LogWake;
 use daimyo_store::tasks::{self, TaskPatch};
 use daimyo_store::{StoreError, revisions, task_events};
 use daimyo_types::contract::{TaskContext, TaskMessage, TaskResume, env, ports};
@@ -374,17 +376,78 @@ impl Supervisor {
     /// Starts a task that holds no instance yet, unless it must never launch.
     ///
     /// A cancel requested before launch ends the task in `canceled` without
-    /// minting grants or starting an instance (§8.1). A task whose deadline
+    /// minting grants or starting an instance (§8.1). It waits here for its
+    /// place in the project's lease group, if there is one. A task whose deadline
     /// already passed never launches either: it times out at once, with no
     /// grants minted and no agent to wait for (§8.5).
     async fn start(&mut self, shutdown: &CancellationToken) -> Result<SuperviseOutcome, StepError> {
         if self.cancel_requested().await? {
             return self.cancel_unlaunched().await;
         }
-        if self.past_deadline() {
+        if self.past_deadline() && !self.waits().await? {
             return self.time_out_unstarted().await;
         }
+        if let Some(ended) = Box::pin(self.take_place(shutdown)).await? {
+            return Ok(ended);
+        }
         self.launch(shutdown).await
+    }
+
+    /// Whether the task waits for a place: its deadline is still to be moved.
+    async fn waits(&self) -> Result<bool, StepError> {
+        let task = self.task_id()?;
+        let failed = |err: daimyo_store::StoreError| StepError::Failed(err.to_string());
+        let mut tx = self.deps.store.engine_tx().await.map_err(failed)?;
+        lease_groups::waits(&mut tx, &task).await.map_err(failed)
+    }
+
+    /// Waits until the task has its place in the project's lease group, which
+    /// is at once for a project without one (INV-LEASE-11). Returns how it ended
+    /// when it did not get that far.
+    async fn take_place(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<SuperviseOutcome>, StepError> {
+        let task = self.task_id()?;
+        let failed = |err: daimyo_store::StoreError| StepError::Failed(err.to_string());
+        let mut wake = LogWake::task(&self.deps.store, task.as_str());
+        loop {
+            wake.drain();
+            let mut tx = self.deps.store.engine_tx().await.map_err(failed)?;
+            let standing = lease_groups::stand(&mut tx, &task).await.map_err(failed)?;
+            tx.commit()
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+            match standing {
+                Standing::Go => return Ok(None),
+                Standing::Begun { group, waited } => {
+                    let org = self.context.org.as_str();
+                    self.deps.metrics.observe_lease_wait(org, &group, waited);
+                    // Its deadline moved.
+                    let mut tx = self.deps.store.engine_tx().await.map_err(failed)?;
+                    if let Some(row) = tasks::get(&mut tx, &task).await.map_err(failed)? {
+                        self.row.deadline = row.deadline;
+                    }
+                    return Ok(None);
+                }
+                Standing::Wait => {}
+            }
+            tokio::select! {
+                () = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(Some(SuperviseOutcome::LostLease));
+                }
+                () = wake.changed() => {}
+                () = tokio::time::sleep(self.deps.cfg.lease_renew) => {
+                    if !self.touch_lease().await {
+                        return Ok(Some(SuperviseOutcome::LostLease));
+                    }
+                }
+            }
+            if self.cancel_requested().await? {
+                return self.cancel_unlaunched().await.map(Some);
+            }
+        }
     }
 
     /// Ends a task whose deadline passed before it ran (§8.5).

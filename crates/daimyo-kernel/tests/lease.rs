@@ -1,9 +1,12 @@
-//! INV-LEASE-1..4, 7: conflicts, grantability, FIFO promotion and wait
-//! cycles, for generated scopes. Resources come from a small segment
+//! INV-LEASE-1..4, 7..9: conflicts, grantability, FIFO promotion, wait
+//! cycles and the places of a group, for generated scopes. Resources come from a small segment
 //! alphabet so prefixes (`a`, `a/b`) and near-prefixes (`a/bb`) collide.
 
-use daimyo_kernel::lease::{Claim, Mode, conflicts, consistent, cycles, grantable, promotion};
+use daimyo_kernel::lease::{
+    Claim, Mode, Rules, Waiter, conflicts, consistent, cycles, grantable, places, promotion,
+};
 use proptest::prelude::*;
+use std::collections::BTreeMap;
 
 fn resource() -> impl Strategy<Value = String> {
     prop::collection::vec(prop_oneof!["a", "b", "bb"], 1..4).prop_map(|s| s.join("/"))
@@ -156,6 +159,120 @@ proptest! {
 
 /// Whether `to` is reachable from `from` in one or more steps (or `from ==
 /// to` for the trivial case within a cycle).
+const KEYS: [&str; 3] = ["a", "b", "c"];
+
+fn waiters() -> impl Strategy<Value = Vec<Waiter<'static>>> {
+    let one =
+        (1i16..=5, 0usize..3, 0i64..20, 0i64..20).prop_map(|(priority, key, waited, more)| {
+            Waiter {
+                priority,
+                key: KEYS[key],
+                waited,
+                age: waited + more,
+            }
+        });
+    prop::collection::vec(one, 0..8)
+}
+
+/// When each key last got a place, if ever.
+fn last() -> impl Strategy<Value = BTreeMap<&'static str, i64>> {
+    prop::collection::btree_map(prop::sample::select(&KEYS[..]), 1i64..4, 0..4)
+}
+
+prop_compose! {
+    fn rules()(
+        capacity in 0usize..5,
+        extra in 0usize..3,
+        extra_for in prop_oneof![Just(&[][..]), Just(&[1][..]), Just(&[1, 2][..])],
+    ) -> Rules<'static> {
+        Rules { capacity, extra, extra_for, overdue: 10 }
+    }
+}
+
+fn may_take_extra(rules: &Rules<'_>, w: &Waiter<'_>) -> bool {
+    w.waited >= rules.overdue || rules.extra_for.contains(&w.priority)
+}
+
+proptest! {
+    /// INV-LEASE-6, 8: no waiter gets two places, no grant passes what its
+    /// work may use, and whoever may start does.
+    #[test]
+    fn places_fill_the_group_exactly(
+        rules in rules(),
+        running in prop::collection::vec(0usize..3, 0..8),
+        last in last(),
+        waiting in waiters(),
+    ) {
+        let running: Vec<&str> = running.into_iter().map(|k| KEYS[k]).collect();
+        let granted = places(&rules, &running, &last, &waiting);
+        let mut once = granted.clone();
+        once.sort_unstable();
+        once.dedup();
+        prop_assert_eq!(once.len(), granted.len());
+        for (n, i) in granted.iter().enumerate() {
+            let used = running.len() + n;
+            let extra = may_take_extra(&rules, &waiting[*i]);
+            prop_assert!(used < rules.capacity || (extra && used < rules.capacity + rules.extra));
+        }
+        let used = running.len() + granted.len();
+        for (_, w) in waiting.iter().enumerate().filter(|(i, _)| !granted.contains(i)) {
+            let extra = if may_take_extra(&rules, w) { rules.extra } else { 0 };
+            prop_assert!(used >= rules.capacity + extra);
+        }
+    }
+
+    /// The first place goes to the longest overdue; without one to the lowest
+    /// priority, then the key with the fewest places, then the key served longest
+    /// ago, then the oldest work of that key.
+    #[test]
+    fn places_go_in_the_order_the_rules_say(
+        running in prop::collection::vec(0usize..3, 0..5),
+        last in last(),
+        waiting in waiters(),
+    ) {
+        let running: Vec<&str> = running.into_iter().map(|k| KEYS[k]).collect();
+        let rules = Rules { capacity: running.len() + 1, extra: 0, extra_for: &[], overdue: 10 };
+        if let [first] = places(&rules, &running, &last, &waiting)[..] {
+            let held = |w: &Waiter<'_>| running.iter().filter(|k| **k == w.key).count();
+            let chosen = &waiting[first];
+            for w in &waiting {
+                if w.waited >= rules.overdue {
+                    prop_assert!(chosen.waited >= w.waited);
+                } else if chosen.waited < rules.overdue {
+                    prop_assert!(chosen.priority <= w.priority);
+                    if chosen.priority == w.priority {
+                        prop_assert!(held(chosen) <= held(w));
+                        if held(chosen) == held(w) {
+                            prop_assert!(last.get(chosen.key) <= last.get(w.key));
+                            if chosen.key == w.key {
+                                prop_assert!(chosen.age >= w.age);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// INV-LEASE-9: once overdue, a waiter is passed over only by one that
+    /// waited longer. Only finitely many did, so each waiter gets its turn.
+    #[test]
+    fn nobody_starves(
+        rules in rules(),
+        running in prop::collection::vec(0usize..3, 0..5),
+        last in last(),
+        waiting in waiters(),
+    ) {
+        let running: Vec<&str> = running.into_iter().map(|k| KEYS[k]).collect();
+        let granted = places(&rules, &running, &last, &waiting);
+        for (i, w) in waiting.iter().enumerate().filter(|(_, w)| w.waited >= rules.overdue) {
+            for other in granted.iter().take_while(|g| **g != i) {
+                prop_assert!(waiting[*other].waited >= w.waited);
+            }
+        }
+    }
+}
+
 fn reaches(edges: &[(&str, &str)], from: &str, to: &str) -> bool {
     let mut seen = vec![from];
     let mut frontier = vec![from];

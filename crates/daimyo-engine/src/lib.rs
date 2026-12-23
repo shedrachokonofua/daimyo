@@ -30,6 +30,7 @@ mod memory_transcript;
 pub mod memory_upkeep;
 mod metrics;
 mod outcome;
+pub mod places;
 pub mod recall;
 pub mod recall_scrub;
 pub mod recall_sql;
@@ -70,6 +71,7 @@ pub use machine::{Illegal, TaskInput, next_state};
 pub use memory_dream::DreamView;
 pub use metrics::{Metrics, TerminalObservation};
 pub use outcome::grades_of;
+pub use places::Places;
 pub use search::{
     IndexOutcome, MemoryDocKey, MemoryIndexDoc, MemorySearchOutcome, MemorySearchRequest,
     PostgresSearchBackend, RecallSearchOutcome, RecallSearchRequest, RecallTaskScoreRequest,

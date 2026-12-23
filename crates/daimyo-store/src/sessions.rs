@@ -1045,12 +1045,17 @@ pub async fn count_hot_by_org_runtime(
     org: &OrgName,
     runtime: &str,
 ) -> Result<i64> {
-    let count = sqlx::query_scalar!(
-        "SELECT count(*) AS \"count!\" FROM sessions \
-         WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL",
-        org.as_str(),
-        runtime
+    // A session without a pod whose turn waits for a place in a lease group
+    // uses nothing yet (INV-LEASE-10).
+    let count = sqlx::query_scalar(
+        "SELECT count(*) FROM sessions s
+         WHERE org_id = $1 AND runtime = $2 AND state = 'hot' AND evict_requested_at IS NULL
+           AND NOT (pod_handle IS NULL AND EXISTS (
+               SELECT FROM tasks t JOIN leases l ON l.holder_task_id = t.id
+               WHERE t.session_id = s.id AND t.ended_at IS NULL AND l.begun_at IS NULL))",
     )
+    .bind(org.as_str())
+    .bind(runtime)
     .fetch_one(conn)
     .await?;
     Ok(count)

@@ -2418,6 +2418,8 @@ pub async fn apply_org(
         generation,
     )
     .await?;
+    // A group's size or projects may have changed: whoever fits goes on now.
+    daimyo_store::log_wake::notify_work(&mut tx, daimyo_store::lease_groups::WAKE_TOPIC).await?;
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
     recompile_agents(
@@ -2433,6 +2435,7 @@ pub async fn apply_org(
 
     let mut failures = crate::cel::validate_org_tool_policies(&org.spec);
     failures.extend(validate_org_token_exchange(&org.spec));
+    failures.extend(validate_org_lease_groups(&org.spec));
     let status = if failures.is_empty() {
         ready_status("org mirrored")
     } else {
@@ -2470,6 +2473,20 @@ fn validate_org_token_exchange(org: &daimyo_types::crd::OrgSpec) -> Option<Condi
         compile::reason::TOKEN_EXCHANGE_INVALID,
         invalid.join("; "),
     ))
+}
+
+/// Validates `Org.spec.leaseGroups`. The org is mirrored either way; the
+/// turns of a project named by two groups go to the first by name.
+fn validate_org_lease_groups(org: &daimyo_types::crd::OrgSpec) -> Option<Condition> {
+    let problems = daimyo_types::crd::validate_lease_groups(&org.lease_groups);
+    (!problems.is_empty()).then(|| {
+        Condition::new(
+            "Ready",
+            "False",
+            compile::reason::LEASE_GROUPS_INVALID,
+            problems.join("; "),
+        )
+    })
 }
 
 /// Applies one project into the store. Namespace `org-<org>` is the org.

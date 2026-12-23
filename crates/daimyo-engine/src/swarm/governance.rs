@@ -309,6 +309,24 @@ pub struct GovernanceView {
 }
 
 impl Swarms {
+    /// Sets the priority and fairness key of the swarm's turns, at once also
+    /// for those that wait.
+    pub async fn rank(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+        rank: &crate::places::Rank,
+    ) -> Result<(), Problem> {
+        rank.check(principal)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let caller = crate::admission::caller_context(&mut tx, principal).await;
+        let swarm = super::load_swarm(&mut tx, id).await?;
+        authorize_swarm(&self.deps, principal, Action::SwarmManage, &swarm, &caller).await?;
+        let what = daimyo_store::lease_groups::Ranked::Swarm(id.as_str());
+        rank.set(&mut tx, &swarm.org_id, what).await?;
+        tx.commit().await.map_err(unavailable)
+    }
+
     /// `PUT /v1/swarms/{id}/governance`.
     pub async fn put_governance(
         &self,

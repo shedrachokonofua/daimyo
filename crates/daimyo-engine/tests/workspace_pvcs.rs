@@ -123,6 +123,7 @@ impl PvcHarness {
             external_agents: Default::default(),
             token_exchange: Vec::new(),
             litellm: None,
+            lease_groups: Default::default(),
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),

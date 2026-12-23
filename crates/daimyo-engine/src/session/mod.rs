@@ -653,7 +653,7 @@ impl Sessions {
             .map_err(unavailable)?
             {
                 let existing_id = existing.session_id().map_err(row_unreadable)?;
-                if Utc::now() >= existing.expires_at {
+                if expired(&mut tx, &existing).await? {
                     let ended = close_in(&mut tx, &existing_id, &existing).await?;
                     expired_to_release = Some((existing_id, ended));
                 } else {
@@ -1109,7 +1109,7 @@ impl Sessions {
         .map_err(unavailable)?
         {
             let existing_id = existing.session_id().map_err(row_unreadable)?;
-            if Utc::now() >= existing.expires_at {
+            if expired(&mut tx, &existing).await? {
                 let ended = close_in(&mut tx, &existing_id, &existing).await?;
                 expired_to_release = Some((existing_id, ended));
             } else {
@@ -1421,7 +1421,7 @@ impl Sessions {
         if row.state.is_terminal() {
             return Err(closed(id));
         }
-        if Utc::now() >= row.expires_at {
+        if expired(&mut tx, &row).await? {
             let ended = close_in(&mut tx, id, &row).await?;
             tx.commit().await.map_err(unavailable)?;
             supervise::release_closed(&self.deps, id.clone(), ended);
@@ -1876,7 +1876,7 @@ impl Sessions {
         if row.state.is_terminal() {
             return Err(closed(id));
         }
-        if Utc::now() >= row.expires_at {
+        if expired(&mut tx, &row).await? {
             let ended = close_in(&mut tx, id, &row).await?;
             tx.commit().await.map_err(unavailable)?;
             supervise::release_closed(&self.deps, id.clone(), ended);
@@ -1978,7 +1978,7 @@ impl Sessions {
             .await
             .map_err(unavailable)?
             .ok_or_else(|| not_found(id))?;
-        if state.is_terminal() || now >= row.expires_at {
+        if state.is_terminal() || expired(&mut tx, &row).await? {
             return Err(closed(id));
         }
         let open_count = timers::count_open_session_alarms(&mut tx, id.as_str())
@@ -3343,6 +3343,18 @@ async fn cancel_running(conn: &mut PgConnection, session: &SessionId) -> Result<
             .map_err(unavailable)?;
     }
     Ok(())
+}
+
+/// Whether a session's lifetime is over. A turn that waits for its place in a
+/// lease group has it still to be moved.
+pub(crate) async fn expired(
+    conn: &mut PgConnection,
+    row: &sessions::SessionRow,
+) -> Result<bool, Problem> {
+    Ok(Utc::now() >= row.expires_at
+        && !daimyo_store::lease_groups::session_waits(conn, &row.id)
+            .await
+            .map_err(unavailable)?)
 }
 
 /// Moves the session to `closed`, ends its open turns and records the event.

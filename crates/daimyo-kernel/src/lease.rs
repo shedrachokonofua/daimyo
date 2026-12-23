@@ -3,6 +3,7 @@
 //! the cycles of a wait-for graph. Persistence, fencing tokens and locking
 //! stay in `daimyo-store` (`leases.rs`), which calls these.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How a lease shares its resource.
@@ -192,4 +193,103 @@ pub fn cycles<'a>(edges: &[(&'a str, &'a str)]) -> Vec<Vec<&'a str>> {
         }
     }
     found.into_iter().collect()
+}
+
+/// The priority of work that nobody ranked; 1 goes first, 5 last.
+pub const DEFAULT_PRIORITY: i16 = 3;
+
+/// The rules of a lease group: the Org's settings, and nothing of who holds
+/// or waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Rules<'a> {
+    /// Places anyone may take.
+    pub capacity: usize,
+    /// Places on top of `capacity`, for the priorities in `extra_for` and for
+    /// who is overdue.
+    pub extra: usize,
+    /// The priorities that may take an extra place.
+    pub extra_for: &'a [i16],
+    /// Seconds after which a waiter goes before any that is not overdue.
+    pub overdue: i64,
+}
+
+/// One waiter for a place in a lease group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Waiter<'a> {
+    /// 1 (first) to 5.
+    pub priority: i16,
+    /// Shares the places of one priority evenly between keys. Everyone without
+    /// a key has the empty one, so they count as one key together.
+    pub key: &'a str,
+    /// Seconds since it asked.
+    pub waited: i64,
+    /// Seconds since its work began, which may be long before it asked.
+    pub age: i64,
+}
+
+/// The waiters (indices into `waiting`) that take a place now, in order, when
+/// `running` lists the fairness key of each place in use and `last` a number
+/// that grew with each grant, by the key that got it. This alone decides the
+/// order in a group:
+///
+/// 1. an overdue waiter, the longest waiting first;
+/// 2. the lowest priority number;
+/// 3. the key with the fewest places;
+/// 4. the key that got a place longest ago, before that one that never did;
+/// 5. within a key, the oldest work, then the longest waiting, then the first
+///    in `waiting`.
+///
+/// Postconditions:
+/// - the places in use never exceed `capacity + extra` by a grant, nor
+///   `capacity` by one for work that may not take an extra place
+///   (`INV-LEASE-8`);
+/// - no waiter that may start is left waiting, whoever is before it
+///   (`INV-LEASE-6`);
+/// - an overdue waiter is passed over only for one that waited longer
+///   (`INV-LEASE-9`).
+pub fn places<'a>(
+    rules: &Rules<'_>,
+    running: &[&'a str],
+    last: &BTreeMap<&'a str, i64>,
+    waiting: &[Waiter<'a>],
+) -> Vec<usize> {
+    let mut last = last.clone();
+    let mut newest = last.values().copied().max().unwrap_or(0);
+    let mut holders: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in running {
+        *holders.entry(key).or_default() += 1;
+    }
+    let mut left: Vec<usize> = (0..waiting.len()).collect();
+    let mut granted: Vec<usize> = Vec::new();
+    loop {
+        let used = running.len() + granted.len();
+        let next = left
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, i)| {
+                let w = &waiting[i];
+                let extra = w.waited >= rules.overdue || rules.extra_for.contains(&w.priority);
+                used < rules.capacity
+                    || (extra && used < rules.capacity.saturating_add(rules.extra))
+            })
+            .min_by_key(|&(_, i)| {
+                let w = &waiting[i];
+                let held = holders.get(w.key).copied().unwrap_or(0);
+                let in_turn = (w.waited < rules.overdue).then_some((
+                    w.priority,
+                    held,
+                    last.get(w.key).copied(),
+                    Reverse(w.age),
+                ));
+                (in_turn, Reverse(w.waited), i)
+            });
+        let Some((at, i)) = next else { break };
+        left.remove(at);
+        *holders.entry(waiting[i].key).or_default() += 1;
+        newest += 1;
+        last.insert(waiting[i].key, newest);
+        granted.push(i);
+    }
+    granted
 }

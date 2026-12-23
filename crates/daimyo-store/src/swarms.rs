@@ -481,7 +481,8 @@ pub async fn stays_open(conn: &mut PgConnection, id: &SwarmId) -> Result<bool> {
     Ok(state.as_deref() == Some(SwarmState::Open.as_str()))
 }
 
-/// Lists open swarms whose TTL deadline has passed.
+/// Lists open swarms whose TTL deadline has passed. The TTL of a swarm with a
+/// turn that waits for its place is still to be moved.
 pub async fn expired_open(conn: &mut PgConnection, now: DateTime<Utc>) -> Result<Vec<SwarmRow>> {
     let rows = sqlx::query(
         "SELECT id, org_id, project, owner, state, ttl_s, expires_at,
@@ -490,6 +491,8 @@ pub async fn expired_open(conn: &mut PgConnection, now: DateTime<Utc>) -> Result
                 metadata, seq, created_at, updated_at, ended_at, swarm_key
          FROM swarms
          WHERE state = 'open' AND ttl_s > 0 AND expires_at IS NOT NULL AND expires_at <= $1
+           AND NOT EXISTS (SELECT FROM leases l JOIN tasks t ON t.id = l.holder_task_id
+                           WHERE t.swarm_id = swarms.id AND l.begun_at IS NULL)
          ORDER BY expires_at ASC LIMIT 64",
     )
     .bind(now)

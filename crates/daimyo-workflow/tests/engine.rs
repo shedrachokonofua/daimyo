@@ -6453,3 +6453,59 @@ async fn call_explicit_http_failure_retries_as_a_new_attempt() {
     assert_eq!(state, WorkflowRunState::Succeeded);
     assert_eq!(step_row(&w.store, &id, "steps.send").await.attempt, 2);
 }
+
+/// A run that asked for a place gets the signal of its grant once, and one
+/// that is over does not hold up the others.
+#[tokio::test]
+async fn a_run_is_told_once_of_its_place() {
+    use daimyo_store::lease_groups::{self as groups, Ask};
+
+    let w = World::new(&[]).await;
+    let steps = json!([{"id": "place", "await": {"any": [{"signal": "wake"}, {"after": "1h"}]}}]);
+    w.mirror("intent", spec(steps)).await;
+    let over = w.start("intent", json!({"n": 1})).await;
+    let waits = w.start("intent", json!({"n": 2})).await;
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let org: String = sqlx::query_scalar("SELECT org_id FROM workflow_runs WHERE id = $1")
+        .bind(&waits)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO orgs (org_id, spec) VALUES ($1, $2)
+         ON CONFLICT (org_id) DO UPDATE SET spec = orgs.spec || EXCLUDED.spec",
+    )
+    .bind(&org)
+    .bind(json!({"leaseGroups": {"intents": {"capacity": 2, "projects": ["siege"]}}}))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (key, run) in [("a", &over), ("b", &waits)] {
+        let ask = Ask {
+            org: &org,
+            project: "siege",
+            key,
+            group: "intents",
+            number: None,
+            priority: None,
+            fairness_key: None,
+            since: None,
+            follows: None,
+            wake: Some(json!({"run": run, "name": "wake"})),
+            continuing: false,
+        };
+        groups::put(&mut tx, &ask).await.unwrap().unwrap();
+    }
+    groups::fill(&mut tx, &org, "intents").await.unwrap();
+    tx.commit().await.unwrap();
+    w.admission().cancel(&user(), &over).await.unwrap();
+
+    let mut told = 0;
+    while daimyo_workflow::tell_next(&w.deps).await.unwrap() {
+        told += 1;
+    }
+    assert_eq!(told, 2);
+    let signals = w.admission().get(&user(), &waits).await.unwrap().signals;
+    assert_eq!(signals.len(), 1, "{signals:?}");
+    assert_eq!(w.drain(&waits, 8).await, WorkflowRunState::Succeeded);
+}

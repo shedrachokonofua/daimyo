@@ -622,9 +622,10 @@ pub async fn insert_tool(conn: &mut PgConnection, approval: &NewToolApproval) ->
         approval.job_id,
         approval.job_generation
     )
-    .execute(conn)
+    .execute(&mut *conn)
     .await?;
-    Ok(())
+    // A turn that waits for a person leaves its place to another.
+    crate::log_wake::notify_work(conn, crate::lease_groups::WAKE_TOPIC).await
 }
 
 /// The prior `allow_session` resolution that lets `tool` run without asking

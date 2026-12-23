@@ -39,6 +39,7 @@
 //! - `outbox_lag_seconds`, `workflow_steps_total{type,state}`: the outbox
 //!   publisher, once per acknowledged row, and `outbox_dead_rows_total` once
 //!   per dead-lettered row ([`daimyo_events::PublishObserver`]);
+//! - `lease_group_wait_seconds{org,group}`: once per place given out;
 //! - the gauges: refreshed from the store and JetStream on every scrape.
 
 use std::time::Duration;
@@ -49,7 +50,7 @@ use prometheus::{
 };
 
 /// Every §15.4 instrument: exposition name, help and type.
-const INSTRUMENTS: [(&str, &str, &str); 32] = [
+const INSTRUMENTS: [(&str, &str, &str); 34] = [
     (
         "daimyo_authz_policy_errors_total",
         "Cedar policy evaluation errors",
@@ -71,6 +72,16 @@ const INSTRUMENTS: [(&str, &str, &str); 32] = [
         "counter",
     ),
     ("daimyo_active_tasks", "Non-terminal tasks.", "gauge"),
+    (
+        "daimyo_lease_group_places",
+        "Places of an org's lease group by org, group and state.",
+        "gauge",
+    ),
+    (
+        "daimyo_lease_group_wait_seconds",
+        "Seconds waited for a place in a lease group, by org and group.",
+        "histogram",
+    ),
     ("daimyo_active_sandboxes", "Live sandboxes.", "gauge"),
     ("daimyo_active_sessions", "Hot sessions.", "gauge"),
     (
@@ -196,6 +207,12 @@ const INSTRUMENTS: [(&str, &str, &str); 32] = [
     ),
 ];
 
+/// The buckets of `daimyo_lease_group_wait_seconds`: from no wait to a day,
+/// after which whoever waits is overdue.
+const LEASE_WAIT_BUCKETS: [f64; 10] = [
+    1.0, 5.0, 30.0, 120.0, 600.0, 1800.0, 3600.0, 14400.0, 43200.0, 86400.0,
+];
+
 /// The buckets of `daimyo_session_cold_resume_seconds` (§15.4): a cold
 /// resume spans the pod launch and workspace restore, well over the default
 /// histogram buckets' 10 s ceiling and well under task durations, so the
@@ -314,6 +331,8 @@ pub struct Metrics {
     memory_dreams_total: IntCounterVec,
     memory_search_duration_seconds: HistogramVec,
     active_tasks: IntGaugeVec,
+    lease_group_places: IntGaugeVec,
+    lease_group_wait_seconds: HistogramVec,
     active_sandboxes: IntGaugeVec,
     active_sessions: IntGaugeVec,
     trigger_consumer_pending: IntGaugeVec,
@@ -493,6 +512,23 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let lease_group_places = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "daimyo_lease_group_places",
+                "Places of an org's lease group by org, group and state.",
+            ),
+            &["org", "group", "state"],
+        )
+        .expect("metric names are valid");
+        let lease_group_wait_seconds = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "daimyo_lease_group_wait_seconds",
+                "Seconds waited for a place in a lease group, by org and group.",
+            )
+            .buckets(LEASE_WAIT_BUCKETS.to_vec()),
+            &["org", "group"],
+        )
+        .expect("metric names are valid");
         let active_tasks = IntGaugeVec::new(
             prometheus::Opts::new("daimyo_active_tasks", "Non-terminal tasks."),
             &["org"],
@@ -634,6 +670,7 @@ impl Metrics {
         }
         for collector in [
             active_tasks.clone(),
+            lease_group_places.clone(),
             active_sandboxes.clone(),
             active_sessions.clone(),
             trigger_consumer_pending.clone(),
@@ -652,6 +689,7 @@ impl Metrics {
             session_cold_resume_seconds.clone(),
             session_cold_resume_stage_seconds.clone(),
             launch_stage_seconds.clone(),
+            lease_group_wait_seconds.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -680,6 +718,8 @@ impl Metrics {
             memory_dreams_total,
             memory_search_duration_seconds,
             active_tasks,
+            lease_group_places,
+            lease_group_wait_seconds,
             active_sandboxes,
             active_sessions,
             trigger_consumer_pending,
@@ -911,6 +951,21 @@ impl Metrics {
         self.active_tasks.with_label_values(&[org]).set(count);
     }
 
+    /// Records that someone got a place in `group` after `seconds`.
+    pub fn observe_lease_wait(&self, org: &str, group: &str, seconds: f64) {
+        self.lease_group_wait_seconds
+            .with_label_values(&[org, group])
+            .observe(seconds.max(0.0));
+    }
+
+    /// Sets how many places of `group` are in `state`: `used`, `waiting`,
+    /// `resting`, or the group's `capacity`.
+    pub fn set_lease_places(&self, org: &str, group: &str, state: &str, count: usize) {
+        self.lease_group_places
+            .with_label_values(&[org, group, state])
+            .set(i64::try_from(count).unwrap_or(i64::MAX));
+    }
+
     /// Sets the active-sandbox gauge for `org`.
     pub fn set_active_sandboxes(&self, org: &str, count: i64) {
         self.active_sandboxes.with_label_values(&[org]).set(count);
@@ -1099,6 +1154,8 @@ mod tests {
         metrics.observe_workflow_step("agent", "done");
         metrics.set_active_tasks("o", 3);
         metrics.set_active_sandboxes("o", 1);
+        metrics.set_lease_places("o", "g", "used", 1);
+        metrics.observe_lease_wait("o", "g", 1.0);
         metrics.set_trigger_pending("o", 2);
         metrics.set_approvals_open("o", 4);
         metrics.set_outbox_failing_rows("o", 1);

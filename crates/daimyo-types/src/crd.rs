@@ -429,6 +429,114 @@ pub struct OrgSpec {
     /// The org's model-gateway settings (§9.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub litellm: Option<OrgLitellm>,
+    /// Places the org's projects share, by group name: how much of something
+    /// may go on at once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lease_groups: BTreeMap<String, LeaseGroup>,
+}
+
+/// One group of places the org owns (`Org.spec.leaseGroups`).
+///
+/// Whoever asks names the group only; the rules are the org's. They may change
+/// while places are held and waited for. A smaller capacity stops nobody: no
+/// place is given out until fewer are in use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseGroup {
+    /// Places anyone may take. `0` lets nothing new start.
+    pub capacity: u32,
+    /// The projects that may use it.
+    pub projects: Vec<String>,
+    /// What takes and ends a place.
+    #[serde(default, skip_serializing_if = "LeaseLifetime::is_explicit")]
+    pub lifetime: LeaseLifetime,
+    /// Places on top of `capacity` for some priorities. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<LeaseOverflow>,
+    /// Who has waited this long goes next, whatever its priority; `1d` when
+    /// absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdue_after: Option<Duration>,
+}
+
+/// What takes and ends a place in a [`LeaseGroup`].
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum LeaseLifetime {
+    /// An app asks for it and gives it back. It counts until then.
+    #[default]
+    Explicit,
+    /// Every agent turn of the group's projects takes one before it starts,
+    /// without asking, and gives it back when it ends. Nobody else may.
+    Turn,
+}
+
+impl LeaseLifetime {
+    fn is_explicit(&self) -> bool {
+        *self == Self::Explicit
+    }
+}
+
+/// The places of a [`LeaseGroup`] beyond its capacity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseOverflow {
+    /// How many, on top of the group's own capacity.
+    pub capacity: u32,
+    /// The priorities (1 goes first, 5 last) that may take one. Who is overdue
+    /// may too.
+    pub priorities: Vec<i16>,
+}
+
+impl LeaseGroup {
+    /// What decides who is next.
+    pub fn rules(&self) -> daimyo_kernel::lease::Rules<'_> {
+        let places = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        daimyo_kernel::lease::Rules {
+            capacity: places(self.capacity),
+            extra: self.overflow.as_ref().map_or(0, |o| places(o.capacity)),
+            extra_for: self.overflow.as_ref().map_or(&[], |o| &o.priorities),
+            overdue: self.overdue_after.map_or(24 * 60 * 60, |d| {
+                i64::try_from(d.as_secs()).unwrap_or(i64::MAX)
+            }),
+        }
+    }
+}
+
+/// Why `Org.spec.leaseGroups` cannot be applied as written: a group name that
+/// is not a DNS label, a priority out of range, or a project whose turns two groups would limit.
+pub fn validate_lease_groups(groups: &BTreeMap<String, LeaseGroup>) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut limited: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, group) in groups {
+        if name.parse::<crate::ids::ProjectName>().is_err() {
+            problems.push(format!("leaseGroups.{name}: the name is not a DNS label"));
+        }
+        if group
+            .overflow
+            .iter()
+            .flat_map(|o| &o.priorities)
+            .any(|p| !(1..=5).contains(p))
+        {
+            problems.push(format!(
+                "leaseGroups.{name}: overflow.priorities go from 1 to 5"
+            ));
+        }
+        for project in group
+            .projects
+            .iter()
+            .filter(|_| group.lifetime == LeaseLifetime::Turn)
+        {
+            if let Some(other) = limited.insert(project, name) {
+                problems.push(format!(
+                    "leaseGroups.{name}: the turns of project {project} are already in {other}"
+                ));
+            }
+        }
+    }
+    problems
 }
 
 /// How the org's model keys are minted at LiteLLM (§9.1).

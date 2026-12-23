@@ -1524,3 +1524,127 @@ async fn pod_tools_page_the_board_and_use_attached_data_stores() {
         .await
         .expect_err("the control plane refuses the write");
 }
+
+/// The places of an app over HTTP: asked for, granted, needed for a swarm,
+/// given back, and refused to agents and other people's late calls.
+#[tokio::test]
+async fn places_in_a_lease_group_http_roundtrip() {
+    let fx = Fixture::new().await;
+    let cicada = fx.service_token("cicada");
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    sqlx::query("UPDATE orgs SET spec = spec || $2 WHERE org_id = $1")
+        .bind(ORG)
+        .bind(json!({"leaseGroups": {"intents": {"capacity": 1, "projects": [PROJECT]}}}))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let place = |key: &str| format!("/v1/orgs/{ORG}/projects/{PROJECT}/places/{key}");
+    let groups = format!("/v1/orgs/{ORG}/lease-groups");
+    let swarms = format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms");
+    let fill = async || {
+        let mut tx = fx.store.engine_tx().await.unwrap();
+        daimyo_store::lease_groups::fill(&mut tx, ORG, "intents")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    };
+
+    let ask = json!({"group": "intents", "priority": 2, "ttl": "1h"});
+    let (st, a) = fx
+        .json_req("PUT", &place("a"), &cicada, None, Some(ask.clone()))
+        .await;
+    assert_eq!(
+        (st, &a["state"]),
+        (StatusCode::OK, &json!("waiting")),
+        "{a}"
+    );
+    let (st, _) = fx
+        .json_req("PUT", &place("b"), &cicada, None, Some(ask.clone()))
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let swarm = json!({"ttl": "2h", "place": "a", "priority": 2, "fairnessKey": "a",
+        "members": [{"agent": AGENT, "operation": OPERATION, "alias": "recon"}]});
+    let (st, refused) = fx
+        .json_req("POST", &swarms, &cicada, Some("s-1"), Some(swarm.clone()))
+        .await;
+    assert_eq!(
+        (st, &refused["code"]),
+        (StatusCode::CONFLICT, &json!("place_not_held"))
+    );
+    fill().await;
+    let (st, created) = fx
+        .json_req("POST", &swarms, &cicada, Some("s-1"), Some(swarm.clone()))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let (st, replayed) = fx
+        .json_req("POST", &swarms, &cicada, Some("s-1"), Some(swarm))
+        .await;
+    assert_eq!((st, &replayed["id"]), (StatusCode::CREATED, &created["id"]));
+
+    let (st, view) = fx.json_req("GET", &groups, &cicada, None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let group = &view["groups"][0];
+    assert_eq!(
+        (&group["capacity"], &group["inUse"]),
+        (&json!(1), &json!(1)),
+        "{view}"
+    );
+    assert_eq!(group["places"][0]["follows"]["swarm"], created["id"]);
+    assert_eq!(group["places"][1]["key"], "b");
+    assert_eq!(group["places"][1]["position"], 1);
+
+    // An agent of the swarm gets itself no place, and sees nobody's.
+    let session = created["members"][0]["sessionId"].as_str().unwrap();
+    let agent = fx
+        .member_token(created["id"].as_str().unwrap(), "recon", session)
+        .await;
+    let (st, _) = fx
+        .json_req("PUT", &place("c"), &agent, None, Some(ask.clone()))
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, seen) = fx.json_req("GET", &groups, &agent, None, None).await;
+    assert_eq!((st, seen), (StatusCode::OK, json!({"groups": []})));
+
+    let number = a["number"].as_i64().unwrap();
+    let late = format!("{}?number={}", place("a"), number - 1);
+    let (st, refused) = fx.json_req("DELETE", &late, &cicada, None, None).await;
+    assert_eq!(
+        (st, &refused["number"]),
+        (StatusCode::CONFLICT, &json!(number))
+    );
+    let rest = format!("{}/rest", place("a"));
+    let (st, rested) = fx
+        .json_req(
+            "POST",
+            &rest,
+            &cicada,
+            None,
+            Some(json!({"number": number})),
+        )
+        .await;
+    assert_eq!((st, &rested["state"]), (StatusCode::OK, &json!("resting")));
+    fill().await;
+    let (st, b) = fx.json_req("GET", &place("b"), &cicada, None, None).await;
+    assert_eq!((st, &b["state"]), (StatusCode::OK, &json!("held")));
+    let go_on = json!({"group": "intents", "continuing": true});
+    let (st, a) = fx
+        .json_req("PUT", &place("a"), &cicada, None, Some(go_on))
+        .await;
+    assert_eq!((st, &a["state"]), (StatusCode::OK, &json!("held")), "{a}");
+    let gone = format!("{}?number={}", place("a"), a["number"]);
+    let (st, _) = fx.json_req("DELETE", &gone, &cicada, None, None).await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (st, _) = fx.json_req("GET", &place("a"), &cicada, None, None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    for bad in [
+        json!({"group": "nope"}),
+        json!({"group": "intents", "priority": 9}),
+        json!({"group": "intents", "ttl": "8d"}),
+    ] {
+        let (st, _) = fx
+            .json_req("PUT", &place("d"), &cicada, None, Some(bad))
+            .await;
+        assert!(st.is_client_error(), "{st}");
+    }
+}

@@ -191,6 +191,7 @@ impl Harness {
             external_agents: Default::default(),
             token_exchange: Vec::new(),
             litellm: None,
+            lease_groups: Default::default(),
             issuers: Vec::new(),
             namespaces: daimyo_types::crd::Namespaces {
                 config: "org-seven30".to_owned(),
@@ -14980,4 +14981,132 @@ async fn supervision_drain_and_recover_a_waiting_session_without_losing_revision
     );
     let mut conn = h.deps.store.engine_conn().await.unwrap();
     assert!(sqlx::query_scalar::<_,bool>("SELECT m.revision=s.revision FROM machine_instances m JOIN sessions s ON s.id=m.host_id WHERE m.id=$1").bind(view.instance_id).fetch_one(&mut *conn).await.unwrap());
+}
+
+/// Puts the project's turns into a lease group with one place, beside a group
+/// for an app, and starts the loop that gives places out.
+async fn limit_turns(harness: &Harness) -> (tokio::task::JoinHandle<()>, CancellationToken) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE orgs SET spec = spec || $1")
+        .bind(json!({"leaseGroups": {
+            "agents": {"capacity": 1, "projects": [PROJECT], "lifetime": "turn"},
+            "intents": {"capacity": 1, "projects": [PROJECT]}}}))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let shutdown = CancellationToken::new();
+    let filler = daimyo_engine::places::run(harness.deps.clone(), shutdown.clone());
+    (tokio::spawn(filler), shutdown)
+}
+
+async fn count(harness: &Harness, sql: &'static str) -> i64 {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let count = sqlx::query_scalar(sql).fetch_one(&mut conn).await.unwrap();
+    conn.close().await.unwrap();
+    count
+}
+
+/// Waits until `sql` counts `n`.
+async fn until_count(harness: &Harness, sql: &'static str, n: i64) {
+    for _ in 0..200 {
+        if count(harness, sql).await == n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{sql} is {}, not {n}", count(harness, sql).await);
+}
+
+const WAITING_TURNS: &str =
+    "SELECT count(*) FROM leases WHERE scope_id = 'agents' AND status = 'waiting'";
+const USED_TURNS: &str =
+    "SELECT count(*) FROM leases WHERE scope_id = 'agents' AND status = 'held'";
+const HELD_INTENTS: &str =
+    "SELECT count(*) FROM leases WHERE scope_id = 'intents' AND status = 'held'";
+
+/// Two sessions share one place for their turns. The one that waits starts no
+/// pod, takes no hot slot, outlives its lifetime while it waits, survives a
+/// restart and a cancelled turn, and then runs. An app's own place stays held
+/// all along, between the turns as well.
+#[tokio::test]
+async fn turns_in_a_lease_group_run_one_at_a_time() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    let (filler, stop_filler) = limit_turns(&harness).await;
+    let places = daimyo_engine::Places::new(harness.deps.clone());
+    let project = ProjectName::new(PROJECT).unwrap();
+    let ask = serde_json::from_value(json!({"group": "intents"})).unwrap();
+    places
+        .put(&harness.principal(), &harness.org, &project, "intent", &ask)
+        .await
+        .expect("asked");
+    until_count(&harness, HELD_INTENTS, 1).await;
+
+    let backend = Arc::new(FakeBackend::new());
+    let deps = deps_with(&harness, backend.clone(), false).await;
+    let sessions = Sessions::new(deps.clone());
+    let (engine, shutdown) = start(deps);
+    let long = harness.create(Some(json!({"sleepMs": 6_000, "n": 1})));
+    let runs = sessions
+        .create(&harness.principal(), &long)
+        .await
+        .expect("created");
+    until_turn(&harness, &runs.id, |t| t.state == TaskState::Running).await;
+    let short = harness.create(Some(json!({"n": 2})));
+    let waits = sessions
+        .create(&harness.principal(), &short)
+        .await
+        .expect("created");
+    until_count(&harness, WAITING_TURNS, 1).await;
+    assert_eq!(harness.row(&waits.id).await.pod_handle, None);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let hot = daimyo_store::sessions::count_hot_by_org_runtime(&mut conn, &harness.org, "pod")
+        .await
+        .unwrap();
+    assert_eq!(hot, 1, "a waiting session leaves its slot to another");
+
+    // Its lifetime and its turn's deadline run out while it waits, and the
+    // server restarts.
+    for sql in [
+        "UPDATE sessions SET expires_at = now() + interval '300 milliseconds' WHERE id = $1",
+        "UPDATE tasks SET deadline = now() + interval '300 milliseconds' WHERE session_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(waits.id.as_str())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let (engine, shutdown) = start(deps_with(&harness, backend, false).await);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(count(&harness, WAITING_TURNS).await, 1);
+    assert_eq!(count(&harness, USED_TURNS).await, 1);
+
+    // A third is cancelled in line and leaves nothing behind.
+    let third = harness.create(Some(json!({"n": 3})));
+    let third = sessions
+        .create(&harness.principal(), &third)
+        .await
+        .expect("a turn that waits is not refused");
+    until_count(&harness, WAITING_TURNS, 2).await;
+    sessions
+        .close(&harness.principal(), &third.id)
+        .await
+        .expect("closed");
+    until_count(&harness, WAITING_TURNS, 1).await;
+
+    let turns = until_turn(&harness, &waits.id, |t| t.state.is_terminal()).await;
+    assert_eq!(turns[0].state, TaskState::Succeeded, "{:?}", turns[0]);
+    let first = &harness.turns(&runs.id).await[0];
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert!(turns[0].ended_at > first.ended_at);
+    until_count(&harness, USED_TURNS, 0).await;
+    assert_eq!(count(&harness, WAITING_TURNS).await, 0);
+    assert_eq!(count(&harness, HELD_INTENTS).await, 1, "between its turns");
+    assert_eq!(harness.row(&waits.id).await.state, SessionState::Hot);
+    shutdown.cancel();
+    engine.await.expect("stops");
+    stop_filler.cancel();
+    filler.await.unwrap();
 }

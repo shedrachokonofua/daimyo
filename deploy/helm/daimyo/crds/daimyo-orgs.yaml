@@ -151,6 +151,69 @@ spec:
                       type: string
                     type: array
                 type: object
+              leaseGroups:
+                additionalProperties:
+                  description: |-
+                    One group of places the org owns (`Org.spec.leaseGroups`).
+
+                    Whoever asks names the group only; the rules are the org's. They may change
+                    while places are held and waited for. A smaller capacity stops nobody: no
+                    place is given out until fewer are in use.
+                  properties:
+                    capacity:
+                      description: Places anyone may take. `0` lets nothing new start.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    lifetime:
+                      description: What takes and ends a place.
+                      enum:
+                      - explicit
+                      - turn
+                      type: string
+                    overdueAfter:
+                      description: |-
+                        Who has waited this long goes next, whatever its priority; `1d` when
+                        absent.
+                      nullable: true
+                      pattern: ^[0-9]+(s|m|h|d)$
+                      type: string
+                    overflow:
+                      description: 'Places on top of `capacity` for some priorities. Absent: none.'
+                      nullable: true
+                      properties:
+                        capacity:
+                          description: How many, on top of the group's own capacity.
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        priorities:
+                          description: |-
+                            The priorities (1 goes first, 5 last) that may take one. Who is overdue
+                            may too.
+                          items:
+                            format: int16
+                            maximum: 32767.0
+                            minimum: -32768.0
+                            type: integer
+                          type: array
+                      required:
+                      - capacity
+                      - priorities
+                      type: object
+                    projects:
+                      description: The projects that may use it.
+                      items:
+                        type: string
+                      type: array
+                  required:
+                  - capacity
+                  - projects
+                  type: object
+                description: |-
+                  Places the org's projects share, by group name: how much of something
+                  may go on at once.
+                type: object
               litellm:
                 description: The org's model-gateway settings (§9.1).
                 nullable: true

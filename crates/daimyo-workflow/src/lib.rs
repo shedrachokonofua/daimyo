@@ -16,6 +16,7 @@ mod engine;
 mod error;
 mod events;
 mod explain;
+mod grants;
 mod graph;
 mod launcher;
 mod schedule;
@@ -39,6 +40,7 @@ pub use explain::{
     BlockedStep, Check as ExplainCheck, ExplainProbe, ExplainReport, Verdict as ExplainVerdict,
     WaiterExplanation,
 };
+pub use grants::{tell_grants, tell_next};
 pub use launcher::{
     CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, StartSwarmStepRequest,
     SwarmStepMemberSpec, SwarmStepRef, SwarmStepSnapshot, SwarmStepStartOutcome,

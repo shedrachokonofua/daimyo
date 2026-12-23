@@ -138,6 +138,16 @@ pub struct CreateSwarm {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwarmBootstrap {
+    /// The key of a held place in a lease group. It ends with the swarm from
+    /// now on; without a held place there is no swarm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// The priority of the swarm's turns in their lease group, 1 (first) to 5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i16>,
+    /// The fairness key of the swarm's turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairness_key: Option<String>,
     /// No time expiry; members renewed under their alias (needs a budget).
     #[serde(default)]
     pub persistent: bool,
@@ -899,6 +909,10 @@ impl Swarms {
             )));
         }
         validate_approvers(&req.approvers)?;
+        crate::places::check_rank(
+            req.bootstrap.priority,
+            req.bootstrap.fairness_key.as_deref(),
+        )?;
         let close_policy = owned_close_policy(req)?;
         if let Some(run) = &req.owner_run_id {
             admit_owner_run(&self.deps, &mut tx, principal, &caller, req, run).await?;
@@ -944,6 +958,7 @@ impl Swarms {
                         }
                     }
                 }
+                carry_place(&mut tx, req, &existing_id).await?;
                 let view = load_swarm_view(&mut tx, &existing).await?;
                 tx.commit().await.map_err(unavailable)?;
                 return Ok(view);
@@ -1018,6 +1033,8 @@ impl Swarms {
         )
         .await
         .map_err(unavailable)?;
+        carry_place(&mut tx, req, &id).await?;
+        rank_swarm(&mut tx, principal, req, &id).await?;
         daimyo_store::swarm_ownership::set(
             &mut tx,
             id.as_str(),
@@ -4257,6 +4274,70 @@ fn owned_close_policy(req: &CreateSwarm) -> Result<daimyo_kernel::member::CloseP
 /// project, still pending or running (share-locked until the swarm
 /// commits, so it cannot end unseen), and the caller started it or may
 /// read it.
+/// Gives a new swarm the priority and fairness key the request sets, else
+/// those of the run or agent that starts it.
+async fn rank_swarm(
+    conn: &mut PgConnection,
+    principal: &Principal,
+    req: &CreateSwarm,
+    swarm: &SwarmId,
+) -> Result<(), Problem> {
+    use daimyo_store::lease_groups::{Ranked, rank_set_by, set_rank};
+
+    // A workflow's `swarm` step names its run in the metadata it adds.
+    let step_run = req
+        .metadata
+        .as_ref()
+        .filter(|_| matches!(principal, Principal::Service { .. }))
+        .and_then(|m| m["workflowRunId"].as_str());
+    let from = if let Some(run) = req.owner_run_id.as_deref().or(step_run) {
+        Some(Ranked::Run(run))
+    } else if let Some(task) = principal.task_id() {
+        Some(Ranked::Task(task.as_str()))
+    } else {
+        principal.swarm().map(|s| Ranked::Swarm(s.id.as_str()))
+    };
+    let (mut priority, mut key) = match from {
+        Some(from) => rank_set_by(conn, from).await.map_err(unavailable)?,
+        None => (None, None),
+    };
+    priority = req.bootstrap.priority.or(priority);
+    key = req.bootstrap.fairness_key.clone().or(key);
+    if priority.is_none() && key.is_none() {
+        return Ok(());
+    }
+    set_rank(
+        conn,
+        req.org.as_str(),
+        Ranked::Swarm(swarm.as_str()),
+        priority,
+        key.as_deref(),
+    )
+    .await
+    .map_err(unavailable)
+}
+
+/// Lets the place the request names live as long as `swarm`.
+async fn carry_place(
+    conn: &mut PgConnection,
+    req: &CreateSwarm,
+    swarm: &SwarmId,
+) -> Result<(), Problem> {
+    let Some(key) = &req.bootstrap.place else {
+        return Ok(());
+    };
+    daimyo_store::lease_groups::carry(
+        conn,
+        req.org.as_str(),
+        req.project.as_str(),
+        key,
+        swarm.as_str(),
+    )
+    .await
+    .map_err(unavailable)?
+    .map_err(crate::places::refused)
+}
+
 async fn admit_owner_run(
     deps: &EngineDeps,
     conn: &mut PgConnection,

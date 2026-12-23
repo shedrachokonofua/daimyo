@@ -53,6 +53,29 @@ pub async fn insert(
     insert_with_payload(conn, id, org_id, due_at, kind, target_id, None).await
 }
 
+/// [`insert`], unless a timer `id` is there already.
+pub async fn insert_once(
+    conn: &mut PgConnection,
+    id: &str,
+    org_id: &str,
+    due_at: DateTime<Utc>,
+    kind: &str,
+    target_id: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO timers (id, org_id, due_at, kind, target_id) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(org_id)
+    .bind(due_at)
+    .bind(kind)
+    .bind(target_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Inserts a timer row with an optional JSON payload.
 pub async fn insert_with_payload(
     conn: &mut PgConnection,

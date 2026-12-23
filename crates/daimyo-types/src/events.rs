@@ -32,6 +32,9 @@ pub const SESSION_V1: &str = "daimyo.session.v1";
 pub const SESSION_JOB_V1: &str = "daimyo.session.job.v1";
 /// CloudEvent type: a runtime swarm event (SPEC-0005).
 pub const SWARM_V1: &str = "daimyo.swarm.v1";
+/// CloudEvent type: an app's place in a lease group was granted, continued or
+/// ended without its app asking for it.
+pub const PLACE_V1: &str = "daimyo.place.v1";
 /// CloudEvent type: a sandbox changed state (§12.1).
 pub const SANDBOX_V1: &str = "daimyo.sandbox.v1";
 /// CloudEvent type: a verified webhook body, published to `daimyo.<org>.ext.<name>` (§12.4).
@@ -232,6 +235,17 @@ pub fn swarm_subject(org: &OrgName, project: &ProjectName, swarm: &SwarmId) -> S
         subject_token(org),
         subject_token(project),
         subject_token(swarm)
+    )
+}
+
+/// The subject the events of an app's place are published on, beside the
+/// swarms' so that every org's stream already carries it.
+pub fn place_subject(org: &str, project: &str, key: &str) -> String {
+    format!(
+        "daimyo.{}.swarms.{}.place.{}",
+        subject_token(org),
+        subject_token(project),
+        subject_token(key)
     )
 }
 

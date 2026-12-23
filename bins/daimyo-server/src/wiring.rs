@@ -439,6 +439,24 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                 Ok(())
             }
         });
+        // Lease groups: whoever is next gets the free places, and the runs
+        // that asked for one are told.
+        let place_deps = deps.clone();
+        spawn_supervised(&mut tasks, "lease groups", &shutdown, move |shutdown| {
+            let deps = place_deps.clone();
+            async move {
+                daimyo_engine::places::run(deps, shutdown).await;
+                Ok(())
+            }
+        });
+        let grant_deps = workflow_deps.clone();
+        spawn_supervised(&mut tasks, "lease grants", &shutdown, move |shutdown| {
+            let deps = grant_deps.clone();
+            async move {
+                daimyo_workflow::tell_grants(deps, shutdown).await;
+                Ok(())
+            }
+        });
         // Machine `call` effects (INV-CALL-1), out of band through the
         // workflow `call` executor.
         let call_deps = deps.clone();

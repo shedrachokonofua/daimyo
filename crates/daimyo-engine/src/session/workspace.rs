@@ -242,7 +242,7 @@ impl Sessions {
         if row.state.is_terminal() {
             return Err(super::closed(id));
         }
-        if Utc::now() >= row.expires_at {
+        if super::expired(&mut tx, &row).await? {
             // Past `max_lifetime`: finish closing it, then answer closed.
             let ended = super::close_in(&mut tx, id, &row).await?;
             tx.commit().await.map_err(super::unavailable)?;

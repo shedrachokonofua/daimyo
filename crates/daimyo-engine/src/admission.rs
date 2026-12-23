@@ -16,6 +16,7 @@ use std::time::Duration;
 use chrono::{DateTime, Datelike, Utc};
 use daimyo_authz::{Action, AuthzContext, AuthzRequest, Decision, Resource};
 use daimyo_config::{CompiledRevision, NotReadyReason, ResolveError, resolve_endpoint};
+use daimyo_store::lease_groups::Ranked;
 use daimyo_store::tasks::{self, NewTask, TaskPatch};
 use daimyo_store::{StoreError, agents, idempotency, ledger, orgs, projects, revisions};
 use daimyo_types::crd::{OrgSpec, ProjectSpec};
@@ -784,6 +785,26 @@ impl Admission {
         daimyo_config::ensure_observer(&self.deps.store, org, image, model, budget_usd)
             .await
             .map_err(|err| platform_problem(err, daimyo_config::OBSERVER_AGENT))
+    }
+
+    /// Sets the priority and fairness key of a task's turn and of the agents it
+    /// calls, at once also while it waits. Who may cancel the task may do so,
+    /// but no agent, not even for itself.
+    pub async fn rank(
+        &self,
+        principal: &Principal,
+        task: &TaskId,
+        rank: &crate::places::Rank,
+    ) -> Result<(), Problem> {
+        rank.check(principal)?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(unavailable)?;
+        let row = load_row(&mut tx, task).await?;
+        let caller = caller_context(&mut tx, principal).await;
+        let action = Action::TaskCancel;
+        authorize_task(&self.deps, &mut tx, principal, action, &row, &caller, None).await?;
+        rank.set(&mut tx, &row.org_id, Ranked::Task(task.as_str()))
+            .await?;
+        tx.commit().await.map_err(unavailable)
     }
 
     /// Cancels a task (§8.5).

@@ -75,6 +75,9 @@ pub mod reason {
     /// An `Org.spec.tokenExchange` rule has an empty `from` or `to`, or would
     /// exchange a token into the Daimyo API's own audience (§7.6).
     pub const TOKEN_EXCHANGE_INVALID: &str = "TokenExchangeInvalid";
+    /// `Org.spec.leaseGroups` has a bad group name or priority, or limits the turns of one
+    /// project in two groups.
+    pub const LEASE_GROUPS_INVALID: &str = "LeaseGroupsInvalid";
     /// A valid `Policy` CR's policy id is already held by an earlier CR of its
     /// org, or by a baseline policy: the CR is left out of the org's set (§7.4).
     pub const POLICY_ID_CONFLICT: &str = "PolicyIdConflict";

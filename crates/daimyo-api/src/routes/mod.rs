@@ -19,6 +19,7 @@ pub mod memory;
 pub mod meta;
 pub mod metrics;
 pub mod openapi;
+pub mod places;
 pub mod sandboxes;
 pub mod schedules;
 pub mod scripts;
@@ -213,6 +214,25 @@ fn authenticated_routes(
         .route(
             "/v1/sessions/{id}/events/recent",
             get(sessions::session_recent_events),
+        )
+        .route("/v1/orgs/{org}/lease-groups", get(places::lease_groups))
+        .route(
+            "/v1/swarms/{id}/rank",
+            axum::routing::put(places::put_swarm_rank),
+        )
+        .route(
+            "/v1/tasks/{id}/rank",
+            axum::routing::put(places::put_task_rank),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/places/{key}",
+            get(places::get_place)
+                .put(places::put_place)
+                .delete(places::delete_place),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/places/{key}/rest",
+            post(places::rest_place),
         )
         .route(
             "/v1/orgs/{org}/projects/{project}/swarms",

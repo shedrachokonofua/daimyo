@@ -1966,6 +1966,35 @@ async fn step_timed_out(
         return Ok(false);
     };
     let deadline = row.started_at + timeout.to_time_delta();
+    if let Some(task) = &row.task_id {
+        // The turn's wait for a place in a lease group is no part of the
+        // timeout: once it began, the step's start had moved.
+        let (waits, moved) = daimyo_store::lease_groups::step_waits(conn, task)
+            .await
+            .map_err(into_problem)?;
+        if waits {
+            return Ok(false);
+        }
+        if moved && Utc::now() < deadline {
+            let id = format!(
+                "{}/{}:{}",
+                run.id,
+                row.step_path,
+                deadline.timestamp_micros()
+            );
+            let target = format!("{}/{}", run.id, row.step_path);
+            timers::insert_once(
+                conn,
+                &id,
+                &run.org_id,
+                deadline,
+                KIND_WORKFLOW_STEP,
+                &target,
+            )
+            .await
+            .map_err(into_problem)?;
+        }
+    }
     if Utc::now() < deadline {
         return Ok(false);
     }
@@ -2877,6 +2906,9 @@ async fn start_child(
     )
     .await
     .map_err(into_problem)?;
+    daimyo_store::lease_groups::inherit_run_rank(conn, &parent.id, &id)
+        .await
+        .map_err(into_problem)?;
     if let Some(hash) = child_spec_hash.as_deref() {
         workflow_runs::set_spec_hash(conn, &id, hash)
             .await

@@ -17,6 +17,7 @@ use daimyo_a2a::{A2aClient, A2aStream, StreamItem, Terminal};
 use daimyo_broker::{MintContext, MintedSet};
 use daimyo_config::CompiledRevision;
 use daimyo_launcher::{Handle, LaunchTarget};
+use daimyo_store::lease_groups::{self, Standing};
 use daimyo_store::{log_wake::LogWake, revisions, session_steers, sessions, tasks};
 use daimyo_types::contract::{
     SessionCheckpoint, SessionContext, SessionHistoryEntry, SessionRole, TaskContext, TaskMessage,
@@ -784,15 +785,18 @@ impl Guard {
             self.release_lease().await;
             return Ok(());
         }
-        if self.row.expires_at <= Utc::now() {
+        if self.expired().await? {
             return self.close_expired().await;
         }
         self.recover_steers().await?;
+        // Subscribe before the first reload/pending-turn scan.
+        let mut wake = LogWake::work(&self.deps.store, "sessions");
+        if !self.place_before_pod(&mut wake, shutdown).await? {
+            return Ok(());
+        }
         let Some(mut url) = self.ensure_pod().await? else {
             return Ok(());
         };
-        // Subscribe before the first reload/pending-turn scan.
-        let mut wake = LogWake::work(&self.deps.store, "sessions");
         loop {
             if shutdown.is_cancelled() {
                 self.release_lease().await;
@@ -808,7 +812,7 @@ impl Guard {
                 release_closed_resources(&self.deps, &self.session()?).await;
                 return Ok(());
             }
-            if self.row.expires_at <= Utc::now() {
+            if self.expired().await? {
                 return self.close_expired().await;
             }
             self.maintain_grants().await;
@@ -834,6 +838,17 @@ impl Guard {
             };
             match next {
                 Some((turn, delivery)) => {
+                    if delivery == Delivery::Fresh {
+                        match self.stand(&turn).await? {
+                            Standing::Go => {}
+                            // Its deadline moved: read it again.
+                            Standing::Begun { .. } => continue,
+                            Standing::Wait => {
+                                self.pause(&mut wake, shutdown).await;
+                                continue;
+                            }
+                        }
+                    }
                     if delivery == Delivery::Fresh && self.row.revision != self.pod_revision {
                         if crate::session::jobs::opted_in(&self.compiled.config_contents)
                             && self.jobs_pin().await?
@@ -1014,6 +1029,101 @@ impl Guard {
                 }
             }
         }
+    }
+
+    /// Whether the session's lifetime is over. A turn that waits for a place
+    /// has it still to be moved.
+    async fn expired(&self) -> Result<bool, String> {
+        if self.row.expires_at > Utc::now() {
+            return Ok(false);
+        }
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        lease_groups::session_waits(&mut tx, &self.row.id)
+            .await
+            .map(|waits| !waits)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Takes the place of `turn` in the project's lease group, or tells where
+    /// it stands (INV-LEASE-11).
+    async fn stand(&self, turn: &tasks::TaskRow) -> Result<Standing, String> {
+        let task: TaskId = turn.id.parse().map_err(|e| format!("{e}"))?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let standing = lease_groups::stand(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if let Standing::Begun { group, waited } = &standing {
+            let metrics = &self.deps.metrics;
+            metrics.observe_lease_wait(&self.row.org_id, group, *waited);
+        }
+        Ok(standing)
+    }
+
+    /// Waits for news of the session, of its lease or of a place.
+    async fn pause(&self, wake: &mut LogWake, shutdown: &CancellationToken) {
+        tokio::select! {
+            _ = shutdown.cancelled() => {}
+            _ = self.lost.cancelled() => {}
+            _ = wake.changed() => {}
+            _ = tokio::time::sleep(self.deps.cfg.poll_interval) => {}
+        }
+    }
+
+    /// Waits, while the session has no pod, until the turn that would start
+    /// one has its place. `false`: this supervisor is done.
+    async fn place_before_pod(
+        &mut self,
+        wake: &mut LogWake,
+        shutdown: &CancellationToken,
+    ) -> Result<bool, String> {
+        while self.row.pod_handle.is_none() && self.in_flight_turns().await?.is_empty() {
+            let session = self.session()?;
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            let next = sessions::next_pending_turn(&mut tx, &session)
+                .await
+                .map_err(|e| e.to_string())?;
+            drop(tx);
+            let Some(turn) = next else { break };
+            if self.stand(&turn).await? != Standing::Wait {
+                break;
+            }
+            self.pause(wake, shutdown).await;
+            if shutdown.is_cancelled() {
+                self.release_lease().await;
+                return Ok(false);
+            }
+            self.check_lease()?;
+            wake.drain();
+            self.reload().await?;
+            match self.row.state {
+                SessionState::Hot => {}
+                SessionState::Closed => {
+                    release_closed_resources(&self.deps, &session).await;
+                    return Ok(false);
+                }
+                _ => {
+                    self.release_lease().await;
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Starts the pod when the session has none, restoring a saved workspace.

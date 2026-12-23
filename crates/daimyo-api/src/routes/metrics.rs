@@ -66,6 +66,20 @@ async fn refresh_store_gauges(state: &crate::state::ApiState) {
             .await
             .unwrap_or(0);
         metrics.set_active_tasks(org.as_str(), tasks);
+        for group in daimyo_store::lease_groups::view(&mut tx, org.as_str(), None)
+            .await
+            .unwrap_or_default()
+        {
+            let capacity = group.spec.rules().capacity;
+            for (state, count) in [
+                ("capacity", capacity),
+                ("used", group.in_use),
+                ("waiting", group.count("waiting")),
+                ("resting", group.count("resting")),
+            ] {
+                metrics.set_lease_places(org.as_str(), &group.name, state, count);
+            }
+        }
         let sandboxes = daimyo_store::sandboxes::count_active_by_org(&mut tx, org)
             .await
             .unwrap_or(0);

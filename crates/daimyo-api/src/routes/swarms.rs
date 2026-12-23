@@ -80,6 +80,15 @@ pub struct CreateSwarmMemberRequest {
 #[derive(Clone, Debug, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSwarmRequest {
+    /// The key of a held place in a lease group; it ends with the swarm.
+    #[serde(default)]
+    pub place: Option<String>,
+    /// The priority of the swarm's turns in their lease group, 1 (first) to 5.
+    #[serde(default)]
+    pub priority: Option<i16>,
+    /// The fairness key of the swarm's turns.
+    #[serde(default)]
+    pub fairness_key: Option<String>,
     /// Swarm lifetime, e.g. `4h` (default `4h`, max `30d`).
     #[serde(default)]
     pub ttl: Option<String>,
@@ -752,6 +761,7 @@ pub struct SwarmItemDetailDoc {
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
         (status = 404, description = "Unknown agent or operation in members[].", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The named place is not held.", body = crate::dto::ProblemDoc),
         (status = 422, description = "Invalid input or missing Idempotency-Key.", body = crate::dto::ProblemDoc),
         (status = 429, description = "Warm member exceeded hot-session quota.", body = crate::dto::ProblemDoc),
     ),
@@ -797,6 +807,9 @@ pub async fn create_swarm(
         owner_run_id: body.owner_run_id,
         on_parent_close: body.on_parent_close,
         bootstrap: daimyo_engine::swarm::SwarmBootstrap {
+            place: body.place,
+            priority: body.priority,
+            fairness_key: body.fairness_key,
             persistent: body.persistent,
             close_on_machine_complete: body.close_on_machine_complete,
             governance: body.governance,
