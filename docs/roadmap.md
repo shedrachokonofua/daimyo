@@ -28,6 +28,10 @@ The 44 features below describe the target architecture. **P0 (`#1–#10`), P1a (
 | V1–V5 | [docs/invariants.md](invariants.md), zero-dep [daimyo-kernel](../crates/daimyo-kernel), 5 Stateright models in [daimyo-models](../crates/daimyo-models) (531k states, 7 defects fixed & pinned), PG17/PG-19 fault injection, and 5/5 Kani proofs in [verification/kani](../verification/kani). | Run first GitLab CI MR + nightly verification pipelines. |
 | P1c–P3 · #27–44 | Existing session checkpoints, S3/PVC workspace rewinds, interrupted-tool replay guards, and pooled Molecule execution provide the base. | Finish [P1c execution history and recovery](execution-history.md), P2 `daimyo-vfs` workspaces + external runtimes + SDKs + `daimyo dev` + Pop UI (`#42–#43`, `#30–#32`), and P3 (`#33–#39`). |
 
+## Conditions before switching something on
+
+- **Webhooks (spec §12.4):** the receiver publishes straight to NATS. When NATS refuses the event, the sender gets a 503 and Daimyo keeps nothing, so the event is lost once the sender stops trying. No deployment has a webhook configured yet. Before the first one is, the receiver must write the event to the outbox and answer from there, like every other event Daimyo publishes.
+
 ## Locked Architectural Decisions
 
 | # | Decision | Rationale |
