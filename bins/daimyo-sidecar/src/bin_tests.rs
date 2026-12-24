@@ -427,7 +427,9 @@ async fn gateway_post_keeps_token_out_of_logs_response_and_env() {
     let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
     install_log_capture(Arc::clone(&logs));
 
-    let upstream = Arc::new(Upstream::plain(br#"{"choices":[{"message":{"content":"ok"}}]}"#));
+    let upstream = Arc::new(Upstream::plain(
+        br#"{"choices":[{"message":{"content":"ok"}}]}"#,
+    ));
     let base = spawn_upstream(Arc::clone(&upstream)).await;
     let grants = GrantsFile::new(
         daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
@@ -503,7 +505,10 @@ async fn gateway_post_keeps_token_out_of_logs_response_and_env() {
         "authorization header leaked in logs: {captured}"
     );
     for (k, v) in std::env::vars() {
-        assert!(!v.contains(GATEWAY_TOKEN), "env var {k} leaked gateway token");
+        assert!(
+            !v.contains(GATEWAY_TOKEN),
+            "env var {k} leaked gateway token"
+        );
     }
 
     shutdown.cancel();

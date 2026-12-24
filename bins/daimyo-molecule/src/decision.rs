@@ -959,7 +959,7 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_backup_decision_stops_chain_without_cooldown_and_keeps_typed_error() {
-        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let recorded = seen.clone();
         let err_body =
             r#"{"error":{"type":"rate_limit_error","code":"rate_limited","message":"slow down"}}"#;
@@ -969,7 +969,7 @@ mod tests {
                 let recorded = recorded.clone();
                 async move {
                     let model = payload["model"].as_str().unwrap_or_default().to_owned();
-                    recorded.lock().push(model.clone());
+                    recorded.lock().unwrap().push(model.clone());
                     match model.as_str() {
                         "tier/primary" => axum::response::Response::builder()
                             .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
@@ -1043,7 +1043,7 @@ mod tests {
         assert_eq!(gw_err.retry_after.as_deref(), Some("9"));
         assert_eq!(gw_err.body, err_body);
         let expected_calls = vec!["tier/primary".to_owned(), "tier/gateway-backup".to_owned()];
-        assert_eq!(*seen.lock(), expected_calls);
+        assert_eq!(*seen.lock().unwrap(), expected_calls);
         let scope = scope_hash("decision", "tok-litellm");
         let next_order = cooldowns.ordered_candidates(
             &base,
@@ -1053,7 +1053,11 @@ mod tests {
         );
         assert_eq!(
             next_order,
-            vec!["tier/gateway-backup".to_owned(), "tier/third".to_owned()],
+            vec![
+                "tier/gateway-backup".to_owned(),
+                "tier/third".to_owned(),
+                "tier/primary".to_owned(),
+            ],
             "gateway backup must not be placed on cooldown"
         );
         server.abort();

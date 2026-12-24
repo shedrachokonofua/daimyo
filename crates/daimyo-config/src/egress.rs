@@ -329,8 +329,14 @@ mod tests {
             .include(Some(&cfg), "r-1", &litellm_only, false)
             .unwrap();
         let litellm_json = serde_json::to_string(&litellm_plan.rules.render()).unwrap();
-        assert!(litellm_json.contains("litellm.example.org"), "{litellm_json}");
-        assert!(!litellm_json.contains("gateway.example.org"), "{litellm_json}");
+        assert!(
+            litellm_json.contains("litellm.example.org"),
+            "{litellm_json}"
+        );
+        assert!(
+            !litellm_json.contains("gateway.example.org"),
+            "{litellm_json}"
+        );
 
         let mut gw_plan = Plan::default();
         gw_plan
@@ -341,8 +347,10 @@ mod tests {
         assert!(!gw_json.contains("litellm.example.org"), "{gw_json}");
 
         let mut both = Plan::default();
-        both.include(Some(&cfg), "r-1", &litellm_only, false).unwrap();
-        both.include(Some(&cfg), "r-2", &gateway_only, false).unwrap();
+        both.include(Some(&cfg), "r-1", &litellm_only, false)
+            .unwrap();
+        both.include(Some(&cfg), "r-2", &gateway_only, false)
+            .unwrap();
         let both_json = serde_json::to_string(&both.rules.render()).unwrap();
         assert!(both_json.contains("litellm.example.org"), "{both_json}");
         assert!(both_json.contains("gateway.example.org"), "{both_json}");
