@@ -419,6 +419,9 @@ rust-test:
         DAIMYO_BIN_TESTS: "1"
   stage: test
   extends: .rust-test-base
+  # 20 minutes on the fastest node; talos-smith needs more than the default
+  # hour. Goes away with the work that makes this job faster.
+  timeout: 90 minutes
   # Even a cold workspace test uses over 10 GiB in the repo emptyDir.
   variables:
     KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
