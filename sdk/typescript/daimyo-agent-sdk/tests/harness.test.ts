@@ -4,9 +4,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { Agent } from "../src/agent.ts";
 import { ENGINE_GENERATION, JOB_GENERATION, type SessionBackgroundContext } from "../src/background-jobs.ts";
 import type { SessionHistoryEntry } from "../src/context.ts";
@@ -206,8 +206,8 @@ test("CLI record readers wait for complete lines and reject malformed records", 
   expect(recorded).toThrow(SyntaxError);
 });
 
-// File creation and partial appends can wake the watcher. The fake CLI
-// terminates each record with a newline, including its last one.
+// A read can land in the middle of an append. The fake CLI terminates each
+// record with a newline, including its last one.
 function completeRecords(): Recorded[] {
   if (!existsSync(record)) return [];
   return readFileSync(record, "utf-8")
@@ -228,38 +228,28 @@ function nextTranscript(transcript: string, holdMs = 0): void {
   writeFileSync(control, JSON.stringify({ transcript, holdMs }));
 }
 
+/**
+ * Resolves with the first defined `read()`; the test's own timeout bounds it.
+ *
+ * It reads again instead of using `fs.watch`: Bun drops an event that follows
+ * another one for the same file, or of the same kind, within a millisecond. A
+ * watcher woken by a file's creation could read it empty and never hear of
+ * the write.
+ */
+async function waitFor<T>(read: () => T | undefined): Promise<T> {
+  for (;;) {
+    const value = read();
+    if (value !== undefined) return value;
+    await Bun.sleep(5);
+  }
+}
+
 async function waitForFile(path: string): Promise<void> {
-  if (existsSync(path)) return;
-  await new Promise<void>((resolve) => {
-    const watcher = watch(dirname(path), () => {
-      if (existsSync(path)) {
-        watcher.close();
-        resolve();
-      }
-    });
-    if (existsSync(path)) {
-      watcher.close();
-      resolve();
-    }
-  });
+  await waitFor(() => existsSync(path) || undefined);
 }
 
 function waitForRecord(read: () => Recorded[], count = 1): Promise<Recorded> {
-  return new Promise<Recorded>((resolve, reject) => {
-    const settle = () => {
-      try {
-        const entry = read()[count - 1];
-        if (entry === undefined) return;
-        watcher.close();
-        resolve(entry);
-      } catch (error) {
-        watcher.close();
-        reject(error);
-      }
-    };
-    const watcher = watch(dirname(record), settle);
-    settle();
-  });
+  return waitFor(() => read()[count - 1]);
 }
 
 function waitForPrompt(count = 1): Promise<Recorded> {
