@@ -5286,4 +5286,238 @@ mod tests {
             "{evicted_dup}"
         );
     }
+
+    #[tokio::test]
+    async fn gateway_sandbox_tools_exclude_token_from_env_files_and_output() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::routing::{get, post};
+        use daimyo_types::grants::{GrantsFile, SecretString};
+        use molecule_host::hooks::ToolProvider as _;
+
+        const GATEWAY_TOKEN: &str = "gw-secret-token-tool-check-9911";
+        const API_TOKEN: &str = "tok-sandbox-api-only";
+
+        #[derive(Clone)]
+        struct FakeApiState {
+            work_dir: PathBuf,
+            agent_env: Vec<(String, String)>,
+            auths: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        async fn record_auth(state: &FakeApiState, headers: &http::HeaderMap) {
+            state.auths.lock().await.push(
+                headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
+            );
+        }
+
+        async fn exec_command(
+            State(state): State<FakeApiState>,
+            headers: http::HeaderMap,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::response::Response {
+            record_auth(&state, &headers).await;
+            let argv: Vec<String> = body["command"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned())
+                .collect();
+            let path =
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+            let output = tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .current_dir(&state.work_dir)
+                .env_clear()
+                .envs(state.agent_env.iter().cloned())
+                .env("PATH", path)
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut sse = String::new();
+            sse.push_str("data: ");
+            sse.push_str(&json!({"type": "stdout", "data": stdout}).to_string());
+            sse.push_str("\n\n");
+            if !stderr.is_empty() {
+                sse.push_str("data: ");
+                sse.push_str(&json!({"type": "stderr", "data": stderr}).to_string());
+                sse.push_str("\n\n");
+            }
+            sse.push_str("data: ");
+            sse.push_str(
+                &json!({
+                    "type": "exit",
+                    "exitCode": output.status.code(),
+                    "timedOut": false,
+                })
+                .to_string(),
+            );
+            sse.push_str("\n\n");
+            axum::response::Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                .body(axum::body::Body::from(sse))
+                .unwrap()
+        }
+
+        async fn read_file(
+            State(state): State<FakeApiState>,
+            headers: http::HeaderMap,
+        ) -> axum::response::Response {
+            record_auth(&state, &headers).await;
+            let bytes = std::fs::read(state.work_dir.join("note.txt")).unwrap();
+            axum::response::Response::builder()
+                .status(http::StatusCode::OK)
+                .body(axum::body::Body::from(bytes))
+                .unwrap()
+        }
+
+        let assert_no_secret = |label: &str, value: &str| {
+            assert!(!value.contains(GATEWAY_TOKEN), "{label} leaked gateway token: {value}");
+            assert!(
+                !value.to_ascii_lowercase().contains("bearer "),
+                "{label} leaked bearer header: {value}"
+            );
+        };
+
+        let (base, run, task_id) = task_run();
+        std::fs::write(run.dirs.work.join("note.txt"), b"sandbox-file-sentinel\n").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let file = GrantsFile::new(
+            daimyo_types::workload::Workload::Task(task_id),
+            vec![
+                IssuedGrant::Model {
+                    name: "gw".to_owned(),
+                    upstream: "http://gateway.test/v1".parse().unwrap(),
+                    token: SecretString::new(GATEWAY_TOKEN),
+                    fallbacks: BTreeMap::new(),
+                    gateway: true,
+                    models: vec!["tier/strong".to_owned()],
+                },
+                IssuedGrant::DaimyoApi {
+                    name: "daimyo_api".to_owned(),
+                    upstream: format!("http://{addr}/").parse().unwrap(),
+                    token: SecretString::new(API_TOKEN),
+                },
+            ],
+        )
+        .with_sandboxes(vec!["default".to_owned()]);
+        run.grants.replace(file);
+
+        let current = run.grants.current();
+        let model_grant = current.model_grant_named(Some("gw")).unwrap();
+        assert!(model_grant.gateway);
+        assert_eq!(model_grant.token.expose(), GATEWAY_TOKEN);
+
+        let agent_env = run.agent_env(&[]);
+        assert!(
+            agent_env.iter().any(|(k, v)| k == "DAIMYO_WORKSPACE" && v == "/workspace"),
+            "agent_env must carry DAIMYO_WORKSPACE"
+        );
+        assert!(
+            agent_env.iter().any(|(k, v)| k == "HOME" && v == "/work"),
+            "agent_env must carry HOME"
+        );
+        for (k, v) in &agent_env {
+            assert_no_secret("agent_env key", k);
+            assert_no_secret("agent_env value", v);
+        }
+
+        let auths = Arc::new(Mutex::new(Vec::new()));
+        let state = FakeApiState {
+            work_dir: run.dirs.work.clone(),
+            agent_env,
+            auths: auths.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/v1/sandboxes/sbx-1/exec", post(exec_command))
+                .route("/v1/sandboxes/sbx-1/files/note.txt", get(read_file))
+                .with_state(state);
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tools = SharedMcpTools(run.mcp.clone());
+        let listed = tools.list().await.unwrap();
+        assert!(listed.iter().any(|t| t.name == crate::sandbox::MCP_SANDBOX_EXEC));
+        assert!(listed.iter().any(|t| t.name == crate::sandbox::MCP_SANDBOX_READ_FILE));
+
+        let script = concat!(
+            "env; echo '---FILES---'; ",
+            "walk() { ",
+            "for p in \"$1\"/* \"$1\"/.[!.]* \"$1\"/..?*; do ",
+            "[ -e \"$p\" ] || continue; ",
+            "[ -L \"$p\" ] && continue; ",
+            "if [ -d \"$p\" ]; then walk \"$p\"; ",
+            "elif [ -f \"$p\" ]; then ",
+            "echo \"FILE:$p\"; ",
+            "while IFS= read -r l || [ -n \"$l\" ]; do echo \"$l\"; done < \"$p\"; ",
+            "fi; ",
+            "done; ",
+            "}; walk .",
+        );
+        let exec_out = tools
+            .invoke_rich(
+                crate::sandbox::MCP_SANDBOX_EXEC.to_owned(),
+                json!({
+                    "sandboxId": "sbx-1",
+                    "command": ["/bin/sh", "-c", script],
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(!exec_out.is_error, "{}", exec_out.text);
+        assert!(exec_out.blocks.is_empty());
+        assert!(exec_out.text.contains("\"exitCode\": 0"), "{}", exec_out.text);
+        assert!(exec_out.text.contains("DAIMYO_WORKSPACE=/workspace"), "{}", exec_out.text);
+        assert!(exec_out.text.contains("sandbox-file-sentinel"), "{}", exec_out.text);
+        assert_no_secret("sandbox_exec text", &exec_out.text);
+        if let Some(structured) = &exec_out.structured_json {
+            assert_no_secret("sandbox_exec structured_json", structured);
+        }
+        if let Some(meta) = &exec_out.meta_json {
+            assert_no_secret("sandbox_exec meta_json", meta);
+        }
+
+        let read_out = tools
+            .invoke_rich(
+                crate::sandbox::MCP_SANDBOX_READ_FILE.to_owned(),
+                json!({
+                    "sandboxId": "sbx-1",
+                    "path": "note.txt",
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        assert!(!read_out.is_error, "{}", read_out.text);
+        assert!(read_out.blocks.is_empty());
+        assert!(read_out.text.contains("sandbox-file-sentinel"), "{}", read_out.text);
+        assert_no_secret("sandbox_read_file text", &read_out.text);
+        if let Some(structured) = &read_out.structured_json {
+            assert_no_secret("sandbox_read_file structured_json", structured);
+        }
+        if let Some(meta) = &read_out.meta_json {
+            assert_no_secret("sandbox_read_file meta_json", meta);
+        }
+
+        let seen_auths = auths.lock().await;
+        assert_eq!(seen_auths.len(), 2);
+        for auth in seen_auths.iter() {
+            assert_eq!(auth.as_deref(), Some("Bearer tok-sandbox-api-only"));
+        }
+        drop(seen_auths);
+
+        server.abort();
+        run.retire().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
