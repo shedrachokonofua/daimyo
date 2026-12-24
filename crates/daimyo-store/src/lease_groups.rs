@@ -132,6 +132,8 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
     }
 }
 
+/// Puts a turn in line. The lock on the task makes its end wait or be seen: a
+/// place added beside the end would outlive the turn, and nothing removes it.
 async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) -> Result<()> {
     let rank = ranks(conn, &[task.to_string()])
         .await?
@@ -140,8 +142,9 @@ async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) ->
     sqlx::query(
         "INSERT INTO leases (id, org_id, scope_kind, scope_id, resource, mode, holder_instance,
              holder_task_id, holder_name, release_on, status, priority, fairness_key, since)
-         VALUES ('turn:' || $1, $2, 'group', $3, $3, 'capacity', 'task:' || $1, $1, 'turn',
-             'turn', 'waiting', $4, $5, COALESCE($6, now()))
+         SELECT 'turn:' || t.id, $2, 'group', $3, $3, 'capacity', 'task:' || t.id, t.id, 'turn',
+             'turn', 'waiting', $4, $5, COALESCE($6, now())
+         FROM tasks t WHERE t.id = $1 AND t.ended_at IS NULL FOR UPDATE
          ON CONFLICT DO NOTHING",
     )
     .bind(task.as_str())

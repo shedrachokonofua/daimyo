@@ -10087,6 +10087,61 @@ async fn a_place_survives_a_restart_and_ends_with_its_turn() {
     }
 }
 
+/// A supervisor whose claim was taken over while it waited in line does not
+/// begin the turn, whose deadline the newer claim's supervisor has read.
+#[tokio::test]
+async fn a_lost_claim_does_not_begin_the_turn() {
+    let harness = Harness::new(None).await;
+    let _filler = limit_turns(&harness, json!([harness.project.as_str()]), 0).await;
+    let admission = harness.admission(LEASE_TTL);
+    let request = harness.request(AGENT, json!({}));
+    let task = admission
+        .create_task(&harness.principal(), &request)
+        .await
+        .expect("admitted")
+        .id;
+    let (engine, shutdown) = start_engine(harness.deps(Duration::from_secs(30)));
+    let mut claimed = false;
+    for _ in 0..100 {
+        claimed = harness.row(&task).await.lease_owner.is_some();
+        if claimed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(claimed);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The claim and the grant change in one step, so the old one sees both.
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    for sql in [
+        "UPDATE tasks SET lease_owner = 'other#1', lease_expires_at = now() + interval '1 hour'
+         WHERE id = $1",
+        "UPDATE leases SET status = 'held' WHERE holder_task_id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(task.as_str())
+            .execute(&mut *tx)
+            .await
+            .expect("takeover");
+    }
+    daimyo_store::log_wake::notify_task(&mut tx, task.as_str())
+        .await
+        .expect("wake");
+    tx.commit().await.expect("takeover");
+    let deadline = harness.row(&task).await.deadline;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(harness.row(&task).await.deadline, deadline);
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    assert!(
+        daimyo_store::lease_groups::waits(&mut tx, &task)
+            .await
+            .expect("place")
+    );
+    drop(tx);
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
 /// 200 requests at once, for an org that may run ten tasks: none is refused
 /// for waiting, no more than ten run, and all of them do.
 #[tokio::test]

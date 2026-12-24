@@ -284,14 +284,14 @@ impl WorkflowAdmission {
         // An agent's run has the rank of the turn that starts it.
         let turn = match principal.workload() {
             Some(Workload::Task(task)) => Some(task.to_string()),
-            Some(Workload::Session(session)) => sessions::running_turn(&mut tx, session)
+            Some(Workload::Session(session)) => sessions::running_turn(tx, session)
                 .await
                 .map_err(into_problem)?
                 .map(|turn| turn.id),
             None => None,
         };
         if let Some(turn) = turn {
-            lease_groups::inherit_run_rank(&mut tx, Ranked::Task(&turn), &id)
+            lease_groups::inherit_run_rank(tx, Ranked::Task(&turn), &id)
                 .await
                 .map_err(into_problem)?;
         }

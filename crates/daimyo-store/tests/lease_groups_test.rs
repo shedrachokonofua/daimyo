@@ -518,3 +518,54 @@ async fn a_group_of_size_zero_is_paused() {
     assert_eq!(db.state("urgent").await, "held", "in the extra place");
     assert_eq!(db.state("waits").await, "waiting");
 }
+
+/// A turn that ends while it asks for its place leaves none behind, whichever
+/// of the two comes first.
+#[tokio::test]
+async fn a_turn_that_ends_while_it_asks_leaves_no_place() {
+    const END: &str = "UPDATE tasks SET state = 'canceled', ended_at = now() WHERE id = $1";
+    let mut db = fresh().await;
+    for ends_first in [true, false] {
+        let task = daimyo_types::ids::TaskId::generate();
+        db.sql(
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+                 trigger, principal, deadline)
+             VALUES ($1, 'personal', 'cicada', 'builder', 'turn', 'r1', 'admitted', '{}', '{}',
+                 'owner', now() + interval '1 hour')",
+            task.as_str(),
+        )
+        .await;
+        let mut other = PgConnection::connect(&db.url).await.unwrap();
+        let mut first = db.conn.begin().await.unwrap();
+        let second = if ends_first {
+            sqlx::query(END)
+                .bind(task.as_str())
+                .execute(&mut *first)
+                .await
+                .unwrap();
+            let task = task.clone();
+            tokio::spawn(async move {
+                groups::stand(&mut other, &task).await.unwrap();
+            })
+        } else {
+            groups::stand(&mut first, &task).await.unwrap();
+            let task = task.clone();
+            tokio::spawn(async move {
+                sqlx::query(END)
+                    .bind(task.as_str())
+                    .execute(&mut other)
+                    .await
+                    .unwrap();
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "one waits for the other");
+        first.commit().await.unwrap();
+        second.await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM leases")
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "ends first: {ends_first}");
+    }
+}

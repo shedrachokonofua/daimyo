@@ -418,6 +418,16 @@ impl Supervisor {
             wake.drain();
             let mut tx = self.deps.store.engine_tx().await.map_err(failed)?;
             let standing = lease_groups::stand(&mut tx, &task).await.map_err(failed)?;
+            // Beginning moves the task's deadline, which only its claim may do.
+            // Checked last: `stand` locks runs and sessions before the task.
+            if standing != Standing::Go
+                && !tasks::hold_claim(&mut tx, &task, &self.owner)
+                    .await
+                    .map_err(failed)?
+            {
+                tx.rollback().await.ok();
+                return Err(StepError::LostClaim);
+            }
             tx.commit()
                 .await
                 .map_err(|err| StepError::Failed(err.to_string()))?;
