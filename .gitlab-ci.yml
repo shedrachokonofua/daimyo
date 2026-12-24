@@ -442,7 +442,8 @@ rust-test-engine:
   cache:
     policy: pull-push
   script:
-    - cargo test --locked -p daimyo-engine
+    # One failing test must not keep the later test files from running.
+    - cargo test --locked --no-fail-fast -p daimyo-engine
 
 # Conformance template (M5): agent repos include this job to check their image
 # against the agent contract and post the report as an attestation.

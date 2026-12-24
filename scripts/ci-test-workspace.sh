@@ -5,7 +5,7 @@
 set -euo pipefail
 
 if [[ ${CI_PIPELINE_SOURCE:-} != merge_request_event || ${DAIMYO_BIN_TESTS:-} != 1 ]]; then
-    exec cargo test --locked --workspace --exclude daimyo-engine
+    exec cargo test --locked --no-fail-fast --workspace --exclude daimyo-engine
 fi
 
 # A shallow checkout may not contain the MR base. Fall back to all binaries.
@@ -18,7 +18,7 @@ if [[ ! $base =~ ^[a-f0-9]{40}$ ]] ||
 fi
 args=()
 while IFS= read -r package; do
-    if [[ ! -f bins/$package/Cargo.toml ]]; then exec cargo test --locked --workspace; fi
+    if [[ ! -f bins/$package/Cargo.toml ]]; then exec cargo test --locked --no-fail-fast --workspace; fi
     args+=(-i "$package")
 done <<<"$changed"
 # CI runs on the same Linux target as the tests. Pick up dev dependencies
@@ -30,4 +30,4 @@ while IFS= read -r package; do
     args+=(-p "$package")
 done <<<"$packages"
 printf 'Testing affected packages: %s\n' "${args[*]}"
-exec cargo test --locked "${args[@]}"
+exec cargo test --locked --no-fail-fast "${args[@]}"
