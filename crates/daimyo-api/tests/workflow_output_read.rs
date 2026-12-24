@@ -596,8 +596,8 @@ async fn step_output_enforces_auth_scope_and_validation() {
             !String::from_utf8_lossy(&bytes).contains(INPUT_SENTINEL),
             "response leaked step input"
         );
-        assert_eq!(body["error"], Value::Null);
-        assert_eq!(body["output"]["complete"], true);
+        assert!(body["error"] == Value::Null, "error must be null");
+        assert!(body["output"]["complete"] == true, "output mismatch");
     }
 }
 
@@ -691,7 +691,7 @@ async fn step_output_returns_exact_attempt_including_null_and_large_values() {
             body["output"] == expected_output_1,
             "attempt 1 output mismatch"
         );
-        assert_eq!(body["error"], Value::Null);
+        assert!(body["error"] == Value::Null, "attempt 1 error mismatch");
     }
 
     // Attempt 2 returns full >1 MiB output and exact stored error.
@@ -717,7 +717,10 @@ async fn step_output_returns_exact_attempt_including_null_and_large_values() {
     let (status, _, bytes) = fx.call(get_request(&uri_for(3), Some(&reader_token))).await;
     assert_eq!(status, StatusCode::OK, "attempt 3 status");
     let body: Value = serde_json::from_slice(&bytes).expect("JSON parses");
-    assert_eq!(body, json!({ "output": null, "error": null }));
+    assert!(
+        body == json!({ "output": null, "error": null }),
+        "attempt 3 null response mismatch"
+    );
 
     // Absent attempt 4 never substitutes another attempt's data.
     let (status, ct, bytes) = fx.call(get_request(&uri_for(4), Some(&reader_token))).await;
