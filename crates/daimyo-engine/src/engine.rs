@@ -7,9 +7,10 @@
 //! replica was down. Both hand the task to a supervisor, which owns the
 //! deadline, the cancellation and the terminal transition.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -28,6 +29,66 @@ const CLAIM_BATCH: i64 = 8;
 
 pub(crate) type ReattachTimer =
     Arc<dyn Fn(Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// One claim of a task: the supervision it starts holds the lease under this
+/// name and no other.
+///
+/// The name is the replica's plus an id of the claim. A replica that claims a
+/// task again, after a pause that outlasted the lease, therefore looks to its
+/// own earlier supervisor like any other replica: its renewals, its release and
+/// its writes no longer match the row (§8.5).
+#[derive(Clone, Debug)]
+pub struct Claim {
+    /// The claimed task.
+    pub task: TaskId,
+    /// What `tasks.lease_owner` says while the claim holds.
+    pub owner: String,
+}
+
+/// A lease owner nobody has used before, starting with the replica's name.
+fn new_owner(replica: &str) -> String {
+    format!("{replica}#{}", ulid::Ulid::generate())
+}
+
+/// The tasks this process supervises. It never claims one of them again: their
+/// supervisor renews the lease itself once whatever held it up is over.
+#[derive(Clone, Default)]
+struct Running(Arc<Mutex<HashSet<TaskId>>>);
+
+impl Running {
+    /// Adds `task` until the guard is dropped; `None` when it is there already.
+    fn enter(&self, task: &TaskId) -> Option<RunningGuard> {
+        self.lock().insert(task.clone()).then(|| RunningGuard {
+            running: self.clone(),
+            task: task.clone(),
+        })
+    }
+
+    fn contains(&self, task: &TaskId) -> bool {
+        self.lock().contains(task)
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.lock().iter().map(ToString::to_string).collect()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashSet<TaskId>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct RunningGuard {
+    running: Running,
+    task: TaskId,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        self.running.lock().remove(&self.task);
+    }
+}
 
 /// One engine replica.
 pub struct Engine {
@@ -57,7 +118,8 @@ impl Engine {
 
     /// Runs the claim and adoption loops until `shutdown` is cancelled.
     pub async fn run(self, shutdown: CancellationToken) {
-        let (adopted, mut adopted_tasks) = mpsc::channel::<TaskId>(CLAIM_BATCH as usize);
+        let (adopted, mut adopted_tasks) = mpsc::channel::<Claim>(CLAIM_BATCH as usize);
+        let running = Running::default();
         // The adoption loop lives in a `JoinSet` so that dropping this future —
         // on shutdown, a hard kill of the replica, or a panic in the claim
         // loop — aborts it and releases the advisory lock with it, instead of
@@ -65,12 +127,14 @@ impl Engine {
         let mut loops = JoinSet::new();
         let adoption_deps = self.deps.clone();
         let adoption_shutdown = shutdown.clone();
+        let adoption_running = running.clone();
         loops.spawn(async move {
             daimyo_supervise::supervise("adoption loop", &adoption_shutdown, || {
                 adoption_loop(
                     adoption_deps.clone(),
                     adoption_shutdown.clone(),
                     adopted.clone(),
+                    adoption_running.clone(),
                 )
             })
             .await;
@@ -88,7 +152,7 @@ impl Engine {
                 wake.drain();
                 let claimed = tokio::select! {
                     _ = shutdown.cancelled() => break,
-                    claimed = self.claim_round() => claimed,
+                    claimed = self.claim_round(&running) => claimed,
                 };
                 scan = claimed.len() as i64 == CLAIM_BATCH;
                 spawn(
@@ -96,15 +160,17 @@ impl Engine {
                     self.deps.clone(),
                     shutdown.clone(),
                     self.reattach_timer.clone(),
+                    &running,
                     claimed,
                 );
-                while let Ok(task) = adopted_tasks.try_recv() {
+                while let Ok(claim) = adopted_tasks.try_recv() {
                     spawn(
                         &mut supervisors,
                         self.deps.clone(),
                         shutdown.clone(),
                         self.reattach_timer.clone(),
-                        vec![task],
+                        &running,
+                        vec![claim],
                     );
                 }
                 wait.as_mut().reset(tokio::time::Instant::now() + backstop);
@@ -112,13 +178,14 @@ impl Engine {
             }
             tokio::select! {
                 _ = shutdown.cancelled() => break,
-                Some(task) = adopted_tasks.recv() => {
+                Some(claim) = adopted_tasks.recv() => {
                     spawn(
                         &mut supervisors,
                         self.deps.clone(),
                         shutdown.clone(),
                         self.reattach_timer.clone(),
-                        vec![task],
+                        &running,
+                        vec![claim],
                     );
                 }
                 Some(_) = supervisors.join_next() => {}
@@ -135,16 +202,18 @@ impl Engine {
     }
 
     /// One round: claim admitted tasks without waiting between full batches.
-    async fn claim_round(&self) -> Vec<TaskId> {
+    async fn claim_round(&self, running: &Running) -> Vec<Claim> {
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return Vec::new();
         };
         let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
-        let Ok(rows) = daimyo_store::tasks::claim_admitted(
+        let owner = new_owner(&self.deps.cfg.replica_id);
+        let Ok(claimed) = daimyo_store::tasks::claim_admitted(
             &mut tx,
-            &self.deps.cfg.replica_id,
+            &owner,
             expires,
             CLAIM_BATCH,
+            &running.ids(),
         )
         .await
         else {
@@ -153,8 +222,15 @@ impl Engine {
         if tx.commit().await.is_err() {
             return Vec::new();
         }
-        rows.into_iter()
-            .filter_map(|row| row.task_id().ok())
+        claimed
+            .into_iter()
+            .map(|claimed| {
+                info!(task_id = %claimed.task, lease_owner = ?claimed.previous, new_owner = %owner, "claimed task");
+                Claim {
+                    task: claimed.task,
+                    owner: owner.clone(),
+                }
+            })
             .collect()
     }
 }
@@ -168,7 +244,8 @@ impl Engine {
 async fn adoption_loop(
     deps: Arc<EngineDeps>,
     shutdown: CancellationToken,
-    adopted: mpsc::Sender<TaskId>,
+    adopted: mpsc::Sender<Claim>,
+    running: Running,
 ) {
     loop {
         let guard = loop {
@@ -186,7 +263,7 @@ async fn adoption_loop(
             }
         };
         info!(replica = %deps.cfg.replica_id, "holding the adoption lock");
-        if !adopt_while_held(&deps, &shutdown, &adopted, &guard).await {
+        if !adopt_while_held(&deps, &shutdown, &adopted, &running, &guard).await {
             let _ = guard.release().await;
             return;
         }
@@ -202,7 +279,8 @@ async fn adoption_loop(
 async fn adopt_while_held(
     deps: &Arc<EngineDeps>,
     shutdown: &CancellationToken,
-    adopted: &mpsc::Sender<TaskId>,
+    adopted: &mpsc::Sender<Claim>,
+    running: &Running,
     guard: &AdvisoryLockGuard,
 ) -> bool {
     // Run grant-revocation reconciliation in its own background loop while this
@@ -261,9 +339,11 @@ async fn adopt_while_held(
             }
         };
         let replica = deps.cfg.replica_id.clone();
+        let owner = new_owner(&replica);
         let ttl = deps.cfg.lease_ttl;
         match daimyo_store::tasks::expired_unleased(&mut tx).await {
-            Ok(candidates) => {
+            Ok(mut candidates) => {
+                candidates.retain(|row| !row.task_id().is_ok_and(|task| running.contains(&task)));
                 // An empty scan runs every interval on the lock holder: only
                 // a scan that found something is worth INFO.
                 if candidates.is_empty() {
@@ -280,12 +360,14 @@ async fn adopt_while_held(
                 let mut claimed = Vec::new();
                 for row in &candidates {
                     let Ok(task) = row.task_id() else { continue };
-                    match daimyo_store::tasks::claim_expired(&mut tx, &task, &replica, expires)
-                        .await
+                    match daimyo_store::tasks::claim_expired(&mut tx, &task, &owner, expires).await
                     {
                         Ok(true) => {
-                            info!(task_id = %task, state = ?row.state, lease_owner = ?row.lease_owner, "adopted task");
-                            claimed.push(task);
+                            info!(task_id = %task, state = ?row.state, lease_owner = ?row.lease_owner, new_owner = %owner, "adopted task");
+                            claimed.push(Claim {
+                                task,
+                                owner: owner.clone(),
+                            });
                         }
                         Ok(false) => {
                             warn!(task_id = %task, "adoption claim did not apply");
@@ -301,8 +383,8 @@ async fn adopt_while_held(
                 for _ in &claimed {
                     deps.metrics.observe_adoption("adopted");
                 }
-                for task in claimed {
-                    if adopted.send(task).await.is_err() {
+                for claim in claimed {
+                    if adopted.send(claim).await.is_err() {
                         break;
                     }
                 }
@@ -524,14 +606,24 @@ fn spawn(
     deps: Arc<EngineDeps>,
     shutdown: CancellationToken,
     reattach_timer: Option<ReattachTimer>,
-    tasks: Vec<TaskId>,
+    running: &Running,
+    claims: Vec<Claim>,
 ) {
-    for task in tasks {
+    for claim in claims {
+        let task = claim.task.clone();
+        let guard = running.enter(&task);
         let deps = deps.clone();
         let token = shutdown.clone();
         let reattach_timer = reattach_timer.clone();
         supervisors.spawn(async move {
-            let outcome = supervisor::supervise(deps, task.clone(), token, reattach_timer).await;
+            let Some(_running) = guard else {
+                // Its supervisor finds the claim gone and stops; without this
+                // one the task is free for the next scan.
+                warn!(task_id = %task, "claimed a task that is still supervised here; giving it back");
+                supervisor::release_claim(&deps, &task, &claim.owner).await;
+                return;
+            };
+            let outcome = supervisor::supervise(deps, claim, token, reattach_timer).await;
             info!(task_id = %task, terminal = ?outcome.terminal_state(), "supervision ended");
         });
     }

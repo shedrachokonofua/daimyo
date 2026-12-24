@@ -18,6 +18,11 @@ pub struct TaskEvents {
 }
 
 impl TaskEvents {
+    /// The task these events belong to.
+    pub(crate) fn task(&self) -> &TaskId {
+        &self.task
+    }
+
     /// Events for the task at these coordinates.
     pub fn new(org: &OrgName, project: &ProjectName, agent: &AgentName, task: &TaskId) -> Self {
         Self {

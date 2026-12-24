@@ -78,7 +78,7 @@ pub(crate) enum Heart {
     Task {
         /// The task whose lease is held.
         task: TaskId,
-        /// The replica the lease belongs to.
+        /// The claim the lease belongs to.
         owner: String,
     },
     /// The session row's lease (a session turn's wait).
@@ -91,20 +91,38 @@ pub(crate) enum Heart {
 }
 
 impl Heart {
-    /// Extends the guarded lease one `lease_ttl`; best-effort, like the
-    /// supervising loop's heartbeat.
-    pub(crate) async fn beat(&self, deps: &EngineDeps) {
+    /// Who holds the guarded lease.
+    pub(crate) fn owner(&self) -> &str {
+        match self {
+            Heart::Task { owner, .. } | Heart::Session { owner, .. } => owner,
+        }
+    }
+
+    /// Renews the lease and says whether the store confirmed it: the check
+    /// before anything the store cannot fence, such as a pod.
+    pub(crate) async fn confirmed(&self, deps: &EngineDeps) -> bool {
+        matches!(self.renew(deps).await, Ok(true))
+    }
+
+    /// Extends the guarded lease one `lease_ttl`. `false` means the lease is
+    /// no longer the owner's; a store that cannot answer counts as held, like
+    /// in the supervising loop's heartbeat.
+    pub(crate) async fn beat(&self, deps: &EngineDeps) -> bool {
+        self.renew(deps).await.unwrap_or(true)
+    }
+
+    /// [`Self::beat`] that also reports a store that did not answer.
+    pub(crate) async fn renew(&self, deps: &EngineDeps) -> daimyo_store::Result<bool> {
         let expires = Utc::now() + chrono_duration(deps.cfg.lease_ttl);
-        let Ok(mut tx) = deps.store.engine_tx().await else {
-            return;
-        };
-        let _ = match self {
+        let mut tx = deps.store.engine_tx().await?;
+        let held = match self {
             Heart::Task { task, owner } => tasks::renew_lease(&mut tx, task, owner, expires).await,
             Heart::Session { session, owner } => {
                 daimyo_store::sessions::renew_lease(&mut tx, session, owner, expires).await
             }
-        };
-        let _ = tx.commit().await;
+        }?;
+        tx.commit().await?;
+        Ok(held)
     }
 }
 
@@ -377,7 +395,9 @@ pub(crate) async fn wait_for_terminal(
     let mut ended: Option<(TaskRow, tokio::time::Instant)> = None;
     loop {
         tokio::select! {
-            _ = heartbeat.tick() => heart.beat(deps).await,
+            _ = heartbeat.tick() => {
+                heart.beat(deps).await;
+            }
             _ = poll.tick() => {
                 if caller_canceled(deps, caller).await {
                     return Ok(None);
@@ -570,7 +590,9 @@ async fn pause(deps: &EngineDeps, heart: &Heart, wait: Duration) {
     loop {
         tokio::select! {
             () = &mut until => return,
-            _ = heartbeat.tick() => heart.beat(deps).await,
+            _ = heartbeat.tick() => {
+                heart.beat(deps).await;
+            }
         }
     }
 }
@@ -626,7 +648,17 @@ pub(crate) async fn store_feedback(
         .engine_tx()
         .await
         .map_err(|err| err.to_string())?;
-    let row = tasks::get(&mut tx, task)
+    store_feedback_in(&mut tx, task, feedback).await?;
+    tx.commit().await.map_err(|err| err.to_string())
+}
+
+/// [`store_feedback`] in the caller's transaction.
+pub(crate) async fn store_feedback_in(
+    tx: &mut sqlx::PgConnection,
+    task: &TaskId,
+    feedback: &Value,
+) -> Result<(), String> {
+    let row = tasks::get(&mut *tx, task)
         .await
         .map_err(|err| err.to_string())?
         .ok_or_else(|| format!("task {task} disappeared"))?;
@@ -639,7 +671,7 @@ pub(crate) async fn store_feedback(
     // agent task is over, so its id is cleared: a turn lost before the next
     // acknowledgement is sent again, not resubscribed to the finished task.
     let stored = daimyo_store::task_events::count_of_type(
-        &mut tx,
+        &mut *tx,
         task,
         daimyo_types::events::TASK_EVENT_V1,
     )
@@ -654,10 +686,9 @@ pub(crate) async fn store_feedback(
     .bind(task.as_str())
     .bind(input)
     .bind(serde_json::to_value(&resolved).expect("outcome serializes"))
-    .execute(&mut *tx)
+    .execute(tx)
     .await
     .map_err(|err| err.to_string())?;
-    tx.commit().await.map_err(|err| err.to_string())?;
     Ok(())
 }
 

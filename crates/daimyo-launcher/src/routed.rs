@@ -17,7 +17,7 @@ use daimyo_types::workload::Workload;
 use serde_json::Value;
 use url::Url;
 
-use crate::backend::{Backend, Handle, TaskObject};
+use crate::backend::{Backend, FoundObject, Handle, TaskObject};
 use crate::error::LaunchError;
 use crate::molecule::{MOLECULE_RUNTIME, MoleculeBackend};
 use crate::spec::{LaunchSpec, LaunchTarget, Runtime};
@@ -130,6 +130,38 @@ impl Backend for RoutedBackend {
                 Some(molecule) => molecule.discard_unrecorded(namespace, workload).await,
                 None => Ok(()),
             },
+        }
+    }
+
+    async fn find_unrecorded(
+        &self,
+        runtime: Runtime,
+        namespace: &str,
+        workload: &Workload,
+    ) -> Result<Vec<FoundObject>, LaunchError> {
+        match runtime {
+            Runtime::Pod => self.pod.find_unrecorded(runtime, namespace, workload).await,
+            Runtime::Molecule => Ok(Vec::new()),
+        }
+    }
+
+    async fn discard_found(
+        &self,
+        runtime: Runtime,
+        namespace: &str,
+        workload: &Workload,
+        found: &[FoundObject],
+    ) -> Result<(), LaunchError> {
+        match runtime {
+            Runtime::Pod => {
+                self.pod
+                    .discard_found(runtime, namespace, workload, found)
+                    .await
+            }
+            Runtime::Molecule => {
+                self.discard_unrecorded_for(runtime, namespace, workload)
+                    .await
+            }
         }
     }
 

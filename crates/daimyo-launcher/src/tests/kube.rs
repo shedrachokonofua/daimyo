@@ -29,6 +29,9 @@ enum Step {
     WriteReservedGrants,
     /// Assert a pod is force-deleted before a capacity retry or re-mint.
     DeletePodImmediately,
+    /// Check that a delete names this uid, and answer that the name has passed
+    /// to another object.
+    DeleteReplaced(&'static str),
     /// Respond with these bytes.
     Body(StatusCode, String),
     /// Answer every GET with this object, however often the code under test
@@ -115,6 +118,13 @@ fn recording(steps: Vec<Step>) -> (Client, mpsc::UnboundedReceiver<String>) {
                     let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
                     assert_eq!(params["gracePeriodSeconds"], 0);
                     (StatusCode::OK, status_body("Success", 200))
+                }
+                Some(Step::DeleteReplaced(uid)) => {
+                    assert_eq!(request.method(), http::Method::DELETE);
+                    let body = request.into_body().collect_bytes().await.unwrap();
+                    let params: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(params["preconditions"]["uid"], uid);
+                    (StatusCode::CONFLICT, status_body("Conflict", 409))
                 }
                 Some(Step::Body(status, body)) => (status, body.into_bytes()),
                 Some(Step::WhileGetting(_)) => panic!("two WhileGetting steps in a row"),
@@ -616,6 +626,43 @@ async fn an_unrecorded_launch_discards_deterministic_objects_before_re_mint() {
             "{seen:?}"
         );
     }
+}
+
+/// A claim held up between its check and the delete: the names belong to a
+/// newer claim's objects by then, and the apiserver refuses the old uids.
+#[tokio::test]
+async fn an_unrecorded_launch_is_discarded_by_uid() {
+    let objects = manifest::task_objects(&spec(), &config());
+    let (mut pod, mut secret, mut config_map) = (pending_pod(), objects.secret, objects.config_map);
+    pod.metadata.uid = Some("old-pod".to_owned());
+    secret.metadata.uid = Some("old-secret".to_owned());
+    config_map.metadata.uid = Some("old-config".to_owned());
+    let (client, mut seen) = recording(vec![
+        Step::Body(StatusCode::OK, serde_json::to_string(&pod).unwrap()),
+        Step::Body(StatusCode::OK, serde_json::to_string(&secret).unwrap()),
+        Step::Body(StatusCode::OK, serde_json::to_string(&config_map).unwrap()),
+        Step::DeleteReplaced("old-pod"),
+        Step::DeleteReplaced("old-secret"),
+        Step::DeleteReplaced("old-config"),
+    ]);
+    let backend = KataPodBackend::new(client, config());
+    let (spec, runtime) = (spec(), crate::Runtime::Pod);
+    let (namespace, workload) = (&spec.namespace, &spec.target.workload);
+    let found = backend
+        .find_unrecorded(runtime, namespace, workload)
+        .await
+        .unwrap();
+    backend
+        .discard_found(runtime, namespace, workload, &found)
+        .await
+        .expect("another object under the name is left alone");
+    let seen = paths(&mut seen, 6).await;
+    assert!(
+        seen[3..]
+            .iter()
+            .all(|request| request.starts_with("DELETE")),
+        "{seen:?}"
+    );
 }
 
 #[tokio::test]

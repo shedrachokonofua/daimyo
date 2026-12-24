@@ -1131,10 +1131,19 @@ pub async fn count_active_by_agent(
     Ok(count)
 }
 
+/// A task [`claim_admitted`] took.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claimed {
+    /// The task.
+    pub task: TaskId,
+    /// Who held its lease before, if anyone did.
+    pub previous: Option<String>,
+}
+
 /// Claims up to `limit` admitted tasks whose deadline is still ahead and that
 /// nobody holds a live lease on, taking the lease for `owner` until
 /// `expires_at` (`FOR UPDATE SKIP LOCKED`, so two replicas never claim the
-/// same task).
+/// same task). Tasks in `running` are left alone even when their lease expired.
 ///
 /// The claim is a lease, not a state change, so it writes no task event. Tasks
 /// whose deadline already passed are left to the adoption loop, which ends
@@ -1145,33 +1154,48 @@ pub async fn claim_admitted(
     owner: &str,
     expires_at: DateTime<Utc>,
     limit: i64,
-) -> Result<Vec<TaskRow>> {
-    let rows = sqlx::query!(
-        r#"
-        UPDATE tasks
-        SET lease_owner = $1, lease_expires_at = $2, updated_at = now()
-        WHERE id IN (
-            SELECT id
-            FROM tasks
-            WHERE state = $3 AND deadline > now() AND session_id IS NULL
-              AND (lease_expires_at IS NULL OR lease_expires_at < now())
-            ORDER BY id
-            FOR UPDATE SKIP LOCKED
-            LIMIT $4
-        )
-        RETURNING id, org_id, project, agent, operation, revision, state, failure_reason,
-                  input, result, blocked, trigger, principal, act, deadline, lease_owner,
-                  lease_expires_at, backend_handle, session_id, created_at, updated_at,
-                  ended_at, next_sequence, a2a_task_id, failure_message, files, resumes_used, outcome, endpoint, config_version, fingerprint, turn, parent_turn, superseded_at, superseded_by, background_call, model, reasoning_effort
-        "#,
-        owner,
-        expires_at,
-        TaskState::Admitted.to_string(),
-        limit
+    running: &[String],
+) -> Result<Vec<Claimed>> {
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "WITH due AS ( \
+             SELECT id, lease_owner FROM tasks \
+             WHERE state = $3 AND deadline > now() AND session_id IS NULL \
+               AND (lease_expires_at IS NULL OR lease_expires_at < now()) \
+               AND NOT (id = ANY($5)) \
+             ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $4 \
+         ) \
+         UPDATE tasks SET lease_owner = $1, lease_expires_at = $2, updated_at = now() \
+         FROM due WHERE tasks.id = due.id \
+         RETURNING tasks.id, due.lease_owner",
     )
+    .bind(owner)
+    .bind(expires_at)
+    .bind(TaskState::Admitted.to_string())
+    .bind(limit)
+    .bind(running)
     .fetch_all(conn)
     .await?;
-    rows.into_iter().map(|row| task_row!(row)).collect()
+    rows.into_iter()
+        .map(|(id, previous)| {
+            Ok(Claimed {
+                task: parse_id("task", id)?,
+                previous,
+            })
+        })
+        .collect()
+}
+
+/// Whether `owner` still holds the task's lease, locking the row until the
+/// transaction ends: what the caller writes in it is written under that claim,
+/// or not at all.
+pub async fn hold_claim(conn: &mut PgConnection, task: &TaskId, owner: &str) -> Result<bool> {
+    let held: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM tasks WHERE id = $1 AND lease_owner = $2 FOR UPDATE")
+            .bind(task.as_str())
+            .bind(owner)
+            .fetch_optional(conn)
+            .await?;
+    Ok(held.is_some())
 }
 
 /// Takes the lease of an unleased or expired task for `owner`.

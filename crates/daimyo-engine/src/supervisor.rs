@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, warn};
 
 use crate::deps::EngineDeps;
+use crate::engine::Claim;
 use crate::engine::ReattachTimer;
 use crate::events::TaskEvents;
 use crate::machine::{TaskInput, next_state};
@@ -169,10 +170,11 @@ enum Awaited {
 /// Supervises `task` until it terminates, the lease is lost, or shutdown is asked.
 pub async fn supervise(
     deps: Arc<EngineDeps>,
-    task: TaskId,
+    claim: Claim,
     shutdown: CancellationToken,
     reattach_timer: Option<ReattachTimer>,
 ) -> SuperviseOutcome {
+    let Claim { task, owner } = claim;
     // Model-free command tasks (`task_mode = 'command'`, §8.6) run directly
     // through the batch launcher without loading an agent revision or A2A.
     if let Ok(mut conn) = deps.store.engine_conn().await
@@ -181,13 +183,14 @@ pub async fn supervise(
         && mode == "command"
     {
         drop(conn);
-        return crate::command_task::supervise_command_task(deps, task, spec, shutdown).await;
+        return crate::command_task::supervise_command_task(deps, task, owner, spec, shutdown)
+            .await;
     }
-    let mut supervisor = match Supervisor::load(&deps, &task, reattach_timer).await {
+    let mut supervisor = match Supervisor::load(&deps, &task, &owner, reattach_timer).await {
         Ok(supervisor) => supervisor,
         Err(err) => {
             warn!(task_id = %task, error = %err, "supervision could not load the task");
-            release_claim(&deps, &task, &deps.cfg.replica_id).await;
+            release_claim(&deps, &task, &owner).await;
             return SuperviseOutcome::LostLease;
         }
     };
@@ -208,7 +211,7 @@ pub async fn supervise(
 
 /// Drops `owner`'s claim on `task`, so the adoption scan takes the task at
 /// once (§8.5). A failed supervision must not leave a lease that looks live.
-async fn release_claim(deps: &EngineDeps, task: &TaskId, owner: &str) {
+pub(crate) async fn release_claim(deps: &EngineDeps, task: &TaskId, owner: &str) {
     let Ok(mut tx) = deps.store.engine_tx().await else {
         return;
     };
@@ -219,6 +222,9 @@ async fn release_claim(deps: &EngineDeps, task: &TaskId, owner: &str) {
 /// One task's supervision state.
 struct Supervisor {
     deps: Arc<EngineDeps>,
+    /// The lease owner this supervision runs under. `row.lease_owner` is what
+    /// the row said when it was last read, which may be a newer claim.
+    owner: String,
     reattach_timer: Option<ReattachTimer>,
     events: TaskEvents,
     row: tasks::TaskRow,
@@ -259,6 +265,7 @@ impl Supervisor {
     async fn load(
         deps: &Arc<EngineDeps>,
         task: &TaskId,
+        owner: &str,
         reattach_timer: Option<ReattachTimer>,
     ) -> Result<Self, String> {
         let mut tx = deps
@@ -273,9 +280,9 @@ impl Supervisor {
         if row.session_id.is_some() {
             return Err(format!("task {task} is owned by its session supervisor"));
         }
-        if row.lease_owner.as_deref() != Some(deps.cfg.replica_id.as_str()) {
+        if row.lease_owner.as_deref() != Some(owner) {
             return Err(format!(
-                "task {task} is leased to {:?}, not this replica",
+                "task {task} is leased to {:?}, not to this claim",
                 row.lease_owner
             ));
         }
@@ -285,6 +292,7 @@ impl Supervisor {
         let events = TaskEvents::new(&org, &context.project, &context.agent, task);
         Ok(Self {
             deps: deps.clone(),
+            owner: owner.to_owned(),
             reattach_timer,
             events,
             row,
@@ -335,12 +343,32 @@ impl Supervisor {
         match outcome {
             Ok(outcome) => outcome,
             Err(StepError::Superseded(state)) => SuperviseOutcome::Terminal(state),
+            Err(StepError::LostClaim) => Box::pin(self.give_up()).await,
             Err(StepError::Failed(detail)) => {
                 warn!(error = %detail, "supervision failed");
                 self.release_lease().await;
                 SuperviseOutcome::LostLease
             }
         }
+    }
+
+    /// Ends a supervision whose claim is gone.
+    ///
+    /// Either the task ended, and what this supervisor created since is
+    /// released; or another claim holds it. That claim's pod has the same name
+    /// as this one's, so nothing outside is touched any more.
+    async fn give_up(&mut self) -> SuperviseOutcome {
+        let row = match self.task_id() {
+            Ok(task) => crate::completion::load_row(&self.deps, &task).await,
+            Err(_) => None,
+        };
+        let Some(row) = row.filter(|row| row.state.is_terminal()) else {
+            warn!(task_id = %self.row.id, lease_owner = %self.owner, "the lease is another claim's; supervision stops");
+            return SuperviseOutcome::LostLease;
+        };
+        self.row = row;
+        crate::completion::release_superseded(&self.deps, &self.row).await;
+        SuperviseOutcome::Terminal(self.row.state)
     }
 
     /// Starts a task that holds no instance yet, unless it must never launch.
@@ -403,14 +431,30 @@ impl Supervisor {
             // A crash during readiness can leave deterministic objects even
             // though no handle was recorded. Remove them before replacing
             // credentials, or AlreadyExists would reuse the revoked Secret.
+            //
+            // Only what is there before the claim is confirmed goes: what
+            // comes after that may be a newer claim's.
             let namespace = daimyo_types::crd::tasks_namespace(&self.context.org);
             let workload = Workload::Task(self.context.id.clone());
-            let discard = self
-                .deps
-                .backend
-                .discard_unrecorded_for(runtime, &namespace, &workload)
-                .instrument(tracing::info_span!("prepare.discard", ?runtime));
-            if let Err(err) = self.holding_lease(discard).await {
+            let backend = self.deps.backend.clone();
+            let found = backend
+                .find_unrecorded(runtime, &namespace, &workload)
+                .await;
+            // An instance is recorded before its agent gets the message, so
+            // one that works is found here and kept.
+            if self.recorded_meanwhile().await? {
+                return Box::pin(self.reattach(shutdown)).await;
+            }
+            let discarded = match found {
+                Ok(found) => {
+                    let discard = backend
+                        .discard_found(runtime, &namespace, &workload, &found)
+                        .instrument(tracing::info_span!("prepare.discard", ?runtime));
+                    self.while_claimed(discard).await?
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = discarded {
                 return self
                     .fail_start(format!("cleaning the unrecorded launch failed: {err}"))
                     .await;
@@ -488,6 +532,10 @@ impl Supervisor {
                     .await;
             }
         };
+        if let Err(err) = self.confirm_claim().await {
+            self.revoke_minted_set(&minted.id).await;
+            return Err(err);
+        }
         // A durable task journals from its first launch: the journal is the
         // recovery point a later resume restores (§8.7).
         let grants = self.with_journal_sink(minted.file, 1, None).await;
@@ -550,6 +598,11 @@ impl Supervisor {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
+        // The instance is reachable by name, and a newer claim's has the same
+        // one: what follows writes to it or removes it.
+        if let Err(err) = self.confirm_claim().await {
+            return Err(self.finish_if_ended(&handle, err).await);
+        }
         // Fail closed on DB errors when re-checking revocation after `start` (R2 §2.3, R3 G2).
         // Zero DB locks or connections are held across backend I/O.
         let workload = Workload::Task(self.context.id.clone());
@@ -573,6 +626,11 @@ impl Supervisor {
             return self
                 .abort_revoked_launch(&handle, &minted.id, workload)
                 .await;
+        }
+        // The instance is reachable by name, and a newer claim's has the same
+        // one: what follows writes to it or removes it.
+        if let Err(err) = self.confirm_claim().await {
+            return Err(self.finish_if_ended(&handle, err).await);
         }
         if let Some(full_grants) = full_grants_if_scoped {
             let supported = self
@@ -617,7 +675,11 @@ impl Supervisor {
         // Persist `backend_handle` ONLY inside a `FOR UPDATE` transaction that
         // confirms `grant_revoked_epoch IS NULL`. If `:revoke-grants` landed
         // concurrently during `replace_grants`, fence & tear down immediately (R3 G2).
-        if !self.persist_handle_if_not_revoked(&handle).await? {
+        let persisted = match self.persist_handle_if_not_revoked(&handle).await {
+            Ok(persisted) => persisted,
+            Err(err) => return Err(self.finish_if_ended(&handle, err).await),
+        };
+        if !persisted {
             return self
                 .abort_revoked_launch(&handle, &minted.id, workload)
                 .await;
@@ -649,6 +711,9 @@ impl Supervisor {
         // An outcome retry (§6.4) sends the next message on the same pod, so
         // the attempt repeats until the verdict ends the task.
         loop {
+            // The agent's name is the same for every claim, so a message sent
+            // without one would reach the agent of whoever holds the task.
+            self.confirm_claim().await?;
             match client.message_stream(&self.message()).await {
                 Ok(stream) => {
                     let outcome = self
@@ -712,21 +777,20 @@ impl Supervisor {
         loop {
             // Readiness may outlast the lease; keep this claim alive while
             // the backend is starting, not just during retry backoff.
+            let backend = self.deps.backend.clone();
             let started = {
-                let backend = self.deps.backend.clone();
                 let start = backend.start(&spec);
                 tokio::pin!(start);
-                let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
-                heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    tokio::select! {
-                        started = &mut start => break started,
-                        _ = heartbeat.tick() => {
-                            if !self.touch_lease().await {
-                                return Ok(Launch::Ended(SuperviseOutcome::LostLease));
-                            }
-                        },
+                match self.claimed_until(start.as_mut()).await {
+                    // The task ended meanwhile, so nobody launches it again: a
+                    // start dropped halfway would leave its instance behind.
+                    Err(StepError::LostClaim) if self.ended().await => {
+                        if let Ok((handle, _)) = start.await {
+                            self.finish_ended(&handle).await;
+                        }
+                        return Err(StepError::LostClaim);
                     }
+                    started => started?,
                 }
             };
             let err = match started {
@@ -814,7 +878,7 @@ impl Supervisor {
                 _ = &mut wake => return Ok(None),
                 _ = heartbeat.tick() => {
                     if !self.touch_lease().await {
-                        return Ok(Some(SuperviseOutcome::LostLease));
+                        return Err(StepError::LostClaim);
                     }
                 },
                 _ = cancel_poll.tick() => {
@@ -850,7 +914,7 @@ impl Supervisor {
                 _ = &mut wake => return Ok(None),
                 _ = heartbeat.tick() => {
                     if !self.touch_lease().await {
-                        return Ok(Some(SuperviseOutcome::LostLease));
+                        return Err(StepError::LostClaim);
                     }
                 },
                 _ = cancel_poll.tick() => {
@@ -917,6 +981,9 @@ impl Supervisor {
         // The adopter verifies the resubscribe names the recorded A2A task before
         // the tail is consumed: a stream whose opening names a different A2A task
         // belongs to a replaced backend instance, never to this Daimyo task (§8.5).
+        if recorded.is_none() {
+            self.confirm_claim().await?;
+        }
         let opened = match recorded.clone() {
             Some(a2a_task_id) => client.resubscribe(&a2a_task_id).await,
             None => client.message_stream(&self.message()).await,
@@ -1000,7 +1067,7 @@ impl Supervisor {
                 }
                 _ = heartbeat.tick() => {
                     if !self.touch_lease().await {
-                        return Ok(SuperviseOutcome::LostLease);
+                        return Err(StepError::LostClaim);
                     }
                 },
                 _ = &mut deadline_sleep, if matches!(self.row.state, TaskState::Starting | TaskState::Running) => {
@@ -1195,12 +1262,7 @@ impl Supervisor {
         let cloud = self.events.progress(&data);
         let subject = self.events.event_subject();
         let task = self.task_id()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let mut tx = self.claimed_tx().await?;
         task_events::append_progress(&mut tx, &task, cloud, &subject)
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
@@ -1316,9 +1378,13 @@ impl Supervisor {
     ) -> Result<Graded, StepError> {
         let heart = crate::outcome::Heart::Task {
             task: self.task_id()?,
-            owner: self.row.lease_owner.clone().unwrap_or_default(),
+            owner: self.owner.clone(),
         };
-        let verdict = crate::outcome::judge(&self.deps, &self.row, &result, &heart).await;
+        let verdict = self
+            .beside_claim(crate::outcome::judge(
+                &self.deps, &self.row, &result, &heart,
+            ))
+            .await?;
         match &verdict {
             crate::outcome::Verdict::Canceled => {
                 // The caller's cancel landed while the result was graded (§6.4):
@@ -1335,9 +1401,13 @@ impl Supervisor {
             }
             crate::outcome::Verdict::RetrySamePod { feedback } => {
                 let task = self.task_id()?;
-                crate::outcome::store_feedback(&self.deps, &task, feedback)
+                let mut tx = self.claimed_tx().await?;
+                crate::outcome::store_feedback_in(&mut tx, &task, feedback)
                     .await
                     .map_err(StepError::Failed)?;
+                tx.commit()
+                    .await
+                    .map_err(|err| StepError::Failed(err.to_string()))?;
                 self.row = crate::completion::load_row(&self.deps, &task)
                     .await
                     .ok_or_else(|| StepError::Failed(format!("task {task} disappeared")))?;
@@ -1384,7 +1454,7 @@ impl Supervisor {
                 }
                 _ = heartbeat.tick() => {
                     if !self.touch_lease().await {
-                        return Ok(Awaited::Left(SuperviseOutcome::LostLease));
+                        return Err(StepError::LostClaim);
                     }
                 },
                 _ = cancel_poll.tick() => {
@@ -1556,7 +1626,7 @@ impl Supervisor {
                 _ = &mut expired => break,
                 _ = heartbeat.tick() => {
                     if !self.touch_lease().await {
-                        return Ok(SuperviseOutcome::LostLease);
+                        return Err(StepError::LostClaim);
                     }
                 },
                 sent = &mut cancel, if !cancel_sent => {
@@ -1676,12 +1746,7 @@ impl Supervisor {
         self.unresponsive = false;
         let task = self.task_id()?;
         let used = {
-            let mut tx = self
-                .deps
-                .store
-                .engine_tx()
-                .await
-                .map_err(|err| StepError::Failed(err.to_string()))?;
+            let mut tx = self.claimed_tx().await?;
             let used = tasks::bump_resumes(&mut tx, &task)
                 .await
                 .map_err(|err| StepError::Failed(err.to_string()))?;
@@ -1781,6 +1846,7 @@ impl Supervisor {
         {
             grants = None;
         }
+        self.confirm_claim().await?;
         if let Some(handle) = old_handle
             && let Err(err) = self.deps.backend.finish(&handle).await
         {
@@ -1835,7 +1901,15 @@ impl Supervisor {
             Launch::Started(started) => started,
             Launch::Ended(outcome) => return Ok(outcome),
         };
-        self.persist_handle(&handle).await?;
+        // The lost instance's handle may name another host, or be cleared by
+        // now: an instance that came up after the end is removed by its own.
+        let recorded = match self.persist_handle(&handle).await {
+            Ok(()) => self.confirm_claim().await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = recorded {
+            return Err(self.finish_if_ended(&handle, err).await);
+        }
         self.resume = resume_ctx;
         let client = A2aClient::new(self.deps.a2a_http.clone(), url)
             .with_traceparent(self.trace.traceparent());
@@ -2022,7 +2096,9 @@ impl Supervisor {
         // The lease is refreshed on every transition this supervisor owns, so
         // a slow agent stream can never let the task look adoptable mid-turn:
         // adoption only sees tasks whose owner stopped writing.
-        self.touch_lease().await;
+        if !self.touch_lease().await {
+            return Err(StepError::LostClaim);
+        }
         let from = self.row.state;
         let message = match (message, input) {
             (
@@ -2088,6 +2164,11 @@ impl Supervisor {
             }
             Err(err) => return Err(StepError::Failed(err.to_string())),
         };
+        // The update locked the row, so this is the claim it was written under.
+        if transitioned.task.lease_owner.as_deref() != Some(self.owner.as_str()) {
+            tx.rollback().await.ok();
+            return Err(StepError::LostClaim);
+        }
         tx.commit()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
@@ -2142,6 +2223,7 @@ impl Supervisor {
     }
 
     async fn mint_grants_set(&self) -> Result<daimyo_broker::MintedSet, StepError> {
+        self.confirm_claim().await?;
         let mut context = self.mint_context();
         let (grant_state, accounting) = {
             let mut conn = self.deps.store.engine_conn().await.map_err(|err| {
@@ -2278,7 +2360,7 @@ impl Supervisor {
                 ))
             })?;
             broker
-                .revoke_superseded(&mut conn, &context.workload, &minted.id)
+                .revoke_older(&mut conn, &context.workload, &minted.id)
                 .await
                 .map_err(|err| StepError::Failed(format!("revoking superseded grants: {err}")))?;
         }
@@ -2353,12 +2435,7 @@ impl Supervisor {
     async fn persist_handle_if_not_revoked(&mut self, handle: &Handle) -> Result<bool, StepError> {
         let value = handle.0.clone();
         let task = self.task_id()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let mut tx = self.claimed_tx().await?;
         let gs = daimyo_store::grant_state::get_task_for_update(&mut tx, &task)
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
@@ -2381,6 +2458,7 @@ impl Supervisor {
         minted_id: &str,
         workload: Workload,
     ) -> Result<SuperviseOutcome, StepError> {
+        self.confirm_claim().await?;
         let empty = daimyo_types::grants::GrantsFile::revoked(workload);
         let replace_res = self.deps.backend.replace_grants(handle, &empty).await;
         let finish_res = self.deps.backend.finish(handle).await;
@@ -2412,12 +2490,7 @@ impl Supervisor {
     async fn persist_handle(&mut self, handle: &Handle) -> Result<(), StepError> {
         let value = handle.0.clone();
         let task = self.task_id()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let mut tx = self.claimed_tx().await?;
         tasks::set_backend_handle(&mut tx, &task, &value)
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
@@ -2431,12 +2504,7 @@ impl Supervisor {
     /// Persists the agent-side task id before the task reaches `running` (§8.5).
     async fn set_a2a_task_id(&mut self, a2a_task_id: &str) -> Result<(), StepError> {
         let task = self.task_id()?;
-        let mut tx = self
-            .deps
-            .store
-            .engine_tx()
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let mut tx = self.claimed_tx().await?;
         tasks::set_a2a_task_id(&mut tx, &task, a2a_task_id)
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
@@ -2487,7 +2555,8 @@ impl Supervisor {
     ///
     /// A step that outlasts the lease would let the claim loop hand the task to
     /// a second supervisor, and both would launch it. The step always runs to
-    /// its end, so credentials it mints can still be revoked.
+    /// its end, so credentials it mints can still be revoked; the caller then
+    /// confirms the claim.
     ///
     /// Both are polled all the time: a step that stood still with a database
     /// connection while its renewal waited for one could empty the pool.
@@ -2506,33 +2575,171 @@ impl Supervisor {
         }
     }
 
+    /// Runs a step that uses the store itself, renewing the lease beside it,
+    /// and drops it as soon as a renewal is refused.
+    ///
+    /// Both are polled all the time: a step that stood still with the task's
+    /// row locked, or with the pool's last connection, would keep the renewal
+    /// it stands still for from ever ending.
+    async fn beside_claim<T>(&self, step: impl Future<Output = T>) -> Result<T, StepError> {
+        let lost = async {
+            let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                heartbeat.tick().await;
+                if !self.touch_lease().await {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = lost => Err(StepError::LostClaim),
+            done = step => Ok(done),
+        }
+    }
+
+    /// Runs a step that must not outlive the claim: it is dropped as soon as a
+    /// renewal is refused.
+    ///
+    /// The step stands still during each renewal, and for as long as the store
+    /// has not answered for a whole lease: another claim may have been made by
+    /// then, and its instance has the same name as this one's. So the step must
+    /// not use the store; one that does goes through [`Self::beside_claim`].
+    async fn while_claimed<T>(&self, step: impl Future<Output = T>) -> Result<T, StepError> {
+        tokio::pin!(step);
+        self.claimed_until(step).await
+    }
+
+    /// [`Self::while_claimed`] for a step the caller keeps when the claim is
+    /// lost.
+    async fn claimed_until<T>(
+        &self,
+        mut step: std::pin::Pin<&mut impl Future<Output = T>>,
+    ) -> Result<T, StepError> {
+        let mut confirmed = tokio::time::Instant::now();
+        self.confirm_claim().await?;
+        let mut heartbeat = tokio::time::interval(self.deps.cfg.lease_renew);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.reset();
+        loop {
+            tokio::select! {
+                biased;
+                _ = heartbeat.tick() => loop {
+                    let asked = tokio::time::Instant::now();
+                    match self.renew().await {
+                        Ok(true) => {
+                            confirmed = asked;
+                            break;
+                        }
+                        Ok(false) => return Err(StepError::LostClaim),
+                        Err(err) if confirmed.elapsed() >= self.deps.cfg.lease_ttl => {
+                            warn!(task_id = %self.row.id, error = %err, "the lease may have run out; waiting for the store");
+                            tokio::time::sleep(self.deps.cfg.lease_renew).await;
+                        }
+                        Err(_) => break,
+                    }
+                },
+                done = &mut step => return Ok(done),
+            }
+        }
+    }
+
+    /// Whether the task is over, so that no claim will ever follow.
+    async fn ended(&self) -> bool {
+        match self.task_id() {
+            Ok(task) => crate::completion::load_row(&self.deps, &task)
+                .await
+                .is_some_and(|row| row.state.is_terminal()),
+            Err(_) => false,
+        }
+    }
+
+    /// Removes an instance no row records when `err` is the end of its task.
+    async fn finish_if_ended(&self, handle: &Handle, err: StepError) -> StepError {
+        if matches!(err, StepError::LostClaim) && self.ended().await {
+            self.finish_ended(handle).await;
+        }
+        err
+    }
+
+    /// Removes an instance that came up after its task had ended.
+    async fn finish_ended(&self, handle: &Handle) {
+        if let Err(err) = self.deps.backend.finish(handle).await {
+            warn!(task_id = %self.row.id, error = %err, "the ended task's instance could not be finished; the sweep reaps it");
+        }
+    }
+
+    /// Whether the task's instance was recorded after its row was loaded; the
+    /// row then says so too.
+    async fn recorded_meanwhile(&mut self) -> Result<bool, StepError> {
+        let task = self.task_id()?;
+        let failed = |err: StoreError| StepError::Failed(err.to_string());
+        let mut tx = self.claimed_tx().await?;
+        let row = tasks::get(&mut tx, &task).await.map_err(failed)?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        match row {
+            Some(row) if row.backend_handle.is_some() => {
+                self.row = row;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Renews the lease and fails unless the store says it is still this
+    /// claim's: the check before anything the store cannot fence, such as a
+    /// pod. Nobody else can claim the task for a whole lease from here.
+    async fn confirm_claim(&self) -> Result<(), StepError> {
+        match self.renew().await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(StepError::LostClaim),
+            Err(err) => Err(StepError::Failed(err.to_string())),
+        }
+    }
+
+    /// A transaction that holds the claim: every write a supervisor makes to
+    /// its task goes through one, or through [`Self::transition`].
+    async fn claimed_tx(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StepError> {
+        let task = self.task_id()?;
+        let failed = |err: StoreError| StepError::Failed(err.to_string());
+        let mut tx = self.deps.store.engine_tx().await.map_err(failed)?;
+        if tasks::hold_claim(&mut tx, &task, &self.owner)
+            .await
+            .map_err(failed)?
+        {
+            Ok(tx)
+        } else {
+            tx.rollback().await.ok();
+            Err(StepError::LostClaim)
+        }
+    }
+
+    /// Extends the lease by its TTL; `false` when it is not this claim's.
+    async fn renew(&self) -> Result<bool, StoreError> {
+        let Ok(task) = self.task_id() else {
+            return Ok(false);
+        };
+        let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
+        let mut tx = self.deps.store.engine_tx().await?;
+        let held = tasks::renew_lease(&mut tx, &task, &self.owner, expires).await?;
+        tx.commit().await?;
+        Ok(held)
+    }
+
     /// Extends the task's lease while this supervisor owns it.
     ///
-    /// `false` means the lease left this replica's hands — a newer claim, a
-    /// release, or a terminal clear — so the caller must stop writing the
-    /// task. A store that cannot answer counts as held: one failed read must
-    /// not hand the task to another replica while this one still runs it.
+    /// `false` means the claim is gone — a newer claim, a release, or a
+    /// terminal clear — so the caller must stop. A store that cannot answer
+    /// counts as held: one failed read must not hand the task to another
+    /// replica while this one still runs it.
     async fn touch_lease(&self) -> bool {
-        // The heartbeat extends only the claim this supervisor wrote: the row
-        // is reread first, and a lease that left this replica's hands is left
-        // alone instead of being revived.
-        let owner = self.row.lease_owner.clone().unwrap_or_default();
         let Ok(task) = self.task_id() else {
             return true;
         };
-        let Ok(mut tx) = self.deps.store.engine_tx().await else {
-            return true;
-        };
-        let held = tasks::get(&mut tx, &task)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.lease_owner.as_deref() == Some(owner.as_str()));
-        if held {
-            let expires = Utc::now() + chrono_duration(self.deps.cfg.lease_ttl);
-            let _ = tasks::renew_lease(&mut tx, &task, &owner, expires).await;
-        }
-        let _ = tx.commit().await;
+        let held = self.renew().await.unwrap_or(true);
         if held
             && self.row.state == TaskState::Running
             && let Some(handle) = self.row.backend_handle.clone().map(Handle)
@@ -2552,12 +2759,11 @@ impl Supervisor {
         // Terminal rows carry no lease: adoption scans only non-terminal
         // states, so clearing by the claimed owner can never strand the task,
         // and the supervisor's own renewal task abdicates on the next tick.
-        let owner = self.row.lease_owner.clone().unwrap_or_default();
         let Ok(task) = self.task_id() else { return };
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return;
         };
-        let _ = tasks::release_lease(&mut tx, &task, &owner).await;
+        let _ = tasks::release_lease(&mut tx, &task, &self.owner).await;
         let _ = tx.commit().await;
     }
 
@@ -2567,12 +2773,11 @@ impl Supervisor {
         // latest expiry any replica wrote, and clearing by the claimed owner
         // lets the next replica's adoption scan see an unleased task instead
         // of a live one it must leave alone.
-        let owner = self.row.lease_owner.clone().unwrap_or_default();
         let Ok(task) = self.task_id() else { return };
         let Ok(mut tx) = self.deps.store.engine_tx().await else {
             return;
         };
-        let _ = tasks::release_lease(&mut tx, &task, &owner).await;
+        let _ = tasks::release_lease(&mut tx, &task, &self.owner).await;
         let _ = tx.commit().await;
     }
 
@@ -2878,6 +3083,8 @@ enum StepError {
     Failed(String),
     /// Another writer moved the task to the terminal state given (§8.1).
     Superseded(TaskState),
+    /// The lease is no longer this supervision's claim.
+    LostClaim,
 }
 
 #[cfg(test)]

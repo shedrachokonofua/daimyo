@@ -339,6 +339,27 @@ async fn a_passing_grade_succeeds_on_the_first_attempt() {
     assert_eq!(graders, 1);
 }
 
+/// Grading writes to the task whose lease is renewed beside it: admitting the
+/// grader and recording the grade may hold the task's row across a heartbeat,
+/// and must still finish.
+#[tokio::test]
+async fn a_lease_renewal_does_not_block_the_grading_it_runs_beside() {
+    let (harness, backend) = world().await;
+    super::hold_rows_across_heartbeats(&harness._db.url).await;
+    let deps = harness.deps_with_backend_and_authz(super::HELD_ROW_TTL, backend, permitting());
+    let input = json!({"mode": "echo", "text": "the final report"});
+    let created = Admission::new(deps.clone())
+        .create_task(&harness.principal(), &request(&harness, input, 3))
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = super::start_engine(deps);
+    let row = harness.terminal_recorded(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+    assert_eq!(harness.grades(&row.id).await.len(), 1, "graded once");
+}
+
 #[tokio::test]
 async fn a_failing_grade_comes_back_as_feedback_and_then_passes() {
     let (harness, backend) = world().await;

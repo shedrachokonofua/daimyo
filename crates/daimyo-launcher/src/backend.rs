@@ -111,6 +111,33 @@ pub trait Backend: Send + Sync {
         self.discard_unrecorded(namespace, workload).await
     }
 
+    /// What an unrecorded launch left under the workload's names, so that
+    /// [`Self::discard_found`] removes exactly that. A backend whose instances
+    /// carry no identity of their own finds nothing.
+    async fn find_unrecorded(
+        &self,
+        _runtime: crate::spec::Runtime,
+        _namespace: &str,
+        _workload: &daimyo_types::workload::Workload,
+    ) -> Result<Vec<FoundObject>, LaunchError> {
+        Ok(Vec::new())
+    }
+
+    /// Removes what [`Self::find_unrecorded`] found, and nothing that took
+    /// its name since: a caller that checks its claim to the workload between
+    /// the two cannot remove a newer claim's instance, however long it is held
+    /// up afterwards. A backend that finds nothing removes by name.
+    async fn discard_found(
+        &self,
+        runtime: crate::spec::Runtime,
+        namespace: &str,
+        workload: &daimyo_types::workload::Workload,
+        _found: &[FoundObject],
+    ) -> Result<(), LaunchError> {
+        self.discard_unrecorded_for(runtime, namespace, workload)
+            .await
+    }
+
     /// The grants file the task's sidecar enforces, read back from the cluster.
     ///
     /// The Kata backend execs `daimyo-sidecar read-grants`, which prints the
@@ -276,6 +303,18 @@ pub enum TaskObjectKind {
     PersistentVolumeClaim,
     /// A session's CSI workspace `VolumeSnapshot`.
     VolumeSnapshot,
+}
+
+/// One object [`Backend::find_unrecorded`] found: the name can pass to a newer
+/// object, the uid cannot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoundObject {
+    /// The object's kind.
+    pub kind: TaskObjectKind,
+    /// The object's name.
+    pub name: String,
+    /// The object's uid.
+    pub uid: String,
 }
 
 /// One labelled object [`Backend::task_objects`] found.

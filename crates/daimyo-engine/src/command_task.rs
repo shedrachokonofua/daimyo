@@ -466,29 +466,43 @@ pub(crate) async fn create_command_task(
 ///
 /// The lease is renewed all along, the launch included: once it lapses, the
 /// adoption scan hands the task to another supervisor, which starts the command
-/// again. Both futures are polled all the time, so neither holds a database
+/// again. A refused renewal drops the supervision on the spot: the pod and the
+/// task are another claim's then. Both futures are polled all the time, so neither holds a database
 /// connection while the other waits for one.
 pub(crate) async fn supervise_command_task(
     deps: Arc<EngineDeps>,
     task: TaskId,
+    owner: String,
     spec: CommandTaskSpec,
     shutdown: CancellationToken,
 ) -> SuperviseOutcome {
     let heart = Heart::Task {
         task: task.clone(),
-        owner: deps.cfg.replica_id.clone(),
+        owner,
     };
     let renewing = async {
         let mut tick = tokio::time::interval(deps.cfg.lease_renew);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            heart.beat(&deps).await;
+            if !heart.beat(&deps).await {
+                // The end of the task drops the lease too; what is left to
+                // settle then is still this supervision's.
+                let row = crate::completion::load_row(&deps, &task).await;
+                if row.is_some_and(|row| row.state.is_terminal()) {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
         }
     };
     tokio::select! {
-        outcome = supervise_leased(Arc::clone(&deps), task, spec, shutdown) => outcome,
-        never = renewing => never,
+        biased;
+        () = renewing => {
+            warn!(%task, "the lease is another claim's; supervision of the command stops");
+            SuperviseOutcome::LostLease
+        }
+        outcome = supervise_leased(Arc::clone(&deps), task.clone(), &heart, spec, shutdown) => outcome,
     }
 }
 
@@ -496,6 +510,7 @@ pub(crate) async fn supervise_command_task(
 async fn supervise_leased(
     deps: Arc<EngineDeps>,
     task: TaskId,
+    heart: &Heart,
     spec: CommandTaskSpec,
     shutdown: CancellationToken,
 ) -> SuperviseOutcome {
@@ -538,7 +553,7 @@ async fn supervise_leased(
         if row.state == TaskState::Admitted
             && !transition_task(
                 &deps,
-                &task,
+                heart,
                 TaskState::Admitted,
                 TaskInput::Launched,
                 tasks::TaskPatch::default(),
@@ -554,6 +569,7 @@ async fn supervise_leased(
         // takes priority over revocation so canceling while Starting ends `Canceled`.
         if let Some(outcome) = handle_pre_launch_abort(
             &deps,
+            heart,
             &task,
             &org,
             &project,
@@ -565,6 +581,10 @@ async fn supervise_leased(
         .await
         {
             return outcome;
+        }
+
+        if !heart.confirmed(&deps).await {
+            return SuperviseOutcome::LostLease;
         }
 
         // Mint admitted model-free grants (guaranteed zero model keys) and presign file inputs.
@@ -612,6 +632,7 @@ async fn supervise_leased(
                 Err(err) => {
                     finish_terminal(
                         &deps,
+                        heart,
                         &task,
                         TaskState::Starting,
                         TaskInput::StartFailed,
@@ -645,6 +666,7 @@ async fn supervise_leased(
             Err(err) => {
                 finish_terminal(
                     &deps,
+                    heart,
                     &task,
                     TaskState::Starting,
                     TaskInput::StartFailed,
@@ -683,6 +705,7 @@ async fn supervise_leased(
                     };
                     finish_terminal(
                         &deps,
+                        heart,
                         &task,
                         TaskState::Starting,
                         TaskInput::StartFailed,
@@ -704,6 +727,7 @@ async fn supervise_leased(
         // or policy change arriving during mint/presign never launches a pod.
         if let Some(outcome) = handle_pre_launch_abort(
             &deps,
+            heart,
             &task,
             &org,
             &project,
@@ -748,6 +772,15 @@ async fn supervise_leased(
             initial_launch.grants = launch_spec.grants.without_scoped_git_writes();
         }
 
+        if !heart.confirmed(&deps).await {
+            if let Ok(mut conn) = deps.store.engine_conn().await {
+                let _ = deps
+                    .broker
+                    .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
+                    .await;
+            }
+            return SuperviseOutcome::LostLease;
+        }
         let started_handle = match deps.backend.start_command(&initial_launch, &spec).await {
             Ok(h) => h,
             Err(err) => {
@@ -763,6 +796,7 @@ async fn supervise_leased(
                     .then_some(daimyo_types::task::FailureReason::AvailabilityHold);
                 finish_terminal(
                     &deps,
+                    heart,
                     &task,
                     TaskState::Starting,
                     TaskInput::StartFailed,
@@ -778,6 +812,25 @@ async fn supervise_leased(
                 return SuperviseOutcome::Terminal(TaskState::Failed);
             }
         };
+        // A newer claim's pod has the same name, so without the claim it is
+        // neither written to nor removed from here on. A task that ended while
+        // its pod was created gets no newer claim: the pod goes at once.
+        if !heart.confirmed(&deps).await {
+            let row = crate::completion::load_row(&deps, &task).await;
+            let Some(ended) = row.filter(|row| row.state.is_terminal()) else {
+                return SuperviseOutcome::LostLease;
+            };
+            if let Err(err) = deps.backend.finish(&started_handle).await {
+                warn!(%task, error = %err, "the ended task's pod could not be finished; the sweep reaps it");
+            }
+            if let Ok(mut conn) = deps.store.engine_conn().await {
+                let _ = deps
+                    .broker
+                    .revoke_set(&mut conn, &Workload::Task(task.clone()), &minted.id)
+                    .await;
+            }
+            return SuperviseOutcome::Terminal(ended.state);
+        }
         // Re-check cancel/revocation after `start_command` (fail closed on DB
         // errors) without holding any DB connection or advisory lock across I/O (R3 G2).
         let cmd_workload = Workload::Task(task.clone());
@@ -797,7 +850,7 @@ async fn supervise_leased(
         if canceled_after_start || revoked_after_start {
             return abort_started_command(
                 &deps,
-                &task,
+                heart,
                 &started_handle,
                 &cmd_workload,
                 &minted.id,
@@ -816,6 +869,7 @@ async fn supervise_leased(
                 let _ = deps.backend.finish(&started_handle).await;
                 finish_terminal(
                     &deps,
+                    heart,
                     &task,
                     TaskState::Starting,
                     TaskInput::StartFailed,
@@ -839,6 +893,7 @@ async fn supervise_leased(
                 let _ = deps.backend.finish(&started_handle).await;
                 finish_terminal(
                     &deps,
+                    heart,
                     &task,
                     TaskState::Starting,
                     TaskInput::StartFailed,
@@ -898,7 +953,12 @@ async fn supervise_leased(
                         )
                         .await
                         {
-                            Ok(_) if tx.commit().await.is_ok() => CommitRunning::Committed,
+                            Ok(moved)
+                                if moved.task.lease_owner.as_deref() == Some(heart.owner())
+                                    && tx.commit().await.is_ok() =>
+                            {
+                                CommitRunning::Committed
+                            }
                             _ => CommitRunning::LostLease,
                         }
                     } else {
@@ -913,7 +973,7 @@ async fn supervise_leased(
             CommitRunning::Canceled => {
                 return abort_started_command(
                     &deps,
-                    &task,
+                    heart,
                     &started_handle,
                     &cmd_workload,
                     &minted.id,
@@ -925,7 +985,7 @@ async fn supervise_leased(
             CommitRunning::Revoked => {
                 return abort_started_command(
                     &deps,
-                    &task,
+                    heart,
                     &started_handle,
                     &cmd_workload,
                     &minted.id,
@@ -935,7 +995,9 @@ async fn supervise_leased(
                 .await;
             }
             CommitRunning::LostLease => {
-                let _ = deps.backend.finish(&started_handle).await;
+                if heart.confirmed(&deps).await {
+                    let _ = deps.backend.finish(&started_handle).await;
+                }
                 return SuperviseOutcome::LostLease;
             }
         }
@@ -948,10 +1010,14 @@ async fn supervise_leased(
             .await
             .unwrap_or(false)
     {
+        if !heart.confirmed(&deps).await {
+            return SuperviseOutcome::LostLease;
+        }
         let _ = deps.backend.finish(&handle).await;
         let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, &task).await;
         finish_cancel_from(
             &deps,
+            heart,
             &task,
             TaskState::Running,
             false,
@@ -987,15 +1053,19 @@ async fn supervise_leased(
                 // Graceful shutdown: leave the pod running and release our lease
                 // so a restarted controller adopts and finishes the command task!
                 if let Ok(mut tx) = deps.store.engine_tx().await {
-                    let _ = tasks::release_lease(&mut tx, &task, &deps.cfg.replica_id).await;
+                    let _ = tasks::release_lease(&mut tx, &task, heart.owner()).await;
                     let _ = tx.commit().await;
                 }
                 return SuperviseOutcome::Shutdown;
             }
             _ = &mut deadline_sleep => {
+                if !heart.confirmed(&deps).await {
+                    return SuperviseOutcome::LostLease;
+                }
                 let _ = deps.backend.finish(&handle).await;
                 finish_cancel_or_timeout(
                     &deps,
+                    heart,
                     &task,
                     true,
                     "command task exceeded its deadline",
@@ -1010,9 +1080,13 @@ async fn supervise_leased(
                     Err(_) => false,
                 };
                 if canceled {
+                    if !heart.confirmed(&deps).await {
+                        return SuperviseOutcome::LostLease;
+                    }
                     let _ = deps.backend.finish(&handle).await;
                     finish_cancel_or_timeout(
                         &deps,
+                        heart,
                         &task,
                         false,
                         "command task canceled",
@@ -1033,6 +1107,7 @@ async fn supervise_leased(
                         let result_json = serde_json::to_value(&outcome).expect("outcome serializes");
                         let persisted = finish_terminal(
                             &deps,
+                            heart,
                             &task,
                             TaskState::Running,
                             TaskInput::Result { valid: true },
@@ -1053,6 +1128,7 @@ async fn supervise_leased(
                     Err(err) => {
                         let persisted = finish_terminal(
                             &deps,
+                            heart,
                             &task,
                             TaskState::Running,
                             TaskInput::AgentFailed,
@@ -1337,6 +1413,7 @@ async fn pre_launch_abort_check(
 #[allow(clippy::too_many_arguments)]
 async fn handle_pre_launch_abort(
     deps: &Arc<EngineDeps>,
+    heart: &Heart,
     task: &TaskId,
     org: &OrgName,
     project: &ProjectName,
@@ -1365,6 +1442,7 @@ async fn handle_pre_launch_abort(
         PreLaunchAbort::Canceled => {
             finish_cancel_from(
                 deps,
+                heart,
                 task,
                 TaskState::Starting,
                 false,
@@ -1377,6 +1455,7 @@ async fn handle_pre_launch_abort(
         PreLaunchAbort::Revoked => {
             finish_terminal(
                 deps,
+                heart,
                 task,
                 TaskState::Starting,
                 TaskInput::AgentFailed,
@@ -1393,6 +1472,7 @@ async fn handle_pre_launch_abort(
         PreLaunchAbort::Policy(reason) => {
             finish_terminal(
                 deps,
+                heart,
                 task,
                 TaskState::Starting,
                 TaskInput::AgentFailed,
@@ -1413,13 +1493,14 @@ async fn handle_pre_launch_abort(
 
 async fn transition_task(
     deps: &Arc<EngineDeps>,
-    task: &TaskId,
+    heart: &Heart,
     from: TaskState,
     input: TaskInput,
     patch: tasks::TaskPatch,
     events: &TaskEvents,
     message: Option<&str>,
 ) -> bool {
+    let task = events.task();
     let Ok((to, mut reason)) = next_state(from, input) else {
         return false;
     };
@@ -1445,9 +1526,15 @@ async fn transition_task(
     )
     .await;
     match res {
+        // The update locked the row, so this is the claim it was written under.
+        Ok(moved) if moved.task.lease_owner.as_deref() != Some(heart.owner()) => {
+            warn!(%task, "the lease is another claim's; its command task is left alone");
+            tx.rollback().await.ok();
+            false
+        }
         Ok(_) => {
             if to.is_terminal() {
-                let _ = tasks::release_lease(&mut tx, task, &deps.cfg.replica_id).await;
+                let _ = tasks::release_lease(&mut tx, task, heart.owner()).await;
             }
             tx.commit().await.is_ok()
         }
@@ -1460,16 +1547,27 @@ async fn transition_task(
 
 async fn finish_cancel_or_timeout(
     deps: &Arc<EngineDeps>,
+    heart: &Heart,
     task: &TaskId,
     deadline: bool,
     message: &str,
     events: &TaskEvents,
 ) {
-    finish_cancel_from(deps, task, TaskState::Running, deadline, message, events).await;
+    finish_cancel_from(
+        deps,
+        heart,
+        task,
+        TaskState::Running,
+        deadline,
+        message,
+        events,
+    )
+    .await;
 }
 
 async fn finish_cancel_from(
     deps: &Arc<EngineDeps>,
+    heart: &Heart,
     task: &TaskId,
     from: TaskState,
     deadline: bool,
@@ -1478,7 +1576,7 @@ async fn finish_cancel_from(
 ) {
     let _ = transition_task(
         deps,
-        task,
+        heart,
         from,
         TaskInput::Cancel { deadline },
         tasks::TaskPatch::default(),
@@ -1488,6 +1586,7 @@ async fn finish_cancel_from(
     .await;
     finish_terminal(
         deps,
+        heart,
         task,
         TaskState::Canceling,
         TaskInput::CancelDone { deadline },
@@ -1503,13 +1602,17 @@ async fn finish_cancel_from(
 
 async fn abort_started_command(
     deps: &Arc<EngineDeps>,
-    task: &TaskId,
+    heart: &Heart,
     started_handle: &Handle,
     cmd_workload: &Workload,
     minted_id: &str,
     canceled: bool,
     events: &TaskEvents,
 ) -> SuperviseOutcome {
+    let task = events.task();
+    if !heart.confirmed(deps).await {
+        return SuperviseOutcome::LostLease;
+    }
     let empty = daimyo_types::grants::GrantsFile::revoked(cmd_workload.clone());
     let replace_res = deps.backend.replace_grants(started_handle, &empty).await;
     let finish_res = deps.backend.finish(started_handle).await;
@@ -1536,6 +1639,7 @@ async fn abort_started_command(
     if canceled {
         finish_cancel_from(
             deps,
+            heart,
             task,
             TaskState::Starting,
             false,
@@ -1547,6 +1651,7 @@ async fn abort_started_command(
     }
     finish_terminal(
         deps,
+        heart,
         task,
         TaskState::Starting,
         TaskInput::AgentFailed,
@@ -1563,6 +1668,7 @@ async fn abort_started_command(
 
 async fn finish_terminal(
     deps: &Arc<EngineDeps>,
+    heart: &Heart,
     task: &TaskId,
     from: TaskState,
     input: TaskInput,
@@ -1570,7 +1676,7 @@ async fn finish_terminal(
     events: &TaskEvents,
 ) -> bool {
     let msg = patch.failure_message.clone();
-    let persisted = transition_task(deps, task, from, input, patch, events, msg.as_deref()).await;
+    let persisted = transition_task(deps, heart, from, input, patch, events, msg.as_deref()).await;
     if persisted {
         crate::completion::settle_terminal(deps, task).await;
     }

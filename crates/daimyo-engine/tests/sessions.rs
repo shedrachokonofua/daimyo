@@ -6767,6 +6767,48 @@ async fn a_turn_longer_than_the_lease_ttl_is_not_adopted_by_another_replica() {
     assert_eq!(harness.keys.created(), 1, "nobody relaunched the pod");
 }
 
+/// The session's own writes run beside its lease renewal, on the same row:
+/// each may hold it across a heartbeat and must still finish.
+#[tokio::test]
+async fn a_session_whose_writes_outlast_a_heartbeat_keeps_its_pod() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut owner = PgConnection::connect(&harness._db.url)
+        .await
+        .expect("connect");
+    // The renewal itself touches only the lease, so it stays quick.
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
+         CREATE TRIGGER hold_update AFTER UPDATE ON sessions FOR EACH ROW \
+           WHEN (OLD.lease_expires_at IS NOT DISTINCT FROM NEW.lease_expires_at) \
+           EXECUTE FUNCTION hold_row();",
+    )
+    .execute(&mut owner)
+    .await
+    .expect("slow writes");
+    let deps = with_cfg(
+        &deps_with(&harness, Arc::new(FakeBackend::new()), false).await,
+        |cfg: &mut EngineConfig| {
+            cfg.lease_ttl = Duration::from_secs(3);
+            cfg.lease_renew = Duration::from_millis(750);
+        },
+    );
+    let created = Sessions::new(deps.clone())
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert_eq!(harness.keys.created(), 1, "one pod, launched once");
+}
+
 /// The other half of the lost turn: the adopter's `tasks/cancel` made the
 /// agent end the stream `canceled`, which no transition from `running`
 /// accepts, so supervision failed. A turn the agent cancels unasked now

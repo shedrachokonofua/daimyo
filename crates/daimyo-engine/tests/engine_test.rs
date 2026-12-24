@@ -5,6 +5,7 @@
 //! Each test migrates its own database, so they run in parallel.
 
 mod agent;
+mod outages;
 mod outcomes;
 mod support;
 
@@ -1034,6 +1035,59 @@ fn start_engine(
     (handle, shutdown)
 }
 
+/// The lease of the tests that hold rows across a heartbeat.
+const HELD_ROW_TTL: Duration = Duration::from_secs(3);
+
+/// Makes every write a task's supervisor makes hold the task's row for longer
+/// than a heartbeat of [`HELD_ROW_TTL`] and shorter than the lease: its own
+/// updates, each credential minted for it and each child admitted for it.
+async fn hold_rows_across_heartbeats(url: &str) {
+    let mut owner = PgConnection::connect(url).await.expect("connect");
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_row() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN \
+           IF TG_TABLE_NAME = 'grants_issued' THEN \
+             PERFORM 1 FROM tasks WHERE id = to_jsonb(NEW)->>'workload_id' FOR UPDATE; \
+           ELSIF TG_OP = 'INSERT' THEN \
+             PERFORM 1 FROM tasks WHERE id = to_jsonb(NEW)->>'parent_task_id' FOR UPDATE; \
+           END IF; \
+           PERFORM pg_sleep(1); RETURN NULL; \
+         END $$; \
+         CREATE TRIGGER hold_minting AFTER INSERT ON grants_issued \
+           FOR EACH ROW EXECUTE FUNCTION hold_row(); \
+         CREATE TRIGGER hold_child AFTER INSERT ON tasks \
+           FOR EACH ROW WHEN (NEW.parent_task_id IS NOT NULL) EXECUTE FUNCTION hold_row(); \
+         CREATE TRIGGER hold_update AFTER UPDATE OF next_sequence, state, backend_handle ON tasks \
+           FOR EACH ROW EXECUTE FUNCTION hold_row();",
+    )
+    .execute(&mut owner)
+    .await
+    .expect("slow writes");
+}
+
+/// Launch preparation, the launch and the stream write to the task whose lease
+/// they renew: each may hold the row across a heartbeat and must still finish.
+#[tokio::test]
+async fn a_task_whose_writes_outlast_a_heartbeat_runs_once() {
+    let harness = Harness::new(None).await;
+    hold_rows_across_heartbeats(&harness._db.url).await;
+    let backend = RecordingBackend::new();
+    let deps = harness.deps_with_backend(HELD_ROW_TTL, backend.clone());
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal_recorded(&created.id).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    assert_eq!(row.state, TaskState::Succeeded, "{:?}", row.failure_message);
+    assert_eq!(backend.count("start"), 1, "launched once");
+}
+
 type ReattachWaits =
     tokio::sync::mpsc::UnboundedReceiver<(Duration, tokio::sync::oneshot::Sender<()>)>;
 
@@ -1145,6 +1199,7 @@ async fn task_adoption_bounds_expiry_with_a_sixty_second_backstop() {
         "dead-replica",
         chrono::Utc::now() + chrono::Duration::from_std(LEASE_TTL).unwrap(),
         1,
+        &[],
     )
     .await
     .expect("dead replica claims");
@@ -4265,6 +4320,7 @@ async fn a_canceling_task_keeps_its_lease_until_the_agent_stops() {
         .lease_expires_at
         .expect("leased");
     let mut last_expiry = first_expiry;
+    let mut claim = None;
     // Several lease TTLs pass inside the grace: the task stays canceling
     // under the first replica's lease, which never runs out. A starved CI
     // runner may renew a moment late, so renewal is checked as an advancing
@@ -4277,10 +4333,16 @@ async fn a_canceling_task_keeps_its_lease_until_the_agent_stops() {
             "the task ended {:?} into a {grace:?} grace",
             canceling_at.elapsed()
         );
+        let owner = row.lease_owner.clone().expect("leased");
         assert_eq!(
-            row.lease_owner.as_deref(),
+            owner.split('#').next(),
             Some(first.cfg.replica_id.as_str()),
             "no replica adopted the canceling task"
+        );
+        assert_eq!(
+            owner,
+            *claim.get_or_insert_with(|| owner.clone()),
+            "one claim holds it throughout"
         );
         last_expiry = last_expiry.max(row.lease_expires_at.expect("leased"));
         tokio::time::sleep(Duration::from_millis(100)).await;

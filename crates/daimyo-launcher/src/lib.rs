@@ -19,7 +19,7 @@ mod molecule;
 mod routed;
 mod spec;
 
-pub use backend::{Backend, Handle, TaskObject, TaskObjectKind};
+pub use backend::{Backend, FoundObject, Handle, TaskObject, TaskObjectKind};
 pub use error::LaunchError;
 pub use fake::{CommandRunnerFn, FakeBackend};
 pub use kata::{

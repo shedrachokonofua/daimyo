@@ -940,6 +940,18 @@ impl Broker {
         self.revoke_where(conn, workload, |mint| mint != keep).await
     }
 
+    /// Revokes the sets of the workload minted before `keep`. A set minted
+    /// since belongs to a newer holder and is left alone: mint ids are ULIDs,
+    /// which sort by time.
+    pub async fn revoke_older(
+        &self,
+        conn: &mut PgConnection,
+        workload: &Workload,
+        keep: &str,
+    ) -> Result<()> {
+        self.revoke_where(conn, workload, |mint| mint < keep).await
+    }
+
     /// Deletes the external keys and marks revoked the workload's unrevoked
     /// rows whose mint id `pick` selects.
     async fn revoke_where(

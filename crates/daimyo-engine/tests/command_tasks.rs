@@ -1819,3 +1819,160 @@ async fn a_command_start_that_outlasts_the_lease_happens_once() {
     }
     assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
 }
+
+/// A command task claimed again under its supervisor, by any owner, is the new
+/// claim's: the old supervisor stops and leaves the lease, the state and the
+/// pod alone, whether the pod is starting or the command already runs.
+#[tokio::test]
+async fn a_command_task_claimed_again_is_left_alone() {
+    for running in [false, true] {
+        for newer in ["replica-a#newer", "daimyo-server-old-1"] {
+            command_claimed_away(running, newer).await;
+        }
+    }
+}
+
+async fn command_claimed_away(running: bool, newer: &str) {
+    let (gate_tx, gate_rx) = watch::channel(false);
+    let h = CommandHarness::new(Arc::new(FakeBackend::new())).await;
+    h.create_budget("b-claimed").await;
+    let start_takes = Duration::from_secs(if running { 0 } else { 2 });
+    let fake = Arc::new(FakeBackend::new().with_command_gate(gate_rx));
+    let backend = RoundTripBackend::new(fake.clone(), start_takes);
+    let cfg = EngineConfig {
+        replica_id: "replica-a".to_owned(),
+        lease_ttl: Duration::from_secs(1),
+        lease_renew: Duration::from_millis(250),
+        ..h.deps.cfg.clone()
+    };
+    let deps = deps_with(&h, Arc::clone(&backend), cfg);
+    let shutdown = CancellationToken::new();
+    let (engine, stop) = (Engine::new(deps), shutdown.clone());
+    let engine = tokio::spawn(async move { engine.run(stop).await });
+    let admission = Admission::new(h.deps.clone());
+    let principal = h.principal();
+    let created = admission
+        .create_command_task(&principal, &h.sample_request("b-claimed", "k-claimed"))
+        .await
+        .expect("admitted");
+    if running {
+        wait_for_state(&admission, &principal, &created.id, TaskState::Running).await;
+    } else {
+        while backend.starts.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    let mut conn = h.store.engine_conn().await.expect("conn");
+    let expires = chrono::Utc::now() + chrono::Duration::hours(1);
+    daimyo_store::tasks::set_lease(&mut conn, &created.id, newer, expires)
+        .await
+        .expect("claimed again");
+    let taken = daimyo_store::tasks::get(&mut conn, &created.id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    // The next renewal is refused before the command may exit.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = gate_tx.send(true);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    shutdown.cancel();
+    let _ = engine.await;
+
+    let left = daimyo_store::tasks::get(&mut conn, &created.id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert_eq!(left.lease_owner.as_deref(), Some(newer));
+    assert!(left.lease_expires_at > Some(expires - chrono::Duration::minutes(1)));
+    assert_eq!(left.state, taken.state);
+    assert_eq!(left.backend_handle, taken.backend_handle);
+    assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fake.grants(&daimyo_types::workload::Workload::Task(created.id.clone()).to_string())
+            .is_some(),
+        running,
+        "its pod is left alone"
+    );
+}
+
+/// A command task that ends while its pod is created gets no newer claim, so
+/// the supervisor that created the pod removes it.
+#[tokio::test]
+async fn a_command_task_that_ends_while_it_starts_leaves_no_pod() {
+    let h = CommandHarness::new(Arc::new(FakeBackend::new())).await;
+    h.create_budget("b-ended").await;
+    let fake = Arc::new(FakeBackend::new());
+    let backend = RoundTripBackend::new(fake.clone(), Duration::from_secs(1));
+    let deps = deps_with(&h, Arc::clone(&backend), h.deps.cfg.clone());
+    let shutdown = CancellationToken::new();
+    let (engine, stop) = (Engine::new(deps), shutdown.clone());
+    let engine = tokio::spawn(async move { engine.run(stop).await });
+    let created = Admission::new(h.deps.clone())
+        .create_command_task(&h.principal(), &h.sample_request("b-ended", "k-ended"))
+        .await
+        .expect("admitted");
+    while backend.starts.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut conn = h.store.engine_conn().await.expect("conn");
+    sqlx::query(
+        "UPDATE tasks SET state = 'canceled', failure_reason = 'canceled', ended_at = now(), \
+         lease_owner = NULL, lease_expires_at = NULL WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut *conn)
+    .await
+    .expect("ended");
+    let workload = daimyo_types::workload::Workload::Task(created.id.clone()).to_string();
+    // The pod exists once the start returns, and is gone right after.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    shutdown.cancel();
+    let _ = engine.await;
+    assert_eq!(fake.command_start_count(), 1, "the start ran to its end");
+    assert!(fake.grants(&workload).is_none(), "its pod is removed");
+    let row = daimyo_store::tasks::get(&mut conn, &created.id)
+        .await
+        .expect("get task")
+        .expect("task exists");
+    assert_eq!(row.state, TaskState::Canceled);
+}
+
+/// A command task's launch and end write to the task whose lease is renewed
+/// beside them: each may hold the row across a heartbeat and must still finish.
+#[tokio::test]
+async fn a_command_task_whose_writes_outlast_a_heartbeat_runs_once() {
+    let h = CommandHarness::new(Arc::new(FakeBackend::new())).await;
+    h.create_budget("b-held").await;
+    let mut owner = <sqlx::PgConnection as sqlx::Connection>::connect(&h._db.url)
+        .await
+        .expect("connect");
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_row() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$; \
+         CREATE TRIGGER hold_update AFTER UPDATE OF state, backend_handle ON tasks \
+           FOR EACH ROW EXECUTE FUNCTION hold_row();",
+    )
+    .execute(&mut owner)
+    .await
+    .expect("slow writes");
+    let backend = RoundTripBackend::new(Arc::new(FakeBackend::new()), Duration::ZERO);
+    let cfg = EngineConfig {
+        lease_ttl: Duration::from_secs(3),
+        lease_renew: Duration::from_millis(750),
+        ..h.deps.cfg.clone()
+    };
+    let shutdown = CancellationToken::new();
+    let engine = Engine::new(deps_with(&h, Arc::clone(&backend), cfg));
+    let stop = shutdown.clone();
+    let engine = tokio::spawn(async move { engine.run(stop).await });
+    let (admission, principal) = (Admission::new(h.deps.clone()), h.principal());
+    let created = admission
+        .create_command_task(&principal, &h.sample_request("b-held", "k-held"))
+        .await
+        .expect("admitted");
+    wait_for_state(&admission, &principal, &created.id, TaskState::Succeeded).await;
+    shutdown.cancel();
+    let _ = engine.await;
+    assert_eq!(backend.starts.load(Ordering::SeqCst), 1);
+}

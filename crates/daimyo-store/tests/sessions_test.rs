@@ -508,10 +508,10 @@ async fn task_claims_and_adoption_skip_session_turns() {
     .expect("expire leases");
 
     let expires = Utc::now() + ChronoDuration::minutes(2);
-    let claimed = tasks::claim_admitted(&mut conn, "engine-1", expires, 10)
+    let claimed = tasks::claim_admitted(&mut conn, "engine-1", expires, 10, &[])
         .await
         .expect("claim admitted");
-    let claimed: Vec<&str> = claimed.iter().map(|row| row.id.as_str()).collect();
+    let claimed: Vec<&str> = claimed.iter().map(|claim| claim.task.as_str()).collect();
     assert_eq!(claimed, [admitted_task]);
 
     let candidates = tasks::expired_unleased(&mut conn)
@@ -937,4 +937,81 @@ async fn running_turn_accepts_starting_and_running_turns_for_early_tool_calls() 
         .expect("Starting turn is matched");
     assert_eq!(found.id, starting_id);
     assert_eq!(found.state, TaskState::Starting);
+}
+
+/// During an update, and after a rollback, engines that lease under their
+/// replica's name run beside engines whose claims each have a name of their
+/// own. Neither takes a live lease of the other, and once a lease has run out
+/// and is taken, the one that held it can neither renew nor release it.
+#[tokio::test]
+async fn leases_hold_between_engines_with_and_without_claim_names() {
+    let (_url, mut conn) = fresh_conn().await;
+    let (old, new) = (
+        "daimyo-server-0",
+        "daimyo-server-0#01JA0EXK2CHVARG90P8QW3S7E0",
+    );
+    let expires = Utc::now() + ChronoDuration::minutes(2);
+    for (id, holder, taker) in [
+        ("01JA0EXK2CHVARG90P8QW3S7E1", old, new),
+        ("01JA0EXK2CHVARG90P8QW3S7E2", new, old),
+    ] {
+        let mut row = new_turn(id, "01JA0EXK2CHVARG90P8QW3S7E3", TaskState::Admitted);
+        row.session_id = None;
+        tasks::insert(&mut conn, &row).await.expect("insert task");
+        let task: TaskId = id.parse().unwrap();
+
+        let claimed = tasks::claim_admitted(&mut conn, holder, expires, 10, &[])
+            .await
+            .expect("claim");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!((&claimed[0].task, &claimed[0].previous), (&task, &None));
+        let live = tasks::claim_admitted(&mut conn, taker, expires, 10, &[])
+            .await
+            .expect("claim");
+        assert_eq!(live, [], "a live lease is left alone");
+        assert!(
+            !tasks::claim_expired(&mut conn, &task, taker, expires)
+                .await
+                .expect("adopt")
+        );
+
+        tasks::set_lease(
+            &mut conn,
+            &task,
+            holder,
+            Utc::now() - ChronoDuration::seconds(1),
+        )
+        .await
+        .expect("the lease runs out");
+        let supervised = [id.to_owned()];
+        let own = tasks::claim_admitted(&mut conn, taker, expires, 10, &supervised)
+            .await
+            .expect("claim");
+        assert_eq!(own, [], "an engine leaves what it still supervises");
+        let taken = tasks::claim_admitted(&mut conn, taker, expires, 10, &[])
+            .await
+            .expect("claim");
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].previous.as_deref(), Some(holder));
+
+        assert!(
+            !tasks::renew_lease(&mut conn, &task, holder, expires)
+                .await
+                .expect("renew")
+        );
+        assert!(
+            !tasks::hold_claim(&mut conn, &task, holder)
+                .await
+                .expect("hold")
+        );
+        tasks::release_lease(&mut conn, &task, holder)
+            .await
+            .expect("release");
+        assert!(
+            tasks::hold_claim(&mut conn, &task, taker)
+                .await
+                .expect("hold"),
+            "the loser does not free the winner's lease"
+        );
+    }
 }

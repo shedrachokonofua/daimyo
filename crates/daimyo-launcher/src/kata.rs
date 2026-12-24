@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use url::Url;
 
-use crate::backend::{Backend, Handle, TaskObject, TaskObjectKind};
+use crate::backend::{Backend, FoundObject, Handle, TaskObject, TaskObjectKind};
 use crate::error::LaunchError;
 use crate::manifest::{
     self, AGENT_CONTAINER, BOOTSTRAP_CONTAINER, RESULT_READER_CONTAINER, SIDECAR_CONTAINER,
@@ -525,6 +525,55 @@ impl Backend for KataPodBackend {
             &manifest::object_name(workload, "-config"),
         )
         .await
+    }
+
+    async fn find_unrecorded(
+        &self,
+        _runtime: crate::spec::Runtime,
+        namespace: &str,
+        workload: &daimyo_types::workload::Workload,
+    ) -> Result<Vec<FoundObject>, LaunchError> {
+        let client = &self.client;
+        let pods = Api::<Pod>::namespaced(client.clone(), namespace);
+        let secrets = Api::<Secret>::namespaced(client.clone(), namespace);
+        let config_maps = Api::<ConfigMap>::namespaced(client.clone(), namespace);
+        let name = |suffix| manifest::object_name(workload, suffix);
+        let found = [
+            found(&pods, TaskObjectKind::Pod, name("")).await?,
+            found(&secrets, TaskObjectKind::Secret, name("-grants")).await?,
+            found(&config_maps, TaskObjectKind::ConfigMap, name("-config")).await?,
+        ];
+        Ok(found.into_iter().flatten().collect())
+    }
+
+    async fn discard_found(
+        &self,
+        _runtime: crate::spec::Runtime,
+        namespace: &str,
+        _workload: &daimyo_types::workload::Workload,
+        found: &[FoundObject],
+    ) -> Result<(), LaunchError> {
+        for FoundObject { kind, name, uid } in found {
+            let client = self.client.clone();
+            match kind {
+                // Forced for the reason `discard_unrecorded` forces it.
+                TaskObjectKind::Pod => {
+                    let pods = Api::<Pod>::namespaced(client, namespace);
+                    delete_exactly(&pods, name, uid, Some(0)).await?;
+                }
+                TaskObjectKind::Secret => {
+                    let secrets = Api::<Secret>::namespaced(client, namespace);
+                    delete_exactly(&secrets, name, uid, None).await?;
+                }
+                TaskObjectKind::ConfigMap => {
+                    let config_maps = Api::<ConfigMap>::namespaced(client, namespace);
+                    delete_exactly(&config_maps, name, uid, None).await?;
+                }
+                // A workspace outlives the launches that use it.
+                TaskObjectKind::PersistentVolumeClaim | TaskObjectKind::VolumeSnapshot => {}
+            }
+        }
+        Ok(())
     }
 
     async fn read_grants(&self, handle: &Handle) -> Result<GrantsFile, LaunchError> {
@@ -1522,6 +1571,46 @@ where
     K: Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
 {
     delete_with_params(api, name, &DeleteParams::default()).await
+}
+
+/// The object called `name`, if there is one.
+async fn found<K>(
+    api: &Api<K>,
+    kind: TaskObjectKind,
+    name: String,
+) -> Result<Option<FoundObject>, LaunchError>
+where
+    K: Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+{
+    let object = api.get_opt(&name).await.map_err(LaunchError::Kubernetes)?;
+    Ok(object
+        .and_then(|object| object.meta().uid.clone())
+        .map(|uid| FoundObject { kind, name, uid }))
+}
+
+/// Deletes `name` while it is still the object `uid` names; gone, or replaced
+/// by another object, is success.
+async fn delete_exactly<K>(
+    api: &Api<K>,
+    name: &str,
+    uid: &str,
+    grace_period_seconds: Option<u32>,
+) -> Result<(), LaunchError>
+where
+    K: Resource + Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+{
+    let params = DeleteParams {
+        grace_period_seconds,
+        preconditions: Some(Preconditions {
+            uid: Some(uid.to_owned()),
+            resource_version: None,
+        }),
+        ..DeleteParams::default()
+    };
+    match delete_with_params(api, name, &params).await {
+        Err(LaunchError::Kubernetes(kube::Error::Api(status))) if status.code == 409 => Ok(()),
+        deleted => deleted,
+    }
 }
 
 async fn delete_with_params<K>(
