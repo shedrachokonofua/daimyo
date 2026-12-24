@@ -15065,8 +15065,11 @@ async fn turns_in_a_lease_group_run_one_at_a_time() {
     assert_eq!(hot, 1, "a waiting session leaves its slot to another");
 
     // Its lifetime and its turn's deadline run out while it waits, and the
-    // server restarts.
+    // server restarts. It joined the line a minute ago, so it has that minute
+    // left to run once it has its place, however slow the machine is.
     for sql in [
+        "UPDATE leases SET created_at = created_at - interval '1 minute'
+         WHERE holder_task_id = (SELECT id FROM tasks WHERE session_id = $1)",
         "UPDATE sessions SET expires_at = now() + interval '300 milliseconds' WHERE id = $1",
         "UPDATE tasks SET deadline = now() + interval '300 milliseconds' WHERE session_id = $1",
     ] {
