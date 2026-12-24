@@ -5,6 +5,28 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## A server that stops in time (no migrations)
+
+On SIGTERM, SIGINT or a failed role, `daimyo-server` now exits within 10 s.
+It did not close its database connections, and an open event stream could
+keep it running until Kubernetes killed it after 30 s.
+
+- The listeners stop accepting connections.
+- Every response of unknown length fails at once: event streams, MCP streams,
+  git transfers and file downloads. A client sees a lost connection, not the
+  end of the stream. It reconnects, with `Last-Event-ID` where the stream has
+  event ids. A download or a git command has to run again.
+- Other requests get 5 s. A request still running then answers `503`.
+- The server closes the database pools. PostgreSQL drops a statement that
+  still waits about 1 s after its server is gone
+  (`client_connection_check_interval`, set on the pooled connections).
+- A cut deadline logs a warning that says `shutdown deadline passed`. A signal
+  still exits with code 0, and a failed role with a non-zero code.
+  `shutdown complete` logs `elapsed_ms`.
+
+Nothing to configure. Pool sizes and the grace period are unchanged. During
+the rollout that installs this release, the old pods still stop the old way.
+
 ## Lease groups (migration 0151)
 
 Checklist: `docs/ops/lease-groups-rollout.md`; design:

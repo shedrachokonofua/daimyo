@@ -62,6 +62,11 @@ const GIT_IDENTITY_POOL_SIZE: u32 = 4;
 /// requests behind sqlx's 30 s default.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often PostgreSQL checks, while a statement runs or waits for a lock,
+/// that the client is still there. Without the check, the backend of a server
+/// that exited holds its connection slot until the statement ends.
+const CLIENT_CHECK: (&str, &str) = ("client_connection_check_interval", "1s");
+
 /// Daimyo's database access: one RLS-enforced pool for request handlers, one
 /// `BYPASSRLS` pool for the cross-org loops (P6), a small `BYPASSRLS` pool
 /// reserved for authorization audits, a small lazy `BYPASSRLS` pool for
@@ -129,7 +134,9 @@ impl Store {
         engine_url: &str,
         copies: StreamCopies,
     ) -> Result<Self> {
-        let engine_options = copies.apply(PgConnectOptions::from_str(engine_url)?);
+        let engine_options = copies
+            .apply(PgConnectOptions::from_str(engine_url)?)
+            .options([CLIENT_CHECK]);
         let wakes = Arc::new(WakeBus::new(format!(
             "{:?}",
             (
@@ -141,7 +148,11 @@ impl Store {
         let api = waking(&wakes)
             .max_connections(10)
             .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-            .connect_with(copies.apply(PgConnectOptions::from_str(api_url)?))
+            .connect_with(
+                copies
+                    .apply(PgConnectOptions::from_str(api_url)?)
+                    .options([CLIENT_CHECK]),
+            )
             .await?;
         let engine = waking(&wakes)
             .max_connections(10)
@@ -333,13 +344,18 @@ impl Store {
 
     /// Closes the pools, waiting until every connection returns. Clones share
     /// the pools, so this closes theirs too.
+    ///
+    /// Every pool closes at once: a connection that never returns keeps this
+    /// call waiting but no other pool open, so the caller may bound it.
     pub async fn close(&self) {
-        self.api.close().await;
-        self.engine.close().await;
-        self.audit.close().await;
-        self.cleanup.close().await;
-        self.git_identity.close().await;
-        self.health.close().await;
+        tokio::join!(
+            self.api.close(),
+            self.engine.close(),
+            self.audit.close(),
+            self.cleanup.close(),
+            self.git_identity.close(),
+            self.health.close(),
+        );
     }
 
     /// Tries to take a session-level advisory lock on a dedicated connection

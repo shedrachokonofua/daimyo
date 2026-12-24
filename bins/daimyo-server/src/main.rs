@@ -10,6 +10,7 @@ mod wiring;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use tokio_util::sync::CancellationToken;
@@ -47,12 +48,35 @@ enum Command {
     Crds,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long the last spans get to reach the collector at exit.
+const TELEMETRY_FLUSH: Duration = Duration::from_secs(2);
+/// How long the runtime waits for blocking threads at exit.
+const RUNTIME_STOP: Duration = Duration::from_millis(500);
+
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the Tokio runtime starts");
+    let code = runtime.block_on(run());
+    // Dropping the runtime would wait for every blocking thread, however long.
+    runtime.shutdown_timeout(RUNTIME_STOP);
+    code
+}
+
+async fn run() -> ExitCode {
     install_crypto_provider();
     let cli = Cli::parse();
     // One global subscriber (§15.4): JSON logs, plus OTLP span export when
     // `[otel] endpoint` is set, so it is installed once the config is read.
+    let shutdown = CancellationToken::new();
+    let cancelled_at = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            shutdown.cancelled().await;
+            Instant::now()
+        }
+    });
     let (telemetry, outcome) = match cli.command {
         Command::Crds => (
             daimyo_telemetry::init(SERVICE, None),
@@ -62,7 +86,7 @@ async fn main() -> ExitCode {
         Command::Serve { roles, migrate } => match prepare(cli.config, roles) {
             Ok((config, roles)) => {
                 let telemetry = daimyo_telemetry::init(SERVICE, config.otel.endpoint.as_deref());
-                (telemetry, serve(config, roles, migrate).await)
+                (telemetry, serve(config, roles, migrate, &shutdown).await)
             }
             Err(error) => (daimyo_telemetry::init(SERVICE, None), Err(error)),
         },
@@ -75,7 +99,16 @@ async fn main() -> ExitCode {
         }
     };
     // Flushing blocks on the exporter's last batch.
-    let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
+    let flush = tokio::task::spawn_blocking(move || telemetry.shutdown());
+    if tokio::time::timeout(TELEMETRY_FLUSH, flush).await.is_err() {
+        tracing::warn!("shutdown deadline passed; cut the telemetry flush");
+    }
+    if shutdown.is_cancelled()
+        && let Ok(cancelled_at) = cancelled_at.await
+    {
+        let elapsed_ms = u64::try_from(cancelled_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(elapsed_ms, "shutdown complete");
+    }
     code
 }
 
@@ -108,12 +141,18 @@ fn prepare(
     Ok((config, roles))
 }
 
-/// Starts every selected role and waits for SIGTERM.
+/// Starts every selected role and runs them until `shutdown`, which SIGTERM and
+/// SIGINT cancel.
 ///
 /// With no role selected (`--roles none`, the Helm migrate Job) it only
 /// applies the migrations `--migrate` asks for and returns: NATS, OpenBao and
 /// Kubernetes are never contacted, so the Job needs none of their credentials.
-async fn serve(config: Config, roles: Roles, migrate: bool) -> Result<(), Error> {
+async fn serve(
+    config: Config,
+    roles: Roles,
+    migrate: bool,
+    shutdown: &CancellationToken,
+) -> Result<(), Error> {
     if migrate {
         daimyo_store::Store::migrate(&config.database.owner_url).await?;
         tracing::info!("migrations applied");
@@ -123,10 +162,9 @@ async fn serve(config: Config, roles: Roles, migrate: bool) -> Result<(), Error>
         return Ok(());
     }
 
-    let shutdown = CancellationToken::new();
     install_signal_handlers(shutdown.clone());
 
-    wiring::serve(config, roles, shutdown).await
+    wiring::serve(config, roles, shutdown.clone()).await
 }
 
 /// Cancels `shutdown` on the first SIGTERM or SIGINT.
@@ -196,8 +234,6 @@ enum Error {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     /// The dev config with its owner database at `owner` and NATS at a port
@@ -229,10 +265,13 @@ mod tests {
         let roles = Roles::parse_list("none").expect("none is a role list");
         // NATS is unreachable: a server that went on past the migrations
         // would fail (or hang) connecting to it.
-        let outcome =
-            tokio::time::timeout(Duration::from_secs(60), serve(config(&owner), roles, true))
-                .await
-                .expect("serve returns after migrating");
+        let shutdown = CancellationToken::new();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            serve(config(&owner), roles, true, &shutdown),
+        )
+        .await
+        .expect("serve returns after migrating");
         assert!(outcome.is_ok(), "{outcome:?}");
     }
 }
