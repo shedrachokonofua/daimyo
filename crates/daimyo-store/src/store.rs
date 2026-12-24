@@ -19,6 +19,11 @@ use crate::log_wake::WakeBus;
 /// The migrations in `./migrations`, embedded at build time.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// How the names of migrations begin that servers from before them can run
+/// beside (`0150_additive_…`): new tables and optional columns those servers
+/// never look at. [`Store::migrate`] accepts them from newer images.
+const ADDITIVE: &str = "additive ";
+
 /// The most connections the audit pool opens.
 ///
 /// Decision audits are short single-row transactions, so a handful serves every
@@ -195,6 +200,10 @@ impl Store {
     /// Runs the pending migrations as the schema owner, then rehashes any
     /// audit rows still on the pre-canonical chain version
     /// ([`crate::audit::rehash_legacy`]), which only the owner may rewrite.
+    ///
+    /// A database a newer image has migrated is accepted if each migration
+    /// this image lacks is newer than its own and [`ADDITIVE`]; any other
+    /// unknown one fails the call before anything changes.
     pub async fn migrate(owner_url: &str) -> Result<()> {
         let options = PgConnectOptions::from_str(owner_url)?
             .options([("lock_timeout", MIGRATE_LOCK_TIMEOUT)]);
@@ -202,7 +211,14 @@ impl Store {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        MIGRATOR.run(&pool).await?;
+        let mut migrator =
+            sqlx::migrate::Migrator::with_migrations(MIGRATOR.iter().cloned().collect());
+        let newer = newer_additive_migrations(&pool).await?;
+        if !newer.is_empty() {
+            tracing::warn!(versions = ?newer, "the database was migrated by a newer image, which only added to it");
+            migrator.set_ignore_missing(true);
+        }
+        migrator.run(&pool).await?;
         let mut conn = pool.acquire().await?;
         let rehashed = crate::audit::rehash_legacy(&mut conn).await?;
         if rehashed > 0 {
@@ -343,6 +359,34 @@ impl Store {
             Ok(None)
         }
     }
+}
+
+/// The applied migrations this image lacks, if it can run beside all of them;
+/// none otherwise.
+async fn newer_additive_migrations(pool: &PgPool) -> Result<Vec<i64>> {
+    let migrated: bool = sqlx::query_scalar("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
+        .fetch_one(pool)
+        .await?;
+    if !migrated {
+        return Ok(Vec::new());
+    }
+    let applied: Vec<(i64, String)> =
+        sqlx::query_as("SELECT version, description FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?;
+    let own_newest = MIGRATOR.iter().map(|own| own.version).max().unwrap_or(0);
+    let unknown: Vec<_> = applied
+        .into_iter()
+        .filter(|(version, _)| !MIGRATOR.version_exists(*version))
+        .collect();
+    let harmless = unknown
+        .iter()
+        .all(|(version, name)| *version > own_newest && name.starts_with(ADDITIVE));
+    Ok(if harmless {
+        unknown.into_iter().map(|(version, _)| version).collect()
+    } else {
+        Vec::new()
+    })
 }
 
 /// Pool options whose connections hand their committed wake marks to `wakes`

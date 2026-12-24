@@ -1,10 +1,10 @@
 -- Events a trigger consumer keeps failing on. Each is still being redelivered;
 -- the row says so, with the reason, and outlives the event in the stream.
 --
--- Back to a server without this migration: it runs fine beside the table, only
--- its migrate Job refuses the unknown version. Pin the older image with
--- migrate.enabled=false and leave the table. To let the older Job run again,
--- with every newer server stopped, as the owner (this deletes the rows):
+-- Back to an image from before this migration: it runs fine beside the table,
+-- but its migrate Job does not know "additive" names yet and refuses. Deploy it
+-- with migrate.enabled=false and leave the table. To let its Job run again, with
+-- every newer server stopped, as the owner (this deletes the rows):
 --   BEGIN;
 --   DROP TABLE trigger_failures;
 --   DELETE FROM _sqlx_migrations WHERE version = 150;

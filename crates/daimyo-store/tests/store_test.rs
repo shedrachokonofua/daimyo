@@ -201,6 +201,93 @@ async fn migrations_apply_to_an_empty_database() {
     assert_eq!(count, 0);
 }
 
+/// The way back to this image from a newer one: its migrate step accepts what
+/// the newer image only added, and refuses anything else.
+#[tokio::test]
+async fn an_older_image_accepts_only_additive_migrations_of_a_newer_one() {
+    let db = EmptyDb::create().await;
+    Store::migrate(&db.url).await.expect("migrate");
+    let mut owner = PgConnection::connect(&db.url).await.expect("connect");
+    for (version, description, accepted) in [
+        (9001, "additive notes", true),
+        (9002, "additive more notes", true),
+        (9003, "rename a column", false),
+        (0, "additive but older than this image", false),
+    ] {
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES ($1, $2, true, '', 0)",
+        )
+        .bind(version)
+        .bind(description)
+        .execute(&mut owner)
+        .await
+        .unwrap();
+        let result = Store::migrate(&db.url).await;
+        assert_eq!(result.is_ok(), accepted, "{description}: {result:?}");
+        if !accepted {
+            sqlx::query("DELETE FROM _sqlx_migrations WHERE version = $1")
+                .bind(version)
+                .execute(&mut owner)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// An additive migration changes nothing a server from before it relies on.
+/// This catches the plain mistakes; whether an older server can really run
+/// beside it stays the author's call.
+#[test]
+fn additive_migrations_only_add() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/migrations");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.contains("_additive_") {
+            continue;
+        }
+        checked += 1;
+        let sql = std::fs::read_to_string(&path).unwrap();
+        let sql: String = sql
+            .lines()
+            .map(|line| line.split("--").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
+        for statement in sql.split(';') {
+            let words = statement.split_whitespace().collect::<Vec<_>>().join(" ");
+            let adds = words.is_empty()
+                || [
+                    "BEGIN",
+                    "COMMIT",
+                    "CREATE TABLE ",
+                    "CREATE INDEX ",
+                    "CREATE POLICY ",
+                    "GRANT ",
+                    "COMMENT ",
+                    "ALTER TABLE ",
+                ]
+                .iter()
+                .any(|start| words.starts_with(start));
+            let changes = words.starts_with("ALTER TABLE ")
+                && ([
+                    " DROP ",
+                    " RENAME ",
+                    " ALTER ",
+                    " ADD CONSTRAINT ",
+                    " ADD CHECK ",
+                ]
+                .iter()
+                .any(|word| words["ALTER TABLE".len()..].contains(word))
+                    || (words.contains(" NOT NULL") && !words.contains(" DEFAULT ")));
+            assert!(adds && !changes, "{name} does more than add: {words}");
+        }
+    }
+    assert!(checked > 0);
+}
+
 #[tokio::test]
 async fn rls_keeps_the_api_role_inside_its_org() {
     let empty = EmptyDb::create().await;
