@@ -786,22 +786,22 @@ async fn daimyo_and_moira_gateway_integration() {
 
     let ctx_for =
         |session: &SessionId, deadline: chrono::DateTime<Utc>| daimyo_broker::MintContext {
-        org: org.clone(),
-        project: project.clone(),
-        agent: agent.clone(),
-        revision: revision.clone(),
-        workload: Workload::Session(session.clone()),
-        session: Some(session.clone()),
-        deadline,
-        trigger: trigger.clone(),
-        trust: daimyo_types::crd::AgentTrust::Private,
-        effective_model: None,
-        narrowed_models: None,
-        model_fallbacks: Default::default(),
-        shared_user: None,
-        model_budget_cap_usd: None,
-        swarm: None,
-    };
+            org: org.clone(),
+            project: project.clone(),
+            agent: agent.clone(),
+            revision: revision.clone(),
+            workload: Workload::Session(session.clone()),
+            session: Some(session.clone()),
+            deadline,
+            trigger: trigger.clone(),
+            trust: daimyo_types::crd::AgentTrust::Private,
+            effective_model: None,
+            narrowed_models: None,
+            model_fallbacks: Default::default(),
+            shared_user: None,
+            model_budget_cap_usd: None,
+            swarm: None,
+        };
 
     let grants_a = broker
         .mint(
@@ -940,7 +940,10 @@ async fn daimyo_and_moira_gateway_integration() {
     assert_eq!(resp_b.status(), 200);
     let body_b = resp_b.text().await.unwrap();
     assert!(body_b.contains("beta-only"), "body_b: {body_b}");
-    assert!(!body_b.contains("alpha-only"), "cross-principal leak in body_b");
+    assert!(
+        !body_b.contains("alpha-only"),
+        "cross-principal leak in body_b"
+    );
     assert_eq!(
         p1.count() - p1_before_idem,
         2,
@@ -954,7 +957,10 @@ async fn daimyo_and_moira_gateway_integration() {
     .fetch_one(&mut moira_pg)
     .await
     .unwrap();
-    assert_eq!(idem_rows, 2, "expected distinct inference rows per principal");
+    assert_eq!(
+        idem_rows, 2,
+        "expected distinct inference rows per principal"
+    );
 
     // 3. Wrong audience is refused with HTTP 401 and zero provider calls.
     let before_wrong_aud = p1.count() + p2.count();
@@ -993,7 +999,11 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
-    assert_eq!(wrong_aud_resp.status(), 401, "wrong audience must return 401");
+    assert_eq!(
+        wrong_aud_resp.status(),
+        401,
+        "wrong audience must return 401"
+    );
     assert_eq!(
         p1.count() + p2.count(),
         before_wrong_aud,
@@ -1107,19 +1117,26 @@ async fn daimyo_and_moira_gateway_integration() {
         body_402["error"]["type"], "allowance",
         "expected typed allowance 402: {body_402}"
     );
-    assert_eq!(p1.count() + p2.count(), before_402, "402 must not call provider");
+    assert_eq!(
+        p1.count() + p2.count(),
+        before_402,
+        "402 must not call provider"
+    );
     let spent_after: f64 =
         sqlx::query_scalar("SELECT spent::float8 FROM gateway.allowance WHERE id = $1")
             .bind(&alw_id)
             .fetch_one(&mut moira_pg)
             .await
             .unwrap();
-    assert_eq!(spent_after, spent_before, "earlier spend must survive renewal");
+    assert_eq!(
+        spent_after, spent_before,
+        "earlier spend must survive renewal"
+    );
 
     // 5. 429 from account-1 succeeds on account-2 with exactly 1 request from Daimyo.
     sidecar.stop();
     drop(sidecar);
-    sidecar = start_sidecar(&sidecar_bin, &grants_path, &grants_a).await;
+    let _sidecar = start_sidecar(&sidecar_bin, &grants_path, &grants_a).await;
     let p1_before_429 = p1.count();
     let p2_before_429 = p2.count();
     let inf_before_429: i64 = sqlx::query_scalar("SELECT count(*)::bigint FROM gateway.inference")

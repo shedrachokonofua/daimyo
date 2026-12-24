@@ -19,13 +19,38 @@ git clone --no-checkout "$MOIRA_URL" "$MOIRA_DIR"
 git -C "$MOIRA_DIR" fetch --depth=1 origin "$MOIRA_COMMIT" 2>/dev/null || git -C "$MOIRA_DIR" fetch origin
 git -C "$MOIRA_DIR" checkout --detach "$MOIRA_COMMIT"
 
-# 2. Check Bun runtime and install Moira's locked production dependencies.
+# 2. Ensure Bun matches so/moira's lockfileVersion 2 runtime (1.5.0).
+MOIRA_BUN_VERSION="${MOIRA_BUN_VERSION:-1.5.0}"
 BUN_BIN="$(command -v bun || true)"
-if [ -z "$BUN_BIN" ]; then
-  echo "bun is required to run so/moira" >&2
-  exit 1
+CURRENT_BUN_VERSION=""
+if [ -n "$BUN_BIN" ]; then
+  CURRENT_BUN_VERSION="$("$BUN_BIN" --version 2>/dev/null || true)"
 fi
-echo "Using bun $($BUN_BIN --version) at $BUN_BIN"
+if [ "$CURRENT_BUN_VERSION" != "$MOIRA_BUN_VERSION" ]; then
+  echo "Installing Bun v$MOIRA_BUN_VERSION (found ${CURRENT_BUN_VERSION:-none})"
+  if command -v unzip >/dev/null 2>&1; then
+    curl -fsSL https://bun.sh/install | BUN_INSTALL="$WORK_DIR/bun" bash -s -- "bun-v$MOIRA_BUN_VERSION"
+    BUN_BIN="$WORK_DIR/bun/bin/bun"
+  else
+    case "$(uname -m)" in
+      x86_64) bun_arch="x64" ;;
+      aarch64|arm64) bun_arch="aarch64" ;;
+      *) echo "unsupported arch for Bun download: $(uname -m)" >&2; exit 1 ;;
+    esac
+    py_bin="$(command -v python3 || command -v /opt/awscli/bin/python || true)"
+    if [ -z "$py_bin" ]; then
+      echo "neither unzip nor python3 is available to extract Bun v$MOIRA_BUN_VERSION" >&2
+      exit 1
+    fi
+    mkdir -p "$WORK_DIR/bun/bin"
+    curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${MOIRA_BUN_VERSION}/bun-linux-${bun_arch}.zip" -o "$WORK_DIR/bun.zip"
+    "$py_bin" -m zipfile -e "$WORK_DIR/bun.zip" "$WORK_DIR/bun-extract"
+    mv "$WORK_DIR/bun-extract/bun-linux-${bun_arch}/bun" "$WORK_DIR/bun/bin/bun"
+    chmod +x "$WORK_DIR/bun/bin/bun"
+    BUN_BIN="$WORK_DIR/bun/bin/bun"
+  fi
+fi
+echo "Using bun $("$BUN_BIN" --version) at $BUN_BIN"
 (cd "$MOIRA_DIR" && "$BUN_BIN" install --frozen-lockfile --production)
 printf '[install]\nauto = "disable"\n' > "$MOIRA_DIR/bunfig.toml"
 
