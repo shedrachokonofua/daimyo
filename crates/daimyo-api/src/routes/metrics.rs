@@ -36,7 +36,8 @@ pub fn metrics_router(state: crate::state::ApiState) -> axum::Router {
 }
 
 /// Recomputes the gauges per org: `active_tasks`, `active_sandboxes`,
-/// `active_sessions`, `approvals_open` and `outbox_failing_rows` from the
+/// `active_sessions`, `approvals_open`, `outbox_failing_rows` and
+/// `trigger_events_failing` from the
 /// store, so every replica reports the org's true count, then
 /// `trigger_consumer_pending` from JetStream once the transaction is done.
 async fn refresh_store_gauges(state: &crate::state::ApiState) {
@@ -53,6 +54,10 @@ async fn refresh_store_gauges(state: &crate::state::ApiState) {
         Err(_) => return,
     };
     let mut failing: HashMap<String, i64> = daimyo_store::outbox::count_failing_by_org(&mut tx)
+        .await
+        .map(|counts| counts.into_iter().collect())
+        .unwrap_or_default();
+    let mut events: HashMap<String, i64> = daimyo_store::trigger_failures::count_by_org(&mut tx)
         .await
         .map(|counts| counts.into_iter().collect())
         .unwrap_or_default();
@@ -75,6 +80,8 @@ async fn refresh_store_gauges(state: &crate::state::ApiState) {
         metrics.set_approvals_open(org.as_str(), approvals);
         let failing_rows = failing.remove(org.as_str()).unwrap_or(0);
         metrics.set_outbox_failing_rows(org.as_str(), failing_rows);
+        let failing_events = events.remove(org.as_str()).unwrap_or(0);
+        metrics.set_trigger_events_failing(org.as_str(), failing_events);
     }
     // Rows of orgs no longer listed still count, so they cannot fail unseen.
     for (org_id, count) in failing {

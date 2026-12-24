@@ -58,6 +58,7 @@ pub mod task_events;
 pub mod tasks;
 pub mod timers;
 pub mod transcripts;
+pub mod trigger_failures;
 pub mod vfs;
 pub mod workflow_runs;
 pub mod workflow_steps;

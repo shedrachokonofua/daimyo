@@ -1736,25 +1736,10 @@ async fn an_event_waits_while_the_triggers_cannot_be_read() {
     assert_eq!(runs_of(&world, "started").await, 1);
 }
 
-/// A stored batch survives a flush during which the triggers cannot be read.
-#[tokio::test]
-async fn a_batch_waits_while_the_triggers_cannot_be_read() {
-    let world = World::new(&[]).await;
-    let subject = format!("daimyo.{}.ext.ci", world.org);
-    world
-        .mirror_workflow(
-            "batched",
-            json!({
-                "project": "siege",
-                "input": {"schema": {"type": "object"}},
-                "triggers": [{"subject": subject.clone(), "batchWindow": "1s"}],
-                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
-            }),
-        )
-        .await;
-    let consumer = world.consumer();
+/// Stores a batch of one event for the workflow `batched`, already due.
+async fn store_due_batch(world: &World, subject: &str) {
     let mut tx = world.store.engine_tx().await.expect("tx");
-    let event = serde_json::to_value(ext_event(&world, &subject)).expect("event");
+    let event = serde_json::to_value(ext_event(world, subject)).expect("event");
     let past = chrono::Utc::now() - chrono::Duration::seconds(1);
     daimyo_store::workflow_trigger_batches::enqueue_trigger_batch(
         &mut tx,
@@ -1774,6 +1759,33 @@ async fn a_batch_waits_while_the_triggers_cannot_be_read() {
     .await
     .expect("enqueue");
     tx.commit().await.expect("commit");
+}
+
+/// Runs `sql` as the database owner.
+async fn owner_sql(world: &World, sql: &'static str) {
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    sqlx::raw_sql(sql).execute(&mut *tx).await.expect(sql);
+    tx.commit().await.expect("commit");
+}
+
+/// A stored batch survives a flush during which the triggers cannot be read.
+#[tokio::test]
+async fn a_batch_waits_while_the_triggers_cannot_be_read() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.ci", world.org);
+    world
+        .mirror_workflow(
+            "batched",
+            json!({
+                "project": "siege",
+                "input": {"schema": {"type": "object"}},
+                "triggers": [{"subject": subject.clone(), "batchWindow": "1s"}],
+                "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+            }),
+        )
+        .await;
+    let consumer = world.consumer();
+    store_due_batch(&world, &subject).await;
     let flushed = with_unreadable_triggers(&world, consumer.flush_due_batches(&world.org)).await;
     assert!(flushed.is_err(), "the failure is reported: {flushed:?}");
     assert_eq!(
@@ -1809,4 +1821,119 @@ async fn a_redelivered_event_starts_no_second_batch() {
         world.drain(&consumer, delivery).await;
         assert_eq!(runs_of(&world, "batched").await, 1, "delivery {delivery}");
     }
+}
+
+fn started_workflow(subject: &str) -> Value {
+    json!({
+        "project": "siege",
+        "input": {"schema": {"type": "object"}},
+        "triggers": [{"subject": subject}],
+        "steps": [{"id": "wait", "timer": {"duration": "1h"}}],
+    })
+}
+
+/// An event that fails more often than JetStream's old limit of ten deliveries
+/// is recorded with its reason, still delivered, and forgotten once it works.
+#[tokio::test]
+async fn an_event_that_keeps_failing_is_recorded_and_not_given_up() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.ci", world.org);
+    world
+        .mirror_workflow("started", started_workflow(&subject))
+        .await;
+    let consumer = world.consumer().with_ack_wait(Duration::from_millis(50));
+    let failures = async || {
+        let mut tx = world.store.engine_tx().await.expect("tx");
+        daimyo_store::trigger_failures::count_by_org(&mut tx)
+            .await
+            .expect("count")
+    };
+    owner_sql(
+        &world,
+        "ALTER TABLE idempotency_keys RENAME TO idempotency_keys_away",
+    )
+    .await;
+    world.publish(&ext_event(&world, &subject), &subject).await;
+    world.drain(&consumer, 9).await;
+    assert_eq!(failures().await, [], "nine failures are not yet reported");
+    world.drain(&consumer, 12).await;
+    assert_eq!(failures().await, [(world.org.to_string(), 1)]);
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let (reason, deliveries, event): (String, i64, Value) =
+        sqlx::query_as("SELECT reason, deliveries, event FROM trigger_failures")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("row");
+    drop(tx);
+    assert!(reason.starts_with("workflow started: "), "{reason}");
+    assert!(deliveries >= 12, "{deliveries}");
+    assert_eq!(event["data"], json!({"alert": "cpu"}));
+
+    owner_sql(
+        &world,
+        "ALTER TABLE idempotency_keys_away RENAME TO idempotency_keys",
+    )
+    .await;
+    world.drain(&consumer, 13).await;
+    assert_eq!(runs_of(&world, "started").await, 1);
+    assert_eq!(failures().await, []);
+}
+
+/// A consumer an older release created gives up after ten deliveries, until
+/// this release first polls it.
+#[tokio::test]
+async fn an_existing_consumer_loses_its_delivery_limit() {
+    let world = World::new(&[]).await;
+    let stream = world
+        .nats
+        .for_org(&world.org)
+        .get_stream(format!("TRIGGERS-{}", world.org))
+        .await
+        .expect("stream");
+    let durable = format!("triggers-{}", world.org);
+    stream
+        .create_consumer(async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(durable.clone()),
+            filter_subject: format!("daimyo.{}.ext.>", world.org),
+            ack_wait: Duration::from_secs(30),
+            max_deliver: 10,
+            ..Default::default()
+        })
+        .await
+        .expect("old consumer");
+    world.consumer().poll_org(&world.org).await.expect("poll");
+    let info = stream.consumer_info(&durable).await.expect("info");
+    assert_eq!(info.config.max_deliver, -1);
+}
+
+/// The run and the end of its batch are one transaction: when the batch cannot
+/// be deleted there is no run either, and two flushes at once start one.
+#[tokio::test]
+async fn a_batch_ends_with_the_transaction_that_stores_its_run() {
+    let world = World::new(&[]).await;
+    let subject = format!("daimyo.{}.ext.ci", world.org);
+    let mut spec = started_workflow(&subject);
+    spec["triggers"][0]["batchWindow"] = json!("1s");
+    world.mirror_workflow("batched", spec).await;
+    store_due_batch(&world, &subject).await;
+    let consumer = world.consumer();
+    owner_sql(
+        &world,
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$;
+         CREATE TRIGGER refuse BEFORE DELETE ON workflow_trigger_batches
+             FOR EACH ROW EXECUTE FUNCTION refuse();",
+    )
+    .await;
+    let flush = async || consumer.flush_due_batches(&world.org).await.expect("flush");
+    assert_eq!(flush().await, 0);
+    assert_eq!(runs_of(&world, "batched").await, 0);
+    owner_sql(
+        &world,
+        "DROP TRIGGER refuse ON workflow_trigger_batches; DROP FUNCTION refuse();",
+    )
+    .await;
+    let (first, second) = tokio::join!(flush(), flush());
+    assert_eq!(first + second, 1);
+    assert_eq!(runs_of(&world, "batched").await, 1);
 }

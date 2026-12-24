@@ -2,8 +2,9 @@
 //!
 //! Matching trigger events with `batchWindow` are atomically appended to an
 //! open Postgres batch keyed by `(org, workflow, trigger_index, trigger_key)`.
-//! Multi-replica flush workers claim due batches with `FOR UPDATE SKIP LOCKED`
-//! so a batch is consumed and started at most once.
+//! Multi-replica flush workers lock a due batch with `FOR UPDATE SKIP LOCKED`
+//! and delete it in the transaction that stores its run, so a batch starts
+//! exactly one run.
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -132,74 +133,72 @@ pub async fn enqueue_trigger_batch(
     Ok(row)
 }
 
-/// Atomically claims and deletes up to `limit` batches in `org` whose
-/// `flush_at <= now` OR `event_count >= max_events`, using
-/// `FOR UPDATE SKIP LOCKED` so concurrent replicas never double-claim a batch.
-pub async fn claim_due_trigger_batches(
+/// The `(id, workflow, trigger_index)` of up to `limit` batches in `org` whose
+/// `flush_at <= now` or `event_count >= max_events`. Takes no lock: each is
+/// claimed on its own with [`claim_trigger_batch`].
+pub async fn due_trigger_batches(
     conn: &mut PgConnection,
     org: &str,
     now: DateTime<Utc>,
     max_events: i32,
     limit: i64,
-) -> Result<Vec<WorkflowTriggerBatchRow>> {
-    let rows = sqlx::query_as::<_, WorkflowTriggerBatchRow>(
-        r#"
-        DELETE FROM workflow_trigger_batches
-        WHERE id IN (
-            SELECT id
-            FROM workflow_trigger_batches
-            WHERE org = $1
-              AND (flush_at <= $2 OR event_count >= $3)
-            ORDER BY flush_at, id
-            FOR UPDATE SKIP LOCKED
-            LIMIT $4
-        )
-        RETURNING id, org, workflow, project, trigger_index, trigger_key,
-                  events, event_count, flush_at, created_at
-        "#,
+) -> Result<Vec<(String, String, i32)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, workflow, trigger_index FROM workflow_trigger_batches
+         WHERE org = $1 AND (flush_at <= $2 OR event_count >= $3)
+         ORDER BY flush_at, id LIMIT $4",
     )
     .bind(org)
     .bind(now)
     .bind(max_events)
     .bind(limit)
     .fetch_all(conn)
-    .await?;
-    Ok(rows)
+    .await?)
 }
 
-/// Re-inserts a claimed batch when a flush is deferred (e.g. `onOverlap: queue`
-/// or a transient admission error), merging ahead of any events that arrived
-/// while the flush attempt ran.
-pub async fn requeue_trigger_batch(
+/// Locks a batch that is still due, for the caller's transaction. `None` when
+/// another replica holds or has flushed it. An event for the same key waits
+/// until the transaction ends, then joins this batch or opens the next one.
+pub async fn claim_trigger_batch(
     conn: &mut PgConnection,
-    batch: &WorkflowTriggerBatchRow,
-    retry_at: DateTime<Utc>,
-) -> Result<()> {
-    sqlx::query(
-        r#"
-        INSERT INTO workflow_trigger_batches (
-            id, org, workflow, project, trigger_index, trigger_key,
-            events, event_count, flush_at, created_at
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        ON CONFLICT (org, workflow, trigger_index, trigger_key)
-        DO UPDATE SET
-            events = $7::jsonb || workflow_trigger_batches.events,
-            event_count = $8 + workflow_trigger_batches.event_count,
-            flush_at = LEAST(workflow_trigger_batches.flush_at, $9)
-        "#,
+    id: &str,
+    now: DateTime<Utc>,
+    max_events: i32,
+) -> Result<Option<WorkflowTriggerBatchRow>> {
+    Ok(sqlx::query_as(
+        "SELECT id, org, workflow, project, trigger_index, trigger_key,
+                events, event_count, flush_at, created_at
+         FROM workflow_trigger_batches
+         WHERE id = $1 AND (flush_at <= $2 OR event_count >= $3)
+         FOR UPDATE SKIP LOCKED",
     )
-    .bind(&batch.id)
-    .bind(&batch.org)
-    .bind(&batch.workflow)
-    .bind(&batch.project)
-    .bind(batch.trigger_index)
-    .bind(&batch.trigger_key)
-    .bind(&batch.events)
-    .bind(batch.event_count)
-    .bind(retry_at)
-    .bind(batch.created_at)
-    .execute(conn)
-    .await?;
+    .bind(id)
+    .bind(now)
+    .bind(max_events)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Deletes a claimed batch, in the transaction that settles it.
+pub async fn delete_trigger_batch(conn: &mut PgConnection, id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM workflow_trigger_batches WHERE id = $1")
+        .bind(id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Keeps a claimed batch for a later flush (`onOverlap: queue`, or a transient
+/// admission error).
+pub async fn postpone_trigger_batch(
+    conn: &mut PgConnection,
+    id: &str,
+    until: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query("UPDATE workflow_trigger_batches SET flush_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(until)
+        .execute(conn)
+        .await?;
     Ok(())
 }

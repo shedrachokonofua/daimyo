@@ -138,32 +138,58 @@ impl WorkflowAdmission {
         req: StartWorkflow,
         trigger_key: Option<TriggerKeyPolicy>,
     ) -> Result<StartTriggeredOutcome, Problem> {
+        self.authorize_start(principal, &req.org, &req.project, &req.workflow)
+            .await?;
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let outcome = self.start_in(&mut tx, principal, req, trigger_key).await?;
+        if matches!(outcome, StartTriggeredOutcome::Started(_)) {
+            tx.commit().await.map_err(into_problem)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Authorizes `principal` to start `workflow`.
+    pub(crate) async fn authorize_start(
+        &self,
+        principal: &Principal,
+        org: &OrgName,
+        project: &daimyo_types::ids::ProjectName,
+        workflow: &str,
+    ) -> Result<(), Problem> {
         self.authorize(
             principal,
             Action::WorkflowStart,
             Resource::Workflow {
-                org: req.org.clone(),
-                project: req.project.clone(),
-                workflow: req.workflow.clone(),
+                org: org.clone(),
+                project: project.clone(),
+                workflow: workflow.to_owned(),
             },
         )
-        .await?;
-        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        .await
+    }
+
+    /// Starts an authorized run in the caller's transaction, which the caller
+    /// commits. Only `Started` writes anything.
+    pub(crate) async fn start_in(
+        &self,
+        tx: &mut PgConnection,
+        principal: &Principal,
+        req: StartWorkflow,
+        trigger_key: Option<TriggerKeyPolicy>,
+    ) -> Result<StartTriggeredOutcome, Problem> {
         if let Some(key) = &req.idempotency_key
-            && let Some(existing) =
-                idempotency::get(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
-                    .await
-                    .map_err(into_problem)?
+            && let Some(existing) = idempotency::get(tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
+                .await
+                .map_err(into_problem)?
         {
-            return load_view(&mut tx, &existing)
+            return load_view(tx, &existing)
                 .await
                 .map(|view| StartTriggeredOutcome::Started(Box::new(view)));
         }
-        let (row, spec_hash) =
-            workflows::get_with_spec_hash(&mut tx, req.org.as_str(), &req.workflow)
-                .await
-                .map_err(into_problem)?
-                .ok_or_else(|| not_found("workflow", &req.workflow))?;
+        let (row, spec_hash) = workflows::get_with_spec_hash(tx, req.org.as_str(), &req.workflow)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow", &req.workflow))?;
         if row.project != req.project.as_str() {
             return Err(not_found("workflow", &req.workflow));
         }
@@ -190,19 +216,18 @@ impl WorkflowAdmission {
                     .map_err(into_problem)?;
                 if let Some(key) = &req.idempotency_key
                     && let Some(existing) =
-                        idempotency::get(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
+                        idempotency::get(tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key)
                             .await
                             .map_err(into_problem)?
                 {
                     return Ok(StartTriggeredOutcome::Started(Box::new(
-                        load_view(&mut tx, &existing).await?,
+                        load_view(tx, &existing).await?,
                     )));
                 }
                 if let Some(active)=sqlx::query_scalar::<_,String>("SELECT active_run_id FROM workflow_trigger_keys WHERE org=$1 AND workflow=$2 AND trigger_key=$3 AND active_run_id IS NOT NULL FOR UPDATE").bind(req.org.as_str()).bind(&req.workflow).bind(&policy.key).fetch_optional(&mut *tx).await.map_err(into_problem)?{
- crate::signals::deliver(&mut tx,&active,&principal.sub(),req.idempotency_key.as_deref(),name,&req.input,true).await?;
- if let Some(key)=&req.idempotency_key{idempotency::insert(&mut tx,req.org.as_str(),IDEMPOTENCY_SCOPE,key,&active).await.map_err(into_problem)?;}
- let view=load_view(&mut tx,&active).await?;
- tx.commit().await.map_err(into_problem)?;
+ crate::signals::deliver(tx,&active,&principal.sub(),req.idempotency_key.as_deref(),name,&req.input,true).await?;
+ if let Some(key)=&req.idempotency_key{idempotency::insert(tx,req.org.as_str(),IDEMPOTENCY_SCOPE,key,&active).await.map_err(into_problem)?;}
+ let view=load_view(tx,&active).await?;
  return Ok(StartTriggeredOutcome::Started(Box::new(view)));
  }
             }
@@ -210,7 +235,7 @@ impl WorkflowAdmission {
                 .cooldown
                 .map(|cooldown| now + cooldown.to_time_delta());
             match workflow_trigger_keys::acquire_trigger_key(
-                &mut tx,
+                tx,
                 req.org.as_str(),
                 &req.workflow,
                 &policy.key,
@@ -237,7 +262,7 @@ impl WorkflowAdmission {
             .or_else(|| Some(now + chrono::Duration::hours(24)));
         let trigger = serde_json::to_value(&req.trigger).map_err(into_problem)?;
         workflow_runs::insert(
-            &mut tx,
+            tx,
             &NewWorkflowRun {
                 id: id.clone(),
                 org: req.org.as_str().to_owned(),
@@ -254,17 +279,17 @@ impl WorkflowAdmission {
         .await
         .map_err(into_problem)?;
         if let Some(hash) = spec_hash.as_deref() {
-            workflow_runs::set_spec_hash(&mut tx, &id, hash)
+            workflow_runs::set_spec_hash(tx, &id, hash)
                 .await
                 .map_err(into_problem)?;
         }
         if let Some(key) = &req.idempotency_key {
-            idempotency::insert(&mut tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
+            idempotency::insert(tx, req.org.as_str(), IDEMPOTENCY_SCOPE, key, &id)
                 .await
                 .map_err(into_problem)?;
         }
         emit_run(
-            &mut tx,
+            tx,
             &req.org,
             &req.project,
             &req.workflow,
@@ -273,8 +298,7 @@ impl WorkflowAdmission {
             None,
         )
         .await?;
-        let view = load_view(&mut tx, &id).await?;
-        tx.commit().await.map_err(into_problem)?;
+        let view = load_view(tx, &id).await?;
         Ok(StartTriggeredOutcome::Started(Box::new(view)))
     }
 

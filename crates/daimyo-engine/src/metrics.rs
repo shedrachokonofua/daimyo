@@ -321,6 +321,7 @@ pub struct Metrics {
     outcome_grades_total: IntCounterVec,
     token_exchanges_total: IntCounterVec,
     outbox_failing_rows: IntGaugeVec,
+    trigger_events_failing: IntGaugeVec,
     outbox_dead_rows_total: IntCounterVec,
     pub(crate) supervision: IntGaugeVec,
     /// Cluster-wide harness counts read to staff a role under a harness cap.
@@ -544,6 +545,14 @@ impl Metrics {
             &["org"],
         )
         .expect("metric names are valid");
+        let trigger_events_failing = IntGaugeVec::new(
+            prometheus::Opts::new(
+                "daimyo_trigger_events_failing",
+                "Events a trigger consumer has failed on ten times or more, in the last 30 days.",
+            ),
+            &["org"],
+        )
+        .expect("metric names are valid");
         let outbox_dead_rows_total = IntCounterVec::new(
             prometheus::Opts::new(
                 "daimyo_outbox_dead_rows_total",
@@ -630,6 +639,7 @@ impl Metrics {
             trigger_consumer_pending.clone(),
             approvals_open.clone(),
             outbox_failing_rows.clone(),
+            trigger_events_failing.clone(),
         ] {
             registry
                 .register(Box::new(collector))
@@ -677,6 +687,7 @@ impl Metrics {
             outcome_grades_total,
             token_exchanges_total,
             outbox_failing_rows,
+            trigger_events_failing,
             outbox_dead_rows_total,
             supervision,
             harness_load_counts_total,
@@ -944,6 +955,13 @@ impl Metrics {
             .set(count);
     }
 
+    /// Sets the failing-trigger-event gauge for `org`.
+    pub fn set_trigger_events_failing(&self, org: &str, count: i64) {
+        self.trigger_events_failing
+            .with_label_values(&[org])
+            .set(count);
+    }
+
     /// Records whether NATS answered the last readiness check.
     pub fn set_nats_up(&self, up: bool) {
         self.nats_up.set(i64::from(up));
@@ -1084,6 +1102,7 @@ mod tests {
         metrics.set_trigger_pending("o", 2);
         metrics.set_approvals_open("o", 4);
         metrics.set_outbox_failing_rows("o", 1);
+        metrics.set_trigger_events_failing("o", 1);
         metrics.observe_outbox_lag("o", 0.5);
         metrics.observe_schedule_fire("o", "agent", "fired");
         metrics.observe_schedule_slots_skipped("o", 2);
@@ -1111,6 +1130,7 @@ mod tests {
             "daimyo_workflow_steps_total",
             "daimyo_approvals_open",
             "daimyo_outbox_failing_rows",
+            "daimyo_trigger_events_failing",
             "daimyo_schedule_fires_total",
             "daimyo_schedule_slots_skipped_total",
             "daimyo_memory_versions_total",
