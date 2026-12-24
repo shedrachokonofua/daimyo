@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-MOIRA_COMMIT="${MOIRA_PINNED_SHA:-50b30476be4cf1bcd432ff07621be7f097acf882}"
+MOIRA_COMMIT="${MOIRA_PINNED_SHA:-4eb87ba6983007531acccf6b1f62e0a9b480a1f7}"
 MOIRA_URL="${MOIRA_GIT_URL:-${CI_SERVER_URL:?CI_SERVER_URL or MOIRA_GIT_URL is required}/so/moira.git}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/daimyo-moira-int.XXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT

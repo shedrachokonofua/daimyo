@@ -1,6 +1,6 @@
 //! End-to-end integration proof running real Daimyo code (`Broker::mint`,
 //! `TaskTokenIssuer`, `LocalSigner`, and the compiled `daimyo-sidecar` proxy)
-//! against real Moira (`50b30476be4cf1bcd432ff07621be7f097acf882`), real
+//! against real Moira (`4eb87ba6983007531acccf6b1f62e0a9b480a1f7`), real
 //! PostgreSQL 17, and controlled raw-TCP fake providers.
 //!
 //! Invoked by `scripts/ci-moira-integration.sh` in the `moira-integration` CI
@@ -101,14 +101,29 @@ enum ProviderReply {
 #[derive(Clone)]
 struct FakeProvider {
     requests: Arc<AtomicUsize>,
+    probe_requests: Arc<AtomicUsize>,
     replies: Arc<Mutex<VecDeque<ProviderReply>>>,
     default_reply: ProviderReply,
+}
+
+fn is_moira_probe(body: &[u8]) -> bool {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(messages) = parsed.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    messages.len() == 1
+        && messages[0].get("role").and_then(Value::as_str) == Some("user")
+        && messages[0].get("content").and_then(Value::as_str) == Some("moira health probe")
+        && parsed.get("max_tokens").and_then(Value::as_u64) == Some(16)
 }
 
 impl FakeProvider {
     fn new(default_reply: ProviderReply) -> Self {
         Self {
             requests: Arc::new(AtomicUsize::new(0)),
+            probe_requests: Arc::new(AtomicUsize::new(0)),
             replies: Arc::new(Mutex::new(VecDeque::new())),
             default_reply,
         }
@@ -126,12 +141,18 @@ impl FakeProvider {
         self.requests.load(Ordering::SeqCst)
     }
 
+    fn probe_count(&self) -> usize {
+        self.probe_requests.load(Ordering::SeqCst)
+    }
+
     async fn spawn(self) -> (String, tokio::task::JoinHandle<()>) {
+        const PROVIDER_PREFIX: &str = "/provider/v1";
+        const EXPECTED_PATH: &str = "/provider/v1/chat/completions";
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake provider");
         let addr = listener.local_addr().expect("local addr");
-        let base = format!("http://{addr}");
+        let base = format!("http://{addr}{PROVIDER_PREFIX}");
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -139,7 +160,39 @@ impl FakeProvider {
                 };
                 let state = self.clone();
                 tokio::spawn(async move {
-                    if read_http_request(&mut stream).await.is_none() {
+                    let Some((head, body)) = read_http_request(&mut stream).await else {
+                        return;
+                    };
+                    let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+                    let method = request_line.next().unwrap_or("");
+                    let target = request_line.next().unwrap_or("");
+                    if method != "POST" || target != EXPECTED_PATH {
+                        let err_body = json!({
+                            "error": { "message": format!("unexpected request {method} {target}") }
+                        })
+                        .to_string();
+                        write_provider_reply(
+                            &mut stream,
+                            ProviderReply::Status {
+                                code: 404,
+                                body: err_body,
+                                retry_after: None,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    if is_moira_probe(&body) {
+                        state.probe_requests.fetch_add(1, Ordering::SeqCst);
+                        write_provider_reply(
+                            &mut stream,
+                            ProviderReply::Json {
+                                text: "ok".to_owned(),
+                                prompt_tokens: 4,
+                                completion_tokens: 2,
+                            },
+                        )
+                        .await;
                         return;
                     }
                     state.requests.fetch_add(1, Ordering::SeqCst);
@@ -367,6 +420,29 @@ async fn wait_for_http_200(url: &str, timeout: Duration) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("timed out waiting for {url} -> 200 (last: {last})");
+}
+
+async fn wait_for_account_recovered(pg: &mut PgConnection, account_id: &str, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let state: Option<(String, bool)> = sqlx::query_as(
+            "SELECT breakers::text, \
+             NOT EXISTS (SELECT 1 FROM jsonb_each_text(breakers) AS e(k, v) WHERE e.v = 'open') \
+             FROM gateway.account_owner WHERE account_id = $1",
+        )
+        .bind(account_id)
+        .fetch_optional(&mut *pg)
+        .await
+        .unwrap();
+        if let Some((_, true)) = state {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {account_id} breaker recovery (last state: {state:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 async fn wait_for_inference_finalized(pg: &mut PgConnection, idempotency_key: &str) -> String {
@@ -1209,6 +1285,12 @@ async fn daimyo_and_moira_gateway_integration() {
 
     // 6. Stream cut after first answer delta AND after first tool-call delta:
     //    one typed interruption, no successful finish, no second generation, settled charge.
+    //    Wait for Moira's real probe to recover account-1 after case 5's 429 (no restart).
+    wait_for_account_recovered(&mut moira_pg, "account-1", Duration::from_secs(20)).await;
+    assert!(
+        p1.probe_count() >= 1,
+        "expected at least one Moira health probe on account-1 before case 6"
+    );
     let answer_delta = format!(
         "data: {}\n\n",
         json!({
