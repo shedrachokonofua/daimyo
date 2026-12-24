@@ -65,6 +65,11 @@ def summarize(rows: list[dict]) -> dict:
     return {"arms": arms}
 
 
+def incomplete(score: dict) -> bool:
+    """Whether more than a tenth of the probes got no verdict: the accuracy is of the ones that ran."""
+    return 10 * score["errored"] > score["n"] + score["errored"]
+
+
 def write(out: Path, meta: dict, rows: list[dict]) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     summary = {**meta, **summarize(rows)}
@@ -90,13 +95,17 @@ def table(summary: dict, against: dict | None = None) -> str:
                 f"  {kind:<28} {_pct(score['accuracy'])}  "
                 f"[{_pct(score['low'])},{_pct(score['high'])}]  n={score['n']}"
             )
-            if score["errored"]:
-                line += f"  errored={score['errored']}"
+            line += f"  errored={score['errored']}"
+            if incomplete(score):
+                line += "  INCOMPLETE"
             old = before.get("overall") if kind == "overall" else (before.get("kinds") or {}).get(kind)
             if old and old.get("accuracy") is not None and score["accuracy"] is not None:
                 change = 100 * (score["accuracy"] - old["accuracy"])
                 apart = score["low"] > old["high"] or score["high"] < old["low"]
-                line += f"  {change:+.1f}" + ("" if apart else " ns")
+                if incomplete(score) or incomplete(old):
+                    line += "  not comparable"
+                else:
+                    line += f"  {change:+.1f}" + ("" if apart else " ns")
             lines.append(line)
         for key, label in (("stale", "stale assertions"), ("false_memory", "false memories")):
             if data[key]["n"]:

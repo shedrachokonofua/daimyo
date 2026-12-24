@@ -97,11 +97,19 @@ def _run(args) -> int:
             otlp.export(summary, args.otlp_endpoint)
         except OSError as err:
             print(f"metrics were not exported: {err}")
+    failed = False
     leaks = sum(arm["leaks"] for arm in summary["arms"].values())
     if leaks:
         print(f"FAILED: {leaks} canary leak(s)")
-        return 1
-    return 0
+        failed = True
+    incomplete = [arm for arm, data in summary["arms"].items() if report.incomplete(data["overall"])]
+    if incomplete:
+        # From 2026-12-06 the server refused every dream of an outdated image,
+        # and three weekly Jobs with no memory score reported success.
+        first = next(row["error"] for row in rows if row["arm"] == incomplete[0] and row["error"])
+        print(f"FAILED: more than a tenth of the probes errored in: {', '.join(incomplete)}. First error: {first}")
+        failed = True
+    return 1 if failed else 0
 
 
 def _serve(args) -> int:

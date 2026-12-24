@@ -5,12 +5,17 @@ Run from `scripts/`: `python3 -m unittest memory_eval.test_memory_eval`.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
+from . import __main__ as cli
 from . import bm25, canary, judge, longmemeval, private, report
 from .arms import FullContext, Memory, Observed, RawSearch
 from .cases import Case, Probe, Session, Turn, render_history
@@ -145,6 +150,22 @@ class ReportTest(unittest.TestCase):
 
         self.assertIn("+5.0 ns", report.table(summary(11), summary(10)))
         self.assertRegex(report.table(summary(19), summary(4)), r"\+75\.0\n")
+
+    def test_an_arm_with_many_errors_does_not_read_as_a_result(self) -> None:
+        def table(errors: int, against: dict | None = None) -> tuple[str, dict]:
+            rows = [
+                {"arm": "memory", "kind": "recall", "correct": True, "error": "gone" if i < errors else None,
+                 "tokens_in": 0, "tokens_out": 0, "calls": 0, "seconds": 1.0}
+                for i in range(20)
+            ]
+            summary = report.summarize(rows)
+            return report.table(summary, against), summary
+
+        clean, before = table(0)
+        self.assertIn("n=20  errored=0", clean)
+        self.assertNotIn("INCOMPLETE", clean)
+        self.assertNotIn("INCOMPLETE", table(2)[0])
+        self.assertIn("n=16  errored=4  INCOMPLETE  not comparable", table(4, before)[0])
 
 
 class JudgeTest(unittest.TestCase):
@@ -291,6 +312,46 @@ class RunTest(unittest.TestCase):
         cases = [longmemeval.case_of(entry("q1", "single-session-user"))]
         (row,) = run(cases, [FullContext(FakeLlm(lambda _: "Lisbon"), "a")], Broken(), "j")
         self.assertEqual((row["correct"], row["error"]), (None, "judge: no answer"))
+
+
+class ExitCodeTest(unittest.TestCase):
+    """What a scheduled run reports to whoever watches the Job."""
+
+    def exit_code(self, *dreams: dict, suite: str = "private", n: int = 6) -> int:
+        """Runs with the outcome of each case's dream in turn; the last one repeats."""
+        outcomes = iter(dreams)
+
+        class Server(FakeDaimyo):
+            def dream(self, kind: str = "dream") -> dict:
+                return next(outcomes, dreams[-1])
+
+        FakeDaimyo.calls, FakeDaimyo.docs = [], {}
+        venue = Venue("http://x", "qa", "qa", "keeper", "chat", "memory-eval", "true")
+        env = {"LITELLM_BASE_URL": "http://x", "LITELLM_API_KEY": "k"}
+        # The judge says every probe is reflected and nothing false is asserted.
+        verdict = FakeLlm(lambda _: '{"reflects": true, "asserts_stale": false}')
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(cli, "Llm", lambda *_: verdict),
+            mock.patch.object(cli, "_venue", lambda: venue),
+            mock.patch.object(cli, "Memory", lambda venue, run: Memory(venue, run, client=Server)),
+            contextlib.redirect_stdout(io.StringIO()) as self.output,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            return cli.main(["run", "--suite", suite, "--arms", "memory", "--n", str(n), "--out", directory])
+
+    def test_a_run_whose_every_case_errors_fails_and_names_the_arm_and_the_error(self) -> None:
+        self.assertEqual(self.exit_code({"state": "failed", "error": "HTTP 422"}), 1)
+        self.assertIn("in: memory. First error: the dream ended failed: HTTP 422", self.output.getvalue())
+
+    def test_a_run_fails_once_more_than_a_tenth_of_an_arm_errored(self) -> None:
+        failed = {"state": "failed", "error": "HTTP 500"}
+        self.assertEqual(self.exit_code(failed, {"state": "applied"}, n=10), 0)
+        self.assertEqual(self.exit_code(failed, failed, {"state": "applied"}, n=10), 1)
+
+    def test_a_run_that_scored_its_cases_succeeds(self) -> None:
+        self.assertEqual(self.exit_code({"state": "applied"}), 0)
 
 
 class VenueTokenTest(unittest.TestCase):

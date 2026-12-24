@@ -47,7 +47,7 @@ A memory score means something only beside the other two on the same cases.
 
 `results.json` has one row per probe and arm: the answer, the verdict, tokens, seconds, and for the memory arm the dream's state. `summary.json` has, per arm and per kind, n, accuracy and its Wilson 95% interval, the stale-assertion and false-memory counts, leaks, tokens, and p50/p95 seconds. `report --against` shows the change in each accuracy and marks it `ns` when the two intervals overlap.
 
-A case that could not be run (the import failed, the dream did not apply, a model did not answer) is counted as errored, not as wrong.
+A case that could not be run (the import failed, the dream did not apply, a model did not answer) is counted as errored, not as wrong, and every score shows how many did. An arm with more than a tenth errored is marked `INCOMPLETE`, `--against` does not compare it, and the run exits 1 after writing and sending its summary, so a scheduled run that cannot be compared fails.
 
 ## Cost
 
