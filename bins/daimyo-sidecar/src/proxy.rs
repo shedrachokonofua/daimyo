@@ -487,7 +487,12 @@ pub async fn forward(
             "Kubernetes HTTP upgrades are not supported",
         );
     }
-    let upstream_uri = match join_upstream(&route.upstream, target) {
+    let upstream_target = if route.gateway && route.bind.port() == ports::MODEL {
+        gateway_target(&route.upstream, target)
+    } else {
+        target
+    };
+    let upstream_uri = match join_upstream(&route.upstream, upstream_target) {
         Ok(uri) => uri,
         Err(error) => {
             record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
@@ -1675,6 +1680,28 @@ impl Body for ProxyBody {
     }
 }
 
+/// Normalizes `path_and_query` for a gateway model route whose upstream base
+/// path ends in `/v1`, removing one leading `/v1` path segment so callers using
+/// `/v1/chat/completions` or `/v1/models` do not produce `/v1/v1/...`.
+///
+/// Preserves the query string, leaves `/chat/completions` unchanged, and never
+/// strips prefixes such as `/v10`.
+fn gateway_target<'a>(base: &http::Uri, path_and_query: &'a str) -> &'a str {
+    let base_path = base.path().trim_end_matches('/');
+    if base_path != "/v1" && !base_path.ends_with("/v1") {
+        return path_and_query;
+    }
+    if path_and_query == "/v1" {
+        return "";
+    }
+    if let Some(rest) = path_and_query.strip_prefix("/v1")
+        && (rest.starts_with('/') || rest.starts_with('?'))
+    {
+        return rest;
+    }
+    path_and_query
+}
+
 /// Joins an upstream base URI with the request's path and query.
 ///
 /// The request path is appended to the upstream's directory: an upstream of
@@ -1765,6 +1792,64 @@ mod tests {
         assert_eq!(
             join_upstream(&base, "/chat").unwrap(),
             "http://gw.internal/v1/chat"
+        );
+    }
+
+    #[test]
+    fn gateway_target_strips_one_v1_segment_only_when_base_ends_in_v1() {
+        let v1: http::Uri = "http://moira.internal:8080/v1".parse().unwrap();
+        let v1_slash: http::Uri = "http://moira.internal:8080/v1/".parse().unwrap();
+        let prefixed: http::Uri = "http://moira.internal:8080/gw/v1".parse().unwrap();
+        let v10_base: http::Uri = "http://moira.internal:8080/v10".parse().unwrap();
+        let root: http::Uri = "http://moira.internal:8080".parse().unwrap();
+
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/chat/completions?stream=true")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions?stream=true"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/models?limit=5")).unwrap(),
+            "http://moira.internal:8080/v1/models?limit=5"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v10/models")).unwrap(),
+            "http://moira.internal:8080/v1/v10/models"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1")).unwrap(),
+            "http://moira.internal:8080/v1"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1?a=1")).unwrap(),
+            "http://moira.internal:8080/v1?a=1"
+        );
+        assert_eq!(
+            join_upstream(&v1, gateway_target(&v1, "/v1/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v1_slash, gateway_target(&v1_slash, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&prefixed, gateway_target(&prefixed, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/gw/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&v10_base, gateway_target(&v10_base, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v10/v1/chat/completions"
+        );
+        assert_eq!(
+            join_upstream(&root, gateway_target(&root, "/v1/chat/completions")).unwrap(),
+            "http://moira.internal:8080/v1/chat/completions"
         );
     }
 

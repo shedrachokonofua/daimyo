@@ -42,13 +42,13 @@ enum Reply {
     LegacyFailover,
 }
 
-async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+async fn read_request(stream: &mut tokio::net::TcpStream) -> (String, String) {
     let mut bytes = Vec::new();
     let mut buf = [0u8; 8192];
     let header_end = loop {
         let read = stream.read(&mut buf).await.unwrap();
         if read == 0 {
-            return String::new();
+            return (String::new(), String::new());
         }
         bytes.extend_from_slice(&buf[..read]);
         if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -56,6 +56,12 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
         }
     };
     let headers = String::from_utf8_lossy(&bytes[..header_end]);
+    let target = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_default()
+        .to_owned();
     let length = headers
         .lines()
         .find_map(|line| {
@@ -71,13 +77,17 @@ async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
         }
         bytes.extend_from_slice(&buf[..read]);
     }
-    String::from_utf8_lossy(&bytes[header_end..]).into_owned()
+    (
+        target,
+        String::from_utf8_lossy(&bytes[header_end..]).into_owned(),
+    )
 }
 
 struct Upstream {
     requests: Arc<AtomicUsize>,
     reply: Arc<Mutex<Reply>>,
     bodies: Arc<Mutex<Vec<String>>>,
+    targets: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -88,18 +98,21 @@ async fn spawn_upstream() -> (String, Arc<Upstream>) {
         requests: Arc::new(AtomicUsize::new(0)),
         reply: Arc::new(Mutex::new(Reply::Status(500, "unset".into(), None))),
         bodies: Arc::new(Mutex::new(Vec::new())),
+        targets: Arc::new(Mutex::new(Vec::new())),
         task: tokio::spawn(async {}),
     });
     let requests = upstream.requests.clone();
     let reply = upstream.reply.clone();
     let bodies = upstream.bodies.clone();
+    let targets = upstream.targets.clone();
     let task = tokio::spawn(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 break;
             };
             requests.fetch_add(1, Ordering::SeqCst);
-            let body = read_request(&mut socket).await;
+            let (target, body) = read_request(&mut socket).await;
+            targets.lock().unwrap().push(target);
             bodies.lock().unwrap().push(body.clone());
             let selected = reply.lock().unwrap().clone();
             let selected = match selected {
@@ -392,6 +405,59 @@ async fn gateway_enforces_effective_model_allowlist() {
     assert_eq!(allowed.status(), 200);
     assert_eq!(allowed.bytes().await.unwrap().as_ref(), OK);
     assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
+
+    shutdown.cancel();
+    tokio::task::spawn_blocking(move || sidecar.join().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn gateway_normalizes_v1_prefix_for_chat_and_models_paths() {
+    let _serial = SERVER_TEST_LOCK.lock().await;
+    let (base, upstream) = spawn_upstream().await;
+    let (shutdown, sidecar) = start_sidecar(&base, true).await;
+    *upstream.reply.lock().unwrap() = Reply::Stream(vec![OK.to_vec()]);
+    let client = reqwest::Client::new();
+    let port = ports::MODEL;
+
+    for path in [
+        "/v1/chat/completions",
+        "/chat/completions",
+        "/v1/chat/completions?stream=true",
+    ] {
+        let resp = client
+            .post(format!("http://127.0.0.1:{port}{path}"))
+            .json(&serde_json::json!({"model": "tier/strong", "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "path {path}");
+        let _ = resp.bytes().await.unwrap();
+    }
+
+    *upstream.reply.lock().unwrap() = Reply::Status(200, "{}".into(), None);
+    for path in ["/v1/models?limit=5", "/v10/models"] {
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "path {path}");
+        let _ = resp.bytes().await.unwrap();
+    }
+
+    let targets = upstream.targets.lock().unwrap().clone();
+    assert_eq!(
+        targets,
+        vec![
+            "/v1/chat/completions",
+            "/v1/chat/completions",
+            "/v1/chat/completions?stream=true",
+            "/v1/models?limit=5",
+            "/v1/v10/models",
+        ]
+    );
 
     shutdown.cancel();
     tokio::task::spawn_blocking(move || sidecar.join().unwrap())

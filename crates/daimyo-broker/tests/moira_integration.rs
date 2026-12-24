@@ -857,8 +857,9 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .expect("stream chat");
-    assert_eq!(resp.status(), 200);
+    let resp_status = resp.status();
     let body = resp.text().await.unwrap();
+    assert_eq!(resp_status, 200, "unexpected stream status: {body}");
     assert!(
         body.contains("stream-settled-ok"),
         "unexpected stream body: {body}"
@@ -918,8 +919,9 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp_a.status(), 200);
+    let resp_a_status = resp_a.status();
     let body_a = resp_a.text().await.unwrap();
+    assert_eq!(resp_a_status, 200, "unexpected resp_a status: {body_a}");
     assert!(body_a.contains("alpha-only"), "body_a: {body_a}");
 
     sidecar.stop();
@@ -937,8 +939,9 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp_b.status(), 200);
+    let resp_b_status = resp_b.status();
     let body_b = resp_b.text().await.unwrap();
+    assert_eq!(resp_b_status, 200, "unexpected resp_b status: {body_b}");
     assert!(body_b.contains("beta-only"), "body_b: {body_b}");
     assert!(
         !body_b.contains("alpha-only"),
@@ -999,10 +1002,11 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
+    let wrong_aud_status = wrong_aud_resp.status();
+    let wrong_aud_body = wrong_aud_resp.text().await.unwrap();
     assert_eq!(
-        wrong_aud_resp.status(),
-        401,
-        "wrong audience must return 401"
+        wrong_aud_status, 401,
+        "wrong audience must return 401: {wrong_aud_body}"
     );
     assert_eq!(
         p1.count() + p2.count(),
@@ -1049,8 +1053,13 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r1.status(), 200);
-    assert!(r1.text().await.unwrap().contains("before-expiry"));
+    let r1_http_status = r1.status();
+    let r1_body = r1.text().await.unwrap();
+    assert_eq!(r1_http_status, 200, "unexpected r1 status: {r1_body}");
+    assert!(
+        r1_body.contains("before-expiry"),
+        "unexpected r1 body: {r1_body}"
+    );
     let r1_status = wait_for_inference_finalized(&mut moira_pg, "renew-call-1").await;
     assert_eq!(r1_status, "completed");
     let spent_before: f64 =
@@ -1073,10 +1082,11 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
+    let expired_status = expired_resp.status();
+    let expired_body = expired_resp.text().await.unwrap();
     assert_eq!(
-        expired_resp.status(),
-        401,
-        "expired first token must return 401"
+        expired_status, 401,
+        "expired first token must return 401: {expired_body}"
     );
 
     // Re-mint for same session with fresh token expiry.
@@ -1111,8 +1121,13 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r2.status(), 402, "over-allowance call must return 402");
-    let body_402: Value = r2.json().await.unwrap();
+    let r2_status = r2.status();
+    let r2_text = r2.text().await.unwrap();
+    assert_eq!(
+        r2_status, 402,
+        "over-allowance call must return 402: {r2_text}"
+    );
+    let body_402: Value = serde_json::from_str(&r2_text).unwrap();
     assert_eq!(
         body_402["error"]["type"], "allowance",
         "expected typed allowance 402: {body_402}"
@@ -1165,8 +1180,9 @@ async fn daimyo_and_moira_gateway_integration() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r429.status(), 200);
+    let r429_status = r429.status();
     let body_429 = r429.text().await.unwrap();
+    assert_eq!(r429_status, 200, "unexpected failover status: {body_429}");
     assert!(
         body_429.contains("failover-account-2-ok"),
         "unexpected failover body: {body_429}"
@@ -1243,7 +1259,11 @@ async fn daimyo_and_moira_gateway_integration() {
             .send()
             .await
             .unwrap();
-        assert_eq!(cut_resp.status(), 200);
+        let cut_status = cut_resp.status();
+        if cut_status != 200 {
+            let err_body = cut_resp.text().await.unwrap();
+            panic!("{key}: expected HTTP 200, got {cut_status}: {err_body}");
+        }
         let partial = read_stream_expect_error(cut_resp).await;
         assert!(
             !partial.contains("[DONE]"),
