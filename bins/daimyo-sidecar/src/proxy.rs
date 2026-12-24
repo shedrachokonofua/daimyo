@@ -1392,11 +1392,18 @@ pub struct ProxyBody {
 /// frame, a bare close after deltas, or EOF between the two LFs of a frame all
 /// produce a body error, so callers cannot treat an interrupted turn as a
 /// completion. Buffering spans reads rather than deciding from a single read.
+///
+/// Terminal errors are deferred by one poll (`Poll::Pending` plus wake) so
+/// hyper flushes buffered HTTP/1.1 headers and frames before aborting the
+/// response. One yield covers a client that reads normally. A blocked socket
+/// can still lose the last bytes, though the client still gets an error and
+/// never a clean success.
 struct GatewaySseBody {
     inner: ProxyBody,
     buf: Vec<u8>,
     saw_done: bool,
     failure: Option<String>,
+    pending_error: Option<Box<dyn std::error::Error + Send + Sync>>,
     ended: bool,
 }
 
@@ -1407,6 +1414,7 @@ impl GatewaySseBody {
             buf: Vec::new(),
             saw_done: false,
             failure: None,
+            pending_error: None,
             ended: false,
         }
     }
@@ -1485,6 +1493,10 @@ impl Body for GatewaySseBody {
         if self.ended {
             return std::task::Poll::Ready(None);
         }
+        if let Some(error) = self.pending_error.take() {
+            self.ended = true;
+            return std::task::Poll::Ready(Some(Err(error)));
+        }
         match std::pin::Pin::new(&mut self.inner).poll_frame(cx) {
             std::task::Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
@@ -1492,13 +1504,19 @@ impl Body for GatewaySseBody {
                 }
                 std::task::Poll::Ready(Some(Ok(frame)))
             }
-            std::task::Poll::Ready(Some(Err(error))) => std::task::Poll::Ready(Some(Err(error))),
+            std::task::Poll::Ready(Some(Err(error))) => {
+                self.pending_error = Some(error);
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
             std::task::Poll::Ready(None) => {
-                self.ended = true;
                 if let Some(message) = self.failure.take() {
-                    return std::task::Poll::Ready(Some(Err(gateway_stream_error(message))));
+                    self.pending_error = Some(gateway_stream_error(message));
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
                 }
                 if self.saw_done && self.buf.is_empty() {
+                    self.ended = true;
                     std::task::Poll::Ready(None)
                 } else {
                     let detail = if self.buf.is_empty() {
@@ -1506,9 +1524,11 @@ impl Body for GatewaySseBody {
                     } else {
                         "closed with an incomplete SSE frame".to_owned()
                     };
-                    std::task::Poll::Ready(Some(Err(gateway_stream_error(format!(
+                    self.pending_error = Some(gateway_stream_error(format!(
                         "gateway model stream {detail}"
-                    )))))
+                    )));
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
                 }
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
@@ -2089,7 +2109,9 @@ mod tests {
             String::from_utf8_lossy(&received)
         );
         assert!(
-            received.windows(error_frame.len()).any(|w| w == error_frame.as_ref()),
+            received
+                .windows(error_frame.len())
+                .any(|w| w == error_frame.as_ref()),
             "missing error frame bytes in {:?}",
             String::from_utf8_lossy(&received)
         );

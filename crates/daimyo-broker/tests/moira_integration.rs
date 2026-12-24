@@ -1321,7 +1321,10 @@ async fn daimyo_and_moira_gateway_integration() {
         })
     );
 
-    for (key, chunk) in [("cut-answer-1", answer_delta), ("cut-tool-1", tool_delta)] {
+    for (key, chunk, expected_delta) in [
+        ("cut-answer-1", answer_delta, "partial-answer"),
+        ("cut-tool-1", tool_delta, "read_file"),
+    ] {
         p1.clear();
         p2.clear();
         let before_reqs = p1.count() + p2.count();
@@ -1347,6 +1350,10 @@ async fn daimyo_and_moira_gateway_integration() {
             panic!("{key}: expected HTTP 200, got {cut_status}: {err_body}");
         }
         let partial = read_stream_expect_error(cut_resp).await;
+        assert!(
+            partial.contains(expected_delta),
+            "{key}: expected partial delta {expected_delta:?} in stream: {partial}"
+        );
         assert!(
             !partial.contains("[DONE]"),
             "{key}: must not finish with [DONE]: {partial}"
