@@ -1550,7 +1550,7 @@ async fn claimed_definitions_wait_for_config_updates_and_revalidate() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND classid = hashtext($1)::oid AND objid = hashtext('schedule-config')::oid)",
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND classid = hashtext($1)::oid AND objid = hashtext('schedule-config')::oid)",
                 )
                 .bind(ORG)
                 .fetch_one(&mut *update)
