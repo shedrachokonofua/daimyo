@@ -193,6 +193,11 @@ printf '%s\n' "$custom_deadline_job" | grep -Fqx '  activeDeadlineSeconds: 1800'
   || fail "migrate Job ignores migrate.activeDeadlineSeconds override"
 printf '%s\n' "$job" | grep -Eq '^  ttlSecondsAfterFinished: [0-9]+$' \
   || fail "migrate Job has no ttlSecondsAfterFinished"
+render --set-string 'nodeSelector.kubernetes\.io/arch=amd64' | docs_of_kind Job \
+  | grep -Fqx '        kubernetes.io/arch: amd64' || fail "migrate Job ignores nodeSelector"
+if printf '%s\n' "$job" | grep -Fq 'nodeSelector:'; then
+  fail "an empty nodeSelector still renders on the migrate Job"
+fi
 [ -z "$(render --set migrate.enabled=false | docs_of_kind Job)" ] \
   || fail "migrate.enabled=false still renders the migrate Job"
 

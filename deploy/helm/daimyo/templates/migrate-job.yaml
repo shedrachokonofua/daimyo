@@ -108,4 +108,9 @@ spec:
         # volume, no NATS credentials, no ServiceAccount token (the pod sets
         # `automountServiceAccountToken: false` above).
         {{- include "daimyo.configVolumes" . | nindent 8 }}
+      {{- /* The Job runs the server image, so it goes where the server may. */ -}}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
 {{- end }}

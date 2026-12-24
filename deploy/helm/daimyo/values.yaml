@@ -835,6 +835,7 @@ extraVolumeMounts: []
 # -- Extra volumes for the server pod.
 extraVolumes: []
 # -- Node selector / affinity / tolerations.
+# The migrate Job runs the server image and follows `nodeSelector` too; the other two are the server's alone.
 nodeSelector: {}
 affinity: {}
 tolerations: []
