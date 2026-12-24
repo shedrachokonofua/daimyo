@@ -1,0 +1,11 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "packageRules": [
+    {
+      "description": "Hold Bun below 1.5 for the omp harness: omp 18.22.2 does not start under Bun 1.5.0 (SyntaxError: export 'decodeKittyPrintable' not found in '@oh-my-pi/pi-tui'). Remove this once omp runs on a newer Bun.",
+      "matchFileNames": ["harness/omp/**"],
+      "matchPackageNames": ["bun", "docker.io/oven/bun"],
+      "allowedVersions": "/^1\\.4\\./"
+    }
+  ]
+}
