@@ -5,6 +5,32 @@
 -- Additive for a server from before it: such a server never asks for a
 -- `scope_kind = 'group'` row and never writes the new columns.
 
+-- Every lock this file needs on a table the servers use, before anything
+-- changes. A server holds a run's row while it reads the run's task on a second
+-- connection, so a migration that held `tasks` and waited for `workflow_runs`
+-- would wait for itself until its lock timeout. So a try waits at most 100 ms
+-- for each of the six, 0.6 s in all, which is below the 1 s after which
+-- PostgreSQL cancels a statement of a cycle; then it lets go of all of them.
+DO $$
+DECLARE
+    give_up timestamptz := clock_timestamp() + interval '2 minutes';
+    before text := current_setting('lock_timeout');
+BEGIN
+    PERFORM set_config('lock_timeout', '100ms', true);
+    LOOP
+        BEGIN
+            LOCK TABLE workflow_runs IN ACCESS EXCLUSIVE MODE;
+            LOCK TABLE workflow_steps IN SHARE MODE;
+            LOCK TABLE swarms, machine_instances, tasks, leases IN ACCESS EXCLUSIVE MODE;
+            EXIT;
+        EXCEPTION WHEN lock_not_available OR deadlock_detected THEN
+            IF clock_timestamp() > give_up THEN RAISE; END IF;
+        END;
+        PERFORM pg_sleep(0.2);
+    END LOOP;
+    PERFORM set_config('lock_timeout', before, true);
+END $$;
+
 ALTER TABLE leases
     DROP CONSTRAINT leases_scope_kind_check,
     ADD CONSTRAINT leases_scope_kind_check

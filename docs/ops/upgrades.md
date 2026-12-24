@@ -17,8 +17,11 @@ groups in `spec.leaseGroups`. An Org without any behaves as before.
    table, one view and triggers on `tasks`, `swarms` and `workflow_runs`;
    redefines the generated column `leases.holder_machine_id`, which rewrites
    that small table; and builds a partial index on `workflow_steps`, which
-   blocks writes there while it runs. The server restarts as in any release;
-   turns are adopted.
+   blocks writes there while it runs. It first takes all its table locks in
+   tries of at most 0.6 s, for up to 2 minutes; if a table stays in use, the
+   migrate Job fails with a lock timeout, nothing of 0151 stays, and the same
+   upgrade can be started again. The server restarts as in any release; turns
+   are adopted.
 3. Add `leaseGroups` to the Org, before or after the app that uses them is
    out. The app registers what already runs.
 
