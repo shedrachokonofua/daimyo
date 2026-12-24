@@ -1219,6 +1219,61 @@ async fn deleted_task_resumes_and_completes(fail_cleanup: bool) {
     assert_eq!(first_sink.start_sequence, 1);
 }
 
+/// A task that ends while its replacement pod comes up gets no newer claim, so
+/// the supervisor that started the pod removes it.
+#[tokio::test]
+async fn a_task_that_ends_while_it_resumes_leaves_no_pod() {
+    let rig = Rig::new(resume_durable(Some(3))).await;
+    let deps = rig.deps(Duration::from_secs(30));
+    let created = Admission::new(deps.clone())
+        .create_task(
+            &rig.principal(),
+            &rig.request(json!({"opportunity": "0550"})),
+        )
+        .await
+        .expect("admitted");
+    plant_journal(&rig.row(&created.id).await).await;
+    let shutdown = CancellationToken::new();
+    let token = shutdown.clone();
+    let engine = tokio::spawn(async move { Engine::new(deps).run(token).await });
+    rig.wait_for_state(&created.id, TaskState::Running).await;
+    rig.backend
+        .hold_registered_starts
+        .store(1, Ordering::SeqCst);
+    rig.backend.kill(created.id.as_str());
+    let patience = Duration::from_secs(30);
+    tokio::time::timeout(patience, rig.backend.start_registered.notified())
+        .await
+        .expect("the replacement pod is up");
+    // Settling an ended task clears the lost pod's handle, so only the
+    // supervisor that started the replacement still knows about it.
+    let mut tx = rig.store.engine_tx().await.expect("tx");
+    sqlx::query(
+        "UPDATE tasks SET state = 'canceled', failure_reason = 'canceled', ended_at = now(), \
+         backend_handle = NULL, lease_owner = NULL, lease_expires_at = NULL WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut *tx)
+    .await
+    .expect("ended");
+    tx.commit().await.expect("commit");
+    let up = || {
+        let agents = rig.backend.agents.lock().expect("backend lock");
+        agents.contains_key(created.id.as_str())
+    };
+    assert!(up(), "the replacement pod runs when the task ends");
+    rig.backend.registered_release.notify_one();
+    tokio::time::timeout(patience, async {
+        while up() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the replacement pod is removed");
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+}
+
 /// A pod lost with several calls open resumes with every one of them guarded,
 /// across the journal's segments: a call a later segment's `tool_result`
 /// answers is closed, and the others are named (§8.7).

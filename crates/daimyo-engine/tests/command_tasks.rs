@@ -1897,9 +1897,9 @@ async fn command_claimed_away(running: bool, newer: &str) {
 }
 
 /// A command task that ends while its pod is created gets no newer claim, so
-/// the supervisor that created the pod removes it.
+/// the supervisor that created the pod removes it and revokes its credentials.
 #[tokio::test]
-async fn a_command_task_that_ends_while_it_starts_leaves_no_pod() {
+async fn a_command_task_that_ends_while_it_starts_leaves_nothing() {
     let h = CommandHarness::new(Arc::new(FakeBackend::new())).await;
     h.create_budget("b-ended").await;
     let fake = Arc::new(FakeBackend::new());
@@ -1916,6 +1916,10 @@ async fn a_command_task_that_ends_while_it_starts_leaves_no_pod() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let mut conn = h.store.engine_conn().await.expect("conn");
+    assert!(
+        valid_grants(&mut conn, &created.id).await > 0,
+        "credentials were minted for the pod"
+    );
     sqlx::query(
         "UPDATE tasks SET state = 'canceled', failure_reason = 'canceled', ended_at = now(), \
          lease_owner = NULL, lease_expires_at = NULL WHERE id = $1",
@@ -1925,17 +1929,40 @@ async fn a_command_task_that_ends_while_it_starts_leaves_no_pod() {
     .await
     .expect("ended");
     let workload = daimyo_types::workload::Workload::Task(created.id.clone()).to_string();
-    // The pod exists once the start returns, and is gone right after.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // The start runs to its end before anything is cleaned up.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let started = fake.command_start_count();
+        let pod = fake.grants(&workload).is_some();
+        let valid = valid_grants(&mut conn, &created.id).await;
+        if started == 1 && !pod && valid == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "left behind: started {started}, pod {pod}, valid credentials {valid}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     shutdown.cancel();
     let _ = engine.await;
-    assert_eq!(fake.command_start_count(), 1, "the start ran to its end");
-    assert!(fake.grants(&workload).is_none(), "its pod is removed");
     let row = daimyo_store::tasks::get(&mut conn, &created.id)
         .await
         .expect("get task")
         .expect("task exists");
     assert_eq!(row.state, TaskState::Canceled);
+}
+
+/// How many of the task's credentials are not revoked.
+async fn valid_grants(conn: &mut sqlx::PgConnection, task: &daimyo_types::ids::TaskId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM grants_issued \
+         WHERE workload_id = $1 AND workload_kind = 'task' AND revoked_at IS NULL",
+    )
+    .bind(task.as_str())
+    .fetch_one(conn)
+    .await
+    .expect("grants")
 }
 
 /// A command task's launch and end write to the task whose lease is renewed

@@ -6591,6 +6591,87 @@ impl Backend for SlowLaunch {
     }
 }
 
+/// A backend whose task ends right after its instance came up: the renewal that
+/// confirms the claim after the start succeeds, and the task is over by the
+/// next one.
+struct EndsOnceUp {
+    inner: Arc<RecordingBackend>,
+    db: String,
+}
+
+#[async_trait]
+impl Backend for EndsOnceUp {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let started = self.inner.start(spec).await;
+        let mut owner = PgConnection::connect(&self.db).await.expect("connect");
+        sqlx::raw_sql(
+            "CREATE FUNCTION end_task() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               UPDATE tasks SET state = 'canceled', failure_reason = 'canceled', \
+                 ended_at = now(), lease_owner = NULL, lease_expires_at = NULL \
+               WHERE id = NEW.id; \
+               RETURN NULL; \
+             END $$; \
+             CREATE TRIGGER end_task AFTER UPDATE OF lease_expires_at ON tasks FOR EACH ROW \
+               WHEN (NEW.lease_owner IS NOT NULL) EXECUTE FUNCTION end_task();",
+        )
+        .execute(&mut owner)
+        .await
+        .expect("end the task at its next renewal");
+        started
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// A task that ends between its start and the recording of its instance gets
+/// no newer claim, so the supervisor that started the instance removes it.
+#[tokio::test]
+async fn a_task_that_ends_right_after_its_launch_leaves_no_instance() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(EndsOnceUp {
+        inner: harness.backend.clone(),
+        db: harness._db.url.clone(),
+    });
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend);
+    let created = Admission::new(deps.clone())
+        .create_task(&harness.principal(), &harness.request(AGENT, json!({})))
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    harness
+        .wait_for_state(&created.id, TaskState::Canceled)
+        .await;
+    poll_count(|| harness.backend.count("finish"), 1).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.backend_handle, None, "the instance was never recorded");
+    assert_eq!(harness.backend.count("start"), 1);
+}
+
 /// Regression (D-A3): a call whose instance is still starting when its parent
 /// ends is canceled at once, not after the start returns. Its instance is
 /// finished once the launch returns, and the call never runs (§8.5).
