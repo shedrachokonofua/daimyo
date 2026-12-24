@@ -2,6 +2,8 @@
 
 Order: Org CRD, Daimyo, groups, Cicada. One step at a time; go on only when
 its checks hold. Design: `docs/specs/2026-12-23-lease-groups-design.md`.
+The numbers for the switch-on come from the page `limits-switch-on.md` in the
+field notes (`cicada-spec-v2/research/machines-review`), which wins if they differ.
 
 ## Before
 
@@ -30,7 +32,8 @@ its checks hold. Design: `docs/specs/2026-12-23-lease-groups-design.md`.
   it waits over 5 s for a lock it fails, and the old servers stay up.
 - **Check:** both servers Ready without restarts; running turns were adopted; a
   new task starts and ends; no `PoolTimedOut` or "pool timed out" in the logs;
-  `GET /v1/orgs/personal/lease-groups` answers with an empty list.
+  `GET /v1/orgs/<org>/lease-groups` answers with an empty list for `personal`
+  and for `seven30`.
 - **Watch:** 30 minutes. Without groups nothing is limited.
 - **Stop:** before the migration, cancel. After it, **forward only**: an older
   image does not start on the new schema, so a fault needs a fixed release.
@@ -40,7 +43,9 @@ its checks hold. Design: `docs/specs/2026-12-23-lease-groups-design.md`.
 Before the new Cicada, so that there is no time in which it starts nothing.
 Today's Cicada asks for no places, and 1000 agent turns limit nothing.
 
-- [ ] Add to the Org `personal`, the one Cicada works in:
+- [ ] Add the same block to the Orgs `personal` **and** `seven30`. Cicada works in
+      both, in the project `cicada`, and the new one starts nothing new in an Org
+      without the groups.
 
 ```yaml
 leaseGroups:
@@ -49,15 +54,19 @@ leaseGroups:
   cicada-intents:
     capacity: 5
     projects: [cicada]
-    overflow: { capacity: 2, priorities: [1, 2] }
+    overflow: { capacity: 30, priorities: [1] } # until the backlog is gone
+    overdueAfter: 7d # else normal work may use those places after a day
   cicada-agents: { capacity: 1000, projects: [cicada], lifetime: turn }
 ```
 
-- **Check:** all four show `configured: true`. `cicada-agents` counts each new
+- [ ] The user has confirmed the larger reserve. On 24 December 29 delivery
+      intents were open in `personal`; with only 2 extra places a direct request
+      would wait until fewer than 7 are left.
+- **Check** for both Orgs: all four show `configured: true`. `cicada-agents` counts each new
   turn and nothing waits there. The other three show 0 in use, which is right:
   nobody asks for those places yet.
 - **Watch:** 15 minutes. Cicada starts and ends work as before.
-- **Stop:** remove `leaseGroups` from the Org. That is safe here, and only until
+- **Stop:** remove `leaseGroups` from both Orgs. That is safe here, and only until
   the new Cicada is out.
 
 ## 4. Cicada
@@ -69,28 +78,32 @@ leaseGroups:
   5 minutes every intent and investigation that works has a place. Cicada
   registers them before it asks for anything new, so more than 5 in use is right
   at first: running work is counted, never stopped, and new work waits until
-  fewer than 5 are left (7 for urgent work). Triage runs from before are not
+  fewer than 5 are left. Direct requests start at once, from the reserve. Triage runs from before are not
   counted; they end by themselves.
 - **Watch for an hour:**
   - `daimyo_lease_group_places`: no place is held without running work
   - `daimyo_lease_group_wait_seconds` for `cicada-agents`: close to 0
   - the most agent turns at once, which shows what a limit of 10 will hold back
   - 429 answers, pool timeouts, connections in use
-- **Stop:** set the capacity of the group at fault to 1000. Its line drains in
-  seconds. Do not remove the groups now: Cicada would start nothing new.
-- **Back to the old Cicada:** the groups can stay, it ignores them. Its database
-  then has migrations the old image does not know; follow the rollback steps of
-  Cicada's own branch.
-- **Pause all new work:** capacity 0 on triage, investigations and intents.
-  `cicada-agents` at 0 also stops running work at its next turn.
+- **Stop:** set `capacity` to 1000 for the group at fault, in both Orgs. Its line
+  drains in seconds. Do not remove the groups now: Cicada would start nothing new.
+- **Do not go back to the old Cicada:** it does not start on the new database.
+  Keep the new one with 1000 and fix forward.
+- **Pause all new work:** capacity 0 on triage, investigations and intents, in
+  both Orgs. `cicada-agents` at 0 also stops running work at its next turn.
 
 ## 5. Ten agents
 
-- [ ] After that hour, set `cicada-agents` to **10**. This limit has not yet been
+- [ ] After that hour, set `cicada-agents` to **10** in both Orgs. This limit has not yet been
       tested with real agent turns.
 - **Watch another hour:** a freed place is taken within seconds, and an agent
   that waits for another one does not block it.
-- **Stop:** back to 1000.
+- **Stop:** back to 1000 in both Orgs.
+
+## 6. The normal reserve
+
+- [ ] Once `personal` has 7 intents or fewer in use, set `overflow` in both Orgs to
+      `{ capacity: 2, priorities: [1, 2] }` and remove `overdueAfter`.
 
 ## Database connections
 
