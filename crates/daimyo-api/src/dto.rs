@@ -858,6 +858,27 @@ pub struct StepTaskDoc {
     pub fingerprint: Option<String>,
 }
 
+/// Query parameters of `GET /v1/workflow-runs/{id}/steps/output`.
+#[derive(Clone, Debug, Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct StepOutputQuery {
+    /// Complete URL-encoded step path.
+    pub step_path: String,
+    /// Exact stored attempt integer.
+    pub attempt: i32,
+}
+
+/// The stored output and error of one workflow step attempt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StepOutputDoc {
+    /// Complete stored step output, or `null` when absent.
+    pub output: Option<Value>,
+    /// Complete stored step error message, or `null` when absent.
+    pub error: Option<String>,
+}
+
 /// The body of `POST …/workflows/{workflow}/runs`.
 #[derive(Clone, Debug, Default, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]

@@ -13,7 +13,8 @@ use crate::dto::{
     AgentGrantView, AgentSessionsView, AgentView, ApprovalDoc, CreateTaskRequest, DatasetDoc,
     DatasetSummaryDoc, EndpointView, JsonDoc, ListApprovalsQuery, ListTasksQuery,
     ListWorkflowRunsQuery, OperationView, Page, ProblemDoc, ResolveApprovalRequest, RevisionView,
-    StartWorkflowRunRequest, StepTaskDoc, TaskView, WebhookAccepted, WorkflowRunDoc,
+    StartWorkflowRunRequest, StepOutputDoc, StepTaskDoc, TaskView, WebhookAccepted,
+    WorkflowRunDoc,
 };
 use crate::routes::artifacts::ArtifactDoc;
 use crate::routes::attestations::{
@@ -194,6 +195,7 @@ use crate::state::ApiState;
         crate::routes::workflows::start_workflow_run,
         crate::routes::workflows::list_workflow_runs,
         crate::routes::workflows::get_workflow_run,
+        crate::routes::workflows::get_step_output,
         crate::routes::workflows::signal_run,
         crate::routes::workflows::signal_key,
         crate::routes::workflows::explain_run,
@@ -271,6 +273,7 @@ use crate::state::ApiState;
         ArtifactDoc,
         WorkflowRunDoc,
         Page<WorkflowRunDoc>,
+        StepOutputDoc,
         StepTaskDoc,
         StartWorkflowRunRequest,
         ApprovalDoc,
@@ -529,5 +532,27 @@ mod tests {
         ] {
             assert!(schema.contains(&format!("\"{key}\"")), "missing {key}");
         }
+    }
+
+    #[test]
+    fn workflow_step_output_openapi_requires_step_path_and_attempt() {
+        let api = serde_json::to_value(super::document()).unwrap();
+        let op = &api["paths"]["/v1/workflow-runs/{id}/steps/output"]["get"];
+        let params = op["parameters"].as_array().expect("parameters array");
+        for (name, expected_type) in [("stepPath", "string"), ("attempt", "integer")] {
+            let param = params
+                .iter()
+                .find(|p| p["name"] == name && p["in"] == "query")
+                .unwrap_or_else(|| panic!("missing query parameter {name}"));
+            assert_eq!(param["required"], true, "{name} must be required");
+            assert_eq!(param["schema"]["type"], expected_type, "{name} type");
+        }
+        for code in ["200", "400", "401", "403", "404"] {
+            assert!(op["responses"][code].is_object(), "missing response {code}");
+        }
+        let doc = &api["components"]["schemas"]["StepOutputDoc"]["properties"];
+        assert!(doc["output"].is_object(), "output property");
+        assert!(doc["error"].is_object(), "error property");
+        assert!(doc.get("input").is_none(), "must not expose step input");
     }
 }

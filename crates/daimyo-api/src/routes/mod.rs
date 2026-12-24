@@ -402,6 +402,10 @@ fn authenticated_routes(
             get(workflows::get_workflow_run).post(workflows::cancel_workflow_run),
         )
         .route(
+            "/v1/workflow-runs/{id}/steps/output",
+            get(workflows::get_step_output),
+        )
+        .route(
             "/v1/workflow-runs/{id}/signals",
             post(workflows::signal_run),
         )
