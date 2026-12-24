@@ -13,9 +13,9 @@ field notes (`cicada-spec-v2/research/machines-review`), which wins if they diff
 - [ ] No other rollout is under way, and the last one has been steady.
 - [ ] The database rollout with `max_connections` 150 is done:
       `SHOW max_connections` says 150 (why: see the end).
-- [ ] The Cicada release with `d3e0ea2` and `678c2db` is live. It is the way back
+- [ ] The Cicada release with `a9a0225` and `ea1cdec` is live. It is the way back
       from the limits: it starts on the newer Cicada database and lets work that
-      asks for a place go on. Releases before `678c2db` refuse that database.
+      asks for a place go on. Releases before `ea1cdec` refuse that database.
 - [ ] A recent database backup exists. Daimyo's migration cannot be undone by
       going back to the old image.
 
