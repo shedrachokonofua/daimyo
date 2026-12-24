@@ -369,7 +369,6 @@ impl Fixture {
 
     async fn insert_step(
         &self,
-        org: &OrgName,
         run_id: &str,
         step_path: &str,
         step_id: &str,
@@ -382,7 +381,7 @@ impl Fixture {
             &mut tx,
             &NewWorkflowStep {
                 workflow_run_id: run_id.to_owned(),
-                org: org.as_str().to_owned(),
+                org: self.org.as_str().to_owned(),
                 step_path: step_path.to_owned(),
                 step_id: step_id.to_owned(),
                 step_type: step_type.to_owned(),
@@ -481,7 +480,6 @@ async fn step_output_enforces_auth_scope_and_validation() {
     let other_run_id = fx.insert_run(&fx.org, OTHER_WORKFLOW, "user:owner").await;
 
     fx.insert_step(
-        &fx.org,
         &run_id,
         RESERVED_STEP_PATH,
         "item",
@@ -623,7 +621,6 @@ async fn step_output_returns_exact_attempt_including_null_and_large_values() {
 
     // Attempt 1: structured output, null error.
     fx.insert_step(
-        &fx.org,
         &run_id,
         RESERVED_STEP_PATH,
         "item",
@@ -634,7 +631,6 @@ async fn step_output_returns_exact_attempt_including_null_and_large_values() {
     .await;
     // Attempt 2: >1 MiB output and stored error string.
     fx.insert_step(
-        &fx.org,
         &run_id,
         RESERVED_STEP_PATH,
         "item",
@@ -645,7 +641,6 @@ async fn step_output_returns_exact_attempt_including_null_and_large_values() {
     .await;
     // Attempt 3: existing attempt without output or error.
     fx.insert_step(
-        &fx.org,
         &run_id,
         RESERVED_STEP_PATH,
         "item",
@@ -692,18 +687,27 @@ async fn step_output_returns_exact_attempt_including_null_and_large_values() {
         let body: Value = serde_json::from_slice(&bytes).expect("JSON parses");
         assert!(body.get("input").is_none(), "input must never be exposed");
         assert_eq!(body.as_object().map(|m| m.len()), Some(2));
-        assert!(body["output"] == expected_output_1, "attempt 1 output mismatch");
+        assert!(
+            body["output"] == expected_output_1,
+            "attempt 1 output mismatch"
+        );
         assert_eq!(body["error"], Value::Null);
     }
 
     // Attempt 2 returns full >1 MiB output and exact stored error.
     let (status, _, bytes) = fx.call(get_request(&uri_for(2), Some(&reader_token))).await;
     assert_eq!(status, StatusCode::OK, "attempt 2 status");
-    assert!(bytes.len() > 1_048_576, "full large output must be returned");
+    assert!(
+        bytes.len() > 1_048_576,
+        "full large output must be returned"
+    );
     let body: Value = serde_json::from_slice(&bytes).expect("JSON parses");
     assert!(body.get("input").is_none(), "input must never be exposed");
     assert_eq!(body.as_object().map(|m| m.len()), Some(2));
-    assert!(body["output"] == expected_output_2, "attempt 2 output mismatch");
+    assert!(
+        body["output"] == expected_output_2,
+        "attempt 2 output mismatch"
+    );
     assert!(
         body["error"] == json!(ERROR_ATTEMPT_2_SENTINEL),
         "attempt 2 error mismatch"
@@ -756,7 +760,6 @@ async fn run_api_exposes_attempts_and_distinguishes_repeated_machine_visits() {
     });
 
     fx.insert_step(
-        &fx.org,
         &run_id,
         "machine",
         "m",
@@ -774,7 +777,6 @@ async fn run_api_exposes_attempts_and_distinguishes_repeated_machine_visits() {
     tx.commit().await.expect("commit visits");
 
     fx.insert_step(
-        &fx.org,
         &run_id,
         "machine",
         "m",
@@ -808,13 +810,22 @@ async fn run_api_exposes_attempts_and_distinguishes_repeated_machine_visits() {
 
     let matched_a3 = select_visit("machine", 1, 3);
     assert_eq!(matched_a3.len(), 1, "attempt 1 visit 3 must be unique");
-    assert!(matched_a3[0] == &visit_a3, "attempt 1 visit 3 content mismatch");
+    assert!(
+        matched_a3[0] == &visit_a3,
+        "attempt 1 visit 3 content mismatch"
+    );
 
     let matched_a4 = select_visit("machine", 1, 4);
     assert_eq!(matched_a4.len(), 1, "attempt 1 visit 4 must be unique");
-    assert!(matched_a4[0] == &visit_a4, "attempt 1 visit 4 content mismatch");
+    assert!(
+        matched_a4[0] == &visit_a4,
+        "attempt 1 visit 4 content mismatch"
+    );
 
     let matched_b3 = select_visit("machine", 2, 3);
     assert_eq!(matched_b3.len(), 1, "attempt 2 visit 3 must be unique");
-    assert!(matched_b3[0] == &visit_b3, "attempt 2 visit 3 content mismatch");
+    assert!(
+        matched_b3[0] == &visit_b3,
+        "attempt 2 visit 3 content mismatch"
+    );
 }
