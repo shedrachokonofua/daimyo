@@ -409,31 +409,63 @@ fn the_sidecar_gets_the_task_trace_and_the_exporter() {
 
 #[test]
 fn the_agent_container_never_sees_the_grants() {
-    let spec = spec();
-    let objects = manifest::task_objects(&spec, &config());
-    let rendered = serde_json::to_value(&objects.pod).unwrap();
-    let agent = &rendered["spec"]["containers"][0];
+    for gateway in [false, true] {
+        let mut spec = spec();
+        spec.grants = GrantsFile::new(
+            Workload::Task(TaskId::new(TASK).unwrap()),
+            vec![IssuedGrant::Model {
+                name: "models".to_owned(),
+                upstream: Url::parse(if gateway {
+                    "https://gateway.example/v1"
+                } else {
+                    "https://litellm.example"
+                })
+                .unwrap(),
+                token: SecretString::new(GRANTS_TOKEN),
+                fallbacks: Default::default(),
+                gateway,
+                models: if gateway {
+                    vec!["tier/strong".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            }],
+        );
+        let objects = manifest::task_objects(&spec, &config());
+        let secret_text = serde_json::to_string(&objects.secret).unwrap();
+        assert!(
+            secret_text.contains("grants.json"),
+            "gateway={gateway}: secret must carry grants.json"
+        );
+        let config_map_text = serde_json::to_string(&objects.config_map).unwrap();
+        assert!(
+            !config_map_text.contains(GRANTS_TOKEN),
+            "gateway={gateway}: grants token leaked into config map"
+        );
+        let rendered = serde_json::to_value(&objects.pod).unwrap();
+        let agent = &rendered["spec"]["containers"][0];
 
-    assert_eq!(agent["name"], AGENT_CONTAINER);
-    let mounts = agent["volumeMounts"].as_array().unwrap();
-    assert!(mounts.iter().all(|mount| mount["name"] != "grants"));
-    assert!(mounts.iter().all(|mount| mount["name"] != "grants-live"));
-    assert!(
-        agent["env"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|var| var.get("valueFrom").is_none())
-    );
-    assert!(
-        !rendered.to_string().contains(GRANTS_TOKEN),
-        "the grants token leaked into the pod"
-    );
+        assert_eq!(agent["name"], AGENT_CONTAINER);
+        let mounts = agent["volumeMounts"].as_array().unwrap();
+        assert!(mounts.iter().all(|mount| mount["name"] != "grants"));
+        assert!(mounts.iter().all(|mount| mount["name"] != "grants-live"));
+        assert!(
+            agent["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|var| var.get("valueFrom").is_none())
+        );
+        assert!(
+            !rendered.to_string().contains(GRANTS_TOKEN),
+            "gateway={gateway}: the grants token leaked into the pod"
+        );
 
-    let sidecar = &rendered["spec"]["initContainers"][0];
-    assert_eq!(sidecar["name"], SIDECAR_CONTAINER);
-    assert_eq!(sidecar["restartPolicy"], "Always");
-    assert_eq!(sidecar["volumeMounts"][0]["name"], "grants");
+        let sidecar = &rendered["spec"]["initContainers"][0];
+        assert_eq!(sidecar["name"], SIDECAR_CONTAINER);
+        assert_eq!(sidecar["restartPolicy"], "Always");
+        assert_eq!(sidecar["volumeMounts"][0]["name"], "grants");
+    }
 }
 
 /// A renewed grants file is installed into an in-memory emptyDir only the

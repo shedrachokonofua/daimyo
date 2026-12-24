@@ -408,3 +408,147 @@ async fn gateway_does_not_follow_307_or_308_redirects() {
         target_server.abort();
     }
 }
+
+#[tokio::test]
+async fn gateway_turn_keeps_token_out_of_output_and_errors() {
+    const GATEWAY_TOKEN: &str = "gw-molecule-secret-token-4d8a";
+    let expected_auth = format!("bearer {GATEWAY_TOKEN}");
+    let saw_auth = Arc::new(AtomicUsize::new(0));
+    let replies = [
+        Reply::Stream(vec![OK.to_vec()]),
+        Reply::Status(429, "rate limited".into(), Some("5".into())),
+        Reply::Status(503, "upstream down".into(), None),
+        Reply::Stream(vec![DELTA.to_vec(), FIXTURE.to_vec()]),
+    ];
+    for (idx, reply) in replies.into_iter().enumerate() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let auth_check = expected_auth.clone();
+        let auth_hits = saw_auth.clone();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut bytes = Vec::new();
+            let mut buf = [0u8; 8192];
+            let header_end = loop {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    return;
+                }
+                bytes.extend_from_slice(&buf[..read]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    (name == "content-length").then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                let read = socket.read(&mut buf).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buf[..read]);
+            }
+            let expected_header = format!("authorization: {auth_check}");
+            if headers.lines().any(|line| line.trim() == expected_header) {
+                auth_hits.fetch_add(1, Ordering::SeqCst);
+            }
+            match reply {
+                Reply::CloseWithoutResponse => drop(socket),
+                Reply::Status(status, body, retry_after) => {
+                    let retry_after = retry_after
+                        .map(|value| format!("Retry-After: {value}\r\n"))
+                        .unwrap_or_default();
+                    let response = format!(
+                        "HTTP/1.1 {status} Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{retry_after}Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                }
+                Reply::Stream(chunks) => {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    for chunk in chunks {
+                        socket
+                            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                            .await
+                            .unwrap();
+                        socket.write_all(&chunk).await.unwrap();
+                        socket.write_all(b"\r\n").await.unwrap();
+                        socket.flush().await.unwrap();
+                    }
+                    socket.write_all(b"0\r\n\r\n").await.unwrap();
+                    socket.flush().await.unwrap();
+                }
+            }
+        });
+
+        let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_gateway_model_client().unwrap(),
+            upstream_base: base,
+            primary_model: "tier/strong".to_owned(),
+            api_key: GATEWAY_TOKEN.to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: Default::default(),
+            gateway: true,
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: std::time::Instant::now() + Duration::from_secs(20),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
+            timing: RetryTiming {
+                concurrency_base: Duration::from_millis(1),
+                concurrency_max_sleep: Duration::from_millis(2),
+                concurrency_max_total: Duration::from_millis(10),
+                server_retry_base: Duration::from_millis(1),
+            },
+        });
+        let outcome = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut stream = provider.complete(request()).await?;
+            while stream.next_delta().await?.is_some() {}
+            stream.finish().await
+        })
+        .await
+        .expect("turn timed out");
+        let text = match outcome {
+            Ok(completion) => {
+                assert_eq!(idx, 0, "only the first reply should succeed");
+                completion.message.content
+            }
+            Err(error) => {
+                assert_ne!(idx, 0, "first reply should succeed: {error}");
+                error.to_string()
+            }
+        };
+        assert!(
+            !text.contains(GATEWAY_TOKEN),
+            "case {idx}: gateway token leaked into output/error: {text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("bearer "),
+            "case {idx}: bearer header leaked into output/error: {text}"
+        );
+        server.abort();
+    }
+    assert_eq!(
+        saw_auth.load(Ordering::SeqCst),
+        4,
+        "upstream must receive the gateway token on every request"
+    );
+}

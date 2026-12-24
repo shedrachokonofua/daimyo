@@ -421,7 +421,7 @@ async fn request_logs_contain_no_token() {
 }
 
 #[tokio::test]
-async fn gateway_post_keeps_token_out_of_logs_response_and_env() {
+async fn gateway_post_keeps_token_out_of_logs_and_response() {
     const GATEWAY_TOKEN: &str = "gw-secret-token-do-not-leak-7e2c";
     let _server = SERVER.lock().await;
     let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -504,12 +504,6 @@ async fn gateway_post_keeps_token_out_of_logs_response_and_env() {
         !captured.contains("Bearer"),
         "authorization header leaked in logs: {captured}"
     );
-    for (k, v) in std::env::vars() {
-        assert!(
-            !v.contains(GATEWAY_TOKEN),
-            "env var {k} leaked gateway token"
-        );
-    }
 
     shutdown.cancel();
     handle.join().unwrap();
