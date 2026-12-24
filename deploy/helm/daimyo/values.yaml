@@ -362,6 +362,9 @@ config:
       clientKeyFile: null
     # -- Optional JetStream stream replication & retention overrides
     # (`replicas`, `tasksMaxAge`, `workflowsMaxAge`, `auditMaxAge`, `triggersMaxAge`).
+    # `publishAudit` (default false) and `publishSessionLog` (default true) say
+    # whether the audit chain and the session logs are copied to NATS at all;
+    # PostgreSQL holds both either way.
     streams: {}
     # -- Per-org NATS overrides, keyed by org name (plan decision P7): each
     # `{url, credsFile}`, `{url, user, passwordFile}`, or `{url, caFile, clientCertFile, clientKeyFile}`.

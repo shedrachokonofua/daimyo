@@ -1613,7 +1613,8 @@ async fn copy_turn_events(
     Ok(next)
 }
 
-/// Queues one `session_events` row on the session's log subject (§12.2).
+/// Queues one `session_events` row on the session's log subject (§12.2),
+/// unless [`crate::StreamCopies::session_log`] is off.
 ///
 /// Called with the session row locked, right after the row is inserted, so
 /// the outbox ids of one session rise with its log sequence and the publisher,
@@ -1626,12 +1627,13 @@ async fn queue_log_row(
 ) -> Result<()> {
     let org_name = OrgName::new(org.to_owned())
         .map_err(|err| StoreError::invalid_id("org", org.to_owned(), err))?;
-    sqlx::query!(
-        "INSERT INTO outbox (org_id, subject, event) VALUES ($1, $2, $3)",
-        org,
-        session_log_subject(&org_name, session),
-        payload
+    sqlx::query(
+        "INSERT INTO outbox (org_id, subject, event) SELECT $1, $2, $3 \
+         WHERE current_setting('daimyo.publish_session_log', true) IS DISTINCT FROM 'off'",
     )
+    .bind(org)
+    .bind(session_log_subject(&org_name, session))
+    .bind(payload)
     .execute(&mut *conn)
     .await?;
     Ok(())

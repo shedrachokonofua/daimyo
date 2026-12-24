@@ -61,7 +61,12 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
     let search_cfg = config.search.resolve_with_env().map_err(Error::Usage)?;
     let molecule = molecule_runners(&config)?;
     let work_backstop = config.polling.backstop();
-    let store = Store::connect(&config.database.api_url, &config.database.engine_url).await?;
+    let store = Store::connect_with(
+        &config.database.api_url,
+        &config.database.engine_url,
+        config.nats.streams.copies,
+    )
+    .await?;
     let nats = NatsRouter::connect(&nats_config(&config))
         .await
         .map_err(|err| Error::Messaging(err.to_string()))?;

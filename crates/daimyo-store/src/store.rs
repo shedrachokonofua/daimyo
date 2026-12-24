@@ -75,14 +75,55 @@ pub struct Store {
     wakes: Arc<WakeBus>,
 }
 
+/// Which PostgreSQL logs are also copied to a JetStream stream for outside
+/// readers (§12.2). Daimyo itself reads neither copy.
+///
+/// Every pooled connection carries the choice as a setting, so the insert that
+/// queues a copy decides in SQL and no caller has to pass it along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamCopies {
+    /// Linked audit records on `daimyo.<org>.audit`.
+    pub audit: bool,
+    /// Every session's log on `daimyo.<org>.sessionlog.<session>`.
+    pub session_log: bool,
+}
+
+impl Default for StreamCopies {
+    fn default() -> Self {
+        Self {
+            audit: false,
+            session_log: true,
+        }
+    }
+}
+
+impl StreamCopies {
+    fn apply(self, options: PgConnectOptions) -> PgConnectOptions {
+        let switch = |on: bool| if on { "on" } else { "off" };
+        options.options([
+            ("daimyo.publish_audit", switch(self.audit)),
+            ("daimyo.publish_session_log", switch(self.session_log)),
+        ])
+    }
+}
+
 impl Store {
+    /// [`Store::connect_with`] with the default [`StreamCopies`].
+    pub async fn connect(api_url: &str, engine_url: &str) -> Result<Self> {
+        Self::connect_with(api_url, engine_url, StreamCopies::default()).await
+    }
+
     /// Connects the pools; `api_url` must be the RLS-enforced role and
     /// `engine_url` the `BYPASSRLS` role.
     ///
     /// Wakes stay in this process until [`Store::wake_over_nats`] attaches a
     /// client.
-    pub async fn connect(api_url: &str, engine_url: &str) -> Result<Self> {
-        let engine_options = PgConnectOptions::from_str(engine_url)?;
+    pub async fn connect_with(
+        api_url: &str,
+        engine_url: &str,
+        copies: StreamCopies,
+    ) -> Result<Self> {
+        let engine_options = copies.apply(PgConnectOptions::from_str(engine_url)?);
         let wakes = Arc::new(WakeBus::new(format!(
             "{:?}",
             (
@@ -94,7 +135,7 @@ impl Store {
         let api = waking(&wakes)
             .max_connections(10)
             .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
-            .connect(api_url)
+            .connect_with(copies.apply(PgConnectOptions::from_str(api_url)?))
             .await?;
         let engine = waking(&wakes)
             .max_connections(10)

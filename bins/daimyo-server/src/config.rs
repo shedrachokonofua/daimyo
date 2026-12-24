@@ -7,6 +7,7 @@ use daimyo_config::{HarnessImages, RUNNER_AGENT};
 use daimyo_engine::EngineConfig;
 use daimyo_events::{NatsAuth, NatsTls, StreamPolicy};
 use daimyo_identity::OpenBaoAuthMethod;
+use daimyo_store::StreamCopies;
 use daimyo_types::crd::{HarnessKind, SecretRef};
 use serde::Deserialize;
 use url::Url;
@@ -230,6 +231,8 @@ pub struct NatsSection {
 pub struct NatsStreamsSection {
     /// Resolved stream policy applied when reconciling per-org JetStream streams.
     pub policy: StreamPolicy,
+    /// Which PostgreSQL logs are copied to a stream at all.
+    pub copies: StreamCopies,
 }
 
 #[derive(Default, Deserialize)]
@@ -240,6 +243,8 @@ struct NatsStreamsToml {
     workflows_max_age: Option<daimyo_types::crd::Duration>,
     audit_max_age: Option<daimyo_types::crd::Duration>,
     triggers_max_age: Option<daimyo_types::crd::Duration>,
+    publish_audit: Option<bool>,
+    publish_session_log: Option<bool>,
 }
 
 impl TryFrom<NatsStreamsToml> for NatsStreamsSection {
@@ -270,7 +275,10 @@ impl TryFrom<NatsStreamsToml> for NatsStreamsSection {
         if let Some(dur) = raw.triggers_max_age {
             policy.triggers_max_age = non_zero("triggersMaxAge", dur)?;
         }
-        Ok(Self { policy })
+        let mut copies = StreamCopies::default();
+        copies.audit = raw.publish_audit.unwrap_or(copies.audit);
+        copies.session_log = raw.publish_session_log.unwrap_or(copies.session_log);
+        Ok(Self { policy, copies })
     }
 }
 
@@ -1830,6 +1838,18 @@ mod tests {
             mtls.nats.streams.policy.audit_max_age,
             std::time::Duration::from_secs(24 * 60 * 60)
         );
+        assert_eq!(mtls.nats.streams.copies, StreamCopies::default());
+        assert_eq!(
+            dev("[nats.streams]\npublishAudit = true\npublishSessionLog = false\n")
+                .unwrap()
+                .nats
+                .streams
+                .copies,
+            StreamCopies {
+                audit: true,
+                session_log: false,
+            }
+        );
         assert!(dev("[nats.streams]\nreplicas = 0\n").is_err());
         assert!(dev("[nats.streams]\ntasksMaxAge = \"0s\"\n").is_err());
     }
@@ -1855,6 +1875,8 @@ mod tests {
             "config.nats.streams.tasksMaxAge=24h",
             "--set",
             "config.nats.streams.auditMaxAge=24h",
+            "--set",
+            "config.nats.streams.publishSessionLog=false",
             "--set",
             "config.nats.orgs.personal.url=tls://aether-nats.events.svc.cluster.local:4222",
             "--set",
@@ -1883,6 +1905,13 @@ mod tests {
             Some("/var/run/daimyo/nats-tls/default/tls.crt".into())
         );
         assert_eq!(config.nats.streams.policy.replicas, 3);
+        assert_eq!(
+            config.nats.streams.copies,
+            StreamCopies {
+                audit: false,
+                session_log: false,
+            }
+        );
         assert_eq!(
             config.nats.streams.policy.tasks_max_age,
             std::time::Duration::from_secs(24 * 60 * 60)

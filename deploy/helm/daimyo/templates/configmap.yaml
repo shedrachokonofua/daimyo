@@ -72,7 +72,7 @@ data:
     clientKeyFile = {{ . | quote }}
     {{- end }}
     {{- $ns := .Values.config.nats.streams | default dict }}
-    {{- if or $ns.replicas $ns.tasksMaxAge $ns.workflowsMaxAge $ns.auditMaxAge $ns.triggersMaxAge }}
+    {{- if $ns }}
 
     [nats.streams]
     {{- with $ns.replicas }}
@@ -89,6 +89,12 @@ data:
     {{- end }}
     {{- with $ns.triggersMaxAge }}
     triggersMaxAge = {{ . | quote }}
+    {{- end }}
+    {{- if hasKey $ns "publishAudit" }}
+    publishAudit = {{ $ns.publishAudit }}
+    {{- end }}
+    {{- if hasKey $ns "publishSessionLog" }}
+    publishSessionLog = {{ $ns.publishSessionLog }}
     {{- end }}
     {{- end }}
     {{- range $org, $conn := .Values.config.nats.orgs }}

@@ -279,7 +279,8 @@ async fn insert_unlinked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<A
 /// serialize per org and can never fork the chain. Request paths never take
 /// this lock.
 ///
-/// For each row whose `prev_hash` was `NULL`, also inserts the linked
+/// With [`crate::StreamCopies::audit`] on, also inserts, for each row whose
+/// `prev_hash` was `NULL`, the linked
 /// `daimyo.audit.v1` CloudEvent into `outbox` in the same transaction so
 /// downstream NATS consumers receive complete, hash-chained records in `seq`
 /// order.
@@ -426,6 +427,7 @@ pub async fn link_org_batch(
             INSERT INTO outbox (org_id, subject, event)
             SELECT $1, $2, e
             FROM unnest($3::jsonb[]) AS e
+            WHERE current_setting('daimyo.publish_audit', true) = 'on'
             "#,
         )
         .bind(org.as_str())

@@ -22,7 +22,7 @@ use daimyo_events::{
 use daimyo_store::outbox::{self, OutboxRow};
 use daimyo_store::task_events;
 use daimyo_store::tasks::{self, NewTask, TaskPatch};
-use daimyo_store::{LockKey, Store};
+use daimyo_store::{LockKey, Store, StreamCopies};
 use daimyo_types::events::{
     AUDIT_V1, CloudEvent, SANDBOX_V1, SESSION_V1, TASK_EVENT_V1, TASK_STATE_V1, TaskSubjectKind,
     WORKFLOW_RUN_V1, WORKFLOW_STEP_V1, audit_subject, sandbox_subject, session_log_subject,
@@ -80,13 +80,18 @@ fn db_name(url: &str) -> String {
 
 /// Migrates a fresh database and returns a store plus an engine transaction.
 async fn migrated_store() -> Store {
+    migrated_store_with(StreamCopies::default()).await
+}
+
+async fn migrated_store_with(copies: StreamCopies) -> Store {
     let owner_url = daimyo_store::create_test_database(&base_url())
         .await
         .expect("create database");
     Store::migrate(&owner_url).await.expect("migrate");
-    Store::connect(
+    Store::connect_with(
         &url_for(&owner_url, "daimyo_api", &db_name(&owner_url)),
         &owner_url,
+        copies,
     )
     .await
     .expect("connect")
@@ -1379,6 +1384,41 @@ async fn session_log_messages(
 
 async fn publish_all(store: &Store, nats: &NatsRouter) {
     while publish_batch(store, nats, None).await.expect("publish") > 0 {}
+}
+
+#[tokio::test]
+async fn a_session_log_without_its_copy_stays_whole_in_postgres() {
+    let org = unique_org();
+    let store = migrated_store_with(StreamCopies {
+        session_log: false,
+        ..StreamCopies::default()
+    })
+    .await;
+    let (session, turn) = session_with_turn(&store, &org).await;
+    append_session_event(&store, &org, &session, "hot").await;
+    append_progress(&store, &org, &turn, &progress_event(&org, &turn, "one")).await;
+    append_session_event(&store, &org, &session, "cold").await;
+
+    let mut conn = store.engine_conn().await.expect("conn");
+    let logged: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM session_events WHERE session_id = $1")
+            .bind(session.to_string())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("log");
+    assert_eq!(logged, 3);
+    let copies: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox WHERE subject = $1")
+        .bind(session_log_subject(&org, &session))
+        .fetch_one(&mut *conn)
+        .await
+        .expect("outbox");
+    assert_eq!(copies, 0);
+    // The session's own subject is another stream and is not affected.
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("outbox");
+    assert!(events >= 2, "{events}");
 }
 
 #[tokio::test]

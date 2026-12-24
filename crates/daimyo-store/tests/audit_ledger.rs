@@ -17,9 +17,9 @@ use tokio_util::sync::CancellationToken;
 use daimyo_types::events::AUDIT_V1;
 use daimyo_types::ids::{OrgName, ProjectName};
 
-use daimyo_store::Store;
 use daimyo_store::audit::{self, AuditLinker, AuditRecord, Decision, ExportClaim};
 use daimyo_store::ledger::{self, LedgerRow};
+use daimyo_store::{Store, StreamCopies};
 
 /// The maintenance database URL; tests create their own database inside it.
 fn base_url() -> String {
@@ -59,6 +59,14 @@ async fn connect_store(owner_url: &str) -> Store {
         .expect("connect store")
 }
 
+/// Turns the NATS copy of the chain on for a connection outside a [`Store`].
+async fn publish_audit(conn: &mut PgConnection) {
+    sqlx::query("SELECT set_config('daimyo.publish_audit', 'on', false)")
+        .execute(conn)
+        .await
+        .expect("publish audit");
+}
+
 /// An admission decision to record.
 fn record(org: &str, action: &str) -> AuditRecord {
     AuditRecord {
@@ -78,6 +86,7 @@ fn record(org: &str, action: &str) -> AuditRecord {
 async fn chain_links_across_appends() {
     let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    publish_audit(&mut conn).await;
     let org = OrgName::new("seven30").unwrap();
 
     let first_inserted = audit::append(&mut conn, &record("seven30", "agent::invoke"))
@@ -127,6 +136,41 @@ async fn chain_links_across_appends() {
         outbox[1].1["data"]["hash"],
         serde_json::json!(rows[1].hash.as_deref().unwrap())
     );
+}
+
+#[tokio::test]
+async fn the_nats_copy_of_the_chain_is_off_unless_asked_for() {
+    let (_db, owner_url) = fresh_database().await;
+    let org = OrgName::new("seven30").unwrap();
+    for (audit_copy, queued) in [(false, 0_i64), (true, 1)] {
+        let store = Store::connect_with(
+            &owner_url,
+            &owner_url,
+            StreamCopies {
+                audit: audit_copy,
+                ..StreamCopies::default()
+            },
+        )
+        .await
+        .expect("connect");
+        store
+            .append_audit(&record("seven30", "agent::invoke"))
+            .await
+            .expect("append");
+        assert_eq!(audit::link_pending(&store).await.expect("link"), 1);
+        let mut conn = store.engine_conn().await.expect("conn");
+        let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("outbox");
+        assert_eq!(outbox, queued, "audit copy {audit_copy}");
+    }
+    assert!(!StreamCopies::default().audit);
+
+    // The chain is whole whichever way each row was linked.
+    let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    let report = audit::verify_org(&mut conn, &org).await.expect("verify");
+    assert_eq!((report.records, report.broken), (2, None));
 }
 
 #[tokio::test]
@@ -683,6 +727,7 @@ async fn claim_export_blocks_on_unlinked_row_but_ignores_next_day_unlinked() {
 async fn old_replica_append_and_rollback_succeed_alongside_unlinked_rows() {
     let (_db, owner_url) = fresh_database().await;
     let mut conn = PgConnection::connect(&owner_url).await.expect("connect");
+    publish_audit(&mut conn).await;
     let org = OrgName::new("seven30").unwrap();
 
     // 1. Seed one linked row so the org has a real chain head.
