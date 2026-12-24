@@ -41,6 +41,13 @@ pub fn starts_run(item: Status, has_run: bool, swarm_open: bool) -> bool {
     item == Status::Open && !has_run && swarm_open
 }
 
+/// Whether a swarm that would close because its machine completed stays open
+/// for this item: a run is still to start for it, and that run is to outlive
+/// the swarm. A [`ClosePolicy::Cancel`] run would end with the close anyway.
+pub fn delays_completion(item: Status, has_run: bool, policy: ClosePolicy) -> bool {
+    policy == ClosePolicy::Abandon && starts_run(item, has_run, true)
+}
+
 /// Whether the dispatcher cancels a member's active run: its item was
 /// cancelled (whatever the policy), or its swarm is no longer open and the
 /// member's policy is [`ClosePolicy::Cancel`].

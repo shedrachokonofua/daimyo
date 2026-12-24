@@ -80,7 +80,9 @@ The board sweep recognizes native requests by their applied effect receipt. A mi
 
 Set `closeOnMachineComplete: true` alongside `machine` on swarm creation.
 The caller needs swarm close authority. Successful completion schedules the
-ordinary close path after pending and uncertain effects drain. A failed
+ordinary close path after pending and uncertain effects drain, and after
+each ready item of an `onParentClose: abandon` workflow member has its run.
+A blocked item does not delay the close. A failed
 machine remains available for diagnosis. By default completion leaves the
 swarm open. During the drain a fresh keyed wake returns HTTP 409 with
 `swarm_key_closing`. Retry the same request after the indicated delay.

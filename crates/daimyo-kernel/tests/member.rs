@@ -1,7 +1,7 @@
 //! INV-BOARD-8: member runs follow ownership across a swarm's close.
 
 use daimyo_kernel::board::Status;
-use daimyo_kernel::member::{ClosePolicy, cancels_run, starts_run};
+use daimyo_kernel::member::{ClosePolicy, cancels_run, delays_completion, starts_run};
 use proptest::prelude::*;
 
 fn status() -> impl Strategy<Value = Status> {
@@ -19,6 +19,16 @@ proptest! {
         prop_assert!(!starts_run(item, has_run, false));
         prop_assert!(!starts_run(item, true, true));
         prop_assert_eq!(starts_run(item, false, true), item == Status::Open);
+    }
+
+    /// Only a run that is still to start and outlives the swarm delays its
+    /// close; one that never starts, or has started, does not.
+    #[test]
+    fn only_a_start_that_outlives_the_swarm_delays_its_close(
+        item in status(), has_run in any::<bool>(), p in policy()
+    ) {
+        let delays = delays_completion(item, has_run, p);
+        prop_assert_eq!(delays, item == Status::Open && !has_run && p == ClosePolicy::Abandon);
     }
 
     /// An explicit item cancel cancels the run whatever the policy or the

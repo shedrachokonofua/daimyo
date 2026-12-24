@@ -205,6 +205,50 @@ pub async fn dispatchable(conn: &mut PgConnection, limit: i64) -> Result<Vec<Dis
     Ok(out)
 }
 
+/// Whether a workflow member of `swarm` still has a run to start that outlives
+/// the swarm (`member::delays_completion`). An item without its member never
+/// starts, so it does not count.
+pub async fn delays_completion(conn: &mut PgConnection, swarm: &str) -> Result<bool> {
+    let waiting: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT b.status, m.on_parent_close FROM board_items b \
+         JOIN swarm_workflow_members m ON m.swarm_id = b.swarm_id AND m.alias = b.assignee \
+         WHERE b.swarm_id = $1 AND b.member_run_id IS NULL AND b.completion IS NULL",
+    )
+    .bind(swarm)
+    .fetch_all(conn)
+    .await?;
+    Ok(waiting.iter().any(|(status, policy)| {
+        member::delays_completion(
+            Status::parse(status).unwrap_or(Status::Blocked),
+            false,
+            ClosePolicy::parse(policy).unwrap_or_default(),
+        )
+    }))
+}
+
+/// Fails the items of workflow members that never got a run, blocked ones too,
+/// because their swarm closes: `swarm_closed`, with how it closed. The caller
+/// holds the swarm's row.
+pub async fn close(conn: &mut PgConnection, swarm: &str, how: &str) -> Result<()> {
+    crate::board::set_actor(conn, "engine").await?;
+    sqlx::query(
+        "WITH settled AS (
+            UPDATE board_items b SET status='failed', updated_at=now(),
+              failure=jsonb_build_object('reason','swarm_closed','detail',$2::text),
+              version=version+1
+            WHERE b.swarm_id=$1 AND b.member_run_id IS NULL AND b.completion IS NULL
+              AND EXISTS (SELECT FROM swarm_workflow_members m
+                          WHERE m.swarm_id=b.swarm_id AND m.alias=b.assignee)
+            RETURNING b AS item
+         ) SELECT publish_board_member_item(item) FROM settled ORDER BY (item).id",
+    )
+    .bind(swarm)
+    .bind(how)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Binds a dispatched item to its run: in progress with no lease (the run
 /// is its liveness).
 pub async fn bind_run(conn: &mut PgConnection, item: &str, run: &str) -> Result<()> {

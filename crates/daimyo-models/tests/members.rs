@@ -4,7 +4,9 @@
 //! the kernel's `member::starts_run`) and cancels the active runs that
 //! `member::cancels_run` selects (`canceled_runs`); a run's end settles its
 //! item (the `board_member_run_settlement` trigger). The owner may cancel an
-//! item while the swarm is open; the swarm closes once.
+//! item while the swarm is open; the swarm closes once, by its owner or
+//! because its machine completed (`claim_completed`, which waits for the runs
+//! that `member::delays_completion` names).
 //!
 //! On HEAD the dispatcher ignored the swarm: it started runs for items of a
 //! closed swarm, and a close cancelled no member's run, so a member could
@@ -16,7 +18,7 @@
 mod common;
 
 use daimyo_kernel::board::Status;
-use daimyo_kernel::member::{ClosePolicy, cancels_run, starts_run};
+use daimyo_kernel::member::{ClosePolicy, cancels_run, delays_completion, starts_run};
 use stateright::{Model, Property};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -43,6 +45,9 @@ struct State {
     explicit: [bool; 3],
     /// Ghost: a run started after the swarm closed.
     late_start: bool,
+    /// Ghost: a completed machine closed the swarm over work whose run was to
+    /// outlive it.
+    dropped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +61,8 @@ enum Action {
     /// The owner cancels an item (only while the swarm is open).
     CancelItem(usize),
     Close,
+    /// The swarm closes because its machine completed.
+    Complete,
 }
 
 struct Members {
@@ -90,6 +97,7 @@ impl Model for Members {
             run: [Run::None; 3],
             explicit: [false; 3],
             late_start: false,
+            dropped: false,
         }]
     }
 
@@ -110,6 +118,11 @@ impl Model for Members {
         }
         if s.swarm_open {
             out.push(Action::Close);
+            if self.head
+                || (0..3).all(|i| !delays_completion(s.status[i], s.run[i] != Run::None, POLICY[i]))
+            {
+                out.push(Action::Complete);
+            }
         }
     }
 
@@ -142,6 +155,11 @@ impl Model for Members {
                 };
             }
             Action::Close => n.swarm_open = false,
+            Action::Complete => {
+                n.swarm_open = false;
+                n.dropped = (0..3)
+                    .any(|i| POLICY[i] == ClosePolicy::Abandon && s.status[i] == Status::Open);
+            }
         }
         (n != *s).then_some(n)
     }
@@ -151,6 +169,10 @@ impl Model for Members {
             Property::always("a closed swarm starts no run", |_: &Members, s: &State| {
                 !s.late_start
             }),
+            Property::always(
+                "a completed swarm leaves no abandoned run unstarted",
+                |_: &Members, s: &State| !s.dropped,
+            ),
             // Ownership: only an explicit cancel ends an abandoned run early.
             Property::always(
                 "a close never cancels an abandoned run",
@@ -212,6 +234,7 @@ fn the_head_dispatcher_ignored_the_swarm_close() {
         found,
         [
             "a closed swarm starts no run",
+            "a completed swarm leaves no abandoned run unstarted",
             "no cancel member's run outlives its swarm"
         ]
     );

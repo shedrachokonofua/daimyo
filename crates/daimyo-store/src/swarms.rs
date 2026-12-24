@@ -449,14 +449,36 @@ pub async fn finishing(conn: &mut PgConnection, id: &SwarmId) -> Result<bool> {
 }
 
 /// Claim one completed controller and its host for the normal close path.
-/// Never wait behind a pump or close before its outbox finishes.
+/// Never wait behind a pump or close before its outbox finishes, nor before
+/// the work it left for a workflow member has its run.
 pub async fn claim_completed(conn: &mut PgConnection, after: &str) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT s.id FROM swarms s JOIN machine_instances m ON m.host_kind='swarm' AND m.host_id=s.id
-         WHERE s.id > $1 AND s.state='open' AND s.close_on_machine_complete AND m.status='completed'
-           AND NOT EXISTS (SELECT FROM machine_effects e WHERE e.instance_id=m.id AND (e.status='pending' OR e.uncertain))
-         ORDER BY s.id LIMIT 1 FOR UPDATE OF s,m SKIP LOCKED"
-    ).bind(after).fetch_optional(conn).await?)
+    let mut after = after.to_owned();
+    loop {
+        let claimed: Option<String> = sqlx::query_scalar(
+            "SELECT s.id FROM swarms s JOIN machine_instances m ON m.host_kind='swarm' AND m.host_id=s.id
+             WHERE s.id > $1 AND s.state='open' AND s.close_on_machine_complete AND m.status='completed'
+               AND NOT EXISTS (SELECT FROM machine_effects e WHERE e.instance_id=m.id AND (e.status='pending' OR e.uncertain))
+             ORDER BY s.id LIMIT 1 FOR UPDATE OF s,m SKIP LOCKED"
+        ).bind(&after).fetch_optional(&mut *conn).await?;
+        // Looked at under the lock, which whoever adds an item needs too: the
+        // claim itself reads the board as it was before.
+        match claimed {
+            Some(id) if crate::board_members::delays_completion(conn, &id).await? => after = id,
+            claimed => return Ok(claimed),
+        }
+    }
+}
+
+/// Whether the swarm is open, and it stays so until the transaction ends: a
+/// close in progress is waited for. Inserting a row that refers to the swarm
+/// takes the same lock.
+pub async fn stays_open(conn: &mut PgConnection, id: &SwarmId) -> Result<bool> {
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM swarms WHERE id = $1 FOR KEY SHARE")
+            .bind(id.as_str())
+            .fetch_optional(conn)
+            .await?;
+    Ok(state.as_deref() == Some(SwarmState::Open.as_str()))
 }
 
 /// Lists open swarms whose TTL deadline has passed.

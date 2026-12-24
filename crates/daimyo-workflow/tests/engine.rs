@@ -4915,6 +4915,63 @@ async fn terminal_transitions_at_limit_keep_the_current_input() {
     assert_eq!(w.run_row(&next).await.input, input);
 }
 
+/// A request that meets a closing swarm waits for the close and is refused. An
+/// item put on the board of a closed swarm would never be worked on.
+#[tokio::test]
+async fn a_board_request_never_lands_in_a_swarm_that_is_closing() {
+    let w = World::new(&[]).await;
+    let swarm = ulid::Ulid::generate().to_string();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour')").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    w.mirror(
+        "ask",
+        spec(json!([{"id":"ask","board":{"swarm":"input.s","request":{"title":"Review"}}}])),
+    )
+    .await;
+    let run = w.start("ask", json!({"s":swarm})).await;
+
+    let mut closing = w.store.engine_tx().await.unwrap();
+    let id = daimyo_types::ids::SwarmId::new(swarm.clone()).unwrap();
+    daimyo_store::swarms::lock(&mut closing, &id).await.unwrap();
+    sqlx::query("UPDATE swarms SET state='closed' WHERE id=$1")
+        .bind(&swarm)
+        .execute(&mut *closing)
+        .await
+        .unwrap();
+    let (state, ()) = tokio::join!(w.drain(&run, 3), async {
+        // The request is waiting for the close by now.
+        let waits = async {
+            loop {
+                let mut tx = w.store.engine_tx().await.unwrap();
+                let blocked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database()
+                     AND wait_event_type='Lock')",
+                )
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), waits)
+            .await
+            .expect("the request waits for the close");
+        closing.commit().await.unwrap();
+    });
+    assert_eq!(state, WorkflowRunState::Failed);
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let items: i64 = sqlx::query_scalar("SELECT count(*) FROM board_items WHERE swarm_id=$1")
+        .bind(&swarm)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(items, 0);
+}
+
 #[tokio::test]
 async fn unassigned_request_survives_sweep_and_wait_cancel_observes_completion() {
     let w = World::new(&[]).await;
@@ -5780,6 +5837,73 @@ async fn a_closing_swarm_cancels_or_abandons_member_runs_by_policy_and_starts_no
         .await
         .unwrap();
     assert_eq!(status, "in_progress");
+}
+
+// The last step of a machine can hand work to a workflow member: Cicada's delivery
+// asks for its measurement and ends. A swarm with `closeOnMachineComplete` waits
+// until that work has its run, which then outlives the swarm.
+#[tokio::test]
+async fn a_completed_machine_closes_its_swarm_after_its_last_item_has_a_run() {
+    use daimyo_kernel::member::ClosePolicy;
+    let w = World::new(&[]).await;
+    w.mirror(
+        "slow",
+        spec(json!([{"id": "pause", "timer": {"until": "\"2999-01-01T00:00:00Z\""}}])),
+    )
+    .await;
+    let [swarm, item] = [(); 2].map(|()| ulid::Ulid::generate().to_string());
+    let mut tx = w.store.engine_tx().await.unwrap();
+    sqlx::query("INSERT INTO swarms(id,org_id,project,owner,state,ttl_s,expires_at,close_on_machine_complete) VALUES($1,$2,$3,$4,'open',3600,now()+interval '1 hour',true)").bind(&swarm).bind(ORG).bind(PROJECT).bind(user().sub()).execute(&mut *tx).await.unwrap();
+    let principal = serde_json::to_value(user()).unwrap();
+    daimyo_store::board_members::add(
+        &mut tx,
+        &swarm,
+        ORG,
+        PROJECT,
+        "measure",
+        "slow",
+        &principal,
+        ClosePolicy::Abandon,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO machine_instances(id,org_id,project,host_kind,host_id,def,def_hash,snapshot,state,status,principal) VALUES($1,$2,$3,'swarm',$1,'{}','h','{}','shipped','completed','{}')").bind(&swarm).bind(ORG).bind(PROJECT).execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,created_by,assignee) VALUES($1,$2,$3,'measure','open','machine','measure')").bind(&item).bind(&swarm).bind(ORG).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let early = daimyo_store::swarms::claim_completed(&mut tx, "")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(early, None, "its last item has no run yet");
+
+    let admission = w.admission();
+    daimyo_workflow::board_members::dispatch_once(&admission)
+        .await
+        .unwrap();
+    let mut tx = w.store.engine_tx().await.unwrap();
+    let run: Option<String> =
+        sqlx::query_scalar("SELECT member_run_id FROM board_items WHERE id=$1")
+            .bind(&item)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    let run = run.expect("a run");
+    let now = daimyo_store::swarms::claim_completed(&mut tx, "")
+        .await
+        .unwrap();
+    assert_eq!(now.as_deref(), Some(swarm.as_str()));
+    sqlx::query("UPDATE swarms SET state='closed' WHERE id=$1")
+        .bind(&swarm)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_workflow::board_members::dispatch_once(&admission)
+        .await
+        .unwrap();
+    assert!(!w.run_row(&run).await.state.is_terminal());
 }
 
 // The approval path to acceptance (INV-BOARD-9): a workflow gates on an

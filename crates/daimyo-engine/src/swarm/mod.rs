@@ -2985,6 +2985,10 @@ async fn close_swarm_in(
     }
 
     crate::machine_host::close_host(conn, machine::HOST, id.as_str()).await?;
+    // After its machine, which hears nothing more of its board.
+    daimyo_store::board_members::close(conn, id.as_str(), reason)
+        .await
+        .map_err(unavailable)?;
     daimyo_store::swarm_sandboxes::detach_all(conn, id.as_str())
         .await
         .map_err(unavailable)?;

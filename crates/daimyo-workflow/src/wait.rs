@@ -56,7 +56,10 @@ async fn swarm(
         .authorize_board(&crate::engine::workflow_principal(run)?, &id, write)
         .await
         .map_err(crate::engine::admission_error)?;
-    if write && row.state != SwarmState::Open {
+    if write
+        && (row.state != SwarmState::Open
+            || !swarms::stays_open(c, &id).await.map_err(into_problem)?)
+    {
         return Err(Step("swarm closed".into()));
     }
     Ok(id)

@@ -8023,6 +8023,165 @@ async fn machine_completion_drains_then_frees_the_key() {
     assert_ne!(api.create(&h.owner(), &req).await.unwrap().id, s.id);
 }
 
+/// A machine may put its last work on the board and complete at once. The
+/// swarm stays open until that work has its run, if the run is to outlive the
+/// swarm, and no longer when no run can come of it.
+#[tokio::test]
+async fn completion_waits_until_work_that_outlives_the_swarm_has_its_run() {
+    use daimyo_kernel::member::ClosePolicy;
+    use daimyo_store::board_members;
+    for case in ["started", "removed", "refused", "canceled", "cancel policy"] {
+        let h = SwarmHarness::new().await;
+        let api = h.swarms();
+        let mut req = CreateSwarm {
+            org: h.org.clone(),
+            project: h.project.clone(),
+            idempotency_key: "wave".into(),
+            ..Default::default()
+        };
+        req.bootstrap.close_on_machine_complete = true;
+        req.bootstrap.machine = Some(
+            serde_json::from_value(json!({"machine":{"initial":"live","states":{
+            "live":{"on":[{"event":{"kind":"signal","name":"done"},"to":"done",
+                "actions":[{"requestBoard":{"title":"measure","assignee":"measure"}}]}]},
+            "done":{"terminal":true}}}}))
+            .unwrap(),
+        );
+        let s = api.create(&h.owner(), &req).await.unwrap();
+        let mut db = h.deps.store.engine_conn().await.unwrap();
+        let policy = if case == "cancel policy" {
+            ClosePolicy::Cancel
+        } else {
+            ClosePolicy::Abandon
+        };
+        let principal = serde_json::to_value(h.owner()).unwrap();
+        let (org, project) = (h.org.as_str(), h.project.as_str());
+        assert!(
+            board_members::add(
+                &mut db,
+                s.id.as_str(),
+                org,
+                project,
+                "measure",
+                "measure",
+                &principal,
+                policy
+            )
+            .await
+            .unwrap()
+        );
+        signal_swarm(&h, &s.id, "done").await;
+        for _ in 0..3 {
+            daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        }
+        let state = async || api.get(&h.owner(), &s.id).await.unwrap().state;
+        let board = api.flat_view(&h.owner(), &s.id).await.unwrap().board;
+        assert_eq!(board.len(), 1, "{case}");
+        let item = board[0].id.to_string();
+        if case == "cancel policy" {
+            assert_eq!(state().await, SwarmState::Closed, "its run would end too");
+            continue;
+        }
+        assert_eq!(state().await, SwarmState::Open, "{case}: no run yet");
+
+        match case {
+            "started" => {
+                let waiting = board_members::dispatchable(&mut db, 100).await.unwrap();
+                assert!(waiting.iter().any(|d| d.item_id == item));
+                let run = workflow_run(&h, "running").await;
+                board_members::bind_run(&mut db, &item, &run).await.unwrap();
+            }
+            "removed" => {
+                let removed = board_members::remove(&mut db, s.id.as_str(), "measure").await;
+                assert!(removed.unwrap());
+            }
+            "refused" => board_members::refuse(&mut db, &item, "denied")
+                .await
+                .unwrap(),
+            _ => daimyo_store::board::cancel(&mut db, std::slice::from_ref(&item), "no need")
+                .await
+                .unwrap(),
+        }
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+        assert_eq!(state().await, SwarmState::Closed, "{case}");
+    }
+}
+
+/// What a close leaves without a run says so, also when it was blocked and so
+/// did not delay the close.
+#[tokio::test]
+async fn work_that_never_got_a_run_says_that_its_swarm_closed() {
+    for by_owner in [false, true] {
+        let h = SwarmHarness::new().await;
+        let api = h.swarms();
+        let mut req = CreateSwarm {
+            org: h.org.clone(),
+            project: h.project.clone(),
+            idempotency_key: "wave".into(),
+            ..Default::default()
+        };
+        req.bootstrap.close_on_machine_complete = true;
+        req.bootstrap.machine = Some(
+            serde_json::from_value(json!({"machine":{"initial":"live","states":{
+            "live":{"on":[{"event":{"kind":"signal","name":"done"},"to":"done"}]},
+            "done":{"terminal":true}}}}))
+            .unwrap(),
+        );
+        let s = api.create(&h.owner(), &req).await.unwrap();
+        add_workflow_member(&h, s.id.as_str(), "measure", "measure").await;
+        let first = api
+            .create_item(
+                &h.owner(),
+                &s.id,
+                &CreateSwarmItem {
+                    title: "review".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let blocked = CreateSwarmItem {
+            title: "measure".into(),
+            assignee: Some("measure".into()),
+            blocked_by: vec![first.id.clone()],
+            ..Default::default()
+        };
+        let blocked = api.create_item(&h.owner(), &s.id, &blocked).await.unwrap();
+        assert_eq!(blocked.status, SwarmItemStatus::Blocked);
+        let how = if by_owner {
+            api.close(&h.owner(), &s.id).await.unwrap();
+            "owner"
+        } else {
+            signal_swarm(&h, &s.id, "done").await;
+            for _ in 0..3 {
+                daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+            }
+            "machine_completed"
+        };
+        assert_eq!(
+            api.get(&h.owner(), &s.id).await.unwrap().state,
+            SwarmState::Closed
+        );
+        let item = api.get_item(&h.owner(), &s.id, &blocked.id).await.unwrap();
+        assert_eq!(item.status, SwarmItemStatus::Failed);
+        assert_eq!(
+            item.failure,
+            Some(json!({"reason":"swarm_closed","detail":how}))
+        );
+        let mut db = h.deps.store.engine_conn().await.unwrap();
+        let told: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM swarm_events WHERE swarm_id=$1 AND kind='swarm.item'
+             AND payload->'item'->>'id'=$2 AND payload->'item'->'failure'->>'reason'='swarm_closed'",
+        )
+        .bind(s.id.as_str())
+        .bind(blocked.id.as_str())
+        .fetch_one(&mut *db)
+        .await
+        .unwrap();
+        assert_eq!(told, 1);
+    }
+}
+
 #[tokio::test]
 async fn lifecycle_diagnostics_distinguish_waiting_from_overdue_work() {
     use daimyo_store::swarm_persistence;
