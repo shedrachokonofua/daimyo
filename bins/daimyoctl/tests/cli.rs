@@ -13,18 +13,24 @@ use std::sync::Arc;
 
 use axum::routing::get;
 use axum::{Json, Router};
-use clap::Parser;
+use clap::builder::Resettable;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::{Value, json};
 
 use daimyoctl::client::{Client, ClientConfig};
 use daimyoctl::output::Format;
 use daimyoctl::{ApprovalsAction, Cli, Command, SandboxAction, TasksAction, WorkflowsAction};
 
-/// Parses `args` as a `daimyoctl` invocation.
+/// Parses `args` as a `daimyoctl` invocation, ignoring any `DAIMYO_*`
+/// defaults the developer's shell sets.
 fn parse(args: &[&str]) -> Cli {
     let mut argv = vec!["daimyoctl"];
     argv.extend_from_slice(args);
-    Cli::try_parse_from(argv).expect("the arguments parse")
+    let matches = Cli::command()
+        .mut_args(|arg| arg.env(Resettable::Reset))
+        .try_get_matches_from(argv)
+        .expect("the arguments parse");
+    Cli::from_arg_matches(&matches).expect("the arguments parse")
 }
 
 #[tokio::test]
