@@ -786,6 +786,19 @@ build:sandbox-browser:
     CONTEXT: deploy/images/browser
     BUILD_ARGS: --opt build-arg:SHELL_IMAGE=$CI_REGISTRY_IMAGE/sandbox-shell:$CI_COMMIT_SHA
 
+# The toolchains Cicada's sandboxes build with, without an agent harness.
+build:sandbox-tools:
+  extends: .buildkit-image
+  variables:
+    IMAGE: $CI_REGISTRY_IMAGE/sandbox-tools
+    DOCKERFILE: deploy/images/tools/Dockerfile
+    CONTEXT: deploy/images/tools
+  rules:
+    - !reference [.not-nightly, rules]
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: { paths: [deploy/images/tools/**/*] }
+
 # Static-Nix init image injected into every Kata task and session pod when
 # `config.nix.image` is configured.
 build:daimyo-nix:

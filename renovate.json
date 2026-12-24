@@ -6,6 +6,12 @@
       "matchFileNames": ["harness/omp/**"],
       "matchPackageNames": ["bun", "docker.io/oven/bun"],
       "allowedVersions": "/^1\\.4\\./"
+    },
+    {
+      "description": "Hold Bun at 1.4 for the tools image: Cicada's sandboxes had 1.4 before they moved to it, so agents do not get a new Bun together with a new image. Remove this once they run on it, and then bump Bun on its own.",
+      "matchFileNames": ["deploy/images/tools/**"],
+      "matchPackageNames": ["docker.io/oven/bun"],
+      "allowedVersions": "/^1\\.4\\./"
     }
   ]
 }
