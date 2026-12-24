@@ -13,6 +13,9 @@ field notes (`cicada-spec-v2/research/machines-review`), which wins if they diff
 - [ ] No other rollout is under way, and the last one has been steady.
 - [ ] The database rollout with `max_connections` 150 is done:
       `SHOW max_connections` says 150 (why: see the end).
+- [ ] The Cicada release with `d3e0ea2` and `678c2db` is live. It is the way back
+      from the limits: it starts on the newer Cicada database and lets work that
+      asks for a place go on. Releases before `678c2db` refuse that database.
 - [ ] A recent database backup exists. Daimyo's migration cannot be undone by
       going back to the old image.
 
@@ -87,8 +90,12 @@ leaseGroups:
   - 429 answers, pool timeouts, connections in use
 - **Stop:** set `capacity` to 1000 for the group at fault, in both Orgs. Its line
   drains in seconds. Do not remove the groups now: Cicada would start nothing new.
-- **Do not go back to the old Cicada:** it does not start on the new database.
-  Keep the new one with 1000 and fix forward.
+- **Way back,** if the new Cicada itself is at fault: first set all four
+  capacities to 1000 in both Orgs, then roll out the release from "Before" again.
+  Leave the groups and the database alone. Steps, also for going forward again:
+  "The way back to the release before" in `limits-switch-on.md`. Never go back
+  further than that release. Tested locally, limits to back to limits; the last
+  version of Daimyo's completion fix came after that test.
 - **Pause all new work:** capacity 0 on triage, investigations and intents, in
   both Orgs. `cicada-agents` at 0 also stops running work at its next turn.
 
