@@ -1723,3 +1723,52 @@ async fn gateway_model_grant_fails_closed_for_missing_config_budget_swarm_or_sha
     assert!(err.contains("shared Daimyo budgets"), "{err}");
     assert!(litellm.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn invalid_gateway_grant_prevents_sibling_litellm_key_in_both_orders() {
+    let litellm = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/key/generate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "key": "sk-should-never-be-created",
+            "token": "tok-should-never-be-created",
+        })))
+        .mount(&litellm)
+        .await;
+    let (_db, store, _conn) = fresh_db().await;
+    let (broker, _signer) = gateway_broker(&litellm.uri(), Some(gateway_config()));
+
+    let invalid_gw = gateway_grant(Some(0.0));
+    let valid_litellm = GrantSpec {
+        name: "litellm".to_owned(),
+        model: Some(daimyo_types::crd::ModelGrant {
+            models: vec!["tier/strong".to_owned()],
+            budget_usd: Some(5.0),
+            gateway: false,
+        }),
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    };
+
+    for grants in [
+        vec![invalid_gw.clone(), valid_litellm.clone()],
+        vec![valid_litellm, invalid_gw],
+    ] {
+        let mut ctx = context();
+        ctx.deadline = Utc::now() + chrono::Duration::hours(2);
+        let err = broker
+            .mint(&store, &ctx, None, &grants, &operation(), None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("positive finite budgetUsd"), "{err}");
+        assert!(
+            litellm.received_requests().await.unwrap().is_empty(),
+            "invalid gateway grant must prevent any sibling LiteLLM key request"
+        );
+    }
+}

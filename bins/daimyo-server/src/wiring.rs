@@ -726,6 +726,10 @@ pub async fn serve(config: Config, roles: Roles, shutdown: CancellationToken) ->
                         storage: Url::parse(&storage.endpoint)
                             .map_err(|e| Error::Usage(e.to_string()))?,
                         model: config.litellm.upstream.clone(),
+                        model_gateway: config
+                            .model_gateway
+                            .as_ref()
+                            .map(|gw| gw.upstream.clone()),
                         kubernetes: config.kubernetes.api_server.clone(),
                     }),
                     require_attestations: config.require_attestations,

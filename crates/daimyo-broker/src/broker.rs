@@ -623,8 +623,30 @@ impl Broker {
         binding: Option<&SecretBinding>,
         meta: &MintMetadata,
     ) -> Result<Vec<IssuedGrant>> {
+        // Validate every gateway model grant before starting any sibling
+        // external credential call, so an invalid gateway grant never creates
+        // a LiteLLM key or other upstream side effect.
+        let mut validated_gateway = Vec::with_capacity(grants.len());
+        for spec in grants {
+            let entry = match (
+                &spec.model,
+                &spec.git,
+                &spec.http,
+                &spec.mcp,
+                &spec.s3,
+                &spec.tunnel,
+                &spec.kubernetes,
+            ) {
+                (Some(model), None, None, None, None, None, None) if model.gateway => {
+                    Some(self.validate_gateway_model_grant(context, &spec.name, model, meta)?)
+                }
+                _ => None,
+            };
+            validated_gateway.push(entry);
+        }
+
         let git_identity = crate::git_identity::GitIdentityCell::default();
-        let grant_futs = grants.iter().map(|spec| {
+        let grant_futs = grants.iter().zip(validated_gateway).map(|(spec, pre_gw)| {
             let act = act.clone();
             let git_identity = &git_identity;
             async move {
@@ -639,10 +661,10 @@ impl Broker {
                 ) {
                     (Some(model), None, None, None, None, None, None) => {
                         if model.gateway {
+                            let validated = pre_gw.expect("gateway grant validated upfront");
                             let issued = self
                                 .mint_gateway_model_grant(
-                                    store, context, &spec.name, model, operation, act, recorder,
-                                    meta,
+                                    store, context, &spec.name, validated, operation, act, recorder,
                                 )
                                 .await?;
                             return Ok(issued);
@@ -1166,21 +1188,13 @@ impl Broker {
         }
     }
 
-    /// Mints a gateway-mode model grant authenticated with a Daimyo task token
-    /// carrying a stable `allowance` claim. Never creates a LiteLLM key or
-    /// falls back to LiteLLM.
-    #[allow(clippy::too_many_arguments)]
-    async fn mint_gateway_model_grant(
-        &self,
-        store: &Store,
+    fn validate_gateway_model_grant<'a>(
+        &'a self,
         context: &MintContext,
         grant_name: &str,
         model: &daimyo_types::crd::ModelGrant,
-        operation: &OperationName,
-        act: Option<Actor>,
-        recorder: &Recorder,
         meta: &MintMetadata,
-    ) -> Result<IssuedGrant> {
+    ) -> Result<ValidatedGatewayGrant<'a>> {
         let gw = self.cfg.model_gateway.as_ref().ok_or_else(|| {
             BrokerError::Grant(format!(
                 "grant {grant_name}: model gateway is not configured on this server"
@@ -1244,14 +1258,39 @@ impl Broker {
                 "grant {grant_name}: allowance expiry is before the Unix epoch"
             ))
         })?;
+        let allowance_id =
+            model_allowance_id(&context.org, &context.workload, owning_session, grant_name);
+        Ok(ValidatedGatewayGrant {
+            gw,
+            models,
+            allowance_id,
+            budget_usd,
+            allowance_exp,
+        })
+    }
+
+    /// Mints a gateway-mode model grant authenticated with a Daimyo task token
+    /// carrying a stable `allowance` claim. Never creates a LiteLLM key or
+    /// falls back to LiteLLM.
+    #[allow(clippy::too_many_arguments)]
+    async fn mint_gateway_model_grant(
+        &self,
+        store: &Store,
+        context: &MintContext,
+        grant_name: &str,
+        validated: ValidatedGatewayGrant<'_>,
+        operation: &OperationName,
+        act: Option<Actor>,
+        recorder: &Recorder,
+    ) -> Result<IssuedGrant> {
         let allowance = AllowanceClaim {
-            id: model_allowance_id(&context.org, &context.workload, owning_session, grant_name),
+            id: validated.allowance_id,
             cap: AllowanceCap {
                 unit: AllowanceUnit::Usd,
-                amount: budget_usd,
+                amount: validated.budget_usd,
             },
-            exp: allowance_exp,
-            domain: gw.funding_domain.clone(),
+            exp: validated.allowance_exp,
+            domain: validated.gw.funding_domain.clone(),
         };
         let token = self
             .issuer
@@ -1265,7 +1304,7 @@ impl Broker {
                     revision: context.revision.clone(),
                     operation: operation.clone(),
                     trigger: context.trigger.clone(),
-                    aud: gw.audience.clone(),
+                    aud: validated.gw.audience.clone(),
                     exp: recorder.expires_at,
                     act,
                     swarm: None,
@@ -1276,11 +1315,11 @@ impl Broker {
         recorder.record(store, grant_name, KIND_MODEL, None).await?;
         Ok(IssuedGrant::Model {
             name: grant_name.to_owned(),
-            upstream: gw.upstream.clone(),
+            upstream: validated.gw.upstream.clone(),
             token: SecretString::new(token),
             fallbacks: BTreeMap::new(),
             gateway: true,
-            models,
+            models: validated.models,
         })
     }
 
@@ -1370,6 +1409,16 @@ pub fn model_allowance_id(
         }
         (None, Workload::Task(task_id)) => format!("daimyo:{org}:task:{task_id}:{grant_name}"),
     }
+}
+
+/// Pre-validated inputs for one gateway model grant, computed before any
+/// external credential call begins.
+struct ValidatedGatewayGrant<'a> {
+    gw: &'a ModelGatewayConfig,
+    models: Vec<String>,
+    allowance_id: String,
+    budget_usd: f64,
+    allowance_exp: u64,
 }
 
 /// Org, revision, and optional owning session metadata pre-fetched once per mint.

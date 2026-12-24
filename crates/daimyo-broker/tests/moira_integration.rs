@@ -1180,6 +1180,7 @@ async fn daimyo_and_moira_gateway_integration() {
     let c2 = signed_claims(&token_from_grants(&renew_grants_2));
     assert_eq!(c2["allowance"]["id"].as_str().unwrap(), alw_id);
     assert_eq!(c2["allowance"]["exp"].as_u64().unwrap(), alw_exp);
+    assert_eq!(c2["allowance"]["cap"], c1["allowance"]["cap"]);
 
     sidecar.stop();
     drop(sidecar);

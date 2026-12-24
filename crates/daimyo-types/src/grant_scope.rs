@@ -228,6 +228,21 @@ fn narrow_model(name: &str, parent: &ModelGrant, child: &ModelGrant) -> Result<(
             ));
         }
     }
+    if parent.gateway {
+        // Gateway allowance IDs derive from the owning session and grant name,
+        // and Moira keeps the smallest cap seen via LEAST. Changing budgetUsd
+        // on a narrowed turn would permanently shrink the session allowance.
+        return match (parent.budget_usd, child.budget_usd) {
+            (Some(max), Some(val))
+                if max.is_finite() && max > 0.0 && val.is_finite() && val > 0.0 && val == max =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "gateway model grant {name:?} budgetUsd must match the ceiling cap"
+            )),
+        };
+    }
     match (parent.budget_usd, child.budget_usd) {
         (Some(max), Some(val)) if val.is_finite() && val >= 0.0 && val <= max => Ok(()),
         (Some(_), _) => Err(format!(
@@ -726,7 +741,15 @@ mod tests {
 
         let mut gateway_child = model_spec("models", &["tier/strong"], Some(2.0));
         gateway_child.model.as_mut().unwrap().gateway = true;
-        assert!(narrow_grants(&[parent], &[gateway_child]).is_ok());
+        assert!(
+            narrow_grants(std::slice::from_ref(&parent), &[gateway_child])
+                .unwrap_err()
+                .contains("budgetUsd")
+        );
+
+        let mut same_cap_child = model_spec("models", &["tier/strong"], Some(5.0));
+        same_cap_child.model.as_mut().unwrap().gateway = true;
+        assert!(narrow_grants(&[parent], &[same_cap_child]).is_ok());
 
         let litellm_parent = model_spec("models", &["tier/strong"], Some(5.0));
         let mut flipped_child = model_spec("models", &["tier/strong"], Some(2.0));

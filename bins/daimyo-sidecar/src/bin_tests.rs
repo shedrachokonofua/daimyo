@@ -420,18 +420,112 @@ async fn request_logs_contain_no_token() {
     handle.join().unwrap();
 }
 
-/// Installs a JSON subscriber that writes into `logs`, once per process.
+#[tokio::test]
+async fn gateway_post_keeps_token_out_of_logs_response_and_env() {
+    const GATEWAY_TOKEN: &str = "gw-secret-token-do-not-leak-7e2c";
+    let _server = SERVER.lock().await;
+    let logs = Arc::new(Mutex::new(Vec::<u8>::new()));
+    install_log_capture(Arc::clone(&logs));
+
+    let upstream = Arc::new(Upstream::plain(br#"{"choices":[{"message":{"content":"ok"}}]}"#));
+    let base = spawn_upstream(Arc::clone(&upstream)).await;
+    let grants = GrantsFile::new(
+        daimyo_types::workload::Workload::Task("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()),
+        vec![IssuedGrant::Model {
+            name: "gateway-primary".into(),
+            upstream: format!("{base}/v1").parse().unwrap(),
+            token: SecretString::new(GATEWAY_TOKEN),
+            fallbacks: Default::default(),
+            gateway: true,
+            models: vec!["tier/strong".into()],
+        }],
+    );
+    let debug_grants = format!("{grants:?}");
+    assert!(
+        !debug_grants.contains(GATEWAY_TOKEN),
+        "grants debug output leaked gateway token"
+    );
+    let (shutdown, handle) = start_without_lock(grants).await;
+
+    let request = Request::builder()
+        .method(http::Method::POST)
+        .uri(format!(
+            "http://127.0.0.1:{}/v1/chat/completions",
+            ports::MODEL
+        ))
+        .header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {CLIENT_TOKEN}"),
+        )
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"model":"tier/strong","stream":false,"messages":[]}"#,
+        )))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(
+        !body_text.contains(GATEWAY_TOKEN),
+        "response body leaked gateway token: {body_text}"
+    );
+    assert!(
+        !body_text.contains(CLIENT_TOKEN),
+        "response body leaked client token: {body_text}"
+    );
+
+    assert_eq!(
+        upstream.authorization.lock().unwrap().as_deref(),
+        Some(format!("Bearer {GATEWAY_TOKEN}").as_str()),
+        "upstream must receive the gateway token"
+    );
+    assert_eq!(
+        upstream.path.lock().unwrap().as_deref(),
+        Some("/v1/chat/completions")
+    );
+
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        captured.contains("proxied"),
+        "expected a proxy span, got {captured}"
+    );
+    assert!(
+        !captured.contains(GATEWAY_TOKEN),
+        "gateway token leaked in logs: {captured}"
+    );
+    assert!(
+        !captured.contains(CLIENT_TOKEN),
+        "client token leaked in logs: {captured}"
+    );
+    assert!(
+        !captured.contains("Bearer"),
+        "authorization header leaked in logs: {captured}"
+    );
+    for (k, v) in std::env::vars() {
+        assert!(!v.contains(GATEWAY_TOKEN), "env var {k} leaked gateway token");
+    }
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+/// Installs a JSON subscriber that writes into `logs` (retargeting on later calls).
 pub(crate) fn install_log_capture(logs: Arc<Mutex<Vec<u8>>>) {
-    use std::sync::Once;
-    static INSTALLED: Once = Once::new();
-    INSTALLED.call_once(|| {
-        let logs = Arc::clone(&logs);
+    static LOG_SINK: std::sync::OnceLock<Mutex<Arc<Mutex<Vec<u8>>>>> = std::sync::OnceLock::new();
+    let sink = LOG_SINK.get_or_init(|| {
+        let sink = Mutex::new(Arc::clone(&logs));
         tracing_subscriber::fmt()
             .json()
             .with_ansi(false)
-            .with_writer(move || LogWriter(Arc::clone(&logs)))
+            .with_writer(|| {
+                let target = Arc::clone(&LOG_SINK.get().unwrap().lock().unwrap());
+                LogWriter(target)
+            })
             .init();
+        sink
     });
+    *sink.lock().unwrap() = logs;
 }
 
 /// Appends tracing output to a shared buffer.

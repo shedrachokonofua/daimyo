@@ -667,7 +667,7 @@ pub async fn forward(
                     .and_then(|value| value.to_str().ok())
                     .is_some_and(|value| value.starts_with("text/event-stream"));
                 if status.is_success() && is_sse {
-                    response.map(|body| ProxyBody::gateway(ProxyBody::upstream(body)))
+                    gateway_sse_response(response.map(ProxyBody::upstream))
                 } else {
                     response.map(ProxyBody::upstream)
                 }
@@ -1540,8 +1540,14 @@ impl Body for GatewaySseBody {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        // Downstream SSE completion is governed by the observer, never an upstream Content-Length.
+        SizeHint::default()
     }
+}
+
+fn gateway_sse_response(mut response: Response<ProxyBody>) -> Response<ProxyBody> {
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    response.map(ProxyBody::gateway)
 }
 
 enum ProxyBodyInner {
@@ -2123,6 +2129,84 @@ mod tests {
             b"data: {\"choices\":[{\"delta\":{\"content\":\"partial-tool\"}}]}\n\n",
         );
         let (resp, server) = serve_gateway_sse_once(vec![delta.clone()]).await;
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    async fn serve_gateway_sse_fixed_length_once(
+        chunks: Vec<Bytes>,
+    ) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+        let total_len: usize = chunks.iter().map(Bytes::len).sum();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let chunks = std::sync::Mutex::new(Some(chunks));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(stream),
+                    hyper::service::service_fn(move |_| {
+                        let body = chunks.lock().unwrap().take().unwrap_or_default();
+                        async move {
+                            let response = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .header(header::CONTENT_LENGTH, total_len.to_string())
+                                .body(ProxyBody::chunks(body))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(gateway_sse_response(response))
+                        }
+                    }),
+                )
+                .await;
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/chat/completions"))
+            .send()
+            .await
+            .expect("client must receive HTTP 200 headers for fixed-length SSE");
+        (resp, server)
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_fixed_length_flushes_delta_and_error_frame_before_aborting() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"fixed-answer\"}}]}\n\n",
+        );
+        let error_frame = Bytes::from_static(
+            b"data: {\"error\":{\"code\":\"stream_interrupted\",\"message\":\"cut\"}}\n\n",
+        );
+        let (resp, server) =
+            serve_gateway_sse_fixed_length_once(vec![delta.clone(), error_frame.clone()]).await;
+        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert!(
+            received
+                .windows(error_frame.len())
+                .any(|w| w == error_frame.as_ref()),
+            "missing error frame bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_fixed_length_flushes_delta_before_missing_done_error() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"fixed-tool\"}}]}\n\n",
+        );
+        let (resp, server) = serve_gateway_sse_fixed_length_once(vec![delta.clone()]).await;
+        assert!(resp.headers().get(header::CONTENT_LENGTH).is_none());
         let received = read_sse_expect_error(resp).await;
         server.await.unwrap();
         assert!(

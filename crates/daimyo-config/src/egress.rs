@@ -19,8 +19,10 @@ pub struct Config {
     pub enforcement_confirmed: bool,
     /// Broker API route.
     pub api: Url,
-    /// Model inference gateway.
+    /// Model inference gateway (LiteLLM).
     pub model: Url,
+    /// Optional model gateway for `model.gateway: true` grants.
+    pub model_gateway: Option<Url>,
     /// Default Git server, overridden by org.git.baseUrl.
     pub git: Url,
     /// S3 endpoint used by S3 and journal grants.
@@ -193,8 +195,18 @@ impl Plan {
             if g.git.is_some() {
                 self.rules.url(&config.git)?;
             }
-            if g.model.is_some() {
-                self.rules.url(&config.model)?;
+            if let Some(model) = &g.model {
+                if model.gateway {
+                    let gateway = config.model_gateway.as_ref().ok_or_else(|| {
+                        format!(
+                            "revision {id} grant {} enables gateway mode, but no model gateway is configured",
+                            g.name
+                        )
+                    })?;
+                    self.rules.url(gateway)?;
+                } else {
+                    self.rules.url(&config.model)?;
+                }
             }
             if g.s3.is_some() {
                 self.rules.url(&config.storage)?;
@@ -261,6 +273,7 @@ mod tests {
             enforcement_confirmed: true,
             api: Url::parse("http://daimyo-api.system.svc:8080").unwrap(),
             model: Url::parse("https://litellm.example.org").unwrap(),
+            model_gateway: Some(Url::parse("https://gateway.example.org/v1").unwrap()),
             storage: Url::parse("http://10.23.0.1:9000").unwrap(),
             git: Url::parse("https://gitlab.example.org:8443").unwrap(),
             kubernetes: Url::parse("https://kubernetes.default.svc").unwrap(),
@@ -297,6 +310,49 @@ mod tests {
         );
         assert_eq!(a.rules.0, b.rules.0);
         insta::assert_json_snapshot!("agent_policy", policy("qa", "agent", "builder", a.rules));
+    }
+
+    #[test]
+    fn model_egress_follows_grant_gateway_mode_and_unions_concurrent_revisions() {
+        let cfg = config();
+        let litellm_only: Vec<GrantSpec> = serde_json::from_value(json!([
+            {"name":"llm","model":{"models":["default"]}}
+        ]))
+        .unwrap();
+        let gateway_only: Vec<GrantSpec> = serde_json::from_value(json!([
+            {"name":"gw","model":{"models":["default"],"gateway":true,"budgetUsd":5.0}}
+        ]))
+        .unwrap();
+
+        let mut litellm_plan = Plan::default();
+        litellm_plan
+            .include(Some(&cfg), "r-1", &litellm_only, false)
+            .unwrap();
+        let litellm_json = serde_json::to_string(&litellm_plan.rules.render()).unwrap();
+        assert!(litellm_json.contains("litellm.example.org"), "{litellm_json}");
+        assert!(!litellm_json.contains("gateway.example.org"), "{litellm_json}");
+
+        let mut gw_plan = Plan::default();
+        gw_plan
+            .include(Some(&cfg), "r-2", &gateway_only, false)
+            .unwrap();
+        let gw_json = serde_json::to_string(&gw_plan.rules.render()).unwrap();
+        assert!(gw_json.contains("gateway.example.org"), "{gw_json}");
+        assert!(!gw_json.contains("litellm.example.org"), "{gw_json}");
+
+        let mut both = Plan::default();
+        both.include(Some(&cfg), "r-1", &litellm_only, false).unwrap();
+        both.include(Some(&cfg), "r-2", &gateway_only, false).unwrap();
+        let both_json = serde_json::to_string(&both.rules.render()).unwrap();
+        assert!(both_json.contains("litellm.example.org"), "{both_json}");
+        assert!(both_json.contains("gateway.example.org"), "{both_json}");
+
+        let mut no_gw_cfg = cfg;
+        no_gw_cfg.model_gateway = None;
+        let err = Plan::default()
+            .include(Some(&no_gw_cfg), "r-2", &gateway_only, false)
+            .unwrap_err();
+        assert!(err.contains("no model gateway is configured"), "{err}");
     }
 
     #[test]

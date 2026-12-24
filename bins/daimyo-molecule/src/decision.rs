@@ -140,11 +140,11 @@ impl DecisionProvider for Decisions {
                     span.record("molecule.outcome", RouteErrorKind::Rejected.as_outcome());
                     return Err(error);
                 }
-                Ok(Err(error)) if gateway => {
+                Ok(Err(error)) if resolved.gateway => {
                     span.record("molecule.outcome", RouteErrorKind::Failed.as_outcome());
                     return Err(error);
                 }
-                Err(_) if gateway => {
+                Err(_) if resolved.gateway => {
                     span.record("molecule.outcome", RouteErrorKind::Timeout.as_outcome());
                     return Err(RouteErrorKind::Timeout.error().into());
                 }
@@ -954,6 +954,108 @@ mod tests {
             "{err}"
         );
         assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gateway_backup_decision_stops_chain_without_cooldown_and_keeps_typed_error() {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let recorded = seen.clone();
+        let err_body =
+            r#"{"error":{"type":"rate_limit_error","code":"rate_limited","message":"slow down"}}"#;
+        let app = axum::Router::new().route(
+            "/v1/decisions",
+            axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+                let recorded = recorded.clone();
+                async move {
+                    let model = payload["model"].as_str().unwrap_or_default().to_owned();
+                    recorded.lock().push(model.clone());
+                    match model.as_str() {
+                        "tier/primary" => axum::response::Response::builder()
+                            .status(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                            .body(axum::body::Body::from("primary down"))
+                            .unwrap(),
+                        "tier/gateway-backup" => axum::response::Response::builder()
+                            .status(axum::http::StatusCode::TOO_MANY_REQUESTS)
+                            .header(axum::http::header::RETRY_AFTER, "9")
+                            .body(axum::body::Body::from(err_body))
+                            .unwrap(),
+                        _ => axum::response::Response::builder()
+                            .status(axum::http::StatusCode::OK)
+                            .body(axum::body::Body::from("{}"))
+                            .unwrap(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let file = GrantsFile::new(
+            Workload::Session(SessionId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V0").unwrap()),
+            vec![
+                IssuedGrant::Model {
+                    name: "primary".into(),
+                    token: SecretString::new("tok-litellm"),
+                    upstream: base.parse().unwrap(),
+                    fallbacks: Default::default(),
+                    gateway: false,
+                    models: Vec::new(),
+                },
+                IssuedGrant::Model {
+                    name: "backup-gw".into(),
+                    token: SecretString::new("tok-gw-backup"),
+                    upstream: base.parse().unwrap(),
+                    fallbacks: Default::default(),
+                    gateway: true,
+                    models: vec!["tier/gateway-backup".into()],
+                },
+            ],
+        );
+        let cooldowns = Arc::new(ModelCooldowns::new());
+        let mut names = std::collections::BTreeMap::new();
+        names.insert("tier/primary".into(), "primary".into());
+        names.insert("tier/gateway-backup".into(), "backup-gw".into());
+        names.insert("tier/third".into(), "primary".into());
+        let decisions = Decisions {
+            client: molecule_reqwest::Client::builder()
+                .redirect(molecule_reqwest::redirect::Policy::none())
+                .retry(molecule_reqwest::retry::never())
+                .build()
+                .unwrap(),
+            grants: Arc::new(GrantsCell::new(file)),
+            grant: "primary".into(),
+            model: "tier/primary".into(),
+            backups: vec!["tier/gateway-backup".into(), "tier/third".into()],
+            names,
+            cooldowns: cooldowns.clone(),
+        };
+        let err = match decisions.score("ctx", &[]).await {
+            Ok(_) => panic!("gateway backup 429 must stop the decision chain"),
+            Err(err) => err,
+        };
+        let gw_err = err
+            .downcast_ref::<GatewayError>()
+            .expect("must preserve typed GatewayError from backup");
+        assert_eq!(gw_err.status, 429);
+        assert_eq!(gw_err.retry_after.as_deref(), Some("9"));
+        assert_eq!(gw_err.body, err_body);
+        let expected_calls = vec!["tier/primary".to_owned(), "tier/gateway-backup".to_owned()];
+        assert_eq!(*seen.lock(), expected_calls);
+        let scope = scope_hash("decision", "tok-litellm");
+        let next_order = cooldowns.ordered_candidates(
+            &base,
+            &scope,
+            "tier/primary",
+            &["tier/gateway-backup".into(), "tier/third".into()],
+        );
+        assert_eq!(
+            next_order,
+            vec!["tier/gateway-backup".to_owned(), "tier/third".to_owned()],
+            "gateway backup must not be placed on cooldown"
+        );
         server.abort();
     }
 }
