@@ -27,8 +27,19 @@ itself. On the group of agent turns it is a full stop: the next turn of
 running work waits as well.
 
 To undo it, remove `leaseGroups`: waiting turns go on at once and nothing
-running is touched. An image from before migration 0151 does not start on the
-newer schema, so the code itself is only rolled forward.
+running is touched.
+
+Migration 0151 changes constraints on `leases`, so it is not named "additive"
+and the migrate Job of an image from before it refuses the database. The way
+back to such an image:
+
+1. Remove `leaseGroups` from every Org and wait until
+   `GET /v1/orgs/{org}/lease-groups` shows no turn in line. An app that asks for
+   places must be back on a release that does without them.
+2. Deploy the older image with `migrate.enabled=false`. It runs on the newer
+   schema; its servers also run beside the new ones during the rollout.
+3. Leave the migration and `_sqlx_migrations` as they are. The next image with
+   0151 goes out with `migrate.enabled=true` again.
 
 Watch `daimyo_lease_group_wait_seconds` and `daimyo_lease_group_places` by org
 and group, and `GET /v1/orgs/{org}/lease-groups` for who waits and why.

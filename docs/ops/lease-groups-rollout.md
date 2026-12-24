@@ -16,8 +16,8 @@ field notes (`cicada-spec-v2/research/machines-review`), which wins if they diff
 - [ ] The Cicada release with `a9a0225` and `ea1cdec` is live. It is the way back
       from the limits: it starts on the newer Cicada database and lets work that
       asks for a place go on. Releases before `ea1cdec` refuse that database.
-- [ ] A recent database backup exists. Daimyo's migration cannot be undone by
-      going back to the old image.
+- [ ] A recent database backup exists. Going back to the old image leaves
+      Daimyo's migration in place.
 
 ## 1. Org CRD
 
@@ -38,8 +38,10 @@ field notes (`cicada-spec-v2/research/machines-review`), which wins if they diff
   `GET /v1/orgs/<org>/lease-groups` answers with an empty list for `personal`
   and for `seven30`.
 - **Watch:** 30 minutes. Without groups nothing is limited.
-- **Stop:** before the migration, cancel. After it, **forward only**: an older
-  image does not start on the new schema, so a fault needs a fixed release.
+- **Stop:** before the migration, cancel. After it, deploy the image from before
+  with `migrate.enabled=false`: its migrate Job refuses the database, its server
+  runs on it. Leave the migration in place ("Lease groups" in `upgrades.md`).
+  From step 3 on, first take the groups out again, and Cicada before them.
 
 ## 3. Groups
 
