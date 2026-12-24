@@ -563,11 +563,7 @@ impl Supervisor {
         match pre_start_revoked {
             Ok(true) => {
                 self.revoke_minted_set(&minted.id).await;
-                if let Ok(mut conn) = self.deps.store.engine_conn().await {
-                    let _ =
-                        daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id)
-                            .await;
-                }
+                self.mark_drained().await?;
                 return self
                     .fail_start("task grants were revoked before launch")
                     .await;
@@ -2473,10 +2469,7 @@ impl Supervisor {
             Ok(()) | Err(daimyo_launcher::LaunchError::PodVanished(_))
         );
         if fence_confirmed {
-            if let Ok(mut conn) = self.deps.store.engine_conn().await {
-                let _ =
-                    daimyo_store::grant_state::mark_task_drained(&mut conn, &self.context.id).await;
-            }
+            self.mark_drained().await?;
         } else {
             // Pod is still alive and unfenced: persist its handle so the
             // background grant-revocation reconciler keeps retrying fence/teardown
@@ -2485,6 +2478,32 @@ impl Supervisor {
         }
         self.fail_start("task grants were revoked during launch")
             .await
+    }
+
+    /// Records that nothing holds the task's revoked grants any more.
+    ///
+    /// Only the claim that saw its own pod gone may say so: the reconciler
+    /// stops fencing a drained task, and a newer claim's pod may be running.
+    /// A store that does not answer leaves the task `revoking`, so the
+    /// reconciler goes on.
+    async fn mark_drained(&self) -> Result<(), StepError> {
+        let mut tx = match self.claimed_tx().await {
+            Ok(tx) => tx,
+            Err(StepError::Failed(detail)) => {
+                warn!(task_id = %self.row.id, error = %detail, "the drained grants could not be recorded");
+                return Ok(());
+            }
+            Err(lost) => return Err(lost),
+        };
+        let marked = daimyo_store::grant_state::mark_task_drained(&mut tx, &self.context.id).await;
+        let saved = match marked {
+            Ok(_) => tx.commit().await.map_err(StoreError::from),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = saved {
+            warn!(task_id = %self.row.id, error = %err, "the drained grants could not be recorded");
+        }
+        Ok(())
     }
 
     async fn persist_handle(&mut self, handle: &Handle) -> Result<(), StepError> {

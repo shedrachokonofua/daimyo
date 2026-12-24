@@ -6672,6 +6672,101 @@ async fn a_task_that_ends_right_after_its_launch_leaves_no_instance() {
     assert_eq!(harness.backend.count("start"), 1);
 }
 
+/// A backend whose task has its grants withdrawn once its instance started, and
+/// is claimed by another replica while that instance is removed.
+struct ClaimedWhileFenced {
+    inner: Arc<RecordingBackend>,
+    db: String,
+}
+
+impl ClaimedWhileFenced {
+    async fn sql(&self, statement: &'static str) {
+        let mut owner = PgConnection::connect(&self.db).await.expect("connect");
+        sqlx::raw_sql(statement)
+            .execute(&mut owner)
+            .await
+            .expect("take over");
+    }
+}
+
+#[async_trait]
+impl Backend for ClaimedWhileFenced {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let started = self.inner.start(spec).await;
+        self.sql(
+            "UPDATE tasks SET grant_revoked_epoch = grant_epoch, \
+             grant_drain_state = 'revoking', grant_revoked_at = now()",
+        )
+        .await;
+        started
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        self.inner.locate(handle).await
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.sql(
+            "UPDATE tasks SET lease_owner = 'replica-b#newer', \
+             lease_expires_at = now() + interval '1 hour'",
+        )
+        .await;
+        self.inner.finish(handle).await
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        argv: &[String],
+        timeout: std::time::Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        self.inner.exec_in_sidecar(handle, argv, timeout).await
+    }
+
+    async fn replace_grants(
+        &self,
+        handle: &Handle,
+        grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        self.inner.replace_grants(handle, grants).await
+    }
+}
+
+/// A supervisor that removed its own instance does not call the grants drained
+/// once the task is another claim's, whose instance may still hold them: the
+/// reconciler goes on fencing only while the task says `revoking`.
+#[tokio::test]
+async fn a_task_claimed_again_while_fenced_stays_revoking() {
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(ClaimedWhileFenced {
+        inner: harness.backend.clone(),
+        db: harness._db.url.clone(),
+    });
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend);
+    let created = Admission::new(deps.clone())
+        .create_task(&harness.principal(), &harness.request(AGENT, json!({})))
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    poll_count(|| harness.backend.count("finish"), 1).await;
+    // The old supervisor writes, or does not, before its engine stops.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let grants = daimyo_store::grant_state::get_task(&mut conn, &created.id)
+        .await
+        .expect("grant state")
+        .expect("task exists");
+    assert_eq!(
+        grants.drain_state,
+        daimyo_store::grant_state::GrantDrainState::Revoking
+    );
+    let row = harness.row(&created.id).await;
+    assert_eq!(row.lease_owner.as_deref(), Some("replica-b#newer"));
+    assert_eq!(row.state, TaskState::Admitted, "it is not ended either");
+}
+
 /// Regression (D-A3): a call whose instance is still starting when its parent
 /// ends is canceled at once, not after the start returns. Its instance is
 /// finished once the launch returns, and the call never runs (§8.5).

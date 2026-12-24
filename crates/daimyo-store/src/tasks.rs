@@ -874,10 +874,10 @@ pub async fn set_lease(
 /// Renews a lease, returning `false` when it no longer belongs to the claim
 /// the caller read.
 ///
-/// `old_owner` is the owner the caller saw when it decided to renew, and the
-/// row is only extended while it still names that owner. The renewal is also
-/// refused once the task left its active states, so a finished task's lease can
-/// never be kept warm by a supervisor that already lost it.
+/// The row is only extended while it still names `owner`. The state is not
+/// checked: a finished task refuses the renewal once its lease was given up,
+/// which can be a moment after its end. A renewal in between does no harm,
+/// because only unfinished tasks are adopted.
 pub async fn renew_lease(
     conn: &mut PgConnection,
     task: &TaskId,

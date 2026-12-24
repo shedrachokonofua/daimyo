@@ -630,7 +630,7 @@ async fn supervise_leased(
                         .await
                 }
                 Err(err) => {
-                    finish_terminal(
+                    let saved = finish_terminal(
                         &deps,
                         heart,
                         &task,
@@ -646,7 +646,7 @@ async fn supervise_leased(
                         &events,
                     )
                     .await;
-                    return SuperviseOutcome::Terminal(TaskState::Failed);
+                    return ended(saved, TaskState::Failed);
                 }
             }
         } else {
@@ -664,7 +664,7 @@ async fn supervise_leased(
         let minted = match minted {
             Ok(m) => m,
             Err(err) => {
-                finish_terminal(
+                let saved = finish_terminal(
                     &deps,
                     heart,
                     &task,
@@ -678,7 +678,7 @@ async fn supervise_leased(
                     &events,
                 )
                 .await;
-                return SuperviseOutcome::Terminal(TaskState::Failed);
+                return ended(saved, TaskState::Failed);
             }
         };
         let files =
@@ -703,7 +703,7 @@ async fn supervise_leased(
                             format!("presigning command file inputs failed: {other}"),
                         ),
                     };
-                    finish_terminal(
+                    let saved = finish_terminal(
                         &deps,
                         heart,
                         &task,
@@ -718,7 +718,7 @@ async fn supervise_leased(
                         &events,
                     )
                     .await;
-                    return SuperviseOutcome::Terminal(TaskState::Failed);
+                    return ended(saved, TaskState::Failed);
                 }
             };
 
@@ -794,7 +794,7 @@ async fn supervise_leased(
                 let failure_reason = err_str
                     .contains("availability hold:")
                     .then_some(daimyo_types::task::FailureReason::AvailabilityHold);
-                finish_terminal(
+                let saved = finish_terminal(
                     &deps,
                     heart,
                     &task,
@@ -809,7 +809,7 @@ async fn supervise_leased(
                     &events,
                 )
                 .await;
-                return SuperviseOutcome::Terminal(TaskState::Failed);
+                return ended(saved, TaskState::Failed);
             }
         };
         // A newer claim's pod has the same name, so without the claim it is
@@ -867,7 +867,7 @@ async fn supervise_leased(
                 .unwrap_or(false);
             if !supported {
                 let _ = deps.backend.finish(&started_handle).await;
-                finish_terminal(
+                let saved = finish_terminal(
                     &deps,
                     heart,
                     &task,
@@ -883,7 +883,7 @@ async fn supervise_leased(
                     &events,
                 )
                 .await;
-                return SuperviseOutcome::Terminal(TaskState::Failed);
+                return ended(saved, TaskState::Failed);
             }
             if let Err(err) = deps
                 .backend
@@ -891,7 +891,7 @@ async fn supervise_leased(
                 .await
             {
                 let _ = deps.backend.finish(&started_handle).await;
-                finish_terminal(
+                let saved = finish_terminal(
                     &deps,
                     heart,
                     &task,
@@ -907,7 +907,7 @@ async fn supervise_leased(
                     &events,
                 )
                 .await;
-                return SuperviseOutcome::Terminal(TaskState::Failed);
+                return ended(saved, TaskState::Failed);
             }
         }
 
@@ -1005,17 +1005,19 @@ async fn supervise_leased(
 
     // 1b. If adopted while already canceled, stop the pod and finish Canceled
     //     immediately instead of waiting on `wait_command`.
-    if let Ok(mut conn) = deps.store.engine_conn().await
-        && tasks::cancel_requested(&mut conn, &task)
+    let canceled = match deps.store.engine_conn().await {
+        Ok(mut conn) => tasks::cancel_requested(&mut conn, &task)
             .await
-            .unwrap_or(false)
-    {
+            .unwrap_or(false),
+        Err(_) => false,
+    };
+    if canceled {
         if !heart.confirmed(&deps).await {
             return SuperviseOutcome::LostLease;
         }
         let _ = deps.backend.finish(&handle).await;
-        let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, &task).await;
-        finish_cancel_from(
+        record_fence(&deps, heart, &task, None).await;
+        let saved = finish_cancel_from(
             &deps,
             heart,
             &task,
@@ -1025,7 +1027,7 @@ async fn supervise_leased(
             &events,
         )
         .await;
-        return SuperviseOutcome::Terminal(TaskState::Canceled);
+        return ended(saved, TaskState::Canceled);
     }
 
     // 2. Wait for command exit, racing against cancellation, deadline, and graceful shutdown.
@@ -1063,7 +1065,7 @@ async fn supervise_leased(
                     return SuperviseOutcome::LostLease;
                 }
                 let _ = deps.backend.finish(&handle).await;
-                finish_cancel_or_timeout(
+                let saved = finish_cancel_or_timeout(
                     &deps,
                     heart,
                     &task,
@@ -1072,7 +1074,7 @@ async fn supervise_leased(
                     &events,
                 )
                 .await;
-                return SuperviseOutcome::Terminal(TaskState::TimedOut);
+                return ended(saved, TaskState::TimedOut);
             }
             _ = cancel_tick.tick() => {
                 let canceled = match deps.store.engine_conn().await {
@@ -1084,7 +1086,7 @@ async fn supervise_leased(
                         return SuperviseOutcome::LostLease;
                     }
                     let _ = deps.backend.finish(&handle).await;
-                    finish_cancel_or_timeout(
+                    let saved = finish_cancel_or_timeout(
                         &deps,
                         heart,
                         &task,
@@ -1093,7 +1095,7 @@ async fn supervise_leased(
                         &events,
                     )
                     .await;
-                    return SuperviseOutcome::Terminal(TaskState::Canceled);
+                    return ended(saved, TaskState::Canceled);
                 }
             }
             result = &mut wait_fut => {
@@ -1427,20 +1429,20 @@ async fn handle_pre_launch_abort(
         Ok(None) => return None,
         Err(()) => return Some(SuperviseOutcome::LostLease),
     };
-    if let Ok(mut conn) = deps.store.engine_conn().await {
-        if let Some(set_id) = minted_set_id {
-            let _ = deps
-                .broker
-                .revoke_set(&mut conn, &Workload::Task(task.clone()), set_id)
-                .await;
-        }
-        if matches!(abort, PreLaunchAbort::Canceled | PreLaunchAbort::Revoked) {
-            let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, task).await;
-        }
+    if let Some(set_id) = minted_set_id
+        && let Ok(mut conn) = deps.store.engine_conn().await
+    {
+        let _ = deps
+            .broker
+            .revoke_set(&mut conn, &Workload::Task(task.clone()), set_id)
+            .await;
+    }
+    if matches!(abort, PreLaunchAbort::Canceled | PreLaunchAbort::Revoked) {
+        record_fence(deps, heart, task, None).await;
     }
     match abort {
         PreLaunchAbort::Canceled => {
-            finish_cancel_from(
+            let saved = finish_cancel_from(
                 deps,
                 heart,
                 task,
@@ -1450,10 +1452,10 @@ async fn handle_pre_launch_abort(
                 events,
             )
             .await;
-            Some(SuperviseOutcome::Terminal(TaskState::Canceled))
+            Some(ended(saved, TaskState::Canceled))
         }
         PreLaunchAbort::Revoked => {
-            finish_terminal(
+            let saved = finish_terminal(
                 deps,
                 heart,
                 task,
@@ -1467,10 +1469,10 @@ async fn handle_pre_launch_abort(
                 events,
             )
             .await;
-            Some(SuperviseOutcome::Terminal(TaskState::Failed))
+            Some(ended(saved, TaskState::Failed))
         }
         PreLaunchAbort::Policy(reason) => {
-            finish_terminal(
+            let saved = finish_terminal(
                 deps,
                 heart,
                 task,
@@ -1486,7 +1488,7 @@ async fn handle_pre_launch_abort(
                 events,
             )
             .await;
-            Some(SuperviseOutcome::Terminal(TaskState::Failed))
+            Some(ended(saved, TaskState::Failed))
         }
     }
 }
@@ -1533,8 +1535,11 @@ async fn transition_task(
             false
         }
         Ok(_) => {
-            if to.is_terminal() {
-                let _ = tasks::release_lease(&mut tx, task, heart.owner()).await;
+            if to.is_terminal()
+                && let Err(err) = tasks::release_lease(&mut tx, task, heart.owner()).await
+            {
+                warn!(%task, error = %err, "command task transition failed");
+                return false;
             }
             tx.commit().await.is_ok()
         }
@@ -1552,7 +1557,7 @@ async fn finish_cancel_or_timeout(
     deadline: bool,
     message: &str,
     events: &TaskEvents,
-) {
+) -> bool {
     finish_cancel_from(
         deps,
         heart,
@@ -1562,9 +1567,10 @@ async fn finish_cancel_or_timeout(
         message,
         events,
     )
-    .await;
+    .await
 }
 
+/// Ends the task `canceled` or `timed_out`; `false` when that was not saved.
 async fn finish_cancel_from(
     deps: &Arc<EngineDeps>,
     heart: &Heart,
@@ -1573,7 +1579,7 @@ async fn finish_cancel_from(
     deadline: bool,
     message: &str,
     events: &TaskEvents,
-) {
+) -> bool {
     let _ = transition_task(
         deps,
         heart,
@@ -1597,7 +1603,48 @@ async fn finish_cancel_from(
         },
         events,
     )
-    .await;
+    .await
+}
+
+/// The outcome of a supervision that ended its task in `state`, if that was
+/// `saved`. If not, the task is still open and the next claim ends it.
+fn ended(saved: bool, state: TaskState) -> SuperviseOutcome {
+    if saved {
+        SuperviseOutcome::Terminal(state)
+    } else {
+        SuperviseOutcome::LostLease
+    }
+}
+
+/// Records what became of the pod of a task whose grants are withdrawn: the
+/// grants are drained, or the `unfenced` pod still holds them and its handle
+/// lets the background reconciler go on fencing it.
+///
+/// Only the claim that owned the pod may write either: the reconciler stops at
+/// a drained task, and a newer claim's pod may be running. Without the claim,
+/// or without an answer from the store, the task keeps what it says.
+async fn record_fence(deps: &EngineDeps, heart: &Heart, task: &TaskId, unfenced: Option<&Handle>) {
+    let saved = async {
+        let mut tx = deps.store.engine_tx().await?;
+        if !tasks::hold_claim(&mut tx, task, heart.owner()).await? {
+            return Ok(false);
+        }
+        match unfenced {
+            Some(handle) => tasks::set_backend_handle(&mut tx, task, &handle.0).await?,
+            None => {
+                daimyo_store::grant_state::mark_task_drained(&mut tx, task).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok::<_, daimyo_store::StoreError>(true)
+    };
+    match saved.await {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(%task, "the lease is another claim's; its grants are left alone");
+        }
+        Err(err) => warn!(%task, error = %err, "the command pod's fence could not be recorded"),
+    }
 }
 
 async fn abort_started_command(
@@ -1628,16 +1675,11 @@ async fn abort_started_command(
             .broker
             .revoke_set(&mut conn, cmd_workload, minted_id)
             .await;
-        if fence_confirmed {
-            let _ = daimyo_store::grant_state::mark_task_drained(&mut conn, task).await;
-        } else {
-            // Pod is still alive and unfenced: record its handle so the
-            // background grant-revocation reconciler keeps retrying fence/teardown.
-            let _ = tasks::set_backend_handle(&mut conn, task, &started_handle.0).await;
-        }
     }
+    let unfenced = (!fence_confirmed).then_some(started_handle);
+    record_fence(deps, heart, task, unfenced).await;
     if canceled {
-        finish_cancel_from(
+        let saved = finish_cancel_from(
             deps,
             heart,
             task,
@@ -1647,9 +1689,9 @@ async fn abort_started_command(
             events,
         )
         .await;
-        return SuperviseOutcome::Terminal(TaskState::Canceled);
+        return ended(saved, TaskState::Canceled);
     }
-    finish_terminal(
+    let saved = finish_terminal(
         deps,
         heart,
         task,
@@ -1663,7 +1705,7 @@ async fn abort_started_command(
         events,
     )
     .await;
-    SuperviseOutcome::Terminal(TaskState::Failed)
+    ended(saved, TaskState::Failed)
 }
 
 async fn finish_terminal(

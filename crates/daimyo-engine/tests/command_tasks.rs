@@ -1599,14 +1599,51 @@ struct RoundTripBackend {
     inner: Arc<FakeBackend>,
     start_takes: Duration,
     starts: AtomicUsize,
+    takeover: Option<Takeover>,
+}
+
+/// The owner [`Takeover`] claims the task for.
+const TAKER: &str = "replica-b#newer";
+
+/// Withdraws the task's grants once its pod started, and claims the task for
+/// [`TAKER`] while that pod is removed: the supervisor has confirmed its claim
+/// by then and has yet to record what became of the pod.
+struct Takeover {
+    /// The owner's connection to the test's database, which holds one task.
+    db: String,
+    /// Whether the pod can neither lose its grants nor be removed.
+    pod_stays: bool,
+}
+
+impl Takeover {
+    async fn sql(&self, statement: &'static str) {
+        let mut owner = <sqlx::PgConnection as sqlx::Connection>::connect(&self.db)
+            .await
+            .expect("connect");
+        sqlx::raw_sql(statement)
+            .execute(&mut owner)
+            .await
+            .expect("take over");
+    }
 }
 
 impl RoundTripBackend {
+    /// `Err` while the pod of a [`Takeover`] stays.
+    fn pod_goes(&self) -> Result<(), daimyo_launcher::LaunchError> {
+        match &self.takeover {
+            Some(Takeover {
+                pod_stays: true, ..
+            }) => Err(daimyo_launcher::LaunchError::Handle("unreachable".into())),
+            _ => Ok(()),
+        }
+    }
+
     fn new(inner: Arc<FakeBackend>, start_takes: Duration) -> Arc<Self> {
         Arc::new(Self {
             inner,
             start_takes,
             starts: AtomicUsize::new(0),
+            takeover: None,
         })
     }
 }
@@ -1656,7 +1693,16 @@ impl daimyo_launcher::Backend for RoundTripBackend {
     ) -> Result<daimyo_launcher::Handle, daimyo_launcher::LaunchError> {
         self.starts.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(self.start_takes).await;
-        self.inner.start_command(spec, cmd).await
+        let started = self.inner.start_command(spec, cmd).await;
+        if let Some(takeover) = &self.takeover {
+            takeover
+                .sql(
+                    "UPDATE tasks SET grant_revoked_epoch = grant_epoch, \
+                     grant_drain_state = 'revoking', grant_revoked_at = now()",
+                )
+                .await;
+        }
+        started
     }
 
     async fn wait_command(
@@ -1689,6 +1735,7 @@ impl daimyo_launcher::Backend for RoundTripBackend {
         handle: &daimyo_launcher::Handle,
         grants: &daimyo_types::grants::GrantsFile,
     ) -> Result<(), daimyo_launcher::LaunchError> {
+        self.pod_goes()?;
         self.inner.replace_grants(handle, grants).await
     }
 
@@ -1696,6 +1743,15 @@ impl daimyo_launcher::Backend for RoundTripBackend {
         &self,
         handle: &daimyo_launcher::Handle,
     ) -> Result<(), daimyo_launcher::LaunchError> {
+        if let Some(takeover) = &self.takeover {
+            takeover
+                .sql(
+                    "UPDATE tasks SET lease_owner = 'replica-b#newer', \
+                     lease_expires_at = now() + interval '1 hour' WHERE lease_owner IS NOT NULL",
+                )
+                .await;
+        }
+        self.pod_goes()?;
         self.inner.finish(handle).await
     }
 }
@@ -1951,6 +2007,105 @@ async fn a_command_task_that_ends_while_it_starts_leaves_nothing() {
         .expect("get task")
         .expect("task exists");
     assert_eq!(row.state, TaskState::Canceled);
+}
+
+/// What a supervisor learned about its pod is not written to a task that was
+/// claimed again meanwhile: the new claim's pod may hold the grants, so they
+/// are not drained, and the old pod's handle is not that pod's.
+#[tokio::test]
+async fn a_command_task_claimed_again_keeps_its_grant_state_and_handle() {
+    for pod_stays in [false, true] {
+        let row = taken_over_while_fenced(pod_stays, false).await;
+        assert_eq!(row.drain, "revoking", "pod stays: {pod_stays}");
+        assert_eq!(row.handle, None, "pod stays: {pod_stays}");
+        assert_eq!(row.state, "starting");
+    }
+    let row = taken_over_while_fenced(false, true).await;
+    assert_eq!(row.drain, "active", "nobody withdrew the grants");
+    assert!(row.handle.is_some());
+    assert_eq!(row.state, "running");
+}
+
+/// What [`taken_over_while_fenced`] leaves on the task.
+#[derive(sqlx::FromRow)]
+struct TakenOver {
+    lease_owner: Option<String>,
+    drain: String,
+    handle: Option<serde_json::Value>,
+    state: String,
+}
+
+/// Claims a command task away while its supervisor removes the pod: because
+/// the grants were withdrawn during the start, or, for an `adopted` one,
+/// because the task was canceled while no engine ran.
+async fn taken_over_while_fenced(pod_stays: bool, adopted: bool) -> TakenOver {
+    let (_gate, gate_rx) = watch::channel(false);
+    let h = CommandHarness::new(Arc::new(FakeBackend::new())).await;
+    h.create_budget("b-fenced").await;
+    let fake = Arc::new(FakeBackend::new().with_command_gate(gate_rx));
+    let start = |backend: Arc<RoundTripBackend>| {
+        let shutdown = CancellationToken::new();
+        let engine = Engine::new(deps_with(&h, backend, h.deps.cfg.clone()));
+        let stop = shutdown.clone();
+        (
+            shutdown,
+            tokio::spawn(async move { engine.run(stop).await }),
+        )
+    };
+    let (admission, principal) = (Admission::new(h.deps.clone()), h.principal());
+    let created = admission
+        .create_command_task(&principal, &h.sample_request("b-fenced", "k-fenced"))
+        .await
+        .expect("admitted");
+    let mut conn = h.store.engine_conn().await.expect("conn");
+    if adopted {
+        let (shutdown, engine) = start(RoundTripBackend::new(fake.clone(), Duration::ZERO));
+        wait_for_state(&admission, &principal, &created.id, TaskState::Running).await;
+        shutdown.cancel();
+        let _ = engine.await;
+        sqlx::query("UPDATE tasks SET cancel_requested = true WHERE id = $1")
+            .bind(created.id.as_str())
+            .execute(&mut *conn)
+            .await
+            .expect("cancel requested");
+    }
+
+    let (shutdown, engine) = start(Arc::new(RoundTripBackend {
+        inner: fake,
+        start_takes: Duration::ZERO,
+        starts: AtomicUsize::new(0),
+        takeover: Some(Takeover {
+            db: h._db.url.clone(),
+            pod_stays,
+        }),
+    }));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut stopping = Some(engine);
+    loop {
+        let row: TakenOver = sqlx::query_as(
+            "SELECT lease_owner, grant_drain_state AS drain, backend_handle AS handle, state \
+             FROM tasks WHERE id = $1",
+        )
+        .bind(created.id.as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .expect("task");
+        let taken = row.lease_owner.as_deref() == Some(TAKER);
+        if taken && let Some(engine) = stopping.take() {
+            // The old supervisor writes, or does not, before its engine stops.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            shutdown.cancel();
+            let _ = engine.await;
+        } else if stopping.is_none() {
+            assert!(taken, "the newer claim lost its lease");
+            return row;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pod was never removed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 /// How many of the task's credentials are not revoked.
