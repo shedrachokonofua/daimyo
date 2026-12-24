@@ -150,7 +150,9 @@ async fn migrations_apply_to_an_empty_database() {
 /// the newer image only added, and refuses anything else.
 #[tokio::test]
 async fn an_older_image_accepts_only_additive_migrations_of_a_newer_one() {
-    let db = EmptyDb::create().await;
+    let db = daimyo_store::TestDatabase::create_empty(&base_url())
+        .await
+        .expect("create database");
     Store::migrate(&db.url).await.expect("migrate");
     let mut owner = PgConnection::connect(&db.url).await.expect("connect");
     for (version, description, accepted) in [
