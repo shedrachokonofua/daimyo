@@ -2012,4 +2012,101 @@ mod tests {
             Some(COOLDOWN_RATE_LIMIT_MAX)
         );
     }
+
+    async fn serve_gateway_sse_once(
+        chunks: Vec<Bytes>,
+    ) -> (reqwest::Response, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let chunks = std::sync::Mutex::new(Some(chunks));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(
+                    hyper_util::rt::TokioIo::new(stream),
+                    hyper::service::service_fn(move |_| {
+                        let body = chunks.lock().unwrap().take().unwrap_or_default();
+                        async move {
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "text/event-stream")
+                                    .header(header::TRANSFER_ENCODING, "chunked")
+                                    .body(ProxyBody::gateway(ProxyBody::chunks(body)))
+                                    .unwrap(),
+                            )
+                        }
+                    }),
+                )
+                .await;
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/v1/chat/completions"))
+            .send()
+            .await
+            .expect("client must receive HTTP 200 headers before stream error");
+        (resp, server)
+    }
+
+    async fn read_sse_expect_error(resp: reqwest::Response) -> Vec<u8> {
+        use futures_util::StreamExt;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(bytes) => out.extend_from_slice(&bytes),
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(())
+        })
+        .await
+        .expect("stream read timed out");
+        assert!(
+            outcome.is_err(),
+            "gateway stream must end with a body error, not clean EOF: {}",
+            String::from_utf8_lossy(&out)
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_flushes_delta_and_error_frame_before_aborting() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"partial-answer\"}}]}\n\n",
+        );
+        let error_frame = Bytes::from_static(
+            b"data: {\"error\":{\"code\":\"stream_interrupted\",\"message\":\"cut\"}}\n\n",
+        );
+        let (resp, server) = serve_gateway_sse_once(vec![delta.clone(), error_frame.clone()]).await;
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+        assert!(
+            received.windows(error_frame.len()).any(|w| w == error_frame.as_ref()),
+            "missing error frame bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_sse_flushes_delta_before_missing_done_error() {
+        let delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"partial-tool\"}}]}\n\n",
+        );
+        let (resp, server) = serve_gateway_sse_once(vec![delta.clone()]).await;
+        let received = read_sse_expect_error(resp).await;
+        server.await.unwrap();
+        assert!(
+            received.windows(delta.len()).any(|w| w == delta.as_ref()),
+            "missing delta bytes in {:?}",
+            String::from_utf8_lossy(&received)
+        );
+    }
 }
