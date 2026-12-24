@@ -24,7 +24,7 @@ use daimyo_authz::{Action, AuthzRequest, ListDecision, Resource};
 use daimyo_store::approvals::{self, ApprovalKind, ApprovalRow, ApprovalState, NewToolApproval};
 use daimyo_store::audit::{self, AuditRecord, Decision as AuditDecision};
 use daimyo_store::{session_jobs, sessions, tasks, workflow_runs};
-use daimyo_types::ids::{ProjectName, SessionId, TaskId};
+use daimyo_types::ids::{OrgName, ProjectName, SessionId, TaskId};
 use daimyo_types::jobs::JobState;
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
@@ -383,34 +383,15 @@ impl Approvals {
         };
         let org = approval.org_id.parse().map_err(into_problem)?;
         let project = approval.project.parse().map_err(into_problem)?;
-        self.authorize(
-            principal,
-            Action::ApprovalResolve,
-            Resource::Approval {
-                org,
-                // A tool approval has no workflow run: its Cedar parent is
-                // the org alone.
-                workflow_run: (!approval.workflow_run_id.is_empty())
-                    .then(|| approval.workflow_run_id.clone()),
-                id: approval.id.clone(),
-                assignees: approval.assignees.clone(),
-            },
-            json!({
-                "decision": resolution.decision,
-                "note": note.as_deref().map(|note| note.chars().take(RESOLUTION_AUDIT_NOTE_MAX_CHARS).collect::<String>()),
-                "resolver": principal.sub(),
-            }),
-        )
-        .await?;
-        if !approval
-            .decisions
-            .iter()
-            .any(|allowed| allowed == &resolution.decision)
+        if let Err(refusal) = self
+            .may_resolve(principal, org, &approval, &resolution, note.as_deref())
+            .await
         {
-            return Err(invalid_input(
-                format!("decision {:?} is not allowed", resolution.decision),
-                vec![format!("allowed: {}", approval.decisions.join(", "))],
-            ));
+            // Before the answer is out: a transaction that is only dropped
+            // rolls back later, and whoever corrects the request at once would
+            // meet its lock. A failed rollback closes the connection.
+            tx.rollback().await.ok();
+            return Err(refusal);
         }
         let resolved = match approval.kind {
             ApprovalKind::Tool => {
@@ -430,6 +411,47 @@ impl Approvals {
         // need the transaction committed, so this caller owns the commit.
         tx.commit().await.map_err(into_problem)?;
         resolved
+    }
+
+    /// Whether `principal` may resolve `approval`, and with this decision.
+    async fn may_resolve(
+        &self,
+        principal: &Principal,
+        org: OrgName,
+        approval: &ApprovalRow,
+        resolution: &Resolution,
+        note: Option<&str>,
+    ) -> Result<(), Problem> {
+        self.authorize(
+            principal,
+            Action::ApprovalResolve,
+            Resource::Approval {
+                org,
+                // A tool approval has no workflow run: its Cedar parent is
+                // the org alone.
+                workflow_run: (!approval.workflow_run_id.is_empty())
+                    .then(|| approval.workflow_run_id.clone()),
+                id: approval.id.clone(),
+                assignees: approval.assignees.clone(),
+            },
+            json!({
+                "decision": resolution.decision,
+                "note": note.map(|note| note.chars().take(RESOLUTION_AUDIT_NOTE_MAX_CHARS).collect::<String>()),
+                "resolver": principal.sub(),
+            }),
+        )
+        .await?;
+        if !approval
+            .decisions
+            .iter()
+            .any(|allowed| allowed == &resolution.decision)
+        {
+            return Err(invalid_input(
+                format!("decision {:?} is not allowed", resolution.decision),
+                vec![format!("allowed: {}", approval.decisions.join(", "))],
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves a workflow approval: the expiry check, the form validation,

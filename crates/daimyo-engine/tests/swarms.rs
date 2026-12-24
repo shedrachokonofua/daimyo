@@ -7037,6 +7037,43 @@ async fn audit_actions(h: &SwarmHarness, approval: &str) -> Vec<String> {
     .unwrap()
 }
 
+// A refused resolution leaves the approval as it was, for whoever corrects it
+// right away too: its lock is gone before its answer is out.
+#[tokio::test]
+async fn a_refused_resolution_can_be_corrected_at_once() {
+    let h = SwarmHarness::new().await;
+    let (_, instance) = approval_swarm(
+        &h,
+        "deploy",
+        Vec::new(),
+        json!({"key": "deploy", "title": "Deploy?", "assignees": ["user:alice"]}),
+    )
+    .await;
+    let id = until_opened(&h, &instance).await;
+    let service = approvals_service(&h);
+    let resolution = |decision: &str| daimyo_workflow::Resolution {
+        decision: decision.into(),
+        values: json!({}),
+    };
+    for n in 0..100 {
+        for (who, decision, refusal) in [
+            ("mallory", "approve", ProblemKind::PolicyDenied),
+            ("alice", "ship", ProblemKind::InvalidInput),
+        ] {
+            let err = service
+                .resolve(&person(who), &id, resolution(decision))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, refusal, "attempt {n} of {who}: {err:?}");
+        }
+    }
+    let view = service
+        .resolve(&person("alice"), &id, resolution("approve"))
+        .await
+        .expect("resolved");
+    assert_eq!(view.state, "resolved");
+}
+
 // INV-APPROVAL-1: a machine's `requestApproval` opens one row in the shared
 // approvals table (its org, project and swarm; replaying the effect opens
 // nothing twice); the ordinary resolve path decides it under Cedar, its
