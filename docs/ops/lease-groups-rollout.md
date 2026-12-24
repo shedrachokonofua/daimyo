@@ -30,7 +30,7 @@ field notes (`cicada-spec-v2/research/machines-review`), which wins if they diff
 ## 2. Daimyo
 
 - [ ] Roll out the server. Leave the Orgs as they are.
-- Migration 0150 runs first, as a job. It rewrites the small `leases` table and
+- Migration 0151 runs first, as a job. It rewrites the small `leases` table and
   builds an index on `workflow_steps`, which blocks writes there meanwhile. If
   it waits over 5 s for a lock it fails, and the old servers stay up.
 - **Check:** both servers Ready without restarts; running turns were adopted; a

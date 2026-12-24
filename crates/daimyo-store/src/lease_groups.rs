@@ -11,7 +11,7 @@
 //! - [`fill`] alone gives out free places, under the group's lock. The
 //!   engine's filler loop calls it on [`WAKE_TOPIC`].
 //! - A place ends in the database, by trigger, in the statement that ends the
-//!   turn, run or swarm it belongs to (migration 0150).
+//!   turn, run or swarm it belongs to (migration 0151).
 //!
 //! Lock order: [`fill`] waits for the group's lock only. Whoever holds the
 //! lock of a task, session, swarm, run or place never waits for a group's.

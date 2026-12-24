@@ -267,7 +267,7 @@ on without a place, and running intents are not touched, because no work ever
 depends on its place once it has started. Asks of apps stay in line, and Cicada
 starts nothing until it is rolled back too. The version of Cicada before this
 one ignores places and goes on with the same swarms. Daimyo itself goes forward
-only: migration 0150 stays, and an image from before it does not start on it.
+only: migration 0151 stays, and an image from before it does not start on it.
 
 ## Pausing
 
