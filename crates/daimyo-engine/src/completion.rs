@@ -1522,6 +1522,7 @@ fn terminal_context(row: &TaskRow, compiled: Option<&CompiledRevision>) -> Optio
         resume: None,
         model: row.model.clone(),
         reasoning_effort: row.reasoning_effort.clone(),
+        attribution: std::collections::BTreeMap::new(),
     })
 }
 

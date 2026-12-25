@@ -862,6 +862,7 @@ async fn fake_backend_serves_the_echo_agent() {
             resume: None,
             model: None,
             reasoning_effort: None,
+            attribution: std::collections::BTreeMap::new(),
         },
     };
     let mut stream = client.message_stream(&message).await.unwrap();

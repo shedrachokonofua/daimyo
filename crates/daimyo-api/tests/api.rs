@@ -3646,6 +3646,7 @@ fn task_context() -> TaskContext {
         resume: None,
         model: None,
         reasoning_effort: None,
+        attribution: std::collections::BTreeMap::new(),
     }
 }
 

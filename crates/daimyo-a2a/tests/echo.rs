@@ -30,6 +30,7 @@ fn message(input: Value) -> TaskMessage {
             resume: None,
             model: None,
             reasoning_effort: None,
+            attribution: std::collections::BTreeMap::new(),
         },
     }
 }

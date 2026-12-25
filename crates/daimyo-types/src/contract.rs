@@ -1,6 +1,8 @@
 //! The agent contract v1 (§13): the message Daimyo sends, the events agents
 //! emit, and the environment and ports they run in.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,6 +64,71 @@ pub struct TaskContext {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_effort: Option<String>,
+    /// Optional bounded, validated trace attribution attributes propagated onto
+    /// the turn span and descendant model/tool spans. Absent when unattributed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub attribution: BTreeMap<String, String>,
+}
+
+/// Maximum number of caller-supplied attribution entries extracted from metadata.
+pub const MAX_ATTRIBUTION_ENTRIES: usize = 16;
+/// Maximum UTF-8 byte length of an attribution key.
+pub const MAX_ATTRIBUTION_KEY_BYTES: usize = 64;
+/// Maximum UTF-8 byte length of an attribution value.
+pub const MAX_ATTRIBUTION_VALUE_BYTES: usize = 128;
+
+fn is_valid_attribution_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_ATTRIBUTION_KEY_BYTES
+        && key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
+}
+
+fn is_reserved_attribution_key(key: &str) -> bool {
+    matches!(
+        key,
+        "org" | "task" | "task_id" | "agent" | "workload" | "turn"
+    ) || key.starts_with("daimyo.swarm.")
+        || key.starts_with("gen_ai.")
+}
+
+/// Extracts bounded, scalar trace attribution attributes from a JSON metadata
+/// object's optional `"attribution"` object.
+///
+/// Returns `(accepted, dropped_count)` so callers can warn on malformed or
+/// reserved keys without failing task execution.
+pub fn extract_attribution(metadata: &Value) -> (BTreeMap<String, String>, usize) {
+    let mut out = BTreeMap::new();
+    let mut dropped = 0;
+    let Some(map) = metadata.get("attribution").and_then(Value::as_object) else {
+        return (out, 0);
+    };
+    for (key, value) in map {
+        if out.len() >= MAX_ATTRIBUTION_ENTRIES
+            || !is_valid_attribution_key(key)
+            || is_reserved_attribution_key(key)
+        {
+            dropped += 1;
+            continue;
+        }
+        let scalar = match value {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Value::Bool(b) => Some(b.to_string()),
+            Value::Number(n) => n.as_f64().filter(|f| f.is_finite()).map(|_| n.to_string()),
+            _ => None,
+        };
+        match scalar {
+            Some(v) if v.len() <= MAX_ATTRIBUTION_VALUE_BYTES => {
+                out.insert(key.clone(), v);
+            }
+            _ => dropped += 1,
+        }
+    }
+    (out, dropped)
 }
 
 /// The `session` object of a session turn's `TaskContext` (§11a.4).
@@ -545,6 +612,7 @@ mod tests {
             resume: None,
             model: None,
             reasoning_effort: None,
+            attribution: BTreeMap::new(),
         }
     }
 
@@ -946,5 +1014,84 @@ mod tests {
         ]);
         let listed: crate::grants::JournalSink = serde_json::from_value(sink).unwrap();
         assert_eq!(listed.resume_guard.len(), 2);
+    }
+
+    #[test]
+    fn extract_attribution_filters_reserved_and_malformed_entries() {
+        let mut obj = serde_json::Map::new();
+        obj.insert("cicada.intent_id".to_owned(), json!(42));
+        obj.insert("cicada.epoch".to_owned(), json!(" 3 "));
+        obj.insert("cicada.routine".to_owned(), json!(false));
+        obj.insert("cicada.dispatch_kind".to_owned(), json!("intent"));
+        // Reserved keys (must be dropped).
+        obj.insert("org".to_owned(), json!("spoofed"));
+        obj.insert("task_id".to_owned(), json!("spoofed"));
+        obj.insert("task".to_owned(), json!("spoofed"));
+        obj.insert("agent".to_owned(), json!("spoofed"));
+        obj.insert("workload".to_owned(), json!("spoofed"));
+        obj.insert("turn".to_owned(), json!(99));
+        obj.insert("daimyo.swarm.role".to_owned(), json!("spoofed"));
+        obj.insert("gen_ai.request.model".to_owned(), json!("spoofed"));
+        // Malformed keys/values (must be dropped).
+        obj.insert("BadKey".to_owned(), json!("x"));
+        obj.insert("empty".to_owned(), json!("   "));
+        obj.insert("nested".to_owned(), json!({"a": 1}));
+        obj.insert(
+            "too_long".to_owned(),
+            json!("x".repeat(MAX_ATTRIBUTION_VALUE_BYTES + 1)),
+        );
+
+        let (attrs, dropped) = extract_attribution(&json!({"attribution": obj}));
+        assert_eq!(attrs.len(), 4);
+        assert_eq!(attrs["cicada.intent_id"], "42");
+        assert_eq!(attrs["cicada.epoch"], "3");
+        assert_eq!(attrs["cicada.routine"], "false");
+        assert_eq!(attrs["cicada.dispatch_kind"], "intent");
+        assert_eq!(dropped, 12);
+
+        // Missing or non-object attribution yields empty without drops.
+        assert_eq!(extract_attribution(&json!({})), (BTreeMap::new(), 0));
+        assert_eq!(
+            extract_attribution(&json!({"attribution": "nope"})),
+            (BTreeMap::new(), 0)
+        );
+
+        // Cap at MAX_ATTRIBUTION_ENTRIES.
+        let mut many = serde_json::Map::new();
+        for i in 0..(MAX_ATTRIBUTION_ENTRIES + 3) {
+            many.insert(format!("k.{i}"), json!(i));
+        }
+        let (capped, dropped) = extract_attribution(&json!({"attribution": many}));
+        assert_eq!(capped.len(), MAX_ATTRIBUTION_ENTRIES);
+        assert_eq!(dropped, 3);
+
+        // Wire format omits empty attribution and round-trips when populated.
+        let plain = serde_json::to_value(context()).unwrap();
+        assert!(plain.get("attribution").is_none());
+        let mut with_attr = context();
+        with_attr.attribution = attrs.clone();
+        let roundtrip: TaskContext =
+            serde_json::from_value(serde_json::to_value(&with_attr).unwrap()).unwrap();
+        assert_eq!(roundtrip.attribution, attrs);
+    }
+
+    #[test]
+    fn role_of_alias_matches_alias_in_role() {
+        for (alias, expected) in [
+            ("builder-1", "builder"),
+            ("reviewer-12", "reviewer"),
+            ("lead", "lead"),
+            ("code-reviewer-2", "code-reviewer"),
+            ("agent-v2", "agent-v2"),
+            ("-1", "-1"),
+            ("", ""),
+        ] {
+            let role = crate::swarm::role_of_alias(alias);
+            assert_eq!(role, expected, "{alias}");
+            assert!(
+                crate::swarm::alias_in_role(alias, role),
+                "{alias} -> {role}"
+            );
+        }
     }
 }

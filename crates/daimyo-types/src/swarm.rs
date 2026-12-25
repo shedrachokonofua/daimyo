@@ -414,6 +414,20 @@ pub fn alias_in_role(alias: &str, role: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Extracts the role name from a swarm member alias (`<role>` or `<role>-<n>`).
+///
+/// Inverse of the `<role>-<n>` naming convention matched by [`alias_in_role`].
+pub fn role_of_alias(alias: &str) -> &str {
+    match alias.rsplit_once('-') {
+        Some((role, n))
+            if !role.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            role
+        }
+        _ => alias,
+    }
+}
+
 /// Swarm context written into `/grants/grants.json` so `daimyo-sidecar` and
 /// `daimyo-molecule` expose swarm tools on the built-in `daimyo` MCP server
 /// only for swarm member sessions.

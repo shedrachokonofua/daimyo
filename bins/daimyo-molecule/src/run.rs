@@ -2577,14 +2577,16 @@ impl Turn {
             agent = %self.run.spec.target.agent,
             turn = ?turn_number,
         );
-        if let Some(tp) = self
+        let mut span_attrs = message.task.attribution.clone();
+        span_attrs.insert("org".to_owned(), self.run.org().to_owned());
+        span_attrs.insert("task_id".to_owned(), message.task.id.to_string());
+        let tp = self
             .run
             .spec
             .env
             .get(daimyo_types::contract::env::TRACEPARENT)
-        {
-            daimyo_telemetry::set_remote_parent(&turn_span, tp);
-        }
+            .map(String::as_str);
+        daimyo_telemetry::init_span_context(&turn_span, tp, span_attrs);
         self.execute_inner(message, operation, cancel, control, served)
             .instrument(turn_span)
             .await
@@ -4760,6 +4762,7 @@ mod tests {
                     resume: None,
                     model: None,
                     reasoning_effort: None,
+                    attribution: std::collections::BTreeMap::new(),
                 },
             };
             Message::user_data(msg_id, &tm).unwrap()

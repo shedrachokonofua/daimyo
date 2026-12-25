@@ -298,3 +298,146 @@ fn trace_meta_replaces_trace_keys_and_keeps_the_rest() {
         })
     );
 }
+
+fn span_attrs(
+    spans: &[opentelemetry_sdk::trace::SpanData],
+    name: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let span = spans
+        .iter()
+        .find(|s| s.name == name)
+        .unwrap_or_else(|| panic!("missing span {name}"));
+    span.attributes
+        .iter()
+        .map(|kv| (kv.key.as_str().to_owned(), kv.value.as_str().into_owned()))
+        .collect()
+}
+
+#[test]
+fn init_span_context_propagates_attribution_to_descendant_spans() {
+    let exporter = InMemorySpanExporter::default();
+    let provider = tracer_provider("daimyo-molecule", exporter.clone());
+    tracing::subscriber::with_default(
+        subscriber("daimyo-molecule", Buffer::default(), Some(&provider)),
+        || {
+            // Attributed swarm turn: remote parent + cicada/swarm/org/task_id attribution.
+            let root =
+                start_span_with_ids(TRACE, SPAN, || tracing::info_span!(parent: None, "turn"));
+            let tp = traceparent_of(&root).expect("root traceparent");
+            drop(root);
+
+            let turn_span = tracing::info_span!("molecule_turn");
+            assert!(init_span_context(
+                &turn_span,
+                Some(&tp),
+                [
+                    ("org".to_owned(), "personal".to_owned()),
+                    ("task_id".to_owned(), "01TASK_ATTR".to_owned()),
+                    ("cicada.intent_id".to_owned(), "42".to_owned()),
+                    ("cicada.epoch".to_owned(), "3".to_owned()),
+                    ("cicada.dispatch_kind".to_owned(), "intent".to_owned()),
+                    ("daimyo.swarm.id".to_owned(), "01SWARM".to_owned()),
+                    ("daimyo.swarm.alias".to_owned(), "builder-1".to_owned()),
+                    ("daimyo.swarm.role".to_owned(), "builder".to_owned()),
+                ],
+            ));
+            turn_span.in_scope(|| {
+                let agent_span = tracing::info_span!("gen_ai.agent");
+                agent_span.in_scope(|| {
+                    let model_span = tracing::info_span!("gen_ai.model");
+                    model_span.in_scope(|| {
+                        let _call_span = tracing::info_span!("model_call").entered();
+                    });
+                });
+            });
+            drop(turn_span);
+
+            // Unattributed non-Cicada turn: carries no cicada.* or daimyo.swarm.*,
+            // and unprefixed/external baggage is never copied onto spans.
+            let plain_span = tracing::info_span!(parent: None, "molecule_turn_plain");
+            let mut plain_baggage = opentelemetry::baggage::Baggage::new();
+            plain_baggage.insert("user", "ana");
+            plain_baggage.insert("gen_ai.conversation.id", "spoofed");
+            let _ =
+                plain_span.set_parent(opentelemetry::Context::new().with_baggage(plain_baggage));
+            init_span_context(
+                &plain_span,
+                None,
+                [
+                    ("org".to_owned(), "personal".to_owned()),
+                    ("task_id".to_owned(), "01TASK_PLAIN".to_owned()),
+                ],
+            );
+            plain_span.in_scope(|| {
+                let _model_span = tracing::info_span!("gen_ai.model_plain").entered();
+            });
+            drop(plain_span);
+        },
+    );
+    provider.force_flush().expect("spans flush");
+    let spans = exporter.get_finished_spans().expect("finished spans");
+
+    let turn = spans.iter().find(|s| s.name == "molecule_turn").unwrap();
+    assert_eq!(turn.span_context.trace_id(), TRACE);
+    assert_eq!(turn.parent_span_id, SPAN);
+
+    for name in [
+        "molecule_turn",
+        "gen_ai.agent",
+        "gen_ai.model",
+        "model_call",
+    ] {
+        let attrs = span_attrs(&spans, name);
+        assert_eq!(
+            attrs.get("org").map(String::as_str),
+            Some("personal"),
+            "{name}"
+        );
+        assert_eq!(
+            attrs.get("task_id").map(String::as_str),
+            Some("01TASK_ATTR"),
+            "{name}"
+        );
+        assert_eq!(
+            attrs.get("cicada.intent_id").map(String::as_str),
+            Some("42"),
+            "{name}"
+        );
+        assert_eq!(
+            attrs.get("cicada.epoch").map(String::as_str),
+            Some("3"),
+            "{name}"
+        );
+        assert_eq!(
+            attrs.get("cicada.dispatch_kind").map(String::as_str),
+            Some("intent"),
+            "{name}"
+        );
+        assert_eq!(
+            attrs.get("daimyo.swarm.id").map(String::as_str),
+            Some("01SWARM"),
+            "{name}"
+        );
+        assert_eq!(
+            attrs.get("daimyo.swarm.alias").map(String::as_str),
+            Some("builder-1"),
+            "{name}"
+        );
+        assert_eq!(
+            attrs.get("daimyo.swarm.role").map(String::as_str),
+            Some("builder"),
+            "{name}"
+        );
+    }
+
+    let plain_attrs = span_attrs(&spans, "gen_ai.model_plain");
+    assert_eq!(plain_attrs.get("org").map(String::as_str), Some("personal"));
+    assert_eq!(
+        plain_attrs.get("task_id").map(String::as_str),
+        Some("01TASK_PLAIN")
+    );
+    assert!(!plain_attrs.keys().any(|k| k.starts_with("cicada.")));
+    assert!(!plain_attrs.keys().any(|k| k.starts_with("daimyo.swarm.")));
+    assert!(!plain_attrs.contains_key("user"));
+    assert!(!plain_attrs.contains_key("gen_ai.conversation.id"));
+}

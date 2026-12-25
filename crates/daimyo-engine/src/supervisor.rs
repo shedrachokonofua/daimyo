@@ -3043,6 +3043,7 @@ fn task_context(row: &tasks::TaskRow, config_version: u32) -> Result<TaskContext
         resume: None,
         model: row.model.clone(),
         reasoning_effort: row.reasoning_effort.clone(),
+        attribution: std::collections::BTreeMap::new(),
     })
 }
 /// The delegation chain minted into the task token (§7.3).
@@ -3260,6 +3261,7 @@ mod tests {
             resume: None,
             model: None,
             reasoning_effort: None,
+            attribution: std::collections::BTreeMap::new(),
         };
         let grants = GrantsFile::new(
             Workload::Task(task),
