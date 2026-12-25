@@ -821,6 +821,7 @@ pub struct McpTools {
     turn_ask: std::sync::Mutex<Option<Arc<TurnAskState>>>,
     turn_events: std::sync::Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>,
     turn_artifacts: std::sync::Mutex<Option<mpsc::UnboundedSender<UploadedArtifact>>>,
+    turn_remote_workspace: std::sync::Mutex<Option<Arc<dyn molecule_host::hooks::RemoteWorkspace>>>,
     call_seq: std::sync::atomic::AtomicU64,
 }
 
@@ -870,6 +871,7 @@ impl McpTools {
             turn_ask: std::sync::Mutex::new(None),
             turn_events: std::sync::Mutex::new(None),
             turn_artifacts: std::sync::Mutex::new(None),
+            turn_remote_workspace: std::sync::Mutex::new(None),
             call_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -1084,6 +1086,19 @@ impl McpTools {
                 .is_empty()
     }
 
+    /// Sets the active turn's remote swarm sandbox workspace so built-in
+    /// tools such as `mcp__daimyo__upload_artifact` can read files created in
+    /// the member's container.
+    pub fn set_turn_remote_workspace(
+        &self,
+        remote: Option<Arc<dyn molecule_host::hooks::RemoteWorkspace>>,
+    ) {
+        *self
+            .turn_remote_workspace
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = remote;
+    }
+
     /// Sets the shared workload/runner memory ledger enforced on Code Mode
     /// (`js.wasm`) executions during this turn.
     pub fn set_memory_budget(&self, budget: Option<molecule_host::limits::SharedMemoryBudget>) {
@@ -1109,6 +1124,10 @@ impl McpTools {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .turn_artifacts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .turn_remote_workspace
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
@@ -1543,14 +1562,20 @@ impl ToolProvider for McpTools {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
+                let remote = self
+                    .turn_remote_workspace
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 self.artifact_uploader
-                    .invoke(
+                    .invoke_with_remote(
                         work_dir,
                         &task_id,
                         &args_json,
                         cancel,
                         events_tx.as_ref(),
                         artifact_tx.as_ref(),
+                        remote.as_ref(),
                     )
                     .await
             }

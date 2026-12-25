@@ -2983,6 +2983,9 @@ impl Turn {
         let swarm_sandbox = crate::swarm_sandbox::for_run(run.grants.clone()).await;
         if let Some(member) = &swarm_sandbox {
             config = config.remote_workspace(member.clone());
+            run.mcp.set_turn_remote_workspace(Some(
+                Arc::clone(member) as Arc<dyn molecule_host::hooks::RemoteWorkspace>
+            ));
         }
         if let Some(router) =
             crate::decision::router(&run.doc, &run.grants, cooldowns.decision.clone())
