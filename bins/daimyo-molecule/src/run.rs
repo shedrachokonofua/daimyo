@@ -5378,7 +5378,10 @@ mod tests {
         }
 
         let assert_no_secret = |label: &str, value: &str| {
-            assert!(!value.contains(GATEWAY_TOKEN), "{label} leaked gateway token: {value}");
+            assert!(
+                !value.contains(GATEWAY_TOKEN),
+                "{label} leaked gateway token: {value}"
+            );
             assert!(
                 !value.to_ascii_lowercase().contains("bearer "),
                 "{label} leaked bearer header: {value}"
@@ -5418,7 +5421,9 @@ mod tests {
 
         let agent_env = run.agent_env(&[]);
         assert!(
-            agent_env.iter().any(|(k, v)| k == "DAIMYO_WORKSPACE" && v == "/workspace"),
+            agent_env
+                .iter()
+                .any(|(k, v)| k == "DAIMYO_WORKSPACE" && v == "/workspace"),
             "agent_env must carry DAIMYO_WORKSPACE"
         );
         assert!(
@@ -5446,8 +5451,16 @@ mod tests {
 
         let tools = SharedMcpTools(run.mcp.clone());
         let listed = tools.list().await.unwrap();
-        assert!(listed.iter().any(|t| t.name == crate::sandbox::MCP_SANDBOX_EXEC));
-        assert!(listed.iter().any(|t| t.name == crate::sandbox::MCP_SANDBOX_READ_FILE));
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.name == crate::sandbox::MCP_SANDBOX_EXEC)
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|t| t.name == crate::sandbox::MCP_SANDBOX_READ_FILE)
+        );
 
         let script = concat!(
             "env; echo '---FILES---'; ",
@@ -5476,9 +5489,21 @@ mod tests {
             .unwrap();
         assert!(!exec_out.is_error, "{}", exec_out.text);
         assert!(exec_out.blocks.is_empty());
-        assert!(exec_out.text.contains("\"exitCode\": 0"), "{}", exec_out.text);
-        assert!(exec_out.text.contains("DAIMYO_WORKSPACE=/workspace"), "{}", exec_out.text);
-        assert!(exec_out.text.contains("sandbox-file-sentinel"), "{}", exec_out.text);
+        assert!(
+            exec_out.text.contains("\"exitCode\": 0"),
+            "{}",
+            exec_out.text
+        );
+        assert!(
+            exec_out.text.contains("DAIMYO_WORKSPACE=/workspace"),
+            "{}",
+            exec_out.text
+        );
+        assert!(
+            exec_out.text.contains("sandbox-file-sentinel"),
+            "{}",
+            exec_out.text
+        );
         assert_no_secret("sandbox_exec text", &exec_out.text);
         if let Some(structured) = &exec_out.structured_json {
             assert_no_secret("sandbox_exec structured_json", structured);
@@ -5500,7 +5525,11 @@ mod tests {
             .unwrap();
         assert!(!read_out.is_error, "{}", read_out.text);
         assert!(read_out.blocks.is_empty());
-        assert!(read_out.text.contains("sandbox-file-sentinel"), "{}", read_out.text);
+        assert!(
+            read_out.text.contains("sandbox-file-sentinel"),
+            "{}",
+            read_out.text
+        );
         assert_no_secret("sandbox_read_file text", &read_out.text);
         if let Some(structured) = &read_out.structured_json {
             assert_no_secret("sandbox_read_file structured_json", structured);
