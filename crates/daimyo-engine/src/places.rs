@@ -87,8 +87,9 @@ pub struct PutPlace {
     /// Whom to signal when the place is granted.
     #[serde(default)]
     pub wake: Option<Wake>,
-    /// The work goes on at once: it held a place here before, or the swarm it
-    /// follows runs already and has none.
+    /// Resumes a resting place in this group through the queue (respecting
+    /// `capacity + overflow` and priority order), or registers an untracked
+    /// open swarm (`registered`).
     #[serde(default)]
     pub continuing: bool,
 }
@@ -409,7 +410,7 @@ pub(crate) fn refused(refusal: Refusal) -> Problem {
         Refusal::NotResting => (
             ProblemKind::Conflict,
             "place_not_resting",
-            "only a key that held a place in this group before, or a new one that follows a running swarm, goes on without waiting",
+            "only a key resting in this group, or a new one that follows an untracked running swarm, may set continuing",
         ),
         Refusal::NotHeld => (
             ProblemKind::Conflict,

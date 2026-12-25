@@ -199,7 +199,8 @@ async fn a_place_goes_with_its_work() {
     db.fill().await;
     assert_eq!(db.state("a").await, "held");
 
-    // At rest it lets another in, and goes on at once above the capacity.
+    // At rest it lets another in; resuming respects capacity and waits in
+    // line while the group is full, keeping its original `since`.
     let number = db.number("a").await;
     let stale = groups::rest(&mut db.conn, ORG, PROJECT, "a", number - 1).await;
     assert_eq!(stale.unwrap(), Err(Refusal::Number(number)));
@@ -212,29 +213,160 @@ async fn a_place_goes_with_its_work() {
         continuing: true,
         ..ask("a", INTENTS)
     };
-    assert_eq!(db.put(go_on.clone()).await.unwrap().state, "held");
-    let again = db.put(go_on).await.unwrap();
-    assert_eq!(again.state, "held");
+    let resumed = db.put(go_on).await.unwrap();
+    assert_eq!(resumed.state, "waiting");
+    assert_eq!(resumed.since, first.since);
     let late = groups::remove(&mut db.conn, ORG, PROJECT, "a", number).await;
-    assert_eq!(late.unwrap(), Err(Refusal::Number(again.number.unwrap())));
+    assert_eq!(late.unwrap(), Err(Refusal::Number(resumed.number.unwrap())));
 
-    // Nothing new starts until the group is back under its capacity.
+    // Once `c` leaves, `a` (older `since`) gets the place ahead of `d`.
     db.ask("d", INTENTS).await;
     let number = db.number("c").await;
     let removed = groups::remove(&mut db.conn, ORG, PROJECT, "c", number).await;
     assert_eq!(removed.unwrap(), Ok(()));
     db.fill().await;
+    assert_eq!(db.state("a").await, "held");
     assert_eq!(db.state("d").await, "waiting");
-    let removed = groups::remove(&mut db.conn, ORG, PROJECT, "a", again.number.unwrap()).await;
+    let removed = groups::remove(&mut db.conn, ORG, PROJECT, "a", resumed.number.unwrap()).await;
     assert_eq!(removed.unwrap(), Ok(()));
     db.fill().await;
     assert_eq!(db.state("d").await, "held");
     let events = db.events().await;
-    assert_eq!(events.iter().filter(|e| *e == "continued a -").count(), 1);
+    assert_eq!(events.iter().filter(|e| *e == "granted a -").count(), 3);
+    assert!(
+        !events.iter().any(|e| e.starts_with("continued")),
+        "{events:?}"
+    );
     assert!(!events.iter().any(|e| e.starts_with("ended")), "{events:?}");
 }
 
-/// Only work that held a place in the group goes on without waiting.
+/// Resting resumes obey capacity + overflow and priority order instead of
+/// cutting ahead of waiting higher-priority work.
+#[tokio::test]
+async fn resting_resume_respects_capacity_and_priority() {
+    let mut db = fresh().await;
+    // (a) Under capacity, `rests && continuing` upgrades to `held` immediately
+    //     in the same transaction and is idempotent when retried while held.
+    let a = db.ask("a", INTENTS).await;
+    db.fill().await;
+    let number = db.number("a").await;
+    let rested = groups::rest(&mut db.conn, ORG, PROJECT, "a", number)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rested.state, "resting");
+    let go_on = Ask {
+        continuing: true,
+        ..ask("a", INTENTS)
+    };
+    let resumed = db.put(go_on.clone()).await.unwrap();
+    assert_eq!(resumed.state, "held");
+    assert_eq!(resumed.since, a.since);
+    let again = db.put(go_on.clone()).await.unwrap();
+    assert_eq!(
+        (again.state.as_str(), again.number),
+        ("held", resumed.number)
+    );
+
+    // (b) When full (holder `b` holds the slot, `p2` waits), a resting `p3`
+    //     intent stays `waiting`, resets its TTL from 7d/'forgotten', keeps
+    //     `since`, and does NOT cut ahead of `p2` when `b` leaves.
+    let number = db.number("a").await;
+    groups::rest(&mut db.conn, ORG, PROJECT, "a", number)
+        .await
+        .unwrap()
+        .unwrap();
+    db.ask("b", INTENTS).await;
+    db.fill().await;
+    assert_eq!(db.state("b").await, "held");
+    db.put(Ask {
+        priority: Some(2),
+        ..ask("p2", INTENTS)
+    })
+    .await
+    .unwrap();
+    let waiting_a = db.put(go_on.clone()).await.unwrap();
+    assert_eq!(waiting_a.state, "waiting");
+    assert_eq!(waiting_a.since, a.since);
+    let (ttl, ends): (Option<i64>, Option<String>) =
+        sqlx::query_as("SELECT ttl_secs, ends FROM leases WHERE holder_key = 'a'")
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+    assert_eq!(
+        (ttl, ends.as_deref()),
+        (Some(groups::DEFAULT_TTL_SECS), Some("expired"))
+    );
+    // Retrying `continuing: true` while already `waiting` is still refused.
+    assert_eq!(db.put(go_on).await, Err(Refusal::NotResting));
+
+    // Freeing `b` promotes waiting `p2`, not `p3` (`a`).
+    let number = db.number("b").await;
+    groups::remove(&mut db.conn, ORG, PROJECT, "b", number)
+        .await
+        .unwrap()
+        .unwrap();
+    db.fill().await;
+    assert_eq!(db.state("p2").await, "held");
+    assert_eq!(db.state("a").await, "waiting");
+    let view = groups::view(&mut db.conn, ORG, Some(INTENTS))
+        .await
+        .unwrap();
+    assert_eq!(view[0].in_use, 1);
+
+    // (c) Overflow still applies to resuming work: a resting `p1` intent takes
+    //     the extra slot (`overflow.priorities = [1]`), keeping `in_use <= 2`.
+    db.put(Ask {
+        priority: Some(1),
+        ..ask("p1", INTENTS)
+    })
+    .await
+    .unwrap();
+    db.fill().await;
+    assert_eq!(db.state("p1").await, "held");
+    let number = db.number("p1").await;
+    groups::rest(&mut db.conn, ORG, PROJECT, "p1", number)
+        .await
+        .unwrap()
+        .unwrap();
+    let resumed_p1 = db
+        .put(Ask {
+            continuing: true,
+            ..ask("p1", INTENTS)
+        })
+        .await
+        .unwrap();
+    assert_eq!(resumed_p1.state, "held");
+    let view = groups::view(&mut db.conn, ORG, Some(INTENTS))
+        .await
+        .unwrap();
+    assert_eq!(view[0].in_use, 2);
+
+    // (d) When `follows` is a swarm, `ends` stays NULL instead of `'expired'`.
+    db.swarm("s1").await;
+    let reg = db
+        .put(Ask {
+            follows: Some(Follows::Swarm("s1".to_owned())),
+            continuing: true,
+            ..ask("s1", INTENTS)
+        })
+        .await
+        .unwrap();
+    assert_eq!(reg.state, "held");
+    let ends: Option<String> =
+        sqlx::query_scalar("SELECT ends FROM leases WHERE holder_key = 's1'")
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+    assert_eq!(ends, None);
+    let view = groups::view(&mut db.conn, ORG, Some(INTENTS))
+        .await
+        .unwrap();
+    assert_eq!(view[0].in_use, 3);
+}
+
+/// Only work that held a place in the group may resume; untracked open swarms
+/// still register directly as held so existing work counts.
 #[tokio::test]
 async fn new_work_cannot_call_itself_continuing() {
     let mut db = fresh().await;
@@ -465,8 +597,9 @@ async fn a_round_with_200_waiting_is_cheap() {
 }
 
 /// A group of size 0 is paused, its extra place too: what runs goes on and
-/// ends, no one starts, urgent or overdue, and the line stands as it was once
-/// the size is back. Work under way still goes on.
+/// ends, no one starts, urgent or overdue, resting resumes wait too, and the
+/// line stands as it was once the size is back. Untracked open swarms still
+/// register as held so existing work counts.
 #[tokio::test]
 async fn a_group_of_size_zero_is_paused() {
     let mut db = fresh().await;
@@ -503,12 +636,33 @@ async fn a_group_of_size_zero_is_paused() {
     let order = ["overdue", "urgent", "waits", "runs"].map(Some);
     assert_eq!(line, order, "{:?}", view[0]);
 
+    // While paused, resting resumes wait instead of jumping to held.
     let goes_on = Ask {
         continuing: true,
         ..ask("runs", INTENTS)
     };
     db.put(goes_on).await.unwrap();
-    assert_eq!(db.state("runs").await, "held", "it was under way");
+    assert_eq!(
+        db.state("runs").await,
+        "waiting",
+        "paused holds resumes too"
+    );
+    // Untracked open swarms still register so existing work counts while paused.
+    db.swarm("legacy").await;
+    let registered = db
+        .put(Ask {
+            follows: Some(Follows::Swarm("legacy".to_owned())),
+            continuing: true,
+            ..ask("legacy", INTENTS)
+        })
+        .await
+        .unwrap();
+    assert_eq!(registered.state, "held", "existing swarm is counted");
+    let number = db.number("legacy").await;
+    groups::remove(&mut db.conn, ORG, PROJECT, "legacy", number)
+        .await
+        .unwrap()
+        .unwrap();
     let number = db.number("runs").await;
     let ended = groups::remove(&mut db.conn, ORG, PROJECT, "runs", number).await;
     ended.unwrap().unwrap();

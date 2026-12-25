@@ -13,8 +13,10 @@
 //! - A place ends in the database, by trigger, in the statement that ends the
 //!   turn, run or swarm it belongs to (migration 0151).
 //!
-//! Lock order: [`fill`] waits for the group's lock only. Whoever holds the
-//! lock of a task, session, swarm, run or place never waits for a group's.
+//! Lock order: [`fill`] waits for the group's lock only (and skips locked
+//! place rows). Whoever holds the lock of a task, session, swarm or run never
+//! waits for a group's; [`put`] may call [`fill`] after locking the single
+//! place it resumes, without waiting on any other row lock.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -328,8 +330,8 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
     };
     let rules = spec.rules();
     // Only this function grants, under the lock it holds, so the places in
-    // use can only become fewer after this read, except by work that goes on
-    // ([`put`]), which may exceed the rules anyway.
+    // use can only become fewer after this read, except when an untracked open
+    // swarm registers ([`put`]), which may exceed the rules so it counts.
     let running: Vec<String> = sqlx::query_scalar(concat!(
         "SELECT fairness_key FROM (SELECT l.fairness_key, ",
         blocked!(),
@@ -554,8 +556,8 @@ pub enum Refusal {
     Number(i64),
     /// There is no place for the key.
     NoPlace,
-    /// Only a key whose place in this group rests goes on without waiting, or
-    /// a new one whose swarm runs already.
+    /// Only a key whose place in this group rests may resume, or a new one
+    /// whose swarm runs already.
     NotResting,
     /// Only a held place can rest, or carry a swarm.
     NotHeld,
@@ -692,7 +694,8 @@ pub async fn put(
     if elsewhere && ask.number.is_none() {
         return Ok(Err(Refusal::Number(now.number)));
     }
-    if (rests || runs) && ask.continuing {
+    let resume = rests && ask.continuing;
+    if runs {
         sqlx::query(
             "UPDATE leases SET status = 'held', number = nextval('lease_place_numbers'),
                  fencing_token = nextval('lease_fencing_tokens'), granted_at = now(), wake = NULL,
@@ -700,22 +703,31 @@ pub async fn put(
                      THEN now() + make_interval(secs => $2) END,
                  ttl_secs = CASE WHEN follows_run IS NULL AND follows_swarm IS NULL
                      THEN $2 END,
-                 ends = 'expired'
+                 ends = CASE WHEN follows_run IS NULL AND follows_swarm IS NULL
+                     THEN 'expired' END
              WHERE id = $1",
         )
         .bind(&id)
         .bind(DEFAULT_TTL_SECS)
         .execute(&mut *conn)
         .await?;
-    } else if elsewhere || (rests && ask.number.is_some()) {
+    } else if elsewhere || (rests && (ask.number.is_some() || ask.continuing)) {
         sqlx::query(
             "UPDATE leases SET status = 'waiting', number = nextval('lease_place_numbers'),
                  scope_id = $2, resource = $2, created_at = now(), granted_at = NULL,
-                 fencing_token = NULL, wake = NULL
+                 fencing_token = NULL, wake = NULL,
+                 ttl_secs = CASE WHEN follows_run IS NULL AND follows_swarm IS NULL
+                     THEN COALESCE(ttl_secs, $3) ELSE ttl_secs END,
+                 expires_at = CASE WHEN follows_run IS NULL AND follows_swarm IS NULL
+                     THEN now() + make_interval(secs => COALESCE(ttl_secs, $3))
+                     ELSE expires_at END,
+                 ends = CASE WHEN follows_run IS NULL AND follows_swarm IS NULL
+                     THEN 'expired' ELSE ends END
              WHERE id = $1",
         )
         .bind(&id)
         .bind(ask.group)
+        .bind(DEFAULT_TTL_SECS)
         .execute(&mut *conn)
         .await?;
     }
@@ -740,7 +752,7 @@ pub async fn put(
     if let Some(follows) = ask
         .follows
         .as_ref()
-        .filter(|_| new || ask.number.is_some() || (rests && ask.continuing))
+        .filter(|_| new || ask.number.is_some() || resume)
     {
         let ttl = match follows {
             Follows::Asking(secs) => Some(*secs),
@@ -748,7 +760,8 @@ pub async fn put(
         };
         sqlx::query(
             "UPDATE leases SET follows_run = $2, follows_swarm = $3, ttl_secs = $4,
-                 ends = 'expired', expires_at = now() + make_interval(secs => $4)
+                 ends = CASE WHEN $4 IS NOT NULL THEN 'expired' END,
+                 expires_at = now() + make_interval(secs => $4)
              WHERE id = $1",
         )
         .bind(&id)
@@ -758,10 +771,13 @@ pub async fn put(
         .execute(&mut *conn)
         .await?;
     }
-    if rests && ask.continuing {
-        event(conn, &id, "continued", None).await?;
-    } else if runs {
+    if runs {
         event(conn, &id, "registered", None).await?;
+    }
+    if resume {
+        // Re-entering ACTIVE goes through the same capacity, overflow,
+        // priority, fairness, age and pause rules as any other waiter.
+        let _ = fill(conn, ask.org, ask.group).await?;
     }
     if ask.priority.is_some() || ask.fairness_key.is_some() || swarm.is_some() {
         rerank(conn, ask.org).await?;

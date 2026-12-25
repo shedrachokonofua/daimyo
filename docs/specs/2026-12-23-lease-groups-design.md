@@ -123,7 +123,7 @@ Refusals carry a `code`:
 | 404 | `no_lease_group` | the Org has no such group for apps of this project |
 | 404 | `no_place` | a number was sent for a key without a place |
 | 409 | `place_number` | not the current number, which is in `number` |
-| 409 | `place_not_resting` | `continuing` for work that may not skip the line |
+| 409 | `place_not_resting` | `continuing` for work that is not resting in this group and not an untracked running swarm |
 | 409 | `place_not_held` | it cannot rest or carry a swarm |
 | 409 | `place_owner_ended` | the run or swarm is not a live one of the project |
 | 403, 422 | | not permitted, invalid |
@@ -165,22 +165,30 @@ lifetime.
   swarm checks that the key holds its place and makes the place follow the
   swarm. Without a held place there is no swarm.
 
-**Work under way goes on.** `continuing: true` takes the place at once, even
-above `capacity` and `overflow`, and it counts. Nothing new starts until the
-group is back under. It is allowed for
+**Active vs. inactive.** A place is **active** while `held` inside
+`capacity + overflow` (or registered from before the limit), and **inactive**
+while `waiting` or `resting` (holding zero slots). `continuing: true` keeps
+the two cleanly separated:
 
-- a key whose place in this group rests: one that held it before and gave it
-  back or lost it. A handover to another group does not carry that over;
-- a new key that follows a swarm which is already open and has no place. This
-  registers work
-  from before the limit. It opens no way around the line: whoever may create
-  swarms can create one without a place anyway, and registering it only makes
-  it count. It is an event of its own, so that it is seen.
+- a key whose place in this group rests moves to `waiting` (preserving `since`,
+  restarting its wait timer) and runs `fill()` in the same transaction. It
+  upgrades to `held` immediately (`granted`) only if `capacity + overflow`
+  allows and no higher-priority/fairer waiter is ahead; otherwise it stays
+  `waiting` and is woken through the normal grant signal. It never cuts ahead
+  of higher-priority waiters and is held in `waiting` when `capacity: 0`. A
+  handover to another group does not carry resting status over;
+- a new key that follows a swarm which is already open and has no place
+  registers directly as `held` (`registered`), even above `capacity` and
+  `overflow`, so work from before the limit counts honestly while it drains. It
+  opens no way around the line: whoever may create swarms can create one
+  without a place anyway, and registering it only makes it count. It is an
+  event of its own, so that it is seen.
 
 A resting key is forgotten seven days after its swarm closed or it was lost.
 
-**Events.** `daimyo.place.v1` with the `kind` `granted`, `continued`,
-`registered`, or `ended` with the reason for every end the app did not ask for.
+**Events.** `daimyo.place.v1` with the `kind` `granted`, `registered`, or
+`ended` with the reason for every end the app did not ask for. (Resting
+resumes emit `granted` once `fill()` moves them to `held`.)
 They go out on `daimyo.<org>.swarms.<project>.place.<key>`, where a swarm's
 machine can subscribe. The run in `wake` gets its signal once for each grant,
 in a transaction that records it as told.
@@ -246,7 +254,7 @@ From `daimyo-lease-needs.md`, by its numbers.
 | 8 age of the work | covered by `since`, apart from the waiting time |
 | 10 withdrawing by someone else | covered by `DELETE`. Telling the waiting run why is left to the app, which has the reason and can signal the run already |
 | 12 triage's batches | changed: a fairness key in place of a reserved place. A batch waits for the next free place, which takes under a minute |
-| resuming before new work | changed: it goes on at once |
+| resuming before new work | changed: re-enters `waiting` with its original `since` and goes through `fill()` in priority, fairness and age order; never exceeds `capacity + overflow` |
 | no expiry by time | covered: with `follows` there is none |
 
 ## Switching it on
@@ -274,8 +282,9 @@ groups" in `docs/ops/upgrades.md`).
 
 `capacity: 0` pauses a group: nothing new starts, by the extra places neither,
 urgent or overdue. What runs goes on and ends, and the line keeps its order.
-Work under way still registers and goes on (`continuing`), so an owner's answer
-reaches it.
+Untracked open swarms still register (`held`) so existing work is counted;
+resting places that ask to resume (`continuing: true`) enter `waiting` and
+stay parked until `capacity` is raised above 0.
 
 - The view shows the group with `configured: true, capacity: 0`, and an ask
   waits. A missing group is absent, or `configured: false` while places are
