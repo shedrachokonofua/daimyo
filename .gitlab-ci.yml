@@ -20,10 +20,10 @@ stages:
 
 include:
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/ci-image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:ci
       stage: prepare
       context: "."
@@ -36,10 +36,10 @@ include:
       protected_rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/oci-promote/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: tag-unchanged
       stage: publish
       mode: tag-unchanged
@@ -50,22 +50,114 @@ include:
           when: never
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/helm-chart/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       charts: deploy/helm/daimyo
       check_stage: check
       publish_stage: publish
       publish_needs: [helm-test]
-  # 21 of 23 image builds converted to templates-v2/image (protected refs only;
-  # mr_rules: never). build:daimyo-server (multi-image named context) and
-  # build:daimyo-molecule (--opt target=molecule) remain on #110 .buildkit-image.
+  # All 23 deployable image builds use templates-v2/image (protected refs only;
+  # mr_rules: never). build:daimyo-native compiles server/ctl/sidecar/exec once
+  # and publishes a scratch intermediate image consumed by build:daimyo-{server,
+  # ctl,sidecar} via FROM ${*_SOURCE}. Only opt-in unprotected branch builds
+  # (DAIMYO_BRANCH_IMAGES=1) remain on #110 .buildkit-image.
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+      job_name: build:daimyo-native
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-native-binaries"
+      context: "."
+      dockerfile: Dockerfile
+      target: native-binaries
+      branch_tag: ""
+      build_args: |
+        DAIMYO_COOK=native
+        MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+        DAIMYO_GIT_SHA=$CI_COMMIT_SHA
+      digest_var: DAIMYO_NATIVE_BINARIES_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules: [{ when: never }]
+  # NOTE: same-SHA FROM ${*_SOURCE} relies on so/daimyo registry being public
+  # (templates-v2/image attaches withRegistryAuth only after dockerBuild).
+  - project: so/ci-templates
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+      job_name: build:daimyo-server
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-server"
+      context: "."
+      dockerfile: Dockerfile
+      target: server
+      branch_tag: main
+      needs: [build:daimyo-native]
+      build_args: "SERVER_SOURCE=$CI_REGISTRY_IMAGE/daimyo-native-binaries:$CI_COMMIT_SHA"
+      digest_var: DAIMYO_SERVER_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules: [{ when: never }]
+  - project: so/ci-templates
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+      job_name: build:daimyo-ctl
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyoctl"
+      context: "."
+      dockerfile: Dockerfile
+      target: ctl
+      branch_tag: main
+      needs: [build:daimyo-native]
+      build_args: "CTL_SOURCE=$CI_REGISTRY_IMAGE/daimyo-native-binaries:$CI_COMMIT_SHA"
+      digest_var: DAIMYO_CTL_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules: [{ when: never }]
+  - project: so/ci-templates
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+      job_name: build:daimyo-sidecar
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-sidecar"
+      context: "."
+      dockerfile: Dockerfile
+      target: sidecar
+      branch_tag: main
+      needs: [build:daimyo-native]
+      build_args: "SIDECAR_SOURCE=$CI_REGISTRY_IMAGE/daimyo-native-binaries:$CI_COMMIT_SHA"
+      digest_var: DAIMYO_SIDECAR_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules: [{ when: never }]
+  - project: so/ci-templates
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+      job_name: build:daimyo-molecule
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-molecule"
+      context: "."
+      dockerfile: Dockerfile
+      target: molecule
+      branch_tag: main
+      build_args: |
+        DAIMYO_COOK=molecule
+        MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
+      digest_var: DAIMYO_MOLECULE_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules: [{ when: never }]
+  - project: so/ci-templates
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:echo-agent
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/echo-agent"
@@ -81,10 +173,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/echo-agent/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:fake-siege
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/fake-siege"
@@ -100,10 +192,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/fake-siege/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:dataset-reader
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/dataset-reader"
@@ -119,10 +211,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/dataset-reader/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:score-evaluator
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/score-evaluator"
@@ -138,10 +230,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/score-evaluator/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:memory-eval
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/memory-eval"
@@ -157,10 +249,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [scripts/memory_eval/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:rubric-grader
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/rubric-grader"
@@ -176,10 +268,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/rubric-grader/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:browser-probe
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/browser-probe"
@@ -195,10 +287,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/browser-probe/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:caller
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/caller"
@@ -214,10 +306,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/caller/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:asker
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/asker"
@@ -233,10 +325,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/asker/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:notes-agent
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/notes-agent"
@@ -252,10 +344,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/python/**/*, examples/notes-agent/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:echo-agent-ts
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/echo-agent-ts"
@@ -271,10 +363,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/typescript/**/*, examples/echo-agent-ts/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:harness-claude-code
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-claude-code"
@@ -290,10 +382,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/typescript/**/*, harness/claude-code/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:harness-omp
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-omp"
@@ -311,10 +403,10 @@ include:
   # NOTE: same-SHA FROM ${OMP_IMAGE} relies on so/daimyo registry being public
   # (templates-v2/image attaches withRegistryAuth only after dockerBuild).
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:harness-omp-dev
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-omp-dev"
@@ -332,10 +424,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:harness-strands
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-strands"
@@ -351,10 +443,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/typescript/**/*, harness/strands/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:harness-agy
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-agy"
@@ -370,10 +462,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/typescript/**/*, harness/agy/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:workflow-runner
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-workflow-runner"
@@ -389,10 +481,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [sdk/typescript/**/*, harness/workflow-runner/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:sandbox-shell
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/sandbox-shell"
@@ -410,10 +502,10 @@ include:
   # NOTE: same-SHA FROM ${SHELL_IMAGE} relies on so/daimyo registry being public
   # (templates-v2/image attaches withRegistryAuth only after dockerBuild).
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:sandbox-browser
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/sandbox-browser"
@@ -431,10 +523,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [deploy/images/shell/**/*, deploy/images/browser/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:sandbox-tools
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/sandbox-tools"
@@ -450,10 +542,10 @@ include:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
           changes: { paths: [deploy/images/tools/**/*] }
   - project: so/ci-templates
-    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    ref: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
     file: /templates-v2/image/template.yml
     inputs:
-      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      module_sha: 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
       job_name: build:daimyo-nix
       stage: images
       image_ref: "$CI_REGISTRY_IMAGE/daimyo-nix"
@@ -545,7 +637,7 @@ default:
 .rust-image-rules:
   rules:
     - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
         paths:
@@ -942,10 +1034,31 @@ ts-test:
     - bun test
     - bunx tsc --noEmit
 
-# One native compilation for the server, CLI and sidecar. Explicit branch
-# builds still publish only the server and CLI under immutable commit tags.
+# One native compilation for the server, CLI and sidecar on build-stack-protected.
+# Each protected job overrides rules: here so !reference expands cleanly.
+build:daimyo-native:
+  interruptible: false
+  timeout: 2h
+  rules: !reference [.rust-image-rules, rules]
+
 build:daimyo-server:
-  extends: [.buildkit-image, .isolated-rust-image-rules]
+  interruptible: false
+  rules: !reference [.rust-image-rules, rules]
+
+build:daimyo-ctl:
+  interruptible: false
+  rules: !reference [.rust-image-rules, rules]
+
+build:daimyo-sidecar:
+  interruptible: false
+  rules: !reference [.rust-image-rules, rules]
+
+# Opt-in unprotected branch builds (docs/ops/upgrades.md) cannot run on the
+# protected runner; publish only server and CLI under immutable commit tags.
+build:daimyo-server:branch:
+  extends: .buildkit-image
+  rules:
+    - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $DAIMYO_BRANCH_IMAGES == "1" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
   timeout: 2h
   script:
     - sh scripts/build-native-images.sh
@@ -953,14 +1066,14 @@ build:daimyo-server:
 # The molecule runner (spec 2026-10-25-molecule-runtime-design.md, D-M1): the
 # `molecule` Dockerfile target also builds the wasm components stage from
 # so/molecule at MOLECULE_REV, so this job rebuilds when that rev (Cargo.toml)
-# changes, not only when the runner's Rust changes.
+# changes, not only when the runner's Rust changes. Keep `rules:` inline under
+# this job name so scripts/check-molecule-inputs.sh can read its path list.
 build:daimyo-molecule:
-  extends: .buildkit-image
   # The runner embeds Wasmtime and builds the WASM registry. Limit that
   # work to its Cargo dependency graph, verified by the build job.
   rules:
     - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes:
         paths:
@@ -991,12 +1104,8 @@ build:daimyo-molecule:
   # A cold build (a new molecule pin, or layers past the 24h cache TTL)
   # compiles every wasm command, CPython included, and the runner: pipeline
   # 8654 hit the 1h default with the image built but not yet pushed.
+  interruptible: false
   timeout: 2h
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/daimyo-molecule
-    DOCKERFILE: Dockerfile
-    CONTEXT: .
-    BUILD_ARGS: --opt target=molecule --opt build-arg:DAIMYO_COOK=molecule --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
 # Preserve non-interruptible main/tag publishing on the 21 templates-v2/image jobs.
 build:echo-agent: { interruptible: false }

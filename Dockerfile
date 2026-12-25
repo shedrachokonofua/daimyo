@@ -24,6 +24,12 @@
 # All three run as the `nonroot` user (uid 65532) that the base image
 # defines.
 
+# Optional prebuilt binary image overrides for CI (defaults keep direct
+# `docker build --target <target>` and named-context builds unchanged).
+ARG SERVER_SOURCE=builder-server
+ARG SIDECAR_SOURCE=builder-sidecar
+ARG CTL_SOURCE=builder-ctl
+
 # ---------------------------------------------------------------------------
 # Both native dependencies and guest WIT come from this one prepared tree.
 FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS molecule-source
@@ -294,20 +300,23 @@ RUN /src/target/release/daimyo-molecule --precompile /opt/molecule/components \
 # ---------------------------------------------------------------------------
 # Runtimes: one distroless target per binary.
 # ---------------------------------------------------------------------------
+FROM ${SERVER_SOURCE} AS server-source
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS server
-COPY --from=builder-server /src/target/release/daimyo-server /daimyo-server
+COPY --from=server-source /src/target/release/daimyo-server /daimyo-server
 USER nonroot
 EXPOSE 8080 9090
 ENTRYPOINT ["/daimyo-server"]
 
+FROM ${SIDECAR_SOURCE} AS sidecar-source
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS sidecar
-COPY --from=builder-sidecar /src/target/release/daimyo-sidecar /daimyo-sidecar
-COPY --from=builder-sidecar /src/target/release/daimyo-exec /daimyo-exec
+COPY --from=sidecar-source /src/target/release/daimyo-sidecar /daimyo-sidecar
+COPY --from=sidecar-source /src/target/release/daimyo-exec /daimyo-exec
 USER nonroot
 ENTRYPOINT ["/daimyo-sidecar"]
 
+FROM ${CTL_SOURCE} AS ctl-source
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS ctl
-COPY --from=builder-ctl /src/target/release/daimyoctl /daimyoctl
+COPY --from=ctl-source /src/target/release/daimyoctl /daimyoctl
 USER nonroot
 ENTRYPOINT ["/daimyoctl"]
 
