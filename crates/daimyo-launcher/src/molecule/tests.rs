@@ -627,9 +627,9 @@ async fn locate_errors_on_dns_failure_instead_of_claiming_dead() {
     let handle = Handle(json!({
         "runtime": MOLECULE_RUNTIME,
         "task": TASK,
-        "runner": "http://nonexistent-molecule-runner.invalid:8090",
+        "runner": "http://nonexistent-molecule-runner.invalid.:8090",
         "bootId": BOOT,
-        "url": format!("http://nonexistent-molecule-runner.invalid:8090/a2a/{TASK}/s3cr3t"),
+        "url": format!("http://nonexistent-molecule-runner.invalid.:8090/a2a/{TASK}/s3cr3t"),
     }));
     let error = backend
         .locate(&handle)
@@ -795,7 +795,9 @@ async fn locate_keeps_retrying_when_pool_dns_fails_for_unreachable_raw_ip() {
     let dead_addr: SocketAddr = format!("127.0.0.1:{dead}").parse().unwrap();
     let handle = Handle(handle_json(dead_addr, BOOT));
     let broken_pool = MoleculeBackend::new(MoleculeRunners::new(
-        "nonexistent-molecule-pool.invalid".to_owned(),
+        // The final dot keeps a resolver from appending its search domain,
+        // where a wildcard record would answer.
+        "nonexistent-molecule-pool.invalid.".to_owned(),
         8090,
         TOKEN.to_owned(),
     ));
@@ -858,9 +860,9 @@ async fn finish_is_idempotent_and_gone_runners_are_finished() {
     let dns_handle = Handle(json!({
         "runtime": MOLECULE_RUNTIME,
         "task": TASK,
-        "runner": "http://nonexistent-molecule-runner.invalid:8090",
+        "runner": "http://nonexistent-molecule-runner.invalid.:8090",
         "bootId": BOOT,
-        "url": format!("http://nonexistent-molecule-runner.invalid:8090/a2a/{TASK}/s3cr3t"),
+        "url": format!("http://nonexistent-molecule-runner.invalid.:8090/a2a/{TASK}/s3cr3t"),
     }));
     let error = dead_backend
         .finish(&dns_handle)
