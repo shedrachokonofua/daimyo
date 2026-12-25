@@ -30,8 +30,12 @@
 //! # `event = "workspace_save"`
 //!
 //! One record when a journal save that found work to do ends, at the event's
-//! timestamp. A scan that finds nothing to archive records nothing. Neither
-//! does a save whose caller stopped waiting before it ended.
+//! timestamp. A scan that finds nothing to archive records nothing. A save
+//! whose caller stopped waiting, such as a client that closed its request, is a
+//! `failure` in the stage it had reached. It is recorded even during the scan,
+//! before it is known whether there was work, and without `cpu_us` if blocking
+//! work was still running. A save cut off by the process being killed records
+//! nothing.
 //!
 //! | field | meaning |
 //! |---|---|
@@ -337,8 +341,11 @@ impl fmt::Display for SaveStage {
 pub(crate) struct SaveMeasurement {
     clock: Arc<dyn SaveClock>,
     started: Instant,
-    /// `None` once any blocking step's CPU time could not be measured.
+    /// `None` while a blocking step runs, and from then on if its CPU time
+    /// could not be measured.
     cpu: Option<Duration>,
+    /// Whether dropping this still owes a record.
+    open: bool,
     pub(crate) stage: SaveStage,
     pub(crate) files_scanned: Option<u64>,
     /// Whether the archive decided on is a full one.
@@ -353,6 +360,7 @@ impl SaveMeasurement {
             started: clock.now(),
             clock,
             cpu: Some(Duration::ZERO),
+            open: true,
             stage: SaveStage::Scan,
             files_scanned: None,
             full: None,
@@ -367,6 +375,7 @@ impl SaveMeasurement {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, JoinError> {
         let clock = Arc::clone(&self.clock);
+        let total = self.cpu.take();
         let joined = tokio::task::spawn_blocking(move || {
             let before = clock.thread_cpu();
             let output = work();
@@ -378,13 +387,24 @@ impl SaveMeasurement {
         })
         .await;
         let spent = joined.as_ref().ok().and_then(|(_, spent)| *spent);
-        self.cpu = self.cpu.zip(spent).map(|(total, spent)| total + spent);
+        self.cpu = total.zip(spent).map(|(total, spent)| total + spent);
         joined.map(|(output, _)| output)
     }
 
-    /// Writes the record of a save that ended, in the current stage if it
-    /// failed.
-    pub(crate) fn record(&self, succeeded: bool) {
+    /// Ends the save and writes its record. `worked` is `Some(false)` if there
+    /// was nothing to archive, which records nothing, and `None` if the save
+    /// failed in the current stage. A measurement dropped without this call
+    /// records a failure.
+    pub(crate) fn end(mut self, worked: Option<bool>) {
+        self.open = false;
+        match worked {
+            Some(false) => {}
+            Some(true) => self.record(true),
+            None => self.record(false),
+        }
+    }
+
+    fn record(&self, succeeded: bool) {
         let micros = |time: Duration| u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
         let cpu_us = self.cpu.map(micros);
         let missing = missing(&[
@@ -409,6 +429,14 @@ impl SaveMeasurement {
             bytes_packed = self.bytes_packed,
             unavailable_fields = %json_names(&missing),
         );
+    }
+}
+
+impl Drop for SaveMeasurement {
+    fn drop(&mut self) {
+        if self.open {
+            self.record(false);
+        }
     }
 }
 

@@ -569,11 +569,7 @@ impl SharedJournal {
     ) -> Result<(), Error> {
         let mut save = SaveMeasurement::start(Arc::clone(&self.clock));
         let archived = self.archive_changes_locked(sync_guard, &mut save).await;
-        match &archived {
-            Ok(false) => {}
-            Ok(true) => save.record(true),
-            Err(_) => save.record(false),
-        }
+        save.end(archived.as_ref().copied().ok());
         archived.map(|_| ())
     }
 
@@ -2387,6 +2383,8 @@ mod save_record_tests {
     struct Store {
         objects: StdMutex<BTreeMap<String, Bytes>>,
         refuse: StdMutex<Option<&'static str>>,
+        /// Told of a state archive that is then never answered.
+        stall: StdMutex<Option<Arc<tokio::sync::Notify>>>,
         /// Advanced by 900 ms when a state archive arrives, after packing.
         clock: StdMutex<Option<Arc<FakeClock>>>,
     }
@@ -2423,6 +2421,11 @@ mod save_record_tests {
                     && let Some(clock) = self.clock.lock().unwrap().as_ref()
                 {
                     clock.advance(900);
+                }
+                let stall = self.stall.lock().unwrap().clone();
+                if let Some(stalled) = stall.filter(|_| path.contains("/state/")) {
+                    stalled.notify_one();
+                    std::future::pending::<()>().await;
                 }
                 if self
                     .refuse
@@ -2606,6 +2609,31 @@ mod save_record_tests {
             assert_eq!(pod.journal.committed_manifest_sha256(), manifest);
             assert!(pod.journal.manifest_clone().chains[0].increments.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn a_save_its_caller_abandons_is_recorded_as_a_failure() {
+        let log = Log::default();
+        let _log = log.install();
+        let mut pod = Pod::new().await;
+        pod.write("a.txt", "a");
+        pod.timed(&CPU);
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        *pod.store.stall.lock().unwrap() = Some(Arc::clone(&stalled));
+
+        tokio::select! {
+            saved = pod.journal.sync() => panic!("the upload was answered: {saved:?}"),
+            () = stalled.notified() => {}
+        }
+
+        let save = log.save();
+        assert_eq!(save["outcome"], "failure", "{save}");
+        assert_eq!(save["failure_stage"], "upload", "{save}");
+        assert_eq!(save["files_scanned"], 1);
+        assert!(save["bytes_packed"].as_u64().unwrap() > 0, "{save}");
+        assert_eq!(save["duration_us"], 1_300_000, "{save}");
+        assert_eq!(save["cpu_us"], 31_000, "{save}");
+        assert_eq!(pod.journal.committed_position(), None);
     }
 
     #[tokio::test]
