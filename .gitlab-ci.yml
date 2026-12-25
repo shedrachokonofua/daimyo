@@ -19,33 +19,41 @@ stages:
   - verify
 
 include:
-  - component: $CI_SERVER_FQDN/so/ci-templates/ci-image@1
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/ci-image/template.yml
     inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: build:ci
       stage: prepare
       context: "."
       dockerfile: deploy/ci/Dockerfile
       input_paths: deploy/ci
-      rules:
-        # A newer merge can cancel preparation before its content tag exists.
-        # Verify the tag on every main pipeline and rebuild only on a miss.
-        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      mr_rules:
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes:
             - deploy/ci/**
-  - component: $CI_SERVER_FQDN/so/ci-templates/oci-promote@1
+      protected_rules:
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/oci-promote/template.yml
     inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       job_name: tag-unchanged
       stage: publish
       mode: tag-unchanged
       source_tag: main
-      images: "daimyo-server daimyo-sidecar daimyoctl daimyo-molecule daimyo-nix echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-strands daimyo-harness-agy daimyo-harness-workflow-runner"
-      rules:
+      images: "$CI_REGISTRY_IMAGE/daimyo-server $CI_REGISTRY_IMAGE/daimyo-sidecar $CI_REGISTRY_IMAGE/daimyoctl $CI_REGISTRY_IMAGE/daimyo-molecule $CI_REGISTRY_IMAGE/daimyo-nix $CI_REGISTRY_IMAGE/echo-agent $CI_REGISTRY_IMAGE/fake-siege $CI_REGISTRY_IMAGE/dataset-reader $CI_REGISTRY_IMAGE/score-evaluator $CI_REGISTRY_IMAGE/browser-probe $CI_REGISTRY_IMAGE/caller $CI_REGISTRY_IMAGE/asker $CI_REGISTRY_IMAGE/notes-agent $CI_REGISTRY_IMAGE/echo-agent-ts $CI_REGISTRY_IMAGE/sandbox-shell $CI_REGISTRY_IMAGE/sandbox-browser $CI_REGISTRY_IMAGE/daimyo-harness-claude-code $CI_REGISTRY_IMAGE/daimyo-harness-omp $CI_REGISTRY_IMAGE/daimyo-harness-omp-dev $CI_REGISTRY_IMAGE/daimyo-harness-strands $CI_REGISTRY_IMAGE/daimyo-harness-agy $CI_REGISTRY_IMAGE/daimyo-harness-workflow-runner"
+      protected_rules:
         - if: $DAIMYO_NIGHTLY == "1"
           when: never
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  - component: $CI_SERVER_FQDN/so/ci-templates/helm-chart@1
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/helm-chart/template.yml
     inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
       charts: deploy/helm/daimyo
       check_stage: check
       publish_stage: publish
@@ -296,6 +304,8 @@ tag-unchanged:
   needs:
     - job: build:ci
       optional: true
+    - job: build:ci:mr
+      optional: true
 
 # Both jobs run PostgreSQL 17 with pgvector, RustFS and NATS. The engine
 # job builds a smaller dependency graph, so each job owns its own cache.
@@ -357,6 +367,8 @@ fmt:
   stage: check
   needs:
     - job: build:ci
+      optional: true
+    - job: build:ci:mr
       optional: true
   script:
     - cargo fmt --all --check
@@ -477,6 +489,8 @@ conformance:echo-agent:
   needs:
     - job: build:ci
       optional: true
+    - job: build:ci:mr
+      optional: true
     - job: build:echo-agent
       optional: true
     - job: tag-unchanged
@@ -499,6 +513,8 @@ python-test:
   needs:
     - job: build:ci
       optional: true
+    - job: build:ci:mr
+      optional: true
   script:
     - cd sdk/python/daimyo-agent-sdk
     - uv sync --locked
@@ -509,6 +525,8 @@ ts-test:
   stage: test
   needs:
     - job: build:ci
+      optional: true
+    - job: build:ci:mr
       optional: true
   script:
     - cd sdk/typescript/daimyo-agent-sdk
@@ -831,6 +849,8 @@ build:daimyo-nix:
   extends: [.cargo-job, .small-check]
   needs:
     - job: build:ci
+      optional: true
+    - job: build:ci:mr
       optional: true
   variables:
     CARGO_CACHE_GROUP: verify
