@@ -81,8 +81,9 @@ pub struct PutPlaceDoc {
     pub ttl: Option<String>,
     /// Whom to signal when the place is granted.
     pub wake: Option<WakeDoc>,
-    /// The work goes on at once: it held a place in this group before, or the
-    /// swarm it follows runs already and has none (`registered`).
+    /// Resumes a place resting in this group through the queue (respecting
+    /// `capacity + overflow` and priority order), or registers an untracked
+    /// open swarm (`registered`).
     pub continuing: Option<bool>,
 }
 
@@ -276,7 +277,8 @@ pub async fn put_place(
 }
 
 /// `POST …/places/{key}/rest` — gives a held place back for a while. The key
-/// may go on later with `continuing`, without waiting.
+/// may resume later with `continuing`, keeping its `since` when re-entering
+/// the queue.
 #[utoipa::path(
     post,
     path = "/v1/orgs/{org}/projects/{project}/places/{key}/rest",

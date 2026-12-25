@@ -1635,7 +1635,11 @@ async fn places_in_a_lease_group_http_roundtrip() {
     let (st, a) = fx
         .json_req("PUT", &place("a"), &cicada, None, Some(go_on))
         .await;
-    assert_eq!((st, &a["state"]), (StatusCode::OK, &json!("held")), "{a}");
+    assert_eq!(
+        (st, &a["state"]),
+        (StatusCode::OK, &json!("waiting")),
+        "{a}"
+    );
     let gone = format!("{}?number={}", place("a"), a["number"]);
     let (st, _) = fx.json_req("DELETE", &gone, &cicada, None, None).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
