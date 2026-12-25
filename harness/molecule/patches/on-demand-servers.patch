@@ -1,0 +1,34 @@
+diff --git a/crates/molecule-mcp/src/client.rs b/crates/molecule-mcp/src/client.rs
+index 817d687..bdf46c3 100644
+--- a/crates/molecule-mcp/src/client.rs
++++ b/crates/molecule-mcp/src/client.rs
+@@ -155,6 +155,12 @@ pub trait ServerSource: Send + Sync {
+         })
+     }
+ 
++    /// Whether `server`'s tools always route through `search_tools` and
++    /// `call_tool`, however few there are. They stay granted and callable.
++    fn is_on_demand(&self, _server: &str) -> bool {
++        false
++    }
++
+     /// Optional per-tool schema transformation before listing (e.g. advertising
+     /// file-transfer rules). Defaults to identity.
+     fn transform_tool(&self, _server: &str, tool: rmcp::model::Tool) -> rmcp::model::Tool {
+@@ -3025,9 +3031,14 @@ impl ToolProvider for McpToolProvider {
+     }
+ 
+     async fn list(&self) -> anyhow::Result<Vec<ToolSpec>> {
+-        let granted = self.granted_tools().await;
+-        let (direct, deferred) =
++        let (on_demand, granted): (Vec<_>, Vec<_>) = self
++            .granted_tools()
++            .await
++            .into_iter()
++            .partition(|tool| self.source.is_on_demand(&tool.server));
++        let (direct, mut deferred) =
+             partition_direct_and_deferred(&granted, self.direct_server_max, self.direct_max);
++        deferred.extend(&on_demand);
+         let mut specs: Vec<ToolSpec> = direct.into_iter().map(mcp_direct_spec).collect();
+         if !deferred.is_empty() {
+             specs.push(mcp_search_spec(&self.meta_names, &deferred));

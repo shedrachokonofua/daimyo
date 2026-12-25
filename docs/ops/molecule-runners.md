@@ -127,6 +127,23 @@ can use the same model with a different fallback order. Check
 `molecule.decision.attempt` for individual decision attempts. Billing follows
 the virtual key used by the gateway.
 
+## MCP tools on demand
+
+A small MCP server's tools go into every model request with their full schemas.
+For a server that most turns never use, set `onDemand: true` on the grant:
+
+```yaml
+grants:
+  - name: browser
+    mcp:
+      url: http://browser-mcp.example.svc:8100/mcp
+      onDemand: true
+```
+
+The model then sees one line of signatures for that server in
+`mcp__daimyo__search_tools` and calls the tools through `mcp__daimyo__call_tool`
+or Code Mode. Grants, tool policy and the audit journal do not change.
+
 ## Automatic skill selection
 
 New Molecule revisions automatically activate relevant skills when the agent

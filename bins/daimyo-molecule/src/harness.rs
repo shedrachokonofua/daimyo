@@ -56,6 +56,9 @@ pub struct HarnessDoc {
     /// Non-optional MCP grant names derived by the revision compiler.
     #[serde(default)]
     pub required_mcp_servers: Vec<String>,
+    /// MCP grant names whose tools are looked up on demand (`mcp.onDemand`).
+    #[serde(default)]
+    pub on_demand_mcp_servers: Vec<String>,
     /// Maximum model turns per run.
     #[serde(default)]
     pub max_turns: Option<u32>,

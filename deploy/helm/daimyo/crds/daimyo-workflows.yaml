@@ -402,6 +402,12 @@ spec:
                             type: object
                           nullable: true
                           type: array
+                        onDemand:
+                          description: |-
+                            List this server's tools by signature instead of sending every full
+                            schema in every model request. Each tool stays granted and callable.
+                            Only the Molecule runner reads this; other harnesses list as before.
+                          type: boolean
                         optional:
                           description: Allow the harness to start if this server cannot be discovered.
                           type: boolean

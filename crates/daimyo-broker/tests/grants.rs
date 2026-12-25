@@ -228,6 +228,7 @@ fn mcp_secret_grant() -> GrantSpec {
         http: None,
         mcp: Some(McpGrant {
             optional: false,
+            on_demand: false,
             url: Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
             auth: Some(GrantAuth::Secret {
                 secret: SecretRef {
@@ -257,6 +258,7 @@ fn mcp_task_token_grant() -> GrantSpec {
         http: None,
         mcp: Some(McpGrant {
             optional: false,
+            on_demand: false,
             url: Url::parse("http://marrow-mcp.marrow.svc:8100/mcp").unwrap(),
             auth: Some(GrantAuth::TaskToken {
                 audience: "marrow-mcp".into(),
@@ -279,6 +281,7 @@ fn mcp_unauthenticated_grant() -> GrantSpec {
         http: None,
         mcp: Some(McpGrant {
             optional: false,
+            on_demand: false,
             url: Url::parse("http://web-mcp.example.svc:8000/mcp").unwrap(),
             auth: None,
             tools: Some(vec!["scrape".into(), "search_web".into()]),
@@ -1443,6 +1446,7 @@ async fn sweep_releases_every_terminal_state_but_not_a_live_task() {
         grant.http = None;
         grant.mcp = Some(McpGrant {
             optional: false,
+            on_demand: false,
             url: Url::parse("https://mcp.example.test/mcp").unwrap(),
             auth: Some(GrantAuth::TaskToken {
                 audience: "deskplane".into(),
