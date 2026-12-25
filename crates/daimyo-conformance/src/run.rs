@@ -762,6 +762,7 @@ impl Conformance {
                 resume: None,
                 model: None,
                 reasoning_effort: None,
+                attribution: std::collections::BTreeMap::new(),
             },
         }
     }

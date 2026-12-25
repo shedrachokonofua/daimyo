@@ -33,7 +33,9 @@ use opentelemetry::propagation::{
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceId, TracerProvider as _};
 use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::propagation::{BaggagePropagator, TraceContextPropagator};
-use opentelemetry_sdk::trace::{IdGenerator, RandomIdGenerator, SdkTracerProvider, SpanExporter};
+use opentelemetry_sdk::trace::{
+    IdGenerator, RandomIdGenerator, SdkTracerProvider, Span, SpanData, SpanExporter, SpanProcessor,
+};
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Subscriber};
@@ -125,6 +127,47 @@ where
         .with(spans)
 }
 
+/// Prefix for internal W3C baggage keys whose stripped key/value is copied
+/// onto descendant OpenTelemetry spans by [`AttributionSpanProcessor`].
+const ATTRIBUTION_BAGGAGE_PREFIX: &str = "daimyo.attr.";
+
+/// Copies only [`ATTRIBUTION_BAGGAGE_PREFIX`]-prefixed W3C baggage entries
+/// onto spans started under that context, stripping the prefix. External or
+/// arbitrary baggage keys are ignored.
+#[derive(Debug, Default)]
+struct AttributionSpanProcessor;
+
+impl SpanProcessor for AttributionSpanProcessor {
+    fn on_start(&self, span: &mut Span, cx: &opentelemetry::Context) {
+        use opentelemetry::trace::Span as _;
+        let baggage = cx.baggage();
+        for (key, (value, _metadata)) in baggage.iter() {
+            if let Some(attr_key) = key.as_str().strip_prefix(ATTRIBUTION_BAGGAGE_PREFIX)
+                && !attr_key.is_empty()
+                && !value.as_str().is_empty()
+            {
+                span.set_attribute(opentelemetry::KeyValue::new(
+                    attr_key.to_owned(),
+                    value.as_str().to_owned(),
+                ));
+            }
+        }
+    }
+
+    fn on_end(&self, _span: SpanData) {}
+
+    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(
+        &self,
+        _timeout: std::time::Duration,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        Ok(())
+    }
+}
+
 /// A batching tracer provider for `service` over `exporter`, with the id
 /// generator [`start_span_with_ids`] relies on.
 pub fn tracer_provider<E>(service: &'static str, exporter: E) -> SdkTracerProvider
@@ -132,6 +175,7 @@ where
     E: SpanExporter + 'static,
 {
     SdkTracerProvider::builder()
+        .with_span_processor(AttributionSpanProcessor)
         .with_batch_exporter(exporter)
         .with_id_generator(PresetIds::default())
         .with_resource(
@@ -244,6 +288,48 @@ pub fn set_remote_parent(span: &tracing::Span, traceparent: &str) -> bool {
     };
     let _ = span.set_parent(opentelemetry::Context::new().with_remote_span_context(remote));
     true
+}
+
+/// Initializes `span`'s optional remote W3C `traceparent` parent and attaches
+/// bounded attribution entries both directly on `span` and as prefixed W3C
+/// baggage so [`AttributionSpanProcessor`] copies them onto descendant spans
+/// (including spans emitted inside external dependencies).
+///
+/// Must be called before `span` is entered or initialized for the first time.
+/// Returns whether `traceparent` was present and valid.
+pub fn init_span_context(
+    span: &tracing::Span,
+    traceparent: Option<&str>,
+    attrs: impl IntoIterator<Item = (String, String)>,
+) -> bool {
+    let remote = traceparent.and_then(parse_traceparent);
+    let has_remote = remote.is_some();
+    let mut context = match remote {
+        Some(remote) => opentelemetry::Context::new().with_remote_span_context(remote),
+        None => opentelemetry::Context::current(),
+    };
+    let mut baggage = opentelemetry::baggage::Baggage::new();
+    for (key, (value, metadata)) in context.baggage().iter() {
+        baggage.insert_with_metadata(key.clone(), value.clone(), metadata.clone());
+    }
+    let mut entries = Vec::new();
+    for (key, value) in attrs {
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        baggage.insert(format!("{ATTRIBUTION_BAGGAGE_PREFIX}{key}"), value.clone());
+        entries.push((key, value));
+    }
+    if !entries.is_empty() {
+        context = context.with_baggage(baggage);
+    }
+    if has_remote || !entries.is_empty() {
+        let _ = span.set_parent(context);
+    }
+    for (key, value) in entries {
+        span.set_attribute(key, value);
+    }
+    has_remote
 }
 
 /// The OpenTelemetry GenAI attribute, and W3C baggage key, naming an agent

@@ -810,6 +810,7 @@ mod tests {
                     resume: None,
                     model: None,
                     reasoning_effort: None,
+                    attribution: std::collections::BTreeMap::new(),
                 },
             };
             serde_json::to_string(&json!({

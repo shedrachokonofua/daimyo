@@ -1123,6 +1123,7 @@ mod tests {
             resume: None,
             model: None,
             reasoning_effort: None,
+            attribution: std::collections::BTreeMap::new(),
         };
 
         let eff_plain = doc.effective(&doc.operations[0], &task_plain);

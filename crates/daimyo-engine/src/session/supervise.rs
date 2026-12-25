@@ -3447,6 +3447,7 @@ impl Guard {
             resume,
             model: turn.model.clone(),
             reasoning_effort: turn.reasoning_effort.clone(),
+            attribution: std::collections::BTreeMap::new(),
         };
         if let Some(session_context) = context.session.as_mut() {
             let mut tx = self
@@ -3464,6 +3465,52 @@ impl Guard {
                 self.deliveries_enabled(),
             )
             .await?;
+            if let Some(swarm_id_raw) = self.row.swarm_id.as_deref() {
+                match swarm_id_raw.parse::<daimyo_types::ids::SwarmId>() {
+                    Ok(swarm_id) => match daimyo_store::swarms::get(&mut tx, &swarm_id).await {
+                        Ok(Some(swarm)) => {
+                            let (mut attrs, dropped) =
+                                daimyo_types::contract::extract_attribution(&swarm.metadata);
+                            if dropped > 0 {
+                                warn!(
+                                    swarm_id = %swarm_id,
+                                    dropped,
+                                    "dropped invalid or reserved entries in swarm metadata.attribution"
+                                );
+                            }
+                            attrs.insert("daimyo.swarm.id".to_owned(), swarm_id.to_string());
+                            if let Some(alias) = self.row.swarm_alias.as_deref() {
+                                attrs.insert("daimyo.swarm.alias".to_owned(), alias.to_owned());
+                                let role = daimyo_types::swarm::role_of_alias(alias);
+                                if !role.is_empty() {
+                                    attrs.insert("daimyo.swarm.role".to_owned(), role.to_owned());
+                                }
+                            }
+                            context.attribution = attrs;
+                        }
+                        Ok(None) => {
+                            warn!(
+                                swarm_id = %swarm_id,
+                                "swarm row missing when attaching turn span attribution"
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                swarm_id = %swarm_id,
+                                error = %err,
+                                "failed to load swarm metadata for turn span attribution"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        warn!(
+                            swarm_id = swarm_id_raw,
+                            error = %err,
+                            "invalid swarm_id on session row when attaching turn span attribution"
+                        );
+                    }
+                }
+            }
             tx.commit().await.map_err(|e| e.to_string())?;
         }
         Ok(TaskMessage {

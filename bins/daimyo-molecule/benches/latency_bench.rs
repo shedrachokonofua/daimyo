@@ -202,6 +202,7 @@ fn chat_message(session: &SessionId, turn: u32, resumed: bool, prompt: &str) -> 
             resume: None,
             model: None,
             reasoning_effort: None,
+            attribution: std::collections::BTreeMap::new(),
         },
     };
     let payload = serde_json::to_value(task_message).unwrap();
