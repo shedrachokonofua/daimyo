@@ -1,0 +1,66 @@
+# One deployable image: build:<name>, on protected refs only. A commit on main
+# rebuilds it when `paths` change; `tag-unchanged` gives the others that
+# commit's SHA tag, so every main commit resolves a complete image set by SHA.
+# Protected tags always rebuild. Included once per image by images.yml.
+spec:
+  inputs:
+    ci_templates:
+      description: "so/ci-templates commit, pinned once in images.yml."
+    name:
+      description: "The job is build:<name>."
+    image:
+      description: "Repository below $CI_REGISTRY_IMAGE."
+    digest_var:
+      description: "Dotenv prefix of the published digest."
+    dockerfile:
+      default: Dockerfile
+    context:
+      default: "."
+    target:
+      default: ""
+    branch_tag:
+      default: main
+    build_args:
+      default: ""
+      # A same-SHA base image (FROM ${*_SOURCE}, ${OMP_IMAGE}, ${SHELL_IMAGE})
+      # relies on the so/daimyo registry being public: templates-v2/image
+      # attaches withRegistryAuth only after dockerBuild.
+      description: "Newline-separated KEY=VALUE."
+    needs:
+      type: array
+      default: []
+    paths:
+      type: array
+      description: "Inputs whose change on main rebuilds the image."
+---
+include:
+  - project: so/ci-templates
+    ref: $[[ inputs.ci_templates ]]
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: $[[ inputs.ci_templates ]]
+      job_name: build:$[[ inputs.name ]]
+      stage: images
+      image_ref: $CI_REGISTRY_IMAGE/$[[ inputs.image ]]
+      context: $[[ inputs.context ]]
+      dockerfile: $[[ inputs.dockerfile ]]
+      target: $[[ inputs.target ]]
+      branch_tag: $[[ inputs.branch_tag ]]
+      build_args: $[[ inputs.build_args ]]
+      digest_var: $[[ inputs.digest_var ]]
+      needs: $[[ inputs.needs ]]
+      mr_rules: [{ when: never }]
+
+"build:$[[ inputs.name ]]":
+  # Never auto-cancelled by a newer push: every commit's images must publish,
+  # or a busy main never yields a complete image set to deploy.
+  interruptible: false
+  rules:
+    # The nightly pipeline (verify.yml) publishes no images: on a schedule
+    # every `changes` rule holds.
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        paths: $[[ inputs.paths ]]

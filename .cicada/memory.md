@@ -5,7 +5,7 @@ Durable traps for autonomous and interactive agents (this repo has no root `AGEN
 ## Builds, Offline SQLx & Pinned Molecule
 - CI compiles and checks with `SQLX_OFFLINE=true` against committed `.sqlx/`. After changing any compile-time SQLx query, run `task sqlx:prepare` against the dev stack and commit updated `.sqlx/` files.
 - Run `bash scripts/prepare-molecule.sh` before `cargo clippy`, `build`, `test`, or `sqlx:prepare` (as `Taskfile.yml` does).
-- If a new local crate enters `daimyo-molecule`'s dependency graph, add `<path>/**/*` to `build:daimyo-molecule` inputs in `.gitlab-ci.yml`; `scripts/check-molecule-inputs.sh` fails `build` otherwise.
+- If a new local crate enters `daimyo-molecule`'s dependency graph, add `<path>/**/*` to `build:daimyo-molecule` `paths` in `.gitlab/ci/images.yml`; `scripts/check-molecule-inputs.sh` fails `build` otherwise.
 
 ## CI Services, Caching & Runner Traps
 - Reach CI `services:` (`postgres`, `minio`) by their `alias` hostname, never loopback.

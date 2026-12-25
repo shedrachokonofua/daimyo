@@ -5,10 +5,10 @@ set -euo pipefail
 cd -P "$(dirname "$0")/.."
 
 inputs=$(awk '
-    /^build:daimyo-molecule:$/ { job=1; next }
-    /^[^[:space:]#]/ { job=0 }
+    /^  - / || /^[^[:space:]#]/ { job=0 }
+    $1 == "name:" { job=($2 == "daimyo-molecule") }
     job && $1 == "-" { print $2 }
-' .gitlab-ci.yml)
+' .gitlab/ci/images.yml)
 graph=$(cargo tree --color never --locked --target x86_64-unknown-linux-gnu \
     -p daimyo-molecule -e normal,build --prefix none)
 seen=false
