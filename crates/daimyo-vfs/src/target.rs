@@ -12,6 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -77,6 +78,25 @@ fn fingerprint(meta: &std::fs::Metadata) -> Fingerprint {
     )
 }
 
+/// How long after a file's last change its hash may be reused. The kernel
+/// stamps files from a clock that advances in ticks, so a same-size rewrite
+/// within one tick leaves the fingerprint unchanged.
+const SETTLED_AFTER: Duration = Duration::from_secs(1);
+
+/// Whether the file last changed long enough before `scan_start` that any
+/// later write must alter its fingerprint.
+fn settled(meta: &std::fs::Metadata, scan_start: SystemTime) -> bool {
+    let (Ok(secs), Ok(nanos)) = (
+        u64::try_from(meta.ctime()),
+        u32::try_from(meta.ctime_nsec()),
+    ) else {
+        return false;
+    };
+    scan_start
+        .duration_since(SystemTime::UNIX_EPOCH + Duration::new(secs, nanos))
+        .is_ok_and(|age| age >= SETTLED_AFTER)
+}
+
 impl LocalDir {
     /// A target rooted at `root` (created if missing), identified as
     /// `location`.
@@ -137,6 +157,7 @@ static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 impl Inner {
     fn scan(&self, filter: &Filter) -> Result<TargetTree> {
+        let scan_start = SystemTime::now();
         let mut tree = TargetTree::new();
         let mut seen = HashMap::new();
         let mut pending = vec![(self.root.clone(), String::new())];
@@ -188,7 +209,9 @@ impl Inner {
                             Err(e) => return Err(VfsError::io(format!("hashing {child}"), e)),
                         },
                     };
-                    seen.insert(child.clone(), (print, sha256.clone()));
+                    if settled(&meta, scan_start) {
+                        seen.insert(child.clone(), (print, sha256.clone()));
+                    }
                     tree.insert(
                         child,
                         FileMeta {
