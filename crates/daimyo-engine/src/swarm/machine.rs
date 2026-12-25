@@ -2043,8 +2043,7 @@ impl Swarms {
         principal: &Principal,
         id: &SwarmId,
     ) -> Result<SwarmFlatView, Problem> {
-        let swarm_view = self.get(principal, id).await?;
-        let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
+        let (swarm_view, mut conn) = self.get_with_conn(principal, id).await?;
         let instance = machine_host::instance_of_host(&mut conn, HOST, id.as_str()).await?;
         let machine = match &instance {
             Some(instance) => Some(machine_host::view_of(&mut conn, instance).await?),
@@ -2077,14 +2076,17 @@ impl Swarms {
         .await
         .map_err(unavailable)?;
         let holders: BTreeSet<&str> = leases.iter().map(|l| l.holder_instance.as_str()).collect();
-        let edges: Vec<(String, String)> =
+        let edges: Vec<(String, String)> = if holders.is_empty() {
+            Vec::new()
+        } else {
             daimyo_store::leases::wait_edges(&mut conn, Some(swarm_view.org.as_str()))
                 .await
                 .map_err(unavailable)?
                 .into_iter()
                 .filter(|(w, h, _)| holders.contains(w.as_str()) || holders.contains(h.as_str()))
                 .map(|(w, h, _)| (w, h))
-                .collect();
+                .collect()
+        };
         let mut roles = serde_json::to_value(standalone_roles(&mut conn, id.as_str()).await?)
             .unwrap_or_default();
         if let (Some(all), Some(Value::Object(machine))) = (
