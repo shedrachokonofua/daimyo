@@ -64,6 +64,7 @@ use url::Url;
 
 use crate::archive;
 use crate::error::Error;
+use crate::measurements::{SaveClock, SaveMeasurement, SaveStage, SystemClock};
 use crate::snapshot::{spool_dir, workspace_dir};
 
 /// One journal, shared by the readiness service, the MCP proxy and the sync loop.
@@ -114,6 +115,8 @@ pub struct SharedJournal {
     state: std::sync::Mutex<JournalState>,
     /// Serializes S3 flushes, workspace archiving, and turn transitions.
     sync_lock: Mutex<()>,
+    /// What workspace saves are measured with.
+    clock: Arc<dyn SaveClock>,
 }
 
 /// The journal of one pod (§8.7).
@@ -308,6 +311,7 @@ impl SharedJournal {
                 based,
             }),
             sync_lock: Mutex::new(()),
+            clock: Arc::new(SystemClock),
         })
     }
 
@@ -557,28 +561,48 @@ impl SharedJournal {
         Ok(())
     }
 
-    /// Archives the files that changed since the last sync.
+    /// Archives the files that changed since the last sync, and records what
+    /// that cost ([`crate::measurements`]).
+    async fn archive_state_locked(
+        &self,
+        sync_guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> Result<(), Error> {
+        let mut save = SaveMeasurement::start(Arc::clone(&self.clock));
+        let archived = self.archive_changes_locked(sync_guard, &mut save).await;
+        match &archived {
+            Ok(false) => {}
+            Ok(true) => save.record(true),
+            Err(_) => save.record(false),
+        }
+        archived.map(|_| ())
+    }
+
+    /// Archives the files that changed since the last sync; `false` if there
+    /// was nothing to archive.
     ///
     /// Runs all filesystem scanning and tar+zstd compression inside
     /// `spawn_blocking` without holding `self.state`, so loopback proxy
     /// traffic, MCP replay-guard calls, and `/journal/manifest` stay
     /// responsive throughout.
-    async fn archive_state_locked(
+    async fn archive_changes_locked(
         &self,
         _sync_guard: &tokio::sync::MutexGuard<'_, ()>,
-    ) -> Result<(), Error> {
+        save: &mut SaveMeasurement,
+    ) -> Result<bool, Error> {
         let workspace = self.workspace.clone();
-        let current = tokio::task::spawn_blocking(move || {
-            scan(&workspace).map_err(|detail| Error::Io {
-                context: "scanning the workspace for the journal".to_owned(),
-                source: std::io::Error::other(detail),
+        let current = save
+            .blocking(move || {
+                scan(&workspace).map_err(|detail| Error::Io {
+                    context: "scanning the workspace for the journal".to_owned(),
+                    source: std::io::Error::other(detail),
+                })
             })
-        })
-        .await
-        .map_err(|error| Error::Io {
-            context: "joining the journal workspace scan".to_owned(),
-            source: std::io::Error::other(error),
-        })??;
+            .await
+            .map_err(|error| Error::Io {
+                context: "joining the journal workspace scan".to_owned(),
+                source: std::io::Error::other(error),
+            })??;
+        save.files_scanned = u64::try_from(current.len()).ok();
 
         let (changed, deleted, fresh, generation, index, turn) = {
             let state = self.lock_state();
@@ -602,7 +626,7 @@ impl SharedJournal {
                     .last()
                     .is_some_and(|chain| chain.increments.len() >= COMPACT_AFTER);
             if !fresh && changed.is_empty() && deleted.is_empty() {
-                return Ok(());
+                return Ok(false);
             }
             let generation = state
                 .manifest
@@ -629,18 +653,22 @@ impl SharedJournal {
         };
         let workspace = self.workspace.clone();
         let staging = self.staging.clone();
-        let packed = tokio::task::spawn_blocking(move || {
-            if fresh {
-                archive::pack(&workspace, &staging)
-            } else {
-                pack_changed(&workspace, &staging, &changed)
-            }
-        })
-        .await
-        .map_err(|error| Error::Io {
-            context: "joining the journal workspace archive".to_owned(),
-            source: std::io::Error::other(error),
-        })??;
+        save.full = Some(fresh);
+        save.stage = SaveStage::Pack;
+        let packed = save
+            .blocking(move || {
+                if fresh {
+                    archive::pack(&workspace, &staging)
+                } else {
+                    pack_changed(&workspace, &staging, &changed)
+                }
+            })
+            .await
+            .map_err(|error| Error::Io {
+                context: "joining the journal workspace archive".to_owned(),
+                source: std::io::Error::other(error),
+            })??;
+        save.bytes_packed = Some(packed.bytes);
         // Rewinding can reuse a generation and index while a fork still
         // references the original archive.
         let key = format!("{}state/{name}-{}.tar.zst", self.sink.prefix, packed.sha256);
@@ -651,6 +679,7 @@ impl SharedJournal {
             turn,
             deleted,
         };
+        save.stage = SaveStage::Upload;
         let uploaded = put_file(&self.client, &self.sink, &key, &packed, "application/zstd").await;
         packed.remove();
         uploaded?;
@@ -676,6 +705,7 @@ impl SharedJournal {
             manifest
         };
         let dirty: HashSet<String> = packed.changed_files.iter().cloned().collect();
+        save.stage = SaveStage::Manifest;
         match self.commit_manifest(&candidate).await {
             Ok(manifest_sha256) => {
                 let mut state = self.lock_state();
@@ -687,7 +717,7 @@ impl SharedJournal {
                 }
                 state.snapshot = current;
                 state.dirty = dirty;
-                Ok(())
+                Ok(true)
             }
             Err(error) => {
                 self.lock_state().dirty.extend(dirty);
@@ -2251,5 +2281,380 @@ mod scan_tests {
             executable != rewritten,
             "a rewrite with a kept mtime is a change"
         );
+    }
+}
+
+#[cfg(test)]
+mod save_record_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use daimyo_types::grants::SecretString;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tracing_subscriber::fmt::format::JsonFields;
+
+    use super::*;
+
+    /// Everything logged on this thread, as the sidecar formats it.
+    #[derive(Clone, Default)]
+    struct Log(Arc<StdMutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Log {
+        fn install(&self) -> tracing::subscriber::DefaultGuard {
+            let log = self.clone();
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .fmt_fields(JsonFields::new())
+                    .event_format(daimyo_telemetry::FlatJson)
+                    .with_writer(move || log.clone())
+                    .finish(),
+            )
+        }
+
+        /// The save records since the last call.
+        fn saves(&self) -> Vec<Value> {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|line| line["event"] == "workspace_save")
+                .collect()
+        }
+
+        fn save(&self) -> Value {
+            let mut saves = self.saves();
+            assert_eq!(saves.len(), 1, "{saves:?}");
+            saves.remove(0)
+        }
+    }
+
+    /// Time that moves only when the test says so.
+    struct FakeClock {
+        base: Instant,
+        elapsed: StdMutex<Duration>,
+        cpu_reads: AtomicUsize,
+        /// Thread CPU readings in milliseconds; `None` for an unavailable clock.
+        cpu: Vec<Option<u64>>,
+    }
+
+    impl FakeClock {
+        fn new(cpu: &[Option<u64>]) -> Arc<Self> {
+            Arc::new(Self {
+                base: Instant::now(),
+                elapsed: StdMutex::new(Duration::ZERO),
+                cpu_reads: AtomicUsize::new(0),
+                cpu: cpu.to_vec(),
+            })
+        }
+
+        fn advance(&self, millis: u64) {
+            *self.elapsed.lock().unwrap() += Duration::from_millis(millis);
+        }
+    }
+
+    impl SaveClock for FakeClock {
+        fn now(&self) -> Instant {
+            self.base + *self.elapsed.lock().unwrap()
+        }
+
+        fn thread_cpu(&self) -> Option<Duration> {
+            let read = self.cpu_reads.fetch_add(1, Ordering::SeqCst);
+            // The second reading ends the scan: 400 ms passed during it.
+            if read == 1 {
+                self.advance(400);
+            }
+            self.cpu[read].map(Duration::from_millis)
+        }
+    }
+
+    /// An in-memory S3 that can refuse one kind of PUT.
+    #[derive(Default)]
+    struct Store {
+        objects: StdMutex<BTreeMap<String, Bytes>>,
+        refuse: StdMutex<Option<&'static str>>,
+        /// Advanced by 900 ms when a state archive arrives, after packing.
+        clock: StdMutex<Option<Arc<FakeClock>>>,
+    }
+
+    impl Store {
+        async fn serve(self: &Arc<Self>) -> Url {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let store = Arc::clone(self);
+            tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let store = Arc::clone(&store);
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let store = Arc::clone(&store);
+                        async move { Ok::<_, std::convert::Infallible>(store.answer(request).await) }
+                    });
+                    tokio::spawn(
+                        hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(socket), service),
+                    );
+                }
+            });
+            url.parse().unwrap()
+        }
+
+        async fn answer(&self, request: Request<Incoming>) -> Response<Full<Bytes>> {
+            let method = request.method().clone();
+            let path = request.uri().path().to_owned();
+            let body = request.into_body().collect().await.unwrap().to_bytes();
+            let mut status = StatusCode::OK;
+            let mut answer = Bytes::new();
+            if method == Method::PUT {
+                if path.contains("/state/")
+                    && let Some(clock) = self.clock.lock().unwrap().as_ref()
+                {
+                    clock.advance(900);
+                }
+                if self
+                    .refuse
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|part| path.contains(part))
+                {
+                    status = StatusCode::FORBIDDEN;
+                } else {
+                    self.objects.lock().unwrap().insert(path, body);
+                }
+            } else {
+                match self.objects.lock().unwrap().get(&path) {
+                    Some(bytes) => answer = bytes.clone(),
+                    None => status = StatusCode::NOT_FOUND,
+                }
+            }
+            Response::builder()
+                .status(status)
+                .body(Full::new(answer))
+                .unwrap()
+        }
+    }
+
+    struct Pod {
+        root: PathBuf,
+        store: Arc<Store>,
+        journal: SharedJournal,
+    }
+
+    impl Pod {
+        async fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("dmy-save-{}", ulid::Ulid::generate()));
+            std::fs::create_dir_all(root.join("work/private-dir")).unwrap();
+            let store = Arc::new(Store::default());
+            let sink = JournalSink {
+                endpoint: store.serve().await,
+                region: "us-east-1".to_owned(),
+                bucket: "bucket".to_owned(),
+                prefix: "journal/".to_owned(),
+                access_key_id: "private-key-id".to_owned(),
+                secret_access_key: SecretString::new("private-secret".to_owned()),
+                interval_secs: 5,
+                start_sequence: 1,
+                resume_guard: Vec::new(),
+                event_only: false,
+            };
+            let journal = SharedJournal::open(sink, root.join("work"), root.join("staging"))
+                .await
+                .unwrap();
+            Self {
+                root,
+                store,
+                journal,
+            }
+        }
+
+        fn write(&self, path: &str, content: &str) {
+            std::fs::write(self.root.join("work").join(path), content).unwrap();
+        }
+
+        fn timed(&mut self, cpu: &[Option<u64>]) -> Arc<FakeClock> {
+            let clock = FakeClock::new(cpu);
+            self.journal.clock = Arc::clone(&clock) as Arc<dyn SaveClock>;
+            *self.store.clock.lock().unwrap() = Some(Arc::clone(&clock));
+            clock
+        }
+
+        fn stored_bytes(&self, key: &str) -> u64 {
+            self.store.objects.lock().unwrap()[&format!("/bucket/{key}")].len() as u64
+        }
+    }
+
+    impl Drop for Pod {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const CPU: [Option<u64>; 4] = [Some(0), Some(30), Some(100), Some(101)];
+
+    #[tokio::test]
+    async fn each_working_save_records_its_kind_and_sizes_and_an_unchanged_one_nothing() {
+        let log = Log::default();
+        let _log = log.install();
+        let pod = Pod::new().await;
+        pod.write("a.txt", "private-content");
+        pod.write("b.txt", "b");
+        pod.write("private-dir/c.txt", "c");
+        let check = |save: &Value, kind: &str, files: u64| {
+            let manifest = pod.journal.manifest_clone();
+            let chain = manifest.chains.last().unwrap();
+            let stored = chain.increments.last().unwrap_or(&chain.base);
+            assert_eq!(save["outcome"], "success", "{save}");
+            assert_eq!(save["save_kind"], kind, "{save}");
+            assert_eq!(save["files_scanned"], files, "{save}");
+            assert_eq!(save["bytes_packed"], pod.stored_bytes(&stored.key));
+            assert_eq!(save["cpu_scope"], "scan_pack_threads");
+            assert_eq!(save["unavailable_fields"], "[]");
+            assert_eq!(save["level"], "INFO");
+            assert!(save["duration_us"].is_u64() && save["cpu_us"].is_u64());
+            assert!(save["timestamp"].is_string() && save.get("failure_stage").is_none());
+            let text = save.to_string();
+            assert!(
+                !text.contains("private") && !text.contains("a.txt"),
+                "{text}"
+            );
+        };
+
+        pod.journal.sync().await.unwrap();
+        check(&log.save(), "full", 3);
+        pod.journal.sync().await.unwrap();
+        assert_eq!(log.saves(), Vec::<Value>::new());
+
+        pod.write("a.txt", "changed");
+        pod.journal.sync().await.unwrap();
+        check(&log.save(), "incremental", 3);
+        std::fs::remove_file(pod.root.join("work/b.txt")).unwrap();
+        pod.journal.sync().await.unwrap();
+        check(&log.save(), "incremental", 2);
+
+        for round in 2..COMPACT_AFTER {
+            pod.write("a.txt", &"x".repeat(round));
+            pod.journal.sync().await.unwrap();
+            check(&log.save(), "incremental", 2);
+        }
+        // Compaction rewrites a full archive although nothing changed.
+        pod.journal.sync().await.unwrap();
+        check(&log.save(), "full", 2);
+    }
+
+    #[tokio::test]
+    async fn duration_spans_scan_to_commit_and_cpu_is_the_blocking_threads_own() {
+        let log = Log::default();
+        let _log = log.install();
+        let mut pod = Pod::new().await;
+        pod.write("a.txt", "a");
+        pod.timed(&CPU);
+
+        pod.journal.sync().await.unwrap();
+
+        let save = log.save();
+        // 400 ms during the scan and 900 ms after packing.
+        assert_eq!(save["duration_us"], 1_300_000, "{save}");
+        assert_eq!(save["cpu_us"], 31_000, "{save}");
+    }
+
+    #[tokio::test]
+    async fn a_late_failure_keeps_what_was_measured_and_commits_nothing() {
+        let log = Log::default();
+        let _log = log.install();
+        let mut pod = Pod::new().await;
+        pod.write("a.txt", "a");
+        pod.journal.sync().await.unwrap();
+        log.saves();
+        let committed = pod.journal.committed_position();
+        let manifest = pod.journal.committed_manifest_sha256();
+
+        for (refused, stage) in [("/state/", "upload"), ("manifest.json", "manifest")] {
+            pod.write("a.txt", stage);
+            pod.timed(&CPU);
+            *pod.store.refuse.lock().unwrap() = Some(refused);
+
+            let error = pod.journal.sync().await.unwrap_err();
+
+            assert!(
+                matches!(&error, Error::Upload(text) if text.contains("403")),
+                "{error:?}"
+            );
+            let save = log.save();
+            assert_eq!(save["outcome"], "failure", "{save}");
+            assert_eq!(save["failure_stage"], stage, "{save}");
+            assert_eq!(save["save_kind"], "incremental");
+            assert_eq!(save["files_scanned"], 1);
+            assert!(save["bytes_packed"].as_u64().unwrap() > 0, "{save}");
+            assert_eq!(save["duration_us"], 1_300_000, "{save}");
+            assert_eq!(save["cpu_us"], 31_000, "{save}");
+            assert_eq!(save["unavailable_fields"], "[]");
+            assert!(!save.to_string().contains("403"), "{save}");
+            assert_eq!(pod.journal.committed_position(), committed);
+            assert_eq!(pod.journal.committed_manifest_sha256(), manifest);
+            assert!(pod.journal.manifest_clone().chains[0].increments.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_before_upload_names_what_it_could_not_measure() {
+        let log = Log::default();
+        let _log = log.install();
+        let pod = Pod::new().await;
+        pod.write("a.txt", "a");
+
+        // A staging path that is a file fails the pack.
+        std::fs::write(pod.root.join("staging"), "").unwrap();
+        assert!(pod.journal.sync().await.is_err());
+        let save = log.save();
+        assert_eq!(save["failure_stage"], "pack", "{save}");
+        assert_eq!(save["save_kind"], "full");
+        assert_eq!(save["files_scanned"], 1);
+        assert_eq!(save["unavailable_fields"], r#"["bytes_packed"]"#);
+        assert!(save.get("bytes_packed").is_none() && save["cpu_us"].is_u64());
+
+        // A workspace that is a file fails the scan.
+        std::fs::remove_dir_all(pod.root.join("work")).unwrap();
+        std::fs::write(pod.root.join("work"), "").unwrap();
+        assert!(pod.journal.sync().await.is_err());
+        let save = log.save();
+        assert_eq!(save["failure_stage"], "scan", "{save}");
+        assert_eq!(save["save_kind"], "unknown");
+        assert_eq!(
+            save["unavailable_fields"],
+            r#"["files_scanned","bytes_packed"]"#
+        );
+        assert!(save.get("files_scanned").is_none());
+        assert_eq!(pod.journal.committed_position(), None);
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_cpu_clock_does_not_stop_a_save() {
+        let log = Log::default();
+        let _log = log.install();
+        let mut pod = Pod::new().await;
+        pod.write("a.txt", "a");
+        // The scan is measured, the pack is not: no partial sum.
+        pod.timed(&[Some(0), Some(30), None, None]);
+
+        pod.journal.sync().await.unwrap();
+
+        let save = log.save();
+        assert_eq!(save["outcome"], "success", "{save}");
+        assert!(save.get("cpu_us").is_none(), "{save}");
+        assert_eq!(save["unavailable_fields"], r#"["cpu_us"]"#);
+        assert_eq!(pod.journal.manifest_clone().chains.len(), 1);
     }
 }
