@@ -711,8 +711,6 @@ tag-unchanged:
       optional: true
     - job: build:ci
       optional: true
-    - job: build:ci:mr
-      optional: true
 
 # Both jobs run PostgreSQL 17 with pgvector, RustFS and NATS. The engine
 # job builds a smaller dependency graph, so each job owns its own cache.
@@ -776,8 +774,6 @@ fmt:
     - job: build:ci:mr
       optional: true
     - job: build:ci
-      optional: true
-    - job: build:ci:mr
       optional: true
   script:
     - cargo fmt --all --check
@@ -903,8 +899,6 @@ conformance:echo-agent:
       optional: true
     - job: build:ci
       optional: true
-    - job: build:ci:mr
-      optional: true
     - job: build:echo-agent
       optional: true
     - job: tag-unchanged
@@ -929,8 +923,6 @@ python-test:
       optional: true
     - job: build:ci
       optional: true
-    - job: build:ci:mr
-      optional: true
   script:
     - cd sdk/python/daimyo-agent-sdk
     - uv sync --locked
@@ -943,8 +935,6 @@ ts-test:
     - job: build:ci:mr
       optional: true
     - job: build:ci
-      optional: true
-    - job: build:ci:mr
       optional: true
   script:
     - cd sdk/typescript/daimyo-agent-sdk
@@ -1051,8 +1041,6 @@ build:daimyo-nix: { interruptible: false }
     - job: build:ci:mr
       optional: true
     - job: build:ci
-      optional: true
-    - job: build:ci:mr
       optional: true
   variables:
     CARGO_CACHE_GROUP: verify
