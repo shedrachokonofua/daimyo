@@ -114,7 +114,7 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
             let rank = ranks(conn, &[task.to_string()])
                 .await?
                 .remove(task.as_str())
-                .unwrap_or_else(Rank::unset);
+                .unwrap_or_else(|| Rank::unset(task.as_str()));
             let moved = sqlx::query(
                 "UPDATE leases SET scope_id = $2, resource = $2, priority = $3, fairness_key = $4
                  WHERE holder_task_id = $1 AND status = 'waiting'
@@ -140,7 +140,7 @@ async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) ->
     let rank = ranks(conn, &[task.to_string()])
         .await?
         .remove(task.as_str())
-        .unwrap_or_else(Rank::unset);
+        .unwrap_or_else(|| Rank::unset(task.as_str()));
     sqlx::query(
         "INSERT INTO leases (id, org_id, scope_kind, scope_id, resource, mode, holder_instance,
              holder_task_id, holder_name, release_on, status, priority, fairness_key, since)
@@ -911,35 +911,88 @@ pub async fn untold(conn: &mut PgConnection) -> Result<Option<Untold>> {
 pub struct Rank {
     /// 1 (first) to 5.
     pub priority: i16,
-    /// Shares the places of one priority evenly between keys; empty when nobody
-    /// set one.
+    /// Shares the places of one priority evenly between keys; falls back to
+    /// `swarm:<id>`, `run:<id>`, `session:<id>`, or `task:<root>` when nobody
+    /// set an explicit key.
     pub key: String,
     /// A called agent's work is as old as its caller's, which waits for it.
     pub since: Option<DateTime<Utc>>,
 }
 
 impl Rank {
-    fn unset() -> Self {
+    fn unset(task: &str) -> Self {
         Self {
             priority: DEFAULT_PRIORITY,
-            key: String::new(),
+            key: format!("task:{task}"),
             since: None,
         }
     }
 }
 
+#[derive(sqlx::FromRow)]
+struct RankStep {
+    root: String,
+    n: i32,
+    id: String,
+    awaited: bool,
+    priority: Option<i16>,
+    fairness_key: Option<String>,
+    swarm_id: Option<String>,
+    workflow_run_id: Option<String>,
+    session_id: Option<String>,
+    since: Option<DateTime<Utc>>,
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.filter(|s| !s.is_empty())
+}
+
+/// Derives a turn's effective rank from its ancestor chain (ordered by `n` ascending):
+/// explicit non-empty key first (nearest ancestor), then nearest `swarm:<id>`,
+/// nearest `run:<id>`, outermost `session:<id>`, and finally `task:<root>` so
+/// unkeyed turns never collapse into one shared `""` fairness bucket.
+fn resolve_rank(chain: &[RankStep]) -> Rank {
+    let own = &chain[0];
+    let key = chain
+        .iter()
+        .find_map(|s| non_empty(s.fairness_key.as_deref()))
+        .map(str::to_owned)
+        .or_else(|| {
+            chain
+                .iter()
+                .find_map(|s| non_empty(s.swarm_id.as_deref()))
+                .map(|id| format!("swarm:{id}"))
+        })
+        .or_else(|| {
+            chain
+                .iter()
+                .find_map(|s| non_empty(s.workflow_run_id.as_deref()))
+                .map(|id| format!("run:{id}"))
+        })
+        .or_else(|| {
+            chain
+                .iter()
+                .rev()
+                .find_map(|s| non_empty(s.session_id.as_deref()))
+                .map(|id| format!("session:{id}"))
+        })
+        .unwrap_or_else(|| format!("task:{}", chain.last().map_or(&own.root, |s| &s.id)));
+    Rank {
+        priority: chain
+            .iter()
+            .find_map(|s| s.priority)
+            .unwrap_or(DEFAULT_PRIORITY),
+        key,
+        since: chain
+            .iter()
+            .find(|s| s.n == 1 && own.awaited)
+            .and_then(|caller| caller.since),
+    }
+}
+
 /// The ranks of `tasks`, by task id.
 pub async fn ranks(conn: &mut PgConnection, tasks: &[String]) -> Result<BTreeMap<String, Rank>> {
-    #[derive(sqlx::FromRow)]
-    struct Step {
-        root: String,
-        n: i32,
-        awaited: bool,
-        priority: Option<i16>,
-        fairness_key: Option<String>,
-        since: Option<DateTime<Utc>>,
-    }
-    let steps: Vec<Step> = sqlx::query_as(
+    let steps: Vec<RankStep> = sqlx::query_as(
         "WITH RECURSIVE up AS (
              SELECT id AS root, 0 AS n, id, parent_task_id, session_id, swarm_id, priority,
                     fairness_key, session_id IS NULL AND NOT background_call AS awaited
@@ -948,9 +1001,17 @@ pub async fn ranks(conn: &mut PgConnection, tasks: &[String]) -> Result<BTreeMap
              SELECT up.root, up.n + 1, p.id, p.parent_task_id, p.session_id, p.swarm_id,
                     p.priority, p.fairness_key, false
              FROM up JOIN tasks p ON p.id = up.parent_task_id WHERE up.n < 32)
-         SELECT up.root, up.n, up.awaited,
+         SELECT up.root, up.n, up.id, up.awaited,
                 COALESCE(up.priority, s.priority, p.priority, r.priority) AS priority,
-                COALESCE(up.fairness_key, s.fairness_key, p.key, r.fairness_key) AS fairness_key,
+                COALESCE(
+                    NULLIF(up.fairness_key, ''),
+                    NULLIF(s.fairness_key, ''),
+                    NULLIF(p.key, ''),
+                    NULLIF(r.fairness_key, '')
+                ) AS fairness_key,
+                NULLIF(up.swarm_id, '') AS swarm_id,
+                NULLIF(w.workflow_run_id, '') AS workflow_run_id,
+                NULLIF(up.session_id, '') AS session_id,
                 l.since
          FROM up
          LEFT JOIN swarms s ON s.id = up.swarm_id
@@ -965,24 +1026,7 @@ pub async fn ranks(conn: &mut PgConnection, tasks: &[String]) -> Result<BTreeMap
     .await?;
     let mut ranks = BTreeMap::new();
     for chain in steps.chunk_by(|a, b| a.root == b.root) {
-        let own = &chain[0];
-        ranks.insert(
-            own.root.clone(),
-            Rank {
-                priority: chain
-                    .iter()
-                    .find_map(|s| s.priority)
-                    .unwrap_or(DEFAULT_PRIORITY),
-                key: chain
-                    .iter()
-                    .find_map(|s| s.fairness_key.clone())
-                    .unwrap_or_default(),
-                since: chain
-                    .iter()
-                    .find(|s| s.n == 1 && own.awaited)
-                    .and_then(|caller| caller.since),
-            },
-        );
+        ranks.insert(chain[0].root.clone(), resolve_rank(chain));
     }
     Ok(ranks)
 }
@@ -1021,6 +1065,7 @@ pub async fn set_rank(
             id,
         ),
     };
+    let key = key.filter(|k| !k.is_empty());
     sqlx::query(sql)
         .bind(id)
         .bind(priority)
@@ -1069,12 +1114,13 @@ pub async fn rank_set_by(
 ) -> Result<(Option<i16>, Option<String>)> {
     let (sql, id) = match from {
         Ranked::Swarm(id) => (
-            "SELECT COALESCE(s.priority, p.priority), COALESCE(s.fairness_key, p.key)
+            "SELECT COALESCE(s.priority, p.priority),
+                    COALESCE(NULLIF(s.fairness_key, ''), NULLIF(p.key, ''))
              FROM swarms s LEFT JOIN swarm_place_ranks p ON p.swarm_id = s.id WHERE s.id = $1",
             id,
         ),
         Ranked::Run(id) => (
-            "SELECT priority, fairness_key FROM workflow_runs WHERE id = $1",
+            "SELECT priority, NULLIF(fairness_key, '') FROM workflow_runs WHERE id = $1",
             id,
         ),
         Ranked::Task(id) => (
@@ -1086,7 +1132,12 @@ pub async fn rank_set_by(
                  FROM up JOIN tasks p ON p.id = up.parent_task_id WHERE up.n < 32),
              sets AS (
                  SELECT up.n, COALESCE(up.priority, s.priority, p.priority, r.priority) AS priority,
-                        COALESCE(up.fairness_key, s.fairness_key, p.key, r.fairness_key) AS key
+                        COALESCE(
+                            NULLIF(up.fairness_key, ''),
+                            NULLIF(s.fairness_key, ''),
+                            NULLIF(p.key, ''),
+                            NULLIF(r.fairness_key, '')
+                        ) AS key
                  FROM up LEFT JOIN swarms s ON s.id = up.swarm_id
                  LEFT JOIN swarm_place_ranks p ON p.swarm_id = up.swarm_id
                  LEFT JOIN workflow_steps w ON w.task_id = up.id AND w.state = 'running'
@@ -1387,4 +1438,74 @@ pub async fn place(
                 .find(|p| p.key.as_deref() == Some(key) && p.project.as_deref() == Some(project))
         });
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(root: &str, n: i32, id: &str) -> RankStep {
+        RankStep {
+            root: root.to_owned(),
+            n,
+            id: id.to_owned(),
+            awaited: false,
+            priority: None,
+            fairness_key: None,
+            swarm_id: None,
+            workflow_run_id: None,
+            session_id: None,
+            since: None,
+        }
+    }
+
+    #[test]
+    fn explicit_key_wins_and_empty_key_is_skipped() {
+        let mut child = step("child", 0, "child");
+        child.fairness_key = Some(String::new());
+        child.swarm_id = Some("sw-1".to_owned());
+        child.priority = Some(2);
+        let mut parent = step("child", 1, "parent");
+        parent.fairness_key = Some("intent-42".to_owned());
+        parent.priority = Some(4);
+        let rank = resolve_rank(&[child, parent]);
+        assert_eq!((rank.priority, rank.key.as_str()), (2, "intent-42"));
+    }
+
+    #[test]
+    fn fallback_uses_swarm_then_run_then_outermost_session_then_root_task() {
+        // Child session under a swarm inherits `swarm:<id>`, not its own session.
+        let mut child = step("c", 0, "c");
+        child.session_id = Some("sess-child".to_owned());
+        let mut parent = step("c", 1, "p");
+        parent.swarm_id = Some("sw-9".to_owned());
+        assert_eq!(resolve_rank(&[child, parent]).key, "swarm:sw-9");
+
+        // Child session under a workflow run inherits `run:<id>`.
+        let mut child = step("c", 0, "c");
+        child.session_id = Some("sess-child".to_owned());
+        let mut parent = step("c", 1, "p");
+        parent.workflow_run_id = Some("run-7".to_owned());
+        assert_eq!(resolve_rank(&[child, parent]).key, "run:run-7");
+
+        // Child session under a standalone session shares the outermost session key.
+        let mut child = step("c", 0, "c");
+        child.session_id = Some("sess-child".to_owned());
+        let mut parent = step("c", 1, "p");
+        parent.session_id = Some("sess-root".to_owned());
+        assert_eq!(resolve_rank(&[child, parent]).key, "session:sess-root");
+
+        // Standalone tasks share the root ancestor task key.
+        let mut child = step("c", 0, "c");
+        child.awaited = true;
+        let mut parent = step("c", 1, "p");
+        let since = Utc::now() - chrono::Duration::minutes(5);
+        parent.since = Some(since);
+        let rank = resolve_rank(&[child, parent]);
+        assert_eq!(rank.priority, DEFAULT_PRIORITY);
+        assert_eq!(rank.key, "task:p");
+        assert_eq!(rank.since, Some(since));
+
+        assert_eq!(resolve_rank(&[step("solo", 0, "solo")]).key, "task:solo");
+    }
 }

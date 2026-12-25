@@ -249,6 +249,72 @@ async fn wait_edges_follow_the_kernel_not_like_patterns() {
     assert_eq!(edges, [("m2".into(), "m3".into(), "svc_a".into())]);
 }
 
+/// Lease-group capacity waiters (`scope_kind = 'group'`) belong to turns or
+/// app places, never machine instances, and hold at most one slot per turn or
+/// key. They are excluded from the wait-for graph so `detect_deadlocks` neither
+/// scans `waiting * held` capacity pairs nor emits phantom edges.
+#[tokio::test]
+async fn wait_edges_excludes_group_capacity_waiters() {
+    let (_db, url) = fresh().await;
+    let mut conn = PgConnection::connect(&url).await.unwrap();
+    for m in ["m1", "m2"] {
+        instance(&mut conn, m).await;
+    }
+    let ask = |id: &str, holder: &str, resource: &str| daimyo_store::leases::Request {
+        id: id.into(),
+        org_id: "acme".into(),
+        scope_kind: "org".into(),
+        scope_id: "acme".into(),
+        resource: resource.into(),
+        mode: "exclusive".into(),
+        capacity: None,
+        holder_instance: holder.into(),
+        holder_name: id.into(),
+        release_on: "run".into(),
+        ttl_secs: None,
+    };
+    assert_eq!(
+        daimyo_store::leases::acquire(&mut conn, &ask("o1", "m1", "repo/main"))
+            .await
+            .unwrap()
+            .status,
+        "held"
+    );
+    assert_eq!(
+        daimyo_store::leases::acquire(&mut conn, &ask("o2", "m2", "repo/main"))
+            .await
+            .unwrap()
+            .status,
+        "waiting"
+    );
+    for (id, key, number, status) in [
+        ("place:acme/cicada/a", "a", 1_i64, "held"),
+        ("place:acme/cicada/b", "b", 2_i64, "waiting"),
+    ] {
+        sqlx::query(
+            "INSERT INTO leases (id, org_id, scope_kind, scope_id, resource, mode,
+                 holder_instance, holder_key, project, holder_name, release_on, status, number)
+             VALUES ($1, 'acme', 'group', 'cicada-agents', 'cicada-agents', 'capacity',
+                 $1, $2, 'cicada', 'place', 'run', $3, $4)",
+        )
+        .bind(id)
+        .bind(key)
+        .bind(status)
+        .bind(number)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    }
+    let edges = daimyo_store::leases::wait_edges(&mut conn, Some("acme"))
+        .await
+        .unwrap();
+    assert_eq!(edges, [("m2".into(), "m1".into(), "repo/main".into())]);
+    let all = daimyo_store::leases::wait_edges(&mut conn, None)
+        .await
+        .unwrap();
+    assert_eq!(all, [("m2".into(), "m1".into(), "repo/main".into())]);
+}
+
 fn settle_commit(
     version: i64,
     item: &str,

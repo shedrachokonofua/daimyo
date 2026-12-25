@@ -615,6 +615,12 @@ pub async fn heartbeat_and_expire(
 /// wait-for graph `(waiting instance, holding instance, resource)`. The
 /// conflict is the kernel's: SQL `LIKE` would read `_`, `%` and `\` in a
 /// resource as patterns and report a waiter behind an unrelated holder.
+///
+/// Lease-group capacity waiters (`scope_kind = 'group'`) are excluded: they
+/// belong to turns or app places (`holder_machine_id IS NULL`), never machine
+/// instances, and hold at most one capacity slot per turn/key (blocked turns
+/// release their counted slot, and group handovers leave the old group first),
+/// so they cannot participate in a machine wait-for deadlock cycle.
 pub async fn wait_edges(
     conn: &mut PgConnection,
     org: Option<&str>,
@@ -623,7 +629,8 @@ pub async fn wait_edges(
         "SELECT w.holder_instance, h.holder_instance, w.resource, h.resource FROM leases w \
          JOIN leases h ON h.org_id = w.org_id AND h.scope_kind = w.scope_kind \
          AND h.scope_id = w.scope_id AND h.status = 'held' \
-         WHERE w.status = 'waiting' AND w.holder_instance <> h.holder_instance \
+         WHERE w.status = 'waiting' AND w.scope_kind <> 'group' \
+         AND w.holder_instance <> h.holder_instance \
          AND ($1::text IS NULL OR w.org_id = $1)",
     )
     .bind(org)
