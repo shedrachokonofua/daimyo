@@ -130,17 +130,26 @@ pub async fn set_waiting(
     .unwrap_or(false))
 }
 
-/// Why the start of `sandbox` waits, if it does.
-pub async fn waiting_reason(conn: &mut PgConnection, sandbox: &str) -> Result<Option<String>> {
+/// What the start of `sandbox` waits for (`node`, `quota`, `api`) and why, if
+/// it does.
+pub async fn waiting(
+    conn: &mut PgConnection,
+    sandbox: &str,
+) -> Result<Option<(String, Option<String>)>> {
     Ok(sqlx::query(
-        "SELECT reason FROM swarm_pod_launches WHERE sandbox_id = $1 AND waiting_for IS NOT NULL",
+        "SELECT waiting_for, reason FROM swarm_pod_launches \
+         WHERE sandbox_id = $1 AND waiting_for IS NOT NULL",
     )
     .bind(sandbox)
     .fetch_optional(conn)
     .await?
-    .map(|row| row.try_get("reason"))
-    .transpose()?
-    .flatten())
+    .map(|row| Ok::<_, sqlx::Error>((row.try_get("waiting_for")?, row.try_get("reason")?)))
+    .transpose()?)
+}
+
+/// Why the start of `sandbox` waits, if it does.
+pub async fn waiting_reason(conn: &mut PgConnection, sandbox: &str) -> Result<Option<String>> {
+    Ok(waiting(conn, sandbox).await?.and_then(|(_, r)| r))
 }
 
 /// Whether `sandbox` may ask for its pod: no older start of its org is still

@@ -3,10 +3,12 @@
 //! sandbox service's (`daimyo_sandbox::SandboxService::swarm_sandbox_call`).
 
 use daimyo_authz::{Action, Resource};
+use daimyo_store::sandboxes::{self, SandboxRow};
 use daimyo_store::swarm_sandbox_slots;
 use daimyo_store::swarms;
-use daimyo_types::crd::SandboxClassSpec;
-use daimyo_types::ids::SwarmId;
+use daimyo_store::workspace_queue;
+use daimyo_types::crd::{Quotas, SandboxClassSpec};
+use daimyo_types::ids::{OrgName, SwarmId};
 use daimyo_types::principal::Principal;
 use daimyo_types::problem::{Problem, ProblemKind};
 use daimyo_types::swarm::SwarmSandboxSpec;
@@ -42,6 +44,34 @@ pub fn sandbox_problems(sandbox: &SwarmSandboxSpec) -> Vec<String> {
 
 fn view(swarm: &str, sandbox: Option<&Value>) -> Value {
     json!({"swarm": swarm, "sandbox": sandbox})
+}
+
+fn apply_pod_status(
+    out: &mut Value,
+    row: Option<&SandboxRow>,
+    waiting: Option<(String, Option<String>)>,
+) {
+    if let Some(row) = row {
+        out["podState"] = json!(row.state.as_str());
+        out["podUpdatedAt"] = json!(row.updated_at.to_rfc3339());
+        if let Some(msg) = &row.failure_message {
+            out["failureMessage"] = json!(msg);
+        }
+    }
+    if let Some((waiting_for, reason)) = waiting {
+        out["waitingFor"] = json!(waiting_for);
+        if let Some(reason) = reason {
+            out["waitingReason"] = json!(reason);
+        }
+    }
+}
+
+fn org_quota_json(active: i64, limit: i64) -> Value {
+    json!({
+        "active": active,
+        "limit": limit,
+        "full": active >= limit,
+    })
 }
 
 impl Swarms {
@@ -150,6 +180,10 @@ impl Swarms {
             let slots = swarm_sandbox_slots::slots(&mut tx, &pod)
                 .await
                 .map_err(unavailable)?;
+            let row = sandboxes::get(&mut tx, &pod).await.map_err(unavailable)?;
+            let waiting = workspace_queue::waiting(&mut tx, &pod)
+                .await
+                .map_err(unavailable)?;
             out["pod"] = json!(pod);
             out["slots"] = json!(
                 slots
@@ -164,6 +198,22 @@ impl Swarms {
                     })
                     .collect::<Vec<_>>()
             );
+            apply_pod_status(&mut out, row.as_ref(), waiting);
+        }
+        if let Ok(org) = OrgName::new(&swarm.org_id) {
+            let active = sandboxes::count_active_by_org(&mut tx, &org)
+                .await
+                .map_err(unavailable)?;
+            let quotas: Quotas = daimyo_store::orgs::get(&mut tx, org.as_str())
+                .await
+                .map_err(unavailable)?
+                .and_then(|row| {
+                    row.spec
+                        .get("quotas")
+                        .and_then(|q| serde_json::from_value(q.clone()).ok())
+                })
+                .unwrap_or_default();
+            out["orgQuota"] = org_quota_json(active, i64::from(quotas.concurrent_sandboxes()));
         }
         let rescues =
             swarm_sandbox_slots::rescues(&mut tx, principal.org().as_str(), swarm.id.as_str())
@@ -236,6 +286,45 @@ mod tests {
                 json!({"class": "c", "roles": ["b"], "pushFence": "ref"})
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn sandbox_preflight_status_fields_capture_wait_failure_and_quota() {
+        let now = chrono::Utc::now();
+        let row = SandboxRow {
+            id: "01POD".into(),
+            org_id: "personal".into(),
+            class: "cicada-builder".into(),
+            owner_kind: sandboxes::OwnerKind::Principal,
+            owner: "svc:cicada".into(),
+            state: sandboxes::SandboxState::Failed,
+            image: Some("img@sha256:00".into()),
+            pod: Some("pod-1".into()),
+            failure_message: Some("cannot be scheduled".into()),
+            expires_at: now,
+            labels: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut out = view("01SWARM", Some(&json!({"class": "cicada-builder"})));
+        apply_pod_status(
+            &mut out,
+            Some(&row),
+            Some(("quota".into(), Some("exceeded quota".into()))),
+        );
+        assert_eq!(out["podState"], "failed");
+        assert_eq!(out["podUpdatedAt"], now.to_rfc3339());
+        assert_eq!(out["failureMessage"], "cannot be scheduled");
+        assert_eq!(out["waitingFor"], "quota");
+        assert_eq!(out["waitingReason"], "exceeded quota");
+        assert_eq!(
+            org_quota_json(10, 10),
+            json!({"active": 10, "limit": 10, "full": true})
+        );
+        assert_eq!(
+            org_quota_json(4, 10),
+            json!({"active": 4, "limit": 10, "full": false})
         );
     }
 }
