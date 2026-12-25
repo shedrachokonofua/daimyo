@@ -29,7 +29,9 @@ use daimyo_types::contract::AgentEvent;
 use daimyo_types::ids::TaskId;
 use daimyo_types::workload::Workload;
 use futures::StreamExt;
-use molecule_host::hooks::{ToolOutput, ToolSpec};
+use molecule_host::hooks::{
+    RemoteCallContext, RemoteExecRequest, RemoteFsError, RemoteWorkspace, ToolOutput, ToolSpec,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -55,6 +57,13 @@ const TAR_EOF_BYTES: u64 = 1024;
 
 /// Connect timeout for artifact PUT requests (no total timeout: large uploads stream).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum size buffered in memory when uploading an artifact from a remote
+/// swarm sandbox container (matches `daimyo-exec`'s 64 MiB read ceiling).
+pub const MAX_REMOTE_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Timeout for packing a remote directory via `tar` inside a swarm sandbox.
+const REMOTE_TAR_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Metadata for an artifact uploaded during a turn, used to update the A2A
 /// task's `artifacts` list and emit `artifact-update` frames.
@@ -191,6 +200,103 @@ fn derive_artifact_name(rel: &Path, is_dir: bool) -> Result<String, String> {
 enum UploadTarget {
     File { file: std::fs::File },
     Dir { dir: std::fs::File },
+    RemoteBytes { bytes: Vec<u8>, archived: bool },
+}
+
+async fn try_open_remote_target(
+    remote: &dyn RemoteWorkspace,
+    rel: &Path,
+    shown: &str,
+    max_bytes: u64,
+    cancel: CancellationToken,
+) -> Result<Option<UploadTarget>, String> {
+    let remote_cap = max_bytes.min(MAX_REMOTE_ARTIFACT_BYTES);
+    let rel_str = rel.to_string_lossy();
+    let remote_rel = if rel_str == "." {
+        String::new()
+    } else {
+        rel_str.into_owned()
+    };
+    let ctx = RemoteCallContext {
+        tool_call_id: "upload_artifact".to_owned(),
+        agent_path: "root".to_owned(),
+        job: None,
+    };
+    let read_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("artifact upload canceled".to_owned()),
+        res = remote.read_file(&ctx, &remote_rel, remote_cap) => res,
+    };
+    match read_res {
+        Ok(bytes) => {
+            return Ok(Some(UploadTarget::RemoteBytes {
+                bytes,
+                archived: false,
+            }));
+        }
+        Err(RemoteFsError::TooLarge(size)) => {
+            return Err(format!(
+                "{shown} is {size} bytes, over the {remote_cap} byte remote artifact limit"
+            ));
+        }
+        Err(RemoteFsError::NotFound) => {
+            // `daimyo-exec` returns NotFound for directories as well as missing paths.
+        }
+        Err(RemoteFsError::Conflict) => {
+            return Err(format!("swarm sandbox conflict while reading {shown}"));
+        }
+        Err(RemoteFsError::Failed(msg)) => {
+            return Err(format!("swarm sandbox failed to read {shown}: {msg}"));
+        }
+    }
+
+    let dir_arg = if remote_rel.is_empty() {
+        "."
+    } else {
+        &remote_rel
+    };
+    let out = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("artifact upload canceled".to_owned()),
+        res = remote.exec(
+            &ctx,
+            RemoteExecRequest {
+                command:
+                    "if [ -d \"$ARTIFACT_TARGET\" ]; then tar -cf - -C \"$ARTIFACT_TARGET\" .; else exit 44; fi"
+                        .to_owned(),
+                cwd: String::new(),
+                env: vec![("ARTIFACT_TARGET".to_owned(), dir_arg.to_owned())],
+                stdin: Vec::new(),
+                timeout: REMOTE_TAR_TIMEOUT,
+                max_output_bytes: usize::try_from(remote_cap).unwrap_or(usize::MAX),
+                read_only: true,
+            },
+        ) => res,
+    }
+    .map_err(|err| format!("swarm sandbox failed to inspect {shown}: {err}"))?;
+    if out.exit_code == Some(44) {
+        return Ok(None);
+    }
+    if out.timed_out {
+        return Err(format!("timed out archiving remote directory {shown}"));
+    }
+    if out.truncated {
+        return Err(format!(
+            "packed archive of {shown} exceeds the {remote_cap} byte remote artifact limit"
+        ));
+    }
+    if out.exit_code != Some(0) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "failed to archive remote directory {shown} (exit {:?}): {}",
+            out.exit_code,
+            stderr.trim()
+        ));
+    }
+    Ok(Some(UploadTarget::RemoteBytes {
+        bytes: out.stdout,
+        archived: true,
+    }))
 }
 
 /// Opens a file or directory strictly beneath `work_dir`, checking type and
@@ -452,8 +558,41 @@ impl ArtifactUploader {
         events_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
         artifact_tx: Option<&mpsc::UnboundedSender<UploadedArtifact>>,
     ) -> anyhow::Result<ToolOutput> {
+        self.invoke_with_remote(
+            work_dir,
+            task_id,
+            args_json,
+            cancel,
+            events_tx,
+            artifact_tx,
+            None,
+        )
+        .await
+    }
+
+    /// Handles one `mcp__daimyo__upload_artifact` invocation, checking the
+    /// active remote swarm sandbox before falling back to local `work_dir`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn invoke_with_remote(
+        &self,
+        work_dir: &Path,
+        task_id: &str,
+        args_json: &str,
+        cancel: CancellationToken,
+        events_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        artifact_tx: Option<&mpsc::UnboundedSender<UploadedArtifact>>,
+        remote: Option<&Arc<dyn RemoteWorkspace>>,
+    ) -> anyhow::Result<ToolOutput> {
         match self
-            .run_upload(work_dir, task_id, args_json, cancel, events_tx, artifact_tx)
+            .run_upload(
+                work_dir,
+                task_id,
+                args_json,
+                cancel,
+                events_tx,
+                artifact_tx,
+                remote,
+            )
             .await
         {
             Ok(out) => Ok(out),
@@ -461,6 +600,7 @@ impl ArtifactUploader {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_upload(
         &self,
         work_dir: &Path,
@@ -469,6 +609,7 @@ impl ArtifactUploader {
         cancel: CancellationToken,
         events_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
         artifact_tx: Option<&mpsc::UnboundedSender<UploadedArtifact>>,
+        remote: Option<&Arc<dyn RemoteWorkspace>>,
     ) -> Result<ToolOutput, String> {
         if task_id.is_empty() {
             return Err("no active task for artifact upload".to_owned());
@@ -495,18 +636,47 @@ impl ArtifactUploader {
         let api_url = api_url.clone();
         let token = api_token.expose().to_owned();
 
-        let work = work_dir.to_path_buf();
-        let rel_for_open = rel.clone();
-        let shown = args.path.clone();
-        let max_bytes = self.max_bytes;
-        let target = tokio::task::spawn_blocking(move || {
-            open_target(&work, &rel_for_open, &shown, max_bytes)
-        })
-        .await
-        .map_err(|err| format!("failed to inspect workspace path: {err}"))?
-        .map_err(|err| err.to_string())?;
+        let target = if let Some(remote_ws) = remote {
+            match try_open_remote_target(
+                remote_ws.as_ref(),
+                &rel,
+                &args.path,
+                self.max_bytes,
+                cancel.clone(),
+            )
+            .await?
+            {
+                Some(remote_target) => remote_target,
+                None => {
+                    let work = work_dir.to_path_buf();
+                    let rel_for_open = rel.clone();
+                    let shown = args.path.clone();
+                    let max_bytes = self.max_bytes;
+                    tokio::task::spawn_blocking(move || {
+                        open_target(&work, &rel_for_open, &shown, max_bytes)
+                    })
+                    .await
+                    .map_err(|err| format!("failed to inspect workspace path: {err}"))?
+                    .map_err(|err| err.to_string())?
+                }
+            }
+        } else {
+            let work = work_dir.to_path_buf();
+            let rel_for_open = rel.clone();
+            let shown = args.path.clone();
+            let max_bytes = self.max_bytes;
+            tokio::task::spawn_blocking(move || {
+                open_target(&work, &rel_for_open, &shown, max_bytes)
+            })
+            .await
+            .map_err(|err| format!("failed to inspect workspace path: {err}"))?
+            .map_err(|err| err.to_string())?
+        };
 
-        let archived = matches!(target, UploadTarget::Dir { .. });
+        let archived = matches!(
+            target,
+            UploadTarget::Dir { .. } | UploadTarget::RemoteBytes { archived: true, .. }
+        );
         let name = match args.name {
             Some(name) => name,
             None => derive_artifact_name(&rel, archived)?,
@@ -523,6 +693,12 @@ impl ArtifactUploader {
         } = match target {
             UploadTarget::File { file } => file_body_stream(file, self.max_bytes),
             UploadTarget::Dir { dir } => dir_tar_body_stream(dir, self.max_bytes),
+            UploadTarget::RemoteBytes { bytes, .. } => UploadStream {
+                body: reqwest::Body::from(bytes),
+                overflowed: Arc::new(AtomicBool::new(false)),
+                stream_err: Arc::new(std::sync::Mutex::new(None)),
+                producer: None,
+            },
         };
 
         let request = self
@@ -1252,6 +1428,217 @@ mod tests {
             "{}",
             no_api.text
         );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct MockRemoteWorkspace {
+        files: HashMap<String, Vec<u8>>,
+        dirs: HashMap<String, Vec<u8>>,
+        fail_oversized: Option<(String, u64)>,
+        last_exec_env: Mutex<Vec<(String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteWorkspace for MockRemoteWorkspace {
+        async fn describe(&self) -> anyhow::Result<molecule_host::hooks::RemoteWorkspaceInfo> {
+            Ok(molecule_host::hooks::RemoteWorkspaceInfo {
+                description: "mock".to_owned(),
+                commands: Vec::new(),
+            })
+        }
+
+        async fn exec(
+            &self,
+            _ctx: &RemoteCallContext,
+            req: RemoteExecRequest,
+        ) -> anyhow::Result<molecule_host::hooks::RemoteExecOutput> {
+            *self.last_exec_env.lock().unwrap() = req.env.clone();
+            let target = req
+                .env
+                .iter()
+                .find(|(k, _)| k == "ARTIFACT_TARGET")
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if let Some(tar_bytes) = self.dirs.get(target) {
+                return Ok(molecule_host::hooks::RemoteExecOutput {
+                    exit_code: Some(0),
+                    stdout: tar_bytes.clone(),
+                    stderr: Vec::new(),
+                    truncated: false,
+                    timed_out: false,
+                });
+            }
+            Ok(molecule_host::hooks::RemoteExecOutput {
+                exit_code: Some(44),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                truncated: false,
+                timed_out: false,
+            })
+        }
+
+        async fn read_file(
+            &self,
+            _ctx: &RemoteCallContext,
+            path: &str,
+            _max_bytes: u64,
+        ) -> Result<Vec<u8>, RemoteFsError> {
+            if let Some((oversized, size)) = &self.fail_oversized
+                && path == oversized
+            {
+                return Err(RemoteFsError::TooLarge(*size));
+            }
+            self.files.get(path).cloned().ok_or(RemoteFsError::NotFound)
+        }
+
+        async fn write_file(
+            &self,
+            _ctx: &RemoteCallContext,
+            _path: &str,
+            _content: Vec<u8>,
+            _expect: Option<Vec<u8>>,
+        ) -> Result<(), RemoteFsError> {
+            unimplemented!()
+        }
+
+        async fn glob(
+            &self,
+            _ctx: &RemoteCallContext,
+            _pattern: &str,
+        ) -> anyhow::Result<Vec<String>> {
+            unimplemented!()
+        }
+
+        async fn grep(
+            &self,
+            _ctx: &RemoteCallContext,
+            _pattern: &str,
+            _path: &str,
+            _max_matches: usize,
+        ) -> anyhow::Result<Vec<molecule_host::hooks::RemoteGrepMatch>> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn uploads_file_and_dir_from_remote_workspace_and_falls_back_locally() {
+        let base = std::env::temp_dir().join(format!(
+            "daimyo-artifact-remote-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("local-only.txt"), b"from-local").unwrap();
+
+        let (api, url, server) = spawn_fake_api().await;
+        let task_id = TaskId::new("01J9Z8GYB2M3N4P5Q6R7S8T9V1").unwrap();
+        let grants = Arc::new(GrantsCell::new(grants_with_api(
+            Workload::Task(task_id.clone()),
+            &url,
+            "remote-tok",
+        )));
+        let uploader = ArtifactUploader::new(grants);
+
+        let mut files = HashMap::new();
+        files.insert("dist/app.js".to_owned(), b"console.log(1);".to_vec());
+        let mut dirs = HashMap::new();
+        dirs.insert("preview".to_owned(), b"fake-tar-bytes".to_vec());
+        let remote: Arc<dyn RemoteWorkspace> = Arc::new(MockRemoteWorkspace {
+            files,
+            dirs,
+            fail_oversized: Some(("huge.bin".to_owned(), MAX_REMOTE_ARTIFACT_BYTES + 1)),
+            last_exec_env: Mutex::new(Vec::new()),
+        });
+
+        // 1. Regular file present only in remote swarm sandbox uploads cleanly.
+        let file_out = uploader
+            .invoke_with_remote(
+                &work,
+                task_id.as_str(),
+                r#"{"path":"/work/dist/app.js"}"#,
+                CancellationToken::new(),
+                None,
+                None,
+                Some(&remote),
+            )
+            .await
+            .unwrap();
+        assert!(!file_out.is_error, "file upload failed: {}", file_out.text);
+        let file_json: Value = serde_json::from_str(&file_out.text).unwrap();
+        assert_eq!(file_json["name"], "app.js");
+        assert_eq!(file_json["archived"], false);
+
+        // 2. Directory present only in remote swarm sandbox packs via tar with .tar suffix.
+        let dir_out = uploader
+            .invoke_with_remote(
+                &work,
+                task_id.as_str(),
+                r#"{"path":"preview"}"#,
+                CancellationToken::new(),
+                None,
+                None,
+                Some(&remote),
+            )
+            .await
+            .unwrap();
+        assert!(!dir_out.is_error, "dir upload failed: {}", dir_out.text);
+        let dir_json: Value = serde_json::from_str(&dir_out.text).unwrap();
+        assert_eq!(dir_json["name"], "preview.tar");
+        assert_eq!(dir_json["archived"], true);
+
+        // 3. Missing in remote sandbox falls back cleanly to local /work.
+        let local_out = uploader
+            .invoke_with_remote(
+                &work,
+                task_id.as_str(),
+                r#"{"path":"local-only.txt"}"#,
+                CancellationToken::new(),
+                None,
+                None,
+                Some(&remote),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !local_out.is_error,
+            "local fallback failed: {}",
+            local_out.text
+        );
+
+        // 4. Oversized remote file returns explicit error.
+        let big_out = uploader
+            .invoke_with_remote(
+                &work,
+                task_id.as_str(),
+                r#"{"path":"huge.bin"}"#,
+                CancellationToken::new(),
+                None,
+                None,
+                Some(&remote),
+            )
+            .await
+            .unwrap();
+        assert!(big_out.is_error);
+        assert!(
+            big_out.text.contains("remote artifact limit"),
+            "{}",
+            big_out.text
+        );
+
+        let uploads = api.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 3);
+        assert_eq!(uploads[0].name, "app.js");
+        assert_eq!(uploads[0].body, b"console.log(1);");
+        assert_eq!(uploads[1].name, "preview.tar");
+        assert_eq!(uploads[1].body, b"fake-tar-bytes");
+        assert_eq!(uploads[2].name, "local-only.txt");
+        assert_eq!(uploads[2].body, b"from-local");
+        drop(uploads);
 
         server.abort();
         let _ = std::fs::remove_dir_all(&base);
