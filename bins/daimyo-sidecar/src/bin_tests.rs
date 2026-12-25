@@ -1287,8 +1287,8 @@ async fn gateway_turn_removal_denies_model_requests_and_restore_recovers() {
             ulid::Ulid::generate()
         ));
         std::fs::write(&grants_path, serde_json::to_vec(&full_grants).unwrap()).unwrap();
-        let config = SidecarConfig::from_grants_at(grants_path.clone(), full_grants.clone())
-            .unwrap();
+        let config =
+            SidecarConfig::from_grants_at(grants_path.clone(), full_grants.clone()).unwrap();
         let (shutdown, handle) = start_config(config).await;
 
         let send_model = || {
