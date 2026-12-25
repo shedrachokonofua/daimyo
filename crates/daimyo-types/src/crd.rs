@@ -1121,6 +1121,11 @@ pub struct McpGrant {
     /// Allow the harness to start if this server cannot be discovered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
+    /// List this server's tools by signature instead of sending every full
+    /// schema in every model request. Each tool stays granted and callable.
+    /// Only the Molecule runner reads this; other harnesses list as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_demand: bool,
     /// Upstream Streamable HTTP URL of the MCP server.
     pub url: Url,
     /// How the sidecar authenticates to the server; absent for a server

@@ -1159,7 +1159,8 @@ impl Run {
         .with_dirs(dirs.work.clone(), dirs.skills.clone())
         .with_timezone(doc.timezone.clone())
         .with_agent_name(spec.target.agent.to_string())
-        .with_ask_user(doc.tools.ask_user.unwrap_or(true));
+        .with_ask_user(doc.tools.ask_user.unwrap_or(true))
+        .with_on_demand(doc.on_demand_mcp_servers.clone());
         if let (Some(journal_handle), Some(annotations)) = (&journal, journal_annotations) {
             mcp = mcp.with_journal(journal_handle.clone(), annotations);
         }

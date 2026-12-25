@@ -3516,7 +3516,7 @@ mod tests {
             );
             spec.grants.push(
                 serde_json::from_value(
-                    json!({"name":"extra","mcp":{"url":"http://extra.test/mcp","optional":true}}),
+                    json!({"name":"extra","mcp":{"url":"http://extra.test/mcp","optional":true,"onDemand":true}}),
                 )
                 .unwrap(),
             );
@@ -3529,6 +3529,7 @@ mod tests {
             let doc = &compiled.config_contents["harness"];
             assert_eq!(doc["tools"]["askUser"], false);
             assert_eq!(doc["requiredMcpServers"], json!(["home"]));
+            assert_eq!(doc["onDemandMcpServers"], json!(["extra"]));
         }
     }
 

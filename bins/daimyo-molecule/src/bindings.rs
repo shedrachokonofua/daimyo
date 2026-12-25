@@ -550,15 +550,23 @@ fn allowed(current: &Current, server: &str, tool: &str) -> bool {
 /// Bridges Daimyo's live [`GrantsCell`] and Cedar `hides_mcp` policy into
 /// [`molecule_mcp::ServerSource`], rewriting tool schemas with `$file`/`$out`
 type JournalSlot = Arc<std::sync::RwLock<Option<Arc<Mutex<Journal>>>>>;
+type OnDemandSlot = Arc<std::sync::OnceLock<Vec<String>>>;
 type AnnotationsSlot = Arc<std::sync::RwLock<Option<ToolAnnotationStore>>>;
 
 /// file-brokering annotations when the grant declares [`McpFileRule`]s.
 struct GrantsServerSource {
     grants: Arc<GrantsCell>,
     annotations: AnnotationsSlot,
+    on_demand: OnDemandSlot,
 }
 
 impl ServerSource for GrantsServerSource {
+    fn is_on_demand(&self, server: &str) -> bool {
+        self.on_demand
+            .get()
+            .is_some_and(|names| names.iter().any(|name| name == server))
+    }
+
     fn servers(&self) -> Vec<McpServerConfig> {
         let current = self.grants.current();
         current
@@ -806,6 +814,7 @@ pub struct McpTools {
     grants: Arc<GrantsCell>,
     journal: JournalSlot,
     annotations: AnnotationsSlot,
+    on_demand: OnDemandSlot,
     files_client: Arc<std::sync::RwLock<Option<FilesClient>>>,
     file_roots: Arc<std::sync::RwLock<Arc<FileRoots>>>,
     work_dir: Option<PathBuf>,
@@ -831,11 +840,13 @@ impl McpTools {
     pub fn new(grants: Arc<GrantsCell>, scope: McpScope, cache: Arc<McpToolCache>) -> Self {
         let journal: JournalSlot = Arc::new(std::sync::RwLock::new(None));
         let annotations: AnnotationsSlot = Arc::new(std::sync::RwLock::new(None));
+        let on_demand = OnDemandSlot::default();
         let files_client = Arc::new(std::sync::RwLock::new(None));
         let file_roots = Arc::new(std::sync::RwLock::new(Arc::new(FileRoots::default())));
         let source = Arc::new(GrantsServerSource {
             grants: Arc::clone(&grants),
             annotations: Arc::clone(&annotations),
+            on_demand: Arc::clone(&on_demand),
         });
         let interceptor = Arc::new(DaimyoCallInterceptor {
             grants: Arc::clone(&grants),
@@ -856,6 +867,7 @@ impl McpTools {
             grants,
             journal,
             annotations,
+            on_demand,
             files_client,
             file_roots,
             work_dir: None,
@@ -998,6 +1010,13 @@ impl McpTools {
     /// from `mcp__daimyo__ask_user`).
     pub fn with_agent_name(mut self, name: impl Into<String>) -> Self {
         self.agent_name = name.into();
+        self
+    }
+
+    /// Names the MCP grants listed by signature instead of by full schema
+    /// (`mcp.onDemand`). Fixed for the run, so the request prefix stays stable.
+    pub fn with_on_demand(self, servers: Vec<String>) -> Self {
+        let _ = self.on_demand.set(servers);
         self
     }
 
@@ -3461,6 +3480,57 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(notes.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_on_demand_server_is_listed_by_signature_and_stays_callable() {
+        bounded(async {
+            let (_web, web_url) = fake_mcp("search", std::time::Duration::ZERO).await;
+            let (notes, notes_url) = fake_mcp("notes_get", std::time::Duration::ZERO).await;
+            let grants = Arc::new(GrantsCell::new(mcp_grants_file(vec![
+                mcp_grant("notes", &notes_url, None),
+                mcp_grant("web", &web_url, None),
+            ])));
+            let mcp = McpTools::new(grants, test_scope("acme", "web", "bot"), Arc::default())
+                .with_on_demand(vec!["notes".to_owned()]);
+            let specs = mcp.list().await.unwrap();
+            let listed: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+            assert_eq!(listed, ["mcp__web__search", MCP_SEARCH, MCP_CALL]);
+            assert!(specs[1].description.contains("\n- notes: notes_get()"));
+            assert!(!specs[1].description.contains("- web:"));
+
+            // The full schema is one lookup away, and Code Mode still has every tool.
+            let found = mcp
+                .invoke(
+                    MCP_SEARCH.to_owned(),
+                    r#"{"names":["notes_get"]}"#.to_owned(),
+                )
+                .await
+                .unwrap();
+            assert!(found.contains("notes_get"), "{found}");
+            let mut direct: Vec<String> = mcp
+                .list_all_direct()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|spec| spec.name)
+                .collect();
+            direct.sort();
+            assert_eq!(direct, ["mcp__notes__notes_get", "mcp__web__search"]);
+
+            // Callable through the pair, and by its own name as before.
+            for (name, args) in [
+                (
+                    MCP_CALL,
+                    r#"{"server":"notes","tool":"notes_get","arguments":{}}"#,
+                ),
+                ("mcp__notes__notes_get", "{}"),
+            ] {
+                mcp.invoke(name.to_owned(), args.to_owned()).await.unwrap();
+            }
+            assert_eq!(notes.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         })
         .await;
     }

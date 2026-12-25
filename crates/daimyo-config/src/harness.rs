@@ -635,6 +635,15 @@ fn document(
     if !required.is_empty() {
         document["requiredMcpServers"] = json!(required);
     }
+    let on_demand: Vec<_> = agent
+        .grants
+        .iter()
+        .filter(|grant| grant.mcp.as_ref().is_some_and(|mcp| mcp.on_demand))
+        .map(|grant| &grant.name)
+        .collect();
+    if !on_demand.is_empty() {
+        document["onDemandMcpServers"] = json!(on_demand);
+    }
     if let Some(sessions) = agent
         .sessions
         .as_ref()
