@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use daimyo_authz::Authorizer;
+use daimyo_events::{NatsConfig, NatsConn, NatsRouter, publish_batch};
 use daimyo_store::workflow_runs::WorkflowRunState;
 use daimyo_store::workflow_steps::{WorkflowStepRow, WorkflowStepState};
 use daimyo_store::{Store, outbox, workflow_runs, workflow_steps, workflows};
@@ -23,6 +24,7 @@ use daimyo_workflow::{
     ApprovalQuery, Approvals, CreateTaskRequest, Resolution, StartWorkflow, TaskLauncher, TaskRef,
     WorkflowAdmission, WorkflowDeps, WorkflowEngine,
 };
+use futures::StreamExt;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -131,6 +133,7 @@ struct FakeSwarm {
 struct FakeTask {
     state: TaskState,
     output: Value,
+    failure_message: Option<String>,
 }
 
 impl FakeLauncher {
@@ -184,6 +187,15 @@ impl FakeLauncher {
         let mut inner = self.inner.lock().expect("lock");
         if let Some(existing) = inner.tasks.get_mut(task) {
             existing.state = TaskState::Failed;
+        }
+    }
+
+    /// Fails a task with the reason its runner recorded.
+    fn fail_with(&self, task: &str, message: &str) {
+        self.fail(task);
+        let mut inner = self.inner.lock().expect("lock");
+        if let Some(existing) = inner.tasks.get_mut(task) {
+            existing.failure_message = Some(message.to_owned());
         }
     }
 
@@ -382,6 +394,7 @@ impl TaskLauncher for FakeLauncher {
                     TaskState::Succeeded
                 },
                 output,
+                failure_message: None,
             },
         );
         inner
@@ -429,6 +442,7 @@ impl TaskLauncher for FakeLauncher {
             FakeTask {
                 state: TaskState::Succeeded,
                 output,
+                failure_message: None,
             },
         );
         inner
@@ -450,7 +464,7 @@ impl TaskLauncher for FakeLauncher {
         Ok(daimyo_workflow::TaskSnapshot {
             state: existing.state,
             value,
-            failure_message: None,
+            failure_message: existing.failure_message.clone(),
         })
     }
 
@@ -6508,4 +6522,216 @@ async fn a_run_is_told_once_of_its_place() {
     let signals = w.admission().get(&user(), &waits).await.unwrap().signals;
     assert_eq!(signals.len(), 1, "{signals:?}");
     assert_eq!(w.drain(&waits, 8).await, WorkflowRunState::Succeeded);
+}
+
+/// The broker's default message limit, which every event must stay under.
+const MESSAGE_LIMIT: usize = 1_048_576;
+
+/// Publishes every queued event through the real publisher, then reads the
+/// run's events back from the broker with their size on the wire.
+async fn publish_run(world: &World, workflow: &str, run: &str) -> Vec<(usize, CloudEvent)> {
+    let nats = NatsRouter::connect(&NatsConfig {
+        default: NatsConn {
+            url: std::env::var("DAIMYO_TEST_NATS_URL")
+                .unwrap_or_else(|_| "nats://localhost:4222".to_owned()),
+            auth: daimyo_events::NatsAuth::None,
+            tls: daimyo_events::NatsTls::from_test_env(),
+        },
+        orgs: HashMap::new(),
+        streams: Default::default(),
+    })
+    .await
+    .expect("nats");
+    while publish_batch(&world.store, &nats, None)
+        .await
+        .expect("publish")
+        > 0
+    {}
+    let mut tx = world.store.engine_tx().await.expect("tx");
+    let unpublished: i64 = sqlx::query_scalar("SELECT count(*) FROM outbox")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count");
+    assert_eq!(unpublished, 0, "every row is published and none is dead");
+    let events = daimyo_events::workflow_event_stream(
+        nats,
+        ORG.parse().unwrap(),
+        PROJECT.parse().unwrap(),
+        workflow.to_owned(),
+        run.to_owned(),
+        None,
+        false,
+    )
+    .map(|item| {
+        let event = item.expect("workflow event").1;
+        (serde_json::to_vec(&event).expect("encode").len(), event)
+    })
+    .collect::<Vec<_>>();
+    let events = tokio::time::timeout(Duration::from_secs(20), events)
+        .await
+        .expect("the stream ends after the terminal run event");
+    assert!(events.iter().all(|(size, _)| *size < MESSAGE_LIMIT));
+    events
+}
+
+/// The data of the only step event of `run` at `path` in `state`.
+fn step_event<'a>(events: &'a [(usize, CloudEvent)], path: &str, state: &str) -> &'a Value {
+    let mut matches = events
+        .iter()
+        .map(|(_, event)| &event.data)
+        .filter(|data| data["stepPath"] == path && data["state"] == state);
+    let data = matches.next().expect("the step event is published");
+    assert!(matches.next().is_none(), "one event per transition");
+    data
+}
+
+/// A script workflow whose runner stays running until the test ends it.
+async fn held_script(world: &World, name: &str) -> (String, String) {
+    world.launcher.hold("workflow-runner/job");
+    world
+        .mirror(
+            name,
+            json!({
+                "project": PROJECT,
+                "input": {"schema": {"type": "object"}},
+                "script": {"source": {"code": "await agent('siege/big', {})"}}
+            }),
+        )
+        .await;
+    let run = world.start(name, json!({})).await;
+    world.drain(&run, 4).await;
+    let task = world.task_of(&run, "script", Duration::from_secs(5)).await;
+    (run, task)
+}
+
+#[tokio::test]
+async fn a_two_mebibyte_call_result_publishes_as_a_reference() {
+    let big = Value::String("a".repeat(2 * 1024 * 1024));
+    let world = World::new(&[("siege/big", big.clone())]).await;
+    let (run, runner_task) = held_script(&world, "large-result").await;
+    let principal = Principal::Workload {
+        trust: Default::default(),
+        org: ORG.parse().unwrap(),
+        project: PROJECT.parse().unwrap(),
+        agent: daimyo_types::ids::AgentName::new("workflow-runner").unwrap(),
+        workload: daimyo_types::workload::Workload::Task(runner_task.parse().unwrap()),
+        revision: daimyo_types::ids::RevisionId::new("r-1").unwrap(),
+        act: None,
+        swarm: None,
+    };
+    let call: daimyo_workflow::ScriptCall = serde_json::from_value(json!({
+        "kind": "agent", "agent": "siege", "operation": "big", "input": {}
+    }))
+    .expect("call");
+    let site = daimyo_workflow::ScriptCallSite {
+        phase: ".".to_owned(),
+        index: 0,
+        key: Some("a b&c=%2F#?+".to_owned()),
+    };
+    let path = daimyo_workflow::report_call(&world.deps, &principal, &run, &site, &call)
+        .await
+        .expect("report")
+        .step_path;
+    daimyo_workflow::advance_until_idle(&world.deps, &run)
+        .await
+        .expect("advance");
+    world.launcher.complete(&runner_task, json!("done"));
+    assert_eq!(world.drain(&run, 6).await, WorkflowRunState::Succeeded);
+
+    let events = publish_run(&world, "large-result", &run).await;
+    let data = step_event(&events, &path, "succeeded");
+    assert!(data["output"].is_null());
+    assert_eq!(data["outputRef"]["bytes"], 2_097_154);
+    assert!(data["outputRef"].get("visit").is_none());
+    assert_eq!(
+        data["outputRef"]["path"],
+        format!(
+            "/v1/workflow-runs/{run}/steps/output?stepPath=.%2Fa+b%26c%3D%252F%23%3F%2B&attempt=1"
+        )
+    );
+    assert!(step_output(&world.store, &run, &path).await == Some(big));
+    // A small result stays inline.
+    let small = step_event(&events, "script", "succeeded");
+    assert!(small["output"] == json!("done"));
+    assert!(small.get("outputRef").is_none());
+}
+
+#[tokio::test]
+async fn a_large_error_publishes_cut_and_stays_whole_in_the_database() {
+    let world = World::new(&[]).await;
+    let (run, runner_task) = held_script(&world, "large-error").await;
+    let error = "\u{e9}\"\\\n\u{1}".repeat(200_000);
+    assert!(error.len() > MESSAGE_LIMIT);
+    world.launcher.fail_with(&runner_task, &error);
+    assert_eq!(world.drain(&run, 6).await, WorkflowRunState::Failed);
+
+    let events = publish_run(&world, "large-error", &run).await;
+    let step = &step_event(&events, "script", "failed")["error"];
+    let failure = &events.last().expect("the run event").1.data["failure"];
+    for cut in [step, failure] {
+        let cut = cut.as_str().expect("a string");
+        assert!(cut.len() <= 8192 && cut.len() > 8192 - 4);
+        assert!(cut.ends_with("...[truncated]"));
+        assert!(error.starts_with(cut.trim_end_matches("...[truncated]")));
+    }
+    let row = step_row(&world.store, &run, "script").await;
+    assert!(row.error.as_deref() == Some(error.as_str()));
+    assert!(run_row(&world.store, &run).await.failure.as_deref() == Some(error.as_str()));
+}
+
+#[tokio::test]
+async fn large_machine_visits_publish_references_to_their_own_visit_numbers() {
+    let world = World::new(&[]).await;
+    world
+        .mirror(
+            "large-visits",
+            spec(json!([{"id": "machine", "machine": {
+                "initial": "'s0'", "input": "'0'", "maxTransitions": 5,
+                "states": {
+                    "s0": {"transitions": [{"to": "s1", "with": "input.a"}]},
+                    "s1": {"transitions": [{"to": "s2", "with": "input.b"}]},
+                    "s2": {"transitions": [{"to": "end", "with": "'0'"}]},
+                    "end": {"return": "'done'"}
+                }
+            }}])),
+        )
+        .await;
+    let run = world
+        .start(
+            "large-visits",
+            // A CEL result is capped at 1 MiB, so a visit's input stays under it.
+            json!({"a": "a".repeat(1_000_000), "b": "b".repeat(1_000_000)}),
+        )
+        .await;
+    assert_eq!(world.drain(&run, 8).await, WorkflowRunState::Succeeded);
+
+    let events = publish_run(&world, "large-visits", &run).await;
+    let running: Vec<&Value> = events
+        .iter()
+        .map(|(_, event)| &event.data)
+        .filter(|data| data["stepPath"] == "steps.machine" && data["state"] == "running")
+        .collect();
+    // The step's start, then one event per appended visit.
+    assert_eq!(running.len(), 4);
+    assert!(running[0]["output"].is_null() && running[0].get("outputRef").is_none());
+    let stored = step_row(&world.store, &run, "steps.machine")
+        .await
+        .input
+        .expect("visits");
+    for (data, visit) in running[1..3].iter().zip([1, 2]) {
+        assert!(data["output"].is_null());
+        assert_eq!(
+            data["outputRef"]["path"],
+            format!("/v1/workflow-runs/{run}")
+        );
+        assert_eq!(data["outputRef"]["visit"], visit);
+        assert_eq!(stored["visits"][visit]["state"]["visit"], visit);
+        assert_eq!(
+            data["outputRef"]["bytes"],
+            serde_json::to_vec(&stored["visits"][visit]).unwrap().len()
+        );
+    }
+    assert!(running[1]["outputRef"]["bytes"] == running[2]["outputRef"]["bytes"]);
+    assert!(running[3]["output"] == stored["visits"][3]);
+    assert!(running[3].get("outputRef").is_none());
 }
