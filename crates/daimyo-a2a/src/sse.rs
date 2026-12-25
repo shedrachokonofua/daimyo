@@ -6,6 +6,7 @@
 
 use futures::Stream;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio_util::bytes::Bytes;
@@ -177,12 +178,45 @@ where
     })
 }
 
-/// Deserializes an SSE `data` payload.
+/// Deserializes an SSE `data` payload, with every NUL character in it replaced
+/// by U+FFFD.
+///
+/// JSON allows `\u0000` in a string and an agent's tool output can hold one,
+/// but PostgreSQL stores it in neither `jsonb` nor `text`. Passed on, it fails
+/// the write of its event, and a reattached stream replays that same event, so
+/// the turn would fail again on every retry.
 pub fn decode_data<T: DeserializeOwned>(data: &str) -> Result<T, A2aError> {
     if data.is_empty() {
         return Err(A2aError::Malformed("event has no data".to_owned()));
     }
-    serde_json::from_str(data).map_err(|error| A2aError::Malformed(error.to_string()))
+    let malformed = |error: serde_json::Error| A2aError::Malformed(error.to_string());
+    // A NUL reaches a JSON string only as this escape. An escaped backslash
+    // before `u0000` also matches; the parsed text decides.
+    if !data.contains("\\u0000") {
+        return serde_json::from_str(data).map_err(malformed);
+    }
+    let mut value = serde_json::from_str(data).map_err(malformed)?;
+    replace_nul(&mut value);
+    serde_json::from_value(value).map_err(malformed)
+}
+
+/// Replaces NUL in `value`'s strings and object keys. Of two keys that become
+/// equal, the later one in the object's order wins.
+fn replace_nul(value: &mut Value) {
+    match value {
+        Value::String(text) if text.contains('\0') => *text = text.replace('\0', "\u{FFFD}"),
+        Value::Array(items) => items.iter_mut().for_each(replace_nul),
+        Value::Object(fields) => {
+            fields.values_mut().for_each(replace_nul);
+            if fields.keys().any(|key| key.contains('\0')) {
+                *fields = std::mem::take(fields)
+                    .into_iter()
+                    .map(|(key, value)| (key.replace('\0', "\u{FFFD}"), value))
+                    .collect();
+            }
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +277,30 @@ mod tests {
         let event = decoded.next().await.unwrap().unwrap();
         assert_eq!(event.data, "{\"final\":true}");
         assert!(decoded.next().await.is_none());
+    }
+
+    #[test]
+    fn a_nul_in_a_string_or_key_is_replaced() {
+        let value: Value = decode_data(
+            r#"{"result":{"text":"a\u0000b","list":["\u0000",1],"k\u0000":{"deep":"x\u0000"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "result": {
+                    "text": "a\u{FFFD}b",
+                    "list": ["\u{FFFD}", 1],
+                    "k\u{FFFD}": {"deep": "x\u{FFFD}"}
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn text_that_only_spells_the_escape_is_kept() {
+        let value: Value = decode_data(r#"{"text":"a\\u0000b"}"#).unwrap();
+        assert_eq!(value["text"], r"a\u0000b");
     }
 
     #[tokio::test]
