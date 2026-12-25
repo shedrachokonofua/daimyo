@@ -36,6 +36,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -187,6 +188,8 @@ impl ToolAnnotationStore {
 struct FileState {
     len: u64,
     modified: SystemTime,
+    /// Also moves on a mode change and on a rewrite that keeps `modified`.
+    changed: (i64, i64),
 }
 
 /// One event of a `POST /journal/events` body.
@@ -1284,6 +1287,7 @@ fn scan(workspace: &Path) -> Result<HashMap<String, FileState>, String> {
                 FileState {
                     len: meta.len(),
                     modified: meta.modified().unwrap_or(UNIX_EPOCH),
+                    changed: (meta.ctime(), meta.ctime_nsec()),
                 },
             );
         }
@@ -2210,5 +2214,42 @@ mod streaming_tests {
                     .into_owned()
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::scan;
+
+    #[test]
+    fn a_scan_sees_changes_that_keep_size_and_mtime() {
+        let dir = std::env::temp_dir().join(format!("journal-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("run.sh");
+        std::fs::write(&file, b"one").unwrap();
+        let mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = scan(&dir).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let executable = scan(&dir).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"two").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let rewritten = scan(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(before != executable, "a mode change is a change");
+        assert!(
+            executable != rewritten,
+            "a rewrite with a kept mtime is a change"
+        );
     }
 }
