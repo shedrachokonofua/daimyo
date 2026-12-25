@@ -1331,7 +1331,7 @@ pub async fn append_event(
     let (org, next) = lock_log(conn, session).await?;
     let next = copy_turn_events(conn, session, &org, next).await?;
     event.sequence = next;
-    let payload = serde_json::to_value(&event).expect("event is serializable");
+    let payload = crate::jsonb::encode(&event)?;
     sqlx::query!(
         "INSERT INTO session_events (session_id, org_id, sequence, event) VALUES ($1, $2, $3, $4)",
         session.as_str(),
@@ -1721,13 +1721,13 @@ pub async fn insert_imported(
         .await?;
         let mut event = turn.event.clone();
         event.sequence = 1;
-        sqlx::query!(
-            "INSERT INTO task_events (task_id, org_id, sequence, event) VALUES ($1, $2, 1, $3)",
+        crate::task_events::insert(
+            &mut *conn,
             turn.task.id.as_str(),
             session.org.as_str(),
-            serde_json::to_value(&event).expect("event is serializable")
+            &event,
+            None,
         )
-        .execute(&mut *conn)
         .await?;
     }
     Ok(())

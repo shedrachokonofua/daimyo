@@ -63,6 +63,47 @@ pub async fn notify_work(conn: &mut sqlx::PgConnection, topic: &str) -> crate::e
     mark(conn, &format!("w:{topic}")).await
 }
 
+/// The kind of a mark that is a log line, not a wake: a task event that the
+/// NUL rule changed. A rolled-back event drops it, like any mark.
+const REPLACED_EVENT: &str = "n:";
+
+/// Marks that the stored event `sequence` of `task` had U+0000 replaced, to be
+/// logged once its transaction has committed. The line holds no content.
+pub(crate) async fn mark_replaced_event(
+    conn: &mut sqlx::PgConnection,
+    task: &str,
+    sequence: i64,
+    event_type: &str,
+) -> crate::error::Result<()> {
+    // Marks are a space-separated list, and only a type's name belongs in a log.
+    let named = event_type
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let event_type = if named { event_type } else { "other" };
+    mark(conn, &format!("{REPLACED_EVENT}{task}:{sequence}:{event_type}")).await
+}
+
+/// Logs the replaced-event marks among `marks` and returns the wakes.
+fn log_replaced_events(marks: &str) -> String {
+    let (events, wakes): (Vec<&str>, Vec<&str>) = marks
+        .split(' ')
+        .partition(|mark| mark.starts_with(REPLACED_EVENT));
+    for event in events {
+        let mut parts = event[REPLACED_EVENT.len()..].splitn(3, ':');
+        if let (Some(task_id), Some(sequence), Some(event_type)) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            tracing::info!(
+                task_id,
+                event_type,
+                sequence,
+                "replaced NUL characters in a stored task event"
+            );
+        }
+    }
+    wakes.join(" ")
+}
+
 /// Marks `payload` on `conn`; the store publishes it after commit.
 pub(crate) async fn mark(conn: &mut sqlx::PgConnection, payload: &str) -> crate::error::Result<()> {
     sqlx::query("SELECT daimyo_mark_wake($1)")
@@ -138,8 +179,9 @@ impl WakeBus {
         let Some(pending) = pending else {
             return Ok(false);
         };
-        if !pending.is_empty() {
-            self.publish(pending).await;
+        let wakes = log_replaced_events(&pending);
+        if !wakes.is_empty() {
+            self.publish(wakes).await;
         }
         Ok(true)
     }

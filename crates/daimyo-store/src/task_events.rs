@@ -80,30 +80,7 @@ pub async fn append_progress(
     })?;
 
     event.sequence = row.sequence;
-    let payload = serde_json::to_value(&event).expect("event is serializable");
-    sqlx::query!(
-        r#"
-        INSERT INTO task_events (task_id, org_id, sequence, event)
-        VALUES ($1, $2, $3, $4)
-        "#,
-        task.as_str(),
-        row.org_id,
-        row.sequence,
-        payload
-    )
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query!(
-        r#"
-        INSERT INTO outbox (org_id, subject, event)
-        VALUES ($1, $2, $3)
-        "#,
-        row.org_id,
-        subject,
-        payload
-    )
-    .execute(&mut *conn)
-    .await?;
+    insert(conn, task.as_str(), &row.org_id, &event, Some(subject)).await?;
     // The same transaction, so a listener sees the event the moment it commits.
     crate::log_wake::notify_task(conn, task.as_str()).await?;
     // Progress of a session's turn belongs in the session stream too; see the
@@ -112,6 +89,57 @@ pub async fn append_progress(
         crate::log_wake::notify_session(conn, &session).await?;
     }
     Ok(row.sequence)
+}
+
+/// Writes `event` as `task`'s event at `event.sequence`, and its outbox copy
+/// when `subject` is given. Every task event is stored here.
+///
+/// An event the NUL rule ([`crate::jsonb`]) changes is logged once, after its
+/// transaction commits.
+pub(crate) async fn insert(
+    conn: &mut PgConnection,
+    task: &str,
+    org: &str,
+    event: &CloudEvent,
+    subject: Option<&str>,
+) -> Result<()> {
+    let original = serde_json::to_value(event).expect("event is serializable");
+    let payload = crate::jsonb::value(&original)?;
+    sqlx::query!(
+        r#"
+        INSERT INTO task_events (task_id, org_id, sequence, event)
+        VALUES ($1, $2, $3, $4)
+        "#,
+        task,
+        org,
+        event.sequence,
+        payload.as_ref()
+    )
+    .execute(&mut *conn)
+    .await?;
+    if let Some(subject) = subject {
+        sqlx::query!(
+            r#"
+            INSERT INTO outbox (org_id, subject, event)
+            VALUES ($1, $2, $3)
+            "#,
+            org,
+            subject,
+            payload.as_ref()
+        )
+        .execute(&mut *conn)
+        .await?;
+    }
+    if matches!(payload, std::borrow::Cow::Owned(_)) {
+        // A relayed agent event's own type says more than the envelope's.
+        let event_type = if event.r#type == daimyo_types::events::TASK_EVENT_V1 {
+            event.data["type"].as_str().unwrap_or(&event.r#type)
+        } else {
+            &event.r#type
+        };
+        crate::log_wake::mark_replaced_event(conn, task, event.sequence, event_type).await?;
+    }
+    Ok(())
 }
 
 /// The session a task belongs to, if it is one of a session's turns.

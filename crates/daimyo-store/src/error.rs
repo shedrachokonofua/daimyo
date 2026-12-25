@@ -8,6 +8,10 @@ pub enum StoreError {
     /// A query or connection failed.
     #[error("database error: {0}")]
     Sql(#[from] sqlx::Error),
+    /// Replacing U+0000 in a `jsonb` object's keys made two of them equal.
+    /// The message names neither: they are stored content.
+    #[error("replacing NUL characters made two object keys collide")]
+    JsonbKeyCollision,
     /// A migration failed.
     #[error("migration error: {0}")]
     Migrate(#[from] sqlx::migrate::MigrateError),

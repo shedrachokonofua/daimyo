@@ -701,30 +701,8 @@ pub async fn transition(
     // The event carries the sequence the database assigned, so SSE ids and the
     // outbox row agree (§12.5).
     event.sequence = row.sequence;
-    sqlx::query!(
-        r#"
-        INSERT INTO task_events (task_id, org_id, sequence, event)
-        VALUES ($1, $2, $3, $4)
-        "#,
-        task.as_str(),
-        row.org_id,
-        row.sequence,
-        serde_json::to_value(&event).expect("event is serializable")
-    )
-    .execute(&mut *conn)
-    .await?;
-
-    sqlx::query!(
-        r#"
-        INSERT INTO outbox (org_id, subject, event)
-        VALUES ($1, $2, $3)
-        "#,
-        row.org_id,
-        subject,
-        serde_json::to_value(&event).expect("event is serializable")
-    )
-    .execute(&mut *conn)
-    .await?;
+    crate::task_events::insert(&mut *conn, task.as_str(), &row.org_id, &event, Some(subject))
+        .await?;
     // The same transaction, so a listener sees the event the moment it commits.
     crate::log_wake::notify_task(&mut *conn, task.as_str()).await?;
     // A session stream follows the session log, and this event lands in it the

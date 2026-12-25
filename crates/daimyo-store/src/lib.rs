@@ -27,6 +27,7 @@ pub mod grades;
 pub mod grant_state;
 pub mod grants;
 pub mod idempotency;
+pub mod jsonb;
 pub mod lease_groups;
 pub mod leases;
 pub mod ledger;
