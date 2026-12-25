@@ -124,6 +124,12 @@ fn hierarchy(root: &Path) -> PathBuf {
 #[tokio::test(start_paused = true)]
 async fn an_unreadable_cgroup_leaves_readiness_alone_until_it_recovers() {
     let _ports = PORTS.lock().await;
+    // A paused Tokio clock jumps to the next timer when the runtime is idle,
+    // as it is while a network reply is in flight. That adds a sample. It does
+    // not jump while a blocking task runs, so hold one until the test ends:
+    // the task returns when `_hold_clock` drops, also if an assertion fails.
+    let (_hold_clock, released) = std::sync::mpsc::channel::<()>();
+    tokio::task::spawn_blocking(move || released.recv());
     install_crypto_provider();
     let log = Log::default();
     let writer = log.clone();
