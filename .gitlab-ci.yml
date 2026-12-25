@@ -58,6 +58,416 @@ include:
       check_stage: check
       publish_stage: publish
       publish_needs: [helm-test]
+  # 21 of 23 image builds converted to templates-v2/image (protected refs only;
+  # mr_rules: never). build:daimyo-server (multi-image named context) and
+  # build:daimyo-molecule (--opt target=molecule) remain on #110 .buildkit-image.
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:echo-agent
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/echo-agent"
+      context: "."
+      dockerfile: examples/echo-agent/Dockerfile
+      branch_tag: main
+      digest_var: ECHO_AGENT_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/echo-agent/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:fake-siege
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/fake-siege"
+      context: "."
+      dockerfile: examples/fake-siege/Dockerfile
+      branch_tag: main
+      digest_var: FAKE_SIEGE_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/fake-siege/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:dataset-reader
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/dataset-reader"
+      context: "."
+      dockerfile: examples/dataset-reader/Dockerfile
+      branch_tag: main
+      digest_var: DATASET_READER_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/dataset-reader/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:score-evaluator
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/score-evaluator"
+      context: "."
+      dockerfile: examples/score-evaluator/Dockerfile
+      branch_tag: main
+      digest_var: SCORE_EVALUATOR_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/score-evaluator/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:memory-eval
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/memory-eval"
+      context: "."
+      dockerfile: scripts/memory_eval/Dockerfile
+      branch_tag: main
+      digest_var: MEMORY_EVAL_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [scripts/memory_eval/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:rubric-grader
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/rubric-grader"
+      context: "."
+      dockerfile: examples/rubric-grader/Dockerfile
+      branch_tag: main
+      digest_var: RUBRIC_GRADER_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/rubric-grader/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:browser-probe
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/browser-probe"
+      context: "."
+      dockerfile: examples/browser-probe/Dockerfile
+      branch_tag: main
+      digest_var: BROWSER_PROBE_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/browser-probe/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:caller
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/caller"
+      context: "."
+      dockerfile: examples/caller/Dockerfile
+      branch_tag: main
+      digest_var: CALLER_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/caller/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:asker
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/asker"
+      context: "."
+      dockerfile: examples/asker/Dockerfile
+      branch_tag: main
+      digest_var: ASKER_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/asker/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:notes-agent
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/notes-agent"
+      context: "."
+      dockerfile: examples/notes-agent/Dockerfile
+      branch_tag: main
+      digest_var: NOTES_AGENT_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/python/**/*, examples/notes-agent/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:echo-agent-ts
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/echo-agent-ts"
+      context: "."
+      dockerfile: examples/echo-agent-ts/Dockerfile
+      branch_tag: main
+      digest_var: ECHO_AGENT_TS_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/typescript/**/*, examples/echo-agent-ts/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:harness-claude-code
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-claude-code"
+      context: "."
+      dockerfile: harness/claude-code/Dockerfile
+      branch_tag: main
+      digest_var: HARNESS_CLAUDE_CODE_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/typescript/**/*, harness/claude-code/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:harness-omp
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-omp"
+      context: "."
+      dockerfile: harness/omp/Dockerfile
+      branch_tag: main
+      digest_var: HARNESS_OMP_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
+  # NOTE: same-SHA FROM ${OMP_IMAGE} relies on so/daimyo registry being public
+  # (templates-v2/image attaches withRegistryAuth only after dockerBuild).
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:harness-omp-dev
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-omp-dev"
+      context: "."
+      dockerfile: harness/omp-dev/Dockerfile
+      branch_tag: main
+      digest_var: HARNESS_OMP_DEV_IMAGE
+      needs: [build:harness-omp]
+      build_args: "OMP_IMAGE=$CI_REGISTRY_IMAGE/daimyo-harness-omp:$CI_COMMIT_SHA"
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:harness-strands
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-strands"
+      context: "."
+      dockerfile: harness/strands/Dockerfile
+      branch_tag: main
+      digest_var: HARNESS_STRANDS_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/typescript/**/*, harness/strands/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:harness-agy
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-agy"
+      context: "."
+      dockerfile: harness/agy/Dockerfile
+      branch_tag: main
+      digest_var: HARNESS_AGY_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/typescript/**/*, harness/agy/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:workflow-runner
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-harness-workflow-runner"
+      context: "."
+      dockerfile: harness/workflow-runner/Dockerfile
+      branch_tag: main
+      digest_var: WORKFLOW_RUNNER_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [sdk/typescript/**/*, harness/workflow-runner/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:sandbox-shell
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/sandbox-shell"
+      context: deploy/images/shell
+      dockerfile: deploy/images/shell/Dockerfile
+      branch_tag: main
+      digest_var: SANDBOX_SHELL_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [deploy/images/shell/**/*, deploy/images/browser/**/*] }
+  # NOTE: same-SHA FROM ${SHELL_IMAGE} relies on so/daimyo registry being public
+  # (templates-v2/image attaches withRegistryAuth only after dockerBuild).
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:sandbox-browser
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/sandbox-browser"
+      context: deploy/images/browser
+      dockerfile: deploy/images/browser/Dockerfile
+      branch_tag: main
+      digest_var: SANDBOX_BROWSER_IMAGE
+      needs: [build:sandbox-shell]
+      build_args: "SHELL_IMAGE=$CI_REGISTRY_IMAGE/sandbox-shell:$CI_COMMIT_SHA"
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [deploy/images/shell/**/*, deploy/images/browser/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:sandbox-tools
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/sandbox-tools"
+      context: deploy/images/tools
+      dockerfile: deploy/images/tools/Dockerfile
+      branch_tag: main
+      digest_var: SANDBOX_TOOLS_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [deploy/images/tools/**/*] }
+  - project: so/ci-templates
+    ref: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+    file: /templates-v2/image/template.yml
+    inputs:
+      module_sha: e6ffcce434709bd6f619cc08ef84277aed63bcb0
+      job_name: build:daimyo-nix
+      stage: images
+      image_ref: "$CI_REGISTRY_IMAGE/daimyo-nix"
+      context: deploy/images/nix
+      dockerfile: deploy/images/nix/Dockerfile
+      branch_tag: main
+      digest_var: DAIMYO_NIX_IMAGE
+      mr_rules: [{ when: never }]
+      protected_rules:
+        - if: $DAIMYO_NIGHTLY == "1"
+          when: never
+        - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+        - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+          changes: { paths: [deploy/images/nix/**/*] }
 
 variables:
   SQLX_OFFLINE: "true"
@@ -258,15 +668,9 @@ tag-unchanged:
     - !reference [.rust-shared, rules]
     - changes: [bins/**/*]
 
-# These checks peaked below 600 MiB of working memory and 900 MiB on disk.
-# Leave burst room without reserving an entire Rust build slot for each one.
+# Lightweight checks that peak below 600 MiB run on build-stack-light.
 .small-check:
-  variables:
-    KUBERNETES_CPU_REQUEST: "500m"
-    KUBERNETES_MEMORY_REQUEST: "768Mi"
-    KUBERNETES_MEMORY_LIMIT: "2Gi"
-    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "2Gi"
-    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "4Gi"
+  tags: [build-stack-light]
 
 # Build and Clippy opt out of archives and use scripts/ci-cargo.sh. The old
 # shared archive could restore 14 GiB of test output into a Clippy job.
@@ -274,6 +678,7 @@ tag-unchanged:
 # libraries and build-script output in test caches,
 # leaving final executables and test binaries out of the cache.
 .cargo-job:
+  tags: [build-stack-heavy]
   before_script:
     - bash scripts/prepare-molecule.sh
     # Older ci:latest images lack mold during rollout. Respect custom flags.
@@ -302,6 +707,8 @@ tag-unchanged:
       - .cargo-target/debug/deps/*.d
     policy: pull
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
 
@@ -364,6 +771,8 @@ fmt:
   extends: [.small-check, .rust-checks]
   stage: check
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -412,6 +821,11 @@ helm-test:
 scripts-test:
   extends: .small-check
   stage: check
+  needs:
+    - job: build:ci:mr
+      optional: true
+    - job: build:ci
+      optional: true
   script:
     - bash scripts/tests/nats-coordinated-restart-test.sh
     - bash scripts/tests/e2e-aether-test.sh
@@ -433,9 +847,6 @@ rust-test:
   # 20 minutes on the fastest node; talos-smith needs more than the default
   # hour. Goes away with the work that makes this job faster.
   timeout: 90 minutes
-  # Even a cold workspace test uses over 10 GiB in the repo emptyDir.
-  variables:
-    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
   cache:
     policy: pull-push
   script:
@@ -482,7 +893,10 @@ rust-test-engine:
 # unset on MR pipelines, so the job only runs where they exist).
 conformance:echo-agent:
   extends: .conformance
+  tags: [build-stack-medium]
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
     - job: build:echo-agent
@@ -505,6 +919,8 @@ python-test:
   extends: .small-check
   stage: test
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -516,6 +932,8 @@ ts-test:
   extends: .small-check
   stage: test
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   script:
@@ -580,247 +998,28 @@ build:daimyo-molecule:
     CONTEXT: .
     BUILD_ARGS: --opt target=molecule --opt build-arg:DAIMYO_COOK=molecule --opt build-arg:MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
 
-# Python example agents: the SDK plus the example's own directory.
-.python-agent:
-  extends: .buildkit-image
-  variables:
-    DOCKERFILE: examples/$AGENT/Dockerfile
-    IMAGE: $CI_REGISTRY_IMAGE/$AGENT
-    CONTEXT: .
-
-build:echo-agent:
-  extends: .python-agent
-  variables: { AGENT: echo-agent }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/echo-agent/**/*] }
-
-build:fake-siege:
-  extends: .python-agent
-  variables: { AGENT: fake-siege }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/fake-siege/**/*] }
-
-build:dataset-reader:
-  extends: .python-agent
-  variables: { AGENT: dataset-reader }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/dataset-reader/**/*] }
-
-build:score-evaluator:
-  extends: .python-agent
-  variables: { AGENT: score-evaluator }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/score-evaluator/**/*] }
-
-# The memory eval harness and its issuer (scripts/memory_eval/README.md). The
-# image's verify stage runs the harness's unit tests.
-build:memory-eval:
-  extends: .buildkit-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/memory-eval
-    DOCKERFILE: scripts/memory_eval/Dockerfile
-    CONTEXT: .
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [scripts/memory_eval/**/*] }
-
-build:rubric-grader:
-  extends: .python-agent
-  variables: { AGENT: rubric-grader }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/rubric-grader/**/*] }
-
-build:browser-probe:
-  extends: .python-agent
-  variables: { AGENT: browser-probe }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/browser-probe/**/*] }
-
-build:caller:
-  extends: .python-agent
-  variables: { AGENT: caller }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/caller/**/*] }
-
-build:asker:
-  extends: .python-agent
-  variables: { AGENT: asker }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/asker/**/*] }
-
-build:notes-agent:
-  extends: .python-agent
-  variables: { AGENT: notes-agent }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/python/**/*, examples/notes-agent/**/*] }
-
-build:echo-agent-ts:
-  extends: .buildkit-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/echo-agent-ts
-    DOCKERFILE: examples/echo-agent-ts/Dockerfile
-    CONTEXT: .
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, examples/echo-agent-ts/**/*] }
-
-# Declarative harness images (spec §6.3, M7 Y5): the TypeScript SDK harness
-# runner plus one coding-agent CLI each. A harness rebuilds when the SDK or
-# its own directory changes; its `verify` stage runs the runner tests (the
-# claude-code one against the real CLI). Deploy by pinning the pushed
-# digests in the Helm values `config.harness.images`.
-.harness-image:
-  extends: .buildkit-image
-  variables:
-    DOCKERFILE: harness/$HARNESS/Dockerfile
-    CONTEXT: .
-    IMAGE: $CI_REGISTRY_IMAGE/daimyo-harness-$HARNESS
-
-build:harness-claude-code:
-  extends: .harness-image
-  variables: { HARNESS: claude-code }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/claude-code/**/*] }
-
-build:harness-omp:
-  extends: .harness-image
-  variables: { HARNESS: omp }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
-
-# Rebuild the base too when only the dev layer changes: FROM always uses
-# this pipeline's SHA, never a mutable tag from another pipeline.
-build:harness-omp-dev:
-  extends: .harness-image
-  needs:
-    - build:harness-omp
-  variables:
-    HARNESS: omp-dev
-    BUILD_ARGS: --opt build-arg:OMP_IMAGE=$CI_REGISTRY_IMAGE/daimyo-harness-omp:$CI_COMMIT_SHA
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/omp/**/*, harness/omp-dev/**/*] }
-
-
-build:harness-strands:
-  extends: .harness-image
-  variables: { HARNESS: strands }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/strands/**/*] }
-
-build:harness-agy:
-  extends: .harness-image
-  variables: { HARNESS: agy }
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/agy/**/*] }
-
-build:workflow-runner:
-  extends: .harness-image
-  variables:
-    HARNESS: workflow-runner
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [sdk/typescript/**/*, harness/workflow-runner/**/*] }
-
-# Shell and browser always rebuild together: the browser builds FROM the
-# shell image this same pipeline pushes.
-.sandbox-image-rules:
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [deploy/images/shell/**/*, deploy/images/browser/**/*] }
-
-build:sandbox-shell:
-  extends: [.buildkit-image, .sandbox-image-rules]
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/sandbox-shell
-    DOCKERFILE: deploy/images/shell/Dockerfile
-    CONTEXT: deploy/images/shell
-
-build:sandbox-browser:
-  extends: [.buildkit-image, .sandbox-image-rules]
-  needs:
-    - build:sandbox-shell
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/sandbox-browser
-    DOCKERFILE: deploy/images/browser/Dockerfile
-    CONTEXT: deploy/images/browser
-    BUILD_ARGS: --opt build-arg:SHELL_IMAGE=$CI_REGISTRY_IMAGE/sandbox-shell:$CI_COMMIT_SHA
-
-# The toolchains Cicada's sandboxes build with, without an agent harness.
-build:sandbox-tools:
-  extends: .buildkit-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/sandbox-tools
-    DOCKERFILE: deploy/images/tools/Dockerfile
-    CONTEXT: deploy/images/tools
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [deploy/images/tools/**/*] }
-
-# Static-Nix init image injected into every Kata task and session pod when
-# `config.nix.image` is configured.
-build:daimyo-nix:
-  extends: .buildkit-image
-  variables:
-    IMAGE: $CI_REGISTRY_IMAGE/daimyo-nix
-    DOCKERFILE: deploy/images/nix/Dockerfile
-    CONTEXT: deploy/images/nix
-  rules:
-    - !reference [.not-nightly, rules]
-    - if: $CI_COMMIT_TAG
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: { paths: [deploy/images/nix/**/*] }
+# Preserve non-interruptible main/tag publishing on the 21 templates-v2/image jobs.
+build:echo-agent: { interruptible: false }
+build:fake-siege: { interruptible: false }
+build:dataset-reader: { interruptible: false }
+build:score-evaluator: { interruptible: false }
+build:memory-eval: { interruptible: false }
+build:rubric-grader: { interruptible: false }
+build:browser-probe: { interruptible: false }
+build:caller: { interruptible: false }
+build:asker: { interruptible: false }
+build:notes-agent: { interruptible: false }
+build:echo-agent-ts: { interruptible: false }
+build:harness-claude-code: { interruptible: false }
+build:harness-omp: { interruptible: false }
+build:harness-omp-dev: { interruptible: false }
+build:harness-strands: { interruptible: false }
+build:harness-agy: { interruptible: false }
+build:workflow-runner: { interruptible: false }
+build:sandbox-shell: { interruptible: false }
+build:sandbox-browser: { interruptible: false }
+build:sandbox-tools: { interruptible: false }
+build:daimyo-nix: { interruptible: false }
 
 # tag-unchanged (oci-promote@1) and chart:publish (helm-chart@1) are included above.
 
@@ -836,17 +1035,15 @@ build:daimyo-nix:
 
 .verify:
   stage: verify
-  extends: [.cargo-job, .small-check]
+  extends: .cargo-job
+  tags: [build-stack-heavy]
   needs:
+    - job: build:ci:mr
+      optional: true
     - job: build:ci
       optional: true
   variables:
     CARGO_CACHE_GROUP: verify
-    KUBERNETES_CPU_REQUEST: "2"
-    KUBERNETES_MEMORY_REQUEST: "2Gi"
-    KUBERNETES_MEMORY_LIMIT: "6Gi"
-    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "8Gi"
-    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "12Gi"
   cache:
     policy: pull-push
 
@@ -862,6 +1059,7 @@ build:daimyo-nix:
 
 verify:kernel:
   stage: test
+  tags: [build-stack-medium]
   extends: [.verify, .verify-change]
   variables:
     PROPTEST_CASES: "2048"
@@ -875,6 +1073,7 @@ verify:kernel:
 # Each `*-head` run must still find the defect it pins (D1-D7).
 verify:models:
   stage: test
+  tags: [build-stack-medium]
   extends: [.verify, .verify-change]
   variables:
     DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
@@ -895,7 +1094,6 @@ verify:recovery:
   timeout: 2h
   variables:
     CARGO_CACHE_GROUP: engine
-    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
   script:
     - |
       for threads in 1 2; do
@@ -954,8 +1152,6 @@ verify:pg19:
     PG19_HOST: pg19
     PG19_PORT: "5432"
     RUST_TEST_THREADS: "2"
-    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "16Gi"
-    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "20Gi"
   script:
     - for i in $(seq 1 60); do pg_isready -h pg19 -U postgres && break || sleep 2; done
     - eval "$(bash deploy/dev/pg19-live.sh)"
@@ -976,11 +1172,6 @@ verify:kani:
   before_script: []
   variables:
     KANI_HOME: $CI_PROJECT_DIR/.kani-home
-    KUBERNETES_CPU_REQUEST: "4"
-    KUBERNETES_MEMORY_REQUEST: "8Gi"
-    KUBERNETES_MEMORY_LIMIT: "16Gi"
-    KUBERNETES_EPHEMERAL_STORAGE_REQUEST: "10Gi"
-    KUBERNETES_EPHEMERAL_STORAGE_LIMIT: "16Gi"
   cache:
     key: kani-v1
     paths:
