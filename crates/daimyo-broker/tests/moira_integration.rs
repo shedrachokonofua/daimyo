@@ -724,6 +724,40 @@ async fn read_stream_expect_error(resp: reqwest::Response) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn assert_single_stream_interrupted_frame(body: &str, key: &str) {
+    let (complete, _tail) = body.rsplit_once("\n\n").unwrap_or(("", body));
+    let mut found = 0usize;
+    for frame in complete.split("\n\n").filter(|f| !f.is_empty()) {
+        for line in frame.lines() {
+            if let Some(payload) = line.strip_prefix("data:") {
+                let payload = payload.trim();
+                if payload == "[DONE]" {
+                    continue;
+                }
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
+                    && value.get("error").is_some()
+                {
+                    found += 1;
+                    assert_eq!(
+                        value["error"]["type"].as_str(),
+                        Some("upstream_error"),
+                        "{key}: unexpected error type in SSE frame: {frame}"
+                    );
+                    assert_eq!(
+                        value["error"]["code"].as_str(),
+                        Some("stream_interrupted"),
+                        "{key}: unexpected error code in SSE frame: {frame}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        found, 1,
+        "{key}: expected one complete upstream_error/stream_interrupted frame: {body}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires real Moira via scripts/ci-moira-integration.sh"]
 async fn daimyo_and_moira_gateway_integration() {
@@ -1355,6 +1389,7 @@ async fn daimyo_and_moira_gateway_integration() {
             partial.contains(expected_delta),
             "{key}: expected partial delta {expected_delta:?} in stream: {partial}"
         );
+        assert_single_stream_interrupted_frame(&partial, key);
         assert!(
             !partial.contains("[DONE]"),
             "{key}: must not finish with [DONE]: {partial}"

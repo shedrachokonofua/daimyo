@@ -1213,3 +1213,137 @@ async fn model_proxy_fails_over_on_429_and_never_fails_over_on_budget_exhausted(
     handle.join().unwrap();
     upstream.abort();
 }
+
+#[tokio::test]
+async fn gateway_turn_removal_denies_model_requests_and_restore_recovers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let _server = SERVER.lock().await;
+    for gateway in [true, false] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_server = Arc::clone(&hits);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_for_server);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let hits = Arc::clone(&hits);
+                                async move {
+                                    let _ = req.into_body().collect().await;
+                                    hits.fetch_add(1, Ordering::SeqCst);
+                                    let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from_static(body.as_bytes())))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let workload = daimyo_types::workload::Workload::Session(
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap(),
+        );
+        let upstream_url = if gateway {
+            format!("http://127.0.0.1:{port}/v1")
+        } else {
+            format!("http://127.0.0.1:{port}")
+        };
+        let models = if gateway {
+            vec!["tier/strong".to_owned()]
+        } else {
+            Vec::new()
+        };
+        let full_grants = GrantsFile::new(
+            workload.clone(),
+            vec![IssuedGrant::Model {
+                name: "primary".into(),
+                upstream: upstream_url.parse().unwrap(),
+                token: SecretString::new(GRANT_TOKEN),
+                fallbacks: Default::default(),
+                gateway,
+                models,
+            }],
+        );
+        let narrowed_grants = GrantsFile::new(workload, Vec::new());
+
+        let grants_path = std::env::temp_dir().join(format!(
+            "daimyo-sidecar-live-model-{gateway}-{}.json",
+            ulid::Ulid::generate()
+        ));
+        std::fs::write(&grants_path, serde_json::to_vec(&full_grants).unwrap()).unwrap();
+        let config = SidecarConfig::from_grants_at(grants_path.clone(), full_grants.clone())
+            .unwrap();
+        let (shutdown, handle) = start_config(config).await;
+
+        let send_model = || {
+            let req = Request::builder()
+                .method(http::Method::POST)
+                .uri(format!(
+                    "http://127.0.0.1:{}/v1/chat/completions",
+                    ports::MODEL
+                ))
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(
+                    br#"{"model":"tier/strong","stream":false,"messages":[]}"#,
+                )))
+                .unwrap();
+            client().request(req)
+        };
+
+        // 1. Startup full-scope turn succeeds.
+        let r1 = send_model().await.unwrap();
+        assert_eq!(r1.status(), StatusCode::OK, "gateway={gateway}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "gateway={gateway}");
+
+        // 2. Narrowed turn removes the model grant (revoked stays false).
+        std::fs::write(&grants_path, serde_json::to_vec(&narrowed_grants).unwrap()).unwrap();
+        let r2 = send_model().await.unwrap();
+        if gateway {
+            assert_eq!(r2.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "removed gateway grant must send zero upstream requests"
+            );
+        } else {
+            assert_eq!(r2.status(), StatusCode::OK);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                2,
+                "unflagged grant keeps previous reload behavior"
+            );
+        }
+
+        // 3. Subsequent full-scope turn restores access.
+        std::fs::write(&grants_path, serde_json::to_vec(&full_grants).unwrap()).unwrap();
+        let r3 = send_model().await.unwrap();
+        assert_eq!(r3.status(), StatusCode::OK, "gateway={gateway}");
+        let expected_hits = if gateway { 2 } else { 3 };
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            expected_hits,
+            "gateway={gateway}"
+        );
+
+        shutdown.cancel();
+        handle.join().unwrap();
+        upstream.abort();
+        let _ = std::fs::remove_file(&grants_path);
+    }
+}
