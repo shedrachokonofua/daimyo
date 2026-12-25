@@ -44,7 +44,7 @@ include:
       stage: publish
       mode: tag-unchanged
       source_tag: main
-      images: "daimyo-server daimyo-sidecar daimyoctl daimyo-molecule daimyo-nix echo-agent fake-siege dataset-reader score-evaluator browser-probe caller asker notes-agent echo-agent-ts sandbox-shell sandbox-browser daimyo-harness-claude-code daimyo-harness-omp daimyo-harness-omp-dev daimyo-harness-strands daimyo-harness-agy daimyo-harness-workflow-runner"
+      images: "$CI_REGISTRY_IMAGE/daimyo-server $CI_REGISTRY_IMAGE/daimyo-sidecar $CI_REGISTRY_IMAGE/daimyoctl $CI_REGISTRY_IMAGE/daimyo-molecule $CI_REGISTRY_IMAGE/daimyo-nix $CI_REGISTRY_IMAGE/echo-agent $CI_REGISTRY_IMAGE/fake-siege $CI_REGISTRY_IMAGE/dataset-reader $CI_REGISTRY_IMAGE/score-evaluator $CI_REGISTRY_IMAGE/browser-probe $CI_REGISTRY_IMAGE/caller $CI_REGISTRY_IMAGE/asker $CI_REGISTRY_IMAGE/notes-agent $CI_REGISTRY_IMAGE/echo-agent-ts $CI_REGISTRY_IMAGE/sandbox-shell $CI_REGISTRY_IMAGE/sandbox-browser $CI_REGISTRY_IMAGE/daimyo-harness-claude-code $CI_REGISTRY_IMAGE/daimyo-harness-omp $CI_REGISTRY_IMAGE/daimyo-harness-omp-dev $CI_REGISTRY_IMAGE/daimyo-harness-strands $CI_REGISTRY_IMAGE/daimyo-harness-agy $CI_REGISTRY_IMAGE/daimyo-harness-workflow-runner"
       protected_rules:
         - if: $DAIMYO_NIGHTLY == "1"
           when: never
