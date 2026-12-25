@@ -1308,6 +1308,16 @@ impl Swarms {
 
     /// Reads one swarm and its member roster.
     pub async fn get(&self, principal: &Principal, id: &SwarmId) -> Result<SwarmView, Problem> {
+        Ok(self.get_with_conn(principal, id).await?.0)
+    }
+
+    /// Reads one swarm and returns the post-auth connection for callers that
+    /// immediately issue follow-up queries (avoiding a pool round-trip).
+    async fn get_with_conn(
+        &self,
+        principal: &Principal,
+        id: &SwarmId,
+    ) -> Result<(SwarmView, sqlx::pool::PoolConnection<sqlx::Postgres>), Problem> {
         let (row, caller) = {
             let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
             let row = load_swarm(&mut conn, id).await?;
@@ -1316,7 +1326,8 @@ impl Swarms {
         };
         authorize_swarm(&self.deps, principal, Action::SwarmRead, &row, &caller).await?;
         let mut conn = self.deps.store.engine_conn().await.map_err(unavailable)?;
-        load_swarm_view(&mut conn, &row).await
+        let view = load_swarm_view(&mut conn, &row).await?;
+        Ok((view, conn))
     }
 
     /// Lists swarms in a project that the caller may read, newest first.

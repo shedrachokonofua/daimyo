@@ -42,16 +42,20 @@ pub async fn health(conn: &mut PgConnection, id: &str) -> Result<Value> {
     Ok(sqlx::query_scalar("SELECT jsonb_build_object('since',waiting_since,'fault',fault,'deadline',lifetime_at,
         'waitingFor',jsonb_build_object(
         'draining',m.recovery_hold,'turn',m.turn_task,
-        'approvals',ARRAY(SELECT id FROM approvals WHERE machine_instance_id=m.id AND state='open' ORDER BY id LIMIT 64),
+        'approvals',ARRAY(SELECT id FROM approvals WHERE machine_instance_id=m.id AND kind='machine' AND state='open' ORDER BY id LIMIT 64),
         'calls',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect'='call' ORDER BY id LIMIT 64),
         'effects',ARRAY(SELECT id FROM machine_effects WHERE instance_id=m.id AND status='pending' AND effect->>'effect'<>'call' ORDER BY id LIMIT 64),
-        'boardItems',ARRAY(SELECT b.id FROM board_items b WHERE b.org_id=m.org_id AND b.completion IS NULL
-            AND ((m.host_kind='swarm' AND b.swarm_id=m.host_id) OR (m.host_kind='session' AND EXISTS(
-              SELECT FROM sessions s WHERE s.id=m.host_id AND s.swarm_id=b.swarm_id AND s.swarm_alias=b.assignee)))
-            ORDER BY b.id LIMIT 64),
+        'boardItems',ARRAY(SELECT id FROM (
+            SELECT b.id FROM board_items b
+              WHERE m.host_kind='swarm' AND b.org_id=m.org_id AND b.swarm_id=m.host_id AND b.completion IS NULL
+            UNION ALL
+            SELECT b.id FROM sessions s
+              JOIN board_items b ON b.org_id=m.org_id AND b.swarm_id=s.swarm_id AND b.assignee=s.swarm_alias AND b.completion IS NULL
+              WHERE m.host_kind='session' AND s.id=m.host_id
+        ) bi ORDER BY id LIMIT 64),
         'eventKinds',ARRAY(SELECT DISTINCT handler#>>'{event,kind}' FROM jsonb_array_elements(m.def->'states'->m.state->'on') handler ORDER BY 1)),
         'stateDeadline',(SELECT due_at FROM machine_timers WHERE instance_id=m.id AND kind='timeout'),
-        'nextCheck',least((SELECT min(probe_at) FROM machine_effects WHERE instance_id=m.id),
+        'nextCheck',least((SELECT min(probe_at) FROM machine_effects WHERE instance_id=m.id AND probe_at IS NOT NULL),
             (SELECT min(not_before) FROM machine_effects WHERE instance_id=m.id AND status='pending' AND NOT uncertain AND isfinite(not_before)),
             (SELECT min(deadline) FROM machine_operations WHERE instance_id=m.id AND status='unknown' AND NOT escalated),
             (SELECT min(due_at) FROM machine_timers WHERE instance_id=m.id),lifetime_at),

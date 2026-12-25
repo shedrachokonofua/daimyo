@@ -1632,7 +1632,7 @@ pub async fn board_snapshot(
     // Window the display fields only. Hidden predecessors still decide
     // satisfaction, and all edges must come from the same MVCC snapshot.
     let rows = sqlx::query(
-        "WITH recent AS (SELECT id FROM board_items
+        "WITH recent AS MATERIALIZED (SELECT id FROM board_items
            WHERE swarm_id=$1 AND status IN ('done','failed','canceled')
            ORDER BY created_at DESC,id DESC LIMIT $2)
          SELECT id,status,item_group,visible,
