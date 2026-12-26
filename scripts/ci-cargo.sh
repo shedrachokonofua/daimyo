@@ -21,8 +21,17 @@ local_build() {
     exit 0
 }
 
+# Prefer an explicit cache root, then build-stack's mounted /ci/tmp, then TMPDIR.
+# build-stack MR runners mount /ci/tmp without setting TMPDIR globally.
+cache_root="${AETHER_RUST_CACHE_ROOT:-}"
+if [[ -z $cache_root && -d /ci/tmp && -w /ci/tmp ]]; then
+    cache_root=/ci/tmp
+elif [[ -z $cache_root ]]; then
+    cache_root="${TMPDIR:-}"
+fi
+
 # A different runner, an older CI image, or a busy slot still runs the check.
-[[ ${DAIMYO_LOCAL_CACHE:-1} == 1 && ${TMPDIR:-} == /* && -d $TMPDIR &&
+[[ ${DAIMYO_LOCAL_CACHE:-1} == 1 && $cache_root == /* && -d $cache_root && -w $cache_root &&
    ${CI_PROJECT_ID:-} =~ ^[0-9]+$ && ${CI_COMMIT_REF_PROTECTED:-} =~ ^(true|false)$ ]] ||
     local_build "node cache disabled"
 if ! command -v rsync >/dev/null || ! command -v flock >/dev/null; then
@@ -30,9 +39,9 @@ if ! command -v rsync >/dev/null || ! command -v flock >/dev/null; then
 fi
 
 # One slot per project, protection level and job on each node. The runner
-# reclaims top-level TMPDIR entries after 24 hours of inactivity. Refresh
+# reclaims top-level cache entries after 24 hours of inactivity. Refresh
 # the directory before use and keep the lock until Cargo exits.
-slot="$TMPDIR/daimyo-$CI_PROJECT_ID-$CI_COMMIT_REF_PROTECTED-$1"
+slot="$cache_root/daimyo-$CI_PROJECT_ID-$CI_COMMIT_REF_PROTECTED-$1"
 umask 077
 if [[ -L $slot ]] || ! mkdir -p "$slot" || ! touch "$slot"; then
     local_build "slot unavailable"
@@ -43,12 +52,12 @@ clear_slot() {
     rm -rf -- "${slot:?}/target" "${slot:?}/source" "${slot:?}/home"
 }
 # Leave room for other projects on the smallest (64 GiB) cache disk.
+# Do not wipe a warm slot on a transient free-space dip.
 space_ok() {
     df -Pk "$slot" | awk 'NR==2 { ok=($4 >= 16*1024*1024) } END {exit !ok}'
 }
 if ! space_ok; then
-    clear_slot
-    local_build "disk pressure"
+    local_build "disk pressure (preserving warm slot)"
 fi
 
 # Cargo tracks Rust module changes itself. Reset on external compile-time
@@ -61,9 +70,10 @@ key=$(
     } | git hash-object --stdin
 )
 if [[ $(cat "$slot/key" 2>/dev/null || :) == "$key" ]]; then
-    if (( $(du -sk "$slot" | cut -f1) > 8*1024*1024 )); then
+    slot_kb=$(du -sk "$slot" | cut -f1)
+    echo "Cargo cache slot size before build: $((slot_kb / 1024)) MiB"
+    if (( slot_kb > 8*1024*1024 )); then
         rm -rf -- "${slot:?}/target/debug/incremental"
-        if (( $(du -sk "$slot" | cut -f1) > 8*1024*1024 )); then clear_slot; fi
     fi
 else
     clear_slot
