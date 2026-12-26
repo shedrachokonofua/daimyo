@@ -485,6 +485,18 @@ async fn org_quota_waits_in_queue_without_self_counting_and_reclaims_same_org_on
     .await
     .unwrap();
     sqlx::query(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, state,
+         idle_ttl_s, max_lifetime_s, expires_at, swarm_id, swarm_alias)
+         VALUES ($1, $2, 'p', 'builder', 'r-1', 'turn', 'user:u', 'hot', 60, 600,
+                 now() + interval '1 hour', $3, 'builder')",
+    )
+    .bind(&other_session)
+    .bind(other_org)
+    .bind(&other_swarm)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
         "INSERT INTO swarm_sandbox_slots (sandbox_id, slot, swarm_id, org_id, state, session_id, parked_at)
          VALUES ($1, 0, $2, $3, 'bound', $4, now() - interval '10 minutes')",
     )
