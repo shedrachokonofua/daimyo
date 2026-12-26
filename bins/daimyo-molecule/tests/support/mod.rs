@@ -314,6 +314,7 @@ impl Logs {
 }
 
 /// Polls until `done`, for at most a minute.
+#[allow(dead_code)]
 pub async fn until(what: &str, done: impl Fn() -> bool) {
     let waited = tokio::time::timeout(Duration::from_secs(60), async {
         while !done() {

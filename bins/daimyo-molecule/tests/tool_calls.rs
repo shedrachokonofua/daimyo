@@ -178,6 +178,7 @@ impl Session {
                 resume: None,
                 model: None,
                 reasoning_effort: None,
+                attribution: Default::default(),
             },
         };
         let message = Message {
