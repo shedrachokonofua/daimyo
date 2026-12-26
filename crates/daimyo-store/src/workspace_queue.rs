@@ -155,20 +155,32 @@ pub async fn waiting_reason(conn: &mut PgConnection, sandbox: &str) -> Result<Op
     Ok(waiting(conn, sandbox).await?.and_then(|(_, r)| r))
 }
 
+/// If an older start of the same org is still waiting for namespace or org
+/// quota, returns that head blocker's wait reason (`quota` or `org`).
+/// Returns `None` when `sandbox` may ask for its pod.
+pub async fn quota_blocker(conn: &mut PgConnection, sandbox: &str) -> Result<Option<WaitFor>> {
+    let waiting: Option<String> = sqlx::query_scalar(
+        "SELECT o.waiting_for FROM swarm_pod_launches me \
+         JOIN swarm_pod_launches o ON o.org_id = me.org_id \
+              AND (o.created_at, o.sandbox_id) < (me.created_at, me.sandbox_id) \
+         JOIN sandboxes p ON p.id = o.sandbox_id AND p.state = 'creating' \
+         WHERE me.sandbox_id = $1 AND o.waiting_for IN ('quota', 'org') \
+         ORDER BY o.created_at, o.sandbox_id LIMIT 1",
+    )
+    .bind(sandbox)
+    .fetch_optional(conn)
+    .await?;
+    Ok(waiting.as_deref().and_then(|w| match w {
+        "quota" => Some(WaitFor::Quota),
+        "org" => Some(WaitFor::Org),
+        _ => None,
+    }))
+}
+
 /// Whether `sandbox` may ask for its pod: no older start of its org is still
 /// waiting for namespace quota or org concurrency quota.
 pub async fn quota_turn(conn: &mut PgConnection, sandbox: &str) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT NOT EXISTS ( \
-             SELECT 1 FROM swarm_pod_launches me \
-             JOIN swarm_pod_launches o ON o.org_id = me.org_id \
-                  AND (o.created_at, o.sandbox_id) < (me.created_at, me.sandbox_id) \
-             JOIN sandboxes p ON p.id = o.sandbox_id AND p.state = 'creating' \
-             WHERE me.sandbox_id = $1 AND o.waiting_for IN ('quota', 'org'))",
-    )
-    .bind(sandbox)
-    .fetch_one(conn)
-    .await?)
+    Ok(quota_blocker(conn, sandbox).await?.is_none())
 }
 
 /// Records that `session` still wants a container, keeping its place.

@@ -207,11 +207,19 @@ impl SandboxService {
         let mut wake = LogWake::work(&self.store, WAKE_TOPIC);
         loop {
             let mut conn = self.store.engine_conn().await?;
-            if queue::quota_turn(&mut conn, id).await? {
+            let Some(blocker) = queue::quota_blocker(&mut conn, id).await? else {
                 return Ok(());
-            }
-            let why = "an older workspace start waits for the org's quota";
-            queue::set_waiting(&mut conn, id, Some((WaitFor::Org, why))).await?;
+            };
+            let why = match blocker {
+                WaitFor::Quota => "an older workspace start waits for the namespace's quota",
+                WaitFor::Org => "an older workspace start waits for the org's quota",
+                other => {
+                    return Err(SandboxError::Exec(format!(
+                        "unexpected quota blocker: {other:?}"
+                    )));
+                }
+            };
+            queue::set_waiting(&mut conn, id, Some((blocker, why))).await?;
             drop(conn);
             let _ = tokio::time::timeout(QUOTA_BACKSTOP, wake.changed()).await;
         }

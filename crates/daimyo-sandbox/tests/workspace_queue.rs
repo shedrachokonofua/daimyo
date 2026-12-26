@@ -497,10 +497,23 @@ async fn org_quota_waits_in_queue_without_self_counting_and_reclaims_same_org_on
     .unwrap();
     tx.commit().await.unwrap();
 
-    // First member in ORG gets the 1 allowed pod.
+    // First member in ORG gets the 1 allowed pod. The fake cluster does not
+    // implement Kubernetes /exec upgrades, so swarm_sandbox_call fails with
+    // "exec upgrade failed" after place() creates the ready pod and binds slot 0.
     let m1 = world.member().await;
     let replica = world.replica();
-    let _ = replica.swarm_sandbox_call(&m1, call()).await.unwrap();
+    let m1_err = replica
+        .swarm_sandbox_call(&m1, call())
+        .await
+        .expect_err("fake cluster does not implement /exec upgrade");
+    assert_eq!(m1_err.kind, daimyo_types::problem::ProblemKind::Unavailable);
+    assert!(
+        m1_err
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("exec upgrade failed")),
+        "expected exec upgrade failure after placement, got {m1_err:?}"
+    );
     let m1_sandbox = world
         .sandboxes()
         .await

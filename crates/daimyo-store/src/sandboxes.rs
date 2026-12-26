@@ -262,7 +262,8 @@ pub async fn transition(
 
 /// Counts an org's sandboxes that hold a concurrency slot (S6; see
 /// [`SandboxState::counts_against_quota`]), excluding queued swarm pod starts
-/// still waiting on org quota so they never deadlock against themselves.
+/// still waiting on namespace or org quota (no pod has been created yet, so
+/// counting them can deadlock older waiters behind younger ones).
 pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
     count_active_by_org_excluding(conn, org, None).await
 }
@@ -283,7 +284,7 @@ pub async fn count_active_by_org_excluding(
           AND ($2::text IS NULL OR s.id <> $2)
           AND NOT EXISTS (
               SELECT 1 FROM swarm_pod_launches l
-              WHERE l.sandbox_id = s.id AND l.waiting_for = 'org'
+              WHERE l.sandbox_id = s.id AND l.waiting_for IN ('quota', 'org')
           )
         "#,
     )
