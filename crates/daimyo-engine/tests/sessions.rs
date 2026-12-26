@@ -1338,6 +1338,48 @@ async fn a_turn_whose_tool_result_carries_content_blocks_succeeds_with_its_full_
 }
 
 #[tokio::test]
+async fn a_turn_whose_output_holds_nul_succeeds_with_one_row_per_event() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let deps = deps_with(&harness, RecordingBackend::new(), false).await;
+    let created = Sessions::new(deps.clone())
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"n": 1, "emitNul": true}))),
+        )
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let turn = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(turn.result, Some(json!({"text": "made\u{FFFD}up"})));
+
+    let task = turn.task_id().unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let rows = daimyo_store::task_events::list_after(&mut conn, &task, None, 100)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let sequences: Vec<i64> = rows.iter().map(|row| row.sequence).collect();
+    assert_eq!(sequences, (1..=rows.len() as i64).collect::<Vec<_>>());
+    let progress: Vec<&Value> = rows
+        .iter()
+        .filter(|row| row.event.r#type == daimyo_types::events::TASK_EVENT_V1)
+        .map(|row| &row.event.data)
+        .collect();
+    assert_eq!(progress.len(), 2, "one row per emitted event: {progress:?}");
+    assert_eq!(progress[0]["type"], "text");
+    assert_eq!(
+        progress[1]["result"],
+        json!([{"a\u{FFFD}b": "made\u{FFFD}up", "literal": "made\\u0000up"}])
+    );
+}
+
+#[tokio::test]
 async fn monthly_budget_checks_new_session_turns_but_allows_replays() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(3600), 3).await;
     let sessions = harness.sessions();

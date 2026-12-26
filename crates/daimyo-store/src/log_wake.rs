@@ -80,7 +80,11 @@ pub(crate) async fn mark_replaced_event(
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     let event_type = if named { event_type } else { "other" };
-    mark(conn, &format!("{REPLACED_EVENT}{task}:{sequence}:{event_type}")).await
+    mark(
+        conn,
+        &format!("{REPLACED_EVENT}{task}:{sequence}:{event_type}"),
+    )
+    .await
 }
 
 /// Logs the replaced-event marks among `marks` and returns the wakes.

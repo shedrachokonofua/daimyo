@@ -34,7 +34,12 @@ pub fn text_opt(value: Option<&str>) -> Option<Cow<'_, str>> {
 /// [`text`] for a `text[]` column.
 pub fn texts(values: &[String]) -> Cow<'_, [String]> {
     if values.iter().any(|value| value.contains('\0')) {
-        Cow::Owned(values.iter().map(|value| text(value).into_owned()).collect())
+        Cow::Owned(
+            values
+                .iter()
+                .map(|value| text(value).into_owned())
+                .collect(),
+        )
     } else {
         Cow::Borrowed(values)
     }

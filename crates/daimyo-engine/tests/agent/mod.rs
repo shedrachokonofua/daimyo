@@ -454,6 +454,24 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
                 .boxed();
         }
     };
+    if input["emitNul"].as_bool().unwrap_or(false) {
+        // Output holding real U+0000, made up by the agent so that no stored
+        // input has already been cleaned.
+        let tool_result = status_event(
+            &task_id,
+            TaskState::Working,
+            json!({"type": "tool_result", "id": "call-1", "ok": true, "summary": "done",
+                "result": [{"a\0b": "made\0up", "literal": "made\\u0000up"}]}),
+            false,
+        );
+        let done = status_event(
+            &task_id,
+            TaskState::Completed,
+            json!({"result": {"text": "made\0up"}}),
+            true,
+        );
+        return futures::stream::iter([opening, working, tool_result, done]).boxed();
+    }
     if live_deltas {
         let deltas = ["text", "reasoning", "tool_args", "tool_output"]
             .into_iter()
