@@ -43,6 +43,39 @@ use crate::machine::{TaskInput, next_state};
 /// item resets the count.
 const MALFORMED_BOUND: u32 = 3;
 
+/// Marker stored inside `backend_handle` while a committed durable resume
+/// waits for its replacement handle (§8.7).
+const DURABLE_RESUME_PENDING_KEY: &str = "durable_resume_pending";
+
+/// Whether `row` already spent a resume whose replacement handle is not yet
+/// persisted.
+fn resume_pending(row: &tasks::TaskRow) -> bool {
+    row.backend_handle
+        .as_ref()
+        .and_then(|value| value.get(DURABLE_RESUME_PENDING_KEY))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Copies `handle` with `durable_resume_pending: true` so the old handle stays
+/// readable for grant recovery and teardown while adoption skips reattach.
+fn mark_resume_pending(handle: Option<&Value>) -> Value {
+    let mut map = handle
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    map.insert(DURABLE_RESUME_PENDING_KEY.to_owned(), Value::Bool(true));
+    Value::Object(map)
+}
+
+/// Whether `value` contains real backend handle fields beyond the pending
+/// resume marker.
+fn has_real_handle(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|map| map.keys().any(|k| k != DURABLE_RESUME_PENDING_KEY))
+}
+
 /// The first wait before a lost durable task is relaunched (§8.7).
 const RESUME_RETRY_FIRST: Duration = Duration::from_secs(1);
 
@@ -369,6 +402,18 @@ impl Supervisor {
     async fn run(&mut self, shutdown: &CancellationToken) -> SuperviseOutcome {
         let mut outcome = match self.row.state {
             TaskState::Admitted => self.start(shutdown).await,
+            // A pending durable resume already spent its budget and event:
+            // relaunch from the journal without reattaching to the old run.
+            TaskState::Running if resume_pending(&self.row) => {
+                if self.cancel_requested().await? {
+                    self.end_without_agent(false).await
+                } else if self.past_deadline() {
+                    self.end_without_agent(true).await
+                } else {
+                    self.resume_recorded = true;
+                    self.resume(shutdown).await
+                }
+            }
             // A task that was waiting for cluster capacity holds no instance
             // yet: its launch resumes instead of a reattach.
             TaskState::Starting if self.row.backend_handle.is_none() => self.start(shutdown).await,
@@ -1902,9 +1947,10 @@ impl Supervisor {
         }
         let task = self.task_id()?;
         let mut tx = self.claimed_tx().await?;
-        let recorded = crate::interruption::resumed_for(&mut tx, &task, &why)
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let recorded = resume_pending(&self.row)
+            || crate::interruption::resumed_for(&mut tx, &task, &why)
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
         drop(tx);
         self.resume_recorded = recorded;
         self.interruption = Some(why);
@@ -1946,12 +1992,28 @@ impl Supervisor {
         // The replacement pod is a new instance: a later loss checks it
         // instead of treating this bound as still in force.
         self.unresponsive = false;
-        self.note_unreported().await;
+        let pending = self.resume_recorded;
+        if pending {
+            if self.interruption.is_none() {
+                let task = self.task_id()?;
+                let mut tx = self.claimed_tx().await?;
+                self.interruption = crate::interruption::last_resumed(&mut tx, &task)
+                    .await
+                    .map_err(|err| StepError::Failed(err.to_string()))?;
+            }
+        } else {
+            self.note_unreported().await;
+        }
         let task = self.task_id()?;
         // The handle of the lost run, and the grants it held: read and delete
         // it as soon as the reason is stored, since a runner that cut the run
         // waits for the delete.
-        let old_handle = self.row.backend_handle.clone().map(Handle);
+        let old_handle = self
+            .row
+            .backend_handle
+            .clone()
+            .filter(has_real_handle)
+            .map(Handle);
         let used = if std::mem::take(&mut self.resume_recorded) {
             self.row.resumes_used
         } else {
@@ -1959,6 +2021,16 @@ impl Supervisor {
             let used = tasks::bump_resumes(&mut tx, &task)
                 .await
                 .map_err(|err| StepError::Failed(err.to_string()))?;
+            let pending_handle = mark_resume_pending(self.row.backend_handle.as_ref());
+            sqlx::query(
+                "UPDATE tasks SET a2a_task_id = NULL, backend_handle = $2, updated_at = now() \
+                 WHERE id = $1",
+            )
+            .bind(task.as_str())
+            .bind(&pending_handle)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
             let cloud = self.events.resumed(used, self.interruption.as_ref());
             let subject = self.events.event_subject();
             task_events::append_progress(&mut tx, &task, cloud, &subject)
@@ -1967,6 +2039,8 @@ impl Supervisor {
             tx.commit()
                 .await
                 .map_err(|err| StepError::Failed(err.to_string()))?;
+            self.row.backend_handle = Some(pending_handle);
+            self.row.a2a_task_id = None;
             if let Some(why) = &self.interruption {
                 crate::interruption::log_stored(&task, why);
             }

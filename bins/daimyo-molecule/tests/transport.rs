@@ -367,6 +367,7 @@ impl DeleteEvents {
 /// between committing `resumed` and deleting the cut run.
 struct ObservingBackend {
     inner: MoleculeBackend,
+    replacement: Arc<Mutex<Option<Arc<MoleculeBackend>>>>,
     handles: Arc<Mutex<Vec<MoleculeHandle>>>,
     skip_first_finish: Arc<AtomicBool>,
     skipped_finish: Arc<AtomicBool>,
@@ -377,15 +378,22 @@ struct ObservingBackend {
 #[async_trait]
 impl Backend for ObservingBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        if self.second_start_gated.load(Ordering::SeqCst)
-            && !self.handles.lock().expect("lock").is_empty()
-        {
+        let is_relaunch = !self.handles.lock().expect("lock").is_empty();
+        if self.second_start_gated.load(Ordering::SeqCst) && is_relaunch {
             self.block_second_start.notified().await;
             return Err(LaunchError::Handle(
                 "simulated crash before second launch".to_owned(),
             ));
         }
-        let (handle, url) = self.inner.start(spec).await?;
+        let replacement = if is_relaunch {
+            self.replacement.lock().expect("lock").clone()
+        } else {
+            None
+        };
+        let (handle, url) = match replacement.as_deref() {
+            Some(backend) => backend.start(spec).await?,
+            None => self.inner.start(spec).await?,
+        };
         let parsed = MoleculeHandle::from_json(&handle.0)?;
         self.handles.lock().expect("lock").push(parsed);
         Ok((handle, url))
@@ -523,8 +531,8 @@ struct World {
     expected_cause: Arc<Mutex<Option<InterruptionCause>>>,
     skip_first_finish: Arc<AtomicBool>,
     skipped_finish: Arc<AtomicBool>,
-    block_second_start: Arc<tokio::sync::Notify>,
     second_start_gated: Arc<AtomicBool>,
+    replacement_backend: Arc<Mutex<Option<Arc<MoleculeBackend>>>>,
 }
 
 impl World {
@@ -578,12 +586,14 @@ impl World {
         let skipped_finish = Arc::new(AtomicBool::new(false));
         let block_second_start = Arc::new(tokio::sync::Notify::new());
         let second_start_gated = Arc::new(AtomicBool::new(false));
+        let replacement_backend = Arc::new(Mutex::new(None));
         let backend = Arc::new(ObservingBackend {
             inner: MoleculeBackend::new(runners),
+            replacement: replacement_backend.clone(),
             handles: handles.clone(),
             skip_first_finish: skip_first_finish.clone(),
             skipped_finish: skipped_finish.clone(),
-            block_second_start: block_second_start.clone(),
+            block_second_start,
             second_start_gated: second_start_gated.clone(),
         });
 
@@ -650,9 +660,43 @@ impl World {
             expected_cause,
             skip_first_finish,
             skipped_finish,
-            block_second_start,
             second_start_gated,
+            replacement_backend,
         }
+    }
+
+    async fn start_replacement_runner(&self) -> support::Runner {
+        let (components, _) = support::agent().expect("molecule-agent component required");
+        let runner = support::runner(components, "daimyo-molecule-2", 0);
+        let app = router(App {
+            pool: Arc::clone(&runner.pool),
+            token: Arc::from(TOKEN),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind replacement runner");
+        let addr = listener.local_addr().expect("replacement runner addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let backend = Arc::new(MoleculeBackend::new(MoleculeRunners::new(
+            "127.0.0.1".to_owned(),
+            addr.port(),
+            TOKEN.to_owned(),
+        )));
+        *self.replacement_backend.lock().expect("lock") = Some(backend);
+        runner
+    }
+
+    async fn expire_lease(&self, task: &TaskId) {
+        let mut conn = PgConnection::connect(&self.owner_url).await.expect("conn");
+        let sql = "UPDATE tasks SET lease_expires_at = now() - interval '1 second' WHERE id = $1";
+        sqlx::query(sql)
+            .bind(task.as_str())
+            .execute(&mut conn)
+            .await
+            .expect("expire lease");
+        let _ = conn.close().await;
     }
 
     fn principal(&self) -> Principal {
@@ -1189,6 +1233,15 @@ async fn hanging_journal_sync_reports_unsynced_within_8s_without_later_writes() 
     let turn_id = world.session_turns(&sid).await[0].id.clone();
 
     world.s3.set_hang_puts(true);
+    // `begin_turn` and the tool-intent flush already synced earlier state, so
+    // leave new workspace work for the cut's journal sync to upload.
+    let wl = sid.to_string();
+    std::fs::write(
+        world.runner.runs.join(&wl).join("work/dirty.txt"),
+        b"unsynced cut work",
+    )
+    .expect("write dirty file");
+    let puts_before = world.s3.put_started.load(Ordering::SeqCst);
     let started = Instant::now();
     world.runner.pool.drain(Duration::from_millis(50)).await;
     let elapsed = started.elapsed();
@@ -1203,17 +1256,16 @@ async fn hanging_journal_sync_reports_unsynced_within_8s_without_later_writes() 
     assert_eq!(report_line["cause"], "drain_timeout");
 
     // Verify the runner actually tried to write to the hanging journal sink
-    // and completed zero writes after the cut abandoned the sync.
+    // during the cut and completed zero writes after the cut abandoned it.
     assert!(
-        world.s3.put_started.load(Ordering::SeqCst) > 0,
-        "expected runner to attempt a journal PUT"
+        world.s3.put_started.load(Ordering::SeqCst) > puts_before,
+        "expected cut journal sync to attempt a PUT"
     );
     assert!(
         world.s3.puts_after(started).is_empty(),
         "abandoned sync wrote to journal after cut"
     );
 
-    let wl = sid.to_string();
     let dels = world.deletes.for_workload(&wl);
     assert!(!dels.is_empty());
     assert!(dels[0].dir_existed_before_delete);
@@ -1283,8 +1335,17 @@ async fn unacknowledged_cut_removes_run_on_time_and_server_stores_unreachable() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_restarts_once() {
-    let _logs = support::Logs::install(Duration::from_secs(60));
+async fn durable_task_restarts_once_when_old_run_still_present() {
+    run_durable_restart_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_task_restarts_once_after_old_run_removed() {
+    run_durable_restart_case(true).await;
+}
+
+async fn run_durable_restart_case(wait_for_run_removal: bool) {
+    let logs = support::Logs::install(Duration::from_secs(60));
     let world = World::new(
         0,
         Some(DurabilitySpec {
@@ -1293,10 +1354,12 @@ async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_rest
         }),
     )
     .await;
+    // Relaunch must not depend on the draining runner.
+    let _replacement = world.start_replacement_runner().await;
     *world.expected_cause.lock().expect("lock") = Some(InterruptionCause::DrainTimeout);
     // Simulate a server crash right after committing `resumed` and before
     // `DELETE`: the first `finish` fails and the second `start` is held so
-    // Postgres still points at the cut run.
+    // Postgres still points at the cut run with `durable_resume_pending`.
     world.skip_first_finish.store(true, Ordering::SeqCst);
     world.second_start_gated.store(true, Ordering::SeqCst);
 
@@ -1318,24 +1381,47 @@ async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_rest
             world.skipped_finish.load(Ordering::SeqCst)
         })
         .await;
-    assert_eq!(world.task_row(&tid).await.resumes_used, 1);
+    let row = world.task_row(&tid).await;
+    assert_eq!(row.resumes_used, 1);
+    assert_eq!(
+        row.backend_handle
+            .as_ref()
+            .and_then(|value| value.get("durable_resume_pending")),
+        Some(&json!(true))
+    );
     assert!(
         !world.s3.keys().is_empty(),
         "journal sink should hold pre-cut events"
     );
+    let run_dir = world.runner.runs.join(tid.to_string());
     assert!(
-        world.runner.runs.join(tid.to_string()).exists(),
+        run_dir.exists(),
         "cut run must still exist while DELETE has not arrived"
     );
 
-    // Stop supervisor 1 while `backend_handle` still points at the cut run.
+    // Abort supervisor 1 while `backend_handle` still holds the cut run and
+    // `durable_resume_pending: true`.
     shutdown1.cancel();
-    world.block_second_start.notify_waiters();
     let _ = loop_task1.await;
 
-    // Supervisor 2 adopts the task, resubscribes, receives the same cut report
-    // a second time, skips double-bumping `resumes_used`, sends `DELETE`, and
-    // completes with the single resume budget of 1.
+    if wait_for_run_removal {
+        // Crash case: the 18 s runner deadline removes the old run before
+        // supervisor 2 adopts the expired lease.
+        world
+            .wait_for("cut run removed on deadline", || !run_dir.exists())
+            .await;
+        let _ = drain_task.await;
+        assert!(
+            logs.lines("runner cut report not acknowledged")
+                .iter()
+                .any(|l| l["task_id"] == tid.as_str()),
+            "missing runner cut report not acknowledged log"
+        );
+    } else {
+        assert!(run_dir.exists(), "old run must still be present");
+    }
+
+    world.expire_lease(&tid).await;
     world.second_start_gated.store(false, Ordering::SeqCst);
     let shutdown2 = CancellationToken::new();
     let loop_task2 = tokio::spawn(Engine::new(world.deps.clone()).run(shutdown2.clone()));
@@ -1349,28 +1435,37 @@ async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_rest
                 row.resumes_used, 1,
                 "duplicate cut report must restart once"
             );
+            assert!(
+                row.backend_handle
+                    .as_ref()
+                    .and_then(|value| value.get("durable_resume_pending"))
+                    .is_none(),
+                "replacement handle must clear durable_resume_pending"
+            );
             completed = true;
             break;
         }
         assert_ne!(
             row.state,
             TaskState::Lost,
-            "duplicate cut report exhausted max_resumes=1: {:?}",
+            "pending resume exhausted max_resumes=1: {:?}",
             row.failure_message
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
         completed,
-        "durable task did not complete after duplicate cut report"
+        "durable task did not complete after pending resume recovery"
     );
 
-    let _ = drain_task.await;
-    let wl = tid.to_string();
-    let dels = world.deletes.for_workload(&wl);
-    assert!(!dels.is_empty());
-    assert!(dels[0].dir_existed_before_delete);
-    assert!(dels[0].reason_committed_before_delete);
+    if !wait_for_run_removal {
+        let _ = drain_task.await;
+        let wl = tid.to_string();
+        let dels = world.deletes.for_workload(&wl);
+        assert!(!dels.is_empty());
+        assert!(dels[0].dir_existed_before_delete);
+        assert!(dels[0].reason_committed_before_delete);
+    }
 
     let resumed = world.resumed_events(&tid).await;
     assert_eq!(resumed.len(), 1);
