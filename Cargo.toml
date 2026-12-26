@@ -27,6 +27,14 @@ sha2 = { opt-level = 3 }
 sqlx-core = { opt-level = 3 }
 sqlx-postgres = { opt-level = 3 }
 zstd-sys = { opt-level = 3 }
+# The component compiler, optimized even in tests: a test that runs a real
+# agent component spends minutes compiling it otherwise.
+cranelift-codegen = { opt-level = 3 }
+cranelift-frontend = { opt-level = 3 }
+regalloc2 = { opt-level = 3 }
+wasmparser = { opt-level = 3 }
+wasmtime-environ = { opt-level = 3 }
+wasmtime-internal-cranelift = { opt-level = 3 }
 
 # Panics must unwind: the server catches them at its isolation boundaries
 # (CEL parsing, axum handlers, supervised background loops) and keeps

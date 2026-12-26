@@ -17,6 +17,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tracing_subscriber::fmt::MakeWriter;
 
+/// The logs of the test process, once installed.
+static LOGS: OnceLock<Logs> = OnceLock::new();
+
 /// A temporary directory, removed with the value.
 pub struct TempDir(pub PathBuf);
 
@@ -73,7 +76,6 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A runner over its own directories.
 pub struct Runner {
     pub pool: Arc<Pool>,
-    pub runs: PathBuf,
     _tmp: TempDir,
 }
 
@@ -81,14 +83,13 @@ pub fn runner(components: &Path, name: &str, max_run_disk_bytes: u64) -> Runner 
     let tmp = TempDir::new();
     let own = tmp.0.join("components");
     copy_dir(components, &own);
-    let runs = tmp.0.join("runs");
     let config = RunnerConfig {
         listen: "127.0.0.1:0".parse().expect("address"),
         metrics_addr: None,
         token_file: PathBuf::from("/dev/null"),
         name: name.to_owned(),
         components: own,
-        runs: runs.clone(),
+        runs: tmp.0.join("runs"),
         max_runs: 8,
         context_window: 200_000,
         spawn_max_depth: 2,
@@ -100,8 +101,7 @@ pub fn runner(components: &Path, name: &str, max_run_disk_bytes: u64) -> Runner 
         cache: Default::default(),
     };
     Runner {
-        pool: Pool::load(&config).expect("runner"),
-        runs,
+        pool: Arc::new(Pool::load(&config).expect("runner")),
         _tmp: tmp,
     }
 }
@@ -142,6 +142,13 @@ impl Upstream {
         let app = axum::Router::new()
             .route("/v1/chat/completions", post(complete))
             .route("/mcp", post(mcp))
+            // The API stores a job report and answers with the job.
+            .route(
+                "/v1/sessions/{session}/job-events",
+                post(|axum::Json(report): axum::Json<Value>| async move {
+                    axum::Json(report["job"].clone())
+                }),
+            )
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -212,9 +219,19 @@ async fn mcp(
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "fake", "version": "1"},
         }),
-        Some("tools/list") => json!({"tools": ["echo", "hang"].map(|name| {
-            json!({"name": name, "description": "a tool", "inputSchema": {"type": "object"}})
-        })}),
+        // Enough tools that the runner lists none directly: the model reaches
+        // them through its wrapper call.
+        Some("tools/list") => {
+            let tools: Vec<Value> = ["echo".to_owned(), "hang".to_owned()]
+                .into_iter()
+                .chain((0..40).map(|n| format!("filler_{n}")))
+                .map(|name| {
+                    json!({"name": name, "description": "a tool",
+                        "inputSchema": {"type": "object"}})
+                })
+                .collect();
+            json!({ "tools": tools })
+        }
         Some("tools/call") => {
             if message["params"]["name"] == "hang" {
                 let key = message["params"]["arguments"]["key"]
@@ -268,7 +285,6 @@ impl Logs {
     /// Installs the runner's subscriber, with its tool-call layer reporting
     /// every `every`, for the whole test process.
     pub fn install(every: Duration) -> &'static Self {
-        static LOGS: OnceLock<Logs> = OnceLock::new();
         LOGS.get_or_init(|| {
             let logs = Logs::default();
             let subscriber = daimyo_telemetry::subscriber_with(
@@ -300,7 +316,9 @@ pub async fn until(what: &str, done: impl Fn() -> bool) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     });
-    waited
-        .await
-        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    if waited.await.is_err() {
+        let logs = LOGS.get().map(|logs| logs.0.lock().expect("lock").clone());
+        eprintln!("{}", String::from_utf8_lossy(&logs.unwrap_or_default()));
+        panic!("timed out waiting for {what}");
+    }
 }

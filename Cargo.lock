@@ -1836,6 +1836,7 @@ dependencies = [
  "clap",
  "daimyo-a2a",
  "daimyo-archive",
+ "daimyo-engine",
  "daimyo-exec",
  "daimyo-expr",
  "daimyo-launcher",

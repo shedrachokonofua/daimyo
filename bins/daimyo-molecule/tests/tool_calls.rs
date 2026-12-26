@@ -92,6 +92,11 @@ fn spec(session: &SessionId, image: &str, upstream: &str) -> LaunchSpec {
                 token: SecretString::new("key"),
                 fallbacks: Default::default(),
             },
+            IssuedGrant::DaimyoApi {
+                name: "daimyo".to_owned(),
+                upstream: upstream.parse().expect("url"),
+                token: SecretString::new("token"),
+            },
             IssuedGrant::Mcp {
                 name: "fake".to_owned(),
                 upstream: format!("{upstream}/mcp").parse().expect("url"),
@@ -115,11 +120,12 @@ fn spec(session: &SessionId, image: &str, upstream: &str) -> LaunchSpec {
             "requests": {"cpu": "100m", "memory": "256Mi"}
         }))
         .expect("resources"),
-        env: BTreeMap::new(),
+        env: BTreeMap::from([("DAIMYO_JOB_GENERATION".to_owned(), "1".to_owned())]),
         grants,
         config_bundle: json!({"harness": {
             "kind": "molecule", "model": "moira/strong", "systemPrompt": "Do as asked.",
             "tools": {"bash": true, "files": true, "web": false},
+            "backgroundJobs": {"enabled": true},
             "operations": [{"name": "chat", "structured": false}]
         }}),
         deadline: Utc::now() + chrono::TimeDelta::minutes(10),
@@ -221,11 +227,19 @@ fn open_reports(logs: &Logs, task: &TaskId) -> Vec<Value> {
 }
 
 /// No report of `task`'s hanging call arrives over three intervals.
-async fn assert_quiet(logs: &Logs, task: &TaskId) {
+async fn assert_quiet(logs: &Logs, task: &TaskId, after: &str) {
     tokio::time::sleep(EVERY).await;
     let seen = open_reports(logs, task).len();
     tokio::time::sleep(EVERY * 3).await;
-    assert_eq!(open_reports(logs, task).len(), seen, "the reports go on");
+    if open_reports(logs, task).len() != seen {
+        for line in logs.lines("tool call still running") {
+            eprintln!("{line}");
+        }
+        for line in logs.lines("tool call started") {
+            eprintln!("{line}");
+        }
+        panic!("the reports go on after {after}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -284,7 +298,7 @@ async fn open_tool_calls_are_reported_until_they_end() {
 
     // Completion.
     upstream.release("one");
-    assert_quiet(logs, &task).await;
+    assert_quiet(logs, &task, "completion").await;
     session.idle().await;
 
     // Job stop.
@@ -300,7 +314,7 @@ async fn open_tool_calls_are_reported_until_they_end() {
     assert_ne!(second, job);
     session.turn(format!("stop {second}")).await;
     session.idle().await;
-    assert_quiet(logs, &task).await;
+    assert_quiet(logs, &task, "job stop").await;
 
     // Turn cancel.
     let (task, a2a) = session.turn("foreground three".to_owned()).await;
@@ -308,7 +322,7 @@ async fn open_tool_calls_are_reported_until_they_end() {
     until("a report", || !open_reports(logs, &task).is_empty()).await;
     assert_eq!(open_reports(logs, &task)[0]["molecule.agent.path"], "root");
     session.run.cancel(&a2a).await.expect("cancel");
-    assert_quiet(logs, &task).await;
+    assert_quiet(logs, &task, "turn cancel").await;
     session.idle().await;
 
     // Run removal, with a job still in its call.
@@ -317,7 +331,7 @@ async fn open_tool_calls_are_reported_until_they_end() {
     session.idle().await;
     until("a report", || !open_reports(logs, &task).is_empty()).await;
     runner.pool.remove(&workload).await;
-    assert_quiet(logs, &task).await;
+    assert_quiet(logs, &task, "run removal").await;
 
     for message in ["tool call started", "tool call still running"] {
         assert!(

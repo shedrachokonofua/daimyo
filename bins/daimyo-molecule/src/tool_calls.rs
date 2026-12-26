@@ -13,7 +13,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::field::{Field, Visit};
-use tracing::instrument::WithSubscriber as _;
 use tracing::span::{Attributes, Id};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::Layer;
@@ -179,7 +178,7 @@ where
                     path: fields.take("molecule.agent.path"),
                     name: fields.take("gen_ai.tool.name"),
                 };
-                runtime.spawn(report.run(updates).with_current_subscriber());
+                runtime.spawn(report.run(updates));
                 self.open().insert(
                     id.clone(),
                     Open {
