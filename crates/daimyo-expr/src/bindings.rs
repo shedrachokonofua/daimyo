@@ -245,7 +245,8 @@ impl Scope {
 fn path_of(e: &IdedExpr) -> Option<Vec<String>> {
     let (base, field) = match &e.expr {
         Node::Ident(n) => return Some(vec![n.clone()]),
-        Node::Select(s) => (&*s.operand, s.field.clone()),
+        // `has(a.b)` lowers to `Select { test: true }` and returns a bool, not `a.b`.
+        Node::Select(s) if !s.test => (&*s.operand, s.field.clone()),
         Node::Call(c) if c.func_name == "_[_]" => {
             let [base, key] = c.args.as_slice() else {
                 return None;
@@ -261,4 +262,57 @@ fn path_of(e: &IdedExpr) -> Option<Vec<String>> {
     let mut p = path_of(base)?;
     p.push(field);
     Some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn has_presence_test_is_not_a_value_selection() {
+        let expr = Expr::compile("has(event.payload.result.answer.verdict)").unwrap();
+        let present = Scope::new().with_event(json!({
+            "payload": {"result": {"answer": {"verdict": "approve"}}}
+        }));
+        let absent = Scope::new().with_event(json!({
+            "payload": {"result": {"answer": {}}}
+        }));
+        assert!(expr.eval_bool(&present, "when").unwrap());
+        assert!(!expr.eval_bool(&absent, "when").unwrap());
+
+        let refs = expr.binding_references().unwrap();
+        assert_eq!(refs.selection, None);
+        assert!(refs.comparisons.is_empty());
+        assert!(refs.roots.contains("event"));
+        assert!(
+            !refs.paths.contains(
+                &["event", "payload", "result", "answer", "verdict"].map(String::from)[..]
+            )
+        );
+        assert!(
+            refs.paths
+                .contains(&["event", "payload", "result", "answer"].map(String::from)[..])
+        );
+
+        let compared = Expr::compile("has(event.payload.result.answer.verdict) == true").unwrap();
+        let compared_refs = compared.binding_references().unwrap();
+        assert_eq!(compared_refs.selection, None);
+        assert!(compared_refs.comparisons.is_empty());
+
+        let negated = Expr::compile("!has(event.payload.ok)").unwrap();
+        assert!(!negated.accepts_failure(false));
+
+        let bare = Expr::compile("event.payload.result.answer.verdict").unwrap();
+        assert_eq!(
+            bare.binding_references().unwrap().selection,
+            Some(vec![
+                "event".into(),
+                "payload".into(),
+                "result".into(),
+                "answer".into(),
+                "verdict".into(),
+            ])
+        );
+    }
 }
