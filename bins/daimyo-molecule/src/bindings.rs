@@ -371,6 +371,7 @@ impl PolicyHook for Policy {
         let call = if call.name == MCP_CALL {
             match unwrap_mcp_call(&call.args_json) {
                 Ok((name, args_json)) => {
+                    crate::tool_calls::wrapped(&call.id, &name);
                     unwrapped = ToolCall {
                         id: call.id.clone(),
                         name,

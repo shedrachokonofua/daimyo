@@ -6,13 +6,16 @@
 //! and the event with `final: true` is the [`Terminal`].
 
 use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 
 use daimyo_types::contract::{AgentEvent, Blocked, TaskMessage};
+use daimyo_types::interruption::{RUNNER_CUT_METADATA_KEY, RunnerCut};
 use daimyo_types::task::FailureReason;
 use futures::{Stream, StreamExt};
 use reqwest::Client;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -62,8 +65,45 @@ pub enum Terminal {
     Canceled,
 }
 
-/// A stream of [`StreamItem`]s from `message/stream` or `tasks/resubscribe`.
-pub type A2aStream = Pin<Box<dyn Stream<Item = Result<StreamItem, A2aError>> + Send>>;
+type Items = Pin<Box<dyn Stream<Item = Result<StreamItem, A2aError>> + Send>>;
+
+/// The items of one streaming call.
+pub struct A2aStream {
+    items: Items,
+    cut: Arc<OnceLock<RunnerCut>>,
+}
+
+impl A2aStream {
+    /// The runner's report that it cut this run. Set once the stream has
+    /// yielded the [`Terminal::Canceled`] that carried it.
+    pub fn runner_cut(&self) -> Option<&RunnerCut> {
+        self.cut.get()
+    }
+
+    /// A stream that never yields.
+    pub fn pending() -> Self {
+        Self {
+            items: Box::pin(futures::stream::pending()),
+            cut: Arc::default(),
+        }
+    }
+
+    /// The same stream with `first` yielded before the rest, so a caller that
+    /// read ahead can hand the whole stream on.
+    #[must_use]
+    pub fn prepend(mut self, first: StreamItem) -> Self {
+        self.items = Box::pin(futures::stream::iter([Ok(first)]).chain(self.items));
+        self
+    }
+}
+
+impl Stream for A2aStream {
+    type Item = Result<StreamItem, A2aError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.items.as_mut().poll_next(cx)
+    }
+}
 
 /// Client for one agent's JSON-RPC endpoint.
 #[derive(Clone, Debug)]
@@ -278,7 +318,12 @@ impl A2aClient {
             )));
         }
         let body = response.bytes_stream();
-        Ok(Box::pin(map_stream(Box::pin(sse::decode_responses(body)))))
+        let cut = Arc::new(OnceLock::new());
+        let items = map_stream(Box::pin(sse::decode_responses(body)), cut.clone());
+        Ok(A2aStream {
+            items: Box::pin(items),
+            cut,
+        })
     }
 
     /// A POST to the agent endpoint carrying the task's `traceparent` (§15.4).
@@ -324,22 +369,25 @@ fn rpc_error(body: &str) -> Option<A2aError> {
 /// also yielded as an `Event`. A malformed frame fails only that item;
 /// consumers may log it and continue. Unknown agent event types are skipped;
 /// malformed known events and contract violations end the stream.
-fn map_stream<S>(responses: S) -> impl Stream<Item = Result<StreamItem, A2aError>>
+fn map_stream<S>(
+    responses: S,
+    cut: Arc<OnceLock<RunnerCut>>,
+) -> impl Stream<Item = Result<StreamItem, A2aError>>
 where
     S: Stream<Item = Result<JsonRpcResponse<StreamResult>, A2aError>> + Unpin,
 {
     let started = false;
     let finished = false;
     futures::stream::unfold(
-        (responses, started, finished),
-        |(mut responses, mut started, mut finished)| async move {
+        (responses, started, finished, cut),
+        |(mut responses, mut started, mut finished, cut)| async move {
             if finished {
                 return None;
             }
             loop {
                 let response = match responses.next().await {
                     None if started => {
-                        return Some((Err(A2aError::Truncated), (responses, started, true)));
+                        return Some((Err(A2aError::Truncated), (responses, started, true, cut)));
                     }
                     None => return None,
                     Some(result) => result,
@@ -347,19 +395,19 @@ where
                 let response = match response {
                     Ok(response) => response,
                     Err(error @ A2aError::Malformed(_)) => {
-                        return Some((Err(error), (responses, started, finished)));
+                        return Some((Err(error), (responses, started, finished, cut)));
                     }
-                    Err(error) => return Some((Err(error), (responses, started, true))),
+                    Err(error) => return Some((Err(error), (responses, started, true, cut))),
                 };
                 if let Some(error) = &response.error {
-                    return Some((Err(A2aError::rpc(error)), (responses, started, true)));
+                    return Some((Err(A2aError::rpc(error)), (responses, started, true, cut)));
                 }
                 let Some(result) = response.result else {
                     return Some((
                         Err(A2aError::Malformed(
                             "response has neither result nor error".to_owned(),
                         )),
-                        (responses, started, finished),
+                        (responses, started, finished, cut),
                     ));
                 };
                 match result {
@@ -367,7 +415,7 @@ where
                         started = true;
                         return Some((
                             Ok(StreamItem::Started { task_id: task.id }),
-                            (responses, started, finished),
+                            (responses, started, finished, cut),
                         ));
                     }
                     StreamResult::Task(_) => {}
@@ -376,7 +424,7 @@ where
                         if let Some(item) = map_artifact(&event) {
                             return Some((
                                 Ok(StreamItem::Event(item)),
-                                (responses, started, finished),
+                                (responses, started, finished, cut),
                             ));
                         }
                     }
@@ -384,24 +432,29 @@ where
                         Ok(MapOutcome::Event(item)) => {
                             return Some((
                                 Ok(StreamItem::Event(item)),
-                                (responses, started, finished),
+                                (responses, started, finished, cut),
                             ));
                         }
                         Ok(MapOutcome::TextDelta(item)) => {
                             return Some((
                                 Ok(StreamItem::TextDelta(item)),
-                                (responses, started, finished),
+                                (responses, started, finished, cut),
                             ));
                         }
                         Ok(MapOutcome::Terminal(terminal)) => {
                             finished = true;
+                            if terminal == Terminal::Canceled
+                                && let Some(report) = runner_cut(&event)
+                            {
+                                cut.set(report).ok();
+                            }
                             return Some((
                                 Ok(StreamItem::Terminal(terminal)),
-                                (responses, started, finished),
+                                (responses, started, finished, cut),
                             ));
                         }
                         Ok(MapOutcome::Ignore) => {}
-                        Err(error) => return Some((Err(error), (responses, started, true))),
+                        Err(error) => return Some((Err(error), (responses, started, true, cut))),
                     },
                 }
             }
@@ -414,6 +467,15 @@ enum MapOutcome {
     TextDelta(AgentEvent),
     Terminal(Terminal),
     Ignore,
+}
+
+/// The cut report a `canceled` final carries, if it is one. An unreadable
+/// report is a plain cancellation, logged.
+fn runner_cut(event: &TaskStatusUpdateEvent) -> Option<RunnerCut> {
+    let value = event.metadata.as_ref()?.get(RUNNER_CUT_METADATA_KEY)?;
+    RunnerCut::deserialize(value)
+        .inspect_err(|error| tracing::warn!(%error, "unreadable runner cut report"))
+        .ok()
 }
 
 /// Maps an A2A `artifact-update` frame carrying inline structured JSON data
@@ -601,13 +663,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_canceled_final_with_the_report_is_a_runner_cut() {
+        let canceled = |metadata: Value| {
+            frame(json!({
+                "kind": "status-update", "taskId": "a2a-1", "contextId": "c-1",
+                "status": {"state": "canceled"}, "final": true, "metadata": metadata
+            }))
+        };
+        let report = json!({
+            "at": "2026-12-23T16:58:11Z", "cause": "disk_cap",
+            "runner": "daimyo-molecule-1", "journalSynced": false,
+        });
+        for (metadata, cut) in [
+            (json!({RUNNER_CUT_METADATA_KEY: report}), true),
+            (json!({}), false),
+            (Value::Null, false),
+        ] {
+            let found = Arc::new(OnceLock::new());
+            let items: Vec<_> =
+                map_stream(futures::stream::iter([canceled(metadata)]), found.clone())
+                    .collect()
+                    .await;
+            // A reader that knows nothing of cuts sees a cancel either way.
+            assert!(matches!(
+                items.as_slice(),
+                [Ok(StreamItem::Terminal(Terminal::Canceled))]
+            ));
+            assert_eq!(found.get().is_some(), cut);
+        }
+    }
+
+    #[tokio::test]
     async fn unknown_event_types_are_skipped_before_completion() {
         let frames = vec![
             status_frame(json!({"type": "future_event", "text": 42}), false),
             status_frame(json!({"type": "text", "text": "final text"}), false),
             status_frame(json!({"result": {"ok": true}}), true),
         ];
-        let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+        let items: Vec<_> = map_stream(futures::stream::iter(frames), Arc::default())
+            .collect()
+            .await;
         assert_eq!(items.len(), 2);
         assert!(matches!(
             &items[0],
@@ -632,7 +727,9 @@ mod tests {
             status_frame(json!({"type": "text", "text": "complete"}), false),
             status_frame(json!({"result": {}}), true),
         ];
-        let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+        let items: Vec<_> = map_stream(futures::stream::iter(frames), Arc::default())
+            .collect()
+            .await;
         assert_eq!(items.len(), 3);
         assert!(matches!(
             &items[0],
@@ -673,7 +770,7 @@ mod tests {
             ),
             status_frame(json!({"result": {"answer": "done"}}), true),
         ];
-        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames))
+        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames), Arc::default())
             .map(|item| item.expect("no stream error"))
             .collect()
             .await;
@@ -714,7 +811,9 @@ mod tests {
                 status_frame(data, false),
                 status_frame(json!({"result": {}}), true),
             ];
-            let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+            let items: Vec<_> = map_stream(futures::stream::iter(frames), Arc::default())
+                .collect()
+                .await;
             assert_eq!(items.len(), 1);
             assert!(
                 matches!(&items[0], Err(A2aError::Contract(message)) if message == "result payload arrived before the final event"),
@@ -731,7 +830,9 @@ mod tests {
             status_frame(json!({"type": "done", "result": {"ok": true}}), false),
             status_frame(json!({"result": {}}), true),
         ];
-        let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+        let items: Vec<_> = map_stream(futures::stream::iter(frames), Arc::default())
+            .collect()
+            .await;
         assert_eq!(items.len(), 1);
         assert!(
             matches!(&items[0], Err(A2aError::Contract(message)) if message == "`done` event was not final"),
@@ -755,7 +856,9 @@ mod tests {
                 status_frame(data, false),
                 status_frame(json!({"result": {}}), true),
             ];
-            let items: Vec<_> = map_stream(futures::stream::iter(frames)).collect().await;
+            let items: Vec<_> = map_stream(futures::stream::iter(frames), Arc::default())
+                .collect()
+                .await;
             assert_eq!(items.len(), 1);
             assert!(matches!(&items[0], Err(A2aError::Malformed(_))));
         }
@@ -807,7 +910,7 @@ mod tests {
                 "final": true
             })),
         ];
-        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames))
+        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames), Arc::default())
             .map(|item| item.expect("no malformed item"))
             .collect()
             .await;
@@ -882,7 +985,7 @@ mod tests {
                 "final": true
             })),
         ];
-        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames))
+        let items: Vec<StreamItem> = map_stream(futures::stream::iter(frames), Arc::default())
             .map(|item| item.expect("no malformed item"))
             .collect()
             .await;

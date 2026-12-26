@@ -29,6 +29,7 @@ use daimyo_types::grants::GrantsFile;
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, TaskId,
 };
+use daimyo_types::interruption::Interruption;
 use daimyo_types::workload::Workload;
 
 use daimyo_types::session::SessionState;
@@ -335,6 +336,9 @@ const LIVE_PUBLISH_TIMEOUT: Duration = Duration::from_millis(100);
 /// The longest a session waits before it is claimed again after its
 /// supervisor failed; the base is capped at 250 ms and doubles per failure.
 const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(60);
+/// The cap for a session on a molecule runner. A runner that cuts a run keeps
+/// it for 20 s: a supervision that failed has to reattach inside that window.
+const RUNNER_BACKOFF_CAP: Duration = Duration::from_secs(5);
 /// How many times in a row a session's pod may fail to start before its
 /// queued turns fail (`start`). Retry bases remain at most 250 ms even when
 /// the idle scan backstop is configured much longer.
@@ -544,11 +548,23 @@ impl SessionEngine {
             Err(err) => {
                 let attempt = failures.entry(session.clone()).or_default();
                 *attempt += 1;
-                let backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
+                let mut backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
+                if backoff > RUNNER_BACKOFF_CAP && self.on_a_runner(&session).await {
+                    backoff = RUNNER_BACKOFF_CAP;
+                }
                 warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
                 self.defer(&session, backoff).await
             }
         }
+    }
+
+    /// Whether the session's pod is a run on a molecule runner.
+    async fn on_a_runner(&self, session: &SessionId) -> bool {
+        let Ok(mut conn) = self.deps.store.engine_conn().await else {
+            return false;
+        };
+        let row = sessions::get(&mut conn, session).await.ok().flatten();
+        row.is_some_and(|row| crate::interruption::on_a_runner(row.pod_handle.as_ref()))
     }
 
     /// Warms cold sessions that hold a pending job completion (§11a.9).
@@ -1011,6 +1027,9 @@ struct Guard {
     adopt: Vec<tasks::TaskRow>,
     /// Replayed agent events a reattach skips, those already stored (§8.5).
     replay_skip: u64,
+    /// Why the pod's run was lost, from the report or the confirmation until
+    /// the turns it left are settled.
+    interruption: Option<Interruption>,
     /// Persisted resume intent awaiting a replacement pod.
     resume_turn: Option<tasks::TaskRow>,
     resume: Option<TaskResume>,
@@ -1127,6 +1146,7 @@ impl Guard {
             mounted_assignment_explicit: false,
             adopt: Vec::new(),
             replay_skip: 0,
+            interruption: None,
             resume_turn: None,
             resume: None,
             cold_resume: None,
@@ -1474,6 +1494,20 @@ impl Guard {
                         Box::pin(self.drive_turn(&url, turn.clone(), delivery, shutdown)).await;
                     self.active_turn = None;
                     match turn_result {
+                        // The runner cut the turn's run and said why: the pod is
+                        // lost, whatever the runner still answers.
+                        Ok(()) if self.interruption.is_some() => {
+                            self.cold_resume = None;
+                            self.adopt.clear();
+                            let resuming = self.note_pod_gone().await?;
+                            if !resuming && self.go_cold_unless_queued(None).await? {
+                                return Ok(());
+                            }
+                            let Some(relaunched) = self.ensure_pod().await? else {
+                                return Ok(());
+                            };
+                            url = relaunched;
+                        }
                         Ok(()) => {
                             // The cold-resume span's first turn is over (§15.4): if
                             // no agent event ended it — a canceled turn, a lost pod —
@@ -2012,6 +2046,7 @@ impl Guard {
                     return Ok(Some(url));
                 }
                 Ok(None) => {
+                    self.interruption = crate::interruption::unreachable(&handle);
                     // Durable turns resume first (§8.7); otherwise apply the
                     // established lost/cold behavior (D-K2-4).
                     for turn in self.in_flight_turns().await? {
@@ -2030,6 +2065,7 @@ impl Guard {
                     if let Err(err) = self.deps.backend.finish(&handle).await {
                         warn!(session = %self.row.id, error = %err, "cleaning up the gone session pod failed");
                     }
+                    self.interruption = None;
                     // Going cold is decided again under the session's lock: a
                     // turn queued since `lose_inflight` keeps the session hot,
                     // and this pod is relaunched for it.
@@ -2936,6 +2972,12 @@ impl Guard {
                     Ok(f) => f,
                     Err(e) => break Err(e.into()),
                 };
+            if self.interruption.is_some() {
+                // Nothing else is asked of a cut pod: its run waits for the
+                // delete that follows the stored reason.
+                self.active_turn = None;
+                return Ok(());
+            }
             if flow == TurnFlow::Ended {
                 break Ok(());
             }
@@ -3427,9 +3469,7 @@ impl Guard {
             baseline = baseline.max(self.progress_before_resume(&task).await?);
         }
         self.replay_skip = stored.saturating_sub(baseline);
-        let reattached: A2aStream =
-            Box::pin(futures::stream::iter(vec![Ok(opening)]).chain(stream));
-        Ok(reattached)
+        Ok(stream.prepend(opening))
     }
 
     /// The agent events of `task` the store holds (§8.5).
@@ -3662,6 +3702,12 @@ impl Guard {
                         }
                         StreamItem::Terminal(terminal) => {
                             self.agent_work = None;
+                            if terminal == Terminal::Canceled
+                                && let Some(cut) = stream.runner_cut()
+                            {
+                                self.interruption = Some(cut.interruption.clone());
+                                return Ok(TurnFlow::Ended);
+                            }
                             return Box::pin(
                                 self.finish_turn(client, task, turn, events, terminal),
                             )
@@ -5350,12 +5396,15 @@ impl Guard {
         daimyo_store::task_events::append_progress(
             &mut tx,
             &task,
-            events.resumed(used),
+            events.resumed(used, self.interruption.as_ref()),
             &events.event_subject(),
         )
         .await?;
         sessions::set_pod_handle(&mut tx, &session, None).await?;
         tx.commit().await?;
+        if let Some(why) = &self.interruption {
+            crate::interruption::log_stored(&task, why);
+        }
         self.row.pod_handle = None;
         Ok(true)
     }
@@ -5388,8 +5437,23 @@ impl Guard {
                     Ok(calls) => calls,
                     Err(reason) => {
                         warn!(session = %self.row.id, task_id = %turn.id, error = %reason, "the journal could not be read; the turn is not resumed");
-                        self.lose_turns(std::slice::from_ref(turn), Some(UNRESUMABLE))
-                            .await?;
+                        let task = turn.task_id().map_err(|e| e.to_string())?;
+                        let mut conn = self
+                            .deps
+                            .store
+                            .engine_conn()
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let why = crate::interruption::last_resumed(&mut conn, &task)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        drop(conn);
+                        self.lose_turns(
+                            std::slice::from_ref(turn),
+                            why.as_ref(),
+                            Some(UNRESUMABLE),
+                        )
+                        .await?;
                         return Ok(None);
                     }
                 }
@@ -5419,7 +5483,8 @@ impl Guard {
         let (accepted, undelivered): (Vec<_>, Vec<_>) = turns
             .into_iter()
             .partition(|turn| turn.a2a_task_id.is_some());
-        self.lose_turns(&accepted, None).await?;
+        self.lose_turns(&accepted, self.interruption.as_ref(), None)
+            .await?;
         self.requeue_undelivered(&undelivered).await?;
         let session = self.session().map_err(SupError::Other)?;
         let mut tx = self.deps.store.engine_tx().await?;
@@ -5529,6 +5594,9 @@ impl Guard {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return Ok(false);
         };
+        if self.interruption.is_none() {
+            self.interruption = crate::interruption::unreachable(&handle);
+        }
         for turn in self.in_flight_turns().await? {
             self.fallback_steers(&turn.id, None).await?;
         }
@@ -5546,6 +5614,7 @@ impl Guard {
                 "cleaning up the gone idle session pod failed"
             );
         }
+        self.interruption = None;
         Ok(resuming)
     }
 
@@ -5660,8 +5729,14 @@ impl Guard {
     async fn lose_turns(
         &self,
         turns: &[tasks::TaskRow],
+        why: Option<&Interruption>,
         message: Option<&str>,
     ) -> Result<(), SupError> {
+        let message = match (why, message) {
+            (Some(why), Some(message)) => Some(format!("{}; {message}", why.message())),
+            (Some(why), None) => Some(why.message()),
+            (None, message) => message.map(str::to_owned),
+        };
         let session = self.session().map_err(SupError::Other)?;
         let mut tx = self.deps.store.engine_tx().await?;
         // Existing-session writes take S before T, as queue/interrupt/close do.
@@ -5680,7 +5755,7 @@ impl Guard {
                 Some(FailureReason::Lost),
                 TaskPatch {
                     ended: true,
-                    failure_message: message.map(str::to_owned),
+                    failure_message: message.clone(),
                     ..TaskPatch::default()
                 },
                 events.state(TaskState::Lost, Some(FailureReason::Lost)),
@@ -5696,6 +5771,11 @@ impl Guard {
             sessions::touch(&mut tx, &session).await?;
         }
         tx.commit().await?;
+        if let Some(why) = why {
+            for task in &lost {
+                crate::interruption::log_stored(task, why);
+            }
+        }
         crate::completion::settle_admitted_calls(&self.deps, &calls).await;
         for task in &lost {
             self.settle_terminal(task).await;
@@ -5721,7 +5801,7 @@ impl Guard {
     ) -> Result<(), SupError> {
         let session = self.session().map_err(SupError::Other)?;
         warn!(%session, %error, "session pod did not start");
-        self.lose_turns(&self.in_flight_turns().await?, None)
+        self.lose_turns(&self.in_flight_turns().await?, None, None)
             .await?;
         self.tear_down().await;
         let mut tx = self.deps.store.engine_tx().await?;

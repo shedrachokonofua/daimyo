@@ -21,6 +21,9 @@ pub struct RunnerConfig {
     pub listen: SocketAddr,
     /// File holding the bearer token the engine authenticates with.
     pub token_file: PathBuf,
+    /// The name cut reports and handles carry: the pod name.
+    #[serde(default = "default_name")]
+    pub name: String,
     /// Directory of components: `molecule-agent.wasm` plus the command
     /// components (`git.wasm`, `coreutils.wasm` with its `.names`, …).
     pub components: PathBuf,
@@ -144,6 +147,14 @@ fn default_memory_cache_max_bytes() -> u64 {
 
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 8090))
+}
+
+fn default_name() -> String {
+    // Kubernetes sets the hostname of a pod to its name.
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "daimyo-molecule".to_owned())
 }
 
 fn default_max_runs() -> usize {

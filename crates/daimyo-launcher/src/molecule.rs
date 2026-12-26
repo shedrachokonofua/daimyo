@@ -612,6 +612,9 @@ pub struct RunInfo {
     /// runners that predate capability advertisement).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// The runner's pod name. Absent from older runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_name: Option<String>,
 }
 
 impl RunInfo {
@@ -708,6 +711,9 @@ pub struct MoleculeHandle {
     pub boot_id: String,
     /// The run's A2A capability URL.
     pub url: String,
+    /// The runner's pod name. Absent from older handles and runners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_name: Option<String>,
 }
 
 impl MoleculeHandle {
@@ -726,6 +732,17 @@ impl MoleculeHandle {
         handle.runner_url()?;
         handle.a2a_url()?;
         Ok(handle)
+    }
+
+    /// What names the runner to a reader: its pod name, or else the host of
+    /// its URL.
+    pub fn runner_label(&self) -> String {
+        self.runner_name.clone().unwrap_or_else(|| {
+            self.runner_url()
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_else(|| self.runner.clone())
+        })
     }
 
     /// The runner's base URL.
@@ -1043,6 +1060,7 @@ impl Backend for MoleculeBackend {
                         runner: runner.runner_str,
                         boot_id: info.boot_id,
                         url,
+                        runner_name: info.runner_name,
                     };
                     let url = handle.a2a_url()?;
                     if !required.is_empty() {

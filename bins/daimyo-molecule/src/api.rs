@@ -117,10 +117,11 @@ async fn runner_readyz(State(app): State<App>) -> Response {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "bootId": app.pool.boot_id,
-                "ready": false,
-                "draining": true
-            })),
+                    "bootId": app.pool.boot_id,
+            "runnerName": app.pool.name,
+                    "ready": false,
+                    "draining": true
+                })),
         )
             .into_response()
     } else {
@@ -424,6 +425,8 @@ enum RpcError {
     OkStatus(JsonRpcError),
     Conflict(JsonRpcError),
     ServiceUnavailable(JsonRpcError),
+    /// The run is being cut: answered as a run this runner no longer holds.
+    Gone,
 }
 
 impl From<JsonRpcError> for RpcError {
@@ -533,6 +536,7 @@ async fn rpc(
             Json(JsonRpcResponse::<Value>::failure(id, error)),
         )
             .into_response(),
+        Err(RpcError::Gone) => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -618,6 +622,7 @@ fn task_error(error: RunError) -> RpcError {
             CODE_TASK_NOT_CANCELABLE,
             "task cannot be canceled",
         )),
+        RunError::Cut => RpcError::Gone,
         RunError::NotSteerable => RpcError::OkStatus(JsonRpcError::new(
             -32003,
             "task is not steerable for this operation",

@@ -12,6 +12,7 @@ use daimyo_molecule::api::{App, router};
 use daimyo_molecule::config::{DEFAULT_PATH, PATH_ENV, RunnerConfig};
 use daimyo_molecule::metrics;
 use daimyo_molecule::pool::Pool;
+use daimyo_molecule::tool_calls;
 use daimyo_molecule::verify::{
     DEFAULT_ORGS, VerifyOptions, parse_orgs, read_component_pin_file, verify_cold_launch,
 };
@@ -113,7 +114,11 @@ async fn main() -> ExitCode {
     }
 
     let endpoint = std::env::var(daimyo_types::contract::env::OTLP_TRACES_ENDPOINT).ok();
-    let telemetry = daimyo_telemetry::init("daimyo-molecule", endpoint.as_deref());
+    let telemetry = daimyo_telemetry::init_with(
+        "daimyo-molecule",
+        endpoint.as_deref(),
+        tool_calls::layer(tool_calls::REPORT_EVERY),
+    );
     let code = match serve(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

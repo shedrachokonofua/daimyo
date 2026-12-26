@@ -20,6 +20,7 @@ pub mod git_route;
 pub mod grant_scope;
 pub mod grants;
 pub mod ids;
+pub mod interruption;
 pub mod jobs;
 pub mod machine;
 pub mod memory;

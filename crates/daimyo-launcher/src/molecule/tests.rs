@@ -301,6 +301,7 @@ async fn start_run(
         boot_id: fake.boot_id.clone(),
         path: format!("/a2a/{workload}/s3cr3t"),
         capabilities: fake.capabilities.clone(),
+        runner_name: None,
     };
     *fake.grants.lock().unwrap() = grants;
     fake.runs.lock().unwrap().insert(workload, info.clone());
@@ -1371,4 +1372,18 @@ async fn a_mixed_pool_launches_restricted_grants_only_on_the_reporting_runner() 
     }
     assert!(old.starts().is_empty());
     assert_eq!(new.starts().len(), 8);
+}
+
+/// A handle stored before runners reported their name still parses, and the
+/// URL host names its runner.
+#[test]
+fn a_handle_without_a_runner_name_is_named_by_its_host() {
+    let stored = serde_json::json!({
+        "runtime": "molecule", "task": "t1", "runner": "http://10.0.0.7:8080",
+        "bootId": "boot-1", "url": "http://10.0.0.7:8080/a2a/t1/secret",
+    });
+    let handle = crate::MoleculeHandle::from_json(&stored).expect("an old handle");
+    assert_eq!(handle.runner_name, None);
+    assert_eq!(handle.runner_label(), "10.0.0.7");
+    assert_eq!(serde_json::to_value(&handle).expect("json"), stored);
 }
