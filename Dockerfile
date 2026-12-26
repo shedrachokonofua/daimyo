@@ -43,10 +43,12 @@ RUN MOLECULE_GIT_URL="$MOLECULE_GIT_URL" bash scripts/prepare-molecule.sh
 # Planner: dependency recipe for the chef layer.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS planner
+# Mount the whole download home so concurrent Cargo processes coordinate
+# through the same package-cache lock files. Keep installed tools in the image.
+ENV CARGO_HOME=/var/cache/cargo
 WORKDIR /src
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo install --locked --version 0.1.71 cargo-chef
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
+    cargo install --root /usr/local/cargo --locked --version 0.1.71 cargo-chef
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml .cargo/config.toml
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
@@ -58,6 +60,7 @@ RUN cargo chef prepare --recipe-path /tmp/recipe.json
 # Cacher: third-party deps compiled once, reused across source edits.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS cacher
+ENV CARGO_HOME=/var/cache/cargo
 WORKDIR /src
 ENV SQLX_OFFLINE=true \
     CARGO_TERM_COLOR=never
@@ -69,8 +72,7 @@ COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molec
 # CI maintains separate registry caches. Match the final Cargo targets so
 # a native cache miss does not compile Wasmtime. Direct builds keep all bins.
 ARG DAIMYO_COOK=all
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     case "$DAIMYO_COOK" in \
         native) set -- --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar ;; \
         molecule) set -- --bin daimyo-molecule ;; \
@@ -97,8 +99,7 @@ COPY .sqlx/ .sqlx/
 # in the registry cache. The sidecar shares this build on main and tags.
 FROM native-sources AS native-compiler
 ARG DAIMYO_GIT_SHA
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     cargo build --release --locked --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar \
     && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked \
        -p daimyo-exec --target x86_64-unknown-linux-gnu \
@@ -117,8 +118,7 @@ COPY --from=native-compiler /out/ /src/target/release/
 # The sidecar image also carries the static daimyo-exec that swarm sandbox
 # pods install into their containers (any class image, any libc).
 FROM native-sources AS builder-sidecar
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     cargo build --release --bin daimyo-sidecar \
     && strip target/release/daimyo-sidecar \
     && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release \
@@ -128,8 +128,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && ls -la target/release/daimyo-sidecar target/release/daimyo-exec
 
 FROM native-sources AS builder-server
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     cargo build --release --bin daimyo-server \
     && strip target/release/daimyo-server \
     && ls -la target/release/daimyo-server
@@ -137,8 +136,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM native-sources AS builder-ctl
 # The commit daimyoctl pairs its default conformance sidecar image with.
 ARG DAIMYO_GIT_SHA=""
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     cargo build --release --bin daimyoctl \
     && strip target/release/daimyoctl \
     && ls -la target/release/daimyoctl
@@ -152,6 +150,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # the bookworm builder's, so this stage is separate from `cacher`/`builder`.
 # ---------------------------------------------------------------------------
 FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS components-base
+ENV CARGO_HOME=/var/cache/cargo
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -168,8 +167,7 @@ COPY --from=molecule-source /src/.daimyo-sources/molecule/tools/ /molecule/tools
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/jq/ /molecule/commands/jq/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/rg/ /molecule/commands/rg/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/sqlite3/ /molecule/commands/sqlite3/
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     --mount=type=cache,target=/root/.cache \
     cd /molecule \
     && bash tools/fetch-tool.sh wasi-sdk \
@@ -186,8 +184,7 @@ FROM components-base AS components-git
 COPY --from=molecule-source /src/.daimyo-sources/molecule/tools/ /molecule/tools/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/wit/ /molecule/wit/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/git/ /molecule/commands/git/
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     --mount=type=cache,target=/root/.cache \
     cd /molecule \
     && bash tools/fetch-tool.sh wasi-sdk \
@@ -201,8 +198,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 FROM components-base AS components-python3
 COPY --from=molecule-source /src/.daimyo-sources/molecule/wit/ /molecule/wit/
 COPY --from=molecule-source /src/.daimyo-sources/molecule/commands/python3/ /molecule/commands/python3/
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     --mount=type=cache,target=/root/.cache \
     cd /molecule \
     && bash commands/python3/build.sh \
@@ -227,8 +223,7 @@ RUN --mount=type=cache,target=/root/.cache \
 # a 30+ minute coreutils or molecule-host recompile.
 FROM components-base AS components-coreutils
 ARG WASMTIME_VERSION=48.0.3
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     cargo install coreutils@=0.12.0 --locked --no-default-features --features feat_wasm \
       --target wasm32-wasip2 --root /opt/coreutils-wasm \
     && mkdir -p /out \
@@ -243,8 +238,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 # without touching coreutils or molecule-host.
 FROM components-base AS components-agent
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ /molecule/
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     --mount=type=cache,target=/root/.cache \
     cd /molecule \
     && bash commands/bash/build.sh \
@@ -281,8 +275,7 @@ RUN cd /molecule/target/components \
     && ls -la . agents
 
 FROM native-sources AS builder-molecule
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     cargo build --release --bin daimyo-molecule \
     && strip target/release/daimyo-molecule \
     && ls -la target/release/daimyo-molecule
