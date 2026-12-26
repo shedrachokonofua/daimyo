@@ -1310,12 +1310,11 @@ pub struct MovedDeadline {
 
 /// Reads the queue wait metadata of `task`, returning `None` if it never waited for a place.
 pub async fn task_queue_info(conn: &mut PgConnection, task: &str) -> Result<Option<TaskQueueInfo>> {
-    let row: Option<(Option<bool>, Option<i64>)> = sqlx::query_as(
-        "SELECT queue_started, queue_waited_secs FROM tasks WHERE id = $1",
-    )
-    .bind(task)
-    .fetch_optional(conn)
-    .await?;
+    let row: Option<(Option<bool>, Option<i64>)> =
+        sqlx::query_as("SELECT queue_started, queue_waited_secs FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_optional(conn)
+            .await?;
     Ok(match row {
         Some((Some(started), Some(waited_secs))) => Some(TaskQueueInfo {
             started,

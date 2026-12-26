@@ -1067,10 +1067,7 @@ impl Guard {
     /// Settles a pending turn immediately as `canceled` when cancellation was
     /// already requested (for example, withdrawn on machine state exit), so it
     /// neither waits for a lease-group place nor launches a pod.
-    async fn cancel_pending_if_requested(
-        &self,
-        turn: &mut tasks::TaskRow,
-    ) -> Result<bool, String> {
+    async fn cancel_pending_if_requested(&self, turn: &mut tasks::TaskRow) -> Result<bool, String> {
         let task = turn.task_id().map_err(|e| format!("{e}"))?;
         let mut tx = self
             .deps

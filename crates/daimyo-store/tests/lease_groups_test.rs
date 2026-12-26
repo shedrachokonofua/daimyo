@@ -1054,16 +1054,34 @@ async fn machine_state_deadline_excludes_queue_wait_and_accumulates_two_turns() 
         groups::stand(&mut db.conn, &t1).await.unwrap(),
         groups::Standing::Wait
     );
-    sqlx::query("UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1")
-        .bind(t1.as_str())
-        .execute(&mut db.conn)
-        .await
-        .unwrap();
-    insert_machine_instance(&mut db.conn, "m-acc", "studying", Some(t1.as_str()), 120, -60).await;
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t1.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    insert_machine_instance(
+        &mut db.conn,
+        "m-acc",
+        "studying",
+        Some(t1.as_str()),
+        120,
+        -60,
+    )
+    .await;
 
     // (a) While t1 waits, take_due_timers must not return or delete @timeout.
-    assert!(machines::take_due_timers(&mut db.conn, Utc::now(), 64).await.unwrap().is_empty());
-    assert_eq!(machines::timers(&mut db.conn, "m-acc").await.unwrap().len(), 1);
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        machines::timers(&mut db.conn, "m-acc").await.unwrap().len(),
+        1
+    );
 
     // Free blocker so t1 starts.
     sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
@@ -1079,7 +1097,10 @@ async fn machine_state_deadline_excludes_queue_wait_and_accumulates_two_turns() 
 
     let timers = machines::timers(&mut db.conn, "m-acc").await.unwrap();
     let remaining = (timers[0].2 - Utc::now()).num_seconds();
-    assert!((55..=65).contains(&remaining), "expected ~60s left, got {remaining}s");
+    assert!(
+        (55..=65).contains(&remaining),
+        "expected ~60s left, got {remaining}s"
+    );
     let q1 = machines::task_queue_info(&mut db.conn, t1.as_str())
         .await
         .unwrap()
@@ -1106,11 +1127,13 @@ async fn machine_state_deadline_excludes_queue_wait_and_accumulates_two_turns() 
         groups::stand(&mut db.conn, &t2).await.unwrap(),
         groups::Standing::Wait
     );
-    sqlx::query("UPDATE leases SET created_at = now() - interval '90 seconds' WHERE holder_task_id = $1")
-        .bind(t2.as_str())
-        .execute(&mut db.conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '90 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t2.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
     sqlx::query(
         "UPDATE machine_instances SET waiting_since = now() - interval '210 seconds' WHERE id = 'm-acc'",
     )
@@ -1122,7 +1145,12 @@ async fn machine_state_deadline_excludes_queue_wait_and_accumulates_two_turns() 
         .await
         .unwrap();
 
-    assert!(machines::take_due_timers(&mut db.conn, Utc::now(), 64).await.unwrap().is_empty());
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
         .bind(blocker2.as_str())
         .execute(&mut db.conn)
@@ -1136,7 +1164,10 @@ async fn machine_state_deadline_excludes_queue_wait_and_accumulates_two_turns() 
 
     let timers = machines::timers(&mut db.conn, "m-acc").await.unwrap();
     let remaining = (timers[0].2 - Utc::now()).num_seconds();
-    assert!((55..=65).contains(&remaining), "expected ~60s left after retry, got {remaining}s");
+    assert!(
+        (55..=65).contains(&remaining),
+        "expected ~60s left after retry, got {remaining}s"
+    );
     let q2 = machines::task_queue_info(&mut db.conn, t2.as_str())
         .await
         .unwrap()
@@ -1149,14 +1180,19 @@ async fn machine_state_deadline_excludes_queue_wait_and_accumulates_two_turns() 
     .fetch_one(&mut db.conn)
     .await
     .unwrap();
-    assert_eq!(recorded, total_wait, "must sum both waits, not keep only last");
+    assert_eq!(
+        recorded, total_wait,
+        "must sum both waits, not keep only last"
+    );
 
     // (b) Running past the moved due time fires the timeout with accumulated wait.
     sqlx::query("UPDATE machine_timers SET due_at = now() - interval '1 second' WHERE instance_id = 'm-acc'")
         .execute(&mut db.conn)
         .await
         .unwrap();
-    let due = machines::take_due_timers(&mut db.conn, Utc::now(), 64).await.unwrap();
+    let due = machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+        .await
+        .unwrap();
     assert_eq!(due.len(), 1);
     let inst = machines::get(&mut db.conn, "m-acc").await.unwrap().unwrap();
     let meta = machines::timeout_meta(&mut db.conn, &inst).await.unwrap();
@@ -1179,11 +1215,13 @@ async fn machine_state_deadline_only_excludes_overlap_with_current_visit() {
     ));
     db.fill().await;
     // Joined queue 180s ago, but entered the current visit only 60s ago.
-    sqlx::query("UPDATE leases SET created_at = now() - interval '180 seconds' WHERE holder_task_id = $1")
-        .bind(t.as_str())
-        .execute(&mut db.conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '180 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
     insert_machine_instance(&mut db.conn, "m-ovl", "dest", Some(t.as_str()), 60, -10).await;
 
     assert!(matches!(
@@ -1196,12 +1234,18 @@ async fn machine_state_deadline_only_excludes_overlap_with_current_visit() {
     .fetch_one(&mut db.conn)
     .await
     .unwrap();
-    assert!((58..=65).contains(&recorded), "expected ~60s overlap, got {recorded}s");
+    assert!(
+        (58..=65).contains(&recorded),
+        "expected ~60s overlap, got {recorded}s"
+    );
     let q = machines::task_queue_info(&mut db.conn, t.as_str())
         .await
         .unwrap()
         .unwrap();
-    assert!((178..=185).contains(&q.waited_secs), "task records full queue wait");
+    assert!(
+        (178..=185).contains(&q.waited_secs),
+        "task records full queue wait"
+    );
 }
 
 #[tokio::test]
@@ -1221,12 +1265,22 @@ async fn unstarted_queue_exit_holds_timeout_until_wait_is_applied() {
         groups::stand(&mut db.conn, &t).await.unwrap(),
         groups::Standing::Wait
     );
-    sqlx::query("UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1")
-        .bind(t.as_str())
-        .execute(&mut db.conn)
-        .await
-        .unwrap();
-    insert_machine_instance(&mut db.conn, "m-exit", "studying", Some(t.as_str()), 120, -60).await;
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    insert_machine_instance(
+        &mut db.conn,
+        "m-exit",
+        "studying",
+        Some(t.as_str()),
+        120,
+        -60,
+    )
+    .await;
 
     // Cancel without starting: trigger captures unstarted wait and deletes lease.
     sqlx::query("UPDATE tasks SET state = 'canceled', ended_at = now() WHERE id = $1")
@@ -1242,7 +1296,12 @@ async fn unstarted_queue_exit_holds_timeout_until_wait_is_applied() {
     assert!((119..=125).contains(&q.waited_secs));
 
     // Before turn_ended applies the wait, take_due_timers must still hold back @timeout.
-    assert!(machines::take_due_timers(&mut db.conn, Utc::now(), 64).await.unwrap().is_empty());
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let moved = machines::apply_unstarted_queue_wait(&mut db.conn, "m-exit", t.as_str())
         .await
@@ -1251,7 +1310,10 @@ async fn unstarted_queue_exit_holds_timeout_until_wait_is_applied() {
     assert!((119..=125).contains(&moved.waited_secs));
     let due_at = moved.due_at.expect("timeout shifted");
     let remaining = (due_at - Utc::now()).num_seconds();
-    assert!((55..=65).contains(&remaining), "expected ~60s left, got {remaining}s");
+    assert!(
+        (55..=65).contains(&remaining),
+        "expected ~60s left, got {remaining}s"
+    );
 
     // Idempotent second call does not double-count.
     assert!(
@@ -1327,7 +1389,12 @@ async fn machine_awaited_turn_past_twice_overdue_ends_no_place() {
     assert!(waited.unwrap() >= 60);
 
     // @timeout stays held back so turnEnded cannot race a stale timeout.
-    assert!(machines::take_due_timers(&mut db.conn, Utc::now(), 64).await.unwrap().is_empty());
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // A non-machine-awaited turn is untouched by no_place expiry.
     let plain_state: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id = $1")

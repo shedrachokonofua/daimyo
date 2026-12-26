@@ -15619,21 +15619,27 @@ async fn machine_queue_wait_excludes_deadline_sums_retries_and_logs_timeout() {
         daimyo_store::lease_groups::Standing::Wait
     );
     // Back-date wait past the 60s state timeout.
-    sqlx::query("UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1")
-        .bind(t1.as_str())
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE machine_instances SET waiting_since = now() - interval '120 seconds' WHERE id = $1")
-        .bind(&view.instance_id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE machine_timers SET due_at = now() - interval '60 seconds' WHERE instance_id = $1")
-        .bind(&view.instance_id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t1.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_instances SET waiting_since = now() - interval '120 seconds' WHERE id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '60 seconds' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
 
     // (a) Reconcile must not time out the machine or emit the fired log.
     daimyo_engine::machine_host::tick(&harness.deps)
@@ -15666,7 +15672,10 @@ async fn machine_queue_wait_excludes_deadline_sums_retries_and_logs_timeout() {
     .await
     .unwrap();
     let left_t1 = (due_after_t1 - chrono::Utc::now()).num_seconds();
-    assert!((55..=65).contains(&left_t1), "expected full 60s after t1 wait, got {left_t1}s");
+    assert!(
+        (55..=65).contains(&left_t1),
+        "expected full 60s after t1 wait, got {left_t1}s"
+    );
     let w1: i64 = sqlx::query_scalar("SELECT queue_waited_secs FROM tasks WHERE id = $1")
         .bind(t1.as_str())
         .fetch_one(&mut conn)
@@ -15690,21 +15699,27 @@ async fn machine_queue_wait_excludes_deadline_sums_retries_and_logs_timeout() {
             .unwrap(),
         daimyo_store::lease_groups::Standing::Wait
     );
-    sqlx::query("UPDATE leases SET created_at = now() - interval '90 seconds' WHERE holder_task_id = $1")
-        .bind(t2.as_str())
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE machine_instances SET waiting_since = now() - interval '210 seconds' WHERE id = $1")
-        .bind(&view.instance_id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE machine_timers SET due_at = now() - interval '30 seconds' WHERE instance_id = $1")
-        .bind(&view.instance_id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '90 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t2.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_instances SET waiting_since = now() - interval '210 seconds' WHERE id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '30 seconds' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
     finish_task(&harness, &blocker2, "succeeded").await;
     fill_agents(&harness).await;
     assert!(matches!(
@@ -15721,11 +15736,13 @@ async fn machine_queue_wait_excludes_deadline_sums_retries_and_logs_timeout() {
     let expected_wait = w1 + w2;
 
     // (b) t2 runs past the moved due time -> state times out with sum of waits.
-    sqlx::query("UPDATE machine_timers SET due_at = now() - interval '1 second' WHERE instance_id = $1")
-        .bind(&view.instance_id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '1 second' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
     daimyo_engine::machine_host::tick(&harness.deps)
         .await
         .unwrap();
@@ -15817,16 +15834,20 @@ async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
             .unwrap(),
         daimyo_store::lease_groups::Standing::Wait
     );
-    sqlx::query("UPDATE leases SET created_at = now() - interval '65 seconds' WHERE holder_task_id = $1")
-        .bind(task.as_str())
-        .execute(&mut conn)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE machine_timers SET due_at = now() - interval '45 seconds' WHERE instance_id = $1")
-        .bind(&view.instance_id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '65 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(task.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '45 seconds' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
 
     fill_agents(&harness).await;
     daimyo_engine::machine_host::tick(&harness.deps)
@@ -16080,5 +16101,8 @@ async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
     .await
     .unwrap();
     assert!(!first_canceled, "started turn must not be withdrawn");
-    assert!(second_canceled, "pending turn behind running turn must be withdrawn");
+    assert!(
+        second_canceled,
+        "pending turn behind running turn must be withdrawn"
+    );
 }
