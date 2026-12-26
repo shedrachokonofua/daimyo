@@ -640,11 +640,22 @@ async fn only_one_publisher_holds_the_outbox_lock() {
     assert!(second.is_none(), "the second publisher does not");
 
     drop(first);
-    // The dedicated connection closes on drop, which releases the session lock.
-    let third = store
-        .try_advisory_lock(LockKey::Outbox)
-        .await
-        .expect("lock");
+    // The dedicated connection closes asynchronously on drop; poll briefly
+    // instead of relying on a new TLS handshake to hide the teardown latency.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let third = loop {
+        if let Some(guard) = store
+            .try_advisory_lock(LockKey::Outbox)
+            .await
+            .expect("lock")
+        {
+            break Some(guard);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert!(third.is_some(), "the lock is free once the holder stops");
 
     let shutdown = CancellationToken::new();

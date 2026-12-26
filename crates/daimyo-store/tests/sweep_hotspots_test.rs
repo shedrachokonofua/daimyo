@@ -71,6 +71,10 @@ async fn supervision_sweep_keeps_active_v2_instance_with_open_machine_approval()
     )
     .await
     .unwrap();
+    sqlx::query("UPDATE machine_instances SET needs_pump = false WHERE id = 'm-open-approval'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO approvals (id, org_id, project, kind, title, description, assignees, \
          form, decisions, state, expires_at, machine_instance_id, machine_key, machine_effect) \
