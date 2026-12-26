@@ -973,6 +973,8 @@ async fn two_messages_with_one_context_id_are_one_session() {
 
 #[tokio::test]
 async fn mcp_session_create_send_and_tail() {
+    use std::time::Duration;
+
     let fixture = Fixture::new().await;
     let token = fixture.token("alice");
     let mut headers = std::collections::HashMap::new();
@@ -1021,21 +1023,48 @@ async fn mcp_session_create_send_and_tail() {
 
     // With `wait`, the answer says whether the wait ran out with the turn
     // still running (§14.3).
-    let waited = mcp_tool(
+    let mut waiting = Box::pin(mcp_tool(
         &client,
         "session_send",
         json!({
             "sessionId": session, "input": { "text": "again" }, "wait": true,
             "idempotencyKey": "mcp-turn-2",
         }),
-    )
-    .await;
+    ));
+    // No supervisor completes the turn in this fixture. Wait until the server
+    // subscribes to the second task, after it has set the deadline. Jump
+    // only this test runtime's clock, keeping real I/O on either side.
+    let subscribed = async {
+        loop {
+            if let Some(task) = turns_of(&fixture, &session).await.get(1)
+                && daimyo_store::log_wake::subscribers_for(&fixture.store, &task.id) > 0
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        _ = &mut waiting => panic!("session_send answered before waiting for its task"),
+        ready = tokio::time::timeout(Duration::from_secs(10), subscribed) => {
+            ready.expect("session_send subscribes to the second task");
+        }
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::resume();
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("session_send answers after its deadline");
+    assert_eq!(waited["turn"], 2, "{waited}");
     assert_eq!(waited["waited"], true, "{waited}");
-    let terminal = waited["task"]["state"]
+    assert_eq!(waited["timedOut"], true, "{waited}");
+    let state = waited["task"]["state"]
         .as_str()
-        .and_then(|state| state.parse::<daimyo_types::task::TaskState>().ok())
-        .is_some_and(|state| state.is_terminal());
-    assert_eq!(waited["timedOut"], !terminal, "{waited}");
+        .expect("a task state")
+        .parse::<daimyo_types::task::TaskState>()
+        .expect("a known task state");
+    assert!(!state.is_terminal(), "{waited}");
 
     let tail = mcp_tool(
         &client,
