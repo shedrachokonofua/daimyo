@@ -178,6 +178,18 @@ impl Upstream {
             .iter()
             .any(|held| held == key)
     }
+
+    /// Number of model completion requests received.
+    #[allow(dead_code)]
+    pub fn calls(&self) -> usize {
+        self.state.calls.load(SeqCst)
+    }
+
+    /// All `hang` tool keys received so far.
+    #[allow(dead_code)]
+    pub fn hanging_keys(&self) -> Vec<String> {
+        self.state.hanging.lock().expect("lock").clone()
+    }
 }
 
 async fn complete(
@@ -311,6 +323,85 @@ impl Logs {
             .filter(|line| line["message"] == message)
             .collect()
     }
+
+    /// Short sanitized summary of the last 5 WARN/ERROR lines and lower-level
+    /// launch/engine error lines, each capped at 200 characters. Never prints
+    /// tokens or grant payloads.
+    pub fn failure_summary(&self) -> String {
+        let bytes = self.0.lock().expect("lock").clone();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut matched: Vec<String> = Vec::new();
+        for raw in text.lines() {
+            let Ok(line) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            let level = line["level"].as_str().unwrap_or("");
+            let msg = line["message"].as_str().unwrap_or("");
+            let lower = msg.to_ascii_lowercase();
+            let important = matches!(level, "WARN" | "ERROR")
+                || lower.contains("failed")
+                || lower.contains("error")
+                || lower.contains("denied")
+                || lower.contains("refused")
+                || lower.contains("unreachable")
+                || lower.contains("unreadable")
+                || lower.contains("rejected")
+                || lower.contains("did not");
+            if !important {
+                continue;
+            }
+            let target = line["target"].as_str().unwrap_or("");
+            let mut out = format!("{level} {target}: {msg}");
+            for key in [
+                "error",
+                "cause",
+                "runner",
+                "task_id",
+                "a2a_task_id",
+                "status",
+                "attempt",
+                "reason",
+                "detail",
+                "gen_ai.tool.name",
+            ] {
+                if let Some(val) = line.get(key)
+                    && !val.is_null()
+                {
+                    let val_str = val
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| val.to_string());
+                    out.push(' ');
+                    out.push_str(key);
+                    out.push('=');
+                    out.push_str(&val_str);
+                }
+            }
+            matched.push(truncate_chars(&out, 200));
+        }
+        let start = matched.len().saturating_sub(5);
+        let tail = &matched[start..];
+        if tail.is_empty() {
+            "logs: (none)".to_owned()
+        } else {
+            format!("logs (last {}):\n{}", tail.len(), tail.join("\n"))
+        }
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => format!("{}...", &text[..idx]),
+        None => text.to_owned(),
+    }
+}
+
+/// Sanitized WARN/ERROR summary from the installed test logger.
+#[allow(dead_code)]
+pub fn failure_summary() -> String {
+    LOGS.get()
+        .map(Logs::failure_summary)
+        .unwrap_or_else(|| "logs: (not installed)".to_owned())
 }
 
 /// Polls until `done`, for at most a minute.
@@ -322,8 +413,6 @@ pub async fn until(what: &str, done: impl Fn() -> bool) {
         }
     });
     if waited.await.is_err() {
-        let logs = LOGS.get().map(|logs| logs.0.lock().expect("lock").clone());
-        eprintln!("{}", String::from_utf8_lossy(&logs.unwrap_or_default()));
-        panic!("timed out waiting for {what}");
+        panic!("timed out waiting for {what}\n{}", failure_summary());
     }
 }

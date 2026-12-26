@@ -55,6 +55,7 @@ use daimyo_types::session::SessionClosedPolicy;
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
 use daimyo_types::tool_policy::McpTool;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::Connection as _;
 use sqlx::postgres::PgConnection;
 use tokio::io::copy_bidirectional;
@@ -122,7 +123,10 @@ struct SilentKeys(AtomicUsize);
 impl ModelKeys for SilentKeys {
     async fn create(&self, _req: ModelKeyRequest) -> daimyo_broker::Result<(String, SecretString)> {
         let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok((format!("key-{n}"), SecretString::new(format!("sk-test-{n}"))))
+        Ok((
+            format!("key-{n}"),
+            SecretString::new(format!("sk-test-{n}")),
+        ))
     }
     async fn delete(&self, _key_id: &str) -> daimyo_broker::Result<()> {
         Ok(())
@@ -218,6 +222,12 @@ type S3State = (
     Arc<AtomicUsize>,
 );
 
+const LAST_MODIFIED: &str = "Wed, 23 Dec 2026 16:58:11 GMT";
+
+fn etag_of(bytes: &[u8]) -> String {
+    format!("\"{}\"", hex::encode(Sha256::digest(bytes)))
+}
+
 async fn s3_put(
     State((objects, put_log, hang_puts, put_started)): State<S3State>,
     AxumPath((bucket, key)): AxumPath<(String, String)>,
@@ -227,13 +237,14 @@ async fn s3_put(
     if hang_puts.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+    let etag = etag_of(&body);
     let full = format!("{bucket}/{key}");
     objects
         .lock()
         .expect("lock")
         .insert(full.clone(), body.to_vec());
     put_log.lock().expect("lock").push((full, Instant::now()));
-    StatusCode::OK.into_response()
+    (StatusCode::OK, [(header::ETAG, etag)]).into_response()
 }
 
 async fn s3_get(
@@ -242,7 +253,20 @@ async fn s3_get(
 ) -> Response {
     let full = format!("{bucket}/{key}");
     match objects.lock().expect("lock").get(&full).cloned() {
-        Some(bytes) => (StatusCode::OK, bytes).into_response(),
+        Some(bytes) => {
+            let etag = etag_of(&bytes);
+            let len = bytes.len().to_string();
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_LENGTH, len),
+                    (header::ETAG, etag),
+                    (header::LAST_MODIFIED, LAST_MODIFIED.to_owned()),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -253,11 +277,19 @@ async fn s3_head(
 ) -> Response {
     let full = format!("{bucket}/{key}");
     match objects.lock().expect("lock").get(&full) {
-        Some(bytes) => (
-            StatusCode::OK,
-            [(header::CONTENT_LENGTH, bytes.len().to_string())],
-        )
-            .into_response(),
+        Some(bytes) => {
+            let etag = etag_of(bytes);
+            let len = bytes.len().to_string();
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_LENGTH, len),
+                    (header::ETAG, etag),
+                    (header::LAST_MODIFIED, LAST_MODIFIED.to_owned()),
+                ],
+            )
+                .into_response()
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -697,6 +729,88 @@ impl World {
             .map(|ev| ev.event.data)
             .collect()
     }
+
+    async fn diagnostic_state(&self) -> (String, bool) {
+        let handles = self.handles.lock().expect("lock").len();
+        let calls = self.upstream.calls();
+        let hangs = self.upstream.hanging_keys();
+        let deletes = self.deletes.0.lock().expect("lock").len();
+        let mut lines = Vec::new();
+        let mut any_terminal = false;
+        if let Ok(mut conn) = PgConnection::connect(&self.owner_url).await {
+            use sqlx::Row as _;
+            let task_rows = sqlx::query(
+                "SELECT id, state::text AS state, failure_reason::text AS failure_reason, \
+                        failure_message \
+                 FROM tasks ORDER BY created_at",
+            )
+            .fetch_all(&mut conn)
+            .await;
+            match task_rows {
+                Ok(rows) => {
+                    for row in rows {
+                        let id: String = row.try_get("id").unwrap_or_default();
+                        let state: String = row.try_get("state").unwrap_or_default();
+                        if matches!(
+                            state.as_str(),
+                            "succeeded" | "failed" | "lost" | "canceled" | "timed_out"
+                        ) {
+                            any_terminal = true;
+                        }
+                        let reason: Option<String> =
+                            row.try_get("failure_reason").unwrap_or_default();
+                        let msg: Option<String> =
+                            row.try_get("failure_message").unwrap_or_default();
+                        lines.push(format!(
+                            "task {id}: state={state} reason={reason:?} msg={msg:?}"
+                        ));
+                    }
+                }
+                Err(err) => lines.push(format!("task query failed: {err}")),
+            }
+            let _ = conn.close().await;
+        } else {
+            lines.push("db connect failed".to_owned());
+        }
+        lines.push(format!(
+            "handles={handles} model_calls={calls} hang_calls={hangs:?} deletes={deletes}"
+        ));
+        (lines.join("\n"), any_terminal)
+    }
+
+    async fn wait_for(&self, what: &str, done: impl Fn() -> bool) {
+        let waited = tokio::time::timeout(Duration::from_secs(60), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        if waited.await.is_err() {
+            let (state, _) = self.diagnostic_state().await;
+            let logs = support::failure_summary();
+            panic!("timed out waiting for {what}\n{state}\n{logs}");
+        }
+    }
+
+    async fn wait_until_hanging(&self, what: &str, done: impl Fn() -> bool) {
+        let started = Instant::now();
+        let mut last_check = Instant::now();
+        while !done() {
+            if last_check.elapsed() >= Duration::from_millis(200) {
+                last_check = Instant::now();
+                let (state, any_terminal) = self.diagnostic_state().await;
+                if any_terminal {
+                    let logs = support::failure_summary();
+                    panic!("task ended before {what}\n{state}\n{logs}");
+                }
+            }
+            if started.elapsed() >= Duration::from_secs(60) {
+                let (state, _) = self.diagnostic_state().await;
+                let logs = support::failure_summary();
+                panic!("timed out waiting for {what}\n{state}\n{logs}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
 }
 
 async fn seed_org_and_agent(
@@ -791,6 +905,7 @@ async fn seed_org_and_agent(
                 http: None,
                 mcp: Some(McpGrant {
                     optional: false,
+                    on_demand: false,
                     url: format!("{upstream_url}/mcp").parse().unwrap(),
                     auth: None,
                     tools: Some(vec![McpTool::Plain("*".to_owned())]),
@@ -886,10 +1001,11 @@ async fn drain_timeout_cuts_two_busy_turns_concurrently_and_stores_reason_before
 
     let s1 = world.create_session("hang d1").await;
     let s2 = world.create_session("hang d2").await;
-    support::until("both turns hanging", || {
-        world.upstream.hanging("d1") && world.upstream.hanging("d2")
-    })
-    .await;
+    world
+        .wait_until_hanging("both turns hanging", || {
+            world.upstream.hanging("d1") && world.upstream.hanging("d2")
+        })
+        .await;
 
     // Launch persisted runnerName in MoleculeHandle.
     let handles = world.handles.lock().expect("lock").clone();
@@ -977,7 +1093,9 @@ async fn disk_cap_cuts_busy_run_and_stores_reason_before_delete() {
     let loop_task = tokio::spawn(SessionEngine::new(world.deps.clone()).run(shutdown.clone()));
 
     let sid = world.create_session("hang disk1").await;
-    support::until("turn hanging", || world.upstream.hanging("disk1")).await;
+    world
+        .wait_until_hanging("turn hanging", || world.upstream.hanging("disk1"))
+        .await;
 
     let wl = sid.to_string();
     std::fs::write(
@@ -987,10 +1105,11 @@ async fn disk_cap_cuts_busy_run_and_stores_reason_before_delete() {
     .expect("write big file");
     world.runner.pool.check_disk_quotas().await;
 
-    support::until("turn marked lost", || {
-        !world.deletes.for_workload(&wl).is_empty() && !world.runner.runs.join(&wl).exists()
-    })
-    .await;
+    world
+        .wait_for("turn marked lost", || {
+            !world.deletes.for_workload(&wl).is_empty() && !world.runner.runs.join(&wl).exists()
+        })
+        .await;
     let dels = world.deletes.for_workload(&wl);
     assert!(dels[0].dir_existed_before_delete);
     assert!(dels[0].reason_committed_before_delete);
@@ -1019,7 +1138,9 @@ async fn disconnected_subscriber_resubscribes_and_replays_cut_report() {
     let loop_task = tokio::spawn(SessionEngine::new(world.deps.clone()).run(shutdown.clone()));
 
     let sid = world.create_session("hang replay1").await;
-    support::until("turn hanging", || world.upstream.hanging("replay1")).await;
+    world
+        .wait_until_hanging("turn hanging", || world.upstream.hanging("replay1"))
+        .await;
 
     // Sever the live SSE stream before the cut happens.
     world.relay.disconnect_all();
@@ -1058,7 +1179,9 @@ async fn hanging_journal_sync_reports_unsynced_within_8s_without_later_writes() 
     let loop_task = tokio::spawn(SessionEngine::new(world.deps.clone()).run(shutdown.clone()));
 
     let sid = world.create_session("hang jsync1").await;
-    support::until("turn hanging", || world.upstream.hanging("jsync1")).await;
+    world
+        .wait_until_hanging("turn hanging", || world.upstream.hanging("jsync1"))
+        .await;
     let turn_id = world.session_turns(&sid).await[0].id.clone();
 
     world.s3.set_hang_puts(true);
@@ -1105,7 +1228,9 @@ async fn unacknowledged_cut_removes_run_on_time_and_server_stores_unreachable() 
     let loop_task = tokio::spawn(SessionEngine::new(world.deps.clone()).run(shutdown.clone()));
 
     let sid = world.create_session("hang unack1").await;
-    support::until("turn hanging", || world.upstream.hanging("unack1")).await;
+    world
+        .wait_until_hanging("turn hanging", || world.upstream.hanging("unack1"))
+        .await;
     let turn_id = world.session_turns(&sid).await[0].id.clone();
 
     // Stop the engine supervisor so no DELETE ever arrives.
@@ -1175,17 +1300,20 @@ async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_rest
     let loop_task1 = tokio::spawn(Engine::new(world.deps.clone()).run(shutdown1.clone()));
 
     let tid = world.create_task("hang dur1").await;
-    support::until("durable task hanging", || world.upstream.hanging("dur1")).await;
+    world
+        .wait_until_hanging("durable task hanging", || world.upstream.hanging("dur1"))
+        .await;
 
     let pool_drain = world.runner.pool.clone();
     let drain_task = tokio::spawn(async move {
         pool_drain.drain(Duration::from_millis(50)).await;
     });
 
-    support::until("first resume committed and DELETE skipped", || {
-        world.skipped_finish.load(Ordering::SeqCst)
-    })
-    .await;
+    world
+        .wait_for("first resume committed and DELETE skipped", || {
+            world.skipped_finish.load(Ordering::SeqCst)
+        })
+        .await;
     assert_eq!(world.task_row(&tid).await.resumes_used, 1);
     assert!(
         !world.s3.keys().is_empty(),
