@@ -195,11 +195,26 @@ pub async fn sweep(c: &mut PgConnection) -> Result<Vec<(String, String)>> {
            AND EXISTS (SELECT FROM swarms w WHERE w.id=b.swarm_id FOR NO KEY UPDATE SKIP LOCKED)
          RETURNING b.swarm_id,b.id")
         .fetch_all(&mut *c).await?;
-    changes.extend(sqlx::query_as::<_,(String,String)>("UPDATE board_items b SET status='failed',version=version+1,failure=jsonb_build_object('reason','delivery_failed')
-       WHERE b.status='open' AND EXISTS (SELECT FROM session_job_deliveries d JOIN session_jobs j ON j.id=d.job_id
-         WHERE j.result->>'itemId'=b.id AND d.state='refused' AND d.created_at>=b.updated_at)
-           AND EXISTS (SELECT FROM swarms w WHERE w.id=b.swarm_id FOR NO KEY UPDATE SKIP LOCKED)
-         RETURNING b.swarm_id,b.id").fetch_all(&mut *c).await?);
+    changes.extend(
+        sqlx::query_as::<_, (String, String)>(
+            "UPDATE board_items b
+       SET status='failed',version=version+1,failure=jsonb_build_object('reason','delivery_failed')
+       FROM (
+           SELECT j.result->>'itemId' AS item_id, max(d.created_at) AS refused_at
+           FROM session_job_deliveries d
+           JOIN session_jobs j ON j.id=d.job_id
+           WHERE d.state='refused' AND j.result->>'itemId' IS NOT NULL
+           GROUP BY 1
+       ) r
+       WHERE b.id=r.item_id
+         AND b.status='open'
+         AND r.refused_at>=b.updated_at
+         AND EXISTS (SELECT FROM swarms w WHERE w.id=b.swarm_id FOR NO KEY UPDATE SKIP LOCKED)
+       RETURNING b.swarm_id,b.id",
+        )
+        .fetch_all(&mut *c)
+        .await?,
+    );
     // A gone assignee fails a directly assigned item. A role-pooled item's
     // holder is replaceable: a queued one goes back to the pool unassigned,
     // and a held one returns there when its lease expires (`settle`).
@@ -217,6 +232,14 @@ pub async fn sweep(c: &mut PgConnection) -> Result<Vec<(String, String)>> {
            AND (b.owner_run_id IS NOT NULL OR (b.metadata ? 'machineEffect' AND EXISTS (
                 SELECT FROM machine_effects e
                 WHERE e.instance_id = split_part(b.metadata->>'machineEffect', ':', 1)
+                  AND e.journal_seq = CASE
+                        WHEN pg_input_is_valid(split_part(b.metadata->>'machineEffect', ':', 2), 'bigint')
+                        THEN split_part(b.metadata->>'machineEffect', ':', 2)::bigint
+                      END
+                  AND e.ordinal = CASE
+                        WHEN pg_input_is_valid(split_part(b.metadata->>'machineEffect', ':', 3), 'integer')
+                        THEN split_part(b.metadata->>'machineEffect', ':', 3)::integer
+                      END
                   AND e.org_id = b.org_id AND e.status = 'applied'
                   AND b.metadata->>'machineEffect' = concat_ws(':', e.instance_id, e.journal_seq, e.ordinal)
                   AND ((e.effect->>'effect'='requestBoard' AND e.result->>'item'=b.id)

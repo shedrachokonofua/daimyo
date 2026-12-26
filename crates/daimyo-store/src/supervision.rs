@@ -86,7 +86,7 @@ pub async fn sweep(conn: &mut PgConnection) -> Result<bool> {
         "SELECT m.id FROM machine_instances m
         WHERE m.status='active' AND m.def->>'version'='2' AND NOT m.needs_pump
         AND m.def->'states'->m.state->'timeout' IS NULL
-        AND NOT EXISTS(SELECT FROM approvals a WHERE a.machine_instance_id=m.id AND a.state='open')
+        AND NOT EXISTS(SELECT FROM approvals a WHERE a.machine_instance_id=m.id AND a.kind='machine' AND a.state='open')
         AND NOT EXISTS(SELECT FROM machine_effects e WHERE e.instance_id=m.id AND e.status='pending'
             AND e.effect->>'effect'='requestApproval')
         LIMIT 64 FOR UPDATE OF m SKIP LOCKED",

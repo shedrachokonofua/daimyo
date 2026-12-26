@@ -359,17 +359,36 @@ pub async fn claim_for_advance(
     limit: i64,
 ) -> Result<Vec<WorkflowRunRow>> {
     let rows = sqlx::query(r#"
+        WITH flagged AS (
+            SELECT id
+            FROM workflow_runs
+            WHERE needs_advance
+              AND lease_expires_at IS NULL
+              AND state IN ('pending', 'running')
+            ORDER BY id
+            FOR UPDATE SKIP LOCKED
+            LIMIT $3
+        ),
+        expired AS (
+            SELECT id
+            FROM workflow_runs
+            WHERE lease_expires_at IS NOT NULL
+              AND lease_expires_at < now()
+              AND state IN ('pending', 'running')
+            ORDER BY id
+            FOR UPDATE SKIP LOCKED
+            LIMIT $3
+        )
         UPDATE workflow_runs
         SET lease_owner = $1, lease_expires_at = $2, needs_advance = false,
             updated_at = now()
         WHERE id IN (
-            SELECT id
-            FROM workflow_runs
-            WHERE state IN ('pending', 'running')
-              AND ((needs_advance AND lease_expires_at IS NULL)
-                   OR lease_expires_at < now())
+            SELECT id FROM (
+                SELECT id FROM flagged
+                UNION ALL
+                SELECT id FROM expired
+            ) candidates
             ORDER BY id
-            FOR UPDATE SKIP LOCKED
             LIMIT $3
         )
         RETURNING id, org_id, project, workflow, generation, input, state, failure,

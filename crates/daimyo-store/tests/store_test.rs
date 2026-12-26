@@ -474,6 +474,82 @@ async fn advisory_lock_is_exclusive_across_pools() {
     );
 }
 
+#[tokio::test]
+async fn failed_advisory_lock_probes_reuse_one_connection_and_close_cleanly() {
+    let db = daimyo_store::TestDatabase::create_empty(&base_url())
+        .await
+        .expect("create database");
+    let owner_url = db.url.clone();
+    Store::migrate(&owner_url).await.expect("migrate");
+    let api_url = url_for(&owner_url, "daimyo_api", &db_name(&owner_url));
+
+    let holder = Store::connect(&api_url, &owner_url).await.expect("connect");
+    let standby = Store::connect(&api_url, &owner_url).await.expect("connect");
+    let held = holder
+        .try_advisory_lock(LockKey::Outbox)
+        .await
+        .expect("lock")
+        .expect("holder takes the lock");
+
+    let mut admin = PgConnection::connect(&owner_url).await.expect("admin");
+    let other_pids = async |admin: &mut PgConnection| -> std::collections::BTreeSet<i32> {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        )
+        .fetch_all(admin)
+        .await
+        .expect("activity")
+        .into_iter()
+        .collect()
+    };
+
+    let before = other_pids(&mut admin).await;
+    assert!(
+        standby
+            .try_advisory_lock(LockKey::Outbox)
+            .await
+            .expect("probe 1")
+            .is_none()
+    );
+    let after_first = other_pids(&mut admin).await;
+    let added: Vec<i32> = after_first.difference(&before).copied().collect();
+    assert_eq!(added.len(), 1, "first failed probe opens one session");
+    let probe_pid = added[0];
+
+    for _ in 0..10 {
+        assert!(
+            standby
+                .try_advisory_lock(LockKey::Outbox)
+                .await
+                .expect("repeated probe")
+                .is_none()
+        );
+    }
+    let after_many = other_pids(&mut admin).await;
+    assert_eq!(
+        after_many, after_first,
+        "repeated failed probes must reuse the single cached session"
+    );
+
+    standby.close().await;
+    // Allow Postgres a moment to remove the terminated backend from pg_stat_activity.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if !other_pids(&mut admin).await.contains(&probe_pid) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "standby.close() must close the cached lock probe session"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    held.release().await.expect("release");
+    holder.close().await;
+}
+
 /// The E2E K-D12 regression: when the session holding an advisory lock dies
 /// (a Postgres blip; here `pg_terminate_backend`), the server frees the lock
 /// for another replica and the guard reports it lost, so the loop it gates

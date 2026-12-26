@@ -12,6 +12,7 @@
 //! so two replicas never run one loop for longer than one check.
 use std::time::Duration;
 
+use sqlx::Connection;
 use sqlx::postgres::PgConnection;
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
@@ -171,6 +172,7 @@ impl AdvisoryLockGuard {
             .bind(self.key.as_i64())
             .fetch_one(&mut conn)
             .await?;
+        let _ = conn.close().await;
         Ok(())
     }
 }

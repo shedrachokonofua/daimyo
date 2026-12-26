@@ -62,6 +62,12 @@ const GIT_IDENTITY_POOL_SIZE: u32 = 4;
 /// requests behind sqlx's 30 s default.
 const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Default)]
+struct LockProbe {
+    conn: Option<PgConnection>,
+    closed: bool,
+}
+
 /// Daimyo's database access: one RLS-enforced pool for request handlers, one
 /// `BYPASSRLS` pool for the cross-org loops (P6), a small `BYPASSRLS` pool
 /// reserved for authorization audits, a small lazy `BYPASSRLS` pool for
@@ -77,6 +83,7 @@ pub struct Store {
     cleanup: PgPool,
     git_identity: PgPool,
     health: PgPool,
+    lock_probe: Arc<tokio::sync::Mutex<LockProbe>>,
     engine_url: String,
     wakes: Arc<WakeBus>,
 }
@@ -172,6 +179,7 @@ impl Store {
             cleanup,
             git_identity,
             health,
+            lock_probe: Arc::new(tokio::sync::Mutex::new(LockProbe::default())),
             engine_url: engine_url.to_owned(),
             wakes,
         })
@@ -318,6 +326,7 @@ impl Store {
             cleanup: self.cleanup.clone(),
             git_identity: self.git_identity.clone(),
             health: self.health.clone(),
+            lock_probe: self.lock_probe.clone(),
             engine_url: self.engine_url.clone(),
             wakes: self.wakes.clone(),
         }
@@ -334,25 +343,68 @@ impl Store {
     /// Closes the pools, waiting until every connection returns. Clones share
     /// the pools, so this closes theirs too.
     pub async fn close(&self) {
+        let probe_conn = {
+            let mut probe = self.lock_probe.lock().await;
+            probe.closed = true;
+            probe.conn.take()
+        };
         self.api.close().await;
         self.engine.close().await;
         self.audit.close().await;
         self.cleanup.close().await;
         self.git_identity.close().await;
         self.health.close().await;
+        if let Some(conn) = probe_conn {
+            let _ = conn.close().await;
+        }
     }
 
     /// Tries to take a session-level advisory lock on a dedicated connection
     /// (D17); `None` means another replica already holds it.
+    ///
+    /// Failed probes reuse one lazily opened non-pool connection per [`Store`]
+    /// so standby polls do not churn TLS handshakes or drop sockets without
+    /// terminating the session. A connection returns to `lock_probe` only after
+    /// `pg_try_advisory_lock` returns `Ok(false)`; errors, cancellations, and
+    /// successful acquisitions never return a potentially locked connection.
     pub async fn try_advisory_lock(&self, key: LockKey) -> Result<Option<AdvisoryLockGuard>> {
-        let mut conn = PgConnection::connect(&self.engine_url).await?;
-        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        let (mut conn, reused) = match self.lock_probe.lock().await.conn.take() {
+            Some(conn) => (conn, true),
+            None => (PgConnection::connect(&self.engine_url).await?, false),
+        };
+        let acquired = match sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
             .bind(key.as_i64())
             .fetch_one(&mut conn)
-            .await?;
+            .await
+        {
+            Ok(acquired) => acquired,
+            Err(_) if reused => {
+                // Close the stale socket before retrying so any lock the server
+                // may have granted on that session is released first.
+                drop(conn);
+                conn = PgConnection::connect(&self.engine_url).await?;
+                sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                    .bind(key.as_i64())
+                    .fetch_one(&mut conn)
+                    .await?
+            }
+            Err(err) => return Err(err.into()),
+        };
         if acquired {
             Ok(Some(AdvisoryLockGuard::new(conn, key)))
         } else {
+            let surplus = {
+                let mut probe = self.lock_probe.lock().await;
+                if !probe.closed && probe.conn.is_none() {
+                    probe.conn = Some(conn);
+                    None
+                } else {
+                    Some(conn)
+                }
+            };
+            if let Some(conn) = surplus {
+                let _ = conn.close().await;
+            }
             Ok(None)
         }
     }
