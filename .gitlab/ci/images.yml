@@ -367,7 +367,7 @@ tag-unchanged:
 build:daimyo-server:branch:
   stage: images
   image:
-    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.2@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.4.0@sha256:ea80add98bd3d4199c18e6cf75d2e7d71235c8f0ec4cda8db4e595bac100ec19
     entrypoint: [""]
   rules:
     - if: '$CI_PIPELINE_SOURCE =~ /^(web|api)$/ && $DAIMYO_BRANCH_IMAGES == "1" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'

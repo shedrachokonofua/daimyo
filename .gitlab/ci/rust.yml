@@ -81,12 +81,12 @@
 .rust-test-base:
   extends: [.cargo-job, .rust-checks]
   services:
-    - name: pgvector/pgvector:pg17-trixie
+    - name: pgvector/pgvector:pg17-trixie@sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061
       alias: postgres
       # The database is discarded with the job, so nothing has to survive a
       # crash: skip the flushes, on a disk that etcd may share.
       command: ["postgres", "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off"]
-    - name: rustfs/rustfs:latest
+    - name: rustfs/rustfs:latest@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
       alias: minio
       command: ["/data"]
   variables:

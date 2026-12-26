@@ -100,7 +100,7 @@ helm-test:
   extends: .small-check
   stage: check
   image:
-    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.2.2@sha256:0665f03c177875cacfe0102a35a71521b6ce57b1ba608eca9f07435c34cbb69d
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.4.0@sha256:ea80add98bd3d4199c18e6cf75d2e7d71235c8f0ec4cda8db4e595bac100ec19
     entrypoint: [""]
   script:
     - sh deploy/helm/storage-secret-test.sh
