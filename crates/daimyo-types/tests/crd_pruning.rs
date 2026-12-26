@@ -439,6 +439,8 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
             endpoint: Some("\"canary\"".to_owned()),
             model: Some("\"moira/frontier\"".to_owned()),
             reasoning_effort: Some("\"high\"".to_owned()),
+            priority: None,
+            fairness_key: None,
             session: Some(daimyo_types::crd::SessionTargetSpec {
                 key: "'incident:' + input.id".to_owned(),
                 on_missing: Some(daimyo_types::session::SessionMissingPolicy::Create),
@@ -446,6 +448,18 @@ fn every_kind(prefix: &str, depth: usize) -> Vec<WorkflowStep> {
                 idle_ttl: Some(duration("15m")),
                 max_lifetime: Some(duration("7d")),
             }),
+        }),
+        StepKind::Agent(AgentStep {
+            memory: Vec::new(),
+            agent: "triage".to_owned(),
+            operation: "decide".to_owned(),
+            input: "input".to_owned(),
+            endpoint: None,
+            model: None,
+            reasoning_effort: None,
+            priority: Some(1),
+            fairness_key: Some("\"triage-\" + input.id".to_owned()),
+            session: None,
         }),
         StepKind::Approval(ApprovalStep {wait:Some(false),
             title: "\"title\"".to_owned(),
@@ -542,7 +556,13 @@ StepKind::Machine(serde_json::from_value(serde_json::json!({"initial":"a","maxTr
     }
     kinds
         .into_iter()
-        .map(|kind| step(format!("{prefix}{}", kind_name(&kind)), kind, true))
+        .map(|kind| {
+            let suffix = match &kind {
+                StepKind::Agent(a) if a.priority.is_some() => "-ranked",
+                _ => "",
+            };
+            step(format!("{prefix}{}{suffix}", kind_name(&kind)), kind, true)
+        })
         .collect()
 }
 

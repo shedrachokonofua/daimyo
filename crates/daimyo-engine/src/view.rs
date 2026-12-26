@@ -75,6 +75,12 @@ pub struct CreateTask {
     /// Optional caller dispatch assignment UUID (§8.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignment: Option<String>,
+    /// Optional lease-group turn priority (1 goes first, 5 last).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i16>,
+    /// Optional lease-group turn fairness key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairness_key: Option<String>,
 }
 
 impl Default for CreateTask {
@@ -101,6 +107,8 @@ impl Default for CreateTask {
             grant_scope: None,
             accounting: None,
             assignment: None,
+            priority: None,
+            fairness_key: None,
         }
     }
 }

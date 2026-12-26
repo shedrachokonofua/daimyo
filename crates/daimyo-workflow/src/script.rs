@@ -297,6 +297,8 @@ async fn start_runner_task(
                 model: None,
                 reasoning_effort: None,
                 deadline: spec.timeout.map(|timeout| timeout.to_std()),
+                priority: None,
+                fairness_key: None,
             },
         )
         .await
@@ -585,6 +587,8 @@ async fn start_agent(
                 model: model.clone(),
                 reasoning_effort: reasoning_effort.clone(),
                 deadline: None,
+                priority: None,
+                fairness_key: None,
             },
         )
         .await?;

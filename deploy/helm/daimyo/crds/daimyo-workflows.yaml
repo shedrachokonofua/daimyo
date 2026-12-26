@@ -718,6 +718,12 @@ spec:
                           description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
                           nullable: true
                           type: string
+                        fairnessKey:
+                          description: |-
+                            CEL expression returning the turn fairness key in a lease group. Absent
+                            falls back to the workflow run.
+                          nullable: true
+                          type: string
                         input:
                           description: CEL expression building the task input.
                           type: string
@@ -775,6 +781,15 @@ spec:
                         operation:
                           description: Operation of that agent.
                           type: string
+                        priority:
+                          description: |-
+                            Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+                            from the workflow run or uses the group default.
+                          format: int16
+                          maximum: 5.0
+                          minimum: 1.0
+                          nullable: true
+                          type: integer
                         reasoningEffort:
                           description: CEL expression naming a bounded per-task reasoning effort override.
                           nullable: true
@@ -949,6 +964,12 @@ spec:
                                 description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
                                 nullable: true
                                 type: string
+                              fairnessKey:
+                                description: |-
+                                  CEL expression returning the turn fairness key in a lease group. Absent
+                                  falls back to the workflow run.
+                                nullable: true
+                                type: string
                               input:
                                 description: CEL expression building the task input.
                                 type: string
@@ -1006,6 +1027,15 @@ spec:
                               operation:
                                 description: Operation of that agent.
                                 type: string
+                              priority:
+                                description: |-
+                                  Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+                                  from the workflow run or uses the group default.
+                                format: int16
+                                maximum: 5.0
+                                minimum: 1.0
+                                nullable: true
+                                type: integer
                               reasoningEffort:
                                 description: CEL expression naming a bounded per-task reasoning effort override.
                                 nullable: true
@@ -1645,6 +1675,12 @@ spec:
                                     description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
                                     nullable: true
                                     type: string
+                                  fairnessKey:
+                                    description: |-
+                                      CEL expression returning the turn fairness key in a lease group. Absent
+                                      falls back to the workflow run.
+                                    nullable: true
+                                    type: string
                                   input:
                                     description: CEL expression building the task input.
                                     type: string
@@ -1702,6 +1738,15 @@ spec:
                                   operation:
                                     description: Operation of that agent.
                                     type: string
+                                  priority:
+                                    description: |-
+                                      Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+                                      from the workflow run or uses the group default.
+                                    format: int16
+                                    maximum: 5.0
+                                    minimum: 1.0
+                                    nullable: true
+                                    type: integer
                                   reasoningEffort:
                                     description: CEL expression naming a bounded per-task reasoning effort override.
                                     nullable: true
@@ -2352,6 +2397,12 @@ spec:
                                     description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
                                     nullable: true
                                     type: string
+                                  fairnessKey:
+                                    description: |-
+                                      CEL expression returning the turn fairness key in a lease group. Absent
+                                      falls back to the workflow run.
+                                    nullable: true
+                                    type: string
                                   input:
                                     description: CEL expression building the task input.
                                     type: string
@@ -2409,6 +2460,15 @@ spec:
                                   operation:
                                     description: Operation of that agent.
                                     type: string
+                                  priority:
+                                    description: |-
+                                      Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+                                      from the workflow run or uses the group default.
+                                    format: int16
+                                    maximum: 5.0
+                                    minimum: 1.0
+                                    nullable: true
+                                    type: integer
                                   reasoningEffort:
                                     description: CEL expression naming a bounded per-task reasoning effort override.
                                     nullable: true
@@ -3040,6 +3100,12 @@ spec:
                               description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
                               nullable: true
                               type: string
+                            fairnessKey:
+                              description: |-
+                                CEL expression returning the turn fairness key in a lease group. Absent
+                                falls back to the workflow run.
+                              nullable: true
+                              type: string
                             input:
                               description: CEL expression building the task input.
                               type: string
@@ -3097,6 +3163,15 @@ spec:
                             operation:
                               description: Operation of that agent.
                               type: string
+                            priority:
+                              description: |-
+                                Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+                                from the workflow run or uses the group default.
+                              format: int16
+                              maximum: 5.0
+                              minimum: 1.0
+                              nullable: true
+                              type: integer
                             reasoningEffort:
                               description: CEL expression naming a bounded per-task reasoning effort override.
                               nullable: true
@@ -3728,6 +3803,12 @@ spec:
                                       description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
                                       nullable: true
                                       type: string
+                                    fairnessKey:
+                                      description: |-
+                                        CEL expression returning the turn fairness key in a lease group. Absent
+                                        falls back to the workflow run.
+                                      nullable: true
+                                      type: string
                                     input:
                                       description: CEL expression building the task input.
                                       type: string
@@ -3785,6 +3866,15 @@ spec:
                                     operation:
                                       description: Operation of that agent.
                                       type: string
+                                    priority:
+                                      description: |-
+                                        Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+                                        from the workflow run or uses the group default.
+                                      format: int16
+                                      maximum: 5.0
+                                      minimum: 1.0
+                                      nullable: true
+                                      type: integer
                                     reasoningEffort:
                                       description: CEL expression naming a bounded per-task reasoning effort override.
                                       nullable: true
@@ -4661,6 +4751,12 @@ spec:
                                 description: CEL expression naming the endpoint the task resolves; absent means `stable` (§14.1).
                                 nullable: true
                                 type: string
+                              fairnessKey:
+                                description: |-
+                                  CEL expression returning the turn fairness key in a lease group. Absent
+                                  falls back to the workflow run.
+                                nullable: true
+                                type: string
                               input:
                                 description: CEL expression building the task input.
                                 type: string
@@ -4718,6 +4814,15 @@ spec:
                               operation:
                                 description: Operation of that agent.
                                 type: string
+                              priority:
+                                description: |-
+                                  Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+                                  from the workflow run or uses the group default.
+                                format: int16
+                                maximum: 5.0
+                                minimum: 1.0
+                                nullable: true
+                                type: integer
                               reasoningEffort:
                                 description: CEL expression naming a bounded per-task reasoning effort override.
                                 nullable: true
