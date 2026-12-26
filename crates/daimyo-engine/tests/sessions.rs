@@ -2753,6 +2753,150 @@ async fn an_interrupt_cancels_the_running_turn() {
 }
 
 #[tokio::test]
+async fn a_session_turn_deadline_is_capped_by_the_operation_deadline() {
+    let harness = Harness::new(
+        Duration::from_secs(600),
+        Duration::from_secs(30 * 86_400),
+        5,
+    )
+    .await;
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    sqlx::query(
+        "UPDATE revisions SET compiled = jsonb_set(compiled, '{operations,0,deadline}', '\"30s\"'::jsonb) \
+         WHERE org_id = $1 AND agent = $2 AND id = 'r-1'",
+    )
+    .bind(harness.org.as_str())
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .expect("set operation deadline");
+    conn.close().await.expect("close");
+
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let before = chrono::Utc::now();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let after = chrono::Utc::now();
+
+    let turns = harness.turns(&created.id).await;
+    assert_eq!(turns.len(), 1);
+    let expected_low = before + chrono::Duration::seconds(29);
+    let expected_high = after + chrono::Duration::seconds(31);
+    assert!(
+        turns[0].deadline >= expected_low && turns[0].deadline <= expected_high,
+        "expected turn deadline near now + 30s, got {:?} (window {expected_low:?}..={expected_high:?}, session expires_at {:?})",
+        turns[0].deadline,
+        created.expires_at
+    );
+
+    // When session expiry is sooner than the operation deadline, expiry still wins.
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let sooner: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "UPDATE sessions SET expires_at = now() + interval '10 seconds' WHERE id = $1 RETURNING expires_at",
+    )
+    .bind(created.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("shorten session expiry");
+    conn.close().await.expect("close");
+
+    let turn = sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: false,
+                steer: None,
+                idempotency_key: "short-expiry".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("queued");
+    assert_eq!(turn.task.deadline, sooner);
+}
+
+#[tokio::test]
+async fn an_interrupt_cancels_a_pending_turn_and_keeps_the_interrupting_turn() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let initial = harness.turns(&created.id).await;
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].state, TaskState::Pending);
+    let pending_id = initial[0].id.clone();
+
+    let interrupting = sessions
+        .send(
+            &principal,
+            &created.id,
+            &SendMessage {
+                input: json!({"n": 2}),
+                interrupt: true,
+                steer: None,
+                idempotency_key: "interrupt-pending".into(),
+                trigger: daimyo_types::task::TriggerKind::Api,
+                files: Vec::new(),
+                outcome: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("interrupts pending turn");
+    let interrupting_id = interrupting.task.id.to_string();
+    assert_ne!(pending_id, interrupting_id);
+
+    let mut conn = PgConnection::connect(&harness.owner_url)
+        .await
+        .expect("connect");
+    let pending_cancel: bool =
+        sqlx::query_scalar("SELECT cancel_requested FROM tasks WHERE id = $1")
+            .bind(&pending_id)
+            .fetch_one(&mut conn)
+            .await
+            .expect("pending cancel flag");
+    let interrupting_cancel: bool =
+        sqlx::query_scalar("SELECT cancel_requested FROM tasks WHERE id = $1")
+            .bind(&interrupting_id)
+            .fetch_one(&mut conn)
+            .await
+            .expect("interrupting cancel flag");
+    conn.close().await.expect("close");
+    assert!(pending_cancel, "pending turn must be marked canceled");
+    assert!(
+        !interrupting_cancel,
+        "interrupting turn must not cancel itself"
+    );
+
+    let (engine, shutdown) = start(harness.deps.clone());
+    until_turn_within(&harness, &created.id, Duration::from_secs(10), |turn| {
+        turn.id == pending_id && turn.state == TaskState::Canceled
+    })
+    .await;
+    until_turn_within(&harness, &created.id, Duration::from_secs(10), |turn| {
+        turn.id == interrupting_id && turn.state == TaskState::Succeeded
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+}
+
+#[tokio::test]
 async fn a_turn_running_when_its_replica_dies_finishes_on_adoption() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = Arc::new(FakeBackend::new());
