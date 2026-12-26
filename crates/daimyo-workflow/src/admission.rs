@@ -27,7 +27,7 @@ use sqlx::PgConnection;
 use crate::engine::{self, WorkflowDeps};
 use crate::error::{conflict, denied, into_problem, invalid_input, not_found};
 use crate::events::emit_run;
-use crate::view::{Page, StartWorkflow, WorkflowRunQuery, WorkflowRunView};
+use crate::view::{Page, StartWorkflow, StepOutputView, WorkflowRunQuery, WorkflowRunView};
 
 /// Scope of the idempotency keys workflow admission records.
 const IDEMPOTENCY_SCOPE: &str = "workflow_runs";
@@ -576,6 +576,42 @@ impl WorkflowAdmission {
         Ok(view)
     }
 
+    /// Reads the stored output and error of one exact step attempt,
+    /// authorizing `workflow::read` on its run before checking step existence.
+    pub async fn step_output(
+        &self,
+        principal: &Principal,
+        id: &str,
+        step_path: &str,
+        attempt: i32,
+    ) -> Result<StepOutputView, Problem> {
+        let mut tx = self.deps.store.engine_tx().await.map_err(into_problem)?;
+        let row = workflow_runs::get(&mut tx, id)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow run", id))?;
+        self.authorize(
+            principal,
+            Action::WorkflowRead,
+            Resource::WorkflowRun {
+                org: row.org_id.parse().map_err(into_problem)?,
+                project: row.project.parse().map_err(into_problem)?,
+                workflow: row.workflow,
+                id: id.into(),
+                owner: row.principal,
+            },
+        )
+        .await?;
+        let step = workflow_steps::get(&mut tx, id, step_path, attempt)
+            .await
+            .map_err(into_problem)?
+            .ok_or_else(|| not_found("workflow step attempt", format!("{id}#{attempt}")))?;
+        Ok(StepOutputView {
+            output: step.output,
+            error: step.error,
+        })
+    }
+
     /// Explains whether `probe` would wake run `id`'s waits, and why not
     /// (roadmap #10a), authorizing `workflow::read`.
     ///
@@ -769,7 +805,7 @@ async fn load_view_from_row(
         .map_err(into_problem)?;
     let mut view = WorkflowRunView::from_row(row, step_tasks)?;
     view.signals=sqlx::query_scalar("SELECT jsonb_build_object('id',id,'name',name,'sequence',seq,'input',input,'status',status,'detail',detail,'sender',sender) FROM workflow_signals WHERE run_id=$1 ORDER BY seq").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
-    view.steps=sqlx::query_scalar("SELECT jsonb_build_object('path',step_path,'state',state,'input',input,'output',output,'error',error) FROM workflow_steps WHERE workflow_run_id=$1 AND step_type IN ('machine','board','await') ORDER BY started_at").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
+    view.steps=sqlx::query_scalar("SELECT jsonb_build_object('path',step_path,'attempt',attempt,'state',state,'input',input,'output',output,'error',error) FROM workflow_steps WHERE workflow_run_id=$1 AND step_type IN ('machine','board','await') ORDER BY started_at, step_path, attempt").bind(id).fetch_all(&mut *conn).await.map_err(into_problem)?;
     Ok(view)
 }
 

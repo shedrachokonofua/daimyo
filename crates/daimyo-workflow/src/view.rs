@@ -74,6 +74,16 @@ pub struct WorkflowRunView {
     pub step_tasks: Vec<StepTaskView>,
 }
 
+/// The stored output and error of one workflow step attempt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepOutputView {
+    /// Complete stored step output, or `None` when absent.
+    pub output: Option<Value>,
+    /// Complete stored step error message, or `None` when absent.
+    pub error: Option<String>,
+}
+
 /// One task a workflow run's `agent` step started (§11.1), with the revision
 /// it ran: what the step ran even after its endpoint moved.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

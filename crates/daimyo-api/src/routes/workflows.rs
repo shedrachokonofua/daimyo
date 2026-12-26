@@ -12,7 +12,8 @@ use futures::StreamExt;
 use serde_json::json;
 
 use crate::dto::{
-    ListWorkflowRunsQuery, Page, StartWorkflowRunRequest, StepTaskDoc, WorkflowRunDoc,
+    ListWorkflowRunsQuery, Page, StartWorkflowRunRequest, StepOutputDoc, StepOutputQuery,
+    StepTaskDoc, WorkflowRunDoc,
 };
 use crate::extract::{Json, Path, Query};
 use crate::routes::tasks::AfterQuery;
@@ -146,6 +147,61 @@ pub async fn get_workflow_run(
         Ok(view) => Json(workflow_doc(&view)).into_response(),
         Err(problem) => crate::problem_response(problem),
     }
+}
+
+/// `GET /v1/workflow-runs/{id}/steps/output`.
+#[utoipa::path(
+    get,
+    path = "/v1/workflow-runs/{id}/steps/output",
+    tag = "workflows",
+    params(
+        ("id" = String, Path, description = "Workflow run id"),
+        StepOutputQuery,
+    ),
+    responses(
+        (status = 200, description = "The stored output and error of the exact step attempt.", body = StepOutputDoc),
+        (status = 400, description = "Missing or malformed query parameter.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Policy denied.", body = crate::dto::ProblemDoc),
+        (status = 404, description = "No such workflow run or step attempt.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn get_step_output(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Query(query): Query<StepOutputQuery>,
+) -> Response {
+    if query.step_path.trim().is_empty() {
+        return bad_query_param("stepPath must not be empty");
+    }
+    match state
+        .workflows
+        .step_output(&principal, &id, &query.step_path, query.attempt)
+        .await
+    {
+        Ok(view) => Json(StepOutputDoc {
+            output: view.output,
+            error: view.error,
+        })
+        .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
+fn bad_query_param(detail: &str) -> Response {
+    let problem = Problem::new(ProblemKind::InvalidInput)
+        .with_detail(detail)
+        .with_extra("errors", json!([{ "in": "query", "message": detail }]));
+    let mut body = problem.to_json();
+    body["status"] = json!(axum::http::StatusCode::BAD_REQUEST.as_u16());
+    (
+        axum::http::StatusCode::BAD_REQUEST,
+        [(axum::http::header::CONTENT_TYPE, "application/problem+json")],
+        axum::Json(body),
+    )
+        .into_response()
 }
 
 /// `POST /v1/workflow-runs/{id}:cancel`.

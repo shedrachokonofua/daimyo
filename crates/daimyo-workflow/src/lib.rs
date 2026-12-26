@@ -53,6 +53,6 @@ pub use schedule::{
 pub use script::{ScriptCall, ScriptCallOutcome, ScriptCallSite, poll_call, report_call};
 pub use triggers::TriggerConsumer;
 pub use view::{
-    ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, StepTaskView, ToolApprovalView,
-    WorkflowRunQuery, WorkflowRunView,
+    ApprovalQuery, ApprovalView, Page, Resolution, StartWorkflow, StepOutputView, StepTaskView,
+    ToolApprovalView, WorkflowRunQuery, WorkflowRunView,
 };
