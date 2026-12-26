@@ -253,6 +253,91 @@ pub(super) fn in_transaction_always(effect: &Effect) -> bool {
     )
 }
 
+/// Whether a destination state still needs a pending turn started in the
+/// previous state. A bare discard handler (no `to`, `assign`, or `actions`)
+/// does not keep the turn.
+fn keeps_pending_turn(state: &daimyo_types::machine::StateDef) -> bool {
+    state.on.iter().any(|h| {
+        h.event.kind == EventKind::TurnEnded
+            && (h.to.is_some() || !h.assign.is_empty() || !h.actions.is_empty())
+    })
+}
+
+/// Cancels every never-started turn requested by `instance` before the current
+/// decision using `tasks::request_cancel`, leaving running/started turns intact.
+async fn withdraw_unneeded_turns(
+    conn: &mut PgConnection,
+    instance: &mut InstanceRow,
+    session_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<(), Problem> {
+    let key_prefix = format!("machine:{}:", instance.id);
+    let pending: Vec<String> = sqlx::query_scalar(
+        "SELECT t.id
+         FROM tasks t
+         WHERE t.session_id = $1
+           AND t.ended_at IS NULL
+           AND t.state = 'pending'
+           AND NOT t.cancel_requested
+           AND (
+               t.id = $2
+               OR EXISTS (
+                   SELECT 1 FROM idempotency_keys k
+                   WHERE k.org_id = t.org_id
+                     AND k.resource_id = t.id
+                     AND left(k.key, length($3)) = $3
+               )
+               OR EXISTS (
+                   SELECT 1 FROM machine_turn_attempts a
+                   WHERE a.task_id = t.id AND a.instance_id = $4
+               )
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM leases l
+               WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL
+           )
+         ORDER BY t.created_at, t.id",
+    )
+    .bind(session_id)
+    .bind(instance.turn_task.as_deref())
+    .bind(&key_prefix)
+    .bind(&instance.id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(unavailable)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let message = format!("withdrawn on state exit {from} -> {to}");
+    for task_id in &pending {
+        let tid: daimyo_types::ids::TaskId = task_id.parse().map_err(internal)?;
+        daimyo_store::tasks::set_cancel_message(conn, &tid, &message)
+            .await
+            .map_err(unavailable)?;
+        daimyo_store::tasks::request_cancel(conn, &tid)
+            .await
+            .map_err(unavailable)?;
+        tracing::info!(
+            instance = %instance.id,
+            task = %task_id,
+            fromState = %from,
+            toState = %to,
+            "machine turn withdrawn"
+        );
+        if instance.turn_task.as_deref() == Some(task_id.as_str()) {
+            machines::set_turn_task(conn, &instance.id, None)
+                .await
+                .map_err(unavailable)?;
+            instance.turn_task = None;
+        }
+    }
+    daimyo_store::log_wake::notify_work(conn, "sessions")
+        .await
+        .map_err(unavailable)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_decision(
     deps: Option<&EngineDeps>,
@@ -373,6 +458,28 @@ pub(super) async fn apply_decision(
     }
 
     let mut extra = Outbox { seq };
+    // Withdraw never-started turns requested before this decision when leaving
+    // a state visit whose destination does not keep them, or when the machine
+    // fails. Runs before the decision's own effects so a turn issued by this
+    // decision is never touched.
+    if let Host::Session(row) = &*host_row {
+        if let Some((from, to)) = &decision.transition
+            && from != to
+        {
+            let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
+            let keeps = def.states.get(to).is_some_and(keeps_pending_turn);
+            if !keeps {
+                withdraw_unneeded_turns(conn, instance, &row.id, from, to).await?;
+            }
+        } else if decision
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Failed { .. }))
+        {
+            let from = instance.state.clone();
+            withdraw_unneeded_turns(conn, instance, &row.id, &from, "failed").await?;
+        }
+    }
     // A member session's state change reaches its swarm's machine (#11).
     if let (Host::Session(row), Some((from, to))) = (&*host_row, &decision.transition)
         && let (Some(swarm), Some(alias)) = (&row.swarm_id, &row.swarm_alias)

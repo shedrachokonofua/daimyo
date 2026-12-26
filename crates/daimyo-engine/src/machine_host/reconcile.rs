@@ -110,7 +110,53 @@ async fn tick_at(
                 .await
                 .map_err(unavailable)?;
             }
+            let mut payload = timer.payload.clone();
             let (kind, name) = if timer.kind == "timeout" {
+                let state_name = payload["state"]
+                    .as_str()
+                    .unwrap_or(instance.state.as_str())
+                    .to_owned();
+                let matches_visit = state_name == instance.state
+                    && payload["visit"] == instance.snapshot["visit"];
+                if matches_visit {
+                    let meta = machines::timeout_meta(&mut tx, &instance)
+                        .await
+                        .map_err(unavailable)?;
+                    let after_secs =
+                        serde_json::from_value::<daimyo_types::machine::MachineDef>(
+                            instance.def.clone(),
+                        )
+                        .ok()
+                        .and_then(|def| {
+                            def.states
+                                .get(&state_name)
+                                .and_then(|s| s.timeout.as_ref())
+                                .map(|t| t.after.as_secs())
+                        })
+                        .unwrap_or(0);
+                    payload["queueWaitSecs"] = json!(meta.queue_wait_secs);
+                    if let Some(turn_started) = meta.turn_started {
+                        payload["turnStarted"] = json!(turn_started);
+                        tracing::info!(
+                            instance = %instance.id,
+                            state = %state_name,
+                            afterSecs = after_secs,
+                            queueWaitSecs = meta.queue_wait_secs,
+                            turnStarted = turn_started,
+                            queued = meta.queued,
+                            "machine state timeout fired"
+                        );
+                    } else {
+                        tracing::info!(
+                            instance = %instance.id,
+                            state = %state_name,
+                            afterSecs = after_secs,
+                            queueWaitSecs = meta.queue_wait_secs,
+                            queued = meta.queued,
+                            "machine state timeout fired"
+                        );
+                    }
+                }
                 (EventKind::Timeout, None)
             } else {
                 (EventKind::Alarm, Some(timer.name.clone()))
@@ -120,7 +166,7 @@ async fn tick_at(
                 &instance,
                 kind,
                 name,
-                timer.payload.clone(),
+                payload,
                 AuthorKind::Engine,
                 AgentTrust::Private,
                 None,

@@ -259,6 +259,21 @@ pub(super) async fn turn_ended(
     {
         return Ok(());
     }
+    // Apply any unstarted queue wait before delivering turnEnded or pumping.
+    if let Some(moved) = machines::apply_unstarted_queue_wait(conn, instance_id, task)
+        .await
+        .map_err(unavailable)?
+        && let Some(new_due_at) = moved.due_at
+        && moved.waited_secs > 0
+    {
+        tracing::info!(
+            instance = %instance.id,
+            state = %moved.state,
+            waitedSecs = moved.waited_secs,
+            dueAt = %new_due_at,
+            "machine state deadline moved"
+        );
+    }
     if instance.status == "active"
         && state == "failed"
         && retry_launch(deps, conn, &instance, task).await?
@@ -268,6 +283,15 @@ pub(super) async fn turn_ended(
     let mut payload = json!({"outcome": state, "result": result, "taskId": task});
     if let Some(error) = turn_error(turn) {
         payload["error"] = json!(error);
+    }
+    if let Some(queue) = machines::task_queue_info(conn, task)
+        .await
+        .map_err(unavailable)?
+    {
+        payload["queue"] = json!({
+            "started": queue.started,
+            "waitedSecs": queue.waited_secs,
+        });
     }
     deliver(
         conn,
