@@ -2767,7 +2767,7 @@ pub(crate) async fn queue_turn_inner(
     let pinned_inputs =
         crate::files::check_inputs(conn, deps, principal, &org, files, assignment).await?;
 
-    let deadline = row.expires_at;
+    let deadline = turn_deadline(row.expires_at, Utc::now(), operation_spec.deadline);
     let task = TaskId::generate();
 
     // Claim the principal's idempotency key BEFORE reserving spend on any swarm
@@ -2953,7 +2953,7 @@ pub(crate) async fn queue_turn_inner(
     .await
     .map_err(unavailable)?;
     if interrupt {
-        cancel_running(conn, &session).await?;
+        cancel_running(conn, &session, &task).await?;
     }
     let current = sessions::get(conn, &session)
         .await
@@ -3326,18 +3326,25 @@ pub(crate) async fn close_abandoned(deps: &Arc<EngineDeps>) -> Result<bool, Prob
     Ok(worked)
 }
 
-/// Asks the running turn to stop, so the interrupting message runs next.
-async fn cancel_running(conn: &mut PgConnection, session: &SessionId) -> Result<(), Problem> {
-    let row = sqlx::query!(
-        "SELECT id FROM tasks WHERE session_id = $1 AND state IN ('admitted', 'starting', 'running') \
-         ORDER BY created_at LIMIT 1",
-        session.as_str()
+/// Asks the running or queued turn to stop, so the interrupting message runs next.
+async fn cancel_running(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    exclude: &TaskId,
+) -> Result<(), Problem> {
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM tasks \
+         WHERE session_id = $1 AND id <> $2 \
+           AND state IN ('pending', 'admitted', 'starting', 'running') \
+         ORDER BY created_at, id LIMIT 1",
     )
+    .bind(session.as_str())
+    .bind(exclude.as_str())
     .fetch_optional(&mut *conn)
     .await
     .map_err(unavailable)?;
-    if let Some(row) = row {
-        let task = parse::<TaskId>("task", &row.id)?;
+    if let Some(id) = row {
+        let task = parse::<TaskId>("task", &id)?;
         tasks::request_cancel(conn, &task)
             .await
             .map_err(unavailable)?;
@@ -3792,6 +3799,21 @@ fn chrono_duration(duration: Duration) -> chrono::Duration {
     chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX)
 }
 
+/// Bounds a session turn's deadline by the operation's declared deadline when
+/// set, never extending past the session's own expiry.
+fn turn_deadline(
+    session_expires_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    operation_deadline: Option<daimyo_types::crd::Duration>,
+) -> DateTime<Utc> {
+    match operation_deadline {
+        Some(op) => now
+            .checked_add_signed(chrono_duration(Duration::from_secs(op.as_secs())))
+            .map_or(session_expires_at, |limit| session_expires_at.min(limit)),
+        None => session_expires_at,
+    }
+}
+
 pub(crate) fn parse<T>(what: &str, value: &str) -> Result<T, Problem>
 where
     T: std::str::FromStr,
@@ -4085,4 +4107,32 @@ fn background_jobs_budget_usd(config_contents: &Value) -> Option<f64> {
 /// Starts the session supervisor until `shutdown` (§11a, X3).
 pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
     SessionEngine::new(deps).run(shutdown).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_deadline_clamps_to_operation_deadline_and_session_expiry() {
+        let now = chrono::Utc::now();
+        let thirty_days = now + chrono::Duration::days(30);
+        let ten_secs = now + chrono::Duration::seconds(10);
+        let op_deadline = Some(daimyo_types::crd::Duration::from_secs(300));
+
+        assert_eq!(turn_deadline(thirty_days, now, None), thirty_days);
+        assert_eq!(
+            turn_deadline(thirty_days, now, op_deadline),
+            now + chrono::Duration::seconds(300)
+        );
+        assert_eq!(turn_deadline(ten_secs, now, op_deadline), ten_secs);
+        assert_eq!(
+            turn_deadline(
+                thirty_days,
+                now,
+                Some(daimyo_types::crd::Duration::from_secs(u64::MAX)),
+            ),
+            thirty_days
+        );
+    }
 }
