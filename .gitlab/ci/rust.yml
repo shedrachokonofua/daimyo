@@ -91,8 +91,6 @@
       command: ["/data"]
   variables:
     CARGO_CACHE_GROUP: test
-    # The runner pod has 2 CPUs; host-wide test concurrency starves lease renewals.
-    RUST_TEST_THREADS: "2"
     POSTGRES_USER: daimyo
     POSTGRES_PASSWORD: daimyo
     POSTGRES_DB: daimyo
@@ -110,6 +108,23 @@
     AWS_EC2_METADATA_DISABLED: "true"
   before_script:
     - !reference [.cargo-job, before_script]
+    - |
+      # libtest shares the runner with other jobs. Keep the two-thread
+      # baseline outside budgeted MRs. Only measured suites opt into more.
+      threads=2
+      budget=2
+      if [ -f /run/build-budget/cargo_jobs ]; then
+        budget=$(cat /run/build-budget/cargo_jobs) || exit 1
+        if [ "$CI_PIPELINE_SOURCE" = merge_request_event ] && [ "$CI_COMMIT_REF_PROTECTED" = false ]; then
+          threads=${MR_TEST_THREAD_LIMIT:-2}
+        fi
+      fi
+      for limit in "$threads" "$budget" "${RUST_TEST_THREADS:-$threads}"; do
+        case "$limit" in ''|0*|*[!0-9]*) echo "Invalid libtest worker limit" >&2; exit 1 ;; esac
+        if [ "$limit" -lt "$threads" ]; then threads=$limit; fi
+      done
+      export RUST_TEST_THREADS="$threads"
+      echo "libtest threads $RUST_TEST_THREADS"
     - export PGPASSWORD="$POSTGRES_PASSWORD"
     # Postgres answers pg_isready once it accepts connections.
     - for i in $(seq 1 60); do pg_isready -h postgres -U daimyo -d daimyo && break || sleep 2; done
@@ -174,6 +189,7 @@ rust-test-engine:
   extends: .rust-test-base
   variables:
     CARGO_CACHE_GROUP: engine
+    MR_TEST_THREAD_LIMIT: "4"
   cache:
     policy: pull-push
   script:
