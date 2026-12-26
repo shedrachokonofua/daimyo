@@ -1372,9 +1372,9 @@ async fn run_durable_restart_case(wait_for_run_removal: bool) {
         .await;
 
     let pool_drain = world.runner.pool.clone();
-    let drain_task = tokio::spawn(async move {
+    let mut drain_task = Some(tokio::spawn(async move {
         pool_drain.drain(Duration::from_millis(50)).await;
-    });
+    }));
 
     world
         .wait_for("first resume committed and DELETE skipped", || {
@@ -1410,7 +1410,11 @@ async fn run_durable_restart_case(wait_for_run_removal: bool) {
         world
             .wait_for("cut run removed on deadline", || !run_dir.exists())
             .await;
-        let _ = drain_task.await;
+        drain_task
+            .take()
+            .expect("drain task")
+            .await
+            .expect("drain task did not panic");
         assert!(
             logs.lines("runner cut report not acknowledged")
                 .iter()
@@ -1459,7 +1463,11 @@ async fn run_durable_restart_case(wait_for_run_removal: bool) {
     );
 
     if !wait_for_run_removal {
-        let _ = drain_task.await;
+        drain_task
+            .take()
+            .expect("drain task")
+            .await
+            .expect("drain task did not panic");
         let wl = tid.to_string();
         let dels = world.deletes.for_workload(&wl);
         assert!(!dels.is_empty());
