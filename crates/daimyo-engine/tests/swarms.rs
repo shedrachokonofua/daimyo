@@ -10139,3 +10139,248 @@ async fn workflow_member_completion_waits_for_the_swarm_before_locking_the_item(
     .unwrap();
     assert_eq!(events, 0, "rolled back settlements must not publish");
 }
+
+#[tokio::test]
+async fn removed_workflow_member_is_skipped_unless_named_on_upgrade() {
+    use daimyo_engine::machine_host::history::Request;
+
+    struct WorkflowStartAuthz;
+
+    #[async_trait::async_trait]
+    impl daimyo_workflow::AuthzSource for WorkflowStartAuthz {
+        async fn authorizer(
+            &self,
+            _org: &OrgName,
+        ) -> Result<Arc<Authorizer>, daimyo_types::problem::Problem> {
+            Ok(Arc::new(
+                Authorizer::new(&[(
+                    "org-workflow-start".to_owned(),
+                    r#"permit(principal, action == Action::"workflow::start", resource is Workflow);"#
+                        .to_owned(),
+                )])
+                .expect("policies validate"),
+            ))
+        }
+    }
+
+    let h = SwarmHarness::new().await;
+    let api = h.swarms();
+    let owner = h.owner();
+    let swarm = board_swarm(&h, false).await;
+    let mut conn = h.deps.store.engine_conn().await.unwrap();
+    for (alias, workflow) in [("measure", "cicada-measure"), ("rollout", "cicada-rollout")] {
+        daimyo_store::workflows::upsert(
+            &mut conn,
+            h.org.as_str(),
+            h.project.as_str(),
+            workflow,
+            &json!({
+                "project": h.project.as_str(),
+                "input": {"schema": {"type": "object"}},
+                "steps": [{"id": alias, "timer": {"until": "'2999-01-01T00:00:00Z'"}}]
+            }),
+            1,
+        )
+        .await
+        .unwrap();
+        add_workflow_member(&h, swarm.id.as_str(), alias, workflow).await;
+    }
+
+    let fanout = json!({
+        "version": 2,
+        "maxLifetime": "1h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowOutputs": {
+            "measure": {"type": "boolean"},
+            "rollout": {"type": "string"}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"},
+                "enter": [{
+                    "requestBoardMany": {
+                        "items": "[{'title':'Measure','key':'m','assignee':'measure'}]",
+                        "bind": "items"
+                    }
+                }]
+            },
+            "done": {"terminal": true}
+        }
+    });
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec =
+        serde_json::from_value(json!({"machine": fanout})).unwrap();
+    api.attach_machine(&owner, &swarm.id, &spec).await.unwrap();
+    until_swarm(&h, &swarm.id, "workflow fanout", |v| {
+        v.machine
+            .as_ref()
+            .is_some_and(|m| m.data.get("items").is_some())
+    })
+    .await;
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+
+    sqlx::query("DELETE FROM workflows WHERE org_id = $1 AND name = $2")
+        .bind(h.org.as_str())
+        .bind("cicada-rollout")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+    let upgrade = |machine, token| Request::Upgrade {
+        machine: serde_json::from_value(machine).unwrap(),
+        token,
+    };
+
+    // Unaddressed missing workflow member: preview and commit both succeed.
+    let mut next = fanout.clone();
+    next["maxLifetime"] = json!("2h");
+    let preview = api
+        .execution(&owner, &swarm.id, upgrade(next.clone(), None))
+        .await
+        .expect("preview skips removed workflow member");
+    let token = preview["token"].as_str().unwrap().to_owned();
+    api.execution(&owner, &swarm.id, upgrade(next, Some(token)))
+        .await
+        .expect("commit skips removed workflow member");
+
+    // A dynamic `=` assignee does not name the removed member either.
+    let dynamic_assignee = json!({
+        "version": 2,
+        "maxLifetime": "2h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowOutputs": {
+            "measure": {"type": "boolean"},
+            "rollout": {"type": "string"}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"},
+                "enter": [{
+                    "requestBoard": {
+                        "title": "Dynamic",
+                        "assignee": "='measure'"
+                    }
+                }]
+            },
+            "done": {"terminal": true}
+        }
+    });
+    api.execution(&owner, &swarm.id, upgrade(dynamic_assignee, None))
+        .await
+        .expect("dynamic assignee skips removed workflow member");
+
+    let assert_named_refusal = |err: daimyo_types::problem::Problem| {
+        assert_eq!(err.kind, ProblemKind::InvalidInput);
+        let detail = err.detail.expect("refusal detail");
+        assert!(
+            detail.contains("workflow member definition missing"),
+            "unexpected detail: {detail}"
+        );
+        assert!(detail.contains("rollout"), "missing alias: {detail}");
+        assert!(
+            detail.contains("cicada-rollout"),
+            "missing workflow: {detail}"
+        );
+        assert!(
+            detail.contains(h.org.as_str()),
+            "missing organization: {detail}"
+        );
+    };
+
+    // Literal `assignee: rollout` refuses and names alias, workflow and org.
+    let literal = json!({
+        "version": 2,
+        "maxLifetime": "2h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowOutputs": {
+            "measure": {"type": "boolean"},
+            "rollout": {"type": "string"}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"},
+                "enter": [{
+                    "requestBoard": {
+                        "title": "Rollout",
+                        "assignee": "rollout"
+                    }
+                }]
+            },
+            "done": {"terminal": true}
+        }
+    });
+    let err = api
+        .execution(&owner, &swarm.id, upgrade(literal, None))
+        .await
+        .expect_err("literal assignee must refuse missing workflow member");
+    assert_named_refusal(err);
+
+    // Declared `workflowMemberOutputs.rollout` refuses even with no
+    // requestBoardMany, no `=` assignee, and no literal `rollout` assignee.
+    let declared_only = json!({
+        "version": 2,
+        "maxLifetime": "2h",
+        "initial": "wait",
+        "onError": "done",
+        "workflowMemberOutputs": {
+            "rollout": {"rollout": {"type": "string"}}
+        },
+        "states": {
+            "wait": {
+                "timeout": {"after": "30m", "to": "done"}
+            },
+            "done": {"terminal": true}
+        }
+    });
+    let err = api
+        .execution(&owner, &swarm.id, upgrade(declared_only, None))
+        .await
+        .expect_err("declared workflowMemberOutputs must refuse missing workflow member");
+    assert_named_refusal(err);
+
+    // Dispatching an item assigned to the skipped member fails as member_refused.
+    let item = api
+        .create_item(
+            &owner,
+            &swarm.id,
+            &CreateSwarmItem {
+                title: "deploy".into(),
+                description: String::new(),
+                assignee: Some("rollout".into()),
+                blocked_by: Vec::new(),
+                wake_on_unblock: None,
+                metadata: None,
+                input: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let admission = daimyo_workflow::WorkflowAdmission::new(
+        Arc::new(daimyo_workflow::WorkflowDeps {
+            store: h.deps.store.share(),
+            tasks: Arc::new(NoTasks(h.deps.clone())),
+            replica_id: "test".to_owned(),
+            secrets: Arc::new(StaticSecrets::new()),
+            http: daimyo_workflow::default_call_http_client(),
+            task_issuer: None,
+        }),
+        Arc::new(WorkflowStartAuthz),
+    );
+    let moved = daimyo_workflow::board_members::dispatch_once(&admission)
+        .await
+        .unwrap();
+    assert!(moved >= 1);
+    let (status, failure): (String, Option<Value>) =
+        sqlx::query_as("SELECT status, failure FROM board_items WHERE id = $1")
+            .bind(item.id.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+    let failure = failure.expect("failure payload");
+    assert_eq!(failure["reason"], "member_refused");
+    assert_eq!(failure["detail"], "workflow cicada-rollout does not exist");
+}
