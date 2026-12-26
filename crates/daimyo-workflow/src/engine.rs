@@ -42,7 +42,7 @@ use tracing::{info, warn};
 
 use crate::call;
 use crate::error::into_problem;
-use crate::events::{emit_approval, emit_run, emit_step};
+use crate::events::{StepOutput, emit_approval, emit_run, emit_step};
 use crate::graph::{self, Directive};
 use crate::launcher::{
     self, CreateTaskRequest, SessionTurnOutcome, SessionTurnRequest, StartSwarmStepRequest,
@@ -844,7 +844,7 @@ pub async fn advance_one(deps: &WorkflowDeps, id: &str) -> Result<(), Problem> {
                         "machine",
                         "running",
                         ready.attempt,
-                        Some(visit),
+                        Some(StepOutput::MachineVisit(visit)),
                         None,
                     )
                     .await?;
@@ -3340,7 +3340,7 @@ async fn emit_step_state(
         &row.step_type,
         state,
         row.attempt,
-        output,
+        output.map(StepOutput::Result),
         error,
     )
     .await
