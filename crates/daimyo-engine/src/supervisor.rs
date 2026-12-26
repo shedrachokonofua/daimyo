@@ -405,14 +405,7 @@ impl Supervisor {
             // A pending durable resume already spent its budget and event:
             // relaunch from the journal without reattaching to the old run.
             TaskState::Running if resume_pending(&self.row) => {
-                if self.cancel_requested().await? {
-                    self.end_without_agent(false).await
-                } else if self.past_deadline() {
-                    self.end_without_agent(true).await
-                } else {
-                    self.resume_recorded = true;
-                    self.resume(shutdown).await
-                }
+                self.adopt_pending_resume(shutdown).await
             }
             // A task that was waiting for cluster capacity holds no instance
             // yet: its launch resumes instead of a reattach.
@@ -453,6 +446,21 @@ impl Supervisor {
                 SuperviseOutcome::LostLease
             }
         }
+    }
+
+    /// Adopts a task whose durable resume was already committed (§8.7).
+    async fn adopt_pending_resume(
+        &mut self,
+        shutdown: &CancellationToken,
+    ) -> Result<SuperviseOutcome, StepError> {
+        if self.cancel_requested().await? {
+            return self.end_without_agent(false).await;
+        }
+        if self.past_deadline() {
+            return self.end_without_agent(true).await;
+        }
+        self.resume_recorded = true;
+        Box::pin(self.resume(shutdown)).await
     }
 
     /// Ends a supervision whose claim is gone.
@@ -1996,10 +2004,13 @@ impl Supervisor {
         if pending {
             if self.interruption.is_none() {
                 let task = self.task_id()?;
-                let mut tx = self.claimed_tx().await?;
-                self.interruption = crate::interruption::last_resumed(&mut tx, &task)
-                    .await
-                    .map_err(|err| StepError::Failed(err.to_string()))?;
+                let last = {
+                    let mut tx = self.claimed_tx().await?;
+                    crate::interruption::last_resumed(&mut tx, &task)
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?
+                };
+                self.interruption = last;
             }
         } else {
             self.note_unreported().await;
