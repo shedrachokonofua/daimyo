@@ -821,3 +821,100 @@ async fn unkeyed_turns_get_fallback_keys_and_skip_empty_strings() {
             .unwrap();
     assert_eq!(healed, "swarm:sw-plain");
 }
+
+/// Grant and display must agree after a live rank change, even if the oldest
+/// business item joined last and has already been served most recently.
+#[tokio::test]
+async fn order_key_follows_the_swarm_through_wait_rerank_and_grant() {
+    use daimyo_types::ids::TaskId;
+    use groups::{Ranked, set_rank};
+
+    let mut db = fresh().await;
+    let newer = TaskId::generate();
+    let older = TaskId::generate();
+    for (task, swarm, order) in [
+        (&newer, "second", "2026-12-22"),
+        (&older, "first", "2026-12-21"),
+    ] {
+        db.swarm(swarm).await;
+        set_rank(
+            &mut db.conn,
+            ORG,
+            Ranked::Swarm(swarm),
+            Some(3),
+            Some(swarm),
+            Some(order),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+                 trigger, principal, deadline, swarm_id)
+             VALUES ($1, 'personal', 'cicada', 'builder', 'turn', 'r1', 'admitted', '{}', '{}',
+                 'owner', now() + interval '1 hour', $2)",
+        )
+        .bind(task.as_str())
+        .bind(swarm)
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+        groups::stand(&mut db.conn, task).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO lease_group_keys(org_id, group_name, fairness_key, last_token)
+                 VALUES ('personal', 'agents', 'first', 17)",
+    )
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    let line = async |db: &mut Db| {
+        groups::view(&mut db.conn, ORG, Some(AGENTS))
+            .await
+            .unwrap()
+            .remove(0)
+            .places
+    };
+    let initial = line(&mut db).await;
+    assert_eq!(initial[0].task.as_deref(), Some(older.as_str()));
+    assert_eq!(initial[0].order_key.as_deref(), Some("2026-12-21"));
+    assert_eq!(initial[0].position, Some(1));
+    // Raising the newer intent overrides age. A further rank change keeps
+    // wait clocks intact, including when only its order key changes.
+    let change = async |db: &mut Db, priority, order: &str| {
+        set_rank(
+            &mut db.conn,
+            ORG,
+            Ranked::Swarm("second"),
+            Some(priority),
+            Some("second"),
+            Some(order),
+        )
+        .await
+        .unwrap();
+    };
+    change(&mut db, 2, "2026-12-22").await;
+    assert_eq!(line(&mut db).await[0].task.as_deref(), Some(newer.as_str()));
+    change(&mut db, 3, "2026-12-20").await;
+    assert_eq!(line(&mut db).await[0].task.as_deref(), Some(newer.as_str()));
+    change(&mut db, 3, "2026-12-22").await;
+    let updated = line(&mut db).await;
+    assert_eq!(updated[1].task.as_deref(), Some(newer.as_str()));
+    assert_eq!(updated[1].asked_at, initial[1].asked_at);
+    db.fill().await;
+    let granted = line(&mut db).await;
+    assert_eq!(granted[0].task.as_deref(), Some(older.as_str()));
+    assert_eq!(granted[0].state, "held");
+    assert_eq!(granted[1].state, "waiting");
+    change(&mut db, 1, "2026-12-22").await;
+    db.fill().await;
+    assert_eq!(line(&mut db).await[0].task.as_deref(), Some(older.as_str()));
+
+    db.run("child").await;
+    groups::inherit_run_rank(&mut db.conn, Ranked::Task(older.as_str()), "child")
+        .await
+        .unwrap();
+    let inherited = groups::rank_set_by(&mut db.conn, Ranked::Run("child"))
+        .await
+        .unwrap();
+    assert_eq!(inherited.2.as_deref(), Some("2026-12-21"));
+}

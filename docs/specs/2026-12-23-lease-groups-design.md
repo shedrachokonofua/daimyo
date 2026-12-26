@@ -36,23 +36,18 @@ A smaller capacity stops nobody. No place is given out until fewer are in use.
 
 ## Who is next
 
-Decided when a place is free, never before, by one function
-(`daimyo_kernel::lease::places`):
+The grant and queue view use `daimyo_kernel::lease::places`. When a place opens, the first eligible turn wins by these rules.
 
-1. whoever has waited in this group for `overdueAfter`, the longest first;
-   overdue work may use the extra places too;
-2. the lowest priority number; 3 when nobody says;
-3. the fairness key with the fewest places in use;
-4. the key that got a place longest ago, before that one that never did;
-5. within a key, the oldest work (`since`), then who asked first.
+1. Ordinary work past `overdueAfter` goes first, longest wait first. It may use overflow capacity.
+2. Lower priority numbers go first. The default is 3.
+3. Within a priority, work without an `orderKey` comes first, then explicit order keys in ascending byte order.
+4. Ties go to the fairness key with the fewest places in use.
+5. A key never served goes first, then the one served longest ago.
+6. Within a key, the oldest work (`since`) goes first, then whoever asked first.
 
-**Nobody starves.** Only work that waited longer passes overdue work, and that
-is a finite amount. Extra places cannot be kept from overdue work, because it
-is first in line for them as well. This needs work to finish some day.
+**Ordinary work** retains the starvation guarantee. Only a longer wait passes overdue work, assuming running work eventually finishes. The model `lease-turns-oldest-first` shows why fairness normally comes before work age.
 
-**Why step 4.** An intent whose turn ends asks again at once. If the oldest
-work went first among keys with no place, that intent would win every time.
-The model `lease-turns-oldest-first` keeps that counterexample.
+**Explicit ordering** lets a scheduler keep the original order of work across turns and replacement swarms. Setting `orderKey` opts those turns out of overdue promotion and its overflow privilege. A continuing stream of higher priority or earlier work may starve a later turn. Priority-based overflow still applies. Order keys never change wait clocks or displace a holder.
 
 **Keys.** A key is opaque. Whatever starts under a swarm, run or caller
 inherits its key and priority unless it sets its own. Everyone without a key
@@ -140,8 +135,8 @@ Refusals carry a `code`:
 turn has `task`, `agent` and `swarm` in place of `key` and `number`.
 
 `PUT /v1/swarms/{id}/rank` and `PUT /v1/tasks/{id}/rank` with
-`{"priority": 1, "fairnessKey": "x"}` rank turns, at once also while they wait.
-No agent may call them.
+`{"priority": 1, "fairnessKey": "x", "orderKey": "2026-12-21T01:00:00.000000Z:0001"}`
+rank turns, including those already waiting. Only authorized callers may change a rank. Swarm creation accepts the same optional fields. A turn inherits missing fields from its swarm, run or caller. An order key must contain 1–200 bytes and no control characters. Use a fixed width for dates and numeric identifiers if their byte order must match their chronological or numeric order. The group view includes the effective `orderKey` when present.
 
 **No groups.** An Org without a group limits nothing, and Daimyo cannot tell a
 missing group from an unwanted one. So the app says what it needs. An ask

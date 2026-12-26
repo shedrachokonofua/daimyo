@@ -116,6 +116,8 @@ pub struct PlaceDoc {
     pub priority: i16,
     /// Fairness key; absent for the shared one.
     pub fairness_key: Option<String>,
+    /// Explicit order within this priority, when supplied.
+    pub order_key: Option<String>,
     /// When the work began.
     #[schema(format = DateTime)]
     pub since: String,
@@ -348,6 +350,8 @@ pub struct RankDoc {
     pub priority: Option<i16>,
     /// Shares the places of one priority evenly between keys.
     pub fairness_key: Option<String>,
+    /// Ascending byte order within a priority. Disables overdue promotion for these turns.
+    pub order_key: Option<String>,
 }
 
 fn done(result: Result<(), daimyo_types::problem::Problem>) -> Response {

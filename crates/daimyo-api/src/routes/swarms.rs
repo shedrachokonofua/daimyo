@@ -89,6 +89,9 @@ pub struct CreateSwarmRequest {
     /// The fairness key of the swarm's turns.
     #[serde(default)]
     pub fairness_key: Option<String>,
+    /// Ascending byte order within a priority. Disables overdue promotion for these turns.
+    #[serde(default)]
+    pub order_key: Option<String>,
     /// Swarm lifetime, e.g. `4h` (default `4h`, max `30d`).
     #[serde(default)]
     pub ttl: Option<String>,
@@ -810,6 +813,7 @@ pub async fn create_swarm(
             place: body.place,
             priority: body.priority,
             fairness_key: body.fairness_key,
+            order_key: body.order_key,
             persistent: body.persistent,
             close_on_machine_complete: body.close_on_machine_complete,
             governance: body.governance,

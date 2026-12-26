@@ -1564,6 +1564,7 @@ async fn places_in_a_lease_group_http_roundtrip() {
         .await;
     assert_eq!(st, StatusCode::OK);
     let swarm = json!({"ttl": "2h", "place": "a", "priority": 2, "fairnessKey": "a",
+        "orderKey": "2026-12-21T01:00:00.000000Z:0000000000000000001",
         "members": [{"agent": AGENT, "operation": OPERATION, "alias": "recon"}]});
     let (st, refused) = fx
         .json_req("POST", &swarms, &cicada, Some("s-1"), Some(swarm.clone()))
@@ -1581,6 +1582,52 @@ async fn places_in_a_lease_group_http_roundtrip() {
         .json_req("POST", &swarms, &cicada, Some("s-1"), Some(swarm))
         .await;
     assert_eq!((st, &replayed["id"]), (StatusCode::CREATED, &created["id"]));
+
+    // Creation and repair use the same order key contract.
+    let id = created["id"].as_str().unwrap();
+    let rank = async || {
+        let mut tx = fx.store.engine_tx().await.unwrap();
+        daimyo_store::lease_groups::rank_set_by(
+            &mut tx,
+            daimyo_store::lease_groups::Ranked::Swarm(id),
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        rank().await.2.as_deref(),
+        Some("2026-12-21T01:00:00.000000Z:0000000000000000001")
+    );
+    let path = format!("/v1/swarms/{id}/rank");
+    let (st, reply) = fx
+        .json_req(
+            "PUT",
+            &path,
+            &cicada,
+            None,
+            Some(json!({
+                "priority": 3, "fairnessKey": "a", "orderKey": "earlier"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{reply}");
+    assert_eq!(
+        rank().await,
+        (Some(3), Some("a".into()), Some("earlier".into()))
+    );
+    for invalid in ["".to_owned(), "a\nb".to_owned(), "a".repeat(201)] {
+        let (st, _) = fx
+            .json_req(
+                "PUT",
+                &path,
+                &cicada,
+                None,
+                Some(json!({"orderKey": invalid})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(rank().await.2.as_deref(), Some("earlier"));
 
     let (st, view) = fx.json_req("GET", &groups, &cicada, None, None).await;
     assert_eq!(st, StatusCode::OK);

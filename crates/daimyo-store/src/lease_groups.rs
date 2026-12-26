@@ -116,14 +116,15 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
                 .remove(task.as_str())
                 .unwrap_or_else(|| Rank::unset(task.as_str()));
             let moved = sqlx::query(
-                "UPDATE leases SET scope_id = $2, resource = $2, priority = $3, fairness_key = $4
+                "UPDATE leases SET scope_id = $2, resource = $2, priority = $3, fairness_key = $4, order_key = $5
                  WHERE holder_task_id = $1 AND status = 'waiting'
-                   AND (scope_id, priority, fairness_key) IS DISTINCT FROM ($2, $3, $4)",
+                   AND (scope_id, priority, fairness_key, order_key) IS DISTINCT FROM ($2, $3, $4, $5)",
             )
             .bind(task.as_str())
             .bind(&group)
             .bind(rank.priority)
             .bind(rank.key)
+            .bind(rank.order_key)
             .execute(&mut *conn)
             .await?;
             if moved.rows_affected() > 0 {
@@ -143,9 +144,9 @@ async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) ->
         .unwrap_or_else(|| Rank::unset(task.as_str()));
     sqlx::query(
         "INSERT INTO leases (id, org_id, scope_kind, scope_id, resource, mode, holder_instance,
-             holder_task_id, holder_name, release_on, status, priority, fairness_key, since)
+             holder_task_id, holder_name, release_on, status, priority, fairness_key, since, order_key)
          SELECT 'turn:' || t.id, $2, 'group', $3, $3, 'capacity', 'task:' || t.id, t.id, 'turn',
-             'turn', 'waiting', $4, $5, COALESCE($6, now())
+             'turn', 'waiting', $4, $5, COALESCE($6, now()), $7
          FROM tasks t WHERE t.id = $1 AND t.ended_at IS NULL FOR UPDATE
          ON CONFLICT DO NOTHING",
     )
@@ -155,6 +156,7 @@ async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) ->
     .bind(rank.priority)
     .bind(rank.key)
     .bind(rank.since)
+    .bind(rank.order_key)
     .execute(&mut *conn)
     .await?;
     notify_work(conn, WAKE_TOPIC).await
@@ -348,7 +350,7 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
     // A row that is being changed is skipped, never waited for: whoever
     // changes it tells the filler.
     let waiting: Vec<Candidate> = sqlx::query_as(
-        "SELECT id, priority, fairness_key,
+        "SELECT id, priority, fairness_key, order_key,
                 extract(epoch FROM now() - created_at)::bigint AS waited,
                 extract(epoch FROM now() - since)::bigint AS age
          FROM leases WHERE org_id = $1 AND scope_kind = 'group' AND scope_id = $2
@@ -391,6 +393,7 @@ struct Candidate {
     id: String,
     priority: i16,
     fairness_key: String,
+    order_key: Option<String>,
     waited: i64,
     age: i64,
 }
@@ -400,6 +403,7 @@ impl Candidate {
         Waiter {
             priority: self.priority,
             key: &self.fairness_key,
+            order_key: self.order_key.as_deref(),
             waited: self.waited,
             age: self.age,
         }
@@ -915,6 +919,8 @@ pub struct Rank {
     /// `swarm:<id>`, `run:<id>`, `session:<id>`, or `task:<root>` when nobody
     /// set an explicit key.
     pub key: String,
+    /// Stable order within the priority, independent of this turn's age.
+    pub order_key: Option<String>,
     /// A called agent's work is as old as its caller's, which waits for it.
     pub since: Option<DateTime<Utc>>,
 }
@@ -924,6 +930,7 @@ impl Rank {
         Self {
             priority: DEFAULT_PRIORITY,
             key: format!("task:{task}"),
+            order_key: None,
             since: None,
         }
     }
@@ -937,6 +944,7 @@ struct RankStep {
     awaited: bool,
     priority: Option<i16>,
     fairness_key: Option<String>,
+    order_key: Option<String>,
     swarm_id: Option<String>,
     workflow_run_id: Option<String>,
     session_id: Option<String>,
@@ -983,6 +991,7 @@ fn resolve_rank(chain: &[RankStep]) -> Rank {
             .find_map(|s| s.priority)
             .unwrap_or(DEFAULT_PRIORITY),
         key,
+        order_key: chain.iter().find_map(|s| s.order_key.clone()),
         since: chain
             .iter()
             .find(|s| s.n == 1 && own.awaited)
@@ -995,11 +1004,11 @@ pub async fn ranks(conn: &mut PgConnection, tasks: &[String]) -> Result<BTreeMap
     let steps: Vec<RankStep> = sqlx::query_as(
         "WITH RECURSIVE up AS (
              SELECT id AS root, 0 AS n, id, parent_task_id, session_id, swarm_id, priority,
-                    fairness_key, session_id IS NULL AND NOT background_call AS awaited
+                    fairness_key, order_key, session_id IS NULL AND NOT background_call AS awaited
              FROM tasks WHERE id = ANY($1)
              UNION ALL
              SELECT up.root, up.n + 1, p.id, p.parent_task_id, p.session_id, p.swarm_id,
-                    p.priority, p.fairness_key, false
+                    p.priority, p.fairness_key, p.order_key, false
              FROM up JOIN tasks p ON p.id = up.parent_task_id WHERE up.n < 32)
          SELECT up.root, up.n, up.id, up.awaited,
                 COALESCE(up.priority, s.priority, p.priority, r.priority) AS priority,
@@ -1009,6 +1018,7 @@ pub async fn ranks(conn: &mut PgConnection, tasks: &[String]) -> Result<BTreeMap
                     NULLIF(p.key, ''),
                     NULLIF(r.fairness_key, '')
                 ) AS fairness_key,
+                COALESCE(up.order_key, s.order_key, r.order_key) AS order_key,
                 NULLIF(up.swarm_id, '') AS swarm_id,
                 NULLIF(w.workflow_run_id, '') AS workflow_run_id,
                 NULLIF(up.session_id, '') AS session_id,
@@ -1050,18 +1060,19 @@ pub async fn set_rank(
     what: Ranked<'_>,
     priority: Option<i16>,
     key: Option<&str>,
+    order_key: Option<&str>,
 ) -> Result<()> {
     let (sql, id) = match what {
         Ranked::Swarm(id) => (
-            "UPDATE swarms SET priority = $2, fairness_key = $3 WHERE id = $1",
+            "UPDATE swarms SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1",
             id,
         ),
         Ranked::Task(id) => (
-            "UPDATE tasks SET priority = $2, fairness_key = $3 WHERE id = $1",
+            "UPDATE tasks SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1",
             id,
         ),
         Ranked::Run(id) => (
-            "UPDATE workflow_runs SET priority = $2, fairness_key = $3 WHERE id = $1",
+            "UPDATE workflow_runs SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1",
             id,
         ),
     };
@@ -1070,6 +1081,7 @@ pub async fn set_rank(
         .bind(id)
         .bind(priority)
         .bind(key)
+        .bind(order_key)
         .execute(&mut *conn)
         .await?;
     rerank(conn, org).await
@@ -1088,20 +1100,23 @@ async fn rerank(conn: &mut PgConnection, org: &str) -> Result<()> {
         return Ok(());
     }
     let (mut ids, mut priorities, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+    let mut order_keys = Vec::with_capacity(turns.len());
     for (task, rank) in ranks(conn, &turns).await? {
         ids.push(task);
         priorities.push(rank.priority);
         keys.push(rank.key);
+        order_keys.push(rank.order_key);
     }
     sqlx::query(
-        "UPDATE leases l SET priority = r.priority, fairness_key = r.key
-         FROM unnest($1::text[], $2::smallint[], $3::text[]) AS r(task, priority, key)
+        "UPDATE leases l SET priority = r.priority, fairness_key = r.key, order_key = r.order_key
+         FROM unnest($1::text[], $2::smallint[], $3::text[], $4::text[]) AS r(task, priority, key, order_key)
          WHERE l.holder_task_id = r.task
-           AND (l.priority, l.fairness_key) IS DISTINCT FROM (r.priority, r.key)",
+           AND (l.priority, l.fairness_key, l.order_key) IS DISTINCT FROM (r.priority, r.key, r.order_key)",
     )
     .bind(ids)
     .bind(priorities)
     .bind(keys)
+    .bind(order_keys)
     .execute(&mut *conn)
     .await?;
     notify_work(conn, WAKE_TOPIC).await
@@ -1111,24 +1126,24 @@ async fn rerank(conn: &mut PgConnection, org: &str) -> Result<()> {
 pub async fn rank_set_by(
     conn: &mut PgConnection,
     from: Ranked<'_>,
-) -> Result<(Option<i16>, Option<String>)> {
+) -> Result<(Option<i16>, Option<String>, Option<String>)> {
     let (sql, id) = match from {
         Ranked::Swarm(id) => (
             "SELECT COALESCE(s.priority, p.priority),
-                    COALESCE(NULLIF(s.fairness_key, ''), NULLIF(p.key, ''))
+                    COALESCE(NULLIF(s.fairness_key, ''), NULLIF(p.key, '')), s.order_key
              FROM swarms s LEFT JOIN swarm_place_ranks p ON p.swarm_id = s.id WHERE s.id = $1",
             id,
         ),
         Ranked::Run(id) => (
-            "SELECT priority, NULLIF(fairness_key, '') FROM workflow_runs WHERE id = $1",
+            "SELECT priority, NULLIF(fairness_key, ''), order_key FROM workflow_runs WHERE id = $1",
             id,
         ),
         Ranked::Task(id) => (
             "WITH RECURSIVE up AS (
-                 SELECT id, parent_task_id, swarm_id, priority, fairness_key, 0 AS n
+                 SELECT id, parent_task_id, swarm_id, priority, fairness_key, order_key, 0 AS n
                  FROM tasks WHERE id = $1
                  UNION ALL
-                 SELECT p.id, p.parent_task_id, p.swarm_id, p.priority, p.fairness_key, up.n + 1
+                 SELECT p.id, p.parent_task_id, p.swarm_id, p.priority, p.fairness_key, p.order_key, up.n + 1
                  FROM up JOIN tasks p ON p.id = up.parent_task_id WHERE up.n < 32),
              sets AS (
                  SELECT up.n, COALESCE(up.priority, s.priority, p.priority, r.priority) AS priority,
@@ -1137,13 +1152,14 @@ pub async fn rank_set_by(
                             NULLIF(s.fairness_key, ''),
                             NULLIF(p.key, ''),
                             NULLIF(r.fairness_key, '')
-                        ) AS key
+                        ) AS key, COALESCE(up.order_key, s.order_key, r.order_key) AS order_key
                  FROM up LEFT JOIN swarms s ON s.id = up.swarm_id
                  LEFT JOIN swarm_place_ranks p ON p.swarm_id = up.swarm_id
                  LEFT JOIN workflow_steps w ON w.task_id = up.id AND w.state = 'running'
                  LEFT JOIN workflow_runs r ON r.id = w.workflow_run_id)
              SELECT (SELECT priority FROM sets WHERE priority IS NOT NULL ORDER BY n LIMIT 1),
-                    (SELECT key FROM sets WHERE key IS NOT NULL ORDER BY n LIMIT 1)",
+                    (SELECT key FROM sets WHERE key IS NOT NULL ORDER BY n LIMIT 1),
+                    (SELECT order_key FROM sets WHERE order_key IS NOT NULL ORDER BY n LIMIT 1)",
             id,
         ),
     };
@@ -1156,12 +1172,13 @@ pub async fn rank_set_by(
 
 /// Gives a new run the rank of the run or turn that starts it.
 pub async fn inherit_run_rank(conn: &mut PgConnection, from: Ranked<'_>, to: &str) -> Result<()> {
-    let (priority, key) = rank_set_by(conn, from).await?;
-    if priority.is_some() || key.is_some() {
-        sqlx::query("UPDATE workflow_runs SET priority = $2, fairness_key = $3 WHERE id = $1")
+    let (priority, key, order_key) = rank_set_by(conn, from).await?;
+    if priority.is_some() || key.is_some() || order_key.is_some() {
+        sqlx::query("UPDATE workflow_runs SET priority = $2, fairness_key = $3, order_key = $4 WHERE id = $1")
             .bind(to)
             .bind(priority)
             .bind(key)
+            .bind(order_key)
             .execute(conn)
             .await?;
     }
@@ -1216,6 +1233,9 @@ pub struct Place {
     /// Fairness key; absent for the shared one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fairness_key: Option<String>,
+    /// Explicit ordering within this priority, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_key: Option<String>,
     /// When the work began.
     pub since: DateTime<Utc>,
     /// When it asked for a place in this group.
@@ -1274,6 +1294,7 @@ struct Seen {
     session_id: Option<String>,
     priority: i16,
     fairness_key: String,
+    order_key: Option<String>,
     waited: i64,
     age: i64,
     since: DateTime<Utc>,
@@ -1288,6 +1309,7 @@ impl Seen {
         Waiter {
             priority: self.priority,
             key: &self.fairness_key,
+            order_key: self.order_key.as_deref(),
             waited: self.waited,
             age: self.age,
         }
@@ -1312,6 +1334,7 @@ impl Seen {
             session: self.session_id.clone(),
             priority: self.priority,
             fairness_key: Some(self.fairness_key.clone()).filter(|k| !k.is_empty()),
+            order_key: self.order_key.clone(),
             since: self.since,
             asked_at: self.created_at,
             granted_at: self.granted_at,
@@ -1334,7 +1357,7 @@ pub async fn view(
         "SELECT l.scope_id, l.status, l.holder_task_id, l.holder_key,
                 l.number, l.follows_run, l.follows_swarm,
                 COALESCE(l.project, t.project) AS project, t.agent, t.swarm_id, t.session_id,
-                l.priority, l.fairness_key,
+                l.priority, l.fairness_key, l.order_key,
                 extract(epoch FROM now() - l.created_at)::bigint AS waited,
                 extract(epoch FROM now() - l.since)::bigint AS age,
                 l.since, l.created_at, l.granted_at, l.expires_at,
@@ -1452,6 +1475,7 @@ mod tests {
             awaited: false,
             priority: None,
             fairness_key: None,
+            order_key: None,
             swarm_id: None,
             workflow_run_id: None,
             session_id: None,

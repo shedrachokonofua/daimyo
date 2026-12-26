@@ -221,10 +221,21 @@ pub struct Waiter<'a> {
     /// Shares the places of one priority evenly between keys. Everyone without
     /// a key has the empty one, so they count as one key together.
     pub key: &'a str,
+    /// Explicit order within a priority. Opts out of overdue promotion.
+    /// Missing keys use the normal fair queue before ordered peers.
+    pub order_key: Option<&'a str>,
     /// Seconds since it asked.
     pub waited: i64,
     /// Seconds since its work began, which may be long before it asked.
     pub age: i64,
+}
+
+impl Waiter<'_> {
+    /// Ordered work keeps its tier even after a long wait. Backdating a
+    /// business key cannot claim overflow capacity reserved for overdue work.
+    fn overdue(&self, rules: &Rules<'_>) -> bool {
+        self.order_key.is_none() && self.waited >= rules.overdue
+    }
 }
 
 /// The waiters (indices into `waiting`) that take a place now, in order, when
@@ -234,9 +245,10 @@ pub struct Waiter<'a> {
 ///
 /// 1. an overdue waiter, the longest waiting first;
 /// 2. the lowest priority number;
-/// 3. the key with the fewest places;
-/// 4. the key that got a place longest ago, before that one that never did;
-/// 5. within a key, the oldest work, then the longest waiting, then the first
+/// 3. ordinary work, then explicit order keys in ascending byte order;
+/// 4. the fairness key with the fewest places;
+/// 5. the key that got a place longest ago, before that one that never did;
+/// 6. within a key, the oldest work, then the longest waiting, then the first
 ///    in `waiting`.
 ///
 /// Postconditions:
@@ -273,15 +285,16 @@ pub fn places<'a>(
             .enumerate()
             .filter(|&(_, i)| {
                 let w = &waiting[i];
-                let extra = w.waited >= rules.overdue || rules.extra_for.contains(&w.priority);
+                let extra = w.overdue(rules) || rules.extra_for.contains(&w.priority);
                 used < rules.capacity
                     || (extra && used < rules.capacity.saturating_add(rules.extra))
             })
             .min_by_key(|&(_, i)| {
                 let w = &waiting[i];
                 let held = holders.get(w.key).copied().unwrap_or(0);
-                let in_turn = (w.waited < rules.overdue).then_some((
+                let in_turn = (!w.overdue(rules)).then_some((
                     w.priority,
+                    w.order_key,
                     held,
                     last.get(w.key).copied(),
                     Reverse(w.age),

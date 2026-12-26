@@ -165,6 +165,7 @@ fn waiters() -> impl Strategy<Value = Vec<Waiter<'static>>> {
     let one =
         (1i16..=5, 0usize..3, 0i64..20, 0i64..20).prop_map(|(priority, key, waited, more)| {
             Waiter {
+                order_key: None,
                 priority,
                 key: KEYS[key],
                 waited,
@@ -377,5 +378,58 @@ fn promotion_is_fifo_and_consistent_exhaustively() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn explicit_order_precedes_fairness_but_cannot_age_into_another_tier() {
+    let rules = Rules {
+        capacity: 5,
+        extra: 0,
+        extra_for: &[],
+        overdue: 10,
+    };
+    let ordered = |priority, key, order_key, waited| Waiter {
+        priority,
+        key,
+        order_key: Some(order_key),
+        waited,
+        age: waited,
+    };
+    let waiting = [
+        ordered(3, "new", "2026-12-25", 12),
+        ordered(4, "low", "2026-12-20", 99),
+        ordered(3, "old", "2026-12-21", 1),
+        ordered(2, "urgent", "2026-12-26", 0),
+    ];
+    let last = BTreeMap::from([("old", 42)]);
+    assert_eq!(places(&rules, &["old"], &last, &waiting), [3, 2, 0, 1]);
+    let full = Rules {
+        capacity: 1,
+        extra: 1,
+        ..rules
+    };
+    assert!(places(&full, &["old"], &last, &waiting).is_empty());
+    // Existing unkeyed work retains overdue protection in a mixed group.
+    let mut mixed = waiting;
+    mixed[1].order_key = None;
+    assert_eq!(places(&full, &["old"], &last, &mixed), [1]);
+}
+
+proptest! {
+    #[test]
+    fn explicit_order_is_lexicographic_in_priority_and_key(
+        mut waiting in waiters(),
+        last in last(),
+    ) {
+        for w in &mut waiting {
+            w.order_key = Some(w.key);
+        }
+        let rules = Rules { capacity: 10, extra: 0, extra_for: &[], overdue: 10 };
+        let key = |i: usize| (waiting[i].priority, waiting[i].order_key);
+        let mut expected: Vec<_> = (0..waiting.len()).map(key).collect();
+        expected.sort_unstable();
+        let got: Vec<_> = places(&rules, &["a","a"], &last, &waiting).into_iter().map(key).collect();
+        prop_assert_eq!(got, expected);
     }
 }

@@ -148,6 +148,9 @@ pub struct SwarmBootstrap {
     /// The fairness key of the swarm's turns.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fairness_key: Option<String>,
+    /// Optional explicit order within a priority, inherited by member turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_key: Option<String>,
     /// No time expiry; members renewed under their alias (needs a budget).
     #[serde(default)]
     pub persistent: bool,
@@ -913,6 +916,7 @@ impl Swarms {
             req.bootstrap.priority,
             req.bootstrap.fairness_key.as_deref(),
         )?;
+        crate::places::check_order_key(req.bootstrap.order_key.as_deref())?;
         let close_policy = owned_close_policy(req)?;
         if let Some(run) = &req.owner_run_id {
             admit_owner_run(&self.deps, &mut tx, principal, &caller, req, run).await?;
@@ -4308,13 +4312,18 @@ async fn rank_swarm(
     } else {
         principal.swarm().map(|s| Ranked::Swarm(s.id.as_str()))
     };
-    let (mut priority, mut key) = match from {
+    let (mut priority, mut key, inherited_order) = match from {
         Some(from) => rank_set_by(conn, from).await.map_err(unavailable)?,
-        None => (None, None),
+        None => (None, None, None),
     };
     priority = req.bootstrap.priority.or(priority);
     key = req.bootstrap.fairness_key.clone().or(key);
-    if priority.is_none() && key.is_none() {
+    let order_key = req
+        .bootstrap
+        .order_key
+        .as_ref()
+        .or(inherited_order.as_ref());
+    if priority.is_none() && key.is_none() && order_key.is_none() {
         return Ok(());
     }
     set_rank(
@@ -4323,6 +4332,7 @@ async fn rank_swarm(
         Ranked::Swarm(swarm.as_str()),
         priority,
         key.as_deref(),
+        order_key.map(String::as_str),
     )
     .await
     .map_err(unavailable)
