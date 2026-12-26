@@ -43,8 +43,8 @@ use daimyo_launcher::{
 use daimyo_molecule::api::{App, router};
 use daimyo_store::{Store, TestDatabase, sessions, task_events, tasks};
 use daimyo_types::crd::{
-    ConfigRef, DurabilitySpec, GrantSpec, HarnessKind, ModelGrant, Namespaces, OnLost, OrgSpec,
-    Quotas, Resources, Secrets, SessionsSpec, Storage,
+    ConfigRef, DurabilitySpec, GrantSpec, HarnessKind, McpGrant, ModelGrant, Namespaces, OnLost,
+    OrgSpec, Quotas, Resources, Secrets, SessionsSpec, Storage,
 };
 use daimyo_types::events::TASK_RESUMED_V1;
 use daimyo_types::grants::{GrantsFile, SecretString};
@@ -53,6 +53,7 @@ use daimyo_types::interruption::InterruptionCause;
 use daimyo_types::principal::Principal;
 use daimyo_types::session::SessionClosedPolicy;
 use daimyo_types::task::{FailureReason, TaskState, TriggerInfo, TriggerKind};
+use daimyo_types::tool_policy::McpTool;
 use serde_json::{Value, json};
 use sqlx::Connection as _;
 use sqlx::postgres::PgConnection;
@@ -193,7 +194,8 @@ impl FakeS3 {
     }
 
     fn keys(&self) -> Vec<String> {
-        let mut keys: Vec<_> = self.objects.lock().expect("lock").keys().cloned().collect();
+        let objects = self.objects.lock().expect("lock");
+        let mut keys: Vec<_> = objects.keys().cloned().collect();
         keys.sort();
         keys
     }
@@ -226,7 +228,10 @@ async fn s3_put(
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
     let full = format!("{bucket}/{key}");
-    objects.lock().expect("lock").insert(full.clone(), body.to_vec());
+    objects
+        .lock()
+        .expect("lock")
+        .insert(full.clone(), body.to_vec());
     put_log.lock().expect("lock").push((full, Instant::now()));
     StatusCode::OK.into_response()
 }
@@ -359,7 +364,9 @@ impl Backend for ObservingBackend {
     async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
         if self.skip_first_finish.swap(false, Ordering::SeqCst) {
             self.skipped_finish.store(true, Ordering::SeqCst);
-            return Err(LaunchError::Handle("simulated crash before DELETE".to_owned()));
+            return Err(LaunchError::Handle(
+                "simulated crash before DELETE".to_owned(),
+            ));
         }
         self.inner.finish(handle).await
     }
@@ -383,16 +390,25 @@ impl Backend for ObservingBackend {
     }
 }
 
+#[derive(Clone)]
+struct DeleteCheckState {
+    owner_url: String,
+    runs_dir: PathBuf,
+    deletes: DeleteEvents,
+    expected_cause: Arc<Mutex<Option<InterruptionCause>>>,
+}
+
 async fn check_delete_order(
-    State((owner_url, runs_dir, deletes, expected_cause)): State<(
-        String,
-        PathBuf,
-        DeleteEvents,
-        Arc<Mutex<Option<InterruptionCause>>>,
-    )>,
+    State(state): State<DeleteCheckState>,
     request: Request,
     next: Next,
 ) -> Response {
+    let DeleteCheckState {
+        owner_url,
+        runs_dir,
+        deletes,
+        expected_cause,
+    } = state;
     if request.method() == Method::DELETE
         && let Some(workload) = request.uri().path().strip_prefix("/v1/runs/")
         && !workload.contains('/')
@@ -489,7 +505,11 @@ impl World {
         let db = TestDatabase::create(&base_url()).await.expect("test db");
         let owner_url = db.url.clone();
         let store = Store::connect(
-            &url_for(&owner_url, "daimyo_api", owner_url.rsplit('/').next().unwrap()),
+            &url_for(
+                &owner_url,
+                "daimyo_api",
+                owner_url.rsplit('/').next().unwrap(),
+            ),
             &owner_url,
         )
         .await
@@ -497,16 +517,16 @@ impl World {
         let db = db.with_pools(&store);
         let org = OrgName::new(ORG).unwrap();
         let project = ProjectName::new(PROJECT).unwrap();
-        seed_org_and_agent(&owner_url, &org, &project, image, durability).await;
+        seed_org_and_agent(&owner_url, &org, &project, image, &upstream.url, durability).await;
 
         let deletes = DeleteEvents::default();
         let expected_cause = Arc::new(Mutex::new(None));
-        let mw_state = (
-            owner_url.clone(),
-            runner.runs.clone(),
-            deletes.clone(),
-            expected_cause.clone(),
-        );
+        let mw_state = DeleteCheckState {
+            owner_url: owner_url.clone(),
+            runs_dir: runner.runs.clone(),
+            deletes: deletes.clone(),
+            expected_cause: expected_cause.clone(),
+        };
         let app = router(App {
             pool: Arc::clone(&runner.pool),
             token: Arc::from(TOKEN),
@@ -684,6 +704,7 @@ async fn seed_org_and_agent(
     org: &OrgName,
     project: &ProjectName,
     image: &str,
+    upstream_url: &str,
     durability: Option<DurabilitySpec>,
 ) {
     let mut conn = PgConnection::connect(owner_url).await.expect("conn");
@@ -749,19 +770,37 @@ async fn seed_org_and_agent(
             workspace: "1Gi".to_owned(),
             requests: None,
         },
-        grants: vec![GrantSpec {
-            name: "models".to_owned(),
-            model: Some(ModelGrant {
-                models: vec!["moira/strong".to_owned()],
-                budget_usd: Some(5.0),
-            }),
-            git: None,
-            http: None,
-            mcp: None,
-            s3: None,
-            tunnel: None,
-            kubernetes: None,
-        }],
+        grants: vec![
+            GrantSpec {
+                name: "models".to_owned(),
+                model: Some(ModelGrant {
+                    models: vec!["moira/strong".to_owned()],
+                    budget_usd: Some(5.0),
+                }),
+                git: None,
+                http: None,
+                mcp: None,
+                s3: None,
+                tunnel: None,
+                kubernetes: None,
+            },
+            GrantSpec {
+                name: "fake".to_owned(),
+                model: None,
+                git: None,
+                http: None,
+                mcp: Some(McpGrant {
+                    optional: false,
+                    url: format!("{upstream_url}/mcp").parse().unwrap(),
+                    auth: None,
+                    tools: Some(vec![McpTool::Plain("*".to_owned())]),
+                    files: None,
+                }),
+                s3: None,
+                tunnel: None,
+                kubernetes: None,
+            },
+        ],
         sandboxes: Vec::new(),
         calls: Vec::new(),
         durability,
@@ -907,9 +946,11 @@ async fn drain_timeout_cuts_two_busy_turns_concurrently_and_stores_reason_before
             "missing runner cut report log with engine task_id"
         );
         assert!(
-            logs.lines("runner cut report acknowledged").iter().any(|l| {
-                l["task_id"] == engine_id.as_str() && l["a2a_task_id"] == a2a_id.as_str()
-            }),
+            logs.lines("runner cut report acknowledged")
+                .iter()
+                .any(|l| {
+                    l["task_id"] == engine_id.as_str() && l["a2a_task_id"] == a2a_id.as_str()
+                }),
             "missing runner cut report acknowledged log"
         );
         assert!(
@@ -939,8 +980,11 @@ async fn disk_cap_cuts_busy_run_and_stores_reason_before_delete() {
     support::until("turn hanging", || world.upstream.hanging("disk1")).await;
 
     let wl = sid.to_string();
-    std::fs::write(world.runner.runs.join(&wl).join("work/big.bin"), vec![b'x'; 4096])
-        .expect("write big file");
+    std::fs::write(
+        world.runner.runs.join(&wl).join("work/big.bin"),
+        vec![b'x'; 4096],
+    )
+    .expect("write big file");
     world.runner.pool.check_disk_quotas().await;
 
     support::until("turn marked lost", || {
@@ -1214,7 +1258,11 @@ async fn plain_cancel_without_metadata_keeps_unasked_cancel_message() {
     let db = TestDatabase::create(&base_url()).await.expect("test db");
     let owner_url = db.url.clone();
     let store = Store::connect(
-        &url_for(&owner_url, "daimyo_api", owner_url.rsplit('/').next().unwrap()),
+        &url_for(
+            &owner_url,
+            "daimyo_api",
+            owner_url.rsplit('/').next().unwrap(),
+        ),
         &owner_url,
     )
     .await
@@ -1222,7 +1270,7 @@ async fn plain_cancel_without_metadata_keeps_unasked_cancel_message() {
     let _db = db.with_pools(&store);
     let org = OrgName::new(ORG).unwrap();
     let project = ProjectName::new(PROJECT).unwrap();
-    seed_org_and_agent(&owner_url, &org, &project, image, None).await;
+    seed_org_and_agent(&owner_url, &org, &project, image, "http://fake.test", None).await;
 
     // Serve a minimal A2A endpoint that emits a plain Canceled terminal with no metadata.
     let a2a_app = Router::new().route(
