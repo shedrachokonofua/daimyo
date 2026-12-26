@@ -461,13 +461,33 @@ fn events(mode: Mode, input: Value) -> futures::stream::BoxStream<'static, Strea
             &task_id,
             TaskState::Working,
             json!({"type": "tool_result", "id": "call-1", "ok": true, "summary": "done",
-                "result": [{"a\0b": "made\0up", "literal": "made\\u0000up"}]}),
+                "result": [{"a\0b": "made\0up", "literal": "made\\u0000up", "sentinel-key-7f3a": "made\0up"}]}),
             false,
         );
         let done = status_event(
             &task_id,
             TaskState::Completed,
             json!({"result": {"text": "made\0up"}}),
+            true,
+        );
+        return futures::stream::iter([opening, working, tool_result, done]).boxed();
+    }
+    if input["emitCollidingNul"].as_bool().unwrap_or(false) {
+        let colliding: Value =
+            serde_json::from_str(r#"{"sentinel-key-7f3a\u0000":1,"sentinel-key-7f3a\uFFFD":2}"#)
+                .unwrap();
+        assert!(colliding.to_string().contains("sentinel-key-7f3a"));
+        let tool_result = status_event(
+            &task_id,
+            TaskState::Working,
+            json!({"type": "tool_result", "id": "call-1", "ok": true, "summary": "done",
+                "result": colliding}),
+            false,
+        );
+        let done = status_event(
+            &task_id,
+            TaskState::Completed,
+            json!({"result": {"text": "done"}}),
             true,
         );
         return futures::stream::iter([opening, working, tool_result, done]).boxed();
