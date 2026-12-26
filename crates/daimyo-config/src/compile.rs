@@ -3092,6 +3092,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn molecule_agent_accepts_tunnel_grant_and_refuses_kubernetes_grant() {
+        let mut spec = molecule_agent();
+        spec.grants.push(
+            serde_json::from_value(json!({
+                "name": "browser-tunnel",
+                "tunnel": {
+                    "url": "wss://desktop.example/api/tunnel",
+                    "auth": {"taskToken": {"audience": "deskplane"}}
+                }
+            }))
+            .unwrap(),
+        );
+        let compiled = compile_molecule(&spec)
+            .await
+            .expect("molecule agents support tunnel grants via swarm sandbox peer container");
+        assert_eq!(compiled.harness, Some(HarnessKind::Molecule));
+
+        let mut with_k8s = molecule_agent();
+        with_k8s.grants.push(
+            serde_json::from_value(json!({
+                "name": "kube",
+                "kubernetes": {"serviceAccount": "viewer"}
+            }))
+            .unwrap(),
+        );
+        let failure = compile_molecule(&with_k8s)
+            .await
+            .expect_err("kubernetes grants remain refused on molecule");
+        assert!(
+            has_reason(&failure, reason::HARNESS_UNSUPPORTED),
+            "{failure:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn molecule_agent_accepts_sandboxes_for_private_trust_and_still_refuses_external() {
         let mut spec = molecule_agent();
         spec.sandboxes = vec!["linux-dev".to_owned()];
