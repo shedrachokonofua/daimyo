@@ -1981,6 +1981,7 @@ mod tests {
         let config = RunnerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             metrics_addr: None,
+            name: "test-runner".to_owned(),
             components: components_dir,
             runs: runs_dir,
             token_file: tmp.0.join("unused-token"),

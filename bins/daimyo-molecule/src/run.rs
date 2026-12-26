@@ -4059,6 +4059,8 @@ mod tests {
             accepting_steers: true,
             turn_number: None,
             operation: serde_json::from_value(json!({"name": "test"})).unwrap(),
+            engine_task: "engine-t1".to_owned(),
+            cut: None,
         };
         assert!(record.task.artifacts.is_none());
 

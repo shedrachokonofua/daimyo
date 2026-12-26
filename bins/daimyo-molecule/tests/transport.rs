@@ -871,12 +871,18 @@ async fn drain_timeout_cuts_two_busy_turns_concurrently_and_stores_reason_before
         let wl = sid.to_string();
         let dels = world.deletes.for_workload(&wl);
         assert!(!dels.is_empty(), "expected DELETE for {wl}");
-        assert!(dels[0].dir_existed_before_delete, "run dir removed before DELETE for {wl}");
+        assert!(
+            dels[0].dir_existed_before_delete,
+            "run dir removed before DELETE for {wl}"
+        );
         assert!(
             dels[0].reason_committed_before_delete,
             "drain_timeout reason not committed before DELETE for {wl}"
         );
-        assert!(!world.runner.runs.join(&wl).exists(), "run dir still exists for {wl}");
+        assert!(
+            !world.runner.runs.join(&wl).exists(),
+            "run dir still exists for {wl}"
+        );
 
         let turns = world.session_turns(sid).await;
         assert_eq!(turns.len(), 1);
@@ -887,7 +893,10 @@ async fn drain_timeout_cuts_two_busy_turns_concurrently_and_stores_reason_before
         assert!(msg.starts_with(&prefix), "{msg}");
         let engine_id = turn.id.clone();
         let a2a_id = turn.a2a_task_id.clone().expect("a2a_task_id");
-        assert_ne!(engine_id, a2a_id, "engine task_id and a2a_task_id must differ");
+        assert_ne!(
+            engine_id, a2a_id,
+            "engine task_id and a2a_task_id must differ"
+        );
 
         assert!(
             logs.lines("runner cut report").iter().any(|l| {
@@ -974,7 +983,10 @@ async fn disconnected_subscriber_resubscribes_and_replays_cut_report() {
 
     let wl = sid.to_string();
     let dels = world.deletes.for_workload(&wl);
-    assert!(!dels.is_empty(), "server must resubscribe and DELETE cut run");
+    assert!(
+        !dels.is_empty(),
+        "server must resubscribe and DELETE cut run"
+    );
     assert!(dels[0].dir_existed_before_delete);
     assert!(dels[0].reason_committed_before_delete);
     let turn = &world.session_turns(&sid).await[0];
@@ -1131,7 +1143,10 @@ async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_rest
     })
     .await;
     assert_eq!(world.task_row(&tid).await.resumes_used, 1);
-    assert!(!world.s3.keys().is_empty(), "journal sink should hold pre-cut events");
+    assert!(
+        !world.s3.keys().is_empty(),
+        "journal sink should hold pre-cut events"
+    );
     assert!(
         world.runner.runs.join(tid.to_string()).exists(),
         "cut run must still exist while DELETE has not arrived"
@@ -1154,7 +1169,10 @@ async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_rest
     for _ in 0..400 {
         let row = world.task_row(&tid).await;
         if row.state == TaskState::Succeeded {
-            assert_eq!(row.resumes_used, 1, "duplicate cut report must restart once");
+            assert_eq!(
+                row.resumes_used, 1,
+                "duplicate cut report must restart once"
+            );
             completed = true;
             break;
         }
@@ -1166,7 +1184,10 @@ async fn durable_task_restarts_once_keeps_journal_work_and_duplicate_report_rest
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(completed, "durable task did not complete after duplicate cut report");
+    assert!(
+        completed,
+        "durable task did not complete after duplicate cut report"
+    );
 
     let _ = drain_task.await;
     let wl = tid.to_string();
@@ -1209,46 +1230,47 @@ async fn plain_cancel_without_metadata_keeps_unasked_cancel_message() {
         post(
             |AxumPath((_wl, _sec)): AxumPath<(String, String)>,
              Json(req): Json<JsonRpcRequest<Value>>| async move {
-            let task_id = "plain-cancel-a2a".to_owned();
-            let ctx_id = "ctx-1".to_owned();
-            let task_frame = JsonRpcResponse::success(
-                req.id.clone(),
-                StreamResult::Task(Task {
-                    kind: "task".to_owned(),
-                    id: task_id.clone(),
-                    context_id: ctx_id.clone(),
-                    status: TaskStatus {
-                        state: A2aTaskState::Submitted,
-                        message: None,
-                        timestamp: None,
-                    },
-                    history: None,
-                    artifacts: None,
-                    metadata: None,
-                }),
-            );
-            let cancel_frame = JsonRpcResponse::success(
-                req.id,
-                StreamResult::StatusUpdate(TaskStatusUpdateEvent {
-                    kind: "status-update".to_owned(),
-                    task_id,
-                    context_id: ctx_id,
-                    status: TaskStatus {
-                        state: A2aTaskState::Canceled,
-                        message: None,
-                        timestamp: None,
-                    },
-                    is_final: true,
-                    metadata: None,
-                }),
-            );
-            let sse = format!(
-                "data: {}\n\ndata: {}\n\n",
-                serde_json::to_string(&task_frame).unwrap(),
-                serde_json::to_string(&cancel_frame).unwrap(),
-            );
-            ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
-        }),
+                let task_id = "plain-cancel-a2a".to_owned();
+                let ctx_id = "ctx-1".to_owned();
+                let task_frame = JsonRpcResponse::success(
+                    req.id.clone(),
+                    StreamResult::Task(Task {
+                        kind: "task".to_owned(),
+                        id: task_id.clone(),
+                        context_id: ctx_id.clone(),
+                        status: TaskStatus {
+                            state: A2aTaskState::Submitted,
+                            message: None,
+                            timestamp: None,
+                        },
+                        history: None,
+                        artifacts: None,
+                        metadata: None,
+                    }),
+                );
+                let cancel_frame = JsonRpcResponse::success(
+                    req.id,
+                    StreamResult::StatusUpdate(TaskStatusUpdateEvent {
+                        kind: "status-update".to_owned(),
+                        task_id,
+                        context_id: ctx_id,
+                        status: TaskStatus {
+                            state: A2aTaskState::Canceled,
+                            message: None,
+                            timestamp: None,
+                        },
+                        is_final: true,
+                        metadata: None,
+                    }),
+                );
+                let sse = format!(
+                    "data: {}\n\ndata: {}\n\n",
+                    serde_json::to_string(&task_frame).unwrap(),
+                    serde_json::to_string(&cancel_frame).unwrap(),
+                );
+                ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+            },
+        ),
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -1270,7 +1292,10 @@ async fn plain_cancel_without_metadata_keeps_unasked_cancel_message() {
                 url: url.clone(),
                 runner_name: Some(RUNNER_NAME.to_owned()),
             };
-            Ok((handle.to_handle(), Url::parse(&url).unwrap()))
+            Ok((
+                Handle(serde_json::to_value(&handle).unwrap()),
+                Url::parse(&url).unwrap(),
+            ))
         }
         async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
             let parsed = MoleculeHandle::from_json(&handle.0)?;
@@ -1376,7 +1401,10 @@ async fn plain_cancel_without_metadata_keeps_unasked_cancel_message() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(checked, "plain cancel did not end failed with unasked message");
+    assert!(
+        checked,
+        "plain cancel did not end failed with unasked message"
+    );
     shutdown.cancel();
     let _ = loop_task.await;
 }

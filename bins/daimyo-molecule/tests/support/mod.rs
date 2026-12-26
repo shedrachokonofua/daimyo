@@ -76,6 +76,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A runner over its own directories.
 pub struct Runner {
     pub pool: Arc<Pool>,
+    #[allow(dead_code)]
     pub runs: PathBuf,
     _tmp: TempDir,
 }

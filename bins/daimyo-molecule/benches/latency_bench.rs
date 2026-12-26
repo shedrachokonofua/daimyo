@@ -351,6 +351,7 @@ async fn benchmark_orion_molecule_fresh_resumed_and_hot_latency() {
         listen: "127.0.0.1:0".parse().unwrap(),
         metrics_addr: None,
         token_file: PathBuf::from("/dev/null"),
+        name: "bench-runner".to_owned(),
         components: comp_dir.clone(),
         runs: runs_dir.clone(),
         max_runs: 64,
