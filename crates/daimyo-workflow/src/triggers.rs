@@ -1016,6 +1016,8 @@ impl TriggerConsumer {
                     model: None,
                     reasoning_effort: None,
                     deadline: None,
+                    priority: None,
+                    fairness_key: None,
                 },
             )
             .await

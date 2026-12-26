@@ -44,6 +44,10 @@ pub struct CreateTaskRequest {
     /// Optional task deadline (e.g. a script workflow's `spec.timeout`, clamped
     /// by the server's configured `deadlines.max`).
     pub deadline: Option<std::time::Duration>,
+    /// Optional lease-group turn priority (1 goes first, 5 last).
+    pub priority: Option<i16>,
+    /// Optional lease-group turn fairness key.
+    pub fairness_key: Option<String>,
 }
 
 /// A request to send a turn to a keyed session from a workflow `agent` step or

@@ -112,6 +112,7 @@ pub async fn create_task(
         grant_scope: body.grant_scope,
         accounting: body.accounting,
         assignment: body.assignment,
+        ..Default::default()
     };
     match state.admission().create_task(&principal, &request).await {
         Ok(task) => (StatusCode::OK, Json(task_doc(&task))).into_response(),

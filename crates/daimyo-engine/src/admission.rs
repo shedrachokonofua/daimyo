@@ -404,6 +404,7 @@ impl Admission {
         // strictly validated against the pinned revision's harness capabilities
         // and model grants — never silently ignored.
         validate_task_overrides(&compiled, req)?;
+        crate::places::check_rank(req.priority, req.fairness_key.as_deref())?;
 
         // 3b2. Accounting binding validation (§8.3): validate opaque tags and
         // reject cross-org overrides unless matching execution org.
@@ -2011,6 +2012,12 @@ fn request_hash_inner(req: &CreateTask, endpoint: &str, include_files: bool) -> 
     if let Some(assignment) = &req.assignment {
         shape["assignment"] = json!(assignment);
     }
+    if let Some(priority) = req.priority {
+        shape["priority"] = json!(priority);
+    }
+    if let Some(fairness_key) = &req.fairness_key {
+        shape["fairnessKey"] = json!(fairness_key);
+    }
     idempotency::request_hash(&shape)
 }
 
@@ -2177,6 +2184,15 @@ async fn insert_task(
     tasks::set_runtime(conn, id, crate::session::runtime_class(compiled))
         .await
         .map_err(unavailable)?;
+    if req.priority.is_some() || req.fairness_key.is_some() {
+        sqlx::query("UPDATE tasks SET priority = $2, fairness_key = $3 WHERE id = $1")
+            .bind(id.as_str())
+            .bind(req.priority)
+            .bind(req.fairness_key.as_deref().filter(|k| !k.is_empty()))
+            .execute(&mut *conn)
+            .await
+            .map_err(unavailable)?;
+    }
     let effective_grants = req.grant_scope.as_deref().map(|scope| {
         daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
             .expect("grant_scope validated before insert_task")
@@ -2943,5 +2959,22 @@ mod tests {
         assert_ne!(base, with_model);
         assert_ne!(with_model, with_effort);
         assert_ne!(with_effort, diff_effort);
+    }
+
+    #[test]
+    fn request_hash_changes_with_priority_and_fairness_key() {
+        let base = request_hash(&sample_req(None, None), "stable");
+        let mut p1 = sample_req(None, None);
+        p1.priority = Some(1);
+        let h_p1 = request_hash(&p1, "stable");
+        let mut p1_key = p1.clone();
+        p1_key.fairness_key = Some("triage-run1".to_owned());
+        let h_p1_key = request_hash(&p1_key, "stable");
+        let mut p1_other_key = p1;
+        p1_other_key.fairness_key = Some("triage-run2".to_owned());
+        let h_p1_other_key = request_hash(&p1_other_key, "stable");
+        assert_ne!(base, h_p1);
+        assert_ne!(h_p1, h_p1_key);
+        assert_ne!(h_p1_key, h_p1_other_key);
     }
 }

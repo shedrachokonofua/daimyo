@@ -5095,6 +5095,9 @@ impl StepKind {
                 if let Some(effort) = &step.reasoning_effort {
                     out.push((format!("{path}.agent.reasoningEffort"), effort.as_str()));
                 }
+                if let Some(fairness_key) = &step.fairness_key {
+                    out.push((format!("{path}.agent.fairnessKey"), fairness_key.as_str()));
+                }
                 if let Some(session) = &step.session {
                     out.push((format!("{path}.agent.session.key"), session.key.as_str()));
                 }
@@ -5546,10 +5549,22 @@ fn validate_kind(
             Ok(())
         }
         StepKind::Swarm(step) => validate_swarm_step(path, step),
-        StepKind::Agent(_)
-        | StepKind::Approval(_)
-        | StepKind::WaitEvent(_)
-        | StepKind::Timer(_) => Ok(()),
+        StepKind::Agent(step) => {
+            if let Some(priority) = step.priority
+                && !(1..=5).contains(&priority)
+            {
+                return Err(format!(
+                    "{path}.agent.priority must be between 1 and 5, got {priority}"
+                ));
+            }
+            if step.session.is_some() && (step.priority.is_some() || step.fairness_key.is_some()) {
+                return Err(format!(
+                    "{path}.agent cannot set priority or fairnessKey with session"
+                ));
+            }
+            Ok(())
+        }
+        StepKind::Approval(_) | StepKind::WaitEvent(_) | StepKind::Timer(_) => Ok(()),
     }
 }
 
@@ -5573,6 +5588,15 @@ pub struct AgentStep {
     /// CEL expression naming a bounded per-task reasoning effort override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Turn priority in a lease group (1 goes first, 5 last). Absent inherits
+    /// from the workflow run or uses the group default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 5))]
+    pub priority: Option<i16>,
+    /// CEL expression returning the turn fairness key in a lease group. Absent
+    /// falls back to the workflow run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fairness_key: Option<String>,
     /// The memory stores its task holds, beside the ones the agent's spec
     /// lists (SPEC-0004). Nobody creates such a task with a request, so the
     /// step names them.
@@ -6050,6 +6074,39 @@ spec:
               - id: issue
                 agent: { agent: siege, operation: file-issue, input: '{"finding": item, "notes": steps.review.output.values.notes}' }
 "#;
+
+    #[test]
+    fn agent_step_validates_priority_and_collects_fairness_key() {
+        let mk = |extra: &str| -> Workflow {
+            serde_yaml::from_str(&format!(
+                "apiVersion: daimyo.shdr.ch/v1alpha1\nkind: Workflow\nmetadata: {{ name: wf }}\nspec:\n  project: siege\n  input: {{ schema: {{ type: object }} }}\n  steps:\n    - id: pick\n      agent: {{ agent: triage, operation: decide, input: 'input'{extra} }}\n"
+            ))
+            .unwrap()
+        };
+        let valid = mk(", priority: 1, fairnessKey: '\"triage-\" + run.id'");
+        assert!(valid.spec.validate().is_ok());
+        let paths: Vec<_> = valid
+            .spec
+            .cel_expressions()
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect();
+        assert!(paths.contains(&"steps.pick.agent.fairnessKey".to_owned()));
+        assert!(mk(", priority: 0").spec.validate().is_err());
+        assert!(mk(", priority: 6").spec.validate().is_err());
+        assert!(
+            mk(", priority: 1, session: { key: '\"s-\" + run.id' }")
+                .spec
+                .validate()
+                .is_err()
+        );
+        assert!(
+            mk(", fairnessKey: '\"k\"', session: { key: '\"s-\" + run.id' }")
+                .spec
+                .validate()
+                .is_err()
+        );
+    }
 
     #[test]
     fn section_11_2_deserializes_and_round_trips() {

@@ -1052,6 +1052,8 @@ struct AgentCall {
     endpoint: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<String>,
+    priority: Option<i16>,
+    fairness_key: Option<String>,
     /// The memory stores the step names for its task (SPEC-0004).
     memory: Vec<daimyo_types::memory::MemoryMount>,
     /// Optional keyed session target (SPEC-0005 Stage 2).
@@ -1094,6 +1096,14 @@ fn agent_call(
         )?),
         None => None,
     };
+    let fairness_key = match &agent.fairness_key {
+        Some(source) => Some(graph::eval_string(
+            source,
+            &scope,
+            &format!("{path}.agent.fairnessKey"),
+        )?),
+        None => None,
+    };
     let session = match &agent.session {
         Some(target) => {
             let key =
@@ -1123,6 +1133,8 @@ fn agent_call(
         endpoint,
         model,
         reasoning_effort,
+        priority: agent.priority,
+        fairness_key,
         memory: agent.memory.clone(),
         session,
     })
@@ -1180,6 +1192,8 @@ async fn start_agent(
                 model: call.model.clone(),
                 reasoning_effort: call.reasoning_effort.clone(),
                 deadline: None,
+                priority: call.priority,
+                fairness_key: call.fairness_key.clone(),
             },
         )
         .await

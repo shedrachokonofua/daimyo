@@ -1364,6 +1364,8 @@ impl daimyo_workflow::TaskLauncher for AdmissionLauncher {
                     parent_tool_call_id: None,
                     model: req.model,
                     reasoning_effort: req.reasoning_effort,
+                    priority: req.priority,
+                    fairness_key: req.fairness_key,
                     ..Default::default()
                 },
                 &declared,
