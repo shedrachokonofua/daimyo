@@ -723,3 +723,101 @@ async fn a_turn_that_ends_while_it_asks_leaves_no_place() {
         assert_eq!(left, 0, "ends first: {ends_first}");
     }
 }
+
+/// Unkeyed turns get deterministic non-empty fairness keys (`swarm:<id>`,
+/// `run:<id>`, `task:<id>`), empty strings stored on tasks/swarms never shadow
+/// inherited keys, and `stand()` heals existing waiting rows with `''`.
+#[tokio::test]
+async fn unkeyed_turns_get_fallback_keys_and_skip_empty_strings() {
+    let mut db = fresh().await;
+    db.swarm("sw-placed").await;
+    db.put(Ask {
+        follows: Some(Follows::Swarm("sw-placed".to_owned())),
+        continuing: true,
+        ..ask("intent-7", INTENTS)
+    })
+    .await
+    .unwrap();
+    db.swarm("sw-plain").await;
+    db.run("run-plain").await;
+
+    let t_placed = daimyo_types::ids::TaskId::generate();
+    let t_plain_swarm = daimyo_types::ids::TaskId::generate();
+    let t_plain_run = daimyo_types::ids::TaskId::generate();
+    let t_solo = daimyo_types::ids::TaskId::generate();
+    for (task, swarm, fairness_key) in [
+        (&t_placed, Some("sw-placed"), Some("")),
+        (&t_plain_swarm, Some("sw-plain"), None),
+        (&t_plain_run, None, None),
+        (&t_solo, None, None),
+    ] {
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+                 trigger, principal, deadline, swarm_id, fairness_key)
+             VALUES ($1, 'personal', 'cicada', 'builder', 'turn', 'r1', 'admitted', '{}', '{}',
+                 'owner', now() + interval '1 hour', $2, $3)",
+        )
+        .bind(task.as_str())
+        .bind(swarm)
+        .bind(fairness_key)
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    }
+    sqlx::query("UPDATE swarms SET fairness_key = '' WHERE id = 'sw-placed'")
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO workflow_steps (workflow_run_id, org_id, step_path, step_id, step_type,
+             state, attempt, task_id)
+         VALUES ('run-plain', 'personal', 'steps.step-1', 'step-1', 'agent', 'running', 1, $1)",
+    )
+    .bind(t_plain_run.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+
+    let ids: Vec<String> = [&t_placed, &t_plain_swarm, &t_plain_run, &t_solo]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+    let ranks = groups::ranks(&mut db.conn, &ids).await.unwrap();
+    assert_eq!(ranks[t_placed.as_str()].key, "intent-7");
+    assert_eq!(ranks[t_plain_swarm.as_str()].key, "swarm:sw-plain");
+    assert_eq!(ranks[t_plain_run.as_str()].key, "run:run-plain");
+    assert_eq!(ranks[t_solo.as_str()].key, format!("task:{t_solo}"));
+
+    // `rank_set_by` skips empty strings and does not materialize fallback keys.
+    assert_eq!(
+        groups::rank_set_by(&mut db.conn, groups::Ranked::Task(t_placed.as_str()))
+            .await
+            .unwrap()
+            .1
+            .as_deref(),
+        Some("intent-7")
+    );
+    assert_eq!(
+        groups::rank_set_by(&mut db.conn, groups::Ranked::Swarm("sw-plain"))
+            .await
+            .unwrap()
+            .1,
+        None
+    );
+
+    // `stand()` heals pre-existing waiting rows that stored `fairness_key = ''`.
+    groups::stand(&mut db.conn, &t_plain_swarm).await.unwrap();
+    sqlx::query("UPDATE leases SET fairness_key = '' WHERE holder_task_id = $1")
+        .bind(t_plain_swarm.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    groups::stand(&mut db.conn, &t_plain_swarm).await.unwrap();
+    let healed: String =
+        sqlx::query_scalar("SELECT fairness_key FROM leases WHERE holder_task_id = $1")
+            .bind(t_plain_swarm.as_str())
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+    assert_eq!(healed, "swarm:sw-plain");
+}
