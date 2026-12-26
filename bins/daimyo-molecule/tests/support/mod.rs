@@ -133,6 +133,7 @@ struct Served {
     calls: AtomicUsize,
     released: watch::Sender<BTreeSet<String>>,
     hanging: Mutex<Vec<String>>,
+    unmatched: Mutex<Vec<String>>,
 }
 
 impl Upstream {
@@ -142,6 +143,7 @@ impl Upstream {
             calls: AtomicUsize::new(0),
             released: watch::channel(BTreeSet::new()).0,
             hanging: Mutex::default(),
+            unmatched: Mutex::default(),
         });
         let app = axum::Router::new()
             .route("/v1/chat/completions", post(complete))
@@ -153,6 +155,10 @@ impl Upstream {
                     axum::Json(report["job"].clone())
                 }),
             )
+            // Tool decision audit endpoints fail closed on 404.
+            .route("/v1/sessions/{workload}/tool-calls", post(ok_json))
+            .route("/v1/tasks/{workload}/tool-calls", post(ok_json))
+            .fallback(unmatched_route)
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -190,6 +196,28 @@ impl Upstream {
     pub fn hanging_keys(&self) -> Vec<String> {
         self.state.hanging.lock().expect("lock").clone()
     }
+
+    /// Method and path of any unmatched requests answered with 404.
+    #[allow(dead_code)]
+    pub fn unmatched_routes(&self) -> Vec<String> {
+        self.state.unmatched.lock().expect("lock").clone()
+    }
+}
+
+async fn ok_json() -> axum::Json<Value> {
+    axum::Json(json!({}))
+}
+
+async fn unmatched_route(
+    State(served): State<Arc<Served>>,
+    req: axum::extract::Request,
+) -> Response {
+    let entry = format!("{} {}", req.method(), req.uri().path());
+    let mut unmatched = served.unmatched.lock().expect("lock");
+    if unmatched.len() < 10 {
+        unmatched.push(entry);
+    }
+    axum::http::StatusCode::NOT_FOUND.into_response()
 }
 
 async fn complete(

@@ -734,6 +734,7 @@ impl World {
         let handles = self.handles.lock().expect("lock").len();
         let calls = self.upstream.calls();
         let hangs = self.upstream.hanging_keys();
+        let unmatched = self.upstream.unmatched_routes();
         let deletes = self.deletes.0.lock().expect("lock").len();
         let mut lines = Vec::new();
         let mut any_terminal = false;
@@ -775,6 +776,9 @@ impl World {
         lines.push(format!(
             "handles={handles} model_calls={calls} hang_calls={hangs:?} deletes={deletes}"
         ));
+        if !unmatched.is_empty() {
+            lines.push(format!("unmatched={unmatched:?}"));
+        }
         (lines.join("\n"), any_terminal)
     }
 
