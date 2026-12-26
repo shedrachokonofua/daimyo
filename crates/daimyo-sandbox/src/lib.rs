@@ -42,6 +42,6 @@ pub use readiness::{DEFAULT_IMAGE_PULL_TIMEOUT, DEFAULT_READY_TIMEOUT};
 pub use service::{
     CreateSandbox, DEFAULT_EXEC_TIMEOUT, ExecEnv, ExecEnvContext, ExecEvent, ExecFence,
     ExecRequest, MAX_MEMBER_CONTAINERS, PolicySource, SandboxConfig, SandboxService, SandboxView,
-    StaticPolicies, container_count,
+    StaticPolicies, SwarmTunnelRequest, container_count,
 };
 pub use ttl::clamp_ttl;

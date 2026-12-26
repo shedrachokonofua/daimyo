@@ -1477,8 +1477,16 @@ fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["slot-0", "slot-1", "slot-2"]);
-    for (slot, container) in containers.iter().enumerate() {
+    assert_eq!(names, ["slot-0", "slot-1", "slot-2", "tunnel"]);
+    let tunnel = containers.last().unwrap();
+    assert_eq!(tunnel["image"], exec_cfg().exec_image);
+    assert_eq!(
+        tunnel["command"],
+        json!([manifest::SIDECAR_IMAGE_BIN, "hold"])
+    );
+    assert!(tunnel.get("resources").is_none());
+    assert!(tunnel.get("volumeMounts").is_none());
+    for (slot, container) in containers.iter().take(3).enumerate() {
         assert_eq!(container["image"], IMAGE);
         assert!(
             container.get("resources").is_none(),
@@ -1575,7 +1583,12 @@ fn a_nix_swarm_pod_shares_one_store_and_installs_nix_without_resources() {
         .filter(|v| v["name"] == daimyo_types::nix::NIX_STORE_VOLUME)
         .count();
     assert_eq!(stores, 1);
-    for container in spec["containers"].as_array().unwrap() {
+    for container in spec["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["name"].as_str().is_some_and(|n| n.starts_with("slot-")))
+    {
         let mounts = container["volumeMounts"].as_array().unwrap();
         assert!(mounts.iter().any(|m| m["mountPath"] == "/nix"));
         assert!(container.get("resources").is_none());

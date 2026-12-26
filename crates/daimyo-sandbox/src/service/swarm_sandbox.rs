@@ -402,7 +402,242 @@ async fn detached<T: Send + 'static>(
         .map_err(|err| SandboxError::Exec(format!("workspace task ended: {err}")))?
 }
 
+/// Request body for `POST /v1/swarms/{id}/sandbox/tunnel`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SwarmTunnelRequest {
+    /// Grant name, for logs.
+    pub name: String,
+    /// Control WebSocket URL (`wss://` or `ws://`).
+    pub url: String,
+    /// Workload task token sent to the tunnel server on stdin (never argv/env/logs).
+    pub token: String,
+    /// Optional loopback port allowlist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<u16>>,
+}
+
+/// Drops the tunnel exec cleanly when the streaming HTTP response ends.
+struct TunnelStream {
+    rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl futures::Stream for TunnelStream {
+    type Item = std::result::Result<bytes::Bytes, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx).map(|opt| opt.map(Ok))
+    }
+}
+
+impl Drop for TunnelStream {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
 impl SandboxService {
+    /// Opens a streaming `daimyo-sidecar tunnel` exec inside the calling
+    /// member's swarm pod (`tunnel` container) so Deskplane can reach loopback
+    /// ports served by any member container in the pod.
+    ///
+    /// Never launches a pod on its own: callers open the tunnel once a pod is
+    /// already `Ready`. Closing the returned stream signals `close` on stdin
+    /// and aborts the exec; if stdin stalls, the sidecar self-terminates after
+    /// its heartbeat timeout.
+    pub async fn swarm_sandbox_tunnel(
+        &self,
+        principal: &Principal,
+        req: SwarmTunnelRequest,
+    ) -> std::result::Result<
+        crate::exec::BoxStream<std::result::Result<bytes::Bytes, std::convert::Infallible>>,
+        Problem,
+    > {
+        self.swarm_sandbox_tunnel_inner(principal, req)
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn swarm_sandbox_tunnel_inner(
+        &self,
+        principal: &Principal,
+        req: SwarmTunnelRequest,
+    ) -> Result<crate::exec::BoxStream<std::result::Result<bytes::Bytes, std::convert::Infallible>>>
+    {
+        if req.name.trim().is_empty() || req.name.len() > 128 {
+            return Err(SandboxError::Invalid {
+                detail: "tunnel grant name must be 1..=128 characters".to_owned(),
+            });
+        }
+        if req.token.trim().is_empty() || req.token.len() > 32 * 1024 {
+            return Err(SandboxError::Invalid {
+                detail: "tunnel token must be 1..=32768 characters".to_owned(),
+            });
+        }
+        if req.url.len() > 2048 || !(req.url.starts_with("wss://") || req.url.starts_with("ws://"))
+        {
+            return Err(SandboxError::Invalid {
+                detail: "tunnel url must be an absolute ws:// or wss:// URL".to_owned(),
+            });
+        }
+        let member = self.member(principal).await?.ok_or_else(|| {
+            refused(
+                ProblemKind::PolicyDenied,
+                "swarm sandbox tunnels are for member sessions of a role its `sandbox` names",
+            )
+        })?;
+        let mut tx = self.store.org_tx(&member.org).await?;
+        let head = swarm_sandbox_slots::get(&mut tx, &member.swarm).await?;
+        let pod = match head.and_then(|h| h.sandbox_id) {
+            Some(sandbox_id) => sandboxes::get(&mut tx, &sandbox_id).await?,
+            None => None,
+        };
+        drop(tx);
+        let Some(pod) = pod.filter(|p| p.state == SandboxState::Ready) else {
+            return Err(retry(
+                ProblemKind::Conflict,
+                "the swarm's pod is not ready yet",
+                2,
+            ));
+        };
+        let Some(pod_name) = pod.pod.clone() else {
+            return Err(retry(
+                ProblemKind::Conflict,
+                "the swarm's pod has no pod name yet",
+                2,
+            ));
+        };
+        let pods = self.pods(&member.org);
+        let params = kube::api::AttachParams {
+            container: Some(manifest::TUNNEL_CONTAINER.to_owned()),
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: false,
+            ..kube::api::AttachParams::default()
+        };
+        let mut attached = pods
+            .exec(&pod_name, [manifest::SIDECAR_IMAGE_BIN, "tunnel"], &params)
+            .await
+            .map_err(|err| {
+                let text = err.to_string();
+                if text.contains("container not found") || text.contains("is not valid for pod") {
+                    retry(
+                        ProblemKind::Unavailable,
+                        "the swarm's pod predates the tunnel container; it will gain localhost tunneling on next launch",
+                        30,
+                    )
+                } else {
+                    SandboxError::from(err)
+                }
+            })?;
+        let Some(mut stdin) = attached.stdin() else {
+            attached.abort();
+            return Err(SandboxError::Exec(
+                "tunnel exec did not expose stdin".to_owned(),
+            ));
+        };
+        let mut start = serde_json::to_vec(&req).map_err(|err| SandboxError::Invalid {
+            detail: format!("serializing tunnel start: {err}"),
+        })?;
+        start.push(b'\n');
+        let mut stdout = attached.stdout();
+        let mut stderr = attached.stderr();
+        let status = attached.take_status();
+        let grant_name = req.name;
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task_stop = stop.clone();
+        let (tx_out, rx_out) = tokio::sync::mpsc::channel(4);
+        let _ = tx_out.try_send(bytes::Bytes::from_static(b"ok\n"));
+
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if stdin.write_all(&start).await.is_err() || stdin.flush().await.is_err() {
+                attached.abort();
+                return;
+            }
+            drop(start);
+            let out_task = tokio::spawn(async move {
+                if let Some(mut r) = stdout.take() {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                }
+            });
+            let err_name = grant_name.clone();
+            let err_task = tokio::spawn(async move {
+                if let Some(mut r) = stderr.take() {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = r.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        tracing::debug!(
+                            grant = %err_name,
+                            stderr = %String::from_utf8_lossy(&buf[..n]).trim(),
+                            "swarm tunnel sidecar"
+                        );
+                    }
+                }
+            });
+            let mut status_fut = Box::pin(async move {
+                match status {
+                    Some(fut) => {
+                        let _ = fut.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            });
+            let mut tick = tokio::time::interval(Duration::from_secs(15));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    () = task_stop.cancelled() => {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            async {
+                                let _ = stdin.write_all(b"close\n").await;
+                                let _ = stdin.flush().await;
+                            },
+                        ).await;
+                        attached.abort();
+                        break;
+                    }
+                    () = &mut status_fut => {
+                        break;
+                    }
+                    _ = tick.tick() => {
+                        if stdin.write_all(b"\n").await.is_err() || stdin.flush().await.is_err() {
+                            break;
+                        }
+                        if tx_out.send(bytes::Bytes::from_static(b"ok\n")).await.is_err() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                async {
+                                    let _ = stdin.write_all(b"close\n").await;
+                                    let _ = stdin.flush().await;
+                                },
+                            ).await;
+                            attached.abort();
+                            break;
+                        }
+                    }
+                }
+            }
+            out_task.abort();
+            err_task.abort();
+        });
+
+        Ok(Box::pin(TunnelStream { rx: rx_out, stop }))
+    }
+
     /// What the shell and file tools of `principal` run against, or
     /// `enabled: false` when it gets no member container (not a swarm member session,
     /// or its role has none).

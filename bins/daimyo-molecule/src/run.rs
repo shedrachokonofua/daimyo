@@ -2735,6 +2735,16 @@ impl Turn {
         // Probe the member's remote swarm sandbox BEFORE building `code_mode`
         // so remote sessions never silently mount blind local `/work`.
         let swarm_sandbox = crate::swarm_sandbox::for_run(run.grants.clone()).await;
+        struct TunnelGuard(tokio_util::sync::CancellationToken);
+        impl Drop for TunnelGuard {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let tunnel_guard = TunnelGuard(tokio_util::sync::CancellationToken::new());
+        let _tunnel_task = swarm_sandbox
+            .as_ref()
+            .map(|member| member.spawn_tunnel(run.grants.clone(), tunnel_guard.0.clone()));
         let agent_env = run.agent_env(&mem_mounts);
         let code_mode = code_mode_enabled(
             run.shared.registry.get("js").is_some(),
@@ -3123,6 +3133,7 @@ impl Turn {
             self.publish_jobs(jobs).await;
         }
         let outcome = handle.join().await;
+        tunnel_guard.0.cancel();
         run.mcp.clear_turn_context();
         if !mem_mounts.is_empty() && !run.retired() {
             let _ = run.sync_memory().await;

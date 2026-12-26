@@ -10,7 +10,7 @@
 //! with a per-command token scoped to the member's own grants.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -67,6 +67,9 @@ pub struct SwarmSandbox {
     synced: AtomicU64,
     // Calls under way, those of background jobs included.
     running: AtomicUsize,
+    // Set once any sandbox/calls request succeeds, waking the tunnel loop.
+    pod_active: AtomicBool,
+    pod_notify: tokio::sync::Notify,
 }
 
 /// Counts a call for as long as it lives, also when it is dropped midway.
@@ -140,6 +143,8 @@ impl SwarmSandbox {
             revision: AtomicU64::new(1),
             synced: AtomicU64::new(0),
             running: AtomicUsize::new(0),
+            pod_active: AtomicBool::new(false),
+            pod_notify: tokio::sync::Notify::new(),
         }))
     }
 
@@ -163,6 +168,9 @@ impl SwarmSandbox {
                 .await?;
             let status = response.status();
             if status.is_success() {
+                if !self.pod_active.swap(true, Ordering::AcqRel) {
+                    self.pod_notify.notify_waiters();
+                }
                 if matches!(
                     req,
                     Request::Write { .. }
@@ -247,6 +255,163 @@ impl SwarmSandbox {
         body["committed"]
             .as_u64()
             .ok_or_else(|| anyhow::anyhow!("sandbox/sync returned no commit count"))
+    }
+
+    /// Runs outbound `daimyo-sidecar tunnel` leases inside the swarm pod for
+    /// every `IssuedGrant::Tunnel` held by `grants` once the pod is active.
+    /// Reconciles automatically when grants rotate and cancels cleanly on
+    /// `cancel`.
+    pub fn spawn_tunnel(
+        self: &Arc<Self>,
+        grants: Arc<GrantsCell>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            #[derive(Clone, Debug, PartialEq, Eq)]
+            struct TunnelSpec {
+                name: String,
+                url: String,
+                token: String,
+                ports: Option<Vec<u16>>,
+            }
+
+            let wait_for_pod = async {
+                loop {
+                    let notified = this.pod_notify.notified();
+                    if this.pod_active.load(Ordering::Acquire) {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = wait_for_pod => {}
+            }
+
+            let mut active: Vec<TunnelSpec> = Vec::new();
+            let mut active_cancel = tokio_util::sync::CancellationToken::new();
+            let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            loop {
+                let desired: Vec<TunnelSpec> = grants
+                    .current()
+                    .file
+                    .grants
+                    .iter()
+                    .filter_map(|grant| match grant {
+                        daimyo_types::grants::IssuedGrant::Tunnel {
+                            name,
+                            upstream,
+                            token,
+                            ports,
+                        } => Some(TunnelSpec {
+                            name: name.clone(),
+                            url: upstream.to_string(),
+                            token: token.expose().to_owned(),
+                            ports: ports.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                if desired != active {
+                    active_cancel.cancel();
+                    for task in tasks.drain(..) {
+                        task.abort();
+                    }
+                    active_cancel = cancel.child_token();
+                    for spec in &desired {
+                        let auth = Arc::clone(&this.auth);
+                        let client = this.client.clone();
+                        let swarm = this.swarm.clone();
+                        let spec = spec.clone();
+                        let child_cancel = active_cancel.clone();
+                        tasks.push(tokio::spawn(async move {
+                            while !child_cancel.is_cancelled() {
+                                let delay = match auth.endpoint() {
+                                    Ok((base, api_token)) => match base
+                                        .join(&format!("v1/swarms/{swarm}/sandbox/tunnel"))
+                                    {
+                                        Ok(url) => {
+                                            let body = serde_json::json!({
+                                                "name": spec.name,
+                                                "url": spec.url,
+                                                "token": spec.token,
+                                                "ports": spec.ports,
+                                            });
+                                            match client
+                                                .post(url)
+                                                .bearer_auth(api_token)
+                                                .json(&body)
+                                                .send()
+                                                .await
+                                            {
+                                                Ok(mut resp) if resp.status().is_success() => {
+                                                    loop {
+                                                        tokio::select! {
+                                                            () = child_cancel.cancelled() => return,
+                                                            chunk = resp.chunk() => match chunk {
+                                                                Ok(Some(_)) => {}
+                                                                Ok(None) | Err(_) => break,
+                                                            }
+                                                        }
+                                                    }
+                                                    Duration::from_secs(2)
+                                                }
+                                                Ok(resp) => {
+                                                    let status = resp.status();
+                                                    let problem: Value =
+                                                        resp.json().await.unwrap_or(Value::Null);
+                                                    let retry_after = problem["retry_after"]
+                                                        .as_u64()
+                                                        .unwrap_or(10)
+                                                        .clamp(2, 30);
+                                                    tracing::debug!(
+                                                        grant = %spec.name,
+                                                        %swarm,
+                                                        %status,
+                                                        retry_after,
+                                                        "swarm sandbox tunnel unavailable"
+                                                    );
+                                                    Duration::from_secs(retry_after)
+                                                }
+                                                Err(error) => {
+                                                    tracing::debug!(
+                                                        grant = %spec.name,
+                                                        %swarm,
+                                                        %error,
+                                                        "swarm sandbox tunnel request failed"
+                                                    );
+                                                    Duration::from_secs(10)
+                                                }
+                                            }
+                                        }
+                                        Err(_) => Duration::from_secs(30),
+                                    },
+                                    Err(_) => Duration::from_secs(10),
+                                };
+                                tokio::select! {
+                                    () = child_cancel.cancelled() => return,
+                                    () = tokio::time::sleep(delay) => {}
+                                }
+                            }
+                        }));
+                    }
+                    active = desired;
+                }
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
+            }
+            active_cancel.cancel();
+            for task in tasks {
+                task.abort();
+            }
+        })
     }
 
     async fn fs_call(&self, req: Request) -> Result<Reply, RemoteFsError> {

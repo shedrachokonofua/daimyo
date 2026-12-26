@@ -19,7 +19,7 @@ use base64::Engine as _;
 use daimyo_types::contract::ports;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::tungstenite::{ClientRequestBuilder, Message};
@@ -36,6 +36,141 @@ const MAX_STREAMS: usize = 64;
 
 /// How long a stream's TCP connect to the agent's port may take.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum length of the single JSON start line read by `daimyo-sidecar tunnel`.
+const MAX_TUNNEL_START_BYTES: usize = 64 * 1024;
+
+/// How long `daimyo-sidecar tunnel` waits between stdin heartbeats before
+/// shutting itself down (guards against lost EOF on `v4.channel.k8s.io`).
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// JSON start message written as line 1 on stdin to `daimyo-sidecar tunnel`.
+#[derive(Deserialize)]
+pub struct TunnelStart {
+    /// Grant name, for logs.
+    pub name: String,
+    /// Control WebSocket URL (`ws://` or `wss://`).
+    pub url: Url,
+    /// Workload task token (never logged or passed in argv/env).
+    pub token: String,
+    /// Optional loopback port allowlist.
+    #[serde(default)]
+    pub ports: Option<Vec<u16>>,
+}
+
+/// CLI entrypoint for `daimyo-sidecar tunnel`.
+///
+/// Reads one JSON [`TunnelStart`] line from stdin (keeping the bearer token out
+/// of argv, env, `/proc/<pid>/cmdline`, and Kubernetes audit logs), runs
+/// [`run`], and exits 0 when stdin sends `close`, reaches EOF, misses
+/// heartbeats for [`HEARTBEAT_TIMEOUT`], or receives SIGTERM/SIGINT.
+pub async fn tunnel_command() -> Result<(), crate::error::Error> {
+    let tls = Arc::new(crate::proxy::tls_config(None)?);
+    let shutdown = CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(sig) => sig,
+                Err(_) => {
+                    signal_shutdown.cancel();
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+            () = signal_shutdown.cancelled() => return,
+        }
+        signal_shutdown.cancel();
+    });
+    run_from_reader(tokio::io::stdin(), tls, shutdown, HEARTBEAT_TIMEOUT).await
+}
+
+/// Reads the start line and heartbeats from `reader`, running [`run`] until
+/// close, EOF, heartbeat timeout, or `shutdown`.
+pub async fn run_from_reader<R: AsyncRead + Unpin + Send + 'static>(
+    reader: R,
+    tls: Arc<rustls::ClientConfig>,
+    shutdown: CancellationToken,
+    heartbeat_timeout: Duration,
+) -> Result<(), crate::error::Error> {
+    let mut reader = BufReader::new(reader);
+    let mut line = String::new();
+    let read = tokio::time::timeout(
+        heartbeat_timeout,
+        (&mut reader)
+            .take((MAX_TUNNEL_START_BYTES + 1) as u64)
+            .read_line(&mut line),
+    )
+    .await
+    .map_err(|_| crate::error::Error::Tunnel("timed out waiting for start line on stdin".into()))?
+    .map_err(|err| crate::error::Error::Tunnel(format!("reading start line: {err}")))?;
+    if read == 0 {
+        return Err(crate::error::Error::Tunnel(
+            "stdin closed before start line".into(),
+        ));
+    }
+    if line.len() > MAX_TUNNEL_START_BYTES {
+        return Err(crate::error::Error::Tunnel(format!(
+            "start line exceeds {MAX_TUNNEL_START_BYTES} bytes"
+        )));
+    }
+    let start: TunnelStart = serde_json::from_str(line.trim_end()).map_err(|err| {
+        crate::error::Error::Tunnel(format!(
+            "invalid start JSON (line {}, column {})",
+            err.line(),
+            err.column()
+        ))
+    })?;
+    if start.name.trim().is_empty() || start.token.trim().is_empty() {
+        return Err(crate::error::Error::Tunnel(
+            "name and token must be non-empty".into(),
+        ));
+    }
+    if !matches!(start.url.scheme(), "ws" | "wss") {
+        return Err(crate::error::Error::Tunnel(format!(
+            "unsupported tunnel URL scheme {:?}",
+            start.url.scheme()
+        )));
+    }
+
+    let watch_shutdown = shutdown.clone();
+    let watcher = tokio::spawn(async move {
+        let mut buf = String::new();
+        loop {
+            buf.clear();
+            match tokio::time::timeout(
+                heartbeat_timeout,
+                (&mut reader).take(256).read_line(&mut buf),
+            )
+            .await
+            {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                    watch_shutdown.cancel();
+                    return;
+                }
+                Ok(Ok(_)) => {
+                    if buf.trim() == "close" {
+                        watch_shutdown.cancel();
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let client = TunnelClient {
+        name: start.name,
+        control: start.url,
+        token: start.token,
+        ports: start.ports.map(|ports| ports.into_iter().collect()),
+        tls,
+    };
+    run(client, shutdown).await;
+    watcher.abort();
+    Ok(())
+}
 
 /// First and largest reconnect delay of the control channel.
 const BACKOFF_START: Duration = Duration::from_millis(500);

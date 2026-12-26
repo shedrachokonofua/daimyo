@@ -103,6 +103,9 @@ pub enum Error {
     /// A `read-result` or `hold` command-task helper invocation failed.
     #[error("read-result: {0}")]
     ResultCapture(String),
+    /// A `tunnel` subcommand invocation failed.
+    #[error("tunnel: {0}")]
+    Tunnel(String),
     /// The conformance kit's canned call results were not a JSON object.
     #[error("the conformance call results are not a JSON object: {source}")]
     CallResults {

@@ -44,8 +44,14 @@ const EXEC_BIN_DIR: &str = "/opt/daimyo/bin";
 const EXEC_BIN_VOLUME: &str = "daimyo-exec";
 /// Where the exec image (the sidecar image) holds the static `daimyo-exec`.
 pub const EXEC_IMAGE_BIN: &str = "/daimyo-exec";
+/// Where the exec image (the sidecar image) holds `daimyo-sidecar`.
+pub const SIDECAR_IMAGE_BIN: &str = "/daimyo-sidecar";
 /// The init container copying `daimyo-exec` into [`EXEC_BIN_VOLUME`].
 const INSTALL_EXEC_CONTAINER: &str = "install-exec";
+/// Network-namespace peer container in a swarm pod that runs outbound
+/// `daimyo-sidecar tunnel` exec sessions so member dev servers on loopback are
+/// reachable via Deskplane without installing TLS binaries into slot images.
+pub const TUNNEL_CONTAINER: &str = "tunnel";
 
 /// The container of member slot `slot`.
 pub fn slot_container(slot: u32) -> String {
@@ -221,9 +227,18 @@ pub fn swarm_pod(req: &PodRequest<'_>, layout: SwarmPodLayout<'_>, cfg: &Sandbox
         install.resources = None;
         init.push(install);
     }
-    let containers = (0..layout.containers)
+    let mut containers: Vec<Container> = (0..layout.containers)
         .map(|slot| slot_spec(req, cfg, layout, slot, nix_cfg.is_some()))
         .collect();
+    containers.push(Container {
+        name: TUNNEL_CONTAINER.to_owned(),
+        image: Some(cfg.exec_image.clone()),
+        image_pull_policy: Some(cfg.image_pull_policy.clone()),
+        command: Some(vec![SIDECAR_IMAGE_BIN.to_owned(), "hold".to_owned()]),
+        security_context: Some(restricted_security_context()),
+        resources: None,
+        ..Container::default()
+    });
     let mut volumes = vec![Volume {
         name: EXEC_BIN_VOLUME.to_owned(),
         empty_dir: Some(EmptyDirVolumeSource {

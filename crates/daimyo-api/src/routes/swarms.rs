@@ -2716,6 +2716,47 @@ pub async fn post_swarm_sandbox_sync(
     }
 }
 
+/// `POST /v1/swarms/{id}/sandbox/tunnel`: streams a `daimyo-sidecar tunnel`
+/// exec inside the swarm pod's `tunnel` container for the lifetime of the
+/// HTTP response. Closing the connection closes the tunnel cleanly.
+#[utoipa::path(
+    post,
+    path = "/v1/swarms/{id}/sandbox/tunnel",
+    tag = "swarms",
+    params(("id" = String, Path, description = "Swarm id")),
+    request_body(content = Object, description = "Tunnel grant start payload"),
+    responses(
+        (status = 200, description = "Heartbeat stream keeping the tunnel alive."),
+        (status = 400, description = "Invalid tunnel request.", body = crate::dto::ProblemDoc),
+        (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
+        (status = 403, description = "Not a member session of this swarm with a member container.", body = crate::dto::ProblemDoc),
+        (status = 409, description = "The swarm pod is not ready yet.", body = crate::dto::ProblemDoc),
+        (status = 503, description = "The pod predates the tunnel container or is unreachable.", body = crate::dto::ProblemDoc),
+    ),
+    security(("bearer" = [])),
+)]
+pub async fn post_swarm_sandbox_tunnel(
+    State(state): State<Arc<ApiState>>,
+    axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    Path(id): Path<String>,
+    Json(body): Json<daimyo_sandbox::SwarmTunnelRequest>,
+) -> Response {
+    if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    match state.sandbox().swarm_sandbox_tunnel(&principal, body).await {
+        Ok(stream) => (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response(),
+        Err(problem) => crate::problem_response(problem),
+    }
+}
+
 /// Inspect or recover the swarm controller.
 ///
 /// Select an action from history, checkpoint, simulate, replay, restore, reconcile, drain, recover, upgrade. Drain immediately stops dispatch.

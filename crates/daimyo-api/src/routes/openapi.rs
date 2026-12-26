@@ -116,6 +116,7 @@ use crate::state::ApiState;
         crate::routes::swarms::get_swarm_sandbox_me,
         crate::routes::swarms::post_swarm_sandbox_call,
         crate::routes::swarms::post_swarm_sandbox_sync,
+        crate::routes::swarms::post_swarm_sandbox_tunnel,
         crate::routes::swarms::put_swarm_governance,
         crate::routes::swarms::get_swarm_governance,
         crate::routes::data_stores::put_swarm_memory_upkeep,

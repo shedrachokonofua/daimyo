@@ -36,7 +36,7 @@ mod kata_exec_tests;
 mod swarm_launch;
 mod swarm_sandbox;
 mod swarm_sandbox_vfs;
-pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, container_count};
+pub use swarm_sandbox::{MAX_MEMBER_CONTAINERS, SwarmTunnelRequest, container_count};
 
 /// How long an exec runs unless the caller asks for less (S3).
 pub const DEFAULT_EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
