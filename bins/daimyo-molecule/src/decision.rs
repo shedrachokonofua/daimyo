@@ -4,7 +4,13 @@ use crate::model::{ModelCooldowns, scope_hash};
 use anyhow::{Result, ensure};
 use std::time::Duration;
 use tracing::Instrument;
+/// Inner deadline shared across the decision fallback chain.
 const ROUTE_BUDGET: Duration = Duration::from_millis(500);
+/// Headroom above `ROUTE_BUDGET` for the outer `SkillRouter::timeout` backstop
+/// so the inner deadline fires first, records the attempt outcome, and cools
+/// down slow candidates instead of being dropped mid-flight.
+const ROUTE_TIMEOUT_HEADROOM: Duration = Duration::from_millis(100);
+const OUTER_ROUTE_TIMEOUT: Duration = ROUTE_BUDGET.saturating_add(ROUTE_TIMEOUT_HEADROOM);
 use molecule_host::routing::{Candidate, DecisionProvider, Mode, Scores, SkillRouter};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -50,7 +56,7 @@ pub(crate) fn router(
         }),
         Mode::Activate,
     );
-    router.timeout = ROUTE_BUDGET;
+    router.timeout = OUTER_ROUTE_TIMEOUT;
     Some(router)
 }
 
@@ -70,7 +76,13 @@ impl DecisionProvider for Decisions {
             self.cooldowns
                 .ordered_candidates(base.as_str(), &scope, &self.model, &self.backups);
         let deadline = tokio::time::Instant::now() + ROUTE_BUDGET;
+        let mut last_failure = RouteErrorKind::Failed;
         for (i, alias) in chain.iter().enumerate() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                last_failure = RouteErrorKind::Timeout;
+                break;
+            }
             let grant = self.names.get(alias).unwrap_or(&self.grant);
             let (endpoint, token) = current
                 .model_named(Some(grant))
@@ -78,8 +90,8 @@ impl DecisionProvider for Decisions {
             let span = tracing::info_span!("molecule.decision.attempt", molecule.model.role="decision",
                 gen_ai.request.model=%alias, was_fallback=alias != &self.model,
                 molecule.outcome=tracing::field::Empty);
-            // Leave time for backups within Molecule's single routing deadline.
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // Leave time for backups within the inner deadline, which stays
+            // strictly below `SkillRouter::timeout` so attempts finish recording.
             let budget = if i + 1 == chain.len() {
                 remaining
             } else {
@@ -91,37 +103,70 @@ impl DecisionProvider for Decisions {
             )
             .instrument(span.clone())
             .await;
-            match result {
+            let failure = match result {
                 Ok(Ok(scores)) => {
                     span.record("molecule.outcome", "ok");
                     tracing::info!(parent: &span, served_model=%alias, input_tokens=scores.input_tokens,"decision scored");
                     return Ok(scores);
                 }
-                Ok(Err(error)) if error.is::<Rejected>() => {
-                    span.record("molecule.outcome", "rejected");
+                Ok(Err(error))
+                    if error
+                        .downcast_ref::<DecisionError>()
+                        .is_some_and(|e| e.kind == RouteErrorKind::Rejected) =>
+                {
+                    span.record("molecule.outcome", RouteErrorKind::Rejected.as_outcome());
                     return Err(error);
                 }
-                _ => {
-                    span.record("molecule.outcome", "failed");
-                    if chain.len() > 1 {
-                        self.cooldowns.cool_scoped(
-                            base.as_str(),
-                            alias,
-                            &scope,
-                            Duration::from_secs(15),
-                        );
-                    }
-                }
+                Err(_) => RouteErrorKind::Timeout,
+                Ok(Err(_)) => RouteErrorKind::Failed,
+            };
+            last_failure = failure;
+            span.record("molecule.outcome", failure.as_outcome());
+            if chain.len() > 1 {
+                self.cooldowns
+                    .cool_scoped(base.as_str(), alias, &scope, Duration::from_secs(15));
             }
         }
-        anyhow::bail!("decision chain exhausted")
+        Err(last_failure.error().into())
     }
 }
 
-// A client-side refusal, including budget or authorization, stops the chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteErrorKind {
+    // A client-side refusal, including budget or authorization, stops the chain.
+    Rejected,
+    Timeout,
+    Failed,
+}
+
+impl RouteErrorKind {
+    fn as_outcome(self) -> &'static str {
+        match self {
+            Self::Rejected => "rejected",
+            Self::Timeout => "timeout",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn error(self) -> DecisionError {
+        DecisionError { kind: self }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
-#[error("decision request rejected")]
-struct Rejected;
+struct DecisionError {
+    kind: RouteErrorKind,
+}
+
+impl std::fmt::Display for DecisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.kind {
+            RouteErrorKind::Rejected => "decision request rejected",
+            RouteErrorKind::Timeout => "decision route timed out",
+            RouteErrorKind::Failed => "decision chain exhausted",
+        })
+    }
+}
 
 impl Decisions {
     async fn attempt(
@@ -174,7 +219,7 @@ impl Decisions {
             .send()
             .await?;
         if response.status().is_client_error() && !matches!(response.status().as_u16(), 408 | 429) {
-            return Err(Rejected.into());
+            return Err(RouteErrorKind::Rejected.error().into());
         }
         ensure!(
             response.status().is_success(),
@@ -370,6 +415,183 @@ mod tests {
         cell.replace(revoked);
         assert!(router.provider.score("fix", &candidates).await.is_err());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[derive(Clone, Default)]
+    struct AttemptOutcomeCapture(Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+    impl AttemptOutcomeCapture {
+        fn outcomes(&self) -> Vec<Option<String>> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct OutcomeVisitor(Option<String>);
+
+    impl tracing::field::Visit for OutcomeVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "molecule.outcome" {
+                self.0 = Some(value.to_owned());
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "molecule.outcome" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for AttemptOutcomeCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.is_span() && metadata.name() == "molecule.decision.attempt"
+        }
+
+        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            if span.metadata().name() != "molecule.decision.attempt" {
+                return tracing::span::Id::from_u64(u64::MAX);
+            }
+            let mut visitor = OutcomeVisitor(None);
+            span.record(&mut visitor);
+            let mut slots = self.0.lock().unwrap();
+            slots.push(visitor.0);
+            tracing::span::Id::from_u64(slots.len() as u64)
+        }
+
+        fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+            let idx = (span.into_u64() as usize).wrapping_sub(1);
+            let mut visitor = OutcomeVisitor(None);
+            values.record(&mut visitor);
+            if let Some(outcome) = visitor.0
+                && let Some(slot) = self.0.lock().unwrap().get_mut(idx)
+            {
+                *slot = Some(outcome);
+            }
+        }
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn inner_route_budget_fires_before_outer_timeout_and_classifies_timeout() {
+        use axum::{http::StatusCode, response::IntoResponse};
+        use tracing::instrument::WithSubscriber;
+
+        let app = Router::new().route(
+            "/v1/decisions",
+            post(|Json(body): Json<Value>| async move {
+                match body["model"].as_str().unwrap() {
+                    "slow" => {
+                        tokio::time::sleep(ROUTE_BUDGET + Duration::from_millis(250)).await;
+                        Json(
+                            json!({"answers":[{"name":"s0","type":"predicate","probability":0.9}]}),
+                        )
+                        .into_response()
+                    }
+                    "fast-backup" => Json(
+                        json!({"answers":[{"name":"s0","type":"predicate","probability":0.9}]}),
+                    )
+                    .into_response(),
+                    _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cell = Arc::new(GrantsCell::new(grants(&base, "key")));
+        let candidates = [Candidate {
+            name: "debug".into(),
+            description: "fix".into(),
+        }];
+
+        // Single slow model: inner budget fires strictly before outer router.timeout.
+        let doc = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "main",
+                "models": { "decision": "slow" },
+                "decisionGrant": "router"
+            }
+        }))
+        .unwrap();
+        let r = router(&doc, &cell, Arc::default()).unwrap();
+        assert_eq!(r.timeout, OUTER_ROUTE_TIMEOUT);
+        assert!(r.timeout > ROUTE_BUDGET);
+
+        let capture = AttemptOutcomeCapture::default();
+        let outer = tokio::time::timeout(r.timeout, r.provider.score("test", &candidates))
+            .with_subscriber(capture.clone())
+            .await;
+        let err = outer
+            .expect("outer SkillRouter::timeout must not clip inner ROUTE_BUDGET")
+            .err()
+            .expect("slow model should time out");
+        assert_eq!(
+            err.downcast_ref::<DecisionError>().map(|e| e.kind),
+            Some(RouteErrorKind::Timeout)
+        );
+        assert_eq!(capture.outcomes(), vec![Some("timeout".to_owned())]);
+
+        // Multi-candidate chain: primary timeout records outcome, cools down primary,
+        // and falls back cleanly within the remaining inner budget.
+        let cooldowns = Arc::new(ModelCooldowns::default());
+        let doc = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "main",
+                "models": { "decision": "slow" },
+                "decisionGrant": "router",
+                "roleFallbacks": { "decision": ["fast-backup"] }
+            }
+        }))
+        .unwrap();
+        let r = router(&doc, &cell, cooldowns.clone()).unwrap();
+        let capture = AttemptOutcomeCapture::default();
+        let outer = tokio::time::timeout(r.timeout, r.provider.score("test", &candidates))
+            .with_subscriber(capture.clone())
+            .await;
+        let scores = outer
+            .expect("outer SkillRouter::timeout must not clip multi-candidate chain")
+            .expect("backup should succeed within remaining inner budget");
+        assert_eq!(scores.probabilities, vec![0.9]);
+        assert_eq!(
+            capture.outcomes(),
+            vec![Some("timeout".to_owned()), Some("ok".to_owned())]
+        );
+        let scope = scope_hash("decision", "key");
+        let ordered = cooldowns.ordered_candidates(&base, &scope, "slow", &["fast-backup".into()]);
+        assert_eq!(ordered[0], "fast-backup");
+
+        // Non-timeout gateway failure stays distinct from timeout.
+        let doc = HarnessDoc::from_bundle(&json!({
+            "harness": {
+                "kind": "molecule",
+                "model": "main",
+                "models": { "decision": "failing" },
+                "decisionGrant": "router"
+            }
+        }))
+        .unwrap();
+        let r = router(&doc, &cell, Arc::default()).unwrap();
+        let capture = AttemptOutcomeCapture::default();
+        let err = r
+            .provider
+            .score("test", &candidates)
+            .with_subscriber(capture.clone())
+            .await
+            .err()
+            .expect("503 response should fail");
+        assert_eq!(
+            err.downcast_ref::<DecisionError>().map(|e| e.kind),
+            Some(RouteErrorKind::Failed)
+        );
+        assert_eq!(capture.outcomes(), vec![Some("failed".to_owned())]);
+
+        server.abort();
     }
 
     #[tokio::test]
