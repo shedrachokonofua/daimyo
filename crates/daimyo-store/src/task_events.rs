@@ -120,9 +120,9 @@ pub(crate) async fn insert(
     if let Some(subject) = subject {
         sqlx::query!(
             r#"
-            INSERT INTO outbox (org_id, subject, event)
-            VALUES ($1, $2, $3)
-            "#,
+        INSERT INTO outbox (org_id, subject, event)
+        VALUES ($1, $2, $3)
+        "#,
             org,
             subject,
             payload.as_ref()

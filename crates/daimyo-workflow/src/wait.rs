@@ -129,7 +129,10 @@ pub(crate) async fn start(
                         .map_err(Step)?;
                     let id = SwarmItemId::generate();
                     sqlx::query("INSERT INTO board_items(id,swarm_id,org_id,title,status,assignee,created_by,metadata,input,result_schema,max_attempts,owner_run_id,close_policy) VALUES($1,$2,$3,$4,'open',$5,'owner',$6,$7,$8,$9,$10,$11)")
- .bind(id.as_str()).bind(swarm.as_str()).bind(&run.org_id).bind(&r.title).bind(assignee).bind(metadata).bind(input).bind(&r.result_schema).bind(r.max_attempts.unwrap_or(1)).bind(&run.id).bind(json!(r.on_run_close).as_str().unwrap_or("abandon")).execute(&mut *c).await.map_err(into_problem)?;
+ .bind(id.as_str()).bind(swarm.as_str()).bind(&run.org_id).bind(&*daimyo_store::jsonb::text(&r.title)).bind(daimyo_store::jsonb::text_opt(assignee).as_deref())
+ .bind(&*daimyo_store::jsonb::value(&metadata).map_err(into_problem)?)
+ .bind(daimyo_store::jsonb::value_opt(input.as_ref()).map_err(into_problem)?.as_deref())
+ .bind(daimyo_store::jsonb::value_opt(r.result_schema.as_ref()).map_err(into_problem)?.as_deref()).bind(r.max_attempts.unwrap_or(1)).bind(&run.id).bind(json!(r.on_run_close).as_str().unwrap_or("abandon")).execute(&mut *c).await.map_err(into_problem)?;
                     if assignee.is_some() {
                         board::wake(c, id.as_str()).await.map_err(into_problem)?;
                     }

@@ -17,6 +17,7 @@ use sqlx::{
 };
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 
 /// The lifecycle of a workflow run (§11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,6 +217,9 @@ pub struct NewWorkflowRun {
 
 /// Inserts a workflow run row in the `pending` state, flagged for advance.
 pub async fn insert(conn: &mut PgConnection, run: &NewWorkflowRun) -> Result<()> {
+    let input = jsonb::value(&run.input)?;
+    let trigger = jsonb::value(&run.trigger)?;
+    let act = jsonb::value_opt(run.act.as_ref())?;
     sqlx::query!(
         r#"
         INSERT INTO workflow_runs (
@@ -229,11 +233,11 @@ pub async fn insert(conn: &mut PgConnection, run: &NewWorkflowRun) -> Result<()>
         run.project,
         run.workflow,
         run.generation,
-        run.input,
+        input.as_ref(),
         run.deadline,
-        run.trigger,
+        trigger.as_ref(),
         run.principal,
-        run.act
+        act.as_deref()
     )
     .execute(conn)
     .await?;
@@ -436,6 +440,8 @@ pub async fn transition(
             }
         }
     }
+    let failure = jsonb::text_opt(failure);
+    let output = jsonb::value_opt(output)?;
     let result = sqlx::query!(
         r#"
         UPDATE workflow_runs
@@ -449,8 +455,8 @@ pub async fn transition(
         id,
         from.as_str(),
         to.as_str(),
-        failure,
-        output,
+        failure.as_deref(),
+        output.as_deref(),
         ended
     )
     .execute(conn)

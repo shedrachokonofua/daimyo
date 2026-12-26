@@ -10,6 +10,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// The lifecycle of one step attempt (§11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,6 +171,7 @@ pub struct NewWorkflowStep {
 /// Attempt numbers start at 1: pass the next attempt for a retry of the same
 /// step path.
 pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i32) -> Result<()> {
+    let input = jsonb::value_opt(step.input.as_ref())?;
     sqlx::query!(
         r#"
         INSERT INTO workflow_steps (
@@ -184,7 +186,7 @@ pub async fn insert(conn: &mut PgConnection, step: &NewWorkflowStep, attempt: i3
         step.step_id,
         step.step_type,
         attempt,
-        step.input,
+        input.as_deref(),
         step.task_id,
         step.approval_id,
         step.timer_id,
@@ -204,6 +206,8 @@ pub async fn insert_pending(
     attempt: i32,
     error: &str,
 ) -> Result<()> {
+    let input = jsonb::value_opt(step.input.as_ref())?;
+    let error = jsonb::text(error);
     sqlx::query!(
         r#"
         INSERT INTO workflow_steps (
@@ -218,10 +222,10 @@ pub async fn insert_pending(
         step.step_id,
         step.step_type,
         attempt,
-        step.input,
+        input.as_deref(),
         step.timer_id,
         step.endpoint,
-        error
+        error.as_ref()
     )
     .execute(conn)
     .await?;
@@ -238,6 +242,7 @@ pub async fn defer(
     timer_id: &str,
     error: &str,
 ) -> Result<bool> {
+    let error = jsonb::text(error);
     let result = sqlx::query!(
         r#"
         UPDATE workflow_steps
@@ -249,7 +254,7 @@ pub async fn defer(
         step_path,
         attempt,
         timer_id,
-        error
+        error.as_ref()
     )
     .execute(conn)
     .await?;
@@ -343,6 +348,7 @@ pub async fn complete(
     attempt: i32,
     output: &Value,
 ) -> Result<bool> {
+    let output = jsonb::value(output)?;
     let result = sqlx::query!(
         r#"
         UPDATE workflow_steps
@@ -354,7 +360,7 @@ pub async fn complete(
         workflow_run_id,
         step_path,
         attempt,
-        output
+        output.as_ref()
     )
     .execute(conn)
     .await?;
@@ -371,6 +377,7 @@ pub async fn fail(
     attempt: i32,
     error: &str,
 ) -> Result<bool> {
+    let error = jsonb::text(error);
     let result = sqlx::query!(
         r#"
         UPDATE workflow_steps
@@ -382,7 +389,7 @@ pub async fn fail(
         workflow_run_id,
         step_path,
         attempt,
-        error
+        error.as_ref()
     )
     .execute(conn)
     .await?;
@@ -396,6 +403,7 @@ pub async fn cancel_running(
     workflow_run_id: &str,
     error: &str,
 ) -> Result<Vec<WorkflowStepRow>> {
+    let error = jsonb::text(error);
     let rows = sqlx::query!(
         r#"
         UPDATE workflow_steps
@@ -407,7 +415,7 @@ pub async fn cancel_running(
                   swarm_id, started_at, ended_at, updated_at
         "#,
         workflow_run_id,
-        error
+        error.as_ref()
     )
     .fetch_all(conn)
     .await?;
@@ -539,6 +547,8 @@ pub async fn insert_pending_swarm(
     attempt: i32,
     error: &str,
 ) -> Result<()> {
+    let input = jsonb::value_opt(step.input.as_ref())?;
+    let error = jsonb::text(error);
     sqlx::query(
         "INSERT INTO workflow_steps ( \
              workflow_run_id, org_id, step_path, step_id, step_type, state, \
@@ -552,10 +562,10 @@ pub async fn insert_pending_swarm(
     .bind(&step.step_id)
     .bind(&step.step_type)
     .bind(attempt)
-    .bind(&step.input)
+    .bind(input.as_deref())
     .bind(&step.timer_id)
     .bind(&step.swarm_id)
-    .bind(error)
+    .bind(error.as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -582,7 +592,7 @@ pub async fn admit_swarm(
     .bind(step_path)
     .bind(attempt)
     .bind(swarm_id)
-    .bind(input)
+    .bind(jsonb::value(input)?.as_ref())
     .execute(conn)
     .await?;
     Ok(result.rows_affected() > 0)
@@ -756,6 +766,6 @@ pub async fn append_visit(
     visit: &Value,
 ) -> Result<()> {
     sqlx::query("UPDATE workflow_steps SET input=jsonb_set(input,'{visits}',(input->'visits') || jsonb_build_array($4::jsonb)) WHERE workflow_run_id=$1 AND step_path=$2 AND attempt=$3 AND state='running'")
- .bind(run).bind(path).bind(attempt).bind(visit).execute(conn).await?;
+ .bind(run).bind(path).bind(attempt).bind(jsonb::value(visit)?.as_ref()).execute(conn).await?;
     Ok(())
 }

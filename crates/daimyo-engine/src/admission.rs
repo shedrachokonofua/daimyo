@@ -209,7 +209,7 @@ impl Admission {
                 && let Some(ref legacy) = legacy_no_files_hash
                 && held_hash.as_deref() == Some(legacy.as_str())
                 && let Ok(row) = load_row(&mut tx, &existing).await
-                && row.files == serde_json::to_value(&req.files).unwrap_or_default()
+                && row.files == daimyo_store::jsonb::encode(&req.files).unwrap_or_default()
             {
                 hash_mismatch = false;
             }
@@ -481,7 +481,7 @@ impl Admission {
                     && let Some(ref legacy) = legacy_no_files_hash
                     && held.as_deref() == Some(legacy.as_str())
                     && let Ok(row) = load_row(&mut tx, &existing).await
-                    && row.files == serde_json::to_value(&req.files).unwrap_or_default()
+                    && row.files == daimyo_store::jsonb::encode(&req.files).unwrap_or_default()
                 {
                     hash_mismatch = false;
                 }

@@ -22,8 +22,8 @@ pub async fn record_member(
     .bind(swarm)
     .bind(org)
     .bind(alias)
-    .bind(spec)
-    .bind(principal)
+    .bind(crate::jsonb::value(spec)?.as_ref())
+    .bind(crate::jsonb::value(principal)?.as_ref())
     .execute(conn)
     .await?;
     Ok(())

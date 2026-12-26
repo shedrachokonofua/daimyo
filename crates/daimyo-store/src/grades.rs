@@ -10,6 +10,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// One stored grade.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,7 +64,7 @@ pub async fn insert(
         task.as_str(),
         i32::try_from(grade.iteration).unwrap_or(i32::MAX),
         grade.passed,
-        serde_json::to_value(&grade.criteria).expect("criteria serialize"),
+        jsonb::encode(&grade.criteria)?,
         &grade.grader_task
     )
     .execute(conn)

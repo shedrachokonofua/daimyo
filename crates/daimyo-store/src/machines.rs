@@ -132,13 +132,13 @@ pub async fn insert(conn: &mut PgConnection, new: &NewInstance) -> Result<bool> 
     .bind(&new.project)
     .bind(&new.host_kind)
     .bind(&new.host_id)
-    .bind(&new.def)
+    .bind(crate::jsonb::value(&new.def)?.as_ref())
     .bind(&new.def_hash)
     .bind(&new.revision)
-    .bind(&new.snapshot)
-    .bind(&new.state)
-    .bind(&new.ceiling)
-    .bind(&new.principal)
+    .bind(crate::jsonb::value(&new.snapshot)?.as_ref())
+    .bind(crate::jsonb::text(&new.state).as_ref())
+    .bind(crate::jsonb::value(&new.ceiling)?.as_ref())
+    .bind(crate::jsonb::value(&new.principal)?.as_ref())
     .execute(conn)
     .await?;
     Ok(done.rows_affected() == 1)
@@ -372,7 +372,8 @@ pub async fn deliver(
             entity: "machine instance",
             id: instance_id.to_owned(),
         })?;
-    if let Some(key) = &item.dedupe_key
+    let dedupe_key = crate::jsonb::text_opt(item.dedupe_key.as_deref());
+    if let Some(key) = dedupe_key.as_deref()
         && let Some((id, seq)) = sqlx::query_as::<_, (String, i64)>(
             "SELECT id, seq FROM machine_inbox WHERE instance_id = $1 AND dedupe_key = $2",
         )
@@ -407,13 +408,13 @@ pub async fn deliver(
     .bind(org_id)
     .bind(seq)
     .bind(&item.kind)
-    .bind(&item.name)
-    .bind(&item.payload)
+    .bind(crate::jsonb::text_opt(item.name.as_deref()).as_deref())
+    .bind(crate::jsonb::value(&item.payload)?.as_ref())
     .bind(&item.author_kind)
     .bind(&item.trust)
-    .bind(&item.sender)
+    .bind(crate::jsonb::text_opt(item.sender.as_deref()).as_deref())
     .bind(item.hop)
-    .bind(&item.dedupe_key)
+    .bind(dedupe_key.as_deref())
     .execute(conn)
     .await?;
     Ok(Receipt {
@@ -573,8 +574,8 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
     )
     .bind(&instance.id)
     .bind(c.expected_version)
-    .bind(&c.snapshot)
-    .bind(&c.state)
+    .bind(crate::jsonb::value(&c.snapshot)?.as_ref())
+    .bind(crate::jsonb::text(&c.state).as_ref())
     .bind(&c.status)
     .bind(c.needs_pump)
     .fetch_optional(&mut *conn)
@@ -589,11 +590,17 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
         .bind(&instance.id)
         .bind(&s.id)
         .bind(&s.status)
-        .bind(&s.reason)
+        .bind(crate::jsonb::text_opt(s.reason.as_deref()).as_deref())
         .bind(seq)
         .execute(&mut *conn)
         .await?;
     }
+    let settled = Value::Array(
+        c.settled
+            .iter()
+            .map(|s| serde_json::json!({"id": s.id, "status": s.status, "reason": s.reason}))
+            .collect(),
+    );
     sqlx::query(
         "INSERT INTO machine_journal (instance_id, seq, org_id, from_state, to_state, handler, \
          settled, effects, data, trace, trace_dropped) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
@@ -601,18 +608,13 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
     .bind(&instance.id)
     .bind(seq)
     .bind(&instance.org_id)
-    .bind(&c.from_state)
-    .bind(&c.state)
+    .bind(crate::jsonb::text(&c.from_state).as_ref())
+    .bind(crate::jsonb::text(&c.state).as_ref())
     .bind(c.handler)
-    .bind(Value::Array(
-        c.settled
-            .iter()
-            .map(|s| serde_json::json!({"id": s.id, "status": s.status, "reason": s.reason}))
-            .collect(),
-    ))
-    .bind(&c.effects)
-    .bind(&c.data)
-    .bind(&c.trace)
+    .bind(crate::jsonb::value(&settled)?.as_ref())
+    .bind(crate::jsonb::value(&c.effects)?.as_ref())
+    .bind(crate::jsonb::value(&c.data)?.as_ref())
+    .bind(crate::jsonb::value(&c.trace)?.as_ref())
     .bind(c.trace_dropped)
     .execute(&mut *conn)
     .await?;
@@ -625,7 +627,7 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
         .bind(&instance.org_id)
         .bind(seq)
         .bind(ordinal)
-        .bind(effect)
+        .bind(crate::jsonb::value(effect)?.as_ref())
         .execute(&mut *conn)
         .await?;
     }
@@ -643,18 +645,18 @@ pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit)
                      DO UPDATE SET kind = $4, due_at = $5, payload = $6",
                 )
                 .bind(&instance.id)
-                .bind(name)
+                .bind(crate::jsonb::text(name).as_ref())
                 .bind(&instance.org_id)
                 .bind(kind)
                 .bind(due_at)
-                .bind(payload)
+                .bind(crate::jsonb::value(payload)?.as_ref())
                 .execute(&mut *conn)
                 .await?;
             }
             TimerChange::Cancel { name } => {
                 sqlx::query("DELETE FROM machine_timers WHERE instance_id = $1 AND name = $2")
                     .bind(&instance.id)
-                    .bind(name)
+                    .bind(crate::jsonb::text(name).as_ref())
                     .execute(&mut *conn)
                     .await?;
             }
@@ -705,7 +707,7 @@ pub async fn reject_pending(conn: &mut PgConnection, id: &str, reason: &str) -> 
          WHERE instance_id = $1 AND status = 'pending'",
     )
     .bind(id)
-    .bind(reason)
+    .bind(crate::jsonb::text(reason).as_ref())
     .execute(conn)
     .await?
     .rows_affected())
@@ -825,11 +827,11 @@ pub async fn repin(
          state = $6, epoch = epoch + 1, version = version + 1, needs_pump = true, updated_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(def)
+    .bind(crate::jsonb::value(def)?.as_ref())
     .bind(def_hash)
     .bind(revision)
-    .bind(snapshot)
-    .bind(state)
+    .bind(crate::jsonb::value(snapshot)?.as_ref())
+    .bind(crate::jsonb::text(state).as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1053,8 +1055,8 @@ pub async fn finish_call(
            AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = $1)",
     )
     .bind(claim.id)
-    .bind(result)
-    .bind(error)
+    .bind(crate::jsonb::value(result)?.as_ref())
+    .bind(crate::jsonb::text_opt(error).as_deref())
     .bind(claim.attempts)
     .execute(conn)
     .await?
@@ -1108,7 +1110,7 @@ async fn release_call(
            AND NOT EXISTS (SELECT FROM machine_dispatch_stops WHERE effect_id = $1)",
     )
     .bind(claim.id)
-    .bind(error)
+    .bind(crate::jsonb::text(error).as_ref())
     .bind(backoff.as_secs_f64())
     .bind(claim.attempts)
     .bind(park).bind(defer)
@@ -1159,7 +1161,7 @@ pub async fn finish_effect(
                  attempts = attempts + 1 WHERE id = $1",
             )
             .bind(id)
-            .bind(result)
+            .bind(crate::jsonb::value(&result)?.as_ref())
             .execute(conn)
             .await?;
         }
@@ -1169,7 +1171,7 @@ pub async fn finish_effect(
                  status = CASE WHEN attempts + 1 >= $3 THEN 'failed' ELSE 'pending' END WHERE id = $1",
             )
             .bind(id)
-            .bind(error)
+            .bind(crate::jsonb::text(&error).as_ref())
             .bind(max_attempts)
             .execute(conn)
             .await?;
@@ -1313,7 +1315,7 @@ pub async fn fail(conn: &mut PgConnection, id: &str, reason: &str) -> Result<()>
          updated_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(reason)
+    .bind(crate::jsonb::text(reason).as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1323,7 +1325,7 @@ pub async fn fail(conn: &mut PgConnection, id: &str, reason: &str) -> Result<()>
 pub async fn set_roles(conn: &mut PgConnection, id: &str, roles: &Value) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET roles = $2 WHERE id = $1")
         .bind(id)
-        .bind(roles)
+        .bind(crate::jsonb::value(roles)?.as_ref())
         .execute(conn)
         .await?;
     Ok(())
@@ -1337,8 +1339,8 @@ pub async fn bind_data(conn: &mut PgConnection, id: &str, key: &str, value: &Val
          version = version + 1, updated_at = now() WHERE id = $1",
     )
     .bind(id)
-    .bind(key)
-    .bind(value)
+    .bind(crate::jsonb::text(key).as_ref())
+    .bind(crate::jsonb::value(value)?.as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1515,7 +1517,7 @@ pub async fn push_effect(
     .bind(instance_id)
     .bind(org_id)
     .bind(journal_seq)
-    .bind(effect)
+    .bind(crate::jsonb::value(effect)?.as_ref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1745,7 +1747,7 @@ pub async fn pin_attempt(
 .bind(task)
 .bind(key)
 .bind(attempt as i32)
-.bind(request)
+.bind(crate::jsonb::value(request)?.as_ref())
 .bind(delay)
 .bind(reasons)
 .execute(conn)

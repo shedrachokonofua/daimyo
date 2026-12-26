@@ -827,6 +827,8 @@ async fn insert_probe(
     input: &Value,
 ) -> Result<Value, Problem> {
     let id = ulid::Ulid::generate().to_string();
+    let name = daimyo_store::jsonb::text(name);
+    let input = daimyo_store::jsonb::value(input).map_err(into_problem)?;
     let seq = sqlx::query_scalar::<_, i64>(
         "INSERT INTO workflow_signals(id,org_id,run_id,sender,receipt_key,name,input,status,receipt_run_id) \
          VALUES($1,$2,$3,'daimyo:explain',NULL,$4,$5,'pending',$3) RETURNING seq",
@@ -834,8 +836,8 @@ async fn insert_probe(
     .bind(&id)
     .bind(&run.org_id)
     .bind(&run.id)
-    .bind(name)
-    .bind(input)
+    .bind(&*name)
+    .bind(&*input)
     .fetch_one(c)
     .await
     .map_err(into_problem)?;

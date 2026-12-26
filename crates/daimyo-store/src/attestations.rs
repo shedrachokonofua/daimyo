@@ -13,6 +13,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 
 /// The attestation outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +121,9 @@ pub async fn insert(
     source: AttestationSource,
 ) -> Result<String> {
     let id = ulid::Ulid::generate().to_string();
+    let contract = jsonb::text(contract);
+    let kit_version = jsonb::text(kit_version);
+    let report = jsonb::value(report)?;
     sqlx::query!(
         r#"
         INSERT INTO attestations (id, org_id, image_digest, contract, result, kit_version, principal, report, source)
@@ -128,11 +132,11 @@ pub async fn insert(
         id,
         org_id,
         image_digest,
-        contract,
+        contract.as_ref(),
         result.as_str(),
-        kit_version,
+        kit_version.as_ref(),
         principal,
-        report,
+        report.as_ref(),
         source.as_str()
     )
     .execute(conn)
@@ -343,6 +347,7 @@ pub async fn revoke(
     if current.revocation.is_some() {
         return Ok(RevokeOutcome::AlreadyRevoked(current));
     }
+    let reason = jsonb::text(reason);
     let row = sqlx::query_as!(
         Record,
         r#"
@@ -355,7 +360,7 @@ pub async fn revoke(
         org_id,
         id,
         by,
-        reason
+        reason.as_ref()
     )
     .fetch_one(conn)
     .await?;

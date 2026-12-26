@@ -5,6 +5,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// An immutable compiled revision.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +37,7 @@ pub async fn insert(
     content_hash: &str,
     compiled: &Value,
 ) -> Result<()> {
+    let compiled = jsonb::value(compiled)?;
     sqlx::query!(
         r#"
         INSERT INTO revisions (org_id, agent, id, content_hash, compiled)
@@ -46,7 +48,7 @@ pub async fn insert(
         agent,
         id,
         content_hash,
-        compiled
+        compiled.as_ref()
     )
     .execute(conn)
     .await?;
@@ -153,6 +155,7 @@ pub async fn set_ready(
     ready: bool,
     conditions: &Value,
 ) -> Result<()> {
+    let conditions = jsonb::value(conditions)?;
     sqlx::query!(
         r#"
         UPDATE revisions
@@ -163,7 +166,7 @@ pub async fn set_ready(
         agent,
         id,
         ready,
-        conditions
+        conditions.as_ref()
     )
     .execute(conn)
     .await?;
@@ -179,6 +182,7 @@ pub async fn retire_all(
     agent: &str,
     ready_condition: &Value,
 ) -> Result<u64> {
+    let ready_condition = jsonb::value(ready_condition)?;
     let done = sqlx::query!(
         r#"
         UPDATE revisions
@@ -194,7 +198,7 @@ pub async fn retire_all(
         "#,
         org_id,
         agent,
-        ready_condition
+        ready_condition.as_ref()
     )
     .execute(conn)
     .await?;

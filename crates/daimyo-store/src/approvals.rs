@@ -16,6 +16,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 
 /// The lifecycle of an approval (§11.4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,6 +232,11 @@ pub struct NewApproval {
 
 /// Inserts an approval in the `open` state.
 pub async fn insert(conn: &mut PgConnection, approval: &NewApproval) -> Result<()> {
+    let title = jsonb::text(&approval.title);
+    let description = jsonb::text_opt(approval.description.as_deref());
+    let assignees = jsonb::texts(&approval.assignees);
+    let form = jsonb::value(&approval.form)?;
+    let decisions = jsonb::texts(&approval.decisions);
     sqlx::query!(
         r#"
         INSERT INTO approvals (
@@ -244,11 +250,11 @@ pub async fn insert(conn: &mut PgConnection, approval: &NewApproval) -> Result<(
         approval.project,
         approval.workflow_run_id,
         approval.step_path,
-        approval.title,
-        approval.description,
-        &approval.assignees,
-        approval.form,
-        &approval.decisions,
+        title.as_ref(),
+        description.as_deref(),
+        assignees.as_ref(),
+        form.as_ref(),
+        decisions.as_ref(),
         approval.expires_at
     )
     .execute(conn)
@@ -324,6 +330,8 @@ pub async fn resolve(
     values: &Value,
     resolved_by: &str,
 ) -> Result<bool> {
+    let decision = jsonb::text(decision);
+    let values = jsonb::value(values)?;
     let result = sqlx::query!(
         r#"
         UPDATE approvals
@@ -332,8 +340,8 @@ pub async fn resolve(
         WHERE id = $1 AND state = 'open'
         "#,
         id,
-        decision,
-        values,
+        decision.as_ref(),
+        values.as_ref(),
         resolved_by
     )
     .execute(conn)
@@ -598,6 +606,12 @@ pub struct NewToolApproval {
 
 /// Inserts a tool approval in the `open` state (§9.4).
 pub async fn insert_tool(conn: &mut PgConnection, approval: &NewToolApproval) -> Result<()> {
+    let server = jsonb::text_opt(approval.server.as_deref());
+    let tool = jsonb::text(&approval.tool);
+    let arguments = jsonb::value(&approval.arguments)?;
+    let title = jsonb::text(&approval.title);
+    let assignees = jsonb::texts(&approval.assignees);
+    let decisions = jsonb::texts(&approval.decisions);
     sqlx::query!(
         r#"
         INSERT INTO approvals (
@@ -612,12 +626,12 @@ pub async fn insert_tool(conn: &mut PgConnection, approval: &NewToolApproval) ->
         approval.project,
         approval.task_id,
         approval.session_id,
-        approval.server,
-        approval.tool,
-        approval.arguments,
-        approval.title,
-        &approval.assignees,
-        &approval.decisions,
+        server.as_deref(),
+        tool.as_ref(),
+        arguments.as_ref(),
+        title.as_ref(),
+        assignees.as_ref(),
+        decisions.as_ref(),
         approval.expires_at,
         approval.job_id,
         approval.job_generation
@@ -638,6 +652,8 @@ pub async fn find_session_allow(
     server: Option<&str>,
     tool: &str,
 ) -> Result<Option<ApprovalRow>> {
+    let server = jsonb::text_opt(server);
+    let tool = jsonb::text(tool);
     let row = sqlx::query!(
         r#"
         SELECT id, org_id, project, kind, workflow_run_id, step_path, title,
@@ -653,8 +669,8 @@ pub async fn find_session_allow(
         ORDER BY resolved_at DESC
         LIMIT 1
         "#,
-        tool,
-        server,
+        tool.as_ref(),
+        server.as_deref(),
         task_id,
         session_id
     )
@@ -676,6 +692,7 @@ pub async fn resolve_tool(
     note: Option<&str>,
     resolved_by: &str,
 ) -> Result<bool> {
+    let note = jsonb::text_opt(note);
     let result = sqlx::query!(
         r#"
         UPDATE approvals
@@ -687,7 +704,7 @@ pub async fn resolve_tool(
         "#,
         id,
         decision,
-        note,
+        note.as_deref(),
         resolved_by
     )
     .execute(conn)

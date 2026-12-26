@@ -19,6 +19,8 @@
 //! the victim's `evict_requested_at` stamp stops it counting toward the
 //! limit at once, and its supervisor takes it cold.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -31,6 +33,7 @@ use daimyo_types::ids::{
 use daimyo_types::session::SessionState;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::{parse_enum, parse_id};
 use crate::tasks::TaskRow;
 
@@ -479,10 +482,11 @@ pub async fn set_pod_handle(
     id: &SessionId,
     handle: Option<&Value>,
 ) -> Result<()> {
+    let handle = jsonb::value_opt(handle)?;
     sqlx::query!(
         "UPDATE sessions SET pod_handle = $2, updated_at = now() WHERE id = $1",
         id.as_str(),
-        handle
+        handle.as_deref()
     )
     .execute(conn)
     .await?;
@@ -593,10 +597,11 @@ pub async fn set_checkpoint(
     id: &SessionId,
     checkpoint: &Value,
 ) -> Result<()> {
+    let checkpoint = jsonb::value(checkpoint)?;
     sqlx::query!(
         "UPDATE sessions SET checkpoint = $2, updated_at = now() WHERE id = $1",
         id.as_str(),
-        checkpoint
+        checkpoint.as_ref()
     )
     .execute(conn)
     .await?;
@@ -1331,7 +1336,14 @@ pub async fn append_event(
     let (org, next) = lock_log(conn, session).await?;
     let next = copy_turn_events(conn, session, &org, next).await?;
     event.sequence = next;
-    let payload = crate::jsonb::encode(&event)?;
+    let cleaned = match jsonb::value(&event.data)? {
+        Cow::Owned(data) => Some(data),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(data) = cleaned {
+        event.data = data;
+    }
+    let payload = jsonb::encode(&event)?;
     sqlx::query!(
         "INSERT INTO session_events (session_id, org_id, sequence, event) VALUES ($1, $2, $3, $4)",
         session.as_str(),
@@ -1708,12 +1720,13 @@ pub async fn insert_imported(
     .await?;
     for turn in turns {
         crate::tasks::insert(&mut *conn, &turn.task).await?;
+        let result = jsonb::value(&turn.result)?;
         sqlx::query!(
             "UPDATE tasks SET state = $2, result = $3, created_at = $4, updated_at = $5, \
              ended_at = $5, next_sequence = 2 WHERE id = $1",
             turn.task.id.as_str(),
             daimyo_types::task::TaskState::Succeeded.to_string(),
-            turn.result,
+            result.as_ref(),
             turn.at,
             turn.ended_at
         )

@@ -264,7 +264,8 @@ async fn run_one(
                     );
                     let inserted=sqlx::query("INSERT INTO machine_operations(org_id,operation_key,resource,identity_spec,request_hash,instance_id,effect_id,status)
                     VALUES($1,$2,$3,$4,$5,$6,$7,'pending') ON CONFLICT DO NOTHING")
-                    .bind(&current.org_id).bind(&dispatch_key).bind(resource).bind(spec).bind(&signature)
+                    .bind(&current.org_id).bind(&dispatch_key).bind(&*daimyo_store::jsonb::text(resource))
+                    .bind(&*daimyo_store::jsonb::value(spec).map_err(unavailable)?).bind(&signature)
                     .bind(&current.id).bind(effect.id).execute(&mut *tx).await.map_err(unavailable)?.rows_affected();
                     if inserted == 0 {
                         let prior:Option<(String,String,Option<Value>,i64)>=sqlx::query_as(

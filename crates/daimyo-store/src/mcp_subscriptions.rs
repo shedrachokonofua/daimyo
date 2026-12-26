@@ -6,6 +6,7 @@ use sqlx::Row;
 use sqlx::postgres::{PgConnection, PgRow};
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// Work-wake topic for MCP webhook subscription changes.
 pub const WAKE_TOPIC: &str = "mcp_webhooks";
@@ -247,6 +248,7 @@ pub async fn upsert(
             .reposition_cursor
             .as_deref()
             .unwrap_or(existing.cursor.as_str());
+        let next_cursor = jsonb::text(next_cursor);
         let row = sqlx::query(concat!(
             "UPDATE mcp_event_subscriptions \
              SET principal_json = $2, arguments = $3, secret = $4, \
@@ -258,12 +260,12 @@ pub async fn upsert(
             cols!()
         ))
         .bind(&existing.id)
-        .bind(&input.principal_json)
-        .bind(&input.arguments)
+        .bind(jsonb::value(&input.principal_json)?.as_ref())
+        .bind(jsonb::value(&input.arguments)?.as_ref())
         .bind(&input.secret)
         .bind(previous_secret)
         .bind(previous_secret_until)
-        .bind(next_cursor)
+        .bind(next_cursor.as_ref())
         .bind(input.expires_at)
         .fetch_one(&mut *conn)
         .await?;
@@ -286,13 +288,13 @@ pub async fn upsert(
     .bind(&input.id)
     .bind(&input.org_id)
     .bind(&input.principal_sub)
-    .bind(&input.principal_json)
+    .bind(jsonb::value(&input.principal_json)?.as_ref())
     .bind(&input.callback_url)
     .bind(&input.event_name)
-    .bind(&input.arguments)
+    .bind(jsonb::value(&input.arguments)?.as_ref())
     .bind(&input.canonical_args)
     .bind(&input.secret)
-    .bind(&input.initial_cursor)
+    .bind(jsonb::text(&input.initial_cursor).as_ref())
     .bind(input.expires_at)
     .fetch_one(&mut *conn)
     .await?;
@@ -430,7 +432,7 @@ pub async fn record_delivery_failure(
          WHERE id = $1",
     )
     .bind(id)
-    .bind(error)
+    .bind(jsonb::text(error).as_ref())
     .bind(failed_at)
     .bind(suspend)
     .execute(conn)

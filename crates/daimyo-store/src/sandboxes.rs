@@ -7,6 +7,7 @@ use sqlx::postgres::PgConnection;
 use daimyo_types::ids::OrgName;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::parse_enum;
 
 /// Who owns a sandbox: the task or session that created it, or an external
@@ -195,6 +196,8 @@ pub struct NewSandbox {
 
 /// Inserts a sandbox row in the `creating` state, naming its pod.
 pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()> {
+    let image = jsonb::text(&sandbox.image);
+    let labels = jsonb::value(&sandbox.labels)?;
     sqlx::query!(
         r#"
         INSERT INTO sandboxes (id, org_id, class, owner_kind, owner, state, image, expires_at, labels, pod)
@@ -205,9 +208,9 @@ pub async fn insert(conn: &mut PgConnection, sandbox: &NewSandbox) -> Result<()>
         sandbox.class,
         sandbox.owner_kind.as_str(),
         sandbox.owner,
-        sandbox.image,
+        image.as_ref(),
         sandbox.expires_at,
-        sandbox.labels,
+        labels.as_ref(),
         sandbox.pod
     )
     .execute(conn)
@@ -389,6 +392,7 @@ pub async fn fail_lost(
     from: SandboxState,
     message: &str,
 ) -> Result<bool> {
+    let message = jsonb::text(message);
     let result = sqlx::query!(
         r#"
         UPDATE sandboxes
@@ -399,7 +403,7 @@ pub async fn fail_lost(
         "#,
         id,
         from.as_str(),
-        message
+        message.as_ref()
     )
     .execute(conn)
     .await?;
@@ -417,6 +421,7 @@ pub async fn finish_deleted_with_reason(
     from: SandboxState,
     reason: &str,
 ) -> Result<bool> {
+    let reason = jsonb::text(reason);
     let result = sqlx::query(
         r#"
         UPDATE sandboxes
@@ -428,7 +433,7 @@ pub async fn finish_deleted_with_reason(
     )
     .bind(id)
     .bind(from.as_str())
-    .bind(reason)
+    .bind(reason.as_ref())
     .execute(conn)
     .await?;
     Ok(result.rows_affected() > 0)
@@ -458,6 +463,7 @@ pub async fn upsert_class(
     generation: i64,
     ready: bool,
 ) -> Result<bool> {
+    let spec = jsonb::value(spec)?;
     let done = sqlx::query!(
         r#"
         INSERT INTO sandbox_classes (org_id, name, spec, generation, ready, updated_at)
@@ -471,7 +477,7 @@ pub async fn upsert_class(
         "#,
         org_id,
         name,
-        spec,
+        spec.as_ref(),
         generation,
         ready
     )

@@ -7,6 +7,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// One verified upload handle row (`upload_handles`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,10 +94,10 @@ pub async fn insert_upload_handle(
     .bind(row.producer)
     .bind(row.task_id)
     .bind(row.assignment_id)
-    .bind(row.source_key)
-    .bind(row.artifact_name)
+    .bind(jsonb::text(row.source_key).as_ref())
+    .bind(jsonb::text_opt(row.artifact_name).as_deref())
     .bind(row.project)
-    .bind(row.content_type)
+    .bind(jsonb::text_opt(row.content_type).as_deref())
     .bind(row.version_key)
     .bind(row.size_bytes)
     .bind(row.sha256)
@@ -623,7 +624,7 @@ pub async fn upsert_task_pinned_inputs(
     .bind(task_id)
     .bind(org_id)
     .bind(assignment_digest)
-    .bind(pinned_selection)
+    .bind(jsonb::value(pinned_selection)?.as_ref())
     .execute(conn)
     .await?;
     Ok(())

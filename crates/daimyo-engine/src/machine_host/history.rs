@@ -106,7 +106,7 @@ pub(crate) async fn execute(
     match request {
         Request::Recover { .. } => unreachable!(),
         Request::Drain => {
-            if current.principal != serde_json::to_value(principal).map_err(internal)?
+            if current.principal != daimyo_store::jsonb::encode(principal).map_err(internal)?
                 || !matches!(current.status.as_str(), "active" | "faulted")
             {
                 return Err(Problem::new(ProblemKind::PolicyDenied));
@@ -182,7 +182,7 @@ pub(crate) async fn execute(
                 "UPDATE machine_operations SET result=$2 WHERE effect_id=$1 AND instance_id=$3",
             )
             .bind(effect)
-            .bind(&result)
+            .bind(&*daimyo_store::jsonb::value(&result).map_err(unavailable)?)
             .bind(id)
             .execute(&mut *conn)
             .await
@@ -226,7 +226,7 @@ pub(crate) async fn execute(
         Request::Upgrade { mut machine, token } => {
             let session = current.host_kind == "session" && migration.is_some();
             if (!session && current.host_kind != "swarm")
-                || current.principal != serde_json::to_value(principal).map_err(internal)?
+                || current.principal != daimyo_store::jsonb::encode(principal).map_err(internal)?
             {
                 return Err(Problem::new(ProblemKind::PolicyDenied)
                     .with_detail("only the attaching principal may replace its graph"));
@@ -575,7 +575,8 @@ async fn transition(
         sqlx::query("INSERT INTO machine_timers(instance_id,org_id,name,kind,due_at,payload)
             SELECT id,org_id,'@timeout','timeout',waiting_since+$2*interval '1 second',$3 FROM machine_instances WHERE id=$1
             ON CONFLICT(instance_id,name) DO UPDATE SET payload=excluded.payload,due_at=machine_timers.due_at")
-            .bind(&current.id).bind(timeout.after.as_secs() as f64).bind(&payload).execute(&mut *conn).await.map_err(unavailable)?;
+            .bind(&current.id).bind(timeout.after.as_secs() as f64)
+            .bind(&*daimyo_store::jsonb::value(&payload).map_err(unavailable)?).execute(&mut *conn).await.map_err(unavailable)?;
     }
     if let Some(span) = def.max_lifetime {
         daimyo_store::supervision::lifetime(conn, &current.id, span.as_secs())

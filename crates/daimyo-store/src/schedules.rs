@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use sqlx::postgres::PgConnection;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 
 /// Owner kind of a schedule declared on an `Agent`.
 pub const KIND_AGENT: &str = "agent";
@@ -137,6 +138,8 @@ pub async fn replace_owner(
     .execute(&mut *conn)
     .await?;
     for entry in entries {
+        let input = jsonb::text_opt(entry.input.as_deref());
+        let memory = jsonb::value(&entry.memory)?;
         let result = sqlx::query!(
             r#"
             INSERT INTO schedules (
@@ -171,13 +174,13 @@ pub async fn replace_owner(
             entry.name,
             entry.cron,
             entry.timezone,
-            entry.input,
+            input.as_deref(),
             entry.operation,
             entry.endpoint,
             entry.overlap,
             entry.jitter_secs,
             entry.next_fire_at,
-            entry.memory
+            memory.as_ref()
         )
         .execute(&mut *conn)
         .await?;
@@ -335,6 +338,8 @@ async fn upsert_resource_inner(
         .execute(&mut *conn)
         .await?;
     }
+    let input = jsonb::value(&resource.input)?;
+    let memory = jsonb::value(&resource.entry.memory)?;
     sqlx::query!(
         r#"
         INSERT INTO schedules (
@@ -362,10 +367,10 @@ async fn upsert_resource_inner(
         next_fire_at,
         last_slot,
         last_run_id,
-        resource.input,
+        input.as_ref(),
         resource.uid,
         resource.target_ready,
-        resource.entry.memory
+        memory.as_ref()
     )
     .execute(&mut *conn)
     .await?;

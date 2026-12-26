@@ -748,7 +748,7 @@ pub async fn put(
     .bind(ask.priority)
     .bind(ask.fairness_key)
     .bind(ask.since)
-    .bind(&ask.wake)
+    .bind(crate::jsonb::value_opt(ask.wake.as_ref())?.as_deref())
     .execute(&mut *conn)
     .await?;
     // Asked again without a number, a place keeps what it follows: the run that

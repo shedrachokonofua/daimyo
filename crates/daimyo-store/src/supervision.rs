@@ -13,7 +13,7 @@ pub async fn fault(
     sqlx::query("UPDATE machine_instances SET status='faulted',needs_pump=false,version=version+1,
         fault=jsonb_build_object('code',$2::text,'eventId',$3::text,'state',state,'journal',journal_seq,'at',now()),
         updated_at=now() WHERE id=$1 AND status='active'")
-        .bind(id).bind(code).bind(event).execute(conn).await?;
+        .bind(id).bind(crate::jsonb::text(code).as_ref()).bind(crate::jsonb::text_opt(event).as_deref()).execute(conn).await?;
     Ok(())
 }
 
@@ -153,7 +153,7 @@ pub async fn sweep(conn: &mut PgConnection) -> Result<bool> {
 /// Record an alert in the producer transaction.
 pub async fn alert(conn: &mut PgConnection, id: &str, reason: &str, detail: Value) -> Result<()> {
     sqlx::query("INSERT INTO machine_alerts(org_id,instance_id,reason,detail) SELECT org_id,id,$2,$3 FROM machine_instances WHERE id=$1")
-        .bind(id).bind(reason).bind(detail).execute(conn).await?;
+        .bind(id).bind(crate::jsonb::text(reason).as_ref()).bind(crate::jsonb::value(&detail)?.as_ref()).execute(conn).await?;
     Ok(())
 }
 

@@ -10,6 +10,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// Workflow timer step kind: one step waiting on a deadline.
 pub const KIND_WORKFLOW_STEP: &str = "workflow_step";
@@ -86,6 +87,7 @@ pub async fn insert_with_payload(
     target_id: &str,
     payload: Option<&Value>,
 ) -> Result<()> {
+    let payload = jsonb::value_opt(payload)?;
     sqlx::query!(
         r#"
         INSERT INTO timers (id, org_id, due_at, kind, target_id, payload)
@@ -96,7 +98,7 @@ pub async fn insert_with_payload(
         due_at,
         kind,
         target_id,
-        payload
+        payload.as_deref()
     )
     .execute(conn)
     .await?;

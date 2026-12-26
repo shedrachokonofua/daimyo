@@ -42,8 +42,8 @@ pub async fn deliver(
         .map_err(into_problem)?
         .ok_or_else(|| not_found("workflow run", id))?;
     let id = run.id.as_str();
-    if let Some((sid,seq,old,payload,original))=sqlx::query_as::<_,(String,i64,String,Value,String)>("WITH RECURSIVE chain AS (SELECT id FROM workflow_runs WHERE id=$1 UNION ALL SELECT r.id FROM workflow_runs r JOIN chain c ON r.successor_run_id=c.id) SELECT id,seq,name,input,receipt_run_id FROM workflow_signals WHERE run_id IN (SELECT id FROM chain) AND sender=$2 AND receipt_key=$3").bind(id).bind(sender).bind(key).fetch_optional(&mut *c).await.map_err(into_problem)?{
- if old!=name || &payload!=input{return Err(conflict("signal idempotency key reused"));}
+    if let Some((sid,seq,old,payload,original))=sqlx::query_as::<_,(String,i64,String,Value,String)>("WITH RECURSIVE chain AS (SELECT id FROM workflow_runs WHERE id=$1 UNION ALL SELECT r.id FROM workflow_runs r JOIN chain c ON r.successor_run_id=c.id) SELECT id,seq,name,input,receipt_run_id FROM workflow_signals WHERE run_id IN (SELECT id FROM chain) AND sender=$2 AND receipt_key=$3").bind(id).bind(&*daimyo_store::jsonb::text(sender)).bind(daimyo_store::jsonb::text_opt(key).as_deref()).fetch_optional(&mut *c).await.map_err(into_problem)?{
+ if old!=daimyo_store::jsonb::text(name) || payload!=*daimyo_store::jsonb::value(input).map_err(into_problem)?{return Err(conflict("signal idempotency key reused"));}
  return Ok(json!({"id":sid,"sequence":seq,"runId":original}));
  }
     if run.state.is_terminal() {
@@ -72,7 +72,7 @@ pub async fn deliver(
     }
     let sid = ulid::Ulid::generate().to_string();
     let seq=sqlx::query_scalar::<_,i64>("INSERT INTO workflow_signals(id,org_id,run_id,sender,receipt_key,name,input,status,detail,receipt_run_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$3) RETURNING seq")
- .bind(&sid).bind(&run.org_id).bind(id).bind(sender).bind(key).bind(name).bind(input).bind(if error.is_some(){"dead_letter"}else{"pending"}).bind(json!({"error":error})).fetch_one(&mut *c).await.map_err(into_problem)?;
+ .bind(&sid).bind(&run.org_id).bind(id).bind(&*daimyo_store::jsonb::text(sender)).bind(daimyo_store::jsonb::text_opt(key).as_deref()).bind(&*daimyo_store::jsonb::text(name)).bind(&*daimyo_store::jsonb::value(input).map_err(into_problem)?).bind(if error.is_some(){"dead_letter"}else{"pending"}).bind(&*daimyo_store::jsonb::value(&json!({"error":error})).map_err(into_problem)?).fetch_one(&mut *c).await.map_err(into_problem)?;
     crate::events::signal_event(
         c,
         &run,
@@ -112,7 +112,7 @@ async fn mark(
     sqlx::query("UPDATE workflow_signals SET status=$2,detail=$3 WHERE id=$1 AND status='pending'")
         .bind(s["id"].as_str())
         .bind(status)
-        .bind(&detail)
+        .bind(&*daimyo_store::jsonb::value(&detail).map_err(into_problem)?)
         .execute(&mut *c)
         .await
         .map_err(into_problem)?;

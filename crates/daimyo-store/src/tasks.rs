@@ -16,6 +16,7 @@ use daimyo_types::principal::task_sub;
 use daimyo_types::task::{FailureReason, TaskState, timeout_message};
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::{parse_enum, parse_id};
 
 /// The states a task can be in without being terminal (§8.1).
@@ -396,6 +397,12 @@ pub async fn list_children(
 
 /// Inserts a task row.
 pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
+    let input = jsonb::value(&task.input)?;
+    let trigger = jsonb::value(&task.trigger)?;
+    let act = jsonb::value_opt(task.act.as_ref())?;
+    let files = jsonb::value(&task.files)?;
+    let outcome = jsonb::value_opt(task.outcome.as_ref())?;
+    let model = jsonb::text_opt(task.model.as_deref());
     sqlx::query!(
         r#"
         INSERT INTO tasks (
@@ -411,21 +418,21 @@ pub async fn insert(conn: &mut PgConnection, task: &NewTask) -> Result<()> {
         task.operation.as_str(),
         task.revision.as_str(),
         task.state.to_string(),
-        task.input,
-        task.trigger,
+        input.as_ref(),
+        trigger.as_ref(),
         task.principal,
-        task.act,
+        act.as_deref(),
         task.deadline,
         task.session_id,
-        task.files,
-        task.outcome,
+        files.as_ref(),
+        outcome.as_deref(),
         task.endpoint,
         task.config_version,
         task.fingerprint,
         task.turn,
         task.parent_turn,
         task.background_call,
-        task.model,
+        model.as_deref(),
         task.reasoning_effort
     )
     .execute(conn)
@@ -626,6 +633,10 @@ pub async fn transition(
             crate::sessions::lock_state(&mut *conn, &parse_id("session", session)?).await?;
         }
     }
+    let result = jsonb::value_opt(patch.result.as_ref())?;
+    let blocked = jsonb::value_opt(patch.blocked.as_ref())?;
+    let backend_handle = jsonb::value_opt(patch.backend_handle.as_ref())?;
+    let failure_message = jsonb::text_opt(patch.failure_message.as_deref());
     let row = sqlx::query!(
         r#"
         UPDATE tasks
@@ -653,15 +664,15 @@ pub async fn transition(
         task.as_str(),
         to.to_string(),
         reason.map(|reason| reason.to_string()),
-        patch.result,
-        patch.blocked,
-        patch.backend_handle,
+        result.as_deref(),
+        blocked.as_deref(),
+        backend_handle.as_deref(),
         patch.lease_owner,
         patch.session_id,
         patch.lease_expires_at,
         patch.ended,
         from.to_string(),
-        patch.failure_message
+        failure_message.as_deref()
     )
     .fetch_optional(&mut *conn)
     .await?;
@@ -907,6 +918,7 @@ pub async fn set_backend_handle(
     task: &TaskId,
     handle: &Value,
 ) -> Result<()> {
+    let handle = jsonb::value(handle)?;
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -914,7 +926,7 @@ pub async fn set_backend_handle(
         WHERE id = $1
         "#,
         task.as_str(),
-        handle
+        handle.as_ref()
     )
     .execute(conn)
     .await?;
@@ -1244,6 +1256,7 @@ pub async fn set_a2a_task_id(
     task: &TaskId,
     a2a_task_id: &str,
 ) -> Result<()> {
+    let a2a_task_id = jsonb::text(a2a_task_id);
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -1251,7 +1264,7 @@ pub async fn set_a2a_task_id(
         WHERE id = $1
         "#,
         task.as_str(),
-        a2a_task_id
+        a2a_task_id.as_ref()
     )
     .execute(conn)
     .await?;
@@ -1290,6 +1303,7 @@ pub async fn mark_rejected(
     reason: FailureReason,
     message: &str,
 ) -> Result<()> {
+    let message = jsonb::text(message);
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -1298,7 +1312,7 @@ pub async fn mark_rejected(
         "#,
         task.as_str(),
         reason.to_string(),
-        message
+        message.as_ref()
     )
     .execute(conn)
     .await?;
@@ -1364,6 +1378,7 @@ pub async fn set_cancel_message(
     task: &TaskId,
     message: &str,
 ) -> Result<()> {
+    let message = jsonb::text(message);
     sqlx::query!(
         r#"
         UPDATE tasks
@@ -1371,7 +1386,7 @@ pub async fn set_cancel_message(
         WHERE id = $1
         "#,
         task.as_str(),
-        message
+        message.as_ref()
     )
     .execute(conn)
     .await?;

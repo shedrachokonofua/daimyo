@@ -18,6 +18,7 @@ pub async fn get(
     principal: &str,
     context_id: &str,
 ) -> Result<Option<String>> {
+    let context_id = crate::jsonb::text(context_id);
     let row = sqlx::query_scalar!(
         r#"
         SELECT session_id
@@ -27,7 +28,7 @@ pub async fn get(
         org_id,
         agent,
         principal,
-        context_id
+        context_id.as_ref()
     )
     .fetch_optional(conn)
     .await?;
@@ -46,6 +47,7 @@ pub async fn claim(
     context_id: &str,
     session_id: &str,
 ) -> Result<String> {
+    let context_id = crate::jsonb::text(context_id);
     sqlx::query!(
         r#"
         INSERT INTO a2a_contexts (org_id, agent, principal, context_id, session_id)
@@ -55,7 +57,7 @@ pub async fn claim(
         org_id,
         agent,
         principal,
-        context_id,
+        context_id.as_ref(),
         session_id
     )
     .execute(&mut *conn)
@@ -71,7 +73,7 @@ pub async fn claim(
         org_id,
         agent,
         principal,
-        context_id
+        context_id.as_ref()
     )
     .fetch_one(conn)
     .await?;

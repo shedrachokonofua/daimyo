@@ -61,6 +61,8 @@ impl GrantRowSql {
 
 /// Records an issued grant.
 pub async fn insert(conn: &mut PgConnection, org_id: &str, grant: &GrantRow) -> Result<()> {
+    let name = crate::jsonb::text(&grant.name);
+    let external_ref = crate::jsonb::text_opt(grant.external_ref.as_deref());
     sqlx::query!(
         r#"
         INSERT INTO grants_issued
@@ -72,9 +74,9 @@ pub async fn insert(conn: &mut PgConnection, org_id: &str, grant: &GrantRow) -> 
         org_id,
         grant.workload.as_str(),
         grant.workload.kind().as_str(),
-        grant.name,
+        name.as_ref(),
         grant.kind,
-        grant.external_ref,
+        external_ref.as_deref(),
         grant.expires_at
     )
     .execute(conn)
