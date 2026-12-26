@@ -23,6 +23,7 @@ pub mod inputs;
 pub mod install_grants;
 pub mod journal;
 pub mod mcp;
+pub mod measurements;
 pub mod memory;
 pub mod policy;
 pub mod proxy;

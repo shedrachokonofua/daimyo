@@ -38,7 +38,8 @@ thiserror.workspace = true
 rustls = { workspace = true, features = ["aws-lc-rs", "std", "tls12"] }
 sha2.workspace = true
 hex.workspace = true
-rustix.workspace = true
+# `time`: per-thread CPU time of a workspace save.
+rustix = { workspace = true, features = ["time"] }
 tar.workspace = true
 zstd.workspace = true
 daimyo-archive.workspace = true

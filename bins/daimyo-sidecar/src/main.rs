@@ -4,7 +4,7 @@
 //! granted upstream, and exits 0 on SIGTERM once in-flight requests have drained.
 #![warn(missing_docs)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use tokio_util::sync::CancellationToken;
@@ -12,8 +12,8 @@ use tokio_util::sync::CancellationToken;
 use daimyo_sidecar::config::SidecarConfig;
 use daimyo_sidecar::error::Error;
 use daimyo_sidecar::{
-    bootstrap, conformance, inputs, install_crypto_provider, install_grants, journal, memory,
-    result_capture, server, snapshot,
+    bootstrap, conformance, inputs, install_crypto_provider, install_grants, journal, measurements,
+    memory, result_capture, server, snapshot,
 };
 
 fn main() -> ExitCode {
@@ -155,8 +155,12 @@ async fn serve(config: SidecarConfig) -> Result<(), Error> {
             }
         }
     });
-
-    server::serve(config, shutdown).await
+    measurements::while_sampling(
+        Path::new("/proc/self"),
+        &shutdown,
+        server::serve(config, shutdown.clone()),
+    )
+    .await
 }
 
 /// The grants file path: `--grants <path>`, else `DAIMYO_GRANTS_FILE`, else the default.
