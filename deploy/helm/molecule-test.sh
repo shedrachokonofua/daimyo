@@ -94,6 +94,8 @@ printf '%s\n' "$sts" | grep -Fqx '            - /etc/daimyo-molecule/config.toml
   || fail "molecule container lacks /readyz readiness probe"
 printf '%s\n' "$sts" | grep -Fqx '          startupProbe:' \
   || fail "molecule container lacks startupProbe for cold Wasmtime precompilation"
+printf '%s\n' "$sts" | grep -Fqx '            failureThreshold: 48' \
+  || fail "molecule startupProbe failureThreshold is not 48 (240s budget)"
 printf '%s\n' "$sts" | grep -Fqx '      terminationGracePeriodSeconds: 180' \
   || fail "molecule StatefulSet lacks terminationGracePeriodSeconds: 180"
 printf '%s\n' "$sts" | grep -Fqx '                seconds: 5' \
@@ -242,6 +244,8 @@ printf '%s\n' "$sts" | grep -Fq 'volumeClaimTemplates:' \
   && fail "default molecule.runs.persistence.enabled=false still renders volumeClaimTemplates"
 printf '%s\n' "$sts" | grep -Fq 'fsGroup:' \
   && fail "default molecule.runs.persistence.enabled=false still renders fsGroup"
+printf '%s\n' "$sts" | grep -Fq 'fsGroupChangePolicy:' \
+  && fail "default molecule.runs.persistence.enabled=false still renders fsGroupChangePolicy"
 printf '%s\n' "$run_toml" | grep -Fq '[cache]' \
   && fail "empty molecule.cache still renders [cache]"
 
@@ -260,6 +264,8 @@ printf '%s\n' "$p_sts" | grep -Fqx '        - name: tmp' \
   || fail "molecule.runs.persistence.enabled=true drops the /tmp emptyDir"
 printf '%s\n' "$p_sts" | grep -Fqx '        fsGroup: 65532' \
   || fail "molecule.runs.persistence.enabled=true lacks pod securityContext.fsGroup: 65532"
+printf '%s\n' "$p_sts" | grep -Fqx '        fsGroupChangePolicy: OnRootMismatch' \
+  || fail "molecule.runs.persistence.enabled=true lacks pod securityContext.fsGroupChangePolicy: OnRootMismatch"
 printf '%s\n' "$p_sts" | grep -Fqx '  volumeClaimTemplates:' \
   || fail "molecule.runs.persistence.enabled=true lacks volumeClaimTemplates"
 printf '%s\n' "$p_sts" | grep -Fqx '        name: runs' \
