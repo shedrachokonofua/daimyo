@@ -36,6 +36,9 @@ pub use linux::*;
 #[cfg(target_os = "linux")]
 pub mod target;
 
+#[cfg(target_os = "linux")]
+pub mod jobs;
+
 /// Exit code of `shell` when its script ran past `--timeout-ms` and was
 /// killed; stderr ends with [`TIMEOUT_MARKER`].
 pub const EXIT_TIMED_OUT: i32 = 197;
@@ -54,5 +57,8 @@ pub const SIGNAL_MARKER: &str = "daimyo-exec: killed by signal";
 pub const WORK_DIR: &str = "/workspace/work";
 /// `HOME` of every member command.
 pub const HOME_DIR: &str = "/workspace/home";
+/// Supervised remote job state (logs + status), deliberately outside Landlock's
+/// read-write paths so confined scripts cannot tamper with their own records.
+pub const JOBS_DIR: &str = "/workspace/jobs";
 /// The member's whole volume.
 pub const VOLUME_DIR: &str = "/workspace";

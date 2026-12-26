@@ -261,16 +261,34 @@ pub async fn transition(
 }
 
 /// Counts an org's sandboxes that hold a concurrency slot (S6; see
-/// [`SandboxState::counts_against_quota`]).
+/// [`SandboxState::counts_against_quota`]), excluding queued swarm pod starts
+/// still waiting on org quota so they never deadlock against themselves.
 pub async fn count_active_by_org(conn: &mut PgConnection, org: &OrgName) -> Result<i64> {
-    let count = sqlx::query_scalar!(
+    count_active_by_org_excluding(conn, org, None).await
+}
+
+/// Like [`count_active_by_org`], optionally excluding `exclude_sandbox_id`
+/// while probing quota for that queued launch.
+pub async fn count_active_by_org_excluding(
+    conn: &mut PgConnection,
+    org: &OrgName,
+    exclude_sandbox_id: Option<&str>,
+) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
         r#"
-        SELECT count(*) AS "count!"
-        FROM sandboxes
-        WHERE org_id = $1 AND state IN ('creating', 'ready', 'deleting')
+        SELECT count(*)
+        FROM sandboxes s
+        WHERE s.org_id = $1
+          AND s.state IN ('creating', 'ready', 'deleting')
+          AND ($2::text IS NULL OR s.id <> $2)
+          AND NOT EXISTS (
+              SELECT 1 FROM swarm_pod_launches l
+              WHERE l.sandbox_id = s.id AND l.waiting_for = 'org'
+          )
         "#,
-        org.as_str()
     )
+    .bind(org.as_str())
+    .bind(exclude_sandbox_id)
     .fetch_one(conn)
     .await?;
     Ok(count)

@@ -2127,8 +2127,10 @@ dependencies = [
 name = "daimyo-workload"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "cap-primitives",
  "chrono",
+ "daimyo-exec",
  "daimyo-types",
  "futures-util",
  "hex",

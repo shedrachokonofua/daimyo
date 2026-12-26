@@ -104,11 +104,11 @@ async fn store_archive(
                     upload.write(&data);
                     sent += data.len() as u64;
                 }
-                ExecEvent::Stderr { data, encoding } => super::swarm_sandbox::push_capped(
+                ExecEvent::Stderr { data, encoding } => super::swarm_sandbox::push_tail_capped(
                     &mut stderr,
                     &super::swarm_sandbox::chunk(data, encoding),
                     8192,
-                    &mut false,
+                    &mut 0u64,
                 ),
                 ExecEvent::Exit { exit_code, .. } => exit = exit_code,
             }
@@ -425,20 +425,20 @@ impl SandboxService {
             crate::exec::exec_framed(target, &req, &[], stdin.into(), timeout).await?
         };
         let (mut stdout, mut stderr, mut exit) = (Vec::new(), Vec::new(), None);
-        let mut over = false;
+        let mut dropped = 0u64;
         while let Some(event) = events.next().await {
             match event? {
                 ExecEvent::Stdout { data, encoding } => {
-                    super::swarm_sandbox::push_capped(
+                    super::swarm_sandbox::push_tail_capped(
                         &mut stdout,
                         &super::swarm_sandbox::chunk(data, encoding),
                         cap,
-                        &mut over,
+                        &mut dropped,
                     );
                 }
                 ExecEvent::Stderr { data, encoding } => {
-                    let mut ignored = false;
-                    super::swarm_sandbox::push_capped(
+                    let mut ignored = 0u64;
+                    super::swarm_sandbox::push_tail_capped(
                         &mut stderr,
                         &super::swarm_sandbox::chunk(data, encoding),
                         8192,
@@ -448,7 +448,7 @@ impl SandboxService {
                 ExecEvent::Exit { exit_code, .. } => exit = exit_code,
             }
         }
-        if over {
+        if dropped > 0 {
             return Err(SandboxError::Exec(format!(
                 "daimyo-exec answered over {cap} bytes"
             )));

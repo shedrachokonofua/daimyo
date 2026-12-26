@@ -1541,3 +1541,157 @@ pub async fn has_non_native_deliveries(
     .await?;
     Ok(exists)
 }
+
+/// Registers a durable remote sandbox command job under [`daimyo_types::jobs::ENGINE_GENERATION`]
+/// so it survives runner restarts, prevents slot parking/release while live, and
+/// wakes cold sessions on completion. Idempotent by `(session, engine, native_id)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn register_remote_command(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    org: &str,
+    native_id: &str,
+    command: &str,
+    cwd: &str,
+    tool_call_id: &str,
+    label: &str,
+) -> Result<BackgroundJob> {
+    let id = scoped_job_id(session, daimyo_types::jobs::ENGINE_GENERATION, native_id);
+    if let Some(existing) = load_job(conn, session, &id).await? {
+        return Ok(existing);
+    }
+    let now = Utc::now();
+    let job = BackgroundJob {
+        id,
+        session: session.clone(),
+        generation: daimyo_types::jobs::ENGINE_GENERATION.to_owned(),
+        native_id: native_id.to_owned(),
+        revision: 1,
+        kind: JobKind::Command,
+        mode: None,
+        origin_task: "remote".to_owned(),
+        origin_turn: 0,
+        parent_tool_call_id: if tool_call_id.is_empty() {
+            native_id.to_owned()
+        } else {
+            tool_call_id.to_owned()
+        },
+        parent_job_id: None,
+        label: if label.is_empty() {
+            command.chars().take(80).collect()
+        } else {
+            label.to_owned()
+        },
+        state: JobState::Running,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        command: Some(command.to_owned()),
+        cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
+        exit_code: None,
+        summary: None,
+        result: None,
+        output_cursor: Some(0),
+        delivery_error: None,
+        output_snapshot: None,
+        child_task: None,
+    };
+    insert_job(conn, session, org, &job).await
+}
+
+/// Settles a durable remote sandbox command job (idempotent; terminal rows stay
+/// terminal), creates a delivery row (suppressed if session closed), appends
+/// `daimyo.session.job.v1`, and wakes cold sessions.
+#[allow(clippy::too_many_arguments)]
+pub async fn settle_remote_command(
+    conn: &mut PgConnection,
+    session: &SessionId,
+    native_id: &str,
+    state: JobState,
+    exit_code: Option<i32>,
+    summary: &str,
+    output_cursor: Option<u64>,
+) -> Result<Option<BackgroundJob>> {
+    let Some((session_state, _)) = crate::sessions::lock_state(conn, session).await? else {
+        return Ok(None);
+    };
+    let Some(row) = crate::sessions::get(conn, session).await? else {
+        return Ok(None);
+    };
+    let id = scoped_job_id(session, daimyo_types::jobs::ENGINE_GENERATION, native_id);
+    let Some(existing) = load_job(conn, session, &id).await? else {
+        return Ok(None);
+    };
+    if existing.state.is_terminal() {
+        return Ok(Some(existing));
+    }
+    let updated = sqlx::query_as::<_, JobSql>(concat!(
+        "UPDATE session_jobs SET state = $3, revision = revision + 1, ",
+        "ended_at = COALESCE(ended_at, now()), exit_code = $4, summary = $5, ",
+        "output_cursor = COALESCE($6, output_cursor), updated_at = now() ",
+        "WHERE session_id = $1 AND id = $2 AND state IN ('running', 'stopping') ",
+        "RETURNING ",
+        job_columns!()
+    ))
+    .bind(session.as_str())
+    .bind(&id)
+    .bind(state_text(state))
+    .bind(exit_code)
+    .bind(summary)
+    .bind(output_cursor.and_then(|c| i64::try_from(c).ok()))
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(updated) = updated else {
+        return Ok(None);
+    };
+    let job = job_from(updated)?;
+    if session_state.is_terminal() {
+        sqlx::query(
+            "INSERT INTO session_job_deliveries (id, org_id, session_id, job_id, state, suppressed_reason) \
+             VALUES ($1, $2, $3, $4, 'suppressed', 'closed') ON CONFLICT (job_id) DO NOTHING",
+        )
+        .bind(format!("del-{}", job.id))
+        .bind(&row.org_id)
+        .bind(session.as_str())
+        .bind(&job.id)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        ensure_delivery(conn, session, &row.org_id, &job).await?;
+    }
+    append_job_event(conn, &row, &job).await?;
+    crate::log_wake::notify_session(conn, session.as_str()).await?;
+    crate::log_wake::notify_work(conn, "sessions").await?;
+    Ok(Some(job))
+}
+
+/// Whether `session` has any live engine-owned remote command job.
+pub async fn has_live_remote_commands(conn: &mut PgConnection, session: &str) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM session_jobs \
+             WHERE session_id = $1 AND generation = 'engine' AND kind = 'command' \
+               AND state IN ('running', 'stopping'))",
+    )
+    .bind(session)
+    .fetch_one(conn)
+    .await?;
+    Ok(exists)
+}
+
+/// Live engine-owned remote command jobs across orgs, for the sweeper to poll
+/// and settle when cold or when their sandbox pod died.
+pub async fn live_remote_commands(
+    conn: &mut PgConnection,
+    limit: i64,
+) -> Result<Vec<(String, String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT org_id, session_id, native_id FROM session_jobs \
+         WHERE generation = 'engine' AND kind = 'command' \
+           AND state IN ('running', 'stopping') \
+         ORDER BY created_at LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(conn)
+    .await?)
+}

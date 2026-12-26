@@ -8,6 +8,122 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Current wire protocol version between runner (`daimyo-molecule`) and server
+/// (`GET /v1/swarms/{id}/sandbox/me`, `POST /v1/swarms/{id}/sandbox/calls`).
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// HTTP header carrying the runner's [`PROTOCOL_VERSION`].
+pub const PROTOCOL_HEADER: &str = "x-daimyo-sandbox-protocol";
+
+/// Validates a caller-supplied job id so it can never escape `/workspace/jobs`.
+pub fn validate_job_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 128 {
+        return Err(format!("invalid job id length ({}): {id:?}", id.len()));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "invalid job id {id:?}: must match [A-Za-z0-9_-]{{1,128}}"
+        ));
+    }
+    Ok(())
+}
+
+/// Exact terminal outcome of a remote command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum ExecOutcome {
+    /// The process exited normally with this status code.
+    Exited(i32),
+    /// The process was terminated by this Unix signal number (e.g. `9` for `SIGKILL`).
+    Signaled(i32),
+    /// The process exceeded its execution timeout and was killed.
+    TimedOut,
+    /// The command never started (e.g. queue canceled, invalid cwd, Landlock setup failure).
+    NotStarted(String),
+    /// The running command or its sandbox pod disappeared before reporting an outcome.
+    Lost(String),
+}
+
+impl Default for ExecOutcome {
+    fn default() -> Self {
+        Self::Exited(0)
+    }
+}
+
+impl ExecOutcome {
+    /// Returns the exit code when [`ExecOutcome::Exited`].
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Exited(code) => Some(*code),
+            _ => None,
+        }
+    }
+
+    /// Returns the signal number when [`ExecOutcome::Signaled`].
+    pub fn signal(&self) -> Option<i32> {
+        match self {
+            Self::Signaled(sig) => Some(*sig),
+            _ => None,
+        }
+    }
+
+    /// Whether the outcome is [`ExecOutcome::TimedOut`].
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, Self::TimedOut)
+    }
+
+    /// Low-cardinality label for telemetry spans.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exited(_) => "exited",
+            Self::Signaled(_) => "signaled",
+            Self::TimedOut => "timed_out",
+            Self::NotStarted(_) => "not_started",
+            Self::Lost(_) => "lost",
+        }
+    }
+}
+
+/// Lifecycle state of a supervised remote command job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum JobRunState {
+    /// Process is still running.
+    Running,
+    /// Stop was requested; waiting for termination.
+    Stopping,
+    /// Process ended and its terminal [`ExecOutcome`] is recorded.
+    Finished,
+}
+
+/// Appends `chunk` to `buf` while keeping the tail (last `cap` bytes),
+/// adding any dropped leading byte count to `dropped`.
+pub fn push_tail_capped(buf: &mut Vec<u8>, chunk: &[u8], cap: usize, dropped: &mut u64) {
+    if cap == 0 {
+        *dropped = dropped.saturating_add(buf.len() as u64 + chunk.len() as u64);
+        buf.clear();
+        return;
+    }
+    if chunk.len() >= cap {
+        let keep = &chunk[chunk.len() - cap..];
+        let drop_n = buf.len() + (chunk.len() - cap);
+        *dropped = dropped.saturating_add(drop_n as u64);
+        buf.clear();
+        buf.extend_from_slice(keep);
+        return;
+    }
+    let total = buf.len() + chunk.len();
+    if total > cap {
+        let drop_n = total - cap;
+        buf.drain(..drop_n);
+        *dropped = dropped.saturating_add(drop_n as u64);
+    }
+    buf.extend_from_slice(chunk);
+}
+
 /// Bytes as standard base64 in JSON.
 pub mod b64 {
     use base64::Engine as _;
@@ -115,6 +231,57 @@ pub enum Request {
         /// Stop after this many matches.
         max_matches: u64,
     },
+    /// Start a durable supervised command job identified by caller-supplied `id` (idempotent).
+    #[serde(rename_all = "camelCase")]
+    Start {
+        /// Caller-supplied id (`[A-Za-z0-9_-]{1,128}`).
+        id: String,
+        /// The script, run as `bash -c <command>`.
+        command: String,
+        /// Root-relative working directory.
+        #[serde(default)]
+        cwd: String,
+        /// Variables added to the script's environment.
+        #[serde(default)]
+        env: Vec<(String, String)>,
+        /// The script's stdin.
+        #[serde(default, with = "b64")]
+        stdin: Vec<u8>,
+        /// Kill the script after this long once started.
+        timeout_ms: u64,
+        /// The script may not change the work tree.
+        #[serde(default)]
+        read_only: bool,
+        /// True when the job outlives the launching turn.
+        #[serde(default)]
+        background: bool,
+        /// Originating tool call id, for durable `session_jobs`.
+        #[serde(default)]
+        tool_call_id: String,
+        /// Short display label for durable `session_jobs`.
+        #[serde(default)]
+        label: String,
+    },
+    /// Read ordered bytes from a started job starting at `cursor`, optionally long-polling.
+    #[serde(rename_all = "camelCase")]
+    ReadJob {
+        /// Job id supplied to [`Request::Start`].
+        id: String,
+        /// Byte offset into the job's ordered log.
+        cursor: u64,
+        /// Long-poll duration in milliseconds (capped server-side).
+        #[serde(default)]
+        wait_ms: u64,
+        /// Maximum bytes to return (capped server-side).
+        #[serde(default)]
+        max_bytes: u64,
+    },
+    /// Stop a started job (`SIGTERM`, grace, then `SIGKILL`).
+    #[serde(rename_all = "camelCase")]
+    StopJob {
+        /// Job id supplied to [`Request::Start`].
+        id: String,
+    },
 }
 
 /// One line a grep matched.
@@ -136,18 +303,95 @@ pub enum Reply {
     /// What an exec produced.
     #[serde(rename_all = "camelCase")]
     Exec {
-        /// `None` when the script was killed (timeout or signal).
+        /// Authoritative outcome union (`exited`, `signaled`, `timedOut`, `notStarted`, `lost`).
+        #[serde(default)]
+        outcome: ExecOutcome,
+        /// `None` when the script did not exit normally.
         exit_code: Option<i32>,
-        /// Stdout, at most `maxOutputBytes`.
+        /// Stdout, tail kept up to `maxOutputBytes`.
         #[serde(with = "b64")]
         stdout: Vec<u8>,
-        /// Stderr, at most `maxOutputBytes`.
+        /// Stderr, tail kept up to `maxOutputBytes`.
         #[serde(with = "b64")]
         stderr: Vec<u8>,
         /// More output was produced than kept.
         truncated: bool,
+        /// Leading stdout bytes dropped (tail kept).
+        #[serde(default)]
+        stdout_dropped_bytes: u64,
+        /// Leading stderr bytes dropped (tail kept).
+        #[serde(default)]
+        stderr_dropped_bytes: u64,
         /// The script ran past its timeout.
         timed_out: bool,
+        /// Milliseconds spent queued waiting for placement.
+        #[serde(default)]
+        queue_ms: u64,
+        /// Milliseconds spent restoring/preparing workspace mounts.
+        #[serde(default)]
+        restore_ms: u64,
+        /// Milliseconds spent executing after start.
+        #[serde(default)]
+        exec_ms: u64,
+        /// Whether the requested timeout was clamped to the server maximum.
+        #[serde(default)]
+        timeout_clamped: bool,
+        /// Effective execution timeout in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_timeout_ms: Option<u64>,
+    },
+    /// Reply to [`Request::Start`].
+    #[serde(rename_all = "camelCase")]
+    JobStarted {
+        /// Job id.
+        id: String,
+        /// Current job state.
+        state: JobRunState,
+        /// Milliseconds spent queued waiting for placement.
+        #[serde(default)]
+        queue_ms: u64,
+        /// Milliseconds spent restoring/preparing workspace mounts.
+        #[serde(default)]
+        restore_ms: u64,
+        /// Whether the requested timeout was clamped to the server maximum.
+        #[serde(default)]
+        timeout_clamped: bool,
+        /// Effective execution timeout in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effective_timeout_ms: Option<u64>,
+    },
+    /// Reply to [`Request::ReadJob`].
+    #[serde(rename_all = "camelCase")]
+    JobChunk {
+        /// Job id.
+        id: String,
+        /// Ordered log bytes starting at the requested cursor.
+        #[serde(with = "b64")]
+        bytes: Vec<u8>,
+        /// Cursor to pass on the next read.
+        next_cursor: u64,
+        /// Current job state.
+        state: JobRunState,
+        /// Terminal outcome once `state == JobRunState::Finished`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ExecOutcome>,
+        /// Milliseconds spent executing after start.
+        #[serde(default)]
+        exec_ms: u64,
+        /// Total leading bytes dropped if the job log exceeded its cap.
+        #[serde(default)]
+        dropped_bytes: u64,
+    },
+    /// Reply to [`Request::StopJob`].
+    #[serde(rename_all = "camelCase")]
+    JobStopped {
+        /// Job id.
+        id: String,
+        /// Current job state after stop signaling.
+        state: JobRunState,
+        /// Terminal outcome once finished.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ExecOutcome>,
     },
     /// A file's bytes.
     Content {
@@ -201,6 +445,9 @@ impl Reply {
 pub struct Describe {
     /// Whether the caller's role has a member container at all.
     pub enabled: bool,
+    /// Protocol version spoken by the server (`PROTOCOL_VERSION`).
+    #[serde(default)]
+    pub protocol_version: u32,
     /// Free text about the environment, for the model.
     #[serde(default)]
     pub description: String,
@@ -337,16 +584,31 @@ mod tests {
         .unwrap();
         assert!(matches!(exec, Request::Exec { read_only: false, ref cwd, .. } if cwd.is_empty()));
         let reply = Reply::Exec {
+            outcome: ExecOutcome::TimedOut,
             exit_code: None,
             stdout: b"x".to_vec(),
             stderr: Vec::new(),
             truncated: true,
+            stdout_dropped_bytes: 12,
+            stderr_dropped_bytes: 0,
             timed_out: true,
+            queue_ms: 5,
+            restore_ms: 2,
+            exec_ms: 9,
+            timeout_clamped: false,
+            effective_timeout_ms: Some(100),
         };
         let text = serde_json::to_string(&reply).unwrap();
         assert!(text.contains(r#""result":"exec""#), "{text}");
         assert!(text.contains(r#""timedOut":true"#), "{text}");
+        assert!(text.contains(r#""kind":"timedOut""#), "{text}");
         assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
+        let mut tail = Vec::new();
+        let mut dropped = 0u64;
+        push_tail_capped(&mut tail, b"abcdef", 4, &mut dropped);
+        push_tail_capped(&mut tail, b"gh", 4, &mut dropped);
+        assert_eq!(tail, b"efgh");
+        assert_eq!(dropped, 4);
         assert!(
             serde_json::from_str::<Request>(r#"{"op":"read","path":"x","maxBytes":1,"extra":1}"#)
                 .is_err()

@@ -38,32 +38,71 @@ macro_rules! unsaved {
     };
 }
 
+/// SQL: a session currently has a live supervised remote command job
+/// (`generation = 'engine'`, `kind = 'command'`). Such a slot must never be
+/// parked, saved as final, or released.
+macro_rules! live_remote_job {
+    ($session:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM session_jobs j ",
+            "WHERE j.session_id = ",
+            $session,
+            " AND j.generation = 'engine' AND j.kind = 'command' ",
+            "AND j.state IN ('running', 'stopping'))"
+        )
+    };
+}
+
 /// SQL: the pods to give up because a start waits for room: running, nobody
-/// at work in them, and none of their own members waiting. Pods with nothing
-/// left to release come first, then the longest parked. As many as there are
-/// starts waiting, less the pods already on their way out (a deleted pod takes
-/// a while to leave its node).
+/// at work in them (and no live remote job), and none of their own members
+/// waiting. Pods with nothing left to release come first, then the longest
+/// parked.
+///
+/// `node` waiters can reclaim parked pods globally; `quota` (namespace
+/// ResourceQuota) and `org` (DB `concurrent_sandboxes`) waiters can ONLY
+/// reclaim parked pods from their own org, so one org never evicts another
+/// org's pod without freeing room for itself.
 macro_rules! spare_pods {
     () => {
-        "(SELECT sp.id FROM swarms sw JOIN sandboxes sp ON sp.id = sw.sandbox_pod \
-          CROSS JOIN LATERAL ( \
-              SELECT bool_or(sh.state = 'bound' AND sh.parked_at IS NULL) AS busy, \
-                     bool_or(sh.state <> 'free') AS held, \
-                     max(coalesce(sh.parked_at, sh.updated_at)) AS since \
-              FROM swarm_sandbox_slots sh WHERE sh.sandbox_id = sp.id) u \
-          WHERE sp.state = 'ready' AND NOT u.busy \
-            AND NOT EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = sw.id \
-                            AND o.seen_at > now() - interval '30 seconds') \
-          ORDER BY u.held, u.since, sp.id \
-          LIMIT greatest(0, \
-              (SELECT count(*) FROM swarm_pod_launches l \
-               JOIN sandboxes q ON q.id = l.sandbox_id AND q.state = 'creating' \
-               WHERE l.waiting_for IN ('node', 'quota') \
-                 AND EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = l.swarm_id \
-                             AND o.seen_at > now() - interval '10 minutes')) \
-            - (SELECT count(*) FROM sandboxes g WHERE g.labels->>'swarmSandbox' = 'true' \
-               AND g.state IN ('deleting', 'deleted') \
-               AND g.updated_at > now() - interval '1 minute')))"
+        concat!(
+            "(SELECT id FROM ( \
+            SELECT sp.id, \
+                   row_number() OVER (ORDER BY u.held, u.since, sp.id) AS global_rn, \
+                   row_number() OVER (PARTITION BY sp.org_id ORDER BY u.held, u.since, sp.id) AS org_rn, \
+                   greatest(0, \
+                       (SELECT count(*) FROM swarm_pod_launches l \
+                        JOIN sandboxes q ON q.id = l.sandbox_id AND q.state = 'creating' \
+                        WHERE l.waiting_for = 'node' \
+                          AND EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = l.swarm_id \
+                                      AND o.seen_at > now() - interval '10 minutes')) \
+                     - (SELECT count(*) FROM sandboxes g WHERE g.labels->>'swarmSandbox' = 'true' \
+                        AND g.state IN ('deleting', 'deleted') \
+                        AND g.updated_at > now() - interval '1 minute')) AS node_need, \
+                   greatest(0, \
+                       (SELECT count(*) FROM swarm_pod_launches l \
+                        JOIN sandboxes q ON q.id = l.sandbox_id AND q.state = 'creating' \
+                        WHERE l.waiting_for IN ('quota', 'org') \
+                          AND l.org_id = sp.org_id \
+                          AND EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = l.swarm_id \
+                                      AND o.seen_at > now() - interval '10 minutes')) \
+                     - (SELECT count(*) FROM sandboxes g WHERE g.labels->>'swarmSandbox' = 'true' \
+                        AND g.org_id = sp.org_id \
+                        AND g.state IN ('deleting', 'deleted') \
+                        AND g.updated_at > now() - interval '1 minute')) AS org_need \
+            FROM swarms sw JOIN sandboxes sp ON sp.id = sw.sandbox_pod \
+            CROSS JOIN LATERAL ( \
+                SELECT bool_or(sh.state = 'bound' AND (sh.parked_at IS NULL OR ",
+            live_remote_job!("sh.session_id"),
+            ")) AS busy, \
+                       bool_or(sh.state <> 'free') AS held, \
+                       max(coalesce(sh.parked_at, sh.updated_at)) AS since \
+                FROM swarm_sandbox_slots sh WHERE sh.sandbox_id = sp.id) u \
+            WHERE sp.state = 'ready' AND NOT coalesce(u.busy, false) \
+              AND NOT EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = sw.id \
+                              AND o.seen_at > now() - interval '30 seconds') \
+          ) candidates \
+          WHERE global_rn <= node_need OR org_rn <= org_need)"
+        )
     };
 }
 
@@ -502,13 +541,16 @@ async fn touch(conn: &mut PgConnection, swarm: &str, session: &str) -> Result<()
 }
 
 /// Parks a bound slot whose holder ended its turn, if it is still at the
-/// generation of `held` and no call came since `held` was read: it stays the holder's until somebody waits.
+/// generation of `held`, no call came since `held` was read, and no remote
+/// command job is live for the session.
 pub async fn park(conn: &mut PgConnection, held: &Slot) -> Result<bool> {
-    let parked = sqlx::query(
+    let parked = sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots SET parked_at = now(), updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
-           AND parked_at IS NULL AND calls = $4",
-    )
+           AND parked_at IS NULL AND calls = $4 \
+           AND NOT ",
+        live_remote_job!("session_id")
+    ))
     .bind(&held.sandbox_id)
     .bind(held.slot)
     .bind(held.generation)
@@ -524,13 +566,15 @@ pub async fn park(conn: &mut PgConnection, held: &Slot) -> Result<bool> {
 }
 
 /// Parks the slots of members whose session is cold: no runner is left that
-/// could still end their turn. For the sweeper.
+/// could still end their turn, and no remote command job is still running.
 pub async fn park_cold(conn: &mut PgConnection) -> Result<u64> {
-    Ok(sqlx::query(
+    Ok(sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots h SET parked_at = now(), updated_at = now() \
          FROM sessions s WHERE s.id = h.session_id AND s.state = 'cold' AND s.pod_handle IS NULL \
-           AND h.state = 'bound' AND h.parked_at IS NULL",
-    )
+           AND h.state = 'bound' AND h.parked_at IS NULL \
+           AND NOT ",
+        live_remote_job!("h.session_id")
+    ))
     .execute(conn)
     .await?
     .rows_affected())
@@ -569,17 +613,18 @@ pub async fn mark_prepared(
         == 1)
 }
 
-/// Starts releasing a bound slot, if it is still at the generation of `held`
-/// and parked or not as it was there (a holder back at work keeps it): the slot
-/// turns `releasing` and its generation moves on, so execs checked against
-/// the binding are refused from here on.
+/// Starts releasing a bound slot, if it is still at the generation of `held`,
+/// parked or not as it was there (a holder back at work keeps it), and no
+/// remote command job is still live for the session.
 pub async fn begin_release(conn: &mut PgConnection, held: &Slot) -> Result<Option<Slot>> {
     sqlx::query(concat!(
         "UPDATE swarm_sandbox_slots SET state = 'releasing', generation = generation + 1, \
          save_failures = 0, save_error = NULL, updated_at = now() \
          WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
            AND parked_at IS NOT DISTINCT FROM $4 \
-         RETURNING ",
+           AND NOT ",
+        live_remote_job!("session_id"),
+        " RETURNING ",
         slot_columns!()
     ))
     .bind(&held.sandbox_id)
@@ -746,14 +791,20 @@ pub async fn to_release(
                 h.generation, h.prepared, h.save_failures, h.save_error, h.parked_at, h.calls, h.updated_at \
          FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
          JOIN swarms w ON w.id = h.swarm_id JOIN sandboxes p ON p.id = h.sandbox_id \
-         WHERE (h.state = 'bound' AND (s.id IS NULL OR s.state = 'closed' \
+         WHERE ((h.state = 'bound' AND NOT ",
+        live_remote_job!("h.session_id"),
+        " AND (s.id IS NULL OR s.state = 'closed' \
                                        OR s.swarm_id IS DISTINCT FROM h.swarm_id)) \
-            OR (h.state = 'bound' AND p.state = 'ready' \
-                AND (w.state <> 'open' OR w.sandbox IS NULL \
+            OR (h.state = 'bound' AND p.state = 'ready' AND NOT ",
+        live_remote_job!("h.session_id"),
+        " AND (w.state <> 'open' OR w.sandbox IS NULL \
                      OR p.class <> w.sandbox->>'class' OR ",
         draining!("now()"),
         ")) \
-            OR (h.state = 'bound' AND p.state = 'ready' AND h.parked_at IS NOT NULL AND ( \
+            OR (h.state = 'bound' AND p.state = 'ready' AND h.parked_at IS NOT NULL \
+                AND NOT ",
+        live_remote_job!("h.session_id"),
+        " AND ( \
                 h.parked_at < now() - make_interval(secs => coalesce(w.sandbox_idle_s, 900)) \
                 OR (EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = h.swarm_id \
                             AND o.session_id <> h.session_id \
@@ -763,7 +814,7 @@ pub async fn to_release(
                 OR h.sandbox_id IN ",
         spare_pods!(),
         ")) \
-            OR (h.state = 'releasing' AND h.updated_at < $1 AND h.reset_failures < $3) \
+            OR (h.state = 'releasing' AND h.updated_at < $1 AND h.reset_failures < $3)) \
          ORDER BY h.updated_at LIMIT $2"
     ))
     .bind(stuck_before)

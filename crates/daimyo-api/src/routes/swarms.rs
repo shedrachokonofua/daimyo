@@ -2529,6 +2529,67 @@ fn own_swarm(principal: &daimyo_types::principal::Principal, id: &str) -> Result
     }
 }
 
+/// Validates the runner's sandbox protocol version header (`x-daimyo-sandbox-protocol`).
+/// Logs when absent (for backwards compatibility during rolling upgrades) and
+/// refuses explicit incompatible versions with `426 Upgrade Required`.
+fn check_sandbox_protocol(headers: &axum::http::HeaderMap) -> Result<(), Response> {
+    let Some(raw) = headers.get(daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_HEADER) else {
+        tracing::warn!(
+            expected = daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION,
+            "sandbox request arrived without protocol version header; possible runner image skew"
+        );
+        return Ok(());
+    };
+    let parsed = raw.to_str().ok().and_then(|s| s.trim().parse::<u32>().ok());
+    if parsed != Some(daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION) {
+        tracing::warn!(
+            received = ?raw,
+            expected = daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION,
+            "refusing incompatible sandbox protocol version"
+        );
+        let problem =
+            daimyo_types::problem::Problem::new(daimyo_types::problem::ProblemKind::Conflict)
+                .with_detail(format!(
+                    "sandbox protocol version mismatch: runner sent {:?}, server expects {}",
+                    raw.to_str().unwrap_or("<non-utf8>"),
+                    daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION
+                ));
+        let mut resp = crate::problem_response(problem);
+        *resp.status_mut() = axum::http::StatusCode::UPGRADE_REQUIRED;
+        return Err(resp);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod sandbox_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_incompatible_protocol_version_and_accepts_current() {
+        let mut bad = axum::http::HeaderMap::new();
+        bad.insert(
+            daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_HEADER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        let resp = check_sandbox_protocol(&bad).unwrap_err();
+        assert_eq!(resp.status(), axum::http::StatusCode::UPGRADE_REQUIRED);
+
+        let mut ok = axum::http::HeaderMap::new();
+        ok.insert(
+            daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_HEADER,
+            axum::http::HeaderValue::from_str(
+                &daimyo_sandbox::SWARM_SANDBOX_PROTOCOL_VERSION.to_string(),
+            )
+            .unwrap(),
+        );
+        assert!(check_sandbox_protocol(&ok).is_ok());
+
+        // Absent header logs a warning during rolling rollout without crashing.
+        assert!(check_sandbox_protocol(&axum::http::HeaderMap::new()).is_ok());
+    }
+}
+
 /// `GET /v1/swarms/{id}/sandbox/me`: what the calling member's shell and file
 /// tools run against, `enabled: false` when its role has no member container.
 #[utoipa::path(
@@ -2537,18 +2598,23 @@ fn own_swarm(principal: &daimyo_types::principal::Principal, id: &str) -> Result
     tag = "swarms",
     params(("id" = String, Path, description = "Swarm id")),
     responses(
-        (status = 200, description = "`{enabled, description, commands}`.", body = Object),
+        (status = 200, description = "`{enabled, protocolVersion, description, commands}`.", body = Object),
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Not a member session of this swarm.", body = crate::dto::ProblemDoc),
+        (status = 426, description = "Incompatible sandbox protocol version.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
 )]
 pub async fn get_swarm_sandbox_me(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
     if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    if let Err(response) = check_sandbox_protocol(&headers) {
         return response;
     }
     match state.sandbox().swarm_sandbox_describe(&principal).await {
@@ -2560,8 +2626,8 @@ pub async fn get_swarm_sandbox_me(
 /// `POST /v1/swarms/{id}/sandbox/calls`: one shell command or file operation
 /// of the calling member, in its own container (bound on first use).
 ///
-/// The body is `{op: exec|read|write|glob|grep, ..}`; the reply is
-/// `{result: exec|content|written|paths|matches|notFound|tooLarge|conflict|failed, ..}`,
+/// The body is `{op: exec|read|write|glob|grep|start|readJob|stopJob, ..}`; the reply is
+/// `{result: exec|content|written|paths|matches|jobStarted|jobChunk|jobStopped|notFound|tooLarge|conflict|failed, ..}`,
 /// byte fields base64.
 #[utoipa::path(
     post,
@@ -2574,6 +2640,7 @@ pub async fn get_swarm_sandbox_me(
         (status = 401, description = "No valid bearer token.", body = crate::dto::ProblemDoc),
         (status = 403, description = "Not a member session of this swarm with a member container.", body = crate::dto::ProblemDoc),
         (status = 409, description = "Every container is held, or this member's is being reset; `retry_after` says when to retry.", body = crate::dto::ProblemDoc),
+        (status = 426, description = "Incompatible sandbox protocol version.", body = crate::dto::ProblemDoc),
         (status = 503, description = "The pod is starting or unreachable.", body = crate::dto::ProblemDoc),
     ),
     security(("bearer" = [])),
@@ -2581,10 +2648,14 @@ pub async fn get_swarm_sandbox_me(
 pub async fn post_swarm_sandbox_call(
     State(state): State<Arc<ApiState>>,
     axum::Extension(principal): axum::Extension<daimyo_types::principal::Principal>,
+    headers: axum::http::HeaderMap,
     Path(id): Path<String>,
     Json(body): Json<daimyo_sandbox::SwarmSandboxRequest>,
 ) -> Response {
     if let Err(response) = own_swarm(&principal, &id) {
+        return response;
+    }
+    if let Err(response) = check_sandbox_protocol(&headers) {
         return response;
     }
     match state.sandbox().swarm_sandbox_call(&principal, body).await {

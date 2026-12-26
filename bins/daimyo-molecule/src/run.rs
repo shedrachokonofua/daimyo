@@ -1888,7 +1888,7 @@ impl Run {
         let email = format!("{}.{}@daimyo.invalid", target.agent, target.org);
         let mut env: Vec<(String, String)> = [
             ("HOME", "/work"),
-            ("TMPDIR", "/work/tmp"),
+            ("TMPDIR", "/tmp"),
             ("DAIMYO_SKILLS_DIR", "/skills"),
             ("PI_CODING_AGENT_DIR", "/"),
             ("DAIMYO_WORKSPACE", "/workspace"),
@@ -2732,19 +2732,25 @@ impl Turn {
         let control_source: Arc<dyn molecule_host::hooks::ControlSource> =
             Arc::new(control.clone());
         let http_handler = Arc::new(GrantHttpHandler::new(run.grants.clone()));
+        // Probe the member's remote swarm sandbox BEFORE building `code_mode`
+        // so remote sessions never silently mount blind local `/work`.
+        let swarm_sandbox = crate::swarm_sandbox::for_run(run.grants.clone()).await;
         let agent_env = run.agent_env(&mem_mounts);
-        let code_mode = (run.shared.registry.get("js").is_some() && run.doc.tools.bash.enabled())
-            .then(|| CodeModeContext {
-                registry: run.shared.registry.clone(),
-                work_dir: run.dirs.work.clone(),
-                extra_mounts: extra_mounts.clone(),
-                env: agent_env.clone(),
-                limits,
-                policy: policy.clone(),
-                control: control_source.clone(),
-                http_handler: http_handler.clone(),
-                workspace_alias: true,
-            });
+        let code_mode = code_mode_enabled(
+            run.shared.registry.get("js").is_some(),
+            swarm_sandbox.is_some(),
+        )
+        .then(|| CodeModeContext {
+            registry: run.shared.registry.clone(),
+            work_dir: run.dirs.work.clone(),
+            extra_mounts: extra_mounts.clone(),
+            env: agent_env.clone(),
+            limits,
+            policy: policy.clone(),
+            control: control_source.clone(),
+            http_handler: http_handler.clone(),
+            workspace_alias: true,
+        });
         let traceparent = run
             .spec
             .env
@@ -2983,7 +2989,6 @@ impl Turn {
         }
         // A swarm member of a role in the swarm sandbox works in its own
         // container of the swarm's pod (roadmap #17).
-        let swarm_sandbox = crate::swarm_sandbox::for_run(run.grants.clone()).await;
         if let Some(member) = &swarm_sandbox {
             config = config.remote_workspace(member.clone());
             run.mcp.set_turn_remote_workspace(Some(
@@ -3435,6 +3440,23 @@ fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -
         last_chunk: Some(true),
         metadata: None,
     })
+}
+
+/// Whether harness-side `code_mode` (`js.wasm`) mounts the local workspace.
+/// Decoupled from `tools.bash.enabled()`, and disabled when the run's files
+/// live in a remote sandbox so it never silently mounts blind local `/work`.
+fn code_mode_enabled(has_js: bool, has_remote_workspace: bool) -> bool {
+    has_js && !has_remote_workspace
+}
+
+#[cfg(test)]
+mod code_mode_tests {
+    #[test]
+    fn code_mode_is_decoupled_from_bash_and_refuses_blind_local_work_when_remote() {
+        assert!(super::code_mode_enabled(true, false));
+        assert!(!super::code_mode_enabled(false, false));
+        assert!(!super::code_mode_enabled(true, true));
+    }
 }
 
 #[cfg(test)]

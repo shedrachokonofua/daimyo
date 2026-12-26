@@ -3562,8 +3562,19 @@ mod tests {
                     "tool": "notes_get",
                     "signature": "notes_get(args: Record<string, unknown>): unknown",
                     "description": "a tool",
-                    "parameters": {"type": "object"},
                 }])
+            );
+            let with_schema = mcp
+                .invoke(
+                    MCP_SEARCH.to_owned(),
+                    r#"{"query":"notes_get","includeSchema":true}"#.to_owned(),
+                )
+                .await
+                .unwrap();
+            let with_schema: Value = serde_json::from_str(&with_schema).unwrap();
+            assert_eq!(
+                with_schema[0]["parameters"],
+                serde_json::json!({"type": "object"})
             );
             // A tool the grant does not allow is never found.
             let none = mcp

@@ -156,7 +156,10 @@ fn relative_text(root: &Path, path: &Path) -> String {
 /// Serves one file primitive under `work`.
 pub fn serve(work: &Path, req: Request) -> Reply {
     match req {
-        Request::Exec { .. } => Reply::failed("exec is not a file operation"),
+        Request::Exec { .. }
+        | Request::Start { .. }
+        | Request::ReadJob { .. }
+        | Request::StopJob { .. } => Reply::failed("not a file operation"),
         Request::Read { path, max_bytes } => read(work, &path, max_bytes),
         Request::Write {
             path,

@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use daimyo_exec::proto::{ExecOutcome, push_tail_capped};
 use daimyo_types::grants::GrantsFile;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
@@ -443,42 +444,36 @@ fn parse_exec_command(args: &Map<String, Value>) -> Result<Vec<String>, String> 
     }
 }
 
-fn append_bounded(buf: &mut String, chunk: &str, max_bytes: usize, truncated: &mut bool) {
-    if buf.len() >= max_bytes {
-        if !chunk.is_empty() {
-            *truncated = true;
-        }
-        return;
-    }
-    let remaining = max_bytes - buf.len();
-    if chunk.len() <= remaining {
-        buf.push_str(chunk);
-    } else {
-        let mut end = remaining;
-        while end > 0 && !chunk.is_char_boundary(end) {
-            end -= 1;
-        }
-        buf.push_str(&chunk[..end]);
-        *truncated = true;
-    }
-}
-
 struct ExecCollector {
-    stdout: String,
-    stderr: String,
-    exit_code: Option<i32>,
-    timed_out: bool,
-    truncated: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_dropped: u64,
+    stderr_dropped: u64,
+    outcome: Option<ExecOutcome>,
 }
 
 impl ExecCollector {
     fn new() -> Self {
         Self {
-            stdout: String::new(),
-            stderr: String::new(),
-            exit_code: None,
-            timed_out: false,
-            truncated: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            stdout_dropped: 0,
+            stderr_dropped: 0,
+            outcome: None,
+        }
+    }
+
+    fn decode_chunk(val: &Value) -> Vec<u8> {
+        let Some(data) = val.get("data").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+        if val.get("encoding").and_then(Value::as_str) == Some("base64") {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(data.as_bytes())
+                .unwrap_or_else(|_| data.as_bytes().to_vec())
+        } else {
+            data.as_bytes().to_vec()
         }
     }
 
@@ -488,37 +483,52 @@ impl ExecCollector {
         };
         match val.get("type").and_then(Value::as_str) {
             Some("stdout") => {
-                if let Some(data) = val.get("data").and_then(Value::as_str) {
-                    append_bounded(
-                        &mut self.stdout,
-                        data,
-                        MAX_EXEC_STDOUT_BYTES,
-                        &mut self.truncated,
-                    );
-                }
+                let bytes = Self::decode_chunk(&val);
+                push_tail_capped(
+                    &mut self.stdout,
+                    &bytes,
+                    MAX_EXEC_STDOUT_BYTES,
+                    &mut self.stdout_dropped,
+                );
             }
             Some("stderr") => {
-                if let Some(data) = val.get("data").and_then(Value::as_str) {
-                    append_bounded(
-                        &mut self.stderr,
-                        data,
-                        MAX_EXEC_STDERR_BYTES,
-                        &mut self.truncated,
-                    );
-                }
+                let bytes = Self::decode_chunk(&val);
+                push_tail_capped(
+                    &mut self.stderr,
+                    &bytes,
+                    MAX_EXEC_STDERR_BYTES,
+                    &mut self.stderr_dropped,
+                );
             }
             Some("exit") => {
-                self.exit_code = val
-                    .get("exitCode")
-                    .and_then(Value::as_i64)
-                    .and_then(|n| i32::try_from(n).ok());
-                self.timed_out = val
+                let timed_out = val
                     .get("timedOut")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let exit_code = val
+                    .get("exitCode")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
+                let signal = val
+                    .get("signal")
+                    .and_then(Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
+                self.outcome = Some(if timed_out {
+                    ExecOutcome::TimedOut
+                } else if let Some(sig) = signal {
+                    ExecOutcome::Signaled(sig)
+                } else if let Some(code) = exit_code {
+                    ExecOutcome::Exited(code)
+                } else {
+                    ExecOutcome::Lost("exec ended without exit code or signal".to_owned())
+                });
             }
             _ => {}
         }
+    }
+
+    fn truncated(&self) -> bool {
+        self.stdout_dropped > 0 || self.stderr_dropped > 0
     }
 }
 
@@ -608,13 +618,21 @@ async fn call_exec(
         }
     }
 
+    let outcome = collector.outcome.clone();
+    let exit_code = outcome.as_ref().and_then(ExecOutcome::exit_code);
+    let signal = outcome.as_ref().and_then(ExecOutcome::signal);
+    let timed_out = outcome.as_ref().is_some_and(ExecOutcome::is_timed_out);
     serde_json::to_string_pretty(&json!({
         "sandboxId": sandbox_id,
-        "exitCode": collector.exit_code,
-        "timedOut": collector.timed_out,
-        "truncated": collector.truncated,
-        "stdout": collector.stdout,
-        "stderr": collector.stderr,
+        "outcome": outcome,
+        "exitCode": exit_code,
+        "signal": signal,
+        "timedOut": timed_out,
+        "truncated": collector.truncated(),
+        "stdoutDroppedBytes": collector.stdout_dropped,
+        "stderrDroppedBytes": collector.stderr_dropped,
+        "stdout": String::from_utf8_lossy(&collector.stdout),
+        "stderr": String::from_utf8_lossy(&collector.stderr),
     }))
     .map_err(|err| err.to_string())
 }
@@ -766,20 +784,35 @@ mod tests {
     }
 
     #[test]
-    fn collector_parses_sse_events_and_enforces_stdout_cap() {
+    fn collector_parses_sse_events_keeps_tail_and_decodes_split_utf8_base64() {
+        use base64::Engine as _;
         let mut c = ExecCollector::new();
         c.ingest_data_line(r#"{"type":"stdout","data":"hello "}"#);
         c.ingest_data_line(r#"{"type":"stderr","data":"warn\n"}"#);
+        // Split 4-byte UTF-8 emoji across two base64 chunks so neither chunk is valid UTF-8 alone.
+        let emoji = "🦀".as_bytes();
+        let b1 = base64::engine::general_purpose::STANDARD.encode(&emoji[..2]);
+        let b2 = base64::engine::general_purpose::STANDARD.encode(&emoji[2..]);
         c.ingest_data_line(
-            &json!({"type": "stdout", "data": "x".repeat(MAX_EXEC_STDOUT_BYTES + 128)}).to_string(),
+            &json!({"type": "stdout", "data": b1, "encoding": "base64"}).to_string(),
         );
-        c.ingest_data_line(r#"{"type":"exit","exitCode":0,"timedOut":false}"#);
+        c.ingest_data_line(
+            &json!({"type": "stdout", "data": b2, "encoding": "base64"}).to_string(),
+        );
+        assert_eq!(String::from_utf8_lossy(&c.stdout), "hello 🦀");
 
-        assert_eq!(c.stdout.len(), MAX_EXEC_STDOUT_BYTES);
-        assert_eq!(c.stderr, "warn\n");
-        assert_eq!(c.exit_code, Some(0));
-        assert!(!c.timed_out);
-        assert!(c.truncated);
+        let mut c2 = ExecCollector::new();
+        c2.ingest_data_line(
+            &json!({"type": "stdout", "data": format!("{}END", "x".repeat(MAX_EXEC_STDOUT_BYTES + 128))})
+                .to_string(),
+        );
+        c2.ingest_data_line(r#"{"type":"exit","exitCode":0,"timedOut":false}"#);
+
+        assert_eq!(c2.stdout.len(), MAX_EXEC_STDOUT_BYTES);
+        assert!(c2.stdout.ends_with(b"END"));
+        assert_eq!(c2.stdout_dropped, 131);
+        assert_eq!(c2.outcome, Some(ExecOutcome::Exited(0)));
+        assert!(c2.truncated());
     }
 
     #[tokio::test]

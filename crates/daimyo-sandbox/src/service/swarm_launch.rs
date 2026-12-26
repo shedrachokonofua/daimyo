@@ -156,6 +156,30 @@ impl SandboxService {
                 }),
             };
             self.quota_turn(id).await?;
+            // Check org concurrent_sandboxes quota inside the queue loop,
+            // excluding `id` itself so waiters never self-count and deadlock.
+            let org_full = {
+                let mut conn = self.store.org_tx(org).await?;
+                let res = self.enforce_quota_excluding(&mut conn, org, Some(id)).await;
+                conn.commit()
+                    .await
+                    .map_err(daimyo_store::StoreError::from)?;
+                res
+            };
+            if let Err(SandboxError::Quota { .. }) = org_full {
+                self.set_waiting(
+                    id,
+                    Some((
+                        WaitFor::Org,
+                        "the org runs as many sandboxes as its quota allows",
+                    )),
+                )
+                .await?;
+                let mut wake = LogWake::work(&self.store, WAKE_TOPIC);
+                let _ = tokio::time::timeout(QUOTA_BACKSTOP, wake.changed()).await;
+                continue;
+            }
+            org_full?;
             let err = match self.backend.launch(&req).await {
                 Ok(pod) => return self.mark_ready(id, org, &pod).await.map(|_| ()),
                 Err(err) => err,
@@ -166,19 +190,19 @@ impl SandboxService {
             self.set_waiting(id, Some((what, &err.to_string()))).await?;
             match what {
                 WaitFor::Node => self.room_on_a_node(org, id).await,
-                WaitFor::Quota => {
+                WaitFor::Quota | WaitFor::Org => {
                     let mut wake = LogWake::work(&self.store, WAKE_TOPIC);
                     let _ = tokio::time::timeout(QUOTA_BACKSTOP, wake.changed()).await;
                 }
                 WaitFor::Api => tokio::time::sleep(API_PAUSE).await,
             }
-            if what != WaitFor::Quota {
+            if !matches!(what, WaitFor::Quota | WaitFor::Org) {
                 self.set_waiting(id, None).await?;
             }
         }
     }
 
-    /// Waits while an older start of the org is refused by the quota.
+    /// Waits while an older start of the org is refused by namespace or org quota.
     async fn quota_turn(&self, id: &str) -> Result<()> {
         let mut wake = LogWake::work(&self.store, WAKE_TOPIC);
         loop {
@@ -186,8 +210,8 @@ impl SandboxService {
             if queue::quota_turn(&mut conn, id).await? {
                 return Ok(());
             }
-            let why = "an older workspace start waits for the namespace's quota";
-            queue::set_waiting(&mut conn, id, Some((WaitFor::Quota, why))).await?;
+            let why = "an older workspace start waits for the org's quota";
+            queue::set_waiting(&mut conn, id, Some((WaitFor::Org, why))).await?;
             drop(conn);
             let _ = tokio::time::timeout(QUOTA_BACKSTOP, wake.changed()).await;
         }

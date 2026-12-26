@@ -1029,6 +1029,9 @@ impl SandboxService {
                 .await?;
         }
         let pods = self.pods(principal.org());
+        // Wrap in `timeout -k 5` so expiration kills the process group instead
+        // of only detaching the exec stream.
+        req.command = crate::exec::bounded_argv(req.command, timeout);
         let result =
             crate::exec::exec(target(&pods, &row), &req, &hidden_env, stdin, timeout).await;
         self.on_pod(&row, result).await
@@ -1187,7 +1190,18 @@ impl SandboxService {
 
     /// Refuses once the org's non-deleted sandboxes reach its quota (S6).
     async fn enforce_quota(&self, conn: &mut sqlx::PgConnection, org: &OrgName) -> Result<()> {
-        let count = sandboxes::count_active_by_org(conn, org).await?;
+        self.enforce_quota_excluding(conn, org, None).await
+    }
+
+    /// Like [`Self::enforce_quota`], excluding `exclude_sandbox_id` so a queued
+    /// swarm pod launch never counts against itself.
+    async fn enforce_quota_excluding(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        org: &OrgName,
+        exclude_sandbox_id: Option<&str>,
+    ) -> Result<()> {
+        let count = sandboxes::count_active_by_org_excluding(conn, org, exclude_sandbox_id).await?;
         let quotas: Quotas = daimyo_store::orgs::get(conn, org.as_str())
             .await?
             .and_then(|row| {

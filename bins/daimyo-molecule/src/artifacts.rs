@@ -274,23 +274,38 @@ async fn try_open_remote_target(
         ) => res,
     }
     .map_err(|err| format!("swarm sandbox failed to inspect {shown}: {err}"))?;
-    if out.exit_code == Some(44) {
-        return Ok(None);
+    match &out.outcome {
+        molecule_host::hooks::RemoteExecOutcome::Exited(44) => return Ok(None),
+        molecule_host::hooks::RemoteExecOutcome::TimedOut => {
+            return Err(format!("timed out archiving remote directory {shown}"));
+        }
+        molecule_host::hooks::RemoteExecOutcome::NotStarted(reason) => {
+            return Err(format!(
+                "did not start archiving remote directory {shown}: {reason}"
+            ));
+        }
+        molecule_host::hooks::RemoteExecOutcome::Lost(reason) => {
+            return Err(format!(
+                "lost while archiving remote directory {shown}: {reason}"
+            ));
+        }
+        molecule_host::hooks::RemoteExecOutcome::Signaled(sig) => {
+            return Err(format!(
+                "killed by signal {sig} archiving remote directory {shown}"
+            ));
+        }
+        molecule_host::hooks::RemoteExecOutcome::Exited(0) => {}
+        molecule_host::hooks::RemoteExecOutcome::Exited(code) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "failed to archive remote directory {shown} (exit {code}): {}",
+                stderr.trim()
+            ));
+        }
     }
-    if out.timed_out {
-        return Err(format!("timed out archiving remote directory {shown}"));
-    }
-    if out.truncated {
+    if out.truncated() {
         return Err(format!(
             "packed archive of {shown} exceeds the {remote_cap} byte remote artifact limit"
-        ));
-    }
-    if out.exit_code != Some(0) {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "failed to archive remote directory {shown} (exit {:?}): {}",
-            out.exit_code,
-            stderr.trim()
         ));
     }
     Ok(Some(UploadTarget::RemoteBytes {
@@ -1463,19 +1478,14 @@ mod tests {
                 .unwrap_or("");
             if let Some(tar_bytes) = self.dirs.get(target) {
                 return Ok(molecule_host::hooks::RemoteExecOutput {
-                    exit_code: Some(0),
+                    outcome: molecule_host::hooks::RemoteExecOutcome::Exited(0),
                     stdout: tar_bytes.clone(),
-                    stderr: Vec::new(),
-                    truncated: false,
-                    timed_out: false,
+                    ..Default::default()
                 });
             }
             Ok(molecule_host::hooks::RemoteExecOutput {
-                exit_code: Some(44),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                truncated: false,
-                timed_out: false,
+                outcome: molecule_host::hooks::RemoteExecOutcome::Exited(44),
+                ..Default::default()
             })
         }
 

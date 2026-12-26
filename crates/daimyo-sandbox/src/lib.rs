@@ -28,7 +28,9 @@ pub use backend::{
 /// The wire types of a swarm member's member calls (`daimyo-exec`'s own).
 pub use daimyo_exec::proto::{
     Describe as SwarmSandboxDescribe, GrepMatch as SwarmSandboxGrepMatch,
-    Reply as SwarmSandboxReply, Request as SwarmSandboxRequest,
+    PROTOCOL_HEADER as SWARM_SANDBOX_PROTOCOL_HEADER,
+    PROTOCOL_VERSION as SWARM_SANDBOX_PROTOCOL_VERSION, Reply as SwarmSandboxReply,
+    Request as SwarmSandboxRequest,
 };
 pub use error::{Result, SandboxError};
 pub use exec::{BoxStream, EntryKind as PodEntryKind, ExecCommand, ListingEntry, exec_command};

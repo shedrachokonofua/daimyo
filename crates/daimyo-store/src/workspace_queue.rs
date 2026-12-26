@@ -21,6 +21,8 @@ pub enum WaitFor {
     Node,
     /// The namespace's quota refuses its pod.
     Quota,
+    /// The org runs as many sandboxes as its `concurrent_sandboxes` quota allows.
+    Org,
     /// The Kubernetes API fails for now.
     Api,
 }
@@ -30,6 +32,7 @@ impl WaitFor {
         match self {
             Self::Node => "node",
             Self::Quota => "quota",
+            Self::Org => "org",
             Self::Api => "api",
         }
     }
@@ -153,7 +156,7 @@ pub async fn waiting_reason(conn: &mut PgConnection, sandbox: &str) -> Result<Op
 }
 
 /// Whether `sandbox` may ask for its pod: no older start of its org is still
-/// waiting for quota.
+/// waiting for namespace quota or org concurrency quota.
 pub async fn quota_turn(conn: &mut PgConnection, sandbox: &str) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "SELECT NOT EXISTS ( \
@@ -161,7 +164,7 @@ pub async fn quota_turn(conn: &mut PgConnection, sandbox: &str) -> Result<bool> 
              JOIN swarm_pod_launches o ON o.org_id = me.org_id \
                   AND (o.created_at, o.sandbox_id) < (me.created_at, me.sandbox_id) \
              JOIN sandboxes p ON p.id = o.sandbox_id AND p.state = 'creating' \
-             WHERE me.sandbox_id = $1 AND o.waiting_for = 'quota')",
+             WHERE me.sandbox_id = $1 AND o.waiting_for IN ('quota', 'org'))",
     )
     .bind(sandbox)
     .fetch_one(conn)
