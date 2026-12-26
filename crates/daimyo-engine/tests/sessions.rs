@@ -15960,12 +15960,11 @@ async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
             )
             .await
             .unwrap();
-        let canceled: bool =
-            sqlx::query_scalar("SELECT cancel_requested FROM tasks WHERE id = $1")
-                .bind(queued_task.as_str())
-                .fetch_one(&mut conn)
-                .await
-                .unwrap();
+        let canceled: bool = sqlx::query_scalar("SELECT cancel_requested FROM tasks WHERE id = $1")
+            .bind(queued_task.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
         assert_eq!(canceled, expect_canceled, "target={target}");
     }
 
