@@ -1842,6 +1842,7 @@ impl Run {
             return Err(RunError::NotCancelable);
         }
         record.cancel.send(true).ok();
+        crate::tool_calls::turn_canceled(id);
         Ok(record.task.clone())
     }
 
@@ -3252,6 +3253,7 @@ impl Turn {
                     if changed.is_ok() && *cancel.borrow() {
                         foreground.store(true, std::sync::atomic::Ordering::SeqCst);
                         turn_cancel.cancel();
+                        crate::tool_calls::turn_canceled(&self.task_id);
                         if run.is_cut() {
                             handle.set_grace_period(cut::CANCEL_GRACE);
                         }

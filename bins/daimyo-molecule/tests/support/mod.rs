@@ -76,6 +76,7 @@ fn copy_dir(from: &Path, to: &Path) {
 /// A runner over its own directories.
 pub struct Runner {
     pub pool: Arc<Pool>,
+    pub runs: PathBuf,
     _tmp: TempDir,
 }
 
@@ -83,13 +84,14 @@ pub fn runner(components: &Path, name: &str, max_run_disk_bytes: u64) -> Runner 
     let tmp = TempDir::new();
     let own = tmp.0.join("components");
     copy_dir(components, &own);
+    let runs = tmp.0.join("runs");
     let config = RunnerConfig {
         listen: "127.0.0.1:0".parse().expect("address"),
         metrics_addr: None,
         token_file: PathBuf::from("/dev/null"),
         name: name.to_owned(),
         components: own,
-        runs: tmp.0.join("runs"),
+        runs: runs.clone(),
         max_runs: 8,
         context_window: 200_000,
         spawn_max_depth: 2,
@@ -102,6 +104,7 @@ pub fn runner(components: &Path, name: &str, max_run_disk_bytes: u64) -> Runner 
     };
     Runner {
         pool: Arc::new(Pool::load(&config).expect("runner")),
+        runs,
         _tmp: tmp,
     }
 }
