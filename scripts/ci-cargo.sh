@@ -81,7 +81,7 @@ fi
 # omit --times so changed files get fresh mtimes and unchanged files keep theirs.
 rsync -rlpc --delete --delete-excluded \
     --exclude=.git --include=/Cargo.toml --include=/Cargo.lock \
-    --include=/rust-toolchain.toml --include=/.gitlab-ci.yml \
+    --include=/rust-toolchain.toml --include=/.gitlab/ \
     --include=/.cargo/ --include=/.sqlx/ --include=/.daimyo-sources/ \
     --include=/src/ --include=/bins/ --include=/crates/ --include=/deploy/ --include=/scripts/ \
     --exclude="/*" ./ "$slot/source/"

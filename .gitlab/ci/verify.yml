@@ -1,0 +1,202 @@
+# --- Layered verification (docs/invariants.md, column CI) -----------------
+#
+# Merge requests and main run the kernel proptest suites and every
+# Stateright protocol model (the PostgreSQL 17 concurrency and fault tests
+# run in rust-test / rust-test-engine, rust.yml). A schedule with
+# DAIMYO_NIGHTLY=1 runs the deep jobs: proptest at 100k cases, the models
+# across every core with their counterexample traces kept, and the PG-19
+# live extension paths. Verus / Kani qualification (verification/) never
+# blocks: allow_failure.
+
+.verify:
+  stage: verify
+  extends: .cargo-job
+  variables:
+    CARGO_CACHE_GROUP: verify
+  cache:
+    policy: pull-push
+
+.verify-change:
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
+    - !reference [.rust-shared, rules]
+
+.verify-nightly:
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1" && $CI_PIPELINE_SOURCE =~ /^(schedule|web|api)$/
+
+verify:kernel:
+  stage: test
+  tags: [build-stack-medium]
+  extends: [.verify, .verify-change]
+  variables:
+    PROPTEST_CASES: "2048"
+  script:
+    - cargo test --locked -p daimyo-kernel
+  artifacts:
+    when: on_failure
+    paths:
+      - crates/daimyo-kernel/tests/*.proptest-regressions
+
+# Each `*-head` run must still find the defect it pins (D1-D7).
+verify:models:
+  stage: test
+  tags: [build-stack-medium]
+  extends: [.verify, .verify-change]
+  variables:
+    DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
+  script:
+    - cargo test --locked --release -p daimyo-models -- --nocapture
+    - cat model-report/states.tsv
+  artifacts:
+    when: always
+    expire_in: 30 days
+    paths:
+      - model-report/
+
+# Repeat with different interleavings across workers and real Postgres/S3.
+verify:recovery:
+  extends: .rust-test-base
+  rules: !reference [.verify-nightly, rules]
+  stage: verify
+  timeout: 2h
+  variables:
+    CARGO_CACHE_GROUP: engine
+  script:
+    - |
+      for threads in 1 2; do
+        cargo test --locked -p daimyo-store --test machines_test -- --test-threads="$threads"
+        cargo test --locked -p daimyo-engine --test durable -- --test-threads="$threads"
+        cargo test --locked -p daimyo-engine --test sessions --test swarms -- execution_restore ambiguous_mutation outbox_commits --test-threads="$threads"
+      done
+
+verify:kernel:deep:
+  extends: [.verify, .verify-nightly]
+  timeout: 3h
+  variables:
+    PROPTEST_CASES: "100000"
+  script:
+    - cargo test --locked --release -p daimyo-kernel
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - crates/daimyo-kernel/tests/*.proptest-regressions
+
+verify:models:deep:
+  extends: [.verify, .verify-nightly]
+  timeout: 3h
+  variables:
+    DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
+  script:
+    - DAIMYO_MODEL_THREADS=$(nproc) cargo test --locked --release -p daimyo-models -- --nocapture
+  artifacts:
+    when: always
+    expire_in: 90 days
+    paths:
+      - model-report/
+
+# Layer P19: pg_cedar / pg_lattice / pg_loro live on aether-postgres 19.0,
+# run as a service (PG19_IMAGE: its registry path; unset, the job is off).
+verify:pg19:
+  extends: .verify
+  rules:
+    - if: $PG19_IMAGE == null || $PG19_IMAGE == ""
+      when: never
+    - !reference [.verify-nightly, rules]
+  timeout: 2h
+  services:
+    - name: $PG19_IMAGE
+      alias: pg19
+      entrypoint: ["bash", "-c"]
+      command:
+        - >-
+          set -e; export PGDATA=/tmp/pgdata; initdb -U postgres --auth=trust >/tmp/initdb.log;
+          echo "host all all 0.0.0.0/0 trust" >> $PGDATA/pg_hba.conf;
+          exec postgres -c listen_addresses=* -c max_connections=400
+          -c shared_preload_libraries=pg_cedar,pg_lattice,pg_loro -c pg_loro.worker_database=daimyo
+  variables:
+    PG19_EXTERNAL: "1"
+    PG19_HOST: pg19
+    PG19_PORT: "5432"
+    RUST_TEST_THREADS: "2"
+  script:
+    - for i in $(seq 1 60); do pg_isready -h pg19 -U postgres && break || sleep 2; done
+    - eval "$(bash deploy/dev/pg19-live.sh)"
+    - cargo test --locked -p daimyo-store --test machines_test
+    - cargo test --locked -p daimyo-engine --lib -- "stores::"
+    - cargo test --locked -p daimyo-engine --test swarms
+
+# Layer V: Kani bounded proofs of daimyo-kernel (verification/kani, its own
+# workspace and Kani's own toolchain). Qualification only: it never blocks
+# a pipeline, and production builds stay on the pinned Rust 1.97.
+verify:kani:
+  extends: [.verify, .verify-nightly]
+  allow_failure: true
+  timeout: 3h
+  # Kani uses its own custom rustc/CBMC backend and does not need Molecule
+  # or the mold RUSTFLAGS set by `.cargo-job`'s before_script.
+  before_script: []
+  variables:
+    KANI_HOME: $CI_PROJECT_DIR/.kani-home
+  cache:
+    key: kani-v1
+    paths:
+      - .kani-home/
+      - .cargo-home/bin/
+  script:
+    - command -v cargo-kani || cargo install --locked kani-verifier
+    - cargo kani setup
+    - cd verification/kani && cargo kani -j --output-format terse
+
+# Conformance template (M5): agent repos include this job to check their image
+# against the agent contract and post the report as an attestation.
+#
+# The kubernetes runtime is not possible from CI without cluster credentials,
+# so the template checks over HTTP (`--runtime url`) against a CI service
+# container running the agent image: HTTP checks (card, stream, cancel,
+# vocabulary, status) run, while the secret checks (env scan, file scan) need
+# the kubernetes or docker runtime and report `skip`. Agent repos that need
+# the secret checks run `daimyoctl conformance` with `--runtime docker`
+# (docker-in-docker service) or `--runtime kubernetes` from a deployment job.
+#
+# Required variables: `CONFORMANCE_AGENT_IMAGE` (the image under test),
+# `DAIMYO_SERVER` (the Daimyo API base URL), `DAIMYO_TOKEN` (a CI/service
+# token for the org), `CONFORMANCE_ORG` (the org to attest in),
+# `CONFORMANCE_AGENT_SERVICE` (the CI service alias serving the agent).
+# The job posts the report (`--attest`); it fails when any check fails.
+.conformance:
+  # After `images`: the job's agent service is this pipeline's image.
+  stage: verify
+  extends: .cargo-job
+  script:
+    - cargo run -q -p daimyoctl -- conformance "$CONFORMANCE_AGENT_IMAGE" --runtime url --url "http://$CONFORMANCE_AGENT_SERVICE:8080" --attest --org "$CONFORMANCE_ORG" -o json
+
+# The echo agent's own conformance: it runs as a CI service next to the job
+# and the workspace daimyoctl checks it over HTTP. The job needs a Daimyo
+# server to attest to (`DAIMYO_SERVER`, `DAIMYO_TOKEN`, `CONFORMANCE_ORG`;
+# unset on MR pipelines, so the job only runs where they exist).
+conformance:echo-agent:
+  extends: .conformance
+  tags: [build-stack-medium]
+  needs:
+    - job: build:ci:mr
+      optional: true
+    - job: build:ci
+      optional: true
+    - job: build:echo-agent
+      optional: true
+    - job: tag-unchanged
+      optional: true
+  services:
+    - name: $CI_REGISTRY_IMAGE/echo-agent:$CI_COMMIT_SHA
+      alias: echo-agent
+  variables:
+    CONFORMANCE_AGENT_IMAGE: $CI_REGISTRY_IMAGE/echo-agent:$CI_COMMIT_SHA
+    CONFORMANCE_AGENT_SERVICE: echo-agent
+  rules:
+    - if: $CONFORMANCE_ORG == null
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

@@ -1227,7 +1227,7 @@ history are not rewritten.
 
 CI pushes every deployable image tagged with the full commit SHA
 (`<registry>/<name>:<sha>`), and tags images a pipeline did not rebuild with
-that same SHA (`tag-unchanged` in `.gitlab-ci.yml`), so one SHA names a
+that same SHA (`tag-unchanged` in `.gitlab/ci/images.yml`), so one SHA names a
 consistent set. Deploy by digest, not by tag. Resolve each digest from the
 GitLab registry API, the way `scripts/e2e-aether.sh` does:
 
