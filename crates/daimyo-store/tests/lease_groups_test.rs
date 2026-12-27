@@ -1561,3 +1561,452 @@ async fn stand_refresh_does_not_overwrite_concurrent_rank_change() {
         .unwrap();
     assert_eq!(priority, 1, "stand() must preserve newly committed rank");
 }
+
+async fn insert_session_row(conn: &mut PgConnection, id: &str, expires_in_secs: i64) {
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner,
+             state, idle_ttl_s, max_lifetime_s, expires_at)
+         VALUES ($1, $2, $3, 'builder', 'r1', 'study', 'owner',
+             'hot', 600, 86400, now() + ($4::bigint * interval '1 second'))",
+    )
+    .bind(id)
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(expires_in_secs)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+async fn insert_session_turn(
+    conn: &mut PgConnection,
+    task: &str,
+    session: &str,
+    created_secs_ago: i64,
+    budget_secs: i64,
+    parent: Option<&str>,
+    background_call: bool,
+) {
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+             trigger, principal, created_at, deadline, session_id, execution_budget_secs,
+             parent_task_id, background_call)
+         VALUES ($1, $2, $3, 'builder', 'study', 'r1', 'pending', '{}', '{}', 'owner',
+             now() - ($4::bigint * interval '1 second'),
+             now() - ($4::bigint * interval '1 second') + ($5::bigint * interval '1 second'),
+             $6, $5, $7, $8)",
+    )
+    .bind(task)
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(created_secs_ago)
+    .bind(budget_secs)
+    .bind(session)
+    .bind(parent)
+    .bind(background_call)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+/// A session turn that waited 2h behind an earlier turn in the same session
+/// and then 1h in the lease queue starts with its full 2h execution budget
+/// once granted, while `sessions.expires_at` and `queue_waited_secs` only
+/// reflect the 1h lease wait (never double-counting active session time).
+#[tokio::test]
+async fn session_turn_execution_budget_credits_pre_lease_and_lease_wait_once() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let session = "sess-budget";
+    insert_session_row(&mut db.conn, session, 7 * 86_400).await;
+    let session_before: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = $1")
+            .bind(session)
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+
+    let t = TaskId::generate();
+    // Submitted 3h ago with a 2h budget (submission deadline already 1h past).
+    insert_session_turn(
+        &mut db.conn,
+        t.as_str(),
+        session,
+        3 * 3600,
+        2 * 3600,
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Wait
+    );
+    // Entered the lease queue 1h ago (2h pre-lease session wait + 1h lease wait).
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '1 hour' WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+
+    db.fill().await;
+    assert!(matches!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Begun { .. }
+    ));
+
+    let (deadline, started, waited_secs, credited_at): (
+        DateTime<Utc>,
+        Option<bool>,
+        Option<i64>,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "SELECT deadline, queue_started, queue_waited_secs, queue_credited_at
+         FROM tasks WHERE id = $1",
+    )
+    .bind(t.as_str())
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    let left = (deadline - Utc::now()).num_seconds();
+    assert!(
+        (7190..=7210).contains(&left),
+        "expected full 2h execution budget on grant, got {left}s"
+    );
+    assert_eq!(started, Some(true));
+    assert!(
+        waited_secs.is_some_and(|w| (3590..=3610).contains(&w)),
+        "expected ~3600s lease wait recorded, got {waited_secs:?}"
+    );
+    assert!(credited_at.is_some());
+
+    let session_after: DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM sessions WHERE id = $1")
+            .bind(session)
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+    let session_ext = (session_after - session_before).num_seconds();
+    assert!(
+        (3590..=3610).contains(&session_ext),
+        "session expiry should extend by ~1h lease wait only, got {session_ext}s"
+    );
+
+    // A legacy pre-0164 session turn with NULL execution_budget_secs derives
+    // its budget from (deadline - created_at) instead of collapsing to zero.
+    let legacy = TaskId::generate();
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+             trigger, principal, created_at, deadline, session_id)
+         VALUES ($1, $2, $3, 'builder', 'study', 'r1', 'pending', '{}', '{}', 'owner',
+             now() - interval '3 hours', now() - interval '1 hour', $4)",
+    )
+    .bind(legacy.as_str())
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(session)
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    let (legacy_eff, legacy_now) = groups::start_session_turn_clock(&mut db.conn, &legacy)
+        .await
+        .unwrap()
+        .unwrap();
+    let legacy_left = (legacy_eff - legacy_now).num_seconds();
+    assert!(
+        (7190..=7210).contains(&legacy_left),
+        "legacy NULL budget must recover 2h from deadline - created_at, got {legacy_left}s"
+    );
+}
+
+/// Releasing an unusable held turn place during Molecule capacity backoff
+/// frees the slot for a runnable peer, skips the paused session during `fill`,
+/// preserves rank/seniority, issues a higher fencing token on re-grant, and
+/// never double-counts machine wait credit or task execution budget.
+#[tokio::test]
+async fn release_unusable_turn_places_preserves_rank_and_prevents_double_credit() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let session = "sess-cap";
+    insert_session_row(&mut db.conn, session, 7 * 86_400).await;
+    let t = TaskId::generate();
+    insert_session_turn(&mut db.conn, t.as_str(), session, 1200, 3600, None, false).await;
+    groups::set_rank(
+        &mut db.conn,
+        ORG,
+        groups::Ranked::Task(t.as_str()),
+        Some(2),
+        Some("key-a"),
+        Some("0001"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Wait
+    );
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '20 minutes' WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    insert_machine_instance(
+        &mut db.conn,
+        "m-cap",
+        "studying",
+        Some(t.as_str()),
+        1200,
+        -60,
+    )
+    .await;
+
+    db.fill().await;
+    let (tok1, created1, since1): (i64, DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT fencing_token, created_at, since FROM leases WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert!(matches!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Begun { .. }
+    ));
+
+    // Pause session for Molecule capacity and release its held turn place.
+    sqlx::query(
+        "UPDATE sessions SET capacity_wait_until = now() + interval '30 seconds' WHERE id = $1",
+    )
+    .bind(session)
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        groups::release_unusable_turn_places(&mut db.conn, session)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let (status, prio, order_key, tok_after, begun_after, created2, since2): (
+        String,
+        i16,
+        Option<String>,
+        Option<i64>,
+        Option<DateTime<Utc>>,
+        DateTime<Utc>,
+        DateTime<Utc>,
+    ) = sqlx::query_as(
+        "SELECT status, priority, order_key, fencing_token, begun_at, created_at, since
+         FROM leases WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(status, "waiting");
+    assert_eq!(prio, 2);
+    assert_eq!(order_key.as_deref(), Some("0001"));
+    assert!(tok_after.is_none());
+    assert!(begun_after.is_none());
+    assert_eq!(created2, created1);
+    assert_eq!(since2, since1);
+
+    // While paused, a lower-priority runnable peer gets the freed place.
+    let other = TaskId::generate();
+    insert_turn(&mut db.conn, other.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &other).await.unwrap();
+    db.fill().await;
+    let other_status: String =
+        sqlx::query_scalar("SELECT status FROM leases WHERE holder_task_id = $1")
+            .bind(other.as_str())
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+    assert_eq!(other_status, "held");
+
+    // Finish peer, clear capacity pause, simulate 10m additional wait since
+    // the previous credit, then re-grant and verify zero double-counting.
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(other.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET capacity_wait_until = NULL WHERE id = $1")
+        .bind(session)
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET queue_credited_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(t.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '30 minutes' WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    db.fill().await;
+    let tok2: i64 =
+        sqlx::query_scalar("SELECT fencing_token FROM leases WHERE holder_task_id = $1")
+            .bind(t.as_str())
+            .fetch_one(&mut db.conn)
+            .await
+            .unwrap();
+    assert!(tok2 > tok1, "re-grant must issue a higher fencing token");
+    assert!(matches!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Begun { .. }
+    ));
+
+    let visit_wait: i64 = sqlx::query_scalar(
+        "SELECT visit_queue_wait_secs FROM machine_instances WHERE id = 'm-cap'",
+    )
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert!(
+        (1790..=1810).contains(&visit_wait),
+        "expected ~1800s total machine wait (20m + 10m, no double-count), got {visit_wait}s"
+    );
+    let deadline: DateTime<Utc> = sqlx::query_scalar("SELECT deadline FROM tasks WHERE id = $1")
+        .bind(t.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    let left = (deadline - Utc::now()).num_seconds();
+    assert!(
+        (3590..=3610).contains(&left),
+        "expected exact 1h budget after re-grant, got {left}s"
+    );
+}
+
+/// Hard bounds (expired parent for non-background calls, short session expiry)
+/// cap the session turn clock, and starting the clock twice after a crash
+/// between grant and delivery never resets or extends the deadline.
+#[tokio::test]
+async fn session_turn_clock_caps_at_hard_parent_and_session_bounds() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let session = "sess-hard";
+    insert_session_row(&mut db.conn, session, 7 * 86_400).await;
+
+    let expired_parent = TaskId::generate();
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+             trigger, principal, deadline)
+         VALUES ($1, $2, $3, 'builder', 'study', 'r1', 'running', '{}', '{}', 'owner',
+             now() - interval '10 seconds')",
+    )
+    .bind(expired_parent.as_str())
+    .bind(ORG)
+    .bind(PROJECT)
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+
+    // Non-background child of expired parent settles before launch.
+    let child = TaskId::generate();
+    insert_session_turn(
+        &mut db.conn,
+        child.as_str(),
+        session,
+        300,
+        3600,
+        Some(expired_parent.as_str()),
+        false,
+    )
+    .await;
+    assert!(
+        groups::parent_deadline_passed(&mut db.conn, &child)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (eff, db_now) = groups::start_session_turn_clock(&mut db.conn, &child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(eff <= db_now, "expired parent must cap child deadline");
+    let started: Option<bool> = sqlx::query_scalar("SELECT queue_started FROM tasks WHERE id = $1")
+        .bind(child.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert_eq!(started, Some(false));
+
+    // Background child of expired parent is not capped by the parent.
+    let bg = TaskId::generate();
+    insert_session_turn(
+        &mut db.conn,
+        bg.as_str(),
+        session,
+        300,
+        3600,
+        Some(expired_parent.as_str()),
+        true,
+    )
+    .await;
+    assert!(
+        groups::parent_deadline_passed(&mut db.conn, &bg)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let (bg_eff, bg_now) = groups::start_session_turn_clock(&mut db.conn, &bg)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!((bg_eff - bg_now).num_seconds() >= 3590);
+
+    // Calling start_session_turn_clock again after a crash between grant and
+    // delivery never extends a deadline that already started ticking.
+    sqlx::query("UPDATE tasks SET deadline = now() + interval '1800 seconds' WHERE id = $1")
+        .bind(bg.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    let (after_crash, crash_now) = groups::start_session_turn_clock(&mut db.conn, &bg)
+        .await
+        .unwrap()
+        .unwrap();
+    let remaining = (after_crash - crash_now).num_seconds();
+    assert!(
+        (1790..=1810).contains(&remaining),
+        "already-started turn must not reset its clock, got {remaining}s"
+    );
+
+    // Short session expiry caps a larger operation budget.
+    let short_session = "sess-short";
+    insert_session_row(&mut db.conn, short_session, 30).await;
+    let short_turn = TaskId::generate();
+    insert_session_turn(
+        &mut db.conn,
+        short_turn.as_str(),
+        short_session,
+        5,
+        3600,
+        None,
+        false,
+    )
+    .await;
+    let (short_eff, short_now) = groups::start_session_turn_clock(&mut db.conn, &short_turn)
+        .await
+        .unwrap()
+        .unwrap();
+    let short_left = (short_eff - short_now).num_seconds();
+    assert!(
+        (25..=32).contains(&short_left),
+        "session expiry must cap execution budget, got {short_left}s"
+    );
+}

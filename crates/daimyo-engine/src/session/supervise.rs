@@ -243,6 +243,30 @@ const START_ATTEMPTS: u32 = 10;
 /// How long a grant renewal that failed waits before it is tried again.
 const RENEW_RETRY: Duration = Duration::from_secs(60);
 
+/// How one session supervision ended.
+#[derive(Clone, Debug)]
+enum SuperviseExit {
+    /// Went cold, closed, or stopped on shutdown.
+    Clean,
+    /// Molecule runner pool had no compatible capacity; defer without
+    /// counting against [`START_ATTEMPTS`].
+    CapacityWait(Duration),
+}
+
+/// Result of waiting for a pending turn's lease-group place before launching a pod.
+enum PlaceOutcome {
+    Ready,
+    Done,
+    CapacityWait(Duration),
+}
+
+/// Result of [`Guard::ensure_pod`].
+enum EnsurePod {
+    Ready(url::Url),
+    Done,
+    CapacityWait(Duration),
+}
+
 /// The session half of an engine replica.
 pub struct SessionEngine {
     deps: Arc<EngineDeps>,
@@ -372,12 +396,19 @@ impl SessionEngine {
         &self,
         failures: &mut HashMap<SessionId, u32>,
         session: SessionId,
-        outcome: Result<(), String>,
+        outcome: Result<SuperviseExit, String>,
     ) -> Option<Instant> {
         match outcome {
-            Ok(()) => {
+            Ok(SuperviseExit::Clean) => {
                 failures.remove(&session);
                 None
+            }
+            Ok(SuperviseExit::CapacityWait(backoff)) => {
+                // Physical runner saturation is a bounded wait, never a broken
+                // startup: keep the generic failure streak clear.
+                failures.remove(&session);
+                warn!(%session, ?backoff, "molecule runner pool full; deferring session launch");
+                self.defer(&session, backoff).await
             }
             Err(err) => {
                 let attempt = failures.entry(session.clone()).or_default();
@@ -558,8 +589,8 @@ async fn supervise(
     session: SessionId,
     shutdown: CancellationToken,
     failed: u32,
-    completed: tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Result<(), String>)>,
-) -> Result<(), String> {
+    completed: tokio::sync::mpsc::UnboundedSender<(tokio::task::Id, Result<SuperviseExit, String>)>,
+) -> Result<SuperviseExit, String> {
     let (archive_tx, mut archive_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut guard = Guard::load(&deps, &session, archive_tx).await?;
     guard.failed = failed;
@@ -692,6 +723,8 @@ struct Guard {
     /// Root session ID resolved across `forked_from` / `parent_session` for
     /// prompt-cache affinity; `None` for original root sessions.
     cache_affinity: Option<String>,
+    /// Set when [`Self::ensure_pod_inner`] defers on Molecule pool capacity.
+    capacity_wait: Option<Duration>,
     archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
@@ -775,12 +808,13 @@ impl Guard {
             cold_resume: None,
             retiring_pod,
             cache_affinity,
+            capacity_wait: None,
             archive_tx,
         })
     }
 
     /// Drives the session: launch, drain turns, go cold or close.
-    async fn run(&mut self, shutdown: &CancellationToken) -> Result<(), String> {
+    async fn run(&mut self, shutdown: &CancellationToken) -> Result<SuperviseExit, String> {
         if let Some(handle) = self.retiring_pod.take() {
             let cleaned = tear_down_pod(&self.deps, &self.session()?, Some(handle)).await;
             let outcome = if cleaned {
@@ -795,24 +829,33 @@ impl Guard {
         }
         if self.row.state != SessionState::Hot {
             self.release_lease().await;
-            return Ok(());
+            return Ok(SuperviseExit::Clean);
         }
         if self.expired().await? {
-            return self.close_expired().await;
+            self.close_expired().await?;
+            return Ok(SuperviseExit::Clean);
         }
         self.recover_steers().await?;
         // Subscribe before the first reload/pending-turn scan.
         let mut wake = LogWake::work(&self.deps.store, "sessions");
-        if !self.place_before_pod(&mut wake, shutdown).await? {
-            return Ok(());
+        match self.place_before_pod(&mut wake, shutdown).await? {
+            PlaceOutcome::Ready => {}
+            PlaceOutcome::Done => return Ok(SuperviseExit::Clean),
+            PlaceOutcome::CapacityWait(backoff) => {
+                return Ok(SuperviseExit::CapacityWait(backoff));
+            }
         }
-        let Some(mut url) = self.ensure_pod().await? else {
-            return Ok(());
+        let mut url = match self.ensure_pod().await? {
+            EnsurePod::Ready(url) => url,
+            EnsurePod::Done => return Ok(SuperviseExit::Clean),
+            EnsurePod::CapacityWait(backoff) => {
+                return Ok(SuperviseExit::CapacityWait(backoff));
+            }
         };
         loop {
             if shutdown.is_cancelled() {
                 self.release_lease().await;
-                return Ok(());
+                return Ok(SuperviseExit::Clean);
             }
             self.check_lease()?;
             wake.drain();
@@ -822,10 +865,11 @@ impl Guard {
                 // takes it saves and tears down, the other leaves it alone.
                 // Trying here covers a closing replica that died first.
                 release_closed_resources(&self.deps, &self.session()?).await;
-                return Ok(());
+                return Ok(SuperviseExit::Clean);
             }
             if self.expired().await? {
-                return self.close_expired().await;
+                self.close_expired().await?;
+                return Ok(SuperviseExit::Clean);
             }
             self.maintain_grants().await;
             let session = self.session()?;
@@ -855,10 +899,17 @@ impl Guard {
                             continue;
                         }
                         match self.stand(&turn).await? {
-                            Standing::Go => {}
+                            Standing::Go => {
+                                if self.timeout_pending_if_expired(&mut turn, false).await? {
+                                    continue;
+                                }
+                            }
                             // Its deadline moved: read it again.
                             Standing::Begun { .. } => continue,
                             Standing::Wait => {
+                                if self.timeout_pending_if_expired(&mut turn, true).await? {
+                                    continue;
+                                }
                                 self.pause(&mut wake, shutdown).await;
                                 continue;
                             }
@@ -875,10 +926,13 @@ impl Guard {
                         if !self.cycle_revision().await? {
                             continue;
                         }
-                        let Some(relaunched) = self.ensure_pod().await? else {
-                            return Ok(());
+                        url = match self.ensure_pod().await? {
+                            EnsurePod::Ready(url) => url,
+                            EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                            EnsurePod::CapacityWait(backoff) => {
+                                return Ok(SuperviseExit::CapacityWait(backoff));
+                            }
                         };
-                        url = relaunched;
                     }
                     if delivery == Delivery::Fresh {
                         let turn_assignment = self.turn_assignment(&turn).await?;
@@ -909,10 +963,13 @@ impl Guard {
                                     }
                                     self.row.pod_handle = None;
                                     self.clear_loaded_inputs();
-                                    let Some(relaunched) = self.ensure_pod().await? else {
-                                        return Ok(());
+                                    url = match self.ensure_pod().await? {
+                                        EnsurePod::Ready(url) => url,
+                                        EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                        EnsurePod::CapacityWait(backoff) => {
+                                            return Ok(SuperviseExit::CapacityWait(backoff));
+                                        }
                                     };
-                                    url = relaunched;
                                 }
                             }
                         }
@@ -954,24 +1011,27 @@ impl Guard {
                             // `running` with no pod to redeliver it.
                             let resuming = self.note_pod_gone().await?;
                             if !resuming && self.go_cold_unless_queued(None).await? {
-                                return Ok(());
+                                return Ok(SuperviseExit::Clean);
                             }
-                            let Some(relaunched) = self.ensure_pod().await? else {
-                                return Ok(());
+                            url = match self.ensure_pod().await? {
+                                EnsurePod::Ready(url) => url,
+                                EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                EnsurePod::CapacityWait(backoff) => {
+                                    return Ok(SuperviseExit::CapacityWait(backoff));
+                                }
                             };
-                            url = relaunched;
                         }
                         Err(err) => return Err(err),
                     }
                 }
                 None if self.evict_requested() && !self.jobs_pin().await? => {
                     match self.go_cold().await? {
-                        IdleExit::Cold => return Ok(()),
+                        IdleExit::Cold => return Ok(SuperviseExit::Clean),
                         IdleExit::Pod => {}
                     }
                 }
                 None if self.idle() && !self.jobs_pin().await? => match self.go_cold().await? {
-                    IdleExit::Cold => return Ok(()),
+                    IdleExit::Cold => return Ok(SuperviseExit::Clean),
                     IdleExit::Pod => {}
                 },
                 None if self.pod_vanished().await? => {
@@ -989,12 +1049,15 @@ impl Guard {
                     // next holder neither redelivers nor adopts it.
                     let resuming = self.note_pod_gone().await?;
                     if !resuming && self.go_cold_unless_queued(None).await? {
-                        return Ok(());
+                        return Ok(SuperviseExit::Clean);
                     }
-                    let Some(relaunched) = self.ensure_pod().await? else {
-                        return Ok(());
+                    url = match self.ensure_pod().await? {
+                        EnsurePod::Ready(url) => url,
+                        EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                        EnsurePod::CapacityWait(backoff) => {
+                            return Ok(SuperviseExit::CapacityWait(backoff));
+                        }
                     };
-                    url = relaunched;
                 }
                 None => {
                     let now = Utc::now();
@@ -1118,14 +1181,292 @@ impl Guard {
         }
     }
 
+    async fn clear_capacity_wait_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        session: &SessionId,
+    ) -> Result<(), String> {
+        sqlx::query(
+            "UPDATE sessions
+             SET capacity_wait_until = NULL,
+                 capacity_wait_since = NULL,
+                 capacity_attempts = 0
+             WHERE id = $1
+               AND (capacity_wait_until IS NOT NULL
+                    OR capacity_wait_since IS NOT NULL
+                    OR capacity_attempts <> 0)",
+        )
+        .bind(session.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Honors a persisted Molecule capacity backoff across replica handoffs.
+    ///
+    /// Returns `Some(remaining)` while `capacity_wait_until` is still in the
+    /// future. Once elapsed, clears `capacity_wait_until` (preserving
+    /// `capacity_wait_since` and `capacity_attempts` until a start succeeds)
+    /// and wakes the lease-group filler so released turns can re-enter line.
+    async fn check_capacity_wait(&self) -> Result<Option<Duration>, String> {
+        if self.row.runtime != "molecule" {
+            return Ok(None);
+        }
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let row: Option<(Option<DateTime<Utc>>, DateTime<Utc>)> =
+            sqlx::query_as("SELECT capacity_wait_until, now() FROM sessions WHERE id = $1")
+                .bind(session.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        let Some((Some(until), db_now)) = row else {
+            return Ok(None);
+        };
+        if until > db_now {
+            let remaining = (until - db_now)
+                .to_std()
+                .unwrap_or(Duration::from_millis(50))
+                .max(Duration::from_millis(10));
+            return Ok(Some(remaining));
+        }
+        sqlx::query("UPDATE sessions SET capacity_wait_until = NULL WHERE id = $1")
+            .bind(session.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        daimyo_store::log_wake::notify_work(&mut tx, lease_groups::WAKE_TOPIC)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(None)
+    }
+
+    async fn has_capacity_wait_since(&self) -> Result<bool, String> {
+        if self.row.runtime != "molecule" {
+            return Ok(false);
+        }
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let waiting: Option<bool> = sqlx::query_scalar(
+            "SELECT capacity_wait_since IS NOT NULL FROM sessions WHERE id = $1",
+        )
+        .bind(&self.row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(waiting == Some(true))
+    }
+
+    /// Persists a bounded Molecule capacity wait, releases any unusable held
+    /// turn lease back to `'waiting'` without losing rank or seniority, and
+    /// leaves pending turns queued past [`START_ATTEMPTS`].
+    async fn defer_molecule_capacity(&mut self, error: &str) -> Result<Option<Duration>, String> {
+        self.tear_down().await;
+        let session = self.session()?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let row: Option<(i32, Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT capacity_attempts, capacity_wait_since, now()
+             FROM sessions WHERE id = $1 FOR UPDATE",
+        )
+        .bind(session.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some((attempts, since, db_now)) = row else {
+            return Ok(None);
+        };
+        let since = since.unwrap_or(db_now);
+        let elapsed = (db_now - since).num_seconds().max(0);
+        if elapsed >= lease_groups::MIN_NO_PLACE_SECS {
+            drop(tx);
+            let message = format!(
+                "waiting for a compatible molecule runner timed out after {elapsed}s: {error}"
+            );
+            self.fail_start_with_reason(&message, Some(FailureReason::NoPlace))
+                .await?;
+            return Ok(None);
+        }
+        let next_attempt = attempts.saturating_add(1);
+        let base = self.deps.cfg.poll_interval.min(Duration::from_millis(250));
+        let backoff = retry_backoff(base, next_attempt.max(1) as u32);
+        let retry_at = db_now + chrono_duration(backoff);
+        sqlx::query(
+            "UPDATE sessions
+             SET capacity_wait_until = $2,
+                 capacity_wait_since = COALESCE(capacity_wait_since, $3),
+                 capacity_attempts = $4,
+                 updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .bind(retry_at)
+        .bind(db_now)
+        .bind(next_attempt)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let released = lease_groups::release_unusable_turn_places(&mut tx, session.as_str())
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        warn!(
+            %session,
+            attempt = next_attempt,
+            released_places = released,
+            ?backoff,
+            %error,
+            "molecule runner pool saturated; waiting with durable backoff"
+        );
+        Ok(Some(backoff))
+    }
+
+    /// Settles a pending turn as `timed_out` when its hard bound or started
+    /// post-grant deadline has already passed before launch/delivery.
+    async fn timeout_pending_if_expired(
+        &self,
+        turn: &mut tasks::TaskRow,
+        waiting_for_place: bool,
+    ) -> Result<bool, String> {
+        let task = turn.task_id().map_err(|e| format!("{e}"))?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &self.session()?)
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(current) = tasks::get_for_update(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(false);
+        };
+        if current.state != TaskState::Pending {
+            return Ok(false);
+        }
+        if tasks::cancel_requested(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            // Let explicit cancellation win over deadline settlement.
+            return Ok(false);
+        }
+        let expired = if waiting_for_place {
+            lease_groups::parent_deadline_passed(&mut tx, &task)
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            lease_groups::session_turn_expired_before_start(&mut tx, &task)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        let Some(effective_deadline) = expired else {
+            return Ok(false);
+        };
+        let events = turn_events(&current)?;
+        self.timeout_locked_pending_turn(
+            tx,
+            turn,
+            &task,
+            &events,
+            effective_deadline,
+            "the task's deadline passed before the turn could start",
+        )
+        .await
+    }
+
+    async fn timeout_locked_pending_turn(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        turn: &mut tasks::TaskRow,
+        task: &TaskId,
+        events: &TaskEvents,
+        effective_deadline: DateTime<Utc>,
+        message: &str,
+    ) -> Result<bool, String> {
+        sqlx::query(
+            "UPDATE tasks
+             SET deadline = LEAST(deadline, $2),
+                 queue_started = COALESCE(queue_started, false),
+                 updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(task.as_str())
+        .bind(effective_deadline)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut state = TaskState::Pending;
+        let mut admitted_calls = Vec::new();
+        for input in [TaskInput::Admit, TaskInput::Cancel { deadline: true }] {
+            self.check_lease()?;
+            let (to, reason) = next_state(state, input).map_err(|e| e.to_string())?;
+            let mut event = events.state(to, reason);
+            if to.is_terminal() {
+                event.data["message"] = json!(message);
+            }
+            let transitioned = match tasks::transition(
+                &mut tx,
+                task,
+                state,
+                to,
+                reason,
+                TaskPatch {
+                    ended: to.is_terminal(),
+                    failure_reason: reason,
+                    failure_message: to.is_terminal().then(|| message.to_owned()),
+                    ..TaskPatch::default()
+                },
+                event,
+                &events.state_subject(),
+            )
+            .await
+            {
+                Ok(transitioned) => transitioned,
+                Err(daimyo_store::StoreError::StaleState) => return Ok(false),
+                Err(e) => return Err(e.to_string()),
+            };
+            admitted_calls.extend(transitioned.admitted_calls);
+            state = to;
+        }
+        self.check_lease()?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        crate::completion::settle_admitted_calls(&self.deps, &admitted_calls).await;
+        turn.state = state;
+        turn.deadline = turn.deadline.min(effective_deadline);
+        self.settle_terminal(task).await;
+        Ok(true)
+    }
+
     /// Waits, while the session has no pod, until the turn that would start
-    /// one has its place. `false`: this supervisor is done.
+    /// one has its place.
     async fn place_before_pod(
         &mut self,
         wake: &mut LogWake,
         shutdown: &CancellationToken,
-    ) -> Result<bool, String> {
+    ) -> Result<PlaceOutcome, String> {
+        let mut settled_any = false;
         while self.row.pod_handle.is_none() && self.in_flight_turns().await?.is_empty() {
+            if let Some(remaining) = self.check_capacity_wait().await? {
+                return Ok(PlaceOutcome::CapacityWait(remaining));
+            }
             let session = self.session()?;
             let mut tx = self
                 .deps
@@ -1137,17 +1478,41 @@ impl Guard {
                 .await
                 .map_err(|e| e.to_string())?;
             drop(tx);
-            let Some(mut turn) = next else { break };
+            let Some(mut turn) = next else {
+                // If all queued turns were canceled or expired while waiting
+                // for runner capacity or a lease place, go cold instead of
+                // launching an idle pod.
+                if (settled_any || self.has_capacity_wait_since().await?)
+                    && self.go_cold_unless_queued(None).await?
+                {
+                    return Ok(PlaceOutcome::Done);
+                }
+                break;
+            };
             if self.cancel_pending_if_requested(&mut turn).await? {
+                settled_any = true;
                 continue;
             }
-            if self.stand(&turn).await? != Standing::Wait {
-                break;
+            match self.stand(&turn).await? {
+                Standing::Go => {
+                    if self.timeout_pending_if_expired(&mut turn, false).await? {
+                        settled_any = true;
+                        continue;
+                    }
+                    break;
+                }
+                Standing::Begun { .. } => continue,
+                Standing::Wait => {
+                    if self.timeout_pending_if_expired(&mut turn, true).await? {
+                        settled_any = true;
+                        continue;
+                    }
+                }
             }
             self.pause(wake, shutdown).await;
             if shutdown.is_cancelled() {
                 self.release_lease().await;
-                return Ok(false);
+                return Ok(PlaceOutcome::Done);
             }
             self.check_lease()?;
             wake.drain();
@@ -1156,22 +1521,32 @@ impl Guard {
                 SessionState::Hot => {}
                 SessionState::Closed => {
                     release_closed_resources(&self.deps, &session).await;
-                    return Ok(false);
+                    return Ok(PlaceOutcome::Done);
                 }
                 _ => {
                     self.release_lease().await;
-                    return Ok(false);
+                    return Ok(PlaceOutcome::Done);
                 }
             }
         }
-        Ok(true)
+        Ok(PlaceOutcome::Ready)
     }
 
     /// Starts the pod when the session has none, restoring a saved workspace.
-    ///
-    /// `None` when the pod could not start: the session is cold then (see
-    /// [`Self::fail_start`]) and this supervisor is done.
-    async fn ensure_pod(&mut self) -> Result<Option<url::Url>, String> {
+    async fn ensure_pod(&mut self) -> Result<EnsurePod, String> {
+        self.capacity_wait = None;
+        match self.ensure_pod_inner().await? {
+            Some(url) => Ok(EnsurePod::Ready(url)),
+            None => match self.capacity_wait.take() {
+                Some(backoff) => Ok(EnsurePod::CapacityWait(backoff)),
+                None => Ok(EnsurePod::Done),
+            },
+        }
+    }
+
+    /// Inner body of [`Self::ensure_pod`]: `None` means either the session
+    /// ended or [`Self::capacity_wait`] was armed.
+    async fn ensure_pod_inner(&mut self) -> Result<Option<url::Url>, String> {
         super::rewind::finish_restore(&self.deps, &self.row.id)
             .await
             .map_err(|e| format!("workspace restoring: {e:?}"))?;
@@ -1238,6 +1613,10 @@ impl Guard {
             drop(tx);
             self.pod_revision = self.row.revision.clone();
             self.sync_grants_to_compiled();
+        }
+        if let Some(remaining) = self.check_capacity_wait().await? {
+            self.capacity_wait = Some(remaining);
+            return Ok(None);
         }
         // Where this launch spends its time (§15.4): `prepare` runs from here
         // to the backend call, `total` to the pod being ready.
@@ -1660,6 +2039,10 @@ impl Guard {
                 .await?;
                 return Ok(None);
             }
+            Err(err) if self.row.runtime == "molecule" && err.is_capacity() => {
+                self.capacity_wait = self.defer_molecule_capacity(&err.to_string()).await?;
+                return Ok(None);
+            }
             Err(err) if self.failed + 1 < START_ATTEMPTS => {
                 // Usually transient (a full ResourceQuota, a node short of
                 // memory): hand the grants back and let the run loop retry
@@ -1768,12 +2151,19 @@ impl Guard {
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
             .await
             .map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE sessions SET pod_revision = $2 WHERE id = $1")
-            .bind(session.as_str())
-            .bind(&self.pod_revision)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            "UPDATE sessions
+             SET pod_revision = $2,
+                 capacity_wait_until = NULL,
+                 capacity_wait_since = NULL,
+                 capacity_attempts = 0
+             WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .bind(&self.pod_revision)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
         sessions::set_grants_expires_at(&mut tx, &session, Some(grants_expire))
             .await
             .map_err(|e| e.to_string())?;
@@ -4312,6 +4702,7 @@ impl Guard {
         sessions::clear_eviction(&mut tx, &session)
             .await
             .map_err(|e| e.to_string())?;
+        Self::clear_capacity_wait_tx(&mut tx, &session).await?;
         // Hide the dying pod from live workspace requests after a warm;
         // the guard retains its private handle until teardown completes.
         if has_pod {
@@ -4466,6 +4857,7 @@ impl Guard {
             sessions::clear_eviction(&mut tx, &session)
                 .await
                 .map_err(|e| e.to_string())?;
+            Self::clear_capacity_wait_tx(&mut tx, &session).await?;
             if self.row.workspace_pvc.is_some() {
                 sessions::mark_workspace_pvc_detached(&mut tx, &session, Utc::now())
                     .await
@@ -4554,6 +4946,7 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         // A close that committed first ends the turns and logs the event.
         let ended = if moved {
+            Self::clear_capacity_wait_tx(&mut tx, &session).await?;
             // The closed event follows the turns it ends in the session log.
             let ended = end_open_turns(&mut tx, &session).await?;
             for job in crate::session::jobs::end_live(
@@ -5365,45 +5758,103 @@ impl Guard {
         }
         self.check_lease()?;
         // A parent's cascade can commit before its post-commit settlement.
-        // Decide cancellation under the turn lock before admitting/delivering it.
+        // Decide cancellation and hard-deadline expiry under the turn lock
+        // before admitting/delivering it.
         let canceled = tasks::cancel_requested(&mut tx, &task)
             .await
             .map_err(|error| error.to_string())?;
-        if !canceled && !can_admit {
-            // Leave it pending. The next pass reloads the session and cycles
-            // a stale pod. Cancellation can settle even before pod launch.
+        if canceled {
+            let message = tasks::cancel_message(&mut tx, &task)
+                .await
+                .map_err(|error| error.to_string())?;
+            let (to, reason) =
+                next_state(TaskState::Pending, TaskInput::Cancel { deadline: false })
+                    .map_err(|error| error.to_string())?;
+            let mut event = events.state(to, reason);
+            if let Some(message) = &message {
+                event.data["message"] = json!(message);
+            }
+            let transitioned = match tasks::transition(
+                &mut tx,
+                &task,
+                TaskState::Pending,
+                to,
+                reason,
+                TaskPatch {
+                    ended: true,
+                    failure_reason: reason,
+                    failure_message: message,
+                    ..TaskPatch::default()
+                },
+                event,
+                &events.state_subject(),
+            )
+            .await
+            {
+                Ok(transitioned) => transitioned,
+                Err(daimyo_store::StoreError::StaleState) => return Ok(false),
+                Err(error) => return Err(error.to_string()),
+            };
+            self.check_lease()?;
+            tx.commit().await.map_err(|error| error.to_string())?;
+            crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls)
+                .await;
+            turn.state = to;
+            self.settle_terminal(&task).await;
             return Ok(false);
         }
-        let input = if canceled {
-            TaskInput::Cancel { deadline: false }
-        } else {
-            TaskInput::Admit
-        };
-        let message = if canceled {
-            tasks::cancel_message(&mut tx, &task)
+        if let Some(expired_deadline) =
+            lease_groups::session_turn_expired_before_start(&mut tx, &task)
                 .await
                 .map_err(|error| error.to_string())?
-        } else {
-            None
-        };
-        let (to, reason) =
-            next_state(TaskState::Pending, input).map_err(|error| error.to_string())?;
-        let mut event = events.state(to, reason);
-        if let Some(message) = &message {
-            event.data["message"] = json!(message);
+        {
+            return self
+                .timeout_locked_pending_turn(
+                    tx,
+                    turn,
+                    &task,
+                    events,
+                    expired_deadline,
+                    "the task's deadline passed before the turn could start",
+                )
+                .await
+                .map(|_| false);
         }
+        if !can_admit {
+            // Leave it pending. The next pass reloads the session and cycles
+            // a stale pod. Cancellation and expiry settle even before pod launch.
+            return Ok(false);
+        }
+        let Some((effective_deadline, db_now)) =
+            lease_groups::start_session_turn_clock(&mut tx, &task)
+                .await
+                .map_err(|error| error.to_string())?
+        else {
+            return Ok(false);
+        };
+        if effective_deadline <= db_now {
+            return self
+                .timeout_locked_pending_turn(
+                    tx,
+                    turn,
+                    &task,
+                    events,
+                    effective_deadline,
+                    "the task's deadline passed before the turn could start",
+                )
+                .await
+                .map(|_| false);
+        }
+        let (to, reason) =
+            next_state(TaskState::Pending, TaskInput::Admit).map_err(|error| error.to_string())?;
+        let event = events.state(to, reason);
         let transitioned = match tasks::transition(
             &mut tx,
             &task,
             TaskState::Pending,
             to,
             reason,
-            TaskPatch {
-                ended: canceled,
-                failure_reason: reason,
-                failure_message: message,
-                ..TaskPatch::default()
-            },
+            TaskPatch::default(),
             event,
             &events.state_subject(),
         )
@@ -5417,10 +5868,8 @@ impl Guard {
         tx.commit().await.map_err(|error| error.to_string())?;
         crate::completion::settle_admitted_calls(&self.deps, &transitioned.admitted_calls).await;
         turn.state = to;
-        if canceled {
-            self.settle_terminal(&task).await;
-        }
-        Ok(!canceled)
+        turn.deadline = effective_deadline;
+        Ok(true)
     }
 
     /// All failure edges commit together: adoption must never see a half-failed turn.

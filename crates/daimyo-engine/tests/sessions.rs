@@ -5273,6 +5273,8 @@ enum Flake {
     /// Every sidecar exec succeeds with telemetry noise on stderr and a
     /// stray line ahead of the result on stdout.
     NoisySnapshot,
+    /// Every start fails with a non-capacity `LaunchError::Start`.
+    StartError,
 }
 
 /// A [`FakeBackend`] that fails as [`Flake`] says, then behaves.
@@ -5333,6 +5335,13 @@ impl FlakyBackend {
 impl Backend for FlakyBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.starts.lock().unwrap().push(std::time::Instant::now());
+        if matches!(self.flake, Flake::StartError) {
+            return Err(LaunchError::Start {
+                task: spec.target.workload.to_string(),
+                timeout: Duration::from_secs(1),
+                detail: "simulated broken runner image".to_owned(),
+            });
+        }
         if matches!(self.flake, Flake::QuotaRejected)
             && self
                 .quota_refusals
@@ -16399,4 +16408,255 @@ async fn timeout_reports_turn_started_true_after_turn_ran_without_lease_group() 
     assert_eq!(fired[0].get("queueWaitSecs"), Some(&json!(0)));
     assert_eq!(fired[0].get("turnStarted"), Some(&json!(true)));
     assert_eq!(fired[0].get("queued"), Some(&json!(false)));
+}
+
+async fn register_molecule_agent(harness: &Harness, name: &str) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let agent_row = daimyo_store::agents::get(&mut conn, ORG, AGENT)
+        .await
+        .unwrap()
+        .unwrap();
+    let rev_row = daimyo_store::revisions::get(&mut conn, ORG, AGENT, "r-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mol_compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(rev_row.compiled).unwrap();
+    mol_compiled.harness = Some(daimyo_types::crd::HarnessKind::Molecule);
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        name,
+        &agent_row.spec,
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        name,
+        "r-1",
+        "hash-mol-cap",
+        &serde_json::to_value(&mol_compiled).unwrap(),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, name, "r-1", true, &json!([]))
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut conn, ORG, name, "stable", "r-1", None, None)
+        .await
+        .unwrap();
+}
+
+/// Full Molecule pool refusals wait past `START_ATTEMPTS` (10) without
+/// failing either pending turn in the session, then run both turns once a
+/// runner slot opens on attempt 12.
+#[tokio::test]
+async fn molecule_pool_saturation_waits_past_start_attempts_with_two_pending_turns() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    register_molecule_agent(&harness, "cap-mol").await;
+    let backend = FlakyBackend::quota_refusing(11);
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_millis(5);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(Some(json!({"n": 1})));
+    req.agent = AgentName::new("cap-mol").unwrap();
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+    send(&sessions, &harness, &created.id, 2).await;
+
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(45), |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(backend.starts(), 12, "11 capacity refusals then 1 success");
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let (attempts, wait_until): (i32, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT capacity_attempts, capacity_wait_until FROM sessions WHERE id = $1")
+            .bind(created.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
+    assert!(wait_until.is_none());
+}
+
+/// Real non-capacity Molecule launch errors still trip the 10-attempt bound
+/// and fail with `FailureReason::Start`.
+#[tokio::test]
+async fn molecule_non_capacity_start_error_still_fails_after_ten_attempts() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    register_molecule_agent(&harness, "broken-mol").await;
+    let backend = FlakyBackend::new(Flake::StartError);
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_millis(5);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(Some(json!({"n": 1})));
+    req.agent = AgentName::new("broken-mol").unwrap();
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(30), |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Failed, "{first:?}");
+    assert_eq!(
+        first.failure_reason,
+        Some(FailureReason::Start),
+        "{first:?}"
+    );
+    assert_eq!(backend.starts(), 10);
+}
+
+/// Two serial session turns keep the second turn's full execution budget even
+/// when its submission-time deadline passed before turn 1 finished; a queued
+/// turn canceled while waiting settles `canceled`, and a turn whose hard
+/// parent bound already passed settles `timed_out` before pod launch.
+#[tokio::test]
+async fn two_serial_session_turns_keep_execution_budget_and_settle_expired_parent() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE revisions SET compiled = jsonb_set(compiled, '{operations,0,deadline}', '\"2s\"'::jsonb)
+         WHERE org_id = $1 AND agent = $2 AND id = 'r-1'",
+    )
+    .bind(harness.org.as_str())
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    send(&sessions, &harness, &created.id, 2).await;
+    send(&sessions, &harness, &created.id, 3).await;
+
+    let turns = harness.turns(&created.id).await;
+    let t1 = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let t2 = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    let t3 = turns.iter().find(|turn| numbered(turn, 3)).unwrap();
+    // Preserve t1 -> t2 -> t3 order while simulating turn 2 having waited past
+    // its nominal 2s deadline behind turn 1.
+    sqlx::query("UPDATE tasks SET created_at = now() - interval '12 seconds' WHERE id = $1")
+        .bind(&t1.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tasks
+         SET created_at = now() - interval '10 seconds',
+             deadline = now() - interval '8 seconds',
+             execution_budget_secs = 2
+         WHERE id = $1",
+    )
+    .bind(&t2.id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // Cancel turn 3 while queued.
+    sqlx::query("UPDATE tasks SET cancel_requested = true WHERE id = $1")
+        .bind(&t3.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let before_start = chrono::Utc::now();
+    let (engine, shutdown) = start(harness.deps.clone());
+    let done = until_turn_within(&harness, &created.id, Duration::from_secs(20), |turn| {
+        numbered(turn, 3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let t1_done = done.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let t2_done = done.iter().find(|turn| numbered(turn, 2)).unwrap();
+    let t3_done = done.iter().find(|turn| numbered(turn, 3)).unwrap();
+    assert_eq!(t1_done.state, TaskState::Succeeded, "{t1_done:?}");
+    assert_eq!(t2_done.state, TaskState::Succeeded, "{t2_done:?}");
+    assert!(
+        t2_done.deadline > before_start + chrono::Duration::seconds(1),
+        "turn 2 must restart its 2s execution budget when it can run: {:?} (before_start={before_start:?})",
+        t2_done.deadline
+    );
+    assert_eq!(t3_done.state, TaskState::Canceled, "{t3_done:?}");
+
+    // Expired hard parent bound settles before launching a pod.
+    let backend = FlakyBackend::new(Flake::QuotaRejected);
+    let deps2 = deps_with(&harness, backend.clone(), false).await;
+    let sessions2 = Sessions::new(deps2.clone());
+    let child_session = sessions2
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created child");
+    let child_turn = harness.turns(&child_session.id).await.remove(0);
+    let parent = TaskId::generate();
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+             trigger, principal, deadline)
+         VALUES ($1, $2, $3, $4, 'turn', 'r-1', 'running', '{}', '{}', 'owner',
+             now() - interval '5 seconds')",
+    )
+    .bind(parent.as_str())
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET parent_task_id = $2 WHERE id = $1")
+        .bind(&child_turn.id)
+        .bind(parent.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let (engine2, shutdown2) = start(deps2);
+    let child_done = until_turn_within(&harness, &child_session.id, Duration::from_secs(10), |t| {
+        numbered(t, 1) && t.state.is_terminal()
+    })
+    .await;
+    shutdown2.cancel();
+    engine2.await.expect("stops");
+
+    let child_row = child_done.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(child_row.state, TaskState::TimedOut, "{child_row:?}");
+    assert_eq!(
+        child_row.failure_reason,
+        Some(FailureReason::Timeout),
+        "{child_row:?}"
+    );
+    assert_eq!(
+        backend.starts(),
+        0,
+        "expired parent must settle before pod launch"
+    );
 }

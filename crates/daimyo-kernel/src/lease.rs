@@ -224,7 +224,7 @@ pub struct Waiter<'a> {
     /// a key has the empty one, so they count as one key together.
     pub key: &'a str,
     /// Explicit order within a priority. Applies until overdue.
-    /// Missing keys use the normal fair queue before ordered peers.
+    /// Explicit keys sort ahead of missing keys in ascending byte order.
     pub order_key: Option<&'a str>,
     /// Seconds since it asked.
     pub waited: i64,
@@ -246,7 +246,7 @@ impl Waiter<'_> {
 ///
 /// 1. an overdue waiter, the longest waiting first;
 /// 2. preferred operations first, then the lowest priority number;
-/// 3. ordinary work, then explicit order keys in ascending byte order;
+/// 3. explicit order keys in ascending byte order, then ordinary work;
 /// 4. the fairness key with the fewest places;
 /// 5. the key that got a place longest ago, before that one that never did;
 /// 6. within a key, the oldest work, then the longest waiting, then the first
@@ -296,7 +296,7 @@ pub fn places<'a>(
                 let in_turn = (!w.overdue(rules)).then_some((
                     !w.preferred,
                     w.priority,
-                    w.order_key,
+                    (w.order_key.is_none(), w.order_key),
                     held,
                     last.get(w.key).copied(),
                     Reverse(w.age),
