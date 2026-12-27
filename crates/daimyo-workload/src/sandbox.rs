@@ -356,7 +356,6 @@ struct CreateRetryPolicy {
     max_attempts: usize,
     max_elapsed: Duration,
     default_backoff: Duration,
-    max_fallback_backoff: Duration,
     max_jitter: Duration,
 }
 
@@ -366,7 +365,6 @@ impl Default for CreateRetryPolicy {
             max_attempts: 4,
             max_elapsed: Duration::from_secs(120),
             default_backoff: Duration::from_secs(1),
-            max_fallback_backoff: Duration::from_secs(30),
             max_jitter: Duration::from_secs(5),
         }
     }
@@ -396,10 +394,7 @@ fn create_retry_delay(
         None => {
             let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
             let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
-            policy
-                .default_backoff
-                .saturating_mul(factor)
-                .min(policy.max_fallback_backoff)
+            policy.default_backoff.saturating_mul(factor)
         }
     };
     // Never sleep shorter than the server's Retry-After lower bound; if it
@@ -1179,7 +1174,6 @@ mod tests {
             max_attempts: 3,
             max_elapsed: Duration::from_secs(5),
             default_backoff: Duration::from_millis(10),
-            max_fallback_backoff: Duration::from_millis(50),
             max_jitter: Duration::from_millis(20),
         }
     }
@@ -1518,5 +1512,32 @@ mod tests {
         }
         drop(map);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn create_retry_delay_derives_fallback_from_remaining_budget_without_dead_cap() {
+        let policy = CreateRetryPolicy::default();
+        let err = ApiError::Transport {
+            message: "lost reply".to_owned(),
+            retryable: true,
+        };
+        let remaining = Duration::from_secs(120);
+        for (attempt, expected_base_secs) in [(1, 1), (2, 2), (3, 4)] {
+            let delay = create_retry_delay(&policy, attempt, &err, remaining)
+                .expect("exponential fallback fits within remaining budget");
+            let base = Duration::from_secs(expected_base_secs);
+            let max_extra = (base / 5).min(policy.max_jitter);
+            assert!(
+                delay >= base && delay <= base + max_extra,
+                "attempt {attempt} delay {delay:?} outside [{base:?}, {:?}]",
+                base + max_extra
+            );
+        }
+        // Fallback exceeding remaining budget fails fast cleanly, and huge attempts saturate.
+        assert_eq!(
+            create_retry_delay(&policy, 3, &err, Duration::from_secs(3)),
+            None
+        );
+        assert_eq!(create_retry_delay(&policy, 100, &err, remaining), None);
     }
 }
