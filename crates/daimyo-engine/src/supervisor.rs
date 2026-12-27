@@ -2210,7 +2210,12 @@ impl Supervisor {
             };
             // The lost instance's handle may name another host, or be cleared by
             // now: an instance that came up after the end is removed by its own.
-            let recorded = match self.persist_handle(&handle).await {
+            // Keep `durable_resume_pending` on the replacement handle until the new
+            // A2A task id is stored in `set_a2a_task_id`, so a stop between launch
+            // and the first `Started` event resumes from the journal instead of
+            // restarting without `resume` or hitting a messageId conflict (§8.7).
+            let pending_handle = Handle(mark_resume_pending(Some(&handle.0)));
+            let recorded = match self.persist_handle(&pending_handle).await {
                 Ok(()) => self.confirm_claim().await,
                 Err(err) => Err(err),
             };
@@ -2963,16 +2968,29 @@ impl Supervisor {
     }
 
     /// Persists the agent-side task id before the task reaches `running` (§8.5).
+    /// Also removes any `durable_resume_pending` marker from `backend_handle`
+    /// so a later real loss of the replacement spends a resume (§8.7).
     async fn set_a2a_task_id(&mut self, a2a_task_id: &str) -> Result<(), StepError> {
         let task = self.task_id()?;
         let mut tx = self.claimed_tx().await?;
-        tasks::set_a2a_task_id(&mut tx, &task, a2a_task_id)
-            .await
-            .map_err(|err| StepError::Failed(err.to_string()))?;
+        let updated_handle: Option<Value> = sqlx::query_scalar(
+            "UPDATE tasks \
+             SET a2a_task_id = $2, \
+                 backend_handle = backend_handle - 'durable_resume_pending', \
+                 updated_at = now() \
+             WHERE id = $1 \
+             RETURNING backend_handle",
+        )
+        .bind(task.as_str())
+        .bind(a2a_task_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| StepError::Failed(err.to_string()))?;
         tx.commit()
             .await
             .map_err(|err| StepError::Failed(err.to_string()))?;
         self.row.a2a_task_id = Some(a2a_task_id.to_owned());
+        self.row.backend_handle = updated_handle;
         Ok(())
     }
 

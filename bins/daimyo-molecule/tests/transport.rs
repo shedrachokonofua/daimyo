@@ -430,6 +430,52 @@ impl Backend for ObservingBackend {
     }
 }
 
+#[derive(Clone, Default)]
+struct RelaunchGate {
+    hold_first: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+    resumes: Arc<Mutex<Vec<bool>>>,
+}
+
+fn rpc_carries_resume(body: &Value) -> bool {
+    body["params"]["message"]["parts"]
+        .as_array()
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| part["data"]["task"]["resume"].is_object())
+        })
+}
+
+async fn intercept_relaunch_rpc(
+    State(gate): State<RelaunchGate>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if request.method() != Method::POST || !request.uri().path().starts_with("/a2a/") {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, 4 * 1024 * 1024)
+        .await
+        .expect("rpc body");
+    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    if let Some(body) = parsed
+        && body["method"] == "message/stream"
+    {
+        let has_resume = rpc_carries_resume(&body);
+        gate.resumes.lock().expect("lock").push(has_resume);
+        if gate.hold_first.swap(false, Ordering::SeqCst) {
+            gate.held.store(true, Ordering::SeqCst);
+            gate.release.notified().await;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await
+}
+
 #[derive(Clone)]
 struct DeleteCheckState {
     owner_url: String,
@@ -665,13 +711,18 @@ impl World {
         }
     }
 
-    async fn start_replacement_runner(&self) -> support::Runner {
+    async fn start_replacement_runner(&self) -> (support::Runner, RelaunchGate) {
         let (components, _) = support::agent().expect("molecule-agent component required");
         let runner = support::runner(components, "daimyo-molecule-2", 0);
+        let gate = RelaunchGate::default();
         let app = router(App {
             pool: Arc::clone(&runner.pool),
             token: Arc::from(TOKEN),
-        });
+        })
+        .layer(middleware::from_fn_with_state(
+            gate.clone(),
+            intercept_relaunch_rpc,
+        ));
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind replacement runner");
@@ -685,7 +736,7 @@ impl World {
             TOKEN.to_owned(),
         )));
         *self.replacement_backend.lock().expect("lock") = Some(backend);
-        runner
+        (runner, gate)
     }
 
     async fn expire_lease(&self, task: &TaskId) {
@@ -1355,7 +1406,7 @@ async fn run_durable_restart_case(wait_for_run_removal: bool) {
     )
     .await;
     // Relaunch must not depend on the draining runner.
-    let _replacement = world.start_replacement_runner().await;
+    let (_replacement, gate) = world.start_replacement_runner().await;
     *world.expected_cause.lock().expect("lock") = Some(InterruptionCause::DrainTimeout);
     // Simulate a server crash right after committing `resumed` and before
     // `DELETE`: the first `finish` fails and the second `start` is held so
@@ -1440,6 +1491,10 @@ async fn run_durable_restart_case(wait_for_run_removal: bool) {
                 "duplicate cut report must restart once"
             );
             assert!(
+                row.a2a_task_id.is_some(),
+                "replacement must store new a2a_task_id"
+            );
+            assert!(
                 row.backend_handle
                     .as_ref()
                     .and_then(|value| value.get("durable_resume_pending"))
@@ -1480,6 +1535,128 @@ async fn run_durable_restart_case(wait_for_run_removal: bool) {
     assert_eq!(resumed[0]["attempt"], json!(1));
     assert_eq!(resumed[0]["interruption"]["cause"], "drain_timeout");
     assert_eq!(resumed[0]["interruption"]["runner"], RUNNER_NAME);
+    let resumes = gate.resumes.lock().expect("lock").clone();
+    assert!(
+        !resumes.is_empty() && resumes.iter().all(|has| *has),
+        "relaunch messages must carry resume: {resumes:?}"
+    );
+
+    shutdown2.cancel();
+    let _ = loop_task2.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_task_restarts_once_when_stopped_after_persist_handle_before_a2a_id() {
+    let _logs = support::Logs::install(Duration::from_secs(60));
+    let world = World::new(
+        0,
+        Some(DurabilitySpec {
+            on_lost: OnLost::Resume,
+            max_resumes: Some(1),
+        }),
+    )
+    .await;
+    let (_replacement, gate) = world.start_replacement_runner().await;
+    gate.hold_first.store(true, Ordering::SeqCst);
+    *world.expected_cause.lock().expect("lock") = Some(InterruptionCause::DrainTimeout);
+
+    let shutdown1 = CancellationToken::new();
+    let loop_task1 = tokio::spawn(Engine::new(world.deps.clone()).run(shutdown1.clone()));
+
+    let tid = world.create_task("hang dur2").await;
+    world
+        .wait_until_hanging("durable task hanging", || world.upstream.hanging("dur2"))
+        .await;
+
+    let pool_drain = world.runner.pool.clone();
+    let drain_task = tokio::spawn(async move {
+        pool_drain.drain(Duration::from_millis(50)).await;
+    });
+
+    world
+        .wait_for("first relaunch message reached replacement", || {
+            gate.held.load(Ordering::SeqCst)
+        })
+        .await;
+    let row = world.task_row(&tid).await;
+    assert_eq!(row.resumes_used, 1);
+    assert!(
+        row.a2a_task_id.is_none(),
+        "a2a_task_id must still be unset while first Started is held"
+    );
+    assert_eq!(
+        row.backend_handle
+            .as_ref()
+            .and_then(|value| value.get("durable_resume_pending")),
+        Some(&json!(true)),
+        "durable_resume_pending must remain set until a2a_task_id is stored"
+    );
+    assert_eq!(
+        row.backend_handle
+            .as_ref()
+            .and_then(|value| value.get("runnerName")),
+        Some(&json!("daimyo-molecule-2")),
+        "replacement handle must already be persisted"
+    );
+    assert_eq!(
+        gate.resumes.lock().expect("lock").clone(),
+        vec![true],
+        "first relaunch message must carry resume"
+    );
+
+    // Abort supervisor 1 after persist_handle and before set_a2a_task_id.
+    shutdown1.cancel();
+    let _ = loop_task1.await;
+    gate.release.notify_waiters();
+
+    world.expire_lease(&tid).await;
+    let shutdown2 = CancellationToken::new();
+    let loop_task2 = tokio::spawn(Engine::new(world.deps.clone()).run(shutdown2.clone()));
+
+    world.upstream.release("dur2");
+    let mut completed = false;
+    for _ in 0..400 {
+        let row = world.task_row(&tid).await;
+        if row.state == TaskState::Succeeded {
+            assert_eq!(row.resumes_used, 1, "pending resume must restart once");
+            assert!(
+                row.a2a_task_id.is_some(),
+                "replacement must store new a2a_task_id"
+            );
+            assert!(
+                row.backend_handle
+                    .as_ref()
+                    .and_then(|value| value.get("durable_resume_pending"))
+                    .is_none(),
+                "set_a2a_task_id must clear durable_resume_pending"
+            );
+            completed = true;
+            break;
+        }
+        assert_ne!(
+            row.state,
+            TaskState::Lost,
+            "pending resume exhausted max_resumes=1: {:?}",
+            row.failure_message
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        completed,
+        "durable task did not complete after stop between persist_handle and a2a_task_id"
+    );
+
+    drain_task.await.expect("drain task did not panic");
+    let resumed = world.resumed_events(&tid).await;
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["attempt"], json!(1));
+    assert_eq!(resumed[0]["interruption"]["cause"], "drain_timeout");
+    assert_eq!(resumed[0]["interruption"]["runner"], RUNNER_NAME);
+    assert_eq!(
+        gate.resumes.lock().expect("lock").clone(),
+        vec![true, true],
+        "both relaunch messages must carry resume"
+    );
 
     shutdown2.cancel();
     let _ = loop_task2.await;
