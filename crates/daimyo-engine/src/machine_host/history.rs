@@ -573,7 +573,7 @@ async fn transition(
     let payload = json!({"state":snapshot.state,"visit":snapshot.visit});
     if let Some(timeout) = &def.states[&snapshot.state].timeout {
         sqlx::query("INSERT INTO machine_timers(instance_id,org_id,name,kind,due_at,payload)
-            SELECT id,org_id,'@timeout','timeout',waiting_since+$2*interval '1 second',$3 FROM machine_instances WHERE id=$1
+            SELECT id,org_id,'@timeout','timeout',waiting_since+($2+visit_queue_wait_secs)*interval '1 second',$3 FROM machine_instances WHERE id=$1
             ON CONFLICT(instance_id,name) DO UPDATE SET payload=excluded.payload,due_at=machine_timers.due_at")
             .bind(&current.id).bind(timeout.after.as_secs() as f64)
             .bind(&*daimyo_store::jsonb::value(&payload).map_err(unavailable)?).execute(&mut *conn).await.map_err(unavailable)?;

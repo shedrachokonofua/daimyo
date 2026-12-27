@@ -567,9 +567,12 @@ pub struct Commit {
 /// Returns the journal sequence written.
 pub async fn commit(conn: &mut PgConnection, instance: &InstanceRow, c: &Commit) -> Result<i64> {
     let seq: Option<i64> = sqlx::query_scalar(
-        "UPDATE machine_instances SET waiting_since=CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN now() ELSE waiting_since END,
-          snapshot = $3, state = $4, status = $5, version = version + 1, \
-         journal_seq = journal_seq + 1, needs_pump = needs_pump OR $6, updated_at = now() \
+        "UPDATE machine_instances SET
+             waiting_since = CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN now() ELSE waiting_since END,
+             visit_queue_wait_secs = CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN 0 ELSE visit_queue_wait_secs END,
+             visit_turn_started = CASE WHEN snapshot->'visit' IS DISTINCT FROM $3::jsonb->'visit' THEN NULL ELSE visit_turn_started END,
+             snapshot = $3, state = $4, status = $5, version = version + 1, \
+             journal_seq = journal_seq + 1, needs_pump = needs_pump OR $6, updated_at = now() \
          WHERE id = $1 AND version = $2 RETURNING journal_seq",
     )
     .bind(&instance.id)
@@ -859,6 +862,10 @@ pub struct DueTimer {
 /// or skipped while either is locked: a pump holds the instance and then
 /// rewrites the timer, so taking the timer alone and waiting for the
 /// instance closed a lock cycle (found by the `inbox` model).
+///
+/// State `timeout` timers are held back (neither deleted nor delivered) while
+/// the instance's awaited turn waits for a lease-group place or has just left
+/// the queue without starting and its wait has not yet been applied.
 pub async fn take_due_timers(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
@@ -868,7 +875,15 @@ pub async fn take_due_timers(
         "DELETE FROM machine_timers WHERE (instance_id, name) IN \
          (SELECT t.instance_id, t.name FROM machine_timers t \
           JOIN machine_instances i ON i.id = t.instance_id \
-          WHERE t.due_at <= $1 ORDER BY t.due_at \
+          WHERE t.due_at <= $1 \
+            AND (t.kind <> 'timeout' OR i.turn_task IS NULL OR ( \
+                 NOT EXISTS (SELECT 1 FROM leases l \
+                             WHERE l.holder_task_id = i.turn_task AND l.begun_at IS NULL) \
+                 AND NOT EXISTS (SELECT 1 FROM tasks tk \
+                                 WHERE tk.id = i.turn_task AND tk.ended_at IS NOT NULL \
+                                   AND tk.queue_started = false AND NOT tk.queue_wait_applied) \
+            )) \
+          ORDER BY t.due_at \
           LIMIT $2 FOR UPDATE OF t, i SKIP LOCKED) \
          RETURNING instance_id, org_id, name, kind, payload, due_at",
     )
@@ -1253,12 +1268,210 @@ pub async fn journal(
 
 /// Records the turn the machine now waits on (`None` once it ended).
 pub async fn set_turn_task(conn: &mut PgConnection, id: &str, task: Option<&str>) -> Result<()> {
-    sqlx::query("UPDATE machine_instances SET turn_task = $2, turn_seq=CASE WHEN $2::text IS NOT NULL THEN journal_seq END WHERE id = $1")
-        .bind(id)
+    sqlx::query(
+        "UPDATE machine_instances
+         SET turn_task = $2,
+             turn_seq = CASE WHEN $2::text IS NOT NULL THEN journal_seq END,
+             visit_turn_started = CASE
+                 WHEN $2::text IS NULL THEN visit_turn_started
+                 ELSE COALESCE(visit_turn_started, EXISTS (
+                     SELECT 1 FROM tasks t LEFT JOIN leases l ON l.holder_task_id = t.id
+                     WHERE t.id = $2 AND (t.state <> 'pending' OR l.begun_at IS NOT NULL)
+                 ))
+             END
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(task)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Queue-wait metadata captured on a turn task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskQueueInfo {
+    /// Whether the turn started after waiting (`false` if it left the queue unstarted).
+    pub started: bool,
+    /// Whole seconds the turn spent waiting in line for a place.
+    pub waited_secs: i64,
+}
+
+/// Result of applying an unstarted turn's overlapping queue wait to a state visit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovedDeadline {
+    /// Active state whose deadline moved.
+    pub state: String,
+    /// Whole seconds overlapping the current visit that were excluded.
+    pub waited_secs: i64,
+    /// The updated `@timeout` due time, if the state has a timeout timer.
+    pub due_at: Option<DateTime<Utc>>,
+}
+
+/// Reads the queue wait metadata of `task`, returning `None` if it never waited for a place.
+pub async fn task_queue_info(conn: &mut PgConnection, task: &str) -> Result<Option<TaskQueueInfo>> {
+    let row: Option<(Option<bool>, Option<i64>)> =
+        sqlx::query_as("SELECT queue_started, queue_waited_secs FROM tasks WHERE id = $1")
+            .bind(task)
+            .fetch_optional(conn)
+            .await?;
+    Ok(match row {
+        Some((Some(started), Some(waited_secs))) => Some(TaskQueueInfo {
+            started,
+            waited_secs,
+        }),
+        _ => None,
+    })
+}
+
+/// Applies the unstarted queue wait of `task` (overlapping the current state
+/// visit) to `instance`'s `@timeout` timer and `visit_queue_wait_secs`.
+/// Marks `tasks.queue_wait_applied = true` atomically under the caller's
+/// instance lock. Idempotent.
+pub async fn apply_unstarted_queue_wait(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    task: &str,
+) -> Result<Option<MovedDeadline>> {
+    let row: Option<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT queue_entered_at, queue_left_at
+         FROM tasks
+         WHERE id = $1 AND queue_started = false AND NOT queue_wait_applied
+           AND queue_entered_at IS NOT NULL AND queue_left_at IS NOT NULL
+         FOR UPDATE",
+    )
+    .bind(task)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((entered_at, left_at)) = row else {
+        return Ok(None);
+    };
+    let moved: Option<(String, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "WITH span AS (
+             SELECT id, state,
+                    GREATEST($3 - GREATEST($2, waiting_since), interval '0') AS overlap,
+                    GREATEST(0, floor(extract(epoch FROM $3 - GREATEST($2, waiting_since)))::bigint) AS overlap_secs
+             FROM machine_instances WHERE id = $1
+         ),
+         shifted AS (
+             UPDATE machine_timers t
+             SET due_at = t.due_at + s.overlap
+             FROM span s
+             WHERE t.instance_id = s.id AND t.kind = 'timeout'
+             RETURNING t.instance_id, t.due_at
+         ),
+         bumped AS (
+             UPDATE machine_instances m
+             SET visit_queue_wait_secs = m.visit_queue_wait_secs + s.overlap_secs
+             FROM span s
+             WHERE m.id = s.id
+             RETURNING m.id
+         )
+         SELECT s.state, s.overlap_secs, sh.due_at
+         FROM span s
+         JOIN bumped b ON b.id = s.id
+         LEFT JOIN shifted sh ON sh.instance_id = s.id",
+    )
+    .bind(instance_id)
+    .bind(entered_at)
+    .bind(left_at)
+    .fetch_optional(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE tasks SET queue_wait_applied = true WHERE id = $1")
         .bind(task)
+        .execute(&mut *conn)
+        .await?;
+    Ok(moved.map(|(state, waited_secs, due_at)| MovedDeadline {
+        state,
+        waited_secs,
+        due_at,
+    }))
+}
+
+/// Facts needed to emit and deliver a state timeout event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimeoutMeta {
+    /// Total place-wait seconds excluded during the current visit.
+    pub queue_wait_secs: u64,
+    /// `None` when the visit requested no turn; `Some(false)` when it requested
+    /// a turn that had not started; `Some(true)` once a turn started.
+    pub turn_started: Option<bool>,
+    /// `true` when the turn the visit currently waits on has not started.
+    pub queued: bool,
+}
+
+/// Determines whether `task` has actually started, working with or without a
+/// `lifetime: turn` lease group. An explicit `queue_started` recorded by the
+/// lease group takes precedence.
+const TASK_STARTED_SQL: &str = "SELECT CASE
+    WHEN t.queue_started IS NOT NULL THEN t.queue_started
+    ELSE (
+        t.a2a_task_id IS NOT NULL
+        OR t.resumes_used > 0
+        OR t.state IN ('admitted', 'starting', 'running', 'succeeded', 'needs_review', 'timed_out', 'lost')
+        OR (t.state = 'failed' AND COALESCE(t.failure_reason, '') IN (
+            'crash', 'lost', 'timeout', 'budget', 'schema', 'agent_error', 'limits', 'outcome'
+        ))
+        OR EXISTS (
+            SELECT 1 FROM leases l WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL
+        )
+        OR EXISTS (
+            SELECT 1 FROM task_events te
+            WHERE te.task_id = t.id AND te.event->'data'->>'state' = 'running'
+        )
+    )
+END
+FROM tasks t WHERE t.id = $1";
+
+/// Records on the current state visit whether `task` started, so a later
+/// timeout after the turn ends reports `turnStarted: true` even when the
+/// project has no `lifetime: turn` lease group.
+pub async fn record_visit_turn_started(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    task: &str,
+) -> Result<()> {
+    let started: Option<bool> = sqlx::query_scalar(TASK_STARTED_SQL)
+        .bind(task)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(started) = started {
+        sqlx::query(
+            "UPDATE machine_instances
+             SET visit_turn_started = COALESCE(visit_turn_started, false) OR $2
+             WHERE id = $1",
+        )
+        .bind(instance_id)
+        .bind(started)
         .execute(conn)
         .await?;
+    }
     Ok(())
+}
+
+/// Reads the timeout metadata for `instance` under the caller's lock.
+pub async fn timeout_meta(conn: &mut PgConnection, instance: &InstanceRow) -> Result<TimeoutMeta> {
+    let (wait_secs, visit_turn_started): (i64, Option<bool>) = sqlx::query_as(
+        "SELECT visit_queue_wait_secs, visit_turn_started FROM machine_instances WHERE id = $1",
+    )
+    .bind(&instance.id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let (turn_started, queued) = if let Some(task) = instance.turn_task.as_deref() {
+        let started: Option<bool> = sqlx::query_scalar(TASK_STARTED_SQL)
+            .bind(task)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let started = started.unwrap_or(visit_turn_started.unwrap_or(false));
+        (Some(started), !started)
+    } else {
+        (visit_turn_started, false)
+    };
+    Ok(TimeoutMeta {
+        queue_wait_secs: u64::try_from(wait_secs.max(0)).unwrap_or(0),
+        turn_started,
+        queued,
+    })
 }
 
 /// The instance waiting on `task`, if any.

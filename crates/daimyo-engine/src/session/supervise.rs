@@ -849,8 +849,11 @@ impl Guard {
                 Some((self.adopt.remove(0), Delivery::Adopt))
             };
             match next {
-                Some((turn, delivery)) => {
+                Some((mut turn, delivery)) => {
                     if delivery == Delivery::Fresh {
+                        if self.cancel_pending_if_requested(&mut turn).await? {
+                            continue;
+                        }
                         match self.stand(&turn).await? {
                             Standing::Go => {}
                             // Its deadline moved: read it again.
@@ -1061,6 +1064,29 @@ impl Guard {
             .map_err(|e| e.to_string())
     }
 
+    /// Settles a pending turn immediately as `canceled` when cancellation was
+    /// already requested (for example, withdrawn on machine state exit), so it
+    /// neither waits for a lease-group place nor launches a pod.
+    async fn cancel_pending_if_requested(&self, turn: &mut tasks::TaskRow) -> Result<bool, String> {
+        let task = turn.task_id().map_err(|e| format!("{e}"))?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        let canceled = tasks::cancel_requested(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?;
+        tx.commit().await.map_err(|e| e.to_string())?;
+        if !canceled {
+            return Ok(false);
+        }
+        let events = turn_events(turn)?;
+        let admitted = self.admit_pending_input_turn(turn, &events).await?;
+        Ok(!admitted)
+    }
+
     /// Takes the place of `turn` in the project's lease group, or tells where
     /// it stands (INV-LEASE-11).
     async fn stand(&self, turn: &tasks::TaskRow) -> Result<Standing, String> {
@@ -1111,7 +1137,10 @@ impl Guard {
                 .await
                 .map_err(|e| e.to_string())?;
             drop(tx);
-            let Some(turn) = next else { break };
+            let Some(mut turn) = next else { break };
+            if self.cancel_pending_if_requested(&mut turn).await? {
+                continue;
+            }
             if self.stand(&turn).await? != Standing::Wait {
                 break;
             }

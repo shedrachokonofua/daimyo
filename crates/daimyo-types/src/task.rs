@@ -175,11 +175,14 @@ pub enum FailureReason {
     /// A required pinned input (file set or verified object) was missing or
     /// corrupt at launch (§8.6).
     AvailabilityHold,
+    /// Waiting for an agent place in a lease group exceeded at least 2 days
+    /// (or twice `overdueAfter` when longer).
+    NoPlace,
 }
 
 impl FailureReason {
     /// Every failure reason, in declaration order.
-    pub const ALL: [FailureReason; 12] = [
+    pub const ALL: [FailureReason; 13] = [
         FailureReason::Start,
         FailureReason::Crash,
         FailureReason::Lost,
@@ -192,6 +195,7 @@ impl FailureReason {
         FailureReason::Limits,
         FailureReason::Outcome,
         FailureReason::AvailabilityHold,
+        FailureReason::NoPlace,
     ];
 
     /// The message a failure of this reason carries when its cause gave none
@@ -210,6 +214,7 @@ impl FailureReason {
             FailureReason::Limits => "the task exceeded an output limit",
             FailureReason::Outcome => "the outcome was not met",
             FailureReason::AvailabilityHold => "a required input is missing or corrupt",
+            FailureReason::NoPlace => "waiting for an agent place timed out",
         }
     }
 }
@@ -262,6 +267,7 @@ impl FromStr for FailureReason {
             "limits" => Ok(FailureReason::Limits),
             "outcome" => Ok(FailureReason::Outcome),
             "availability_hold" => Ok(FailureReason::AvailabilityHold),
+            "no_place" => Ok(FailureReason::NoPlace),
             other => Err(format!("unknown failure reason {other:?}")),
         }
     }
@@ -282,6 +288,7 @@ impl fmt::Display for FailureReason {
             FailureReason::Limits => "limits",
             FailureReason::Outcome => "outcome",
             FailureReason::AvailabilityHold => "availability_hold",
+            FailureReason::NoPlace => "no_place",
         };
         f.write_str(text)
     }
@@ -381,6 +388,15 @@ mod tests {
             serde_json::to_string(&FailureReason::AgentError).unwrap(),
             "\"agent_error\""
         );
+        assert_eq!(
+            serde_json::to_string(&FailureReason::NoPlace).unwrap(),
+            "\"no_place\""
+        );
+        assert_eq!(
+            "no_place".parse::<FailureReason>().unwrap(),
+            FailureReason::NoPlace
+        );
+        assert_eq!(FailureReason::NoPlace.to_string(), "no_place");
         assert_eq!(serde_json::to_string(&TriggerKind::A2a).unwrap(), "\"a2a\"");
         assert_eq!(TaskState::Running.to_string(), "running");
         assert_eq!(FailureReason::Limits.to_string(), "limits");

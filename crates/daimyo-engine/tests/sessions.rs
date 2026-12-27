@@ -15446,3 +15446,886 @@ async fn turns_in_a_lease_group_run_one_at_a_time() {
     stop_filler.cancel();
     filler.await.unwrap();
 }
+
+/// Captures structured tracing events as JSON-like field maps for assertions
+/// on `machine state timeout fired` and related logs.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<std::sync::Mutex<Vec<serde_json::Map<String, Value>>>>);
+
+impl LogCapture {
+    fn events(&self, message: &str) -> Vec<serde_json::Map<String, Value>> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.get("message").and_then(Value::as_str) == Some(message))
+            .cloned()
+            .collect()
+    }
+}
+
+struct JsonMapVisitor<'a>(&'a mut serde_json::Map<String, Value>);
+
+impl tracing::field::Visit for JsonMapVisitor<'_> {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().to_owned(), json!(value));
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_owned(), json!(format!("{value:?}")));
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut map = serde_json::Map::new();
+        event.record(&mut JsonMapVisitor(&mut map));
+        self.0.lock().unwrap().push(map);
+    }
+}
+
+async fn set_turn_group(harness: &Harness, capacity: u32, overdue_after: Option<&str>) {
+    let mut group = json!({"capacity": capacity, "projects": [PROJECT], "lifetime": "turn"});
+    if let Some(overdue) = overdue_after {
+        group["overdueAfter"] = json!(overdue);
+    }
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE orgs SET spec = spec || $1")
+        .bind(json!({"leaseGroups": {"agents": group}}))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+async fn hold_turn_place(harness: &Harness) -> TaskId {
+    let blocker = TaskId::generate();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+             trigger, principal, deadline)
+         VALUES ($1, $2, $3, $4, 'turn', 'r1', 'admitted', '{}', '{}', 'owner',
+             now() + interval '1 hour')",
+    )
+    .bind(blocker.as_str())
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    daimyo_store::lease_groups::stand(&mut conn, &blocker)
+        .await
+        .unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    daimyo_store::lease_groups::fill(&mut tx, ORG, "agents")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_store::lease_groups::stand(&mut conn, &blocker)
+        .await
+        .unwrap();
+    blocker
+}
+
+async fn finish_task(harness: &Harness, task: &TaskId, state: &str) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE tasks SET state = $2, ended_at = now() WHERE id = $1")
+        .bind(task.as_str())
+        .bind(state)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+}
+
+async fn fill_agents(harness: &Harness) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    daimyo_store::lease_groups::fill(&mut tx, ORG, "agents")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+/// End-to-end proof for (a), (b), and (f) with back-dated clocks and zero sleeps:
+/// a queued turn keeps the full state timeout, two queued turns in one visit
+/// sum their waits, and running past the moved due time fires the timeout with
+/// machine.timedOut and the exact `machine state timeout fired` log line.
+#[tokio::test]
+async fn machine_queue_wait_excludes_deadline_sums_retries_and_logs_timeout() {
+    use tracing_subscriber::prelude::*;
+
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    set_turn_group(&harness, 1, None).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "studying",
+            "data": {"initial": {"retries": "0", "timedOut": "{}"}},
+            "states": {
+                "studying": {
+                    "timeout": {"after": "60s", "to": "timed_out"},
+                    "on": [{
+                        "event": {"kind": "turnEnded", "name": "failed"},
+                        "when": "data.retries < 1",
+                        "assign": {"retries": "data.retries + 1"},
+                        "actions": [{"runTurn": {"input": "{'retry': true}"}}]
+                    }]
+                },
+                "timed_out": {
+                    "on": [{
+                        "event": {"kind": "signal", "name": "read"},
+                        "assign": {"timedOut": "machine.timedOut"},
+                        "to": "done"
+                    }]
+                },
+                "done": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+
+    let blocker1 = hold_turn_place(&harness).await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"attempt": 1}))))
+        .await
+        .expect("created");
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    let t1: TaskId = view.turn_task.clone().unwrap().parse().unwrap();
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    assert_eq!(
+        daimyo_store::lease_groups::stand(&mut conn, &t1)
+            .await
+            .unwrap(),
+        daimyo_store::lease_groups::Standing::Wait
+    );
+    // Back-date wait past the 60s state timeout.
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t1.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_instances SET waiting_since = now() - interval '120 seconds' WHERE id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '60 seconds' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // (a) Reconcile must not time out the machine or emit the fired log.
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+    let still = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(still.state, "studying");
+    assert!(
+        capture
+            .events("machine state timeout fired")
+            .iter()
+            .all(|e| e.get("instance").and_then(Value::as_str) != Some(view.instance_id.as_str())),
+        "must not log fired timeout while turn waits in line"
+    );
+
+    // Free blocker so t1 starts and shifts @timeout to ~now() + 60s.
+    finish_task(&harness, &blocker1, "succeeded").await;
+    fill_agents(&harness).await;
+    assert!(matches!(
+        daimyo_store::lease_groups::stand(&mut conn, &t1)
+            .await
+            .unwrap(),
+        daimyo_store::lease_groups::Standing::Begun { .. }
+    ));
+    let due_after_t1: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT due_at FROM machine_timers WHERE instance_id = $1 AND name = '@timeout'",
+    )
+    .bind(&view.instance_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    let left_t1 = (due_after_t1 - chrono::Utc::now()).num_seconds();
+    assert!(
+        (55..=65).contains(&left_t1),
+        "expected full 60s after t1 wait, got {left_t1}s"
+    );
+    let w1: i64 = sqlx::query_scalar("SELECT queue_waited_secs FROM tasks WHERE id = $1")
+        .bind(t1.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+
+    // (f) t1 fails after starting; machine stays in `studying` and queues t2.
+    let blocker2 = hold_turn_place(&harness).await;
+    finish_task(&harness, &t1, "failed").await;
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+    let after_retry = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(after_retry.state, "studying");
+    assert_eq!(after_retry.data["retries"], json!(1));
+    let t2: TaskId = after_retry.turn_task.clone().unwrap().parse().unwrap();
+    assert_ne!(t1, t2);
+    assert_eq!(
+        daimyo_store::lease_groups::stand(&mut conn, &t2)
+            .await
+            .unwrap(),
+        daimyo_store::lease_groups::Standing::Wait
+    );
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '90 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t2.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_instances SET waiting_since = now() - interval '210 seconds' WHERE id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '30 seconds' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    finish_task(&harness, &blocker2, "succeeded").await;
+    fill_agents(&harness).await;
+    assert!(matches!(
+        daimyo_store::lease_groups::stand(&mut conn, &t2)
+            .await
+            .unwrap(),
+        daimyo_store::lease_groups::Standing::Begun { .. }
+    ));
+    let w2: i64 = sqlx::query_scalar("SELECT queue_waited_secs FROM tasks WHERE id = $1")
+        .bind(t2.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    let expected_wait = w1 + w2;
+
+    // (b) t2 runs past the moved due time -> state times out with sum of waits.
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '1 second' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+    let timed_out = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(timed_out.state, "timed_out");
+    sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("read".into()),
+                input: json!({}),
+                idempotency_key: "read-timed-out".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let done = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(
+        done.data["timedOut"],
+        json!({
+            "state": "studying",
+            "afterSecs": 60,
+            "queueWaitSecs": expected_wait,
+            "turnStarted": true
+        })
+    );
+
+    let fired: Vec<_> = capture
+        .events("machine state timeout fired")
+        .into_iter()
+        .filter(|e| e.get("instance").and_then(Value::as_str) == Some(view.instance_id.as_str()))
+        .collect();
+    assert_eq!(fired.len(), 1, "{fired:?}");
+    assert_eq!(fired[0]["state"], json!("studying"));
+    assert_eq!(fired[0]["afterSecs"], json!(60));
+    assert_eq!(fired[0]["queueWaitSecs"], json!(expected_wait));
+    assert_eq!(fired[0]["turnStarted"], json!(true));
+    assert_eq!(fired[0]["queued"], json!(false));
+}
+
+/// Case (c): waiting past the 2-day no_place floor (not just 2 * overdueAfter)
+/// delivers turnEnded with no_place, queue {started: false, waitedSecs}, no
+/// timeout transition, and no `machine state timeout fired` log.
+#[tokio::test]
+async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
+    use tracing_subscriber::prelude::*;
+
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    set_turn_group(&harness, 0, Some("30s")).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "studying",
+            "data": {"initial": {"ended": "{}"}},
+            "states": {
+                "studying": {
+                    "timeout": {"after": "20s", "to": "timed_out"},
+                    "on": [{
+                        "event": {"kind": "turnEnded", "name": "failed"},
+                        "assign": {"ended": "event.payload"},
+                        "to": "failed"
+                    }]
+                },
+                "timed_out": {"terminal": true},
+                "failed": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    let task: TaskId = view.turn_task.clone().unwrap().parse().unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    assert_eq!(
+        daimyo_store::lease_groups::stand(&mut conn, &task)
+            .await
+            .unwrap(),
+        daimyo_store::lease_groups::Standing::Wait
+    );
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '65 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(task.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '45 seconds' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Short overdueAfter (30s) must not kill the queued turn at 65s.
+    daimyo_engine::places::fill_groups(&harness.deps)
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions
+            .machine(&principal, &created.id)
+            .await
+            .unwrap()
+            .state,
+        "studying"
+    );
+
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '49 hours' WHERE holder_task_id = $1",
+    )
+    .bind(task.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    daimyo_engine::places::fill_groups(&harness.deps)
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+
+    let final_view = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(final_view.state, "failed");
+    assert_eq!(final_view.data["ended"]["outcome"], json!("failed"));
+    assert_eq!(final_view.data["ended"]["result"], Value::Null);
+    assert_eq!(final_view.data["ended"]["taskId"], json!(task.as_str()));
+    let error = final_view.data["ended"]["error"].as_str().expect("error");
+    assert!(error.starts_with("no_place:"), "{error}");
+    assert!(error.contains("agents"), "{error}");
+    assert_eq!(final_view.data["ended"]["queue"]["started"], json!(false));
+    assert!(
+        final_view.data["ended"]["queue"]["waitedSecs"]
+            .as_i64()
+            .unwrap()
+            >= daimyo_store::lease_groups::MIN_NO_PLACE_SECS
+    );
+    let terminal_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_events
+         WHERE task_id = $1
+           AND event->>'type' = 'daimyo.task.state.v1'
+           AND event->'data'->>'state' = 'failed'
+           AND event->'data'->>'reason' = 'no_place'",
+    )
+    .bind(task.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal_events, 1,
+        "no_place must record one terminal state event"
+    );
+    let ledger_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger WHERE task_id = $1")
+        .bind(task.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(ledger_rows, 1, "no_place must settle one ledger row");
+    assert!(
+        capture
+            .events("machine state timeout fired")
+            .iter()
+            .all(|e| e.get("instance").and_then(Value::as_str) != Some(view.instance_id.as_str())),
+        "no_place must not emit machine state timeout fired"
+    );
+}
+
+/// Case (d): leaving a state withdraws never-started turns (including when the
+/// destination only has a bare discard handler), while keeping turns for
+/// meaningful destination turnEnded handlers, self-transitions, same-decision
+/// turns, and already-started turns.
+#[tokio::test]
+async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
+    let cases = [
+        // (destination state definition, target name, expect_canceled)
+        (json!({}), "leave", true),
+        (
+            json!({"on": [{"event": {"kind": "turnEnded"}}]}),
+            "leave",
+            true,
+        ),
+        (
+            json!({"on": [{"event": {"kind": "turnEnded"}, "assign": {"kept": "true"}}]}),
+            "leave",
+            false,
+        ),
+        (
+            json!({"on": [{"event": {"kind": "turnEnded"}, "to": "done"}]}),
+            "leave",
+            false,
+        ),
+        (
+            json!({"on": [{"event": {"kind": "turnEnded"}, "actions": [{"emit": {"name": "seen"}}]}]}),
+            "leave",
+            false,
+        ),
+        (json!({}), "working", false),
+    ];
+
+    for (mut dest, target, expect_canceled) in cases {
+        let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+        set_turn_group(&harness, 1, None).await;
+        if expect_canceled {
+            let after_handler = json!({
+                "event": {"kind": "signal", "name": "after"},
+                "when": "!machine.turnInFlight",
+                "assign": {"ranAfter": "true"}
+            });
+            let on = dest
+                .as_object_mut()
+                .unwrap()
+                .entry("on")
+                .or_insert_with(|| json!([]));
+            on.as_array_mut().unwrap().push(after_handler);
+        }
+        let mut states = serde_json::Map::new();
+        states.insert(
+            "working".into(),
+            json!({
+                "on": [{
+                    "event": {"kind": "signal", "name": "go"},
+                    "to": target
+                }]
+            }),
+        );
+        if target != "working" {
+            states.insert(target.into(), dest);
+        }
+        states.insert("done".into(), json!({"terminal": true}));
+        with_machine(
+            &harness,
+            json!({
+                "initial": "working",
+                "data": {"initial": {"ranAfter": "false"}},
+                "states": Value::Object(states)
+            }),
+        )
+        .await;
+
+        let _blocker = hold_turn_place(&harness).await;
+        let sessions = harness.sessions();
+        let principal = harness.principal();
+        let created = sessions
+            .create(&principal, &harness.create(Some(json!({"n": 1}))))
+            .await
+            .unwrap();
+        let view = sessions.machine(&principal, &created.id).await.unwrap();
+        let queued_task: TaskId = view.turn_task.clone().unwrap().parse().unwrap();
+        let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+        daimyo_store::lease_groups::stand(&mut conn, &queued_task)
+            .await
+            .unwrap();
+
+        sessions
+            .deliver(
+                &principal,
+                &created.id,
+                &daimyo_engine::machine_host::DeliverItem {
+                    kind: "signal".into(),
+                    name: Some("go".into()),
+                    input: json!({}),
+                    idempotency_key: "go-1".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let canceled: bool = sqlx::query_scalar("SELECT cancel_requested FROM tasks WHERE id = $1")
+            .bind(queued_task.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(canceled, expect_canceled, "target={target}");
+        let after = sessions.machine(&principal, &created.id).await.unwrap();
+        assert_eq!(
+            after.turn_in_flight, !expect_canceled,
+            "turnInFlight must match withdrawal outcome for target={target}"
+        );
+        if expect_canceled {
+            sessions
+                .deliver(
+                    &principal,
+                    &created.id,
+                    &daimyo_engine::machine_host::DeliverItem {
+                        kind: "signal".into(),
+                        name: Some("after".into()),
+                        input: json!({}),
+                        idempotency_key: "after-1".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            let after_signal = sessions.machine(&principal, &created.id).await.unwrap();
+            assert_eq!(
+                after_signal.data["ranAfter"],
+                json!(true),
+                "signal guarded by !machine.turnInFlight must run after withdrawal"
+            );
+        }
+    }
+
+    // Same-decision turn survives even when destination has no turnEnded handler.
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "preflight",
+            "states": {
+                "preflight": {
+                    "on": [{
+                        "event": {"kind": "signal", "name": "start"},
+                        "to": "implementing",
+                        "actions": [{"runTurn": {"input": "{'phase': 'impl'}"}}]
+                    }]
+                },
+                "implementing": {},
+                "done": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let old_turn = harness.turns(&created.id).await[0].id.clone();
+    sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("start".into()),
+                input: json!({}),
+                idempotency_key: "start-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let after = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(after.state, "implementing");
+    assert!(
+        after.turn_in_flight,
+        "same-decision turn must keep turnInFlight true"
+    );
+    let new_turn = after.turn_task.expect("same-decision turn kept");
+    assert_ne!(old_turn, new_turn);
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let (old_canceled, new_canceled): (bool, bool) = sqlx::query_as(
+        "SELECT (SELECT cancel_requested FROM tasks WHERE id = $1),
+                (SELECT cancel_requested FROM tasks WHERE id = $2)",
+    )
+    .bind(&old_turn)
+    .bind(&new_turn)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(old_canceled, "old pending turn must be withdrawn");
+    assert!(!new_canceled, "same-decision turn must survive");
+
+    // Started turn is untouched; a second pending turn behind it is withdrawn.
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "working",
+            "states": {
+                "working": {
+                    "busy": {"mode": "queue"},
+                    "on": [
+                        {"event": {"kind": "signal", "name": "more"}, "actions": [{"runTurn": {"input": "{'n': 2}"}}]},
+                        {"event": {"kind": "signal", "name": "leave"}, "to": "left"}
+                    ]
+                },
+                "left": {}
+            }
+        }),
+    )
+    .await;
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let first = harness.turns(&created.id).await[0].id.clone();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE tasks SET state = 'running' WHERE id = $1")
+        .bind(&first)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("more".into()),
+                input: json!({}),
+                idempotency_key: "more-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let second = sessions
+        .machine(&principal, &created.id)
+        .await
+        .unwrap()
+        .turn_task
+        .expect("second queued turn");
+    assert_ne!(first, second);
+    sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("leave".into()),
+                input: json!({}),
+                idempotency_key: "leave-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let (first_canceled, second_canceled): (bool, bool) = sqlx::query_as(
+        "SELECT (SELECT cancel_requested FROM tasks WHERE id = $1),
+                (SELECT cancel_requested FROM tasks WHERE id = $2)",
+    )
+    .bind(&first)
+    .bind(&second)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert!(!first_canceled, "started turn must not be withdrawn");
+    assert!(
+        second_canceled,
+        "pending turn behind running turn must be withdrawn"
+    );
+    let after_leave = sessions.machine(&principal, &created.id).await.unwrap();
+    assert!(
+        after_leave.turn_in_flight,
+        "started turn must keep turnInFlight true"
+    );
+    assert_eq!(
+        after_leave.turn_task.as_deref(),
+        Some(first.as_str()),
+        "turn_task must point back at the running turn"
+    );
+}
+
+/// Regression test: without a `lifetime: turn` lease group, a turn that runs
+/// and fails while the machine stays in the state still records
+/// `turnStarted: true` when the state timeout later fires.
+#[tokio::test]
+async fn timeout_reports_turn_started_true_after_turn_ran_without_lease_group() {
+    use tracing_subscriber::prelude::*;
+
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "studying",
+            "data": {"initial": {"failed": "false", "timedOut": "{}"}},
+            "states": {
+                "studying": {
+                    "timeout": {"after": "60s", "to": "timed_out"},
+                    "on": [{
+                        "event": {"kind": "turnEnded", "name": "failed"},
+                        "assign": {"failed": "true"}
+                    }]
+                },
+                "timed_out": {
+                    "on": [{
+                        "event": {"kind": "signal", "name": "read"},
+                        "assign": {"timedOut": "machine.timedOut"},
+                        "to": "done"
+                    }]
+                },
+                "done": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    let task: TaskId = view.turn_task.clone().unwrap().parse().unwrap();
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE tasks SET state = 'running' WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tasks
+         SET state = 'failed',
+             failure_reason = 'agent_error',
+             failure_message = 'boom',
+             ended_at = now()
+         WHERE id = $1",
+    )
+    .bind(task.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+    let stayed = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(stayed.state, "studying");
+    assert_eq!(stayed.data["failed"], json!(true));
+    assert!(stayed.turn_task.is_none());
+
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '1 second' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+
+    let timed_out = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(timed_out.state, "timed_out");
+    sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("read".into()),
+                input: json!({}),
+                idempotency_key: "read-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let done = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(done.state, "done");
+    assert_eq!(done.data["timedOut"]["state"], json!("studying"));
+    assert_eq!(done.data["timedOut"]["afterSecs"], json!(60));
+    assert_eq!(done.data["timedOut"]["queueWaitSecs"], json!(0));
+    assert_eq!(done.data["timedOut"]["turnStarted"], json!(true));
+
+    let fired: Vec<_> = capture
+        .events("machine state timeout fired")
+        .into_iter()
+        .filter(|e| e.get("instance").and_then(Value::as_str) == Some(view.instance_id.as_str()))
+        .collect();
+    assert_eq!(fired.len(), 1, "expected one timeout fired log");
+    assert_eq!(fired[0].get("state"), Some(&json!("studying")));
+    assert_eq!(fired[0].get("afterSecs"), Some(&json!(60)));
+    assert_eq!(fired[0].get("queueWaitSecs"), Some(&json!(0)));
+    assert_eq!(fired[0].get("turnStarted"), Some(&json!(true)));
+    assert_eq!(fired[0].get("queued"), Some(&json!(false)));
+}
