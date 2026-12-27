@@ -15,7 +15,7 @@ use daimyo_types::crd::{AgentSpec, AgentTrust};
 use daimyo_types::ids::{
     AgentName, OperationName, OrgName, ProjectName, RevisionId, SessionId, SwarmId, TaskId,
 };
-use daimyo_types::swarm::SwarmIdentity;
+use daimyo_types::swarm::{SwarmAuthorKind, SwarmEventKind, SwarmIdentity, SwarmState};
 use daimyo_types::task::{TriggerInfo, TriggerKind};
 use daimyo_types::workload::Workload;
 use futures::StreamExt;
@@ -1978,4 +1978,104 @@ async fn swarm_approval_listing_names_the_machine_host_to_machine_readers_only()
     let (status, page) = fx.json_req("GET", &uri, &metatron, None, None).await;
     assert!(status.is_server_error(), "{status}: {page}");
     assert!(page.get("items").is_none(), "{page}");
+}
+
+#[tokio::test]
+async fn swarm_event_stream_delivers_a_close_that_commits_while_it_reads() {
+    let fx = Fixture::new().await;
+    let metatron = fx.service_token("metatron");
+    let (status, created) = fx
+        .json_req(
+            "POST",
+            &format!("/v1/orgs/{ORG}/projects/{PROJECT}/swarms"),
+            &metatron,
+            Some("sw-close-race"),
+            Some(json!({
+                "ttl": "2h",
+                "budgetUsd": 1.0,
+                "memberTurnBudgetUsd": 1.0,
+                "members": [{ "agent": AGENT, "operation": OPERATION, "alias": "recon" }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "create swarm: {created}");
+    let swarm_id = created["id"].as_str().unwrap().to_owned();
+
+    // The body reads nothing until it is polled below.
+    let request = Request::get(format!("/v1/swarms/{swarm_id}/events"))
+        .header(header::AUTHORIZATION, format!("Bearer {metatron}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = fx.call(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Hold the stream between two of its reads: the state read waits for this
+    // lock, and the close commits before the lock is gone.
+    let mut tx = fx.store.engine_tx().await.unwrap();
+    sqlx::query("LOCK TABLE swarms IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let body = tokio::spawn(response.into_body().collect());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut probe = fx.store.engine_tx().await.unwrap();
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks \
+                 WHERE NOT granted AND relation = 'swarms'::regclass \
+                   AND database = (SELECT oid FROM pg_database \
+                                   WHERE datname = current_database()))",
+            )
+            .fetch_one(&mut *probe)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stream reaches the locked table");
+
+    let id = SwarmId::new(&swarm_id).unwrap();
+    let org = OrgName::new(ORG).unwrap();
+    let project = ProjectName::new(PROJECT).unwrap();
+    for (from, to) in [
+        (SwarmState::Open, SwarmState::Closing),
+        (SwarmState::Closing, SwarmState::Closed),
+    ] {
+        assert!(
+            daimyo_store::swarms::transition(&mut tx, &id, from, to)
+                .await
+                .unwrap()
+        );
+    }
+    daimyo_store::swarms::append_event(
+        &mut tx,
+        &id,
+        &org,
+        &project,
+        SwarmEventKind::State,
+        "owner",
+        SwarmAuthorKind::Service,
+        "service:metatron",
+        json!({ "state": "closed" }),
+        false,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let sse = tokio::time::timeout(Duration::from_secs(5), body)
+        .await
+        .expect("stream ends after the close")
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    let sse = String::from_utf8_lossy(&sse);
+    assert!(
+        sse.contains("\"state\":\"closed\""),
+        "closing event must arrive before stream ends: {sse}"
+    );
 }

@@ -1520,13 +1520,16 @@ async fn swarm_log_page(
     limit: i64,
 ) -> Result<(bool, Vec<SwarmEventDoc>), String> {
     let mut conn = store.engine_conn().await.map_err(|e| e.to_string())?;
-    let rows = daimyo_store::swarms::events_after(&mut conn, swarm_id, after, limit)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Read the state before the events. A close commits both at once, so a
+    // `closed` answer guarantees that the page below sees the closing event.
+    // The other order can end a stream without it.
     let closed = daimyo_store::swarms::get(&mut conn, swarm_id)
         .await
         .map_err(|e| e.to_string())?
         .is_none_or(|row| row.state == SwarmState::Closed);
+    let rows = daimyo_store::swarms::events_after(&mut conn, swarm_id, after, limit)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut docs = Vec::with_capacity(rows.len());
     for row in rows {
         docs.push(SwarmEventDoc {
