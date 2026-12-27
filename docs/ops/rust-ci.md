@@ -1,26 +1,36 @@
 # Rust CI
 
-The build and Clippy jobs run the whole workspace. Each job holds a separate
-directory lock in the runner's existing `/ci/tmp` volume. A slot belongs to
-one project, ref protection level and job type on one node. Jobs on other
-nodes warm their own slots. No job waits for another job's lock.
+Build and Clippy check the whole workspace using the pinned
+`so/ci-templates` Rust cache component. Each runner locks a separate slot
+per project, protection level and job. Unprotected jobs use `/ci/tmp`.
+Protected jobs use their own runner's `/var/cache/cargo` mount. The two
+volumes have different owners and backing directories. No job waits on a
+busy slot. GitLab archives remain disabled for these two jobs.
 
-The checkout in `/ci/builds` is new on every run. The job uses rsync checksums
-to copy changes to a stable path, preserving timestamps on unchanged inputs.
-Cargo then decides which crates need to rebuild. The slot also holds Cargo's
-home and target directory. Changes to the toolchain, Rust flags, SQLx metadata,
-migrations, Cargo configuration or Molecule preparation reset the slot.
+Each job keeps its own checkout, Cargo configuration and credentials.
+The slot stores compiled output and registry downloads separately. Unchanged
+source files in both Daimyo and the prepared Molecule checkout recover their
+previous timestamps by content. Cargo checks dependencies and flags.
+`crates/daimyo-store/build.rs` watches the migrations directory. The cache
+timestamps the directory by membership and content so deletes, renames and
+branch reversions rebuild the embedded SQLx migrations. A change to offline
+`.sqlx` metadata, Cargo configuration, compiler or checkout path resets
+compiled output while keeping registry downloads.
 
 ## Troubleshooting
 
-- The job log says either `Cargo using node-local` or `Cargo using job storage`.
+- The job log says either `Rust cache enabled` or `Cargo using job storage`.
   Job storage means the cache is disabled, busy, unavailable or low on space.
   Set `DAIMYO_LOCAL_CACHE=0` for a clean run.
-- The build keeps incremental state for the engine and API. Above 8 GiB it
-  drops incremental data first and clears the slot if still oversized. With less than
-  16 GiB free it clears its own locked slot and uses job storage. These checks
-  happen at job start. The runner removes idle temporary directories after
-  24 hours. Test jobs continue using GitLab cache archives.
+- The build keeps incremental state for the engine and API. Above 8 GiB
+  it drops incremental data first and clears only the target if still
+  oversized. Admission reserves 80 GiB for the build host, 16 GiB for
+  the two possible writers in the other lane and 8 GiB per active slot
+  in this one. Low space leaves the warm slot intact. The MR volume
+  reaps idle slots after 24 hours. Protected slots persist on their own
+  volume. Tests continue using their separate GitLab cache archives.
+- Heavy jobs retry once for a GitLab runner system failure. A compiler,
+  service or test failure remains visible and gets no automatic retry.
 - If `deploy/ci` changes, run `bash scripts/check-ci-image.sh` to print the
   new `DAIMYO_CI_INPUTS` value for `.gitlab-ci.yml`. The changing pipeline uses
   its SHA image. Subsequent pipelines use the content tag published on main
@@ -49,3 +59,16 @@ partition that selection. A binaries-only pipeline has one combined job.
 
 Compare cache restore, script and archive durations separately in the
 GitLab trace. Measure the full pipeline separately from the build job.
+
+## Protected images
+
+Protected tags rebuild every image. On main, test directories, benches,
+examples and property-test regressions do not trigger a native or Molecule
+compilation. The existing `tag-unchanged` job still publishes each release
+image under the commit SHA. A missing source tag fails publication.
+Builds already required by a commit stay non-interruptible. In particular,
+`daimyoctl` embeds its matching sidecar revision.
+
+Run `bash scripts/check-molecule-inputs.sh` after a workspace debug build.
+It checks the Molecule dependency graph, rejects unknown package directories
+and checks the five binaries' compiler dependency files for test inputs.

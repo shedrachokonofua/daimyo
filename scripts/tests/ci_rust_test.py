@@ -12,6 +12,13 @@ import ci_rust as ci  # noqa: E402
 
 
 class Migrations(unittest.TestCase):
+    def test_cargo_tracks_the_whole_embedded_directory(self):
+        # This declaration is what allows CI to keep the dependency target
+        # across added and removed migrations.
+        root = Path(__file__).resolve().parents[2]
+        build = root / ci.MIGRATIONS.parent / "build.rs"
+        self.assertIn('println!("cargo:rerun-if-changed=migrations");', build.read_text())
+
     def check(self, *files):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

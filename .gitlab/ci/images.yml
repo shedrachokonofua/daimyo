@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    ref: &ci-templates be0e244442fcbf0dfbc6aaf17fe1972aed7168d1
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates
@@ -19,6 +19,9 @@ include:
             - deploy/ci/**
       protected_rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  - project: so/ci-templates
+    ref: *ci-templates
+    file: /templates/rust-cache/template.yml
   - project: so/ci-templates
     ref: *ci-templates
     file: /templates-v2/oci-promote/template.yml
@@ -74,6 +77,7 @@ include:
       image: daimyo-native-binaries
       digest_var: DAIMYO_NATIVE_BINARIES_IMAGE
       target: native-binaries
+      needs: [rust-preflight]
       branch_tag: ""
       build_args: |
         DAIMYO_COOK=native
@@ -88,11 +92,12 @@ include:
         - harness/molecule/patches/**/*
         - rust-toolchain.toml
         - .sqlx/**/*
-        - crates/**/*
-        - bins/*/Cargo.toml
-        - bins/daimyo-server/**/*
-        - bins/daimyo-sidecar/**/*
-        - bins/daimyoctl/**/*
+        # Keep top-level package inputs (manifests, build.rs, Cedar) and
+        # release source trees. Test-only merges reuse the published images.
+        - crates/*/*
+        - crates/*/{src,migrations}/**/*
+        - bins/*/*
+        - bins/{daimyo-exec,daimyo-server,daimyo-sidecar,daimyoctl}/src/**/*
         - Dockerfile
         - .dockerignore
   - local: .gitlab/ci/image.yml
@@ -137,6 +142,7 @@ include:
       image: daimyo-molecule
       digest_var: DAIMYO_MOLECULE_IMAGE
       target: molecule
+      needs: [rust-preflight]
       build_args: |
         DAIMYO_COOK=molecule
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
@@ -150,21 +156,22 @@ include:
         - Dockerfile
         - .dockerignore
         - .sqlx/**/*
-        - bins/*/Cargo.toml
-        - crates/*/Cargo.toml
-        - bins/daimyo-exec/**/*
-        - bins/daimyo-molecule/**/*
-        - bins/daimyo-sidecar/**/*
-        - crates/daimyo-a2a/**/*
-        - crates/daimyo-archive/**/*
-        - crates/daimyo-expr/**/*
-        - crates/daimyo-kernel/**/*
-        - crates/daimyo-launcher/**/*
-        - crates/daimyo-store/**/*
-        - crates/daimyo-supervise/**/*
-        - crates/daimyo-telemetry/**/*
-        - crates/daimyo-types/**/*
-        - crates/daimyo-workload/**/*
+        - bins/*/*
+        - crates/*/*
+        - bins/daimyo-exec/src/**/*
+        - bins/daimyo-molecule/src/**/*
+        - bins/daimyo-sidecar/src/**/*
+        - crates/daimyo-a2a/src/**/*
+        - crates/daimyo-archive/src/**/*
+        - crates/daimyo-expr/src/**/*
+        - crates/daimyo-kernel/src/**/*
+        - crates/daimyo-launcher/src/**/*
+        - crates/daimyo-store/src/**/*
+        - crates/daimyo-store/migrations/**/*
+        - crates/daimyo-supervise/src/**/*
+        - crates/daimyo-telemetry/src/**/*
+        - crates/daimyo-types/src/**/*
+        - crates/daimyo-workload/src/**/*
 
   - local: .gitlab/ci/image.yml
     inputs:
