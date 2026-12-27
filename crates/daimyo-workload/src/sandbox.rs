@@ -1215,15 +1215,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unkeyed_create_retries_named_503_but_not_bare_503() {
+    async fn unkeyed_create_never_retries_503_with_or_without_retry_after() {
         let named_503 = http_json(
             "503 Service Unavailable",
             "Retry-After: 0\r\n",
             &json!({"title": "Unavailable", "retry_after": 0}),
         );
-        let ok = http_json("200 OK", "", &json!({"id": "sbx-after-503"}));
-        let (ep1, seen1, s1) = mock_create_server(vec![Some(named_503), Some(ok)]).await;
-        let res = send_create_with_policy(
+        let (ep1, seen1, s1) = mock_create_server(vec![Some(named_503)]).await;
+        let err1 = send_create_with_policy(
             &reqwest::Client::new(),
             &ep1,
             "v1/orgs/personal/sandboxes",
@@ -1232,9 +1231,13 @@ mod tests {
             &fast_policy(),
         )
         .await
-        .unwrap();
-        assert_eq!(res["id"], "sbx-after-503");
-        assert_eq!(seen1.lock().await.len(), 2);
+        .unwrap_err();
+        assert_eq!(
+            err1.status(),
+            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(err1.retry_after(), Some(Duration::ZERO));
+        assert_eq!(seen1.lock().await.len(), 1);
         s1.await.unwrap();
 
         let bare_503 = http_json(
@@ -1243,7 +1246,7 @@ mod tests {
             &json!({"title": "Unavailable"}),
         );
         let (ep2, seen2, s2) = mock_create_server(vec![Some(bare_503)]).await;
-        let err = send_create_with_policy(
+        let err2 = send_create_with_policy(
             &reqwest::Client::new(),
             &ep2,
             "v1/orgs/personal/sandboxes",
@@ -1253,8 +1256,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(err.status(), Some(reqwest::StatusCode::SERVICE_UNAVAILABLE));
-        assert_eq!(err.retry_after(), None);
+        assert_eq!(
+            err2.status(),
+            Some(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(err2.retry_after(), None);
         assert_eq!(seen2.lock().await.len(), 1);
         s2.await.unwrap();
     }
@@ -1300,7 +1306,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keyed_create_retries_bare_503_with_same_idempotency_key() {
+    async fn keyed_create_retries_503_honoring_retry_after_with_same_idempotency_key() {
+        let named_503 = http_json(
+            "503 Service Unavailable",
+            "Retry-After: 1\r\n",
+            &json!({"title": "Unavailable", "retry_after": 1}),
+        );
+        let ok_named = http_json("200 OK", "", &json!({"id": "sbx-keyed-named-503"}));
+        let (ep1, seen1, s1) = mock_create_server(vec![Some(named_503), Some(ok_named)]).await;
+        let started = Instant::now();
+        let res1 = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep1,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            Some("idem-named-503"),
+            &fast_policy(),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(res1["id"], "sbx-keyed-named-503");
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "must wait at least Retry-After lower bound, waited {elapsed:?}"
+        );
+        assert_eq!(
+            *seen1.lock().await,
+            vec![
+                Some("idem-named-503".to_owned()),
+                Some("idem-named-503".to_owned())
+            ]
+        );
+        s1.await.unwrap();
+
         let bare_503 = http_json(
             "503 Service Unavailable",
             "",

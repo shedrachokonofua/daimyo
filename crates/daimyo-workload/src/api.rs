@@ -85,20 +85,19 @@ impl ApiError {
 
     /// Whether retrying a request **without** an `Idempotency-Key` is safe.
     ///
-    /// True only when the server explicitly signaled rejection/retryability:
-    /// `429 Too Many Requests` (quota/rate gate before creating) or
-    /// `503 Service Unavailable` carrying a parsed `Retry-After` directive
-    /// (matching `daimyo-api`'s contract). Ambiguous transport failures and
-    /// bare `503` responses without `Retry-After` return `false`.
+    /// True only for `429 Too Many Requests` (pre-commit quota/rate gate).
+    /// `503 Service Unavailable` — even when carrying `Retry-After` — is not
+    /// safe to retry unkeyed: `ApiError` does not know the HTTP method, and
+    /// `daimyo-sandbox` attaches `retry_after` to every `Unavailable` error,
+    /// including post-commit failures (`tx.commit()`, `mark_ready()`, pod
+    /// launch, and post-launch `sandboxes::get()`). Attach an
+    /// `Idempotency-Key` (see [`Self::is_safe_idempotent_retry`]) to retry
+    /// `503` or transport failures safely.
     pub fn is_safe_unkeyed_retry(&self) -> bool {
         matches!(
             self,
             Self::Http {
                 status: reqwest::StatusCode::TOO_MANY_REQUESTS,
-                ..
-            } | Self::Http {
-                status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
-                retry_after: Some(_),
                 ..
             }
         )
@@ -571,7 +570,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status(), Some(StatusCode::SERVICE_UNAVAILABLE));
         assert_eq!(err.retry_after(), Some(Duration::from_secs(60)));
-        assert!(err.is_safe_unkeyed_retry());
+        assert!(!err.is_safe_unkeyed_retry());
         assert!(err.is_safe_idempotent_retry());
 
         let (ep_bare, client_bare) =
