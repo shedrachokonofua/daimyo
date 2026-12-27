@@ -2596,15 +2596,30 @@ mod save_record_tests {
                 "{error:?}"
             );
             let save = log.save();
-            assert_eq!(save["outcome"], "failure", "{save}");
-            assert_eq!(save["failure_stage"], stage, "{save}");
-            assert_eq!(save["save_kind"], "incremental");
-            assert_eq!(save["files_scanned"], 1);
-            assert!(save["bytes_packed"].as_u64().unwrap() > 0, "{save}");
-            assert_eq!(save["duration_us"], 1_300_000, "{save}");
-            assert_eq!(save["cpu_us"], 31_000, "{save}");
-            assert_eq!(save["unavailable_fields"], "[]");
-            assert!(!save.to_string().contains("403"), "{save}");
+            // Only the stage may describe the failure. A timestamp or a byte
+            // count can legitimately contain the digits of the HTTP status.
+            let timestamp = save["timestamp"].as_str().unwrap();
+            chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
+            let bytes = save["bytes_packed"].as_u64().unwrap();
+            assert!(bytes > 0, "{save}");
+            assert_eq!(
+                save,
+                json!({
+                    "timestamp": timestamp,
+                    "level": "INFO",
+                    "target": "daimyo_sidecar::measurements",
+                    "event": "workspace_save",
+                    "outcome": "failure",
+                    "failure_stage": stage,
+                    "save_kind": "incremental",
+                    "files_scanned": 1,
+                    "bytes_packed": bytes,
+                    "duration_us": 1_300_000,
+                    "cpu_us": 31_000,
+                    "cpu_scope": "scan_pack_threads",
+                    "unavailable_fields": "[]",
+                })
+            );
             assert_eq!(pod.journal.committed_position(), committed);
             assert_eq!(pod.journal.committed_manifest_sha256(), manifest);
             assert!(pod.journal.manifest_clone().chains[0].increments.is_empty());
