@@ -21,6 +21,7 @@
           - scripts/prepare-molecule.sh
           - scripts/build-native-images.sh
           - scripts/check-molecule-inputs.sh
+          - scripts/check-migrations.sh
           - scripts/ci-cargo.sh
           - scripts/ci-libtest-threads.sh
           - scripts/ci_rust.py
@@ -145,7 +146,13 @@ rust-preflight:
   stage: check
   script:
     - python3 scripts/ci_rust.py check
+    - bash scripts/check-migrations.sh
+    - bash scripts/prepare-molecule.sh --print-revision > molecule-rev.txt
     - python3 scripts/ci_rust.py plan
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - molecule-rev.txt
 
 # Expanded from workflow:rules in .gitlab-ci.yml so tags resolve at pipeline
 # creation (job-level rules:variables do not expand in tags). Never set

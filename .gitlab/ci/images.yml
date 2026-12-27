@@ -150,7 +150,8 @@ include:
       build_args: |
         DAIMYO_COOK=molecule
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
-      paths:
+        DAIMYO_GIT_SHA=$CI_COMMIT_SHA
+      paths: &molecule-paths
         - Cargo.toml
         - Cargo.lock
         - .cargo/config.toml
@@ -424,6 +425,151 @@ build:daimyo-native:
 # 8654 hit the 1h default with the image built but not yet pushed.
 build:daimyo-molecule:
   timeout: 2h
+
+# Verify the pushed linux/amd64 Molecule runner digest, embedded agent
+# component, Molecule source revision, and Daimyo source SHA together, and
+# publish one immutable JSON artifact record.
+molecule-artifact:
+  stage: publish
+  tags: [build-stack-medium]
+  image:
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.4.0@sha256:ea80add98bd3d4199c18e6cf75d2e7d71235c8f0ec4cda8db4e595bac100ec19
+    entrypoint: [""]
+  interruptible: false
+  needs:
+    - job: build:daimyo-molecule
+      artifacts: true
+    - job: rust-preflight
+      artifacts: true
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        paths: *molecule-paths
+  script:
+    - |
+      set -eu
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      # Public registry: verify unauthenticated pullability just like consumers.
+      export DOCKER_CONFIG="$tmp/docker"
+      mkdir -p "$DOCKER_CONFIG"
+
+      expected_repo="${CI_REGISTRY_IMAGE}/daimyo-molecule"
+      case "${DAIMYO_MOLECULE_IMAGE_DIGEST:-}" in
+        sha256:*)
+          digest_hex="${DAIMYO_MOLECULE_IMAGE_DIGEST#sha256:}"
+          [ "${#digest_hex}" -eq 64 ] && [ -z "$(printf '%s' "$digest_hex" | tr -d '0-9a-f')" ] || {
+            echo "Invalid DAIMYO_MOLECULE_IMAGE_DIGEST: ${DAIMYO_MOLECULE_IMAGE_DIGEST}" >&2
+            exit 1
+          }
+          ;;
+        *)
+          echo "Missing or invalid DAIMYO_MOLECULE_IMAGE_DIGEST: ${DAIMYO_MOLECULE_IMAGE_DIGEST:-}" >&2
+          exit 1
+          ;;
+      esac
+      expected_image="${expected_repo}@${DAIMYO_MOLECULE_IMAGE_DIGEST}"
+      if [ "${DAIMYO_MOLECULE_IMAGE:-}" != "$expected_image" ]; then
+        echo "DAIMYO_MOLECULE_IMAGE (${DAIMYO_MOLECULE_IMAGE:-}) != $expected_image" >&2
+        exit 1
+      fi
+
+      expected_molecule_rev="$(tr -d '\r\n' < molecule-rev.txt)"
+      [ "${#expected_molecule_rev}" -eq 40 ] && [ -z "$(printf '%s' "$expected_molecule_rev" | tr -d '0-9a-f')" ] || {
+        echo "Invalid molecule-rev.txt: $expected_molecule_rev" >&2
+        exit 1
+      }
+
+      skopeo inspect --override-os linux --override-arch amd64 "docker://${expected_image}" > "$tmp/inspect.json"
+      jq -e \
+        --arg digest "$DAIMYO_MOLECULE_IMAGE_DIGEST" \
+        --arg sha "$CI_COMMIT_SHA" '
+        .Os == "linux" and
+        .Architecture == "amd64" and
+        .Digest == $digest and
+        ((.Labels // {})["org.opencontainers.image.revision"] == $sha)
+      ' "$tmp/inspect.json" >/dev/null || {
+        echo "Image metadata verification failed for ${expected_image}:" >&2
+        jq '{Os, Architecture, Digest, revision: (.Labels // {})["org.opencontainers.image.revision"]}' "$tmp/inspect.json" >&2
+        exit 1
+      }
+
+      skopeo copy --override-os linux --override-arch amd64 "docker://${expected_image}" "dir:$tmp/img"
+      extract_from_layers() {
+        target="$1"
+        out="$2"
+        # Scan topmost layer first so overrides match OCI layer semantics.
+        for entry in $(jq -r '.layers | reverse | .[] | "\(.mediaType)|\(.digest)"' "$tmp/img/manifest.json"); do
+          media="${entry%%|*}"
+          ldigest="${entry#*|}"
+          blob="$tmp/img/${ldigest#sha256:}"
+          case "$media" in
+            *+gzip|*gzip) tar_flag="-z" ;;
+            *.tar) tar_flag="" ;;
+            *) echo "Unsupported layer mediaType: $media" >&2; exit 1 ;;
+          esac
+          tar $tar_flag -tf "$blob" > "$tmp/tar.list"
+          member="$(awk -v t="$target" '$0 == t || $0 == "./" t { print; exit }' "$tmp/tar.list")"
+          if [ -n "$member" ]; then
+            tar $tar_flag -xOf "$blob" "$member" > "$out"
+            return 0
+          fi
+        done
+        return 1
+      }
+
+      extract_from_layers "opt/molecule/components/agents/molecule-agent.sha256" "$tmp/agent.sha256" || {
+        echo "Missing opt/molecule/components/agents/molecule-agent.sha256 in ${expected_image}" >&2
+        exit 1
+      }
+      extract_from_layers "opt/molecule/components/agents/molecule-agent.wasm" "$tmp/agent.wasm" || {
+        echo "Missing opt/molecule/components/agents/molecule-agent.wasm in ${expected_image}" >&2
+        exit 1
+      }
+      extract_from_layers "opt/molecule/molecule-source.rev" "$tmp/image-molecule.rev" || {
+        echo "Missing opt/molecule/molecule-source.rev in ${expected_image}" >&2
+        exit 1
+      }
+
+      agent_component="$(tr -d '\r\n' < "$tmp/agent.sha256")"
+      computed_component="molecule-agent@sha256:$(sha256sum "$tmp/agent.wasm" | cut -d' ' -f1)"
+      if [ "$agent_component" != "$computed_component" ]; then
+        echo "Agent pin file ($agent_component) != sha256(molecule-agent.wasm) ($computed_component)" >&2
+        exit 1
+      fi
+
+      image_molecule_rev="$(tr -d '\r\n' < "$tmp/image-molecule.rev")"
+      if [ "$image_molecule_rev" != "$expected_molecule_rev" ]; then
+        echo "Image molecule-source.rev ($image_molecule_rev) != Cargo.toml ($expected_molecule_rev)" >&2
+        exit 1
+      fi
+
+      jq -n \
+        --arg platform "linux/amd64" \
+        --arg repository "$expected_repo" \
+        --arg image "$expected_image" \
+        --arg image_digest "$DAIMYO_MOLECULE_IMAGE_DIGEST" \
+        --arg agent_component "$agent_component" \
+        --arg source_sha "$CI_COMMIT_SHA" \
+        --arg molecule_rev "$image_molecule_rev" \
+        '{
+          schema_version: 1,
+          platform: $platform,
+          repository: $repository,
+          image: $image,
+          image_digest: $image_digest,
+          agent_component: $agent_component,
+          source_sha: $source_sha,
+          molecule_rev: $molecule_rev
+        }' > molecule-artifact.json
+      cat molecule-artifact.json
+  artifacts:
+    expire_in: never
+    paths:
+      - molecule-artifact.json
 
 # helm-test already covers deploy/helm/daimyo render invariants; disable duplicate chart:check.
 chart:check:

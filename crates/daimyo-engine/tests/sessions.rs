@@ -10628,9 +10628,23 @@ async fn a_conversation_rewind_keeps_the_workspace() {
 
 #[tokio::test]
 async fn rewinding_while_a_turn_runs_conflicts() {
-    let (harness, _, deps, sessions, id) = rewind_setup().await;
-    let (engine, shutdown) = start(deps);
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let (harness, backend, deps, sessions, id) = rewind_setup().await;
+    // Hold the third turn open through the rewind. The recording agent can
+    // otherwise finish before the request even reaches the busy check.
+    let (agent, release) = agent::ScriptedAgent::spawn_gated().await;
+    let mut worker = with_cfg(&deps, |_| {});
+    Arc::get_mut(&mut worker).unwrap().backend = Arc::new(BlockingBackend {
+        url: agent.url().clone(),
+    });
+    let (engine, shutdown) = start(worker);
     send(&sessions, &harness, &id, 3).await;
+    until_turn(&harness, &id, |turn| {
+        numbered(turn, 3) && turn.state == TaskState::Running
+    })
+    .await;
+    let finishes = backend.finishes.load(SeqCst);
     let problem = sessions
         .rewind(
             &harness.principal(),
@@ -10645,6 +10659,16 @@ async fn rewinding_while_a_turn_runs_conflicts() {
         .await
         .expect_err("a running turn refuses the rewind");
     assert_eq!(problem.kind, ProblemKind::Conflict);
+    assert_eq!(
+        backend.finishes.load(SeqCst),
+        finishes,
+        "rewind must not stop a busy pod"
+    );
+    release.notify_one();
+    until_turn(&harness, &id, |turn| {
+        numbered(turn, 3) && turn.state == TaskState::Succeeded
+    })
+    .await;
     shutdown.cancel();
     engine.await.expect("stops");
 }
