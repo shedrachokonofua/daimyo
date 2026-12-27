@@ -1404,3 +1404,142 @@ async fn machine_awaited_turn_past_twice_overdue_ends_no_place() {
         .unwrap();
     assert_eq!(plain_state, "pending");
 }
+
+/// Regression test for priority inversion under `SKIP LOCKED`: when a higher-
+/// priority waiter's lease row is locked during `fill()`, `fill()` must not
+/// skip it and grant a lower-priority waiter.
+#[tokio::test]
+async fn fill_does_not_skip_locked_urgent_waiter_for_lower_priority() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let late = TaskId::generate();
+    let urgent = TaskId::generate();
+    insert_turn(&mut db.conn, late.as_str(), "pending").await;
+    insert_turn(&mut db.conn, urgent.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &late).await.unwrap();
+    groups::stand(&mut db.conn, &urgent).await.unwrap();
+    groups::set_rank(
+        &mut db.conn,
+        ORG,
+        groups::Ranked::Task(urgent.as_str()),
+        Some(1),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Hold a row lock on the urgent waiter's lease on a second connection.
+    let mut lock_conn = PgConnection::connect(&db.url).await.unwrap();
+    let mut lock_tx = lock_conn.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM leases WHERE holder_task_id = $1 FOR UPDATE")
+        .bind(urgent.as_str())
+        .fetch_one(&mut *lock_tx)
+        .await
+        .unwrap();
+
+    db.fill().await;
+
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT holder_task_id, status FROM leases WHERE scope_id = $1 ORDER BY priority, holder_task_id",
+    )
+    .bind(AGENTS)
+    .fetch_all(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            (urgent.as_str().to_owned(), "waiting".to_owned()),
+            (late.as_str().to_owned(), "waiting".to_owned()),
+        ],
+        "fill must not grant late while urgent is locked"
+    );
+
+    lock_tx.commit().await.unwrap();
+    db.fill().await;
+
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT holder_task_id, status FROM leases WHERE scope_id = $1 ORDER BY priority, holder_task_id",
+    )
+    .bind(AGENTS)
+    .fetch_all(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            (urgent.as_str().to_owned(), "held".to_owned()),
+            (late.as_str().to_owned(), "waiting".to_owned()),
+        ],
+        "once unlocked, urgent must get the place first"
+    );
+}
+
+/// Regression test for stale rank overwrite in `stand()`: a concurrent
+/// `set_rank(Task)` must not be overwritten back to the old priority.
+#[tokio::test]
+async fn stand_refresh_does_not_overwrite_concurrent_rank_change() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let urgent = TaskId::generate();
+    insert_turn(&mut db.conn, urgent.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &urgent).await.unwrap();
+
+    let url_rank = db.url.clone();
+    let url_stand = db.url.clone();
+    let url_obs = db.url.clone();
+    let task_id = urgent.clone();
+
+    let mut rank_conn = PgConnection::connect(&url_rank).await.unwrap();
+    let mut rank_tx = rank_conn.begin().await.unwrap();
+    groups::set_rank(
+        &mut rank_tx,
+        ORG,
+        groups::Ranked::Task(urgent.as_str()),
+        Some(1),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut stand_conn = PgConnection::connect(&url_stand).await.unwrap();
+    let stand_handle =
+        tokio::spawn(async move { groups::stand(&mut stand_conn, &task_id).await.unwrap() });
+
+    // Wait until `stand()` blocks on the task row lock held by `rank_tx`.
+    let mut obs_conn = PgConnection::connect(&url_obs).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut blocked = false;
+    while tokio::time::Instant::now() < deadline {
+        blocked = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FOR SHARE%'
+             )",
+        )
+        .fetch_one(&mut obs_conn)
+        .await
+        .unwrap();
+        if blocked {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(blocked, "stand() must wait for task lock held by set_rank");
+
+    rank_tx.commit().await.unwrap();
+    stand_handle.await.unwrap();
+
+    let priority: i16 = sqlx::query_scalar("SELECT priority FROM leases WHERE holder_task_id = $1")
+        .bind(urgent.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert_eq!(priority, 1, "stand() must preserve newly committed rank");
+}

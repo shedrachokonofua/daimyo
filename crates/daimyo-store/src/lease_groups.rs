@@ -109,6 +109,13 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
             Ok(Standing::Wait)
         }
         (Some(group), Some(_), _) => {
+            // Lock the task row before reading its rank so a concurrent
+            // `set_rank(Task)` cannot commit between `ranks()` and the update
+            // and be overwritten with a stale priority.
+            sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR SHARE")
+                .bind(task.as_str())
+                .fetch_optional(&mut *conn)
+                .await?;
             // Its group, and what ranks it, may have changed since it joined:
             // a workflow names the task of a step after it was admitted.
             let rank = ranks(conn, &[task.to_string()])
@@ -138,6 +145,10 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
 /// Puts a turn in line. The lock on the task makes its end wait or be seen: a
 /// place added beside the end would outlive the turn, and nothing removes it.
 async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE")
+        .bind(task.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
     let rank = ranks(conn, &[task.to_string()])
         .await?
         .remove(task.as_str())
@@ -430,6 +441,29 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
     .fetch_all(&mut *conn)
     .await?;
     if waiting.is_empty() {
+        return Ok(waited);
+    }
+    // Keep `SKIP LOCKED` so `fill` never deadlocks with `put`, but do not
+    // grant a lower-priority waiter past a locked waiting row; retry instead.
+    let locked_ids: Vec<String> = waiting.iter().map(|c| c.id.clone()).collect();
+    let skipped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM leases l
+             WHERE l.org_id = $1 AND l.scope_kind = 'group' AND l.scope_id = $2
+               AND l.status = 'waiting'
+               AND NOT EXISTS (
+                   SELECT 1 FROM tasks t WHERE t.id = l.holder_task_id AND t.cancel_requested
+               )
+               AND NOT (l.id = ANY($3))
+         )",
+    )
+    .bind(org)
+    .bind(group)
+    .bind(&locked_ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    if skipped {
+        notify_work(conn, WAKE_TOPIC).await?;
         return Ok(waited);
     }
     let last = last_grants(conn, org, group, Some(rules.overdue)).await?;

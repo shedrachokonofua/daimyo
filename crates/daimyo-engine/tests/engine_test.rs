@@ -9950,7 +9950,49 @@ async fn a_caller_leaves_its_place_to_the_agent_it_waits_for() {
         assert_eq!(task.state, TaskState::Succeeded, "{task:?}");
     }
     assert!(child.ended_at < parent.ended_at);
-    assert!(urgent.ended_at < late.ended_at, "priority goes first");
+    if urgent.ended_at >= late.ended_at {
+        async fn task_detail(tx: &mut PgConnection, id: &str) -> String {
+            let row: (
+                String,
+                String,
+                Option<i16>,
+                chrono::DateTime<chrono::Utc>,
+                Option<chrono::DateTime<chrono::Utc>>,
+                Option<bool>,
+                Option<i64>,
+            ) = sqlx::query_as(
+                "SELECT id, state, priority, created_at, ended_at, queue_started, queue_waited_secs
+                 FROM tasks WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("task row");
+            let running_at: Option<String> = sqlx::query_scalar(
+                "SELECT event->>'time' FROM outbox
+                 WHERE event->>'type' = 'daimyo.task.state.v1'
+                   AND event->>'subject' LIKE '%' || $1
+                   AND event->'data'->>'state' = 'running'
+                 ORDER BY id LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .expect("running event");
+            format!(
+                "id={} state={} priority={:?} created_at={} running_at={:?} ended_at={:?} queue_started={:?} queue_waited_secs={:?}",
+                row.0, row.1, row.2, row.3, running_at, row.4, row.5, row.6
+            )
+        }
+        let mut tx = harness.store.engine_tx().await.expect("tx");
+        let urgent_detail = task_detail(&mut tx, &urgent.id).await;
+        let late_detail = task_detail(&mut tx, &late.id).await;
+        let parent_detail = task_detail(&mut tx, &parent.id).await;
+        let child_detail = task_detail(&mut tx, &child.id).await;
+        panic!(
+            "priority goes first:\n  urgent: {urgent_detail}\n  late:   {late_detail}\n  parent: {parent_detail}\n  child:  {child_detail}"
+        );
+    }
     let mut tx = harness.store.engine_tx().await.expect("tx");
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM leases")
         .fetch_one(&mut *tx)
