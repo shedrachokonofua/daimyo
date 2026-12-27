@@ -59,6 +59,7 @@ impl SandboxAuth for GrantsCell {
 pub struct SwarmSandbox {
     auth: Arc<dyn SandboxAuth>,
     swarm: String,
+    job_generation: Option<String>,
     info: RemoteWorkspaceInfo,
     client: reqwest::Client,
     // A fresh runner can inherit edits from a previous turn. A completed
@@ -91,10 +92,13 @@ impl Drop for Running<'_> {
 /// The run's member container when the run is a swarm member session of a
 /// role in the swarm's `sandbox`, else `None` (also when the server cannot say: the run then keeps
 /// its local workspace).
-pub async fn for_run(grants: Arc<GrantsCell>) -> Option<Arc<SwarmSandbox>> {
+pub async fn for_run(
+    grants: Arc<GrantsCell>,
+    job_generation: Option<String>,
+) -> Option<Arc<SwarmSandbox>> {
     let swarm = grants.current().file.swarm.as_ref()?.id.to_string();
     match SwarmSandbox::probe(grants, swarm.clone()).await {
-        Ok(member) => member.map(Arc::new),
+        Ok(member) => member.map(|sandbox| Arc::new(sandbox.with_job_generation(job_generation))),
         Err(error) => {
             tracing::warn!(%swarm, %error, "could not ask for the member's swarm sandbox");
             None
@@ -135,6 +139,7 @@ impl SwarmSandbox {
         Ok(Some(Self {
             auth,
             swarm,
+            job_generation: None,
             info: RemoteWorkspaceInfo {
                 description: describe.description,
                 commands: describe.commands,
@@ -146,6 +151,14 @@ impl SwarmSandbox {
             pod_active: AtomicBool::new(false),
             pod_notify: tokio::sync::Notify::new(),
         }))
+    }
+
+    /// Scopes background job ids by the runner generation so a restarted
+    /// generation allocating `job-1` never aliases an earlier generation's
+    /// `daimyo-exec` directory or `session_jobs` row (`generation = "engine"`).
+    pub fn with_job_generation(mut self, generation: Option<String>) -> Self {
+        self.job_generation = generation.filter(|g| !g.is_empty());
+        self
     }
 
     /// Sends one call, retrying while the pod starts, waits in queue, or the
@@ -485,6 +498,22 @@ fn unexpected(reply: &Reply) -> String {
     format!("swarm sandbox answered an unexpected {reply:?}")
 }
 
+fn scoped_remote_job_id(generation: Option<&str>, req_id: &str, background: bool) -> String {
+    if !background {
+        return req_id.to_owned();
+    }
+    if let Some(generation) = generation
+        && !generation.is_empty()
+        && !req_id.starts_with(&format!("{generation}-"))
+    {
+        let candidate = format!("{generation}-{req_id}");
+        if daimyo_exec::proto::validate_job_id(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    req_id.to_owned()
+}
+
 #[async_trait]
 impl RemoteWorkspace for SwarmSandbox {
     async fn describe(&self) -> anyhow::Result<RemoteWorkspaceInfo> {
@@ -572,8 +601,9 @@ impl RemoteWorkspace for SwarmSandbox {
         _ctx: &RemoteCallContext,
         req: RemoteJobStartRequest,
     ) -> anyhow::Result<RemoteJobStartReply> {
+        let id = scoped_remote_job_id(self.job_generation.as_deref(), &req.id, req.background);
         let call = Request::Start {
-            id: req.id,
+            id,
             command: req.command,
             cwd: req.cwd,
             env: req.env,
@@ -1371,5 +1401,27 @@ pub(crate) mod tests {
             }]
         );
         assert!(member.grep(&ctx(), "bye", "missing", 10).await.is_err());
+    }
+
+    #[test]
+    fn scoped_remote_job_id_prevents_cross_generation_collisions_while_keeping_retries_idempotent()
+    {
+        let g1 = "01MAVHQ575YZT52WFJKDS4Z2AY";
+        let g2 = "01MAVMJ0000000000000000000";
+        let id1 = scoped_remote_job_id(Some(g1), "job-1", true);
+        let id2 = scoped_remote_job_id(Some(g2), "job-1", true);
+        assert_eq!(id1, format!("{g1}-job-1"));
+        assert_eq!(id2, format!("{g2}-job-1"));
+        assert_ne!(id1, id2);
+        // Retrying or passing an already-scoped id is idempotent.
+        assert_eq!(scoped_remote_job_id(Some(g1), &id1, true), id1);
+        // Foreground ids and generation-less callers stay untouched.
+        assert_eq!(scoped_remote_job_id(Some(g1), "fg-123", false), "fg-123");
+        assert_eq!(scoped_remote_job_id(None, "idem-1", true), "idem-1");
+        // Invalid generation chars fall back instead of breaking validate_job_id.
+        assert_eq!(
+            scoped_remote_job_id(Some("bad/gen"), "job-1", true),
+            "job-1"
+        );
     }
 }
