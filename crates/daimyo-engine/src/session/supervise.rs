@@ -5342,6 +5342,18 @@ impl Guard {
             .engine_tx()
             .await
             .map_err(|error| error.to_string())?;
+        // Serialize admission with :upgrade, taking the session before the task
+        // as close and interrupt do. The loop's snapshot predates turn selection.
+        let can_admit: bool = sqlx::query_scalar(
+            "SELECT state = 'hot' AND lease_owner IS NOT DISTINCT FROM $2 AND revision = $3 \
+             FROM sessions WHERE id = $1 FOR UPDATE",
+        )
+        .bind(&self.row.id)
+        .bind(&self.deps.cfg.replica_id)
+        .bind(&self.pod_revision)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
         let Some(current) = tasks::get_for_update(&mut tx, &task)
             .await
             .map_err(|error| error.to_string())?
@@ -5357,6 +5369,11 @@ impl Guard {
         let canceled = tasks::cancel_requested(&mut tx, &task)
             .await
             .map_err(|error| error.to_string())?;
+        if !canceled && !can_admit {
+            // Leave it pending. The next pass reloads the session and cycles
+            // a stale pod. Cancellation can settle even before pod launch.
+            return Ok(false);
+        }
         let input = if canceled {
             TaskInput::Cancel { deadline: false }
         } else {
