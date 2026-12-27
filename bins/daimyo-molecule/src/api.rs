@@ -14,9 +14,9 @@ use axum::{Json, Router};
 use daimyo_a2a::server::{LagPolicy, decode_params, json_rpc, live_stream, parse_rpc_request, sse};
 use daimyo_a2a::{
     AgentCapabilities, AgentCard, AgentSkill, CODE_INVALID_PARAMS, CODE_METHOD_NOT_FOUND,
-    CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError, JsonRpcResponse,
-    METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET, METHOD_TASKS_RESUBSCRIBE,
-    MessageSendParams, StreamResult, TaskIdParams, TaskQueryParams,
+    CODE_RUNNER_DRAINING, CODE_TASK_NOT_CANCELABLE, CODE_TASK_NOT_FOUND, JsonRpcError,
+    JsonRpcResponse, METHOD_MESSAGE_STREAM, METHOD_TASKS_CANCEL, METHOD_TASKS_GET,
+    METHOD_TASKS_RESUBSCRIBE, MessageSendParams, StreamResult, TaskIdParams, TaskQueryParams,
 };
 use daimyo_launcher::LaunchSpec;
 use daimyo_types::grants::GrantsFile;
@@ -586,10 +586,6 @@ async fn job_control(run: &crate::run::Run, control: JobControl) -> Result<Value
 fn task_json(task: daimyo_a2a::Task) -> Reply {
     Reply::Json(serde_json::to_value(task).expect("a task is JSON"))
 }
-
-/// Runner-specific JSON-RPC error code emitted on `message/stream` when the
-/// runner is draining for shutdown and refuses to admit a fresh turn.
-const CODE_RUNNER_DRAINING: i64 = -32004;
 
 fn task_error(error: RunError) -> RpcError {
     match error {
