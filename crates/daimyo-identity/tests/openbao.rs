@@ -13,7 +13,9 @@ use daimyo_types::ids::{OrgName, TaskId};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio::time;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -289,12 +291,10 @@ async fn the_maintenance_task_logs_in_at_start() {
 
 // The first response sends headers but never finishes its body. Later
 // connections return a valid login or ordinary API response.
-async fn stalled_server(
-    stall_every_request: bool,
-) -> (String, Arc<Notify>, tokio::task::JoinHandle<()>) {
+async fn stalled_server(stall_every_request: bool) -> (String, Arc<Semaphore>, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}/", listener.local_addr().unwrap());
-    let entered = Arc::new(Notify::new());
+    let entered = Arc::new(Semaphore::new(0));
     let started = entered.clone();
     let task = tokio::spawn(async move {
         let requests = AtomicUsize::new(0);
@@ -312,7 +312,7 @@ async fn stalled_server(
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
                         .await
                         .unwrap();
-                    started.notify_one();
+                    started.add_permits(1);
                     std::future::pending::<()>().await;
                 } else {
                     let body = serde_json::to_string(&json!({
@@ -337,6 +337,32 @@ async fn stalled_server(
     (address, entered, task)
 }
 
+// Keep real time for socket setup. Count both requests even if both
+// partial responses arrive before the test starts waiting.
+async fn wait_for_body(entered: &Semaphore, count: u32) {
+    time::timeout(Duration::from_secs(2), entered.acquire_many(count))
+        .await
+        .expect("server did not reach the stalled body")
+        .unwrap()
+        .forget();
+}
+
+// Only advance an idle runtime once the peer is holding the body open.
+// Allow two seconds of the ten-second deadline for the initial handshake.
+// The original twelve-second backstop still catches an unbounded request.
+async fn at_deadline<T>(request: JoinHandle<T>) -> T {
+    time::pause();
+    let start = time::Instant::now();
+    let result = time::timeout(Duration::from_secs(12), request)
+        .await
+        .expect("missing operation deadline")
+        .unwrap();
+    let elapsed = start.elapsed();
+    time::resume();
+    assert!(elapsed >= Duration::from_secs(8), "operation ended early");
+    result
+}
+
 #[tokio::test]
 async fn stalled_maintenance_body_releases_auth_lock() {
     let (address, entered, server) = stalled_server(false).await;
@@ -350,20 +376,12 @@ async fn stalled_maintenance_body_releases_auth_lock() {
         let bao = bao.clone();
         async move { bao.maintain().await }
     });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
-        .await
-        .unwrap();
+    wait_for_body(&entered, 1).await;
     let waiting = tokio::spawn({
         let bao = bao.clone();
         async move { bao.token().await }
     });
-    assert!(
-        tokio::time::timeout(Duration::from_secs(12), maintenance)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none()
-    );
+    assert!(at_deadline(maintenance).await.is_none());
     assert!(
         tokio::time::timeout(Duration::from_secs(2), waiting)
             .await
@@ -392,14 +410,9 @@ async fn stalled_login_times_out_and_next_login_succeeds() {
         let bao = bao.clone();
         async move { bao.token().await }
     });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
-        .await
-        .unwrap();
+    wait_for_body(&entered, 1).await;
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(12), first)
-            .await
-            .unwrap()
-            .unwrap(),
+        at_deadline(first).await,
         Err(OpenBaoError::Timeout)
     ));
     assert!(bao.get("v1/test").await.is_ok());
@@ -408,7 +421,7 @@ async fn stalled_login_times_out_and_next_login_succeeds() {
 
 #[tokio::test]
 async fn get_and_post_deadlines_include_response_body() {
-    let (address, _, server) = stalled_server(true).await;
+    let (address, entered, server) = stalled_server(true).await;
     let token = TempFile::new("s.token");
     let bao = OpenBao::new(
         reqwest::Client::new(),
@@ -416,11 +429,10 @@ async fn get_and_post_deadlines_include_response_body() {
         OpenBaoAuthMethod::TokenFile(token.path().to_path_buf()),
     );
     let body = json!({"data": "value"});
-    let (get, post) = tokio::time::timeout(Duration::from_secs(12), async {
-        tokio::join!(bao.get("v1/test"), bao.post("v1/test", &body))
-    })
-    .await
-    .unwrap();
+    let requests =
+        tokio::spawn(async move { tokio::join!(bao.get("v1/test"), bao.post("v1/test", &body)) });
+    wait_for_body(&entered, 2).await;
+    let (get, post) = at_deadline(requests).await;
     assert!(matches!(get, Err(OpenBaoError::Timeout)));
     assert!(matches!(post, Err(OpenBaoError::Timeout)));
     server.abort();
