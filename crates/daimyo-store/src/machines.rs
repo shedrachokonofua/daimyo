@@ -1400,6 +1400,55 @@ pub struct TimeoutMeta {
     pub queued: bool,
 }
 
+/// Determines whether `task` has actually started, working with or without a
+/// `lifetime: turn` lease group. An explicit `queue_started` recorded by the
+/// lease group takes precedence.
+const TASK_STARTED_SQL: &str = "SELECT CASE
+    WHEN t.queue_started IS NOT NULL THEN t.queue_started
+    ELSE (
+        t.a2a_task_id IS NOT NULL
+        OR t.resumes_used > 0
+        OR t.state IN ('admitted', 'starting', 'running', 'succeeded', 'needs_review', 'timed_out', 'lost')
+        OR (t.state = 'failed' AND COALESCE(t.failure_reason, '') IN (
+            'crash', 'lost', 'timeout', 'budget', 'schema', 'agent_error', 'limits', 'outcome'
+        ))
+        OR EXISTS (
+            SELECT 1 FROM leases l WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL
+        )
+        OR EXISTS (
+            SELECT 1 FROM task_events te
+            WHERE te.task_id = t.id AND te.event->'data'->>'state' = 'running'
+        )
+    )
+END
+FROM tasks t WHERE t.id = $1";
+
+/// Records on the current state visit whether `task` started, so a later
+/// timeout after the turn ends reports `turnStarted: true` even when the
+/// project has no `lifetime: turn` lease group.
+pub async fn record_visit_turn_started(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    task: &str,
+) -> Result<()> {
+    let started: Option<bool> = sqlx::query_scalar(TASK_STARTED_SQL)
+        .bind(task)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(started) = started {
+        sqlx::query(
+            "UPDATE machine_instances
+             SET visit_turn_started = COALESCE(visit_turn_started, false) OR $2
+             WHERE id = $1",
+        )
+        .bind(instance_id)
+        .bind(started)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Reads the timeout metadata for `instance` under the caller's lock.
 pub async fn timeout_meta(conn: &mut PgConnection, instance: &InstanceRow) -> Result<TimeoutMeta> {
     let (wait_secs, visit_turn_started): (i64, Option<bool>) = sqlx::query_as(
@@ -1409,14 +1458,10 @@ pub async fn timeout_meta(conn: &mut PgConnection, instance: &InstanceRow) -> Re
     .fetch_one(&mut *conn)
     .await?;
     let (turn_started, queued) = if let Some(task) = instance.turn_task.as_deref() {
-        let started: Option<bool> = sqlx::query_scalar(
-            "SELECT COALESCE(t.queue_started, false) OR t.state <> 'pending'
-                    OR EXISTS (SELECT 1 FROM leases l WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL)
-             FROM tasks t WHERE t.id = $1",
-        )
-        .bind(task)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let started: Option<bool> = sqlx::query_scalar(TASK_STARTED_SQL)
+            .bind(task)
+            .fetch_optional(&mut *conn)
+            .await?;
         let started = started.unwrap_or(visit_turn_started.unwrap_or(false));
         (Some(started), !started)
     } else {

@@ -265,14 +265,20 @@ fn keeps_pending_turn(state: &daimyo_types::machine::StateDef) -> bool {
 
 /// Cancels every never-started turn requested by `instance` before the current
 /// decision using `tasks::request_cancel`, leaving running/started turns intact.
+/// Keeps `turn_task` and `snapshot.turnInFlight` consistent with what remains:
+/// points `turn_task` at a still-running turn if one exists, keeps `turnInFlight`
+/// true when the same decision issues a new turn, and otherwise clears
+/// `snapshot.turnInFlight` to `false`.
 async fn withdraw_unneeded_turns(
     conn: &mut PgConnection,
     instance: &mut InstanceRow,
     session_id: &str,
     from: &str,
     to: &str,
+    decision_issues_turn: bool,
 ) -> Result<(), Problem> {
     let key_prefix = format!("machine:{}:", instance.id);
+    let old_turn_task = instance.turn_task.clone();
     let pending: Vec<String> = sqlx::query_scalar(
         "SELECT t.id
          FROM tasks t
@@ -300,7 +306,7 @@ async fn withdraw_unneeded_turns(
          ORDER BY t.created_at, t.id",
     )
     .bind(session_id)
-    .bind(instance.turn_task.as_deref())
+    .bind(old_turn_task.as_deref())
     .bind(&key_prefix)
     .bind(&instance.id)
     .fetch_all(&mut *conn)
@@ -310,6 +316,7 @@ async fn withdraw_unneeded_turns(
         return Ok(());
     }
     let message = format!("withdrawn on state exit {from} -> {to}");
+    let mut cleared_pointer = false;
     for task_id in &pending {
         let tid: daimyo_types::ids::TaskId = task_id.parse().map_err(internal)?;
         daimyo_store::tasks::set_cancel_message(conn, &tid, &message)
@@ -326,10 +333,67 @@ async fn withdraw_unneeded_turns(
             "machine turn withdrawn"
         );
         if instance.turn_task.as_deref() == Some(task_id.as_str()) {
+            cleared_pointer = true;
+        }
+    }
+    if cleared_pointer {
+        let remaining_running: Option<String> = sqlx::query_scalar(
+            "SELECT t.id
+             FROM tasks t
+             WHERE t.session_id = $1
+               AND t.ended_at IS NULL
+               AND (
+                   t.state IN ('admitted', 'starting', 'running')
+                   OR EXISTS (
+                       SELECT 1 FROM leases l
+                       WHERE l.holder_task_id = t.id AND l.begun_at IS NOT NULL
+                   )
+               )
+               AND (
+                   t.id = $2
+                   OR EXISTS (
+                       SELECT 1 FROM idempotency_keys k
+                       WHERE k.org_id = t.org_id
+                         AND k.resource_id = t.id
+                         AND left(k.key, length($3)) = $3
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM machine_turn_attempts a
+                       WHERE a.task_id = t.id AND a.instance_id = $4
+                   )
+               )
+             ORDER BY t.created_at DESC, t.id DESC
+             LIMIT 1",
+        )
+        .bind(session_id)
+        .bind(old_turn_task.as_deref())
+        .bind(&key_prefix)
+        .bind(&instance.id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(unavailable)?;
+        if let Some(running_id) = remaining_running {
+            machines::set_turn_task(conn, &instance.id, Some(&running_id))
+                .await
+                .map_err(unavailable)?;
+            instance.turn_task = Some(running_id);
+        } else {
             machines::set_turn_task(conn, &instance.id, None)
                 .await
                 .map_err(unavailable)?;
             instance.turn_task = None;
+            if !decision_issues_turn {
+                sqlx::query(
+                    "UPDATE machine_instances
+                     SET snapshot = jsonb_set(snapshot, '{turnInFlight}', 'false'::jsonb, true)
+                     WHERE id = $1",
+                )
+                .bind(&instance.id)
+                .execute(&mut *conn)
+                .await
+                .map_err(unavailable)?;
+                instance.snapshot["turnInFlight"] = json!(false);
+            }
         }
     }
     daimyo_store::log_wake::notify_work(conn, "sessions")
@@ -463,13 +527,18 @@ pub(super) async fn apply_decision(
     // fails. Runs before the decision's own effects so a turn issued by this
     // decision is never touched.
     if let Host::Session(row) = &*host_row {
+        let decision_issues_turn = decision
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::RunTurn { .. } | Effect::Interrupt { .. }));
         if let Some((from, to)) = &decision.transition
             && from != to
         {
             let def: MachineDef = serde_json::from_value(instance.def.clone()).map_err(internal)?;
             let keeps = def.states.get(to).is_some_and(keeps_pending_turn);
             if !keeps {
-                withdraw_unneeded_turns(conn, instance, &row.id, from, to).await?;
+                withdraw_unneeded_turns(conn, instance, &row.id, from, to, decision_issues_turn)
+                    .await?;
             }
         } else if decision
             .effects
@@ -477,7 +546,15 @@ pub(super) async fn apply_decision(
             .any(|e| matches!(e, Effect::Failed { .. }))
         {
             let from = instance.state.clone();
-            withdraw_unneeded_turns(conn, instance, &row.id, &from, "failed").await?;
+            withdraw_unneeded_turns(
+                conn,
+                instance,
+                &row.id,
+                &from,
+                "failed",
+                decision_issues_turn,
+            )
+            .await?;
         }
     }
     // A member session's state change reaches its swarm's machine (#11).

@@ -15849,7 +15849,9 @@ async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
     .await
     .unwrap();
 
-    fill_agents(&harness).await;
+    daimyo_engine::places::fill_groups(&harness.deps)
+        .await
+        .unwrap();
     daimyo_engine::machine_host::tick(&harness.deps)
         .await
         .unwrap();
@@ -15869,6 +15871,27 @@ async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
             .unwrap()
             >= 60
     );
+    let terminal_events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_events
+         WHERE task_id = $1
+           AND event->>'type' = 'daimyo.task.state.v1'
+           AND event->'data'->>'state' = 'failed'
+           AND event->'data'->>'reason' = 'no_place'",
+    )
+    .bind(task.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        terminal_events, 1,
+        "no_place must record one terminal state event"
+    );
+    let ledger_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger WHERE run_id = $1")
+        .bind(task.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(ledger_rows, 1, "no_place must settle one ledger row");
     assert!(
         capture
             .events("machine state timeout fired")
@@ -15910,9 +15933,22 @@ async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
         (json!({}), "working", false),
     ];
 
-    for (dest, target, expect_canceled) in cases {
+    for (mut dest, target, expect_canceled) in cases {
         let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
         set_turn_group(&harness, 1, None).await;
+        if expect_canceled {
+            let after_handler = json!({
+                "event": {"kind": "signal", "name": "after"},
+                "when": "!machine.turnInFlight",
+                "assign": {"ranAfter": "true"}
+            });
+            let on = dest
+                .as_object_mut()
+                .unwrap()
+                .entry("on")
+                .or_insert_with(|| json!([]));
+            on.as_array_mut().unwrap().push(after_handler);
+        }
         let mut states = serde_json::Map::new();
         states.insert(
             "working".into(),
@@ -15929,7 +15965,11 @@ async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
         states.insert("done".into(), json!({"terminal": true}));
         with_machine(
             &harness,
-            json!({"initial": "working", "states": Value::Object(states)}),
+            json!({
+                "initial": "working",
+                "data": {"initial": {"ranAfter": "false"}},
+                "states": Value::Object(states)
+            }),
         )
         .await;
 
@@ -15966,6 +16006,32 @@ async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
             .await
             .unwrap();
         assert_eq!(canceled, expect_canceled, "target={target}");
+        let after = sessions.machine(&principal, &created.id).await.unwrap();
+        assert_eq!(
+            after.turn_in_flight, !expect_canceled,
+            "turnInFlight must match withdrawal outcome for target={target}"
+        );
+        if expect_canceled {
+            sessions
+                .deliver(
+                    &principal,
+                    &created.id,
+                    &daimyo_engine::machine_host::DeliverItem {
+                        kind: "signal".into(),
+                        name: Some("after".into()),
+                        input: json!({}),
+                        idempotency_key: "after-1".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            let after_signal = sessions.machine(&principal, &created.id).await.unwrap();
+            assert_eq!(
+                after_signal.data["ranAfter"],
+                json!(true),
+                "signal guarded by !machine.turnInFlight must run after withdrawal"
+            );
+        }
     }
 
     // Same-decision turn survives even when destination has no turnEnded handler.
@@ -16010,6 +16076,10 @@ async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
         .unwrap();
     let after = sessions.machine(&principal, &created.id).await.unwrap();
     assert_eq!(after.state, "implementing");
+    assert!(
+        after.turn_in_flight,
+        "same-decision turn must keep turnInFlight true"
+    );
     let new_turn = after.turn_task.expect("same-decision turn kept");
     assert_ne!(old_turn, new_turn);
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
@@ -16104,4 +16174,134 @@ async fn leaving_state_withdraws_only_unneeded_never_started_turns() {
         second_canceled,
         "pending turn behind running turn must be withdrawn"
     );
+    let after_leave = sessions.machine(&principal, &created.id).await.unwrap();
+    assert!(
+        after_leave.turn_in_flight,
+        "started turn must keep turnInFlight true"
+    );
+    assert_eq!(
+        after_leave.turn_task.as_deref(),
+        Some(first.as_str()),
+        "turn_task must point back at the running turn"
+    );
+}
+
+/// Regression test: without a `lifetime: turn` lease group, a turn that runs
+/// and fails while the machine stays in the state still records
+/// `turnStarted: true` when the state timeout later fires.
+#[tokio::test]
+async fn timeout_reports_turn_started_true_after_turn_ran_without_lease_group() {
+    use tracing_subscriber::prelude::*;
+
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 2).await;
+    with_machine(
+        &harness,
+        json!({
+            "initial": "studying",
+            "data": {"initial": {"failed": "false", "timedOut": "{}"}},
+            "states": {
+                "studying": {
+                    "timeout": {"after": "60s", "to": "timed_out"},
+                    "on": [{
+                        "event": {"kind": "turnEnded", "name": "failed"},
+                        "assign": {"failed": "true"}
+                    }]
+                },
+                "timed_out": {
+                    "on": [{
+                        "event": {"kind": "signal", "name": "read"},
+                        "assign": {"timedOut": "machine.timedOut"},
+                        "to": "done"
+                    }]
+                },
+                "done": {"terminal": true}
+            }
+        }),
+    )
+    .await;
+
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"n": 1}))))
+        .await
+        .unwrap();
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    let task: TaskId = view.turn_task.clone().unwrap().parse().unwrap();
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query("UPDATE tasks SET state = 'running' WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tasks
+         SET state = 'failed',
+             failure_reason = 'agent_error',
+             failure_message = 'boom',
+             ended_at = now()
+         WHERE id = $1",
+    )
+    .bind(task.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+    let stayed = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(stayed.state, "studying");
+    assert_eq!(stayed.data["failed"], json!(true));
+    assert!(stayed.turn_task.is_none());
+
+    sqlx::query(
+        "UPDATE machine_timers SET due_at = now() - interval '1 second' WHERE instance_id = $1",
+    )
+    .bind(&view.instance_id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+
+    let timed_out = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(timed_out.state, "timed_out");
+    sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("read".into()),
+                input: json!({}),
+                idempotency_key: "read-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let done = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(done.state, "done");
+    assert_eq!(done.data["timedOut"]["state"], json!("studying"));
+    assert_eq!(done.data["timedOut"]["afterSecs"], json!(60));
+    assert_eq!(done.data["timedOut"]["queueWaitSecs"], json!(0));
+    assert_eq!(done.data["timedOut"]["turnStarted"], json!(true));
+
+    let fired: Vec<_> = capture
+        .events("machine state timeout fired")
+        .into_iter()
+        .filter(|e| e.get("instance").and_then(Value::as_str) == Some(view.instance_id.as_str()))
+        .collect();
+    assert_eq!(fired.len(), 1, "expected one timeout fired log");
+    assert_eq!(fired[0].get("state"), Some(&json!("studying")));
+    assert_eq!(fired[0].get("afterSecs"), Some(&json!(60)));
+    assert_eq!(fired[0].get("queueWaitSecs"), Some(&json!(0)));
+    assert_eq!(fired[0].get("turnStarted"), Some(&json!(true)));
+    assert_eq!(fired[0].get("queued"), Some(&json!(false)));
 }

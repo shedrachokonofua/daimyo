@@ -311,6 +311,9 @@ pub(super) async fn turn_ended(
             .await
             .map_err(unavailable)?;
     }
+    machines::record_visit_turn_started(conn, instance_id, task)
+        .await
+        .map_err(unavailable)?;
     machines::set_turn_task(conn, instance_id, None)
         .await
         .map_err(unavailable)?;
