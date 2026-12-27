@@ -382,8 +382,7 @@ impl SessionEngine {
             Err(err) => {
                 let attempt = failures.entry(session.clone()).or_default();
                 *attempt += 1;
-                let base = self.deps.cfg.poll_interval.min(Duration::from_millis(250));
-                let backoff = retry_backoff(base, *attempt);
+                let backoff = retry_backoff(self.deps.cfg.poll_interval, *attempt);
                 warn!(%session, error = %err, attempt = *attempt, ?backoff, "session supervision failed, retrying");
                 self.defer(&session, backoff).await
             }
@@ -524,9 +523,10 @@ async fn sessions_with_pending(conn: &mut sqlx::PgConnection) -> Vec<SessionId> 
         })
 }
 
-/// The wait before the `attempt`th retry: `base` doubled per earlier
-/// failure, at most [`RETRY_BACKOFF_CAP`].
-fn retry_backoff(base: Duration, attempt: u32) -> Duration {
+/// Start at the poll interval or 250 ms, whichever is shorter, then double
+/// for each earlier failure up to [`RETRY_BACKOFF_CAP`].
+fn retry_backoff(poll_interval: Duration, attempt: u32) -> Duration {
+    let base = poll_interval.min(Duration::from_millis(250));
     let doublings = attempt.saturating_sub(1).min(16);
     base.saturating_mul(1 << doublings).min(RETRY_BACKOFF_CAP)
 }
@@ -7028,12 +7028,15 @@ mod tests {
 
     #[test]
     fn the_retry_backoff_doubles_up_to_its_cap() {
-        let base = Duration::from_secs(1);
-        assert_eq!(retry_backoff(base, 1), base);
-        assert_eq!(retry_backoff(base, 2), Duration::from_secs(2));
-        assert_eq!(retry_backoff(base, 4), Duration::from_secs(8));
-        assert_eq!(retry_backoff(base, 30), RETRY_BACKOFF_CAP);
-        assert_eq!(retry_backoff(base, u32::MAX), RETRY_BACKOFF_CAP);
+        let short = Duration::from_millis(20);
+        assert_eq!(retry_backoff(short, 1), short);
+        assert_eq!(retry_backoff(short, 2), short * 2);
+        let slow = Duration::from_secs(60);
+        assert_eq!(retry_backoff(slow, 1), Duration::from_millis(250));
+        assert_eq!(retry_backoff(slow, 2), Duration::from_millis(500));
+        assert_eq!(retry_backoff(slow, 4), Duration::from_secs(2));
+        assert_eq!(retry_backoff(slow, 30), RETRY_BACKOFF_CAP);
+        assert_eq!(retry_backoff(slow, u32::MAX), RETRY_BACKOFF_CAP);
     }
 
     #[test]

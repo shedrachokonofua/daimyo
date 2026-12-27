@@ -5232,7 +5232,7 @@ struct FlakyBackend {
     /// Starts [`Flake::QuotaRejected`] still refuses; `usize::MAX` refuses
     /// until [`FlakyBackend::free_quota`].
     quota_refusals: std::sync::atomic::AtomicUsize,
-    starts: std::sync::atomic::AtomicUsize,
+    starts: std::sync::Mutex<Vec<std::time::Instant>>,
     quota_refused: tokio::sync::Notify,
 }
 
@@ -5244,7 +5244,7 @@ impl FlakyBackend {
             flaked: std::sync::atomic::AtomicBool::new(false),
             execs: std::sync::atomic::AtomicUsize::new(0),
             quota_refusals: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            starts: std::sync::atomic::AtomicUsize::new(0),
+            starts: std::sync::Mutex::default(),
             quota_refused: tokio::sync::Notify::new(),
         })
     }
@@ -5267,7 +5267,7 @@ impl FlakyBackend {
 
     /// How many starts were asked for.
     fn starts(&self) -> usize {
-        self.starts.load(std::sync::atomic::Ordering::SeqCst)
+        self.starts.lock().unwrap().len()
     }
 
     /// True exactly once, for the first call of the flaky kind.
@@ -5280,8 +5280,7 @@ impl FlakyBackend {
 #[async_trait]
 impl Backend for FlakyBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
-        self.starts
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.starts.lock().unwrap().push(std::time::Instant::now());
         if matches!(self.flake, Flake::QuotaRejected)
             && self
                 .quota_refusals
@@ -5529,23 +5528,10 @@ async fn a_session_pod_refused_by_the_quota_twice_starts_on_the_third_try() {
         .await
         .expect("created");
     let (engine, shutdown) = start(deps);
-    tokio::time::timeout(Duration::from_secs(2), backend.quota_refused.notified())
-        .await
-        .expect("first start is refused");
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        backend.starts(),
-        1,
-        "retry must not claim before its deferred deadline"
-    );
-    tokio::time::timeout(Duration::from_millis(900), async {
-        while backend.starts() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("first deferred retry is sub-second despite the sixty-second backstop");
-    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(4), |turn| {
+    // The ten-second guard is shorter than the poll backstop (half the
+    // 30 s lease). The retry_backoff unit test checks the precise deadlines.
+    // Database work and starting the next pod can add time to each gap.
+    let turns = until_turn(&harness, &created.id, |turn| {
         numbered(turn, 1) && turn.state.is_terminal()
     })
     .await;
@@ -5555,6 +5541,15 @@ async fn a_session_pod_refused_by_the_quota_twice_starts_on_the_third_try() {
     assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
     assert_eq!(backend.starts(), 3, "two refused starts, then one that ran");
     assert!(harness.row(&created.id).await.pod_handle.is_some());
+    let starts = backend.starts.lock().unwrap();
+    assert!(
+        starts[1] - starts[0] >= Duration::from_millis(250),
+        "first retry was early"
+    );
+    assert!(
+        starts[2] - starts[1] >= Duration::from_millis(500),
+        "second retry was early"
+    );
 }
 
 #[tokio::test]
