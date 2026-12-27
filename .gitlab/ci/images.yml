@@ -370,7 +370,9 @@ pilot:dagger-1:
     - |
       work=$(mktemp -d)
       trap 'rm -rf -- "$work"' EXIT
-      git clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
+      # ci-templates is internal. Limit its GitLab helper to this clone.
+      git -c "credential.${CI_SERVER_URL}.helper=" -c "credential.${CI_SERVER_URL}.helper="'!f() { echo username=gitlab-ci-token; echo "password=$CI_JOB_TOKEN"; }; f' \
+        clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
       git -C "$work/templates" checkout -q --detach "$DAIMYO_DAGGER_REF"
       bash scripts/prepare-molecule.sh
       for suite in budgets canary; do
