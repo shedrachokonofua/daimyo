@@ -15639,6 +15639,27 @@ async fn fill_agents(harness: &Harness) {
     tx.commit().await.unwrap();
 }
 
+async fn wait_for_turn_waiting(harness: &Harness, task_id: &str) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM leases WHERE holder_task_id = $1")
+                .bind(task_id)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+        if status.as_deref() == Some("waiting") {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn {task_id} did not enter waiting"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// End-to-end proof for (a), (b), and (f) with back-dated clocks and zero sleeps:
 /// a queued turn keeps the full state timeout, two queued turns in one visit
 /// sum their waits, and running past the moved due time fires the timeout with
@@ -16917,6 +16938,14 @@ async fn draining_runner_hands_off_fresh_session_turn_preserving_budget_and_rank
         .expect("created");
 
     let (engine, shutdown) = start(deps);
+    let t1_id = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 1))
+        .unwrap()
+        .id;
+    wait_for_turn_waiting(&harness, &t1_id).await;
     fill_agents(&harness).await;
     until_turn_within(&harness, &created.id, Duration::from_secs(15), |t| {
         numbered(t, 1) && t.state == TaskState::Succeeded
@@ -17067,6 +17096,14 @@ async fn waiting_idle_molecule_session_releases_slot_after_snapshot_and_resumes_
         .expect("created");
 
     let (engine, shutdown) = start(deps);
+    let t1_id = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 1))
+        .unwrap()
+        .id;
+    wait_for_turn_waiting(&harness, &t1_id).await;
     fill_agents(&harness).await;
     until_turn_within(&harness, &created.id, Duration::from_secs(15), |t| {
         numbered(t, 1) && t.state == TaskState::Succeeded
@@ -17125,7 +17162,7 @@ async fn waiting_idle_molecule_session_releases_slot_after_snapshot_and_resumes_
     let release_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let row = harness.row(&created.id).await;
-        if row.pod_handle.is_none() {
+        if row.pod_handle.is_none() && backend.finished().contains(&"mol-1".to_owned()) {
             break;
         }
         assert!(
@@ -17222,6 +17259,14 @@ async fn waiting_idle_molecule_session_stays_pinned_when_unsafe_to_release() {
         .expect("created");
 
     let (engine, shutdown) = start(deps);
+    let t1_id = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 1))
+        .unwrap()
+        .id;
+    wait_for_turn_waiting(&harness, &t1_id).await;
     fill_agents(&harness).await;
     let t1 = until_turn_within(&harness, &created.id, Duration::from_secs(15), |t| {
         numbered(t, 1) && t.state == TaskState::Succeeded
@@ -17307,12 +17352,12 @@ async fn waiting_idle_molecule_session_stays_pinned_when_unsafe_to_release() {
     assert!(backend.finished().is_empty());
 
     // Clear durable_resume_pending, but make snapshot() fail.
+    backend.set_fail_snapshot(true);
     sqlx::query("UPDATE tasks SET backend_handle = NULL WHERE id = $1")
         .bind(&t2.id)
         .execute(&mut conn)
         .await
         .unwrap();
-    backend.set_fail_snapshot(true);
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
         harness.row(&created.id).await.pod_handle.is_some(),
@@ -17324,7 +17369,9 @@ async fn waiting_idle_molecule_session_stays_pinned_when_unsafe_to_release() {
     backend.set_fail_snapshot(false);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if harness.row(&created.id).await.pod_handle.is_none() {
+        if harness.row(&created.id).await.pod_handle.is_none()
+            && backend.finished().contains(&"mol-1".to_owned())
+        {
             break;
         }
         assert!(
