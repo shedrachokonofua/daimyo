@@ -55,6 +55,9 @@
     - if command -v ld.mold >/dev/null && [ -z "${RUSTFLAGS:-}" ]; then export RUSTFLAGS="-C link-arg=-fuse-ld=mold"; fi
   variables:
     MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
+    # Runner fetch volumes outlive jobs. Remove their temporary targets
+    # after cache upload, leaving the separately mounted slots intact.
+    FF_ENABLE_JOB_CLEANUP: "true"
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
     CARGO_CACHE_GROUP: build

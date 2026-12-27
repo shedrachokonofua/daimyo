@@ -29,6 +29,9 @@ compiled output while keeping registry downloads.
   leaves the warm slot intact. The MR volume
   reaps idle slots after 24 hours. Protected slots persist on their own
   volume. Tests continue using their separate GitLab cache archives.
+- Runner cleans the working tree at job end after cache upload. This
+  releases extracted test targets even when the checkout sits idle.
+  The Git metadata, cache archives and mounted slots remain available.
 - Heavy jobs retry once for a GitLab runner system failure. A compiler,
   service or test failure remains visible and gets no automatic retry.
 - If `deploy/ci` changes, run `bash scripts/check-ci-image.sh` to print the
@@ -73,16 +76,14 @@ at the ref in `.gitlab/ci/images.yml`, matching CLI and ordinary 0022 umask.
 
 ```sh
 export DAGGER_ENGINE=unix:///run/dagger-mr-v1/engine.sock
-for suite in budgets canary; do
-  bash "$TEMPLATES/tests/dagger-1/daimyo.sh" "$PWD" \
-    test-group --daimyo=true --filter "binary(=$suite)" --test-threads 2
-done
+bash "$TEMPLATES/tests/dagger-1/daimyo.sh" "$PWD" --groups budgets canary
 ```
 
-The groups share an engine package archive and cache successful results
-separately. Each execution gets its own Postgres, JetStream and RustFS.
-Use `test` in place of `test-group` to force a fresh run. Agents without
-socket access can read the individual job for their exact commit with
+The groups share one generated client and an engine package archive.
+Successful results are cached separately. Each execution gets its own
+Postgres, JetStream and RustFS. For a fresh budgets run, replace
+`--groups budgets canary` with `test --daimyo=true --filter 'binary(=budgets)'`.
+Agents without socket access can read the job for their exact commit with
 `ci_status`. Its result covers these two suites only.
 
 ## Protected images

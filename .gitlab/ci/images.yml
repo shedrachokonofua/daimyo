@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates 5b1a85ee5a7a6065069c10ef7efffbb3e9ad1a8f
+    ref: &ci-templates 6292327aad27f024dceff881ca6716841c6e2838
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates
@@ -375,10 +375,7 @@ pilot:dagger-1:
         clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
       git -C "$work/templates" checkout -q --detach "$DAIMYO_DAGGER_REF"
       bash scripts/prepare-molecule.sh
-      for suite in budgets canary; do
-        bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" \
-          test-group --daimyo=true --filter "binary(=$suite)" --test-threads 2
-      done
+      bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --groups budgets canary
 
 build:daimyo-native:
   timeout: 2h
