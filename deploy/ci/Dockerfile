@@ -1,6 +1,6 @@
 # Daimyo CI base image: the toolchain every check/test job needs.
 #
-#   rust:1.97-bookworm  — matches rust-toolchain.toml (fmt, clippy, cargo)
+#   rustup              — workspace compiler and components from rust-toolchain.toml
 #   postgresql-client   — pg_isready + psql for the roles in deploy/dev/initdb.sql
 #   curl                — service readiness waits
 #   uv                  — Python SDK sync/test (provisions its own Python 3.12)
@@ -14,8 +14,8 @@
 #   helm                — the chart render test (daimyo-server config tests)
 #   mold                — faster dev and test links on Linux
 #
-# Rebuilt by the `build:ci` job when this directory changes; check/test jobs
-# run on the image that change produced (via `needs`, optional when skipped).
+# A change to this directory or rust-toolchain.toml builds a commit image
+# before the checks start. Other commits use the same content tag.
 
 FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
 
@@ -72,3 +72,13 @@ RUN set -eu; \
     ln -s mold /usr/local/bin/ld.mold; \
     rm /tmp/mold.tar.gz; \
     ld.mold --version
+
+# Rustup resolves the workspace channel separately from the base image's
+# default compiler, even when both resolve to the same patch release.
+RUN --mount=type=bind,source=rust-toolchain.toml,target=/rust-toolchain.toml \
+    cd / && rustup toolchain install --profile minimal --no-self-update
+
+RUN --network=none --mount=type=bind,source=rust-toolchain.toml,target=/rust-toolchain.toml \
+    cd / && export RUSTUP_AUTO_INSTALL=0 \
+    && rustc --version && cargo --version \
+    && cargo fmt --version && cargo clippy --version

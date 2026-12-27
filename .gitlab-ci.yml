@@ -27,9 +27,9 @@ variables:
   SQLX_OFFLINE: "true"
   CARGO_TERM_COLOR: "always"
   RUST_BACKTRACE: "1"
-  # The runner uses if-not-present. Select ci-image@1’s content tag so a
+  # The runner uses if-not-present. Select the CI image's content tag so a
   # cached :latest cannot silently leave a node without rsync or mold.
-  DAIMYO_CI_INPUTS: "18e0705234b76da1"
+  DAIMYO_CI_INPUTS: "11877a1f8eb5df00"
   DAIMYO_CI_TAG: "in-$DAIMYO_CI_INPUTS"
   # Heavy Rust jobs (clippy, build, rust-test, rust-test-engine) expand this
   # tag from workflow:rules so protected refs use build-stack-protected while
@@ -53,12 +53,12 @@ workflow:
         RUST_HEAVY_TAG: build-stack-protected
     # Unprotected branches publish the CI image only at their SHA.
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-      changes: [deploy/ci/**]
+      changes: &ci-image-paths [deploy/ci/**/*, rust-toolchain.toml]
       variables:
         DAIMYO_CI_TAG: $CI_COMMIT_SHA
         RUST_HEAVY_TAG: build-stack-protected
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
-      changes: [deploy/ci/**]
+      changes: *ci-image-paths
       variables:
         DAIMYO_CI_TAG: $CI_COMMIT_SHA
         RUST_HEAVY_TAG: build-stack-heavy

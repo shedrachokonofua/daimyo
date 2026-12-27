@@ -12,11 +12,12 @@ include:
       stage: prepare
       context: "."
       dockerfile: deploy/ci/Dockerfile
-      input_paths: deploy/ci
+      input_paths: "deploy/ci rust-toolchain.toml"
       mr_rules:
         - if: $CI_PIPELINE_SOURCE == "merge_request_event"
           changes:
-            - deploy/ci/**
+            - deploy/ci/**/*
+            - rust-toolchain.toml
       protected_rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
   - project: so/ci-templates
