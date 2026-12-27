@@ -29,6 +29,8 @@ use bytes::Bytes;
 use chrono::Utc;
 use daimyo_identity::{Authenticator, GitFenceClaim, GitProxyIdentity, TaskTokenIssuer};
 use daimyo_sandbox::{ExecEnv, ExecEnvContext, SandboxError};
+use daimyo_types::crd::GitAccess;
+use daimyo_types::git_pattern::RepoPattern;
 use daimyo_types::git_receive::{MAX_GIT_COMMAND_BLOCK_BYTES, RefUpdate, ScanOutcome};
 use daimyo_types::git_route::{GitEndpoint, GitGrantRule, GitRequest, classify};
 use daimyo_types::grants::IssuedGrant;
@@ -491,13 +493,18 @@ fn git_problem(problem: Problem) -> Response {
 /// The variables configure git for that one command through
 /// `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`:
 /// `http.<proxy base>.extraHeader = Authorization: Bearer <token>`, so git
-/// sends the token only to the proxy. `DAIMYO_GIT_URL` names the base so a
-/// script can build remote URLs (`$DAIMYO_GIT_URL<group>/<project>.git`).
-/// Nothing else, and never an upstream credential, enters the sandbox.
+/// sends the token only to the proxy, plus per-command
+/// `url.<proxy>...insteadOf` rewrites solely for unambiguous granted origins
+/// so direct HTTPS remotes route through the proxy without persisting proxy
+/// URLs or credentials in `.git/config`. `DAIMYO_GIT_URL` names the base so a
+/// script can build remote URLs (`$DAIMYO_GIT_URL<group>/<project>.git`), and
+/// `GIT_TERMINAL_PROMPT=0` prevents interactive prompts. Nothing else, and
+/// never an upstream credential, enters the sandbox.
 pub struct GitExecEnv {
     issuer: Arc<TaskTokenIssuer>,
     base_url: Url,
     fences: Arc<dyn LeaseFence>,
+    grants: Option<Arc<dyn GitGrantSource>>,
 }
 
 impl GitExecEnv {
@@ -509,7 +516,15 @@ impl GitExecEnv {
             issuer,
             base_url,
             fences,
+            grants: None,
         }
+    }
+
+    /// Reads the workload's live git grants from `grants` to emit per-command
+    /// `url.<proxy>...insteadOf` rewrites for granted origins.
+    pub fn with_grants(mut self, grants: Arc<dyn GitGrantSource>) -> Self {
+        self.grants = Some(grants);
+        self
     }
 }
 
@@ -600,14 +615,47 @@ impl ExecEnv for GitExecEnv {
                     .with_extra("retry_after", json!(5)),
             ))
         })?;
-        Ok(git_config_env(&self.base_url, &token, index))
+        let grants = match &self.grants {
+            Some(source) => match source.git_grants(ctx.principal).await {
+                Ok(grants) => grants,
+                Err(problem) => {
+                    tracing::warn!(
+                        sub = %ctx.principal.sub(),
+                        sandbox = %ctx.sandbox,
+                        exec = %ctx.exec,
+                        detail = ?problem.detail,
+                        "git proxy could not read grants for origin rewrites; omitting rewrites"
+                    );
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        Ok(git_config_env_with_grants(
+            &self.base_url,
+            &token,
+            &grants,
+            index,
+        ))
     }
 }
 
 /// The variables that make git send `Authorization: Bearer <token>` to
-/// `base` only, as git config entry `index` (after any the caller set).
+/// `base` only, as git config entry `index` (after any the caller set), and
+/// disable interactive prompts.
 pub fn git_config_env(base: &Url, token: &str, index: usize) -> Vec<(String, String)> {
-    vec![
+    git_config_env_with_grants(base, token, &[], index)
+}
+
+/// Like [`git_config_env`], plus per-command `url.<proxy>...insteadOf`
+/// rewrites derived solely from unambiguous granted git origins in `grants`.
+pub fn git_config_env_with_grants(
+    base: &Url,
+    token: &str,
+    grants: &[IssuedGrant],
+    index: usize,
+) -> Vec<(String, String)> {
+    let mut env = vec![
         (
             format!("GIT_CONFIG_KEY_{index}"),
             format!("http.{}.extraHeader", base.as_str()),
@@ -616,9 +664,101 @@ pub fn git_config_env(base: &Url, token: &str, index: usize) -> Vec<(String, Str
             format!("GIT_CONFIG_VALUE_{index}"),
             format!("Authorization: Bearer {token}"),
         ),
-        ("GIT_CONFIG_COUNT".to_owned(), (index + 1).to_string()),
-        ("DAIMYO_GIT_URL".to_owned(), base.as_str().to_owned()),
-    ]
+    ];
+    let mut next = index + 1;
+    for (source, target) in git_origin_rewrites(base, grants) {
+        env.push((
+            format!("GIT_CONFIG_KEY_{next}"),
+            format!("url.{target}.insteadOf"),
+        ));
+        env.push((format!("GIT_CONFIG_VALUE_{next}"), source));
+        next += 1;
+    }
+    env.push(("GIT_CONFIG_COUNT".to_owned(), next.to_string()));
+    env.push(("DAIMYO_GIT_URL".to_owned(), base.as_str().to_owned()));
+    env.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
+    env
+}
+
+/// Derives `(upstream_prefix, proxy_prefix)` `insteadOf` rewrites for
+/// unambiguous valid git grants, sorted longest-prefix first and deduplicated.
+fn git_origin_rewrites(base: &Url, grants: &[IssuedGrant]) -> Vec<(String, String)> {
+    let proxy = base.as_str().trim_end_matches('/');
+    let candidates: Vec<(Option<String>, RepoPattern, GitAccess)> = grants
+        .iter()
+        .filter_map(|grant| {
+            let IssuedGrant::Git {
+                upstream,
+                repo,
+                access,
+                ..
+            } = grant
+            else {
+                return None;
+            };
+            let rule = GitGrantRule::from_issued(grant)?.ok()?;
+            debug_assert_eq!(rule.pattern, RepoPattern::parse(repo).ok()?);
+            Some((normalized_upstream(upstream), rule.pattern, *access))
+        })
+        .collect();
+
+    let mut rewrites = Vec::new();
+    for (i, (upstream, pattern, access)) in candidates.iter().enumerate() {
+        let Some(upstream) = upstream.as_deref() else {
+            continue;
+        };
+        // Skip grants that share matching repositories with another valid
+        // grant on a different upstream, because the proxy's hostless
+        // `/v1/git/<repo>.git` route selects the first matching grant:
+        // earlier grants shadow reads/writes; a later write grant receives
+        // pushes that fall through an earlier read grant.
+        let shadowed_by_earlier = candidates[..i].iter().any(|(other_up, other_pat, _)| {
+            other_up.as_deref() != Some(upstream) && patterns_overlap(other_pat, pattern)
+        });
+        let push_falls_through = *access == GitAccess::Read
+            && candidates[(i + 1)..]
+                .iter()
+                .any(|(other_up, other_pat, other_access)| {
+                    other_up.as_deref() != Some(upstream)
+                        && *other_access == GitAccess::Write
+                        && patterns_overlap(other_pat, pattern)
+                });
+        if shadowed_by_earlier || push_falls_through {
+            continue;
+        }
+        let (source, target) = match pattern {
+            RepoPattern::Group(group) => {
+                (format!("{upstream}/{group}/"), format!("{proxy}/{group}/"))
+            }
+            RepoPattern::Exact(repo) => (
+                format!("{upstream}/{repo}.git"),
+                format!("{proxy}/{repo}.git"),
+            ),
+        };
+        if source != target {
+            rewrites.push((source, target));
+        }
+    }
+    rewrites.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    rewrites.dedup();
+    rewrites
+}
+
+fn normalized_upstream(upstream: &Url) -> Option<String> {
+    if !matches!(upstream.scheme(), "http" | "https")
+        || upstream.host_str().is_none()
+        || !upstream.username().is_empty()
+        || upstream.password().is_some()
+        || upstream.query().is_some()
+        || upstream.fragment().is_some()
+    {
+        return None;
+    }
+    Some(upstream.as_str().trim_end_matches('/').to_owned())
+}
+
+fn patterns_overlap(a: &RepoPattern, b: &RepoPattern) -> bool {
+    a.within(b) || b.within(a)
 }
 
 /// A workload's git grants and when they were read.
@@ -631,15 +771,26 @@ type CachedGrants = (Instant, Arc<Vec<IssuedGrant>>);
 /// Fetches reuse a workload's grants for [`GRANTS_CACHE_TTL`]; pushes never
 /// use the cache.
 pub struct WorkloadGitGrants {
-    engine: Arc<daimyo_engine::EngineDeps>,
+    store: daimyo_store::Store,
+    backend: Arc<dyn daimyo_launcher::Backend>,
     cache: Mutex<HashMap<Workload, CachedGrants>>,
 }
 
 impl WorkloadGitGrants {
     /// Reads grants through `engine`'s store and backend.
     pub fn new(engine: Arc<daimyo_engine::EngineDeps>) -> Self {
+        Self::from_parts(engine.store.share(), engine.backend.clone())
+    }
+
+    /// Reads grants directly through `store` and `backend`, so the same grant
+    /// source and cache can be shared before `EngineDeps` is assembled.
+    pub fn from_parts(
+        store: daimyo_store::Store,
+        backend: Arc<dyn daimyo_launcher::Backend>,
+    ) -> Self {
         Self {
-            engine,
+            store,
+            backend,
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -652,7 +803,7 @@ impl WorkloadGitGrants {
                 .with_extra("retry_after", json!(5))
         };
         let handle = {
-            let mut conn = self.engine.store.engine_conn().await.map_err(store_down)?;
+            let mut conn = self.store.engine_conn().await.map_err(store_down)?;
             let state = daimyo_store::grant_state::get_workload(&mut conn, workload)
                 .await
                 .map_err(store_down)?;
@@ -674,7 +825,6 @@ impl WorkloadGitGrants {
             return Ok(Vec::new());
         };
         let file = self
-            .engine
             .backend
             .read_grants(&daimyo_launcher::Handle(handle))
             .await
