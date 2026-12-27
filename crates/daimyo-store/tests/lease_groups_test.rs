@@ -1794,15 +1794,18 @@ async fn release_unusable_turn_places_preserves_rank_and_prevents_double_credit(
         1
     );
 
-    let (status, prio, order_key, tok_after, begun_after, created2, since2): (
-        String,
-        i16,
-        Option<String>,
-        Option<i64>,
-        Option<DateTime<Utc>>,
-        DateTime<Utc>,
-        DateTime<Utc>,
-    ) = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct ReleasedLease {
+        status: String,
+        priority: i16,
+        order_key: Option<String>,
+        fencing_token: Option<i64>,
+        begun_at: Option<DateTime<Utc>>,
+        created_at: DateTime<Utc>,
+        since: DateTime<Utc>,
+    }
+
+    let released: ReleasedLease = sqlx::query_as(
         "SELECT status, priority, order_key, fencing_token, begun_at, created_at, since
          FROM leases WHERE holder_task_id = $1",
     )
@@ -1810,13 +1813,13 @@ async fn release_unusable_turn_places_preserves_rank_and_prevents_double_credit(
     .fetch_one(&mut db.conn)
     .await
     .unwrap();
-    assert_eq!(status, "waiting");
-    assert_eq!(prio, 2);
-    assert_eq!(order_key.as_deref(), Some("0001"));
-    assert!(tok_after.is_none());
-    assert!(begun_after.is_none());
-    assert_eq!(created2, created1);
-    assert_eq!(since2, since1);
+    assert_eq!(released.status, "waiting");
+    assert_eq!(released.priority, 2);
+    assert_eq!(released.order_key.as_deref(), Some("0001"));
+    assert!(released.fencing_token.is_none());
+    assert!(released.begun_at.is_none());
+    assert_eq!(released.created_at, created1);
+    assert_eq!(released.since, since1);
 
     // While paused, a lower-priority runnable peer gets the freed place.
     let other = TaskId::generate();
