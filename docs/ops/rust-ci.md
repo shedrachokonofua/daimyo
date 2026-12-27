@@ -30,12 +30,22 @@ migrations, Cargo configuration or Molecule preparation reset the slot.
 
 ## Test selection
 
-For merge requests where the only Rust inputs changed are binary sources or
-tests, CI uses Cargo's reverse dependency graph. A sidecar edit also runs
-Molecule tests. If the diff base is missing locally, CI checks every binary
-package and its consumers. Changes to shared inputs and manifests, main,
-tags and manual branch image pipelines keep the full workspace and engine
-test split.
+`rust-preflight` rejects duplicate numeric SQLx versions and incomplete
+up/down pairs before starting any heavy Rust job. Run
+`python3 scripts/ci_rust.py check` from the repository root to reproduce it.
+
+On detached, unprotected merge requests that only change package-local Rust
+sources, CI tests the changed packages and every transitive workspace
+consumer. Cargo metadata includes dev, build, optional and target-specific
+dependencies. A sidecar edit also runs Molecule tests. Build and Clippy
+still check the entire workspace.
+
+Run `python3 scripts/ci_rust.py plan` in the job to see the selection.
+`"packages": null` means full coverage. Missing or unrelated history, a
+checkout mismatch, manifests, migrations, shared inputs, unknown paths,
+protected refs, tags and explicit branch pipelines all use full tests.
+Set `DAIMYO_FULL_TESTS=1` to force them. The workspace and engine jobs
+partition that selection. A binaries-only pipeline has one combined job.
 
 Compare cache restore, script and archive durations separately in the
 GitLab trace. Measure the full pipeline separately from the build job.

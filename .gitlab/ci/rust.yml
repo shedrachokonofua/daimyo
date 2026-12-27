@@ -23,7 +23,7 @@
           - scripts/check-molecule-inputs.sh
           - scripts/ci-cargo.sh
           - scripts/ci-libtest-threads.sh
-          - scripts/ci-test-workspace.sh
+          - scripts/ci_rust.py
           - deploy/ci/**/*
           - deploy/conformance/**/*
           - deploy/dev/daimyo.toml
@@ -139,11 +139,21 @@ fmt:
   script:
     - cargo fmt --all --check
 
+# SQLx initializes a database per test. Reject a version collision once
+# before allocating any of the four heavy Rust jobs.
+rust-preflight:
+  extends: [.small-check, .needs-ci-image, .rust-checks]
+  stage: check
+  script:
+    - python3 scripts/ci_rust.py check
+    - python3 scripts/ci_rust.py plan
+
 # Expanded from workflow:rules in .gitlab-ci.yml so tags resolve at pipeline
 # creation (job-level rules:variables do not expand in tags). Never set
 # RUST_HEAVY_TAG at job level or it would override workflow:rules.
 .rust-heavy-tag:
   tags: [$RUST_HEAVY_TAG]
+  needs: [rust-preflight]
 
 clippy:
   stage: check
@@ -175,7 +185,7 @@ rust-test:
   cache:
     policy: pull-push
   script:
-    - bash scripts/ci-test-workspace.sh
+    - python3 scripts/ci_rust.py workspace
 
 rust-test-engine:
   rules: !reference [.rust-shared, rules]
@@ -188,4 +198,4 @@ rust-test-engine:
     policy: pull-push
   script:
     # One failing test must not keep the later test files from running.
-    - cargo test --locked --no-fail-fast -p daimyo-engine
+    - python3 scripts/ci_rust.py engine
