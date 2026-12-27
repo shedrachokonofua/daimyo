@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use std::time::Duration;
 use tracing::Instrument;
 /// Inner deadline shared across the decision fallback chain.
-const ROUTE_BUDGET: Duration = Duration::from_millis(500);
+const ROUTE_BUDGET: Duration = Duration::from_millis(1500);
 /// Headroom above `ROUTE_BUDGET` for the outer `SkillRouter::timeout` backstop
 /// so the inner deadline fires first, records the attempt outcome, and cools
 /// down slow candidates instead of being dropped mid-flight.
