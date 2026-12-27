@@ -15886,7 +15886,7 @@ async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
         terminal_events, 1,
         "no_place must record one terminal state event"
     );
-    let ledger_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger WHERE run_id = $1")
+    let ledger_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM ledger WHERE task_id = $1")
         .bind(task.as_str())
         .fetch_one(&mut conn)
         .await
