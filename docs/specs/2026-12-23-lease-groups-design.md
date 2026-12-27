@@ -40,7 +40,7 @@ The grant and queue view use `daimyo_kernel::lease::places`. When a place opens,
 
 1. Ordinary work past `overdueAfter` goes first, longest wait first. It may use overflow capacity.
 2. Lower priority numbers go first. The default is 3.
-3. Within a priority, work without an `orderKey` comes first, then explicit order keys in ascending byte order.
+3. Within a priority, explicit `orderKey`s come first in ascending byte order, then work without an `orderKey`.
 4. Ties go to the fairness key with the fewest places in use.
 5. A key never served goes first, then the one served longest ago.
 6. Within a key, the oldest work (`since`) goes first, then whoever asked first.

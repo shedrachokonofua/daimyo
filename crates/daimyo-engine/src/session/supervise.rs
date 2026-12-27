@@ -49,6 +49,18 @@ use daimyo_store::tasks::TaskPatch;
 /// Best-effort archives drain on shutdown, but cannot hold the engine open.
 const ARCHIVE_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
+enum DriveTurnError {
+    /// The runner refused an unstarted turn with `CODE_RUNNER_DRAINING` (-32004).
+    Draining(String),
+    Other(String),
+}
+
+impl From<String> for DriveTurnError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
 /// How a turn reaches the pod its supervisor drives (§8.5).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -725,6 +737,11 @@ struct Guard {
     cache_affinity: Option<String>,
     /// Set when [`Self::ensure_pod_inner`] defers on Molecule pool capacity.
     capacity_wait: Option<Duration>,
+    /// Consecutive unstarted deliveries refused with `CODE_RUNNER_DRAINING`.
+    draining_handoffs: u32,
+    /// Earliest retry after a failed snapshot prevented releasing an idle
+    /// waiting Molecule runner slot.
+    slot_release_retry_after: Option<Instant>,
     archive_tx: tokio::sync::mpsc::UnboundedSender<crate::completion::TerminalArchive>,
 }
 
@@ -809,6 +826,8 @@ impl Guard {
             retiring_pod,
             cache_affinity,
             capacity_wait: None,
+            draining_handoffs: 0,
+            slot_release_retry_after: None,
             archive_tx,
         })
     }
@@ -910,6 +929,23 @@ impl Guard {
                                 if self.timeout_pending_if_expired(&mut turn, true).await? {
                                     continue;
                                 }
+                                if self.release_slot_while_waiting(&turn).await? {
+                                    match self.place_before_pod(&mut wake, shutdown).await? {
+                                        PlaceOutcome::Ready => {}
+                                        PlaceOutcome::Done => return Ok(SuperviseExit::Clean),
+                                        PlaceOutcome::CapacityWait(backoff) => {
+                                            return Ok(SuperviseExit::CapacityWait(backoff));
+                                        }
+                                    }
+                                    url = match self.ensure_pod().await? {
+                                        EnsurePod::Ready(url) => url,
+                                        EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                        EnsurePod::CapacityWait(backoff) => {
+                                            return Ok(SuperviseExit::CapacityWait(backoff));
+                                        }
+                                    };
+                                    continue;
+                                }
                                 self.pause(&mut wake, shutdown).await;
                                 continue;
                             }
@@ -989,6 +1025,19 @@ impl Guard {
                             // session never does. A delivery that found the pod gone
                             // leaves the stamp: the relaunched turn is still that resume.
                             self.cold_resume = None;
+                            self.draining_handoffs = 0;
+                        }
+                        Err(DriveTurnError::Draining(message)) => {
+                            url = match self
+                                .handle_draining_runner(&turn, &message, shutdown)
+                                .await?
+                            {
+                                EnsurePod::Ready(url) => url,
+                                EnsurePod::Done => return Ok(SuperviseExit::Clean),
+                                EnsurePod::CapacityWait(backoff) => {
+                                    return Ok(SuperviseExit::CapacityWait(backoff));
+                                }
+                            };
                         }
                         // The cached URL did not answer. A locate that finds
                         // the pod gone is the vanished-pod path, not a
@@ -996,7 +1045,7 @@ impl Guard {
                         // reached an agent, so it is queued again before the
                         // cold decision and delivered on the relaunch
                         // (§11a.2, §8.5).
-                        Err(err) if self.delivery_pod_gone(&err).await? => {
+                        Err(DriveTurnError::Other(err)) if self.delivery_pod_gone(&err).await? => {
                             warn!(
                                 session = %self.row.id,
                                 error = %err,
@@ -1021,7 +1070,7 @@ impl Guard {
                                 }
                             };
                         }
-                        Err(err) => return Err(err),
+                        Err(DriveTurnError::Other(err)) => return Err(err),
                     }
                 }
                 None if self.evict_requested() && !self.jobs_pin().await? => {
@@ -2290,7 +2339,7 @@ impl Guard {
         mut turn: tasks::TaskRow,
         delivery: Delivery,
         shutdown: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<(), DriveTurnError> {
         if !self.compiled.requirements.is_empty() {
             let mut conn = self
                 .deps
@@ -2336,7 +2385,10 @@ impl Guard {
         let client = A2aClient::new(self.deps.a2a_http.clone(), url.clone())
             .with_traceparent(trace.traceparent());
         if delivery == Delivery::Adopt && turn.state == TaskState::Canceling {
-            return self.finish_cancel(&client, &task, &mut turn, &events).await;
+            return self
+                .finish_cancel(&client, &task, &mut turn, &events)
+                .await
+                .map_err(DriveTurnError::Other);
         }
         // A live pod may refuse resubscription forever; cancellation and the
         // deadline must still settle its turn before any network reattach.
@@ -2346,7 +2398,8 @@ impl Guard {
             if canceled || deadline {
                 return self
                     .cancel_turn(&client, &task, &mut turn, &events, !canceled && deadline)
-                    .await;
+                    .await
+                    .map_err(DriveTurnError::Other);
             }
         }
         if delivery == Delivery::Fresh && !self.admit_pending_input_turn(&mut turn, &events).await?
@@ -2362,7 +2415,7 @@ impl Guard {
             // The spend could not be read (the model gateway restarting, say):
             // supervision retries the admitted turn after its backoff rather
             // than fail it as over budget.
-            return Err(format!("the session spend could not be read yet: {error}"));
+            return Err(format!("the session spend could not be read yet: {error}").into());
         }
         if let Some((message, reason)) = gate.refusal() {
             // Both a turn admitted from `pending` and one adopted in
@@ -2394,7 +2447,8 @@ impl Guard {
                     },
                 )
                 .await
-                .map(|_| ());
+                .map(|_| ())
+                .map_err(DriveTurnError::Other);
         }
         if turn.state == TaskState::Admitted {
             self.transition_turn(
@@ -2544,7 +2598,7 @@ impl Guard {
         client: &A2aClient,
         turn: &tasks::TaskRow,
         resumed: bool,
-    ) -> Result<A2aStream, String> {
+    ) -> Result<A2aStream, DriveTurnError> {
         // A new stream replays nothing, so no replayed event is left to skip.
         self.replay_skip = 0;
         let saved = turn
@@ -2588,7 +2642,13 @@ impl Guard {
         client
             .message_stream_as(&delivery_id(turn)?, &message)
             .await
-            .map_err(|err| err.to_string())
+            .map_err(|err| match err {
+                daimyo_a2a::A2aError::Rpc {
+                    code: daimyo_a2a::CODE_RUNNER_DRAINING,
+                    message,
+                } => DriveTurnError::Draining(message),
+                other => DriveTurnError::Other(other.to_string()),
+            })
     }
 
     /// For a turn bound to a `Budget` resource, mints a distinct per-turn
@@ -4300,6 +4360,431 @@ impl Guard {
         } else {
             Ok(IdleExit::Pod)
         }
+    }
+
+    /// Hands an unstarted turn off from a draining runner (`CODE_RUNNER_DRAINING`,
+    /// -32004) to a non-draining runner without burning retry backoff on the
+    /// draining handle or losing task ID, execution budget, or lease seniority.
+    async fn handle_draining_runner(
+        &mut self,
+        turn: &tasks::TaskRow,
+        message: &str,
+        shutdown: &CancellationToken,
+    ) -> Result<EnsurePod, String> {
+        let session = self.session()?;
+        let task = turn.task_id().map_err(|e| e.to_string())?;
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let current = tasks::get_for_update(&mut tx, &task)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("turn {task} disappeared during draining handoff"))?;
+        if current.a2a_task_id.is_some() {
+            return Err(format!(
+                "runner returned draining ({message}) after turn {task} recorded a2a_task_id"
+            ));
+        }
+        let is_durable_resume = current.state == TaskState::Running && resume_pending(&current);
+        if !is_durable_resume {
+            if !matches!(
+                current.state,
+                TaskState::Pending | TaskState::Admitted | TaskState::Starting
+            ) {
+                return Err(format!(
+                    "runner returned draining ({message}) for turn {task} in state {}",
+                    current.state
+                ));
+            }
+            // Return the unstarted turn to `pending` while leaving its lease
+            // row (`created_at`, `since`, `priority`, `fairness_key`,
+            // `order_key`, `status = 'held'`, `begun_at`), `execution_budget_secs`,
+            // `deadline`, `queue_started`, and `queue_credited_at` intact.
+            sqlx::query(
+                "UPDATE tasks SET state = 'pending', a2a_task_id = NULL, \
+                 backend_handle = NULL, updated_at = now() \
+                 WHERE id = $1 AND state = $2 AND a2a_task_id IS NULL",
+            )
+            .bind(&current.id)
+            .bind(current.state.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        warn!(
+            session = %self.row.id,
+            task_id = %task,
+            durable_resume = is_durable_resume,
+            error = %message,
+            "session runner is draining; handing unstarted turn off to another runner"
+        );
+        if !is_durable_resume
+            && let Some(handle) = self.row.pod_handle.clone().map(Handle)
+            && let Err(snap_err) = self.snapshot().await
+        {
+            match self.deps.backend.locate(&handle).await {
+                Ok(None) => {
+                    warn!(
+                        session = %self.row.id,
+                        error = %snap_err,
+                        "draining runner vanished before snapshot; taking lost-pod path"
+                    );
+                    let resuming = self.note_pod_gone().await?;
+                    if !resuming && self.go_cold_unless_queued(None).await? {
+                        return Ok(EnsurePod::Done);
+                    }
+                    self.clear_loaded_inputs();
+                    return self.ensure_pod().await;
+                }
+                _ => {
+                    return Err(format!(
+                        "snapshotting draining session before handoff failed: {snap_err}"
+                    ));
+                }
+            }
+        }
+        self.tear_down().await;
+        self.clear_loaded_inputs();
+        self.draining_handoffs = self.draining_handoffs.saturating_add(1);
+        if self.draining_handoffs >= 3 && self.row.runtime == "molecule" {
+            return match self
+                .defer_molecule_capacity("molecule runners kept draining on turn delivery")
+                .await?
+            {
+                Some(backoff) => Ok(EnsurePod::CapacityWait(backoff)),
+                None => Ok(EnsurePod::Done),
+            };
+        }
+        if self.draining_handoffs >= 2 {
+            let lost = self.lost.clone();
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    self.release_lease().await;
+                    return Ok(EnsurePod::Done);
+                }
+                _ = lost.cancelled() => {
+                    self.check_lease()?;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+        self.ensure_pod().await
+    }
+
+    /// Releases an idle Molecule session's runner slot while its next turn
+    /// waits in `Standing::Wait`, keeping the session `hot` with
+    /// `pod_handle = NULL` (so `count_hot_by_org_runtime` frees the slot and
+    /// `place_before_pod` / `ensure_pod` restore with `resumed = true` once a
+    /// lease place opens).
+    ///
+    /// Never gates on `sessions.checkpoint`: Molecule stores exact binary
+    /// state in `/work/.daimyo/molecule/turns/<turn>.bin`, so whenever any
+    /// completed agent turn exists in the lineage, durable release requires
+    /// either a PVC-backed workspace or a successful `save_workspace` snapshot.
+    async fn release_slot_while_waiting(&mut self, turn: &tasks::TaskRow) -> Result<bool, String> {
+        if self.row.runtime != "molecule" || !self.idle() || self.row.pod_handle.is_none() {
+            return Ok(false);
+        }
+        if !self.adopt.is_empty() || self.resume_turn.is_some() {
+            return Ok(false);
+        }
+        if self
+            .slot_release_retry_after
+            .is_some_and(|at| Instant::now() < at)
+        {
+            return Ok(false);
+        }
+        let session = self.session()?;
+        let turn_id = turn.task_id().map_err(|e| e.to_string())?;
+        let decided_activity = self.row.last_activity_at;
+        let expected_pod_handle = self
+            .row
+            .pod_handle
+            .clone()
+            .expect("checked pod_handle.is_some()");
+
+        // Read-only pre-check before running any snapshot I/O.
+        let (eligible, has_completed_agent_turn) = {
+            let mut tx = self
+                .deps
+                .store
+                .engine_tx()
+                .await
+                .map_err(|e| e.to_string())?;
+            let res = self
+                .waiting_slot_release_eligible(
+                    &mut tx,
+                    &session,
+                    &turn_id,
+                    decided_activity,
+                    &expected_pod_handle,
+                    None,
+                    false,
+                )
+                .await?;
+            tx.rollback().await.ok();
+            res
+        };
+        if !eligible {
+            return Ok(false);
+        }
+
+        let durable_snapshot_saved = match self.snapshot_for_slot_release().await {
+            Ok(saved) => saved,
+            Err(err) => {
+                warn!(
+                    %session,
+                    task_id = %turn_id,
+                    error = %err,
+                    "snapshotting idle waiting molecule session failed; keeping runner slot pinned"
+                );
+                self.slot_release_retry_after = Some(Instant::now() + self.deps.cfg.lease_renew);
+                return Ok(false);
+            }
+        };
+        if has_completed_agent_turn && !durable_snapshot_saved {
+            warn!(
+                %session,
+                task_id = %turn_id,
+                "no durable workspace snapshot backend available for waiting molecule session with completed turns; keeping runner slot pinned"
+            );
+            self.slot_release_retry_after = Some(Instant::now() + self.deps.cfg.lease_renew);
+            return Ok(false);
+        }
+
+        // Fenced re-check and retirement under global lock order:
+        // session -> task -> lease.
+        let mut tx = self
+            .deps
+            .store
+            .engine_tx()
+            .await
+            .map_err(|e| e.to_string())?;
+        sessions::lock_state(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (still_eligible, _) = self
+            .waiting_slot_release_eligible(
+                &mut tx,
+                &session,
+                &turn_id,
+                decided_activity,
+                &expected_pod_handle,
+                Some(durable_snapshot_saved),
+                true,
+            )
+            .await?;
+        if !still_eligible {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        sessions::retire_pod(&mut tx, &session)
+            .await
+            .map_err(|e| e.to_string())?;
+        let detached_at = self.row.workspace_pvc.is_some().then(Utc::now);
+        if let Some(at) = detached_at {
+            sessions::mark_workspace_pvc_detached(&mut tx, &session, at)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+
+        self.slot_release_retry_after = None;
+        self.clear_loaded_inputs();
+        if let Some(at) = detached_at {
+            self.row.workspace_pvc_detached_at = Some(at);
+        }
+        if !self.tear_down().await {
+            return Err(format!(
+                "session {session} retiring waiting molecule runner cleanup failed"
+            ));
+        }
+        if let Err(err) = self.clear_retiring_pod().await {
+            warn!(%session, error = %err, "completing retiring waiting molecule runner cleanup failed");
+        }
+        Ok(true)
+    }
+
+    /// Saves the workspace and reports whether durable state is guaranteed
+    /// (`true` for PVC-backed workspaces or an uploaded snapshot object).
+    async fn snapshot_for_slot_release(&mut self) -> Result<bool, String> {
+        let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
+            return Ok(false);
+        };
+        if self.row.workspace_pvc.is_some() {
+            self.sync_memory().await;
+            return Ok(true);
+        }
+        match save_workspace(&self.deps, &self.row, &handle).await? {
+            Some((key, seq)) => {
+                self.row.workspace_ref = Some(key);
+                self.row.snapshot_seq = seq;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Checks every invariant required to release an idle Molecule runner slot
+    /// while `turn_id` waits for its lease place. Returns
+    /// `(eligible, has_completed_agent_turn)`.
+    #[allow(clippy::too_many_arguments)]
+    async fn waiting_slot_release_eligible(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        session: &SessionId,
+        turn_id: &TaskId,
+        decided_activity: DateTime<Utc>,
+        expected_pod_handle: &Value,
+        durable_snapshot_saved: Option<bool>,
+        lock_rows: bool,
+    ) -> Result<(bool, bool), String> {
+        type SessionSlotRow = (
+            String,
+            Option<String>,
+            String,
+            i64,
+            DateTime<Utc>,
+            Option<Value>,
+            DateTime<Utc>,
+        );
+        let session_row: Option<SessionSlotRow> = sqlx::query_as(
+            "SELECT state, lease_owner, runtime, idle_ttl_s, last_activity_at, pod_handle, now()
+             FROM sessions WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some((state, lease_owner, runtime, idle_ttl_s, last_activity_at, pod_handle, db_now)) =
+            session_row
+        else {
+            return Ok((false, false));
+        };
+        if state != SessionState::Hot.as_str()
+            || lease_owner.as_deref() != Some(self.deps.cfg.replica_id.as_str())
+            || runtime != "molecule"
+            || idle_ttl_s <= 0
+            || last_activity_at > decided_activity
+            || last_activity_at + chrono::Duration::seconds(idle_ttl_s) >= db_now
+            || pod_handle.as_ref() != Some(expected_pod_handle)
+        {
+            return Ok((false, false));
+        }
+        let waiting_sql = if lock_rows {
+            "SELECT t.id
+             FROM tasks t
+             JOIN leases l ON l.holder_task_id = t.id
+             WHERE t.id = $1
+               AND t.session_id = $2
+               AND t.state = 'pending'
+               AND t.ended_at IS NULL
+               AND t.a2a_task_id IS NULL
+               AND (
+                   t.backend_handle IS NULL
+                   OR (
+                       COALESCE((t.backend_handle->>'durable_resume_pending')::boolean, false) = false
+                       AND (
+                           NOT (t.backend_handle ? 'message')
+                           OR jsonb_typeof(t.backend_handle->'message') = 'null'
+                       )
+                   )
+               )
+               AND l.scope_kind = 'group'
+               AND l.status = 'waiting'
+               AND l.begun_at IS NULL
+             FOR UPDATE OF t, l"
+        } else {
+            "SELECT t.id
+             FROM tasks t
+             JOIN leases l ON l.holder_task_id = t.id
+             WHERE t.id = $1
+               AND t.session_id = $2
+               AND t.state = 'pending'
+               AND t.ended_at IS NULL
+               AND t.a2a_task_id IS NULL
+               AND (
+                   t.backend_handle IS NULL
+                   OR (
+                       COALESCE((t.backend_handle->>'durable_resume_pending')::boolean, false) = false
+                       AND (
+                           NOT (t.backend_handle ? 'message')
+                           OR jsonb_typeof(t.backend_handle->'message') = 'null'
+                       )
+                   )
+               )
+               AND l.scope_kind = 'group'
+               AND l.status = 'waiting'
+               AND l.begun_at IS NULL"
+        };
+        let waiting: Option<String> = sqlx::query_scalar(waiting_sql)
+            .bind(turn_id.as_str())
+            .bind(session.as_str())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if waiting.is_none() {
+            return Ok((false, false));
+        }
+        let has_active_or_resume: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM tasks
+                 WHERE session_id = $1
+                   AND (
+                       state IN ('admitted', 'starting', 'running', 'canceling')
+                       OR COALESCE((backend_handle->>'durable_resume_pending')::boolean, false) = true
+                   )
+             )",
+        )
+        .bind(session.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if has_active_or_resume || crate::session::jobs::pins_hot(&mut *tx, session).await? {
+            return Ok((false, false));
+        }
+        // Matches `history()`'s lineage query: any completed agent turn means
+        // Molecule wrote `/work/.daimyo/molecule/turns/<turn>.bin`, which must
+        // be durably saved before releasing the runner slot.
+        let has_completed_agent_turn: bool = sqlx::query_scalar(
+            "WITH RECURSIVE lineage AS (
+                 SELECT id, forked_from, forked_at_turn,
+                        NULL::integer AS child_at_turn, 0 AS depth
+                 FROM sessions WHERE id = $1
+                 UNION ALL
+                 SELECT parent.id, parent.forked_from, parent.forked_at_turn,
+                        lineage.forked_at_turn, lineage.depth + 1
+                 FROM sessions parent
+                 JOIN lineage ON parent.id = lineage.forked_from
+             )
+             SELECT EXISTS (
+                 SELECT 1
+                 FROM lineage
+                 JOIN tasks ON tasks.session_id = lineage.id
+                 WHERE tasks.superseded_at IS NULL
+                   AND tasks.state IN ('succeeded', 'needs_review')
+                   AND (lineage.child_at_turn IS NULL
+                        OR tasks.turn <= lineage.child_at_turn)
+             )",
+        )
+        .bind(session.as_str())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(saved) = durable_snapshot_saved
+            && has_completed_agent_turn
+            && !saved
+        {
+            return Ok((false, has_completed_agent_turn));
+        }
+        Ok((true, has_completed_agent_turn))
     }
 
     /// Packs `/workspace` through the sidecar and records the new object (§11a.2).

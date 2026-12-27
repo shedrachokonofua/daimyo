@@ -10722,3 +10722,158 @@ async fn external_hard_stop_and_wait_cancellation_are_preserved() {
     assert_eq!(timed_out.state, TaskState::TimedOut);
     assert!(backend.message_deadlines(&to_shorten).is_empty());
 }
+
+struct DrainingOnceBackend {
+    draining_url: Url,
+    healthy_agent: ScriptedAgent,
+    starts: std::sync::atomic::AtomicUsize,
+    finished: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl Backend for DrainingOnceBackend {
+    async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let n = self
+            .starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if n == 1 {
+            Ok((
+                Handle(json!({"task": "draining-1", "runner": "drain"})),
+                self.draining_url.clone(),
+            ))
+        } else {
+            Ok((
+                Handle(json!({"task": format!("healthy-{n}"), "runner": "healthy"})),
+                self.healthy_agent.url().clone(),
+            ))
+        }
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        if handle.0.get("runner").and_then(Value::as_str) == Some("drain") {
+            Ok(Some(self.draining_url.clone()))
+        } else {
+            Ok(Some(self.healthy_agent.url().clone()))
+        }
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        self.finished.lock().expect("lock").push(handle.0.clone());
+        Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+        _timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+/// A draining runner answering HTTP 503 with JSON-RPC `CODE_RUNNER_DRAINING`
+/// (-32004) hands the unstarted one-shot task off to a non-draining runner
+/// instead of failing it.
+#[tokio::test]
+async fn draining_runner_hands_off_unstarted_one_shot_task_to_non_draining_runner() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+
+    let drain_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = drain_hits.clone();
+    let app = axum::Router::new()
+        .route("/readyz", get(|| async { StatusCode::OK }))
+        .route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": {
+                                "code": daimyo_a2a::CODE_RUNNER_DRAINING,
+                                "message": "the runner is draining and not accepting new turns",
+                                "data": { "reason": "draining" }
+                            }
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let draining_url: Url = format!("http://127.0.0.1:{port}").parse().expect("url");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+
+    let harness = Harness::new(None).await;
+    let backend = Arc::new(DrainingOnceBackend {
+        draining_url,
+        healthy_agent: ScriptedAgent::spawn().await,
+        starts: std::sync::atomic::AtomicUsize::new(0),
+        finished: Mutex::new(Vec::new()),
+    });
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let created = admission
+        .create_task(
+            &harness.principal(),
+            &harness.request(AGENT, json!({"mode": "echo"})),
+        )
+        .await
+        .expect("admitted");
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&created.id).await;
+    poll_count(
+        || {
+            backend
+                .finished
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|h| h.get("runner").and_then(Value::as_str) == Some("drain"))
+                .count()
+        },
+        1,
+    )
+    .await;
+    shutdown.cancel();
+    engine.await.expect("engine stops");
+
+    assert_eq!(row.state, TaskState::Succeeded, "{row:?}");
+    assert_eq!(row.resumes_used, 0);
+    assert_eq!(backend.starts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(drain_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        backend
+            .finished
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|h| h.get("runner").and_then(Value::as_str) == Some("drain"))
+    );
+}

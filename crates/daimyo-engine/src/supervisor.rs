@@ -136,6 +136,12 @@ pub enum SuperviseOutcome {
     /// Internal to [`Supervisor::run`]: the loop relaunches the task from its
     /// journal. Never escapes a single supervision.
     Resume,
+    /// The runner rejected an unstarted turn with `CODE_RUNNER_DRAINING`
+    /// (-32004) after checking idempotency.
+    ///
+    /// Internal to [`Supervisor::launch`]: the loop tears down the draining
+    /// instance and launches on a non-draining runner. Never escapes.
+    RelaunchDraining,
 }
 
 impl SuperviseOutcome {
@@ -147,7 +153,8 @@ impl SuperviseOutcome {
             | Self::Shutdown
             | Self::RetryReattach
             | Self::RetryOutcome
-            | Self::Resume => None,
+            | Self::Resume
+            | Self::RelaunchDraining => None,
         }
     }
 }
@@ -687,112 +694,132 @@ impl Supervisor {
             launch_spec.grants = spec.grants.without_scoped_git_writes();
         }
         let prepared = std::time::Instant::now();
-        let (handle, url) = match self
-            .start_instance(&launch_spec, shutdown)
-            .instrument(tracing::info_span!("prepare.start"))
-            .await?
-        {
-            Launch::Started(started) => started,
-            Launch::Ended(outcome) => return Ok(outcome),
-        };
-        // The instance is reachable by name, and a newer claim's has the same
-        // one: what follows writes to it or removes it.
-        if let Err(err) = self.confirm_claim().await {
-            return Err(self.finish_if_ended(&handle, err).await);
-        }
-        // Fail closed on DB errors when re-checking revocation after `start` (R2 §2.3, R3 G2).
-        // Zero DB locks or connections are held across backend I/O.
-        let workload = Workload::Task(self.meta.id.clone());
-        let revoked_during_start = match self.deps.store.engine_conn().await {
-            Ok(mut conn) => {
-                match daimyo_store::grant_state::get_task(&mut conn, &self.meta.id).await {
-                    Ok(Some(s)) => s.grant_revoked_epoch.is_some(),
-                    Ok(None) => true,
-                    Err(err) => {
-                        tracing::warn!(task = %self.meta.id, %err, "failing closed: grant_state read failed after launch");
-                        true
+        let mut draining_handoffs = 0_u32;
+        let mut draining_backoff = LAUNCH_RETRY_FIRST;
+        let mut first_attempt = true;
+        loop {
+            let (handle, url) = match self
+                .start_instance(&launch_spec, shutdown)
+                .instrument(tracing::info_span!("prepare.start"))
+                .await?
+            {
+                Launch::Started(started) => started,
+                Launch::Ended(outcome) => return Ok(outcome),
+            };
+            // The instance is reachable by name, and a newer claim's has the same
+            // one: what follows writes to it or removes it.
+            if let Err(err) = self.confirm_claim().await {
+                return Err(self.finish_if_ended(&handle, err).await);
+            }
+            // Fail closed on DB errors when re-checking revocation after `start` (R2 §2.3, R3 G2).
+            // Zero DB locks or connections are held across backend I/O.
+            let workload = Workload::Task(self.meta.id.clone());
+            let revoked_during_start = match self.deps.store.engine_conn().await {
+                Ok(mut conn) => {
+                    match daimyo_store::grant_state::get_task(&mut conn, &self.meta.id).await {
+                        Ok(Some(s)) => s.grant_revoked_epoch.is_some(),
+                        Ok(None) => true,
+                        Err(err) => {
+                            tracing::warn!(task = %self.meta.id, %err, "failing closed: grant_state read failed after launch");
+                            true
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                tracing::warn!(task = %self.meta.id, %err, "failing closed: DB unavailable for grant_state recheck");
-                true
-            }
-        };
-        if revoked_during_start {
-            return self
-                .abort_revoked_launch(&handle, &minted.id, workload)
-                .await;
-        }
-        // The instance is reachable by name, and a newer claim's has the same
-        // one: what follows writes to it or removes it.
-        if let Err(err) = self.confirm_claim().await {
-            return Err(self.finish_if_ended(&handle, err).await);
-        }
-        if let Some(full_grants) = full_grants_if_scoped {
-            let supported = self
-                .deps
-                .backend
-                .sidecar_supports_scoped_git(&handle)
-                .await
-                .unwrap_or(false);
-            if !supported {
-                let _ = self.deps.backend.finish(&handle).await;
-                self.revoke_minted_set(&minted.id).await;
+                Err(err) => {
+                    tracing::warn!(task = %self.meta.id, %err, "failing closed: DB unavailable for grant_state recheck");
+                    true
+                }
+            };
+            if revoked_during_start {
                 return self
-                    .fail_start("sidecar does not advertise scoped-git-writes capability")
+                    .abort_revoked_launch(&handle, &minted.id, workload)
                     .await;
             }
-            if let Err(err) = self
-                .deps
-                .backend
-                .replace_grants(&handle, &full_grants)
-                .await
-            {
-                let _ = self.deps.backend.finish(&handle).await;
-                self.revoke_minted_set(&minted.id).await;
+            // The instance is reachable by name, and a newer claim's has the same
+            // one: what follows writes to it or removes it.
+            if let Err(err) = self.confirm_claim().await {
+                return Err(self.finish_if_ended(&handle, err).await);
+            }
+            if let Some(full_grants) = full_grants_if_scoped.as_ref() {
+                let supported = self
+                    .deps
+                    .backend
+                    .sidecar_supports_scoped_git(&handle)
+                    .await
+                    .unwrap_or(false);
+                if !supported {
+                    let _ = self.deps.backend.finish(&handle).await;
+                    self.revoke_minted_set(&minted.id).await;
+                    return self
+                        .fail_start("sidecar does not advertise scoped-git-writes capability")
+                        .await;
+                }
+                if let Err(err) = self.deps.backend.replace_grants(&handle, full_grants).await {
+                    let _ = self.deps.backend.finish(&handle).await;
+                    self.revoke_minted_set(&minted.id).await;
+                    return self
+                        .fail_start(format!("installing scoped git grants failed: {err}"))
+                        .await;
+                }
+            }
+            // Where a launch that reached readiness spent its time (§15.4): the
+            // backend reports its own stages, and these two bracket them.
+            if first_attempt {
+                first_attempt = false;
+                let labels = daimyo_launcher::LaunchLabels::of(&spec);
+                self.deps.metrics.observe_launch_stage(
+                    labels,
+                    "prepare",
+                    prepared.duration_since(launch_started).as_secs_f64(),
+                );
+                self.deps.metrics.observe_launch_stage(
+                    labels,
+                    "total",
+                    launch_started.elapsed().as_secs_f64(),
+                );
+            }
+            // Persist `backend_handle` ONLY inside a `FOR UPDATE` transaction that
+            // confirms `grant_revoked_epoch IS NULL`. If `:revoke-grants` landed
+            // concurrently during `replace_grants`, fence & tear down immediately (R3 G2).
+            let persisted = match self.persist_handle_if_not_revoked(&handle).await {
+                Ok(persisted) => persisted,
+                Err(err) => return Err(self.finish_if_ended(&handle, err).await),
+            };
+            if !persisted {
                 return self
-                    .fail_start(format!("installing scoped git grants failed: {err}"))
+                    .abort_revoked_launch(&handle, &minted.id, workload)
                     .await;
             }
-        }
-        // Where a launch that reached readiness spent its time (§15.4): the
-        // backend reports its own stages, and these two bracket them.
-        let labels = daimyo_launcher::LaunchLabels::of(&spec);
-        self.deps.metrics.observe_launch_stage(
-            labels,
-            "prepare",
-            prepared.duration_since(launch_started).as_secs_f64(),
-        );
-        self.deps.metrics.observe_launch_stage(
-            labels,
-            "total",
-            launch_started.elapsed().as_secs_f64(),
-        );
-        // Persist `backend_handle` ONLY inside a `FOR UPDATE` transaction that
-        // confirms `grant_revoked_epoch IS NULL`. If `:revoke-grants` landed
-        // concurrently during `replace_grants`, fence & tear down immediately (R3 G2).
-        let persisted = match self.persist_handle_if_not_revoked(&handle).await {
-            Ok(persisted) => persisted,
-            Err(err) => return Err(self.finish_if_ended(&handle, err).await),
-        };
-        if !persisted {
-            return self
-                .abort_revoked_launch(&handle, &minted.id, workload)
-                .await;
-        }
-        if self.row.state == TaskState::Admitted {
-            self.transition(TaskInput::Launched, TaskPatch::default())
-                .await?;
-        }
-        // The deadline may pass while the instance starts.
-        if self.past_deadline() {
-            return self.time_out_unstarted().await;
-        }
+            if self.row.state == TaskState::Admitted {
+                self.transition(TaskInput::Launched, TaskPatch::default())
+                    .await?;
+            }
+            // The deadline may pass while the instance starts.
+            if self.past_deadline() {
+                return self.time_out_unstarted().await;
+            }
 
-        let client = A2aClient::new(self.deps.a2a_http.clone(), url)
-            .with_traceparent(self.trace.traceparent());
-        self.stream_attempt(client, shutdown).await
+            let client = A2aClient::new(self.deps.a2a_http.clone(), url)
+                .with_traceparent(self.trace.traceparent());
+            match self.stream_attempt(client, shutdown).await? {
+                SuperviseOutcome::RelaunchDraining => {
+                    if let Some(outcome) = self
+                        .hand_off_draining(
+                            &handle,
+                            None,
+                            &mut draining_handoffs,
+                            &mut draining_backoff,
+                            shutdown,
+                        )
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+                outcome => return Ok(outcome),
+            }
+        }
     }
 
     /// Sends the task's message and consumes the agent's stream (§8.4).
@@ -832,6 +859,16 @@ impl Supervisor {
                         continue;
                     }
                     return Ok(outcome);
+                }
+                // A draining runner checks idempotency first and refuses only
+                // unstarted turns with CODE_RUNNER_DRAINING (-32004). Hand the
+                // launch off to a non-draining runner instead of failing it.
+                Err(A2aError::Rpc {
+                    code: daimyo_a2a::CODE_RUNNER_DRAINING,
+                    message,
+                }) if self.row.a2a_task_id.is_none() && self.row.state == TaskState::Starting => {
+                    warn!(task_id = %self.row.id, %message, "the runner is draining; handing off unstarted task");
+                    return Ok(SuperviseOutcome::RelaunchDraining);
                 }
                 // The agent answered the stream with a JSON-RPC error (for
                 // example an operation it does not implement): that is the
@@ -1996,32 +2033,132 @@ impl Supervisor {
         crate::config::configure_git_identity(&self.deps, &self.compiled, &mut spec)
             .await
             .map_err(StepError::Failed)?;
-        let (handle, url) = match self.start_instance(&spec, shutdown).await? {
-            Launch::Started(started) => started,
-            Launch::Ended(outcome) => return Ok(outcome),
-        };
-        // The lost instance's handle may name another host, or be cleared by
-        // now: an instance that came up after the end is removed by its own.
-        let recorded = match self.persist_handle(&handle).await {
-            Ok(()) => self.confirm_claim().await,
-            Err(err) => Err(err),
-        };
-        if let Err(err) = recorded {
-            return Err(self.finish_if_ended(&handle, err).await);
-        }
         self.resume = resume_ctx;
-        let client = A2aClient::new(self.deps.a2a_http.clone(), url)
-            .with_traceparent(self.trace.traceparent());
-        match client.message_stream(&self.message()).await {
-            Ok(stream) => self.consume_stream(client, stream, shutdown).await,
-            Err(A2aError::Rpc { code, message }) => {
-                warn!(code, %message, "the agent refused the resumed task stream");
-                self.transition_noted(TaskInput::AgentFailed, TaskPatch::default(), Some(message))
-                    .await?;
-                Ok(SuperviseOutcome::Terminal(self.row.state))
+        let previous_a2a = self.row.a2a_task_id.clone();
+        let mut draining_handoffs = 0_u32;
+        let mut draining_backoff = LAUNCH_RETRY_FIRST;
+        loop {
+            let (handle, url) = match self.start_instance(&spec, shutdown).await? {
+                Launch::Started(started) => started,
+                Launch::Ended(outcome) => return Ok(outcome),
+            };
+            // The lost instance's handle may name another host, or be cleared by
+            // now: an instance that came up after the end is removed by its own.
+            let recorded = match self.persist_handle(&handle).await {
+                Ok(()) => self.confirm_claim().await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = recorded {
+                return Err(self.finish_if_ended(&handle, err).await);
             }
-            Err(err) => self.fail_start(&err).await,
+            let client = A2aClient::new(self.deps.a2a_http.clone(), url)
+                .with_traceparent(self.trace.traceparent());
+            match client.message_stream(&self.message()).await {
+                Ok(stream) => return self.consume_stream(client, stream, shutdown).await,
+                Err(A2aError::Rpc {
+                    code: daimyo_a2a::CODE_RUNNER_DRAINING,
+                    message,
+                }) => {
+                    warn!(task_id = %self.row.id, %message, "the runner is draining; handing off resumed task");
+                    if let Some(outcome) = self
+                        .hand_off_draining(
+                            &handle,
+                            previous_a2a.as_deref(),
+                            &mut draining_handoffs,
+                            &mut draining_backoff,
+                            shutdown,
+                        )
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+                Err(A2aError::Rpc { code, message }) => {
+                    warn!(code, %message, "the agent refused the resumed task stream");
+                    self.transition_noted(
+                        TaskInput::AgentFailed,
+                        TaskPatch::default(),
+                        Some(message),
+                    )
+                    .await?;
+                    return Ok(SuperviseOutcome::Terminal(self.row.state));
+                }
+                Err(err) => return self.fail_start(&err).await,
+            }
         }
+    }
+
+    /// Tears down a draining runner that refused an unstarted delivery with
+    /// `CODE_RUNNER_DRAINING` (-32004), clears `backend_handle` only while
+    /// `a2a_task_id` matches `expected_a2a`, and backs off after the first
+    /// consecutive draining refusal so a pool-wide drain race never spins.
+    async fn hand_off_draining(
+        &mut self,
+        handle: &Handle,
+        expected_a2a: Option<&str>,
+        draining_handoffs: &mut u32,
+        draining_backoff: &mut Duration,
+        shutdown: &CancellationToken,
+    ) -> Result<Option<SuperviseOutcome>, StepError> {
+        self.confirm_claim().await?;
+        let task = self.task_id()?;
+        let mut tx = self.claimed_tx().await?;
+        let recorded_a2a: Option<Option<String>> =
+            sqlx::query_scalar("SELECT a2a_task_id FROM tasks WHERE id = $1 FOR UPDATE")
+                .bind(task.as_str())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| StepError::Failed(err.to_string()))?;
+        let Some(recorded_a2a) = recorded_a2a else {
+            return Err(StepError::Failed(format!(
+                "task {task} vanished during draining handoff"
+            )));
+        };
+        if recorded_a2a.as_deref() != expected_a2a {
+            return Err(StepError::Failed(format!(
+                "refusing draining handoff for task {task}: a2a_task_id changed"
+            )));
+        }
+        sqlx::query(
+            "UPDATE tasks SET backend_handle = NULL, updated_at = now()
+             WHERE id = $1 AND a2a_task_id IS NOT DISTINCT FROM $2",
+        )
+        .bind(task.as_str())
+        .bind(expected_a2a)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| StepError::Failed(err.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|err| StepError::Failed(err.to_string()))?;
+        self.row.backend_handle = None;
+        if let Err(err) = self.deps.backend.finish(handle).await {
+            warn!(task_id = %task, error = %err, "finishing draining runner instance failed");
+        }
+        if self.cancel_requested().await? {
+            return self.end_without_agent(false).await.map(Some);
+        }
+        if self.past_deadline() {
+            return self.end_without_agent(true).await.map(Some);
+        }
+        if *draining_handoffs >= 1 {
+            let left = (self.row.deadline - Utc::now())
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            if left.is_zero() {
+                return self.end_without_agent(true).await.map(Some);
+            }
+            if let Some(outcome) = self
+                .wait_for_capacity((*draining_backoff).min(left), shutdown)
+                .await?
+            {
+                return Ok(Some(outcome));
+            }
+            *draining_backoff = (*draining_backoff * 2).min(LAUNCH_RETRY_MAX);
+        }
+        *draining_handoffs = draining_handoffs.saturating_add(1);
+        Ok(None)
     }
 
     /// Attaches the journal sink to `grants` when the task's revision resumes
