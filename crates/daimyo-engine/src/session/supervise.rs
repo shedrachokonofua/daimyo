@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::deps::EngineDeps;
 use crate::events::TaskEvents;
@@ -1650,6 +1650,7 @@ impl Guard {
                     self.adopt = self.in_flight_turns().await?;
                     self.active_turn = self.adopt.first().and_then(|turn| turn.task_id().ok());
                     self.restore_live_inputs_state().await?;
+                    debug!(session = %self.row.id, in_flight = self.adopt.len(), "adopted the live session pod");
                     return Ok(Some(url));
                 }
                 Ok(None) => {
@@ -1659,6 +1660,7 @@ impl Guard {
                         self.fallback_steers(&turn.id, None).await?;
                     }
                     let resuming = self.prepare_resume().await?;
+                    debug!(session = %self.row.id, resuming, "the session pod is gone");
                     let cold = if resuming {
                         false
                     } else {
@@ -2237,6 +2239,7 @@ impl Guard {
             }
             return Err("session lost its hot lease during pod launch".to_owned());
         }
+        debug!(%session, revision = %self.pod_revision, "the session pod started");
         sessions::set_pod_handle(&mut tx, &session, Some(&handle.0))
             .await
             .map_err(|e| e.to_string())?;
@@ -2692,6 +2695,7 @@ impl Guard {
             .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         self.install_turn_budget_grants(turn).await?;
+        debug!(task_id = %turn.id, resumed, "grants in place; delivering the turn");
         client
             .message_stream_as(&delivery_id(turn)?, &message)
             .await
@@ -3344,6 +3348,7 @@ impl Guard {
         events: &TaskEvents,
         terminal: Terminal,
     ) -> Result<TurnFlow, String> {
+        debug!(task_id = %task, "settling the turn");
         let mut effective_turn_budget = self.turn_budget();
         if self.row.swarm_id.is_some()
             && let Ok(mut conn) = self.deps.store.engine_conn().await
@@ -3936,6 +3941,7 @@ impl Guard {
         .await
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
+        debug!(task_id = %task, a2a_task_id, "the agent accepted the turn");
         Ok(())
     }
 
@@ -5227,6 +5233,7 @@ impl Guard {
             .await
             .map_err(|e| e.to_string())?;
         for turn in turns {
+            debug!(task_id = %turn.id, state = %turn.state, "queueing a turn the pod never accepted again");
             sqlx::query(
                 "UPDATE tasks SET state = 'pending', a2a_task_id = NULL, \
                  backend_handle = NULL, updated_at = now() \
@@ -5311,6 +5318,7 @@ impl Guard {
             self.fallback_steers(&turn.id, None).await?;
         }
         let resuming = self.prepare_resume().await?;
+        debug!(session = %self.row.id, resuming, "the session pod is gone");
         if !resuming {
             self.lose_inflight().await?;
         }
