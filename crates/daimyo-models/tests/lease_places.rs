@@ -260,6 +260,7 @@ impl Places {
             .iter()
             .filter(|(p, _, _)| *p == Some(false))
             .map(|&(_, key, age)| Waiter {
+                preferred: false,
                 order_key: None,
                 priority: 3,
                 key,
@@ -687,6 +688,7 @@ impl Model for Urgent {
                 let mut waiting: Vec<Waiter<'_>> = old
                     .iter()
                     .map(|&i| Waiter {
+                        preferred: false,
                         order_key: None,
                         priority: 3,
                         key: "o",
@@ -695,6 +697,7 @@ impl Model for Urgent {
                     })
                     .collect();
                 waiting.extend((0..s.urgent_waits).map(|_| Waiter {
+                    preferred: false,
                     order_key: None,
                     priority: 1,
                     key: "u",
@@ -896,6 +899,7 @@ impl Model for Turns {
         let waiting: Vec<Waiter<'_>> = keys
             .iter()
             .map(|&k| Waiter {
+                preferred: false,
                 order_key: None,
                 priority: 3,
                 key: KEYS[k],

@@ -120,6 +120,7 @@ impl Groups {
         let waiting: Vec<Waiter<'_>> = ids
             .iter()
             .map(|&t| Waiter {
+                preferred: false,
                 order_key: None,
                 priority: PRIORITY[t],
                 key: KEY[t],

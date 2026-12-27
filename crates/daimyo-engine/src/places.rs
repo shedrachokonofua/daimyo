@@ -365,7 +365,7 @@ pub struct Rank {
     /// Shares the places of one priority evenly between keys.
     #[serde(default)]
     pub fairness_key: Option<String>,
-    /// Ascending byte order within a priority, before fairness, without overdue promotion.
+    /// Ascending byte order within a priority before fairness. Actual wait time still counts toward promotion.
     #[serde(default)]
     pub order_key: Option<String>,
 }
