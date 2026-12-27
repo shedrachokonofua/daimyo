@@ -1,5 +1,5 @@
 diff --git a/crates/molecule/src/react.rs b/crates/molecule/src/react.rs
-index 4b67e11..85eb350 100644
+index 4b67e11..bed20f4 100644
 --- a/crates/molecule/src/react.rs
 +++ b/crates/molecule/src/react.rs
 @@ -96,7 +96,7 @@ pub enum ContentBlock {
@@ -259,7 +259,7 @@ index 4b67e11..85eb350 100644
              }
          }
          struct AllowAll;
-@@ -5848,9 +5949,61 @@ mod loop_tests {
+@@ -5848,9 +5949,69 @@ mod loop_tests {
          assert_eq!(out.status, Status::Completed);
          assert_eq!(out.answer, "recovered");
          assert_eq!(
@@ -268,6 +268,14 @@ index 4b67e11..85eb350 100644
 +            5,
              "mid-turn checkpoint must fire after tool batch"
          );
++        assert!(out.session.assignment.is_some());
++        for checkpoint in &sink.checkpoints {
++            assert_eq!(checkpoint.assignment, out.session.assignment);
++        }
++        assert_eq!(
++            sink.checkpoints.last().unwrap().emergency_truncations,
++            out.session.emergency_truncations
++        );
 +        // Restart after model completion, tool intent, result, batch, and final answer.
 +        struct CountTool(usize);
 +        impl ToolHost for CountTool {

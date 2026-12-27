@@ -169,6 +169,26 @@ build:
   script:
     - bash scripts/ci-cargo.sh build
 
+# The host workspace only consumes Molecule's host crates. Compile the
+# patched WASI guest on MR pin or patch changes, before a protected image
+# build is the first place to exercise it. Molecule CI ships both targets.
+molecule-agent-check:
+  extends: [.cargo-job, .rust-heavy-tag]
+  stage: check
+  image: registry.gitlab.home.shdr.ch/so/molecule/ci@sha256:6b105494bba08a46f6ba2b9ca5e845b74e87e0175b99c45bb8d8b7cc66e182c1
+  cache: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - Cargo.toml
+        - scripts/prepare-molecule.sh
+        - harness/molecule/patches/**/*
+  before_script:
+    - bash scripts/prepare-molecule.sh
+  script:
+    - cd .daimyo-sources/molecule
+    - cargo check --locked --target wasm32-wasip2 -p molecule-agent
+
 # Split by package so Cargo discovers new tests without a CI allowlist.
 # The workspace job used to run the remaining engine tests serially.
 rust-test:
