@@ -2524,39 +2524,22 @@ impl Turn {
         }
     }
 
-    /// Records that this admitted turn placed these completions in model
-    /// context. The engine claims a completion for one task; the registry
-    /// refuses a second placement, so one completion never enters two model
-    /// contexts. A refusal is a contract fault, not something to paper over.
+    /// Records that this admitted turn placed current-generation native
+    /// completions in `SessionJobs` and returns only the entries placed so an
+    /// aborted pre-model turn unplaces exactly what it recorded.
     async fn place_deliveries(
         &self,
         deliveries: &[daimyo_types::jobs::JobDelivery],
         engine_task: &daimyo_types::ids::TaskId,
-    ) -> Result<(), String> {
-        // Only native jobs (command, subagent) live in SessionJobs. Engine-owned
-        // `agent_call` deliveries are admitted directly in the prompt and receipted
-        // through DeliveryAdmission without touching SessionJobs.
-        let native: Vec<_> = deliveries
-            .iter()
-            .filter(|delivery| delivery.job.kind.is_native())
-            .map(
-                |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
-                    id: delivery.id.clone(),
-                    native_id: delivery.job.native_id.clone(),
-                },
-            )
-            .collect();
-        if native.is_empty() {
-            return Ok(());
-        }
-        let Some(jobs) = &self.run.jobs else {
-            return Err(
-                "background job deliveries arrived on a run without session jobs".to_string(),
-            );
-        };
-        jobs.deliver(&native, engine_task.as_ref())
-            .await
-            .map(|_| ())
+    ) -> Result<Vec<molecule_host::bindings::molecule::agent::types::JobDelivery>, String> {
+        place_native_deliveries(
+            self.run.jobs.as_ref(),
+            self.run.spec.target.workload.session(),
+            self.run.reporter.as_ref().map(JobReporter::generation),
+            deliveries,
+            engine_task,
+        )
+        .await
     }
 
     /// Runs the agent once inside a trace-linked span and returns how the turn ended.
@@ -2700,9 +2683,10 @@ impl Turn {
                 budget: false,
             };
         }
-        if let Err(error) = self.place_deliveries(deliveries, &message.task.id).await {
-            return failed(error);
-        }
+        let placed = match self.place_deliveries(deliveries, &message.task.id).await {
+            Ok(placed) => placed,
+            Err(error) => return failed(error),
+        };
         let admission = Arc::new(DeliveryAdmission {
             reporter: run.reporter.clone(),
             deliveries: deliveries.to_vec(),
@@ -2734,7 +2718,13 @@ impl Turn {
         let http_handler = Arc::new(GrantHttpHandler::new(run.grants.clone()));
         // Probe the member's remote swarm sandbox BEFORE building `code_mode`
         // so remote sessions never silently mount blind local `/work`.
-        let swarm_sandbox = crate::swarm_sandbox::for_run(run.grants.clone()).await;
+        let swarm_sandbox = crate::swarm_sandbox::for_run(
+            run.grants.clone(),
+            run.reporter
+                .as_ref()
+                .map(|reporter| reporter.generation().to_owned()),
+        )
+        .await;
         struct TunnelGuard(tokio_util::sync::CancellationToken);
         impl Drop for TunnelGuard {
             fn drop(&mut self) {
@@ -3147,21 +3137,10 @@ impl Turn {
             tracing::warn!(%error, "syncing the member's workspace from its container failed");
         }
         if !admission.seen.load(std::sync::atomic::Ordering::SeqCst)
+            && !placed.is_empty()
             && let Some(jobs) = &run.jobs
         {
-            let placed: Vec<_> = deliveries
-                .iter()
-                .filter(|delivery| delivery.job.kind.is_native())
-                .map(
-                    |delivery| molecule_host::bindings::molecule::agent::types::JobDelivery {
-                        id: delivery.id.clone(),
-                        native_id: delivery.job.native_id.clone(),
-                    },
-                )
-                .collect();
-            if !placed.is_empty() {
-                jobs.unplace(&placed, message.task.id.as_ref()).await;
-            }
+            jobs.unplace(&placed, message.task.id.as_ref()).await;
         }
         while let Ok(event) = events_rx.try_recv() {
             self.forward(event, turn_number).await;
@@ -3451,6 +3430,106 @@ fn artifact_event(task_id: &str, context_id: &str, uploaded: UploadedArtifact) -
         last_chunk: Some(true),
         metadata: None,
     })
+}
+
+/// Places current-generation native job deliveries into the session's live
+/// `SessionJobs` registry and returns the exact subset placed.
+///
+/// Only native jobs (`command`, `subagent`) owned by `runtime_generation` live
+/// in `SessionJobs`. Engine-owned kinds (`agent_call`, `swarm_*`,
+/// `session_alarm`), engine-owned durable remote commands (`generation ==
+/// ENGINE_GENERATION`), and terminal completions owed from an older runtime
+/// generation (`job.generation != runtime_generation`) are admitted directly
+/// from their durable snapshots and receipted via `DeliveryAdmission` (the
+/// engine settles non-current generations via `AckPath::Older`). Passing their
+/// `native_id` (e.g. `job-1`) into the current generation's registry would
+/// either fail with `names unknown job` or silently alias an unrelated job of
+/// the new generation.
+///
+/// Current-generation native jobs that are no longer in `SessionJobs` (for
+/// example after terminal-job eviction past `MAX_RETAINED_TERMINAL_JOBS` or an
+/// in-place restart under the same generation) are likewise admitted from
+/// their durable snapshot while still enforcing `placed_in` against duplicate
+/// placement in another task.
+async fn place_native_deliveries(
+    jobs: Option<&molecule_host::jobs::SessionJobs>,
+    run_session: Option<&daimyo_types::ids::SessionId>,
+    runtime_generation: Option<&str>,
+    deliveries: &[daimyo_types::jobs::JobDelivery],
+    engine_task: &daimyo_types::ids::TaskId,
+) -> Result<Vec<molecule_host::bindings::molecule::agent::types::JobDelivery>, String> {
+    let mut placed = Vec::new();
+    for delivery in deliveries {
+        if run_session != Some(&delivery.job.session) {
+            if let Some(jobs) = jobs {
+                jobs.unplace(&placed, engine_task.as_ref()).await;
+            }
+            return Err(format!(
+                "delivery {} belongs to session {}, not this run",
+                delivery.id, delivery.job.session
+            ));
+        }
+        if !delivery.job.kind.is_native() {
+            continue;
+        }
+        if delivery.job.generation == daimyo_types::jobs::ENGINE_GENERATION
+            || runtime_generation != Some(delivery.job.generation.as_str())
+        {
+            tracing::info!(
+                delivery_id = %delivery.id,
+                job_id = %delivery.job.id,
+                job_generation = %delivery.job.generation,
+                runtime_generation = ?runtime_generation,
+                native_id = %delivery.job.native_id,
+                "admitting non-current-generation native job delivery without SessionJobs placement"
+            );
+            continue;
+        }
+        let Some(jobs) = jobs else {
+            return Err(
+                "background job deliveries arrived on a run without session jobs".to_string(),
+            );
+        };
+        let native = molecule_host::bindings::molecule::agent::types::JobDelivery {
+            id: delivery.id.clone(),
+            native_id: delivery.job.native_id.clone(),
+        };
+        match jobs
+            .deliver(std::slice::from_ref(&native), engine_task.as_ref())
+            .await
+        {
+            Ok(_) => placed.push(native),
+            Err(error)
+                if error
+                    == format!(
+                        "delivery {} names unknown job {}",
+                        native.id, native.native_id
+                    ) =>
+            {
+                if let Some(prior) = jobs.placed_in(&delivery.id).await
+                    && prior != engine_task.as_ref()
+                {
+                    jobs.unplace(&placed, engine_task.as_ref()).await;
+                    return Err(format!(
+                        "delivery {} was already placed in task {prior}",
+                        delivery.id
+                    ));
+                }
+                tracing::warn!(
+                    delivery_id = %delivery.id,
+                    job_id = %delivery.job.id,
+                    generation = %delivery.job.generation,
+                    native_id = %delivery.job.native_id,
+                    "native job is absent from in-memory SessionJobs (evicted or runner restarted); admitting durable snapshot directly"
+                );
+            }
+            Err(error) => {
+                jobs.unplace(&placed, engine_task.as_ref()).await;
+                return Err(error);
+            }
+        }
+    }
+    Ok(placed)
 }
 
 /// Whether harness-side `code_mode` (`js.wasm`) mounts the local workspace.
@@ -4833,5 +4912,273 @@ mod tests {
 
         run.retire().await;
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn test_delivery(
+        session: &daimyo_types::ids::SessionId,
+        generation: &str,
+        native_id: &str,
+        kind: daimyo_types::jobs::JobKind,
+    ) -> daimyo_types::jobs::JobDelivery {
+        let id = daimyo_types::jobs::scoped_job_id(session, generation, native_id);
+        let now = Utc::now();
+        daimyo_types::jobs::JobDelivery {
+            id: format!("del-{id}"),
+            job: daimyo_types::jobs::BackgroundJob {
+                id,
+                session: session.clone(),
+                generation: generation.to_owned(),
+                native_id: native_id.to_owned(),
+                revision: 2,
+                kind,
+                mode: None,
+                origin_task: "remote".to_owned(),
+                origin_turn: 1,
+                parent_tool_call_id: "tc-1".to_owned(),
+                parent_job_id: None,
+                label: "cmd".to_owned(),
+                state: daimyo_types::jobs::JobState::Succeeded,
+                created_at: now,
+                started_at: Some(now),
+                ended_at: Some(now),
+                command: Some("true".to_owned()),
+                cwd: Some("/work".to_owned()),
+                exit_code: Some(0),
+                summary: Some("exit 0".to_owned()),
+                result: None,
+                output_cursor: Some(0),
+                delivery_error: None,
+                output_snapshot: None,
+                child_task: None,
+            },
+        }
+    }
+
+    async fn insert_test_command(jobs: &molecule_host::jobs::SessionJobs) -> String {
+        jobs.insert_command_id(
+            jobs.allocate(),
+            molecule_host::jobs::CommandJob {
+                launch: molecule_host::bindings::molecule::agent::types::JobLaunch {
+                    disposition:
+                        molecule_host::bindings::molecule::agent::types::JobDisposition::Background,
+                    tool_call_id: "tc-live".to_owned(),
+                    label: "live".to_owned(),
+                    mode: molecule_host::bindings::molecule::agent::types::JobMode::Finite,
+                    name: String::new(),
+                    ready_log: String::new(),
+                },
+                label: "live".to_owned(),
+                command: "true".to_owned(),
+                cwd: "/work".to_owned(),
+                parent_native_id: None,
+            },
+            molecule_host::process::ChildProcess::finished(0),
+        )
+        .await
+        .expect("insert live command")
+    }
+
+    #[tokio::test]
+    async fn place_native_deliveries_skips_engine_and_stale_generation_jobs_without_aliasing() {
+        let session = daimyo_types::ids::SessionId::new("01MAVGZ0AADMCGX3KPPNZ32TVH").unwrap();
+        let old_gen = "01MAVHQ575YZT52WFJKDS4Z2AY";
+        let live_gen = "01MAVMJ0000000000000000000";
+        let task_1 = daimyo_types::ids::TaskId::new("01MAVMJSCQS8H0XW7GPG33FQNK").unwrap();
+        let task_2 = daimyo_types::ids::TaskId::new("01MAVMJD9N7NXKB3W53EHGR3V3").unwrap();
+
+        let engine_del = test_delivery(
+            &session,
+            daimyo_types::jobs::ENGINE_GENERATION,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let stale_del = test_delivery(
+            &session,
+            old_gen,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let live_del = test_delivery(
+            &session,
+            live_gen,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+
+        // Fresh/restarted pod with empty SessionJobs: reproduces the exact v291
+        // rollout error (`delivery del-job-...-engine-job-1 names unknown job job-1`
+        // and `delivery del-job-...-01MAVHQ...-job-1 names unknown job job-1`).
+        let empty_jobs = molecule_host::jobs::SessionJobs::new();
+        let placed = place_native_deliveries(
+            Some(&empty_jobs),
+            Some(&session),
+            Some(live_gen),
+            &[engine_del.clone(), stale_del.clone()],
+            &task_1,
+        )
+        .await
+        .expect("engine and prior-generation deliveries must not fail on empty SessionJobs");
+        assert!(placed.is_empty());
+
+        // Live pod that has its OWN `job-1`: neither `engine/job-1` nor
+        // `old_gen/job-1` may alias the live generation's `job-1`.
+        let live_jobs = molecule_host::jobs::SessionJobs::new();
+        assert_eq!(insert_test_command(&live_jobs).await, "job-1");
+        let placed = place_native_deliveries(
+            Some(&live_jobs),
+            Some(&session),
+            Some(live_gen),
+            &[engine_del.clone(), stale_del.clone(), live_del.clone()],
+            &task_1,
+        )
+        .await
+        .expect("places live delivery and skips non-current deliveries");
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].id, live_del.id);
+        assert_eq!(
+            live_jobs.placed_in(&live_del.id).await.as_deref(),
+            Some(task_1.as_str())
+        );
+        assert_eq!(live_jobs.placed_in(&engine_del.id).await, None);
+        assert_eq!(live_jobs.placed_in(&stale_del.id).await, None);
+
+        // A second task may still deliver the non-current items without
+        // colliding with `live_del`, while `live_del` remains fenced.
+        assert!(
+            place_native_deliveries(
+                Some(&live_jobs),
+                Some(&session),
+                Some(live_gen),
+                &[engine_del.clone(), stale_del.clone()],
+                &task_2,
+            )
+            .await
+            .is_ok()
+        );
+        let dup = place_native_deliveries(
+            Some(&live_jobs),
+            Some(&session),
+            Some(live_gen),
+            &[live_del],
+            &task_2,
+        )
+        .await
+        .unwrap_err();
+        assert!(dup.contains("already placed in task"), "{dup}");
+    }
+
+    #[tokio::test]
+    async fn place_native_deliveries_admits_missing_current_gen_job_and_enforces_fences() {
+        let session = daimyo_types::ids::SessionId::new("01MAVGZ0AADMCGX3KPPNZ32TVH").unwrap();
+        let other_session =
+            daimyo_types::ids::SessionId::new("01MAVGZ0AADMCGX3KPPNZ32TVJ").unwrap();
+        let live_gen = "01MAVMJ0000000000000000000";
+        let task_1 = daimyo_types::ids::TaskId::new("01MAVMJSCQS8H0XW7GPG33FQNK").unwrap();
+        let task_2 = daimyo_types::ids::TaskId::new("01MAVMJD9N7NXKB3W53EHGR3V3").unwrap();
+
+        let jobs = molecule_host::jobs::SessionJobs::new();
+        assert_eq!(insert_test_command(&jobs).await, "job-1");
+        let live_del = test_delivery(
+            &session,
+            live_gen,
+            "job-1",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let evicted_del = test_delivery(
+            &session,
+            live_gen,
+            "job-99",
+            daimyo_types::jobs::JobKind::Command,
+        );
+        let cross_session_del = test_delivery(
+            &other_session,
+            live_gen,
+            "job-2",
+            daimyo_types::jobs::JobKind::Command,
+        );
+
+        // Missing/evicted current-generation job is admitted directly rather
+        // than crashing the turn as agent_error.
+        let placed = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&evicted_del),
+            &task_1,
+        )
+        .await
+        .expect("evicted current-generation job must be admitted from durable snapshot");
+        assert!(placed.is_empty());
+
+        // Cross-session delivery is refused and rolls back earlier placements.
+        let err = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            &[live_del.clone(), cross_session_del],
+            &task_1,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("belongs to session"), "{err}");
+        assert_eq!(
+            jobs.placed_in(&live_del.id).await,
+            None,
+            "failed batch must unplace earlier placements"
+        );
+
+        // Current-generation native delivery without SessionJobs still fails closed.
+        let no_jobs_err = place_native_deliveries(
+            None,
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&live_del),
+            &task_2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            no_jobs_err.contains("without session jobs"),
+            "{no_jobs_err}"
+        );
+
+        // Even after a terminal job is evicted past MAX_RETAINED_TERMINAL_JOBS,
+        // `placed_in` still refuses placing that delivery in a second task.
+        let placed = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&live_del),
+            &task_1,
+        )
+        .await
+        .expect("places live_del in task_1");
+        assert_eq!(placed.len(), 1);
+        for _ in 0..=molecule_host::jobs::MAX_RETAINED_TERMINAL_JOBS {
+            let _ = insert_test_command(&jobs).await;
+        }
+        for _ in 0..50 {
+            if jobs.get("job-1").await.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            jobs.get("job-1").await.is_none(),
+            "job-1 should be evicted past MAX_RETAINED_TERMINAL_JOBS"
+        );
+        let evicted_dup = place_native_deliveries(
+            Some(&jobs),
+            Some(&session),
+            Some(live_gen),
+            std::slice::from_ref(&live_del),
+            &task_2,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            evicted_dup.contains("already placed in task"),
+            "{evicted_dup}"
+        );
     }
 }

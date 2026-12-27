@@ -9,9 +9,10 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-use daimyo_types::crd::{Resources, SwarmSharedSpec};
+use daimyo_types::crd::{GrantSpec, Resources, SwarmSharedSpec};
 use daimyo_types::ids::OrgName;
 use daimyo_types::nix::{self, NixConfig};
+use daimyo_types::tool_policy::ToolPolicy;
 
 use crate::service::SandboxConfig;
 
@@ -96,6 +97,9 @@ pub struct PodRequest<'a> {
     pub nix: bool,
     /// `SandboxClassSpec.runtimeClassName`; the server's when absent.
     pub runtime_class: Option<&'a str>,
+    /// Whether the sandbox or swarm holds a remote browser grant, enabling
+    /// [`REMOTE_BROWSER_ENV`] defaults unless overridden by `env`.
+    pub remote_browser: bool,
     /// A swarm's swarm pod instead of a single-container sandbox.
     pub swarm_pod: Option<SwarmPodLayout<'a>>,
 }
@@ -343,6 +347,62 @@ pub const SLOT_PORT_BASE: u32 = 20_000;
 /// Port spacing reserved for each member slot in a swarm pod's shared loopback namespace.
 pub const SLOT_PORT_STRIDE: u32 = 100;
 
+/// Standard environment variables suppressing local browser binary downloads
+/// when a sandbox or swarm member holds a remote browser grant. Individual
+/// entries may be overridden by `SandboxClassSpec.env`.
+pub const REMOTE_BROWSER_ENV: [(&str, &str); 3] = [
+    ("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD", "1"),
+    ("PUPPETEER_SKIP_DOWNLOAD", "true"),
+    ("CYPRESS_INSTALL_BINARY", "0"),
+];
+
+/// Grant name conventionally used for a dedicated Deskplane browser MCP grant.
+const DESKPLANE_BROWSER_MCP_GRANT: &str = "deskplane-browser";
+
+/// Reports whether `grants` declares remote browser access using existing
+/// grant primitives: an outbound `tunnel` grant (`deskplane-tunnel.v1`), a
+/// non-denied `deskplane-browser` MCP grant, or an MCP allowlist entry that
+/// explicitly permits `open_browser_sandbox` or `browser_*`.
+///
+/// Generic wildcard allowlists (`"*"` or omitted `tools`) on unrelated MCP
+/// grants intentionally do not match.
+pub fn has_remote_browser_grant(grants: &[GrantSpec]) -> bool {
+    grants.iter().any(|grant| {
+        if grant.tunnel.is_some() {
+            return true;
+        }
+        let Some(mcp) = &grant.mcp else {
+            return false;
+        };
+        if grant.name == DESKPLANE_BROWSER_MCP_GRANT {
+            return mcp.tools.as_ref().is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool.entry().policy != ToolPolicy::Deny)
+            });
+        }
+        mcp.tools.as_ref().is_some_and(|tools| {
+            tools.iter().any(|tool| {
+                let entry = tool.entry();
+                entry.policy != ToolPolicy::Deny
+                    && (entry.name == "open_browser_sandbox" || entry.name.starts_with("browser_"))
+            })
+        })
+    })
+}
+
+fn push_remote_browser_defaults(env: &mut Vec<EnvVar>, class_env: &BTreeMap<String, String>) {
+    for (name, value) in REMOTE_BROWSER_ENV {
+        if !class_env.contains_key(name) {
+            env.push(EnvVar {
+                name: name.to_owned(),
+                value: Some(value.to_owned()),
+                ..EnvVar::default()
+            });
+        }
+    }
+}
+
 fn is_slot_managed_env(name: &str) -> bool {
     matches!(
         name,
@@ -367,6 +427,9 @@ fn slot_spec(
             ..EnvVar::default()
         })
         .collect();
+    if req.remote_browser {
+        push_remote_browser_defaults(&mut env, req.env);
+    }
     let port_offset = slot.saturating_mul(SLOT_PORT_STRIDE);
     let port_base = SLOT_PORT_BASE.saturating_add(port_offset);
     for (name, value) in [
@@ -473,6 +536,9 @@ fn container(req: &PodRequest<'_>, cfg: &SandboxConfig, has_nix: bool) -> Contai
             ..EnvVar::default()
         })
         .collect();
+    if req.remote_browser {
+        push_remote_browser_defaults(&mut env, req.env);
+    }
     let mut mounts = vec![VolumeMount {
         name: WORKSPACE_VOLUME.to_owned(),
         mount_path: WORKSPACE_MOUNT.to_owned(),
