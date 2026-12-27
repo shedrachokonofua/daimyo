@@ -87,7 +87,10 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
                 (SELECT g.key FROM orgs o, jsonb_each(o.spec->'leaseGroups') g
                  WHERE o.org_id = t.org_id AND g.value->>'lifetime' = 'turn'
                    AND g.value->'projects' ? t.project
-                 ORDER BY g.key LIMIT 1),
+                   AND (COALESCE(jsonb_array_length(g.value->'operations'), 0) = 0
+                        OR g.value->'operations' ? t.operation)
+                 ORDER BY (COALESCE(jsonb_array_length(g.value->'operations'), 0) > 0) DESC,
+                          g.key LIMIT 1),
                 l.scope_id, l.status, l.begun_at IS NOT NULL
          FROM tasks t LEFT JOIN leases l ON l.holder_task_id = t.id
          WHERE t.id = $1 AND t.ended_at IS NULL",
@@ -1386,6 +1389,7 @@ pub async fn view(
         let spec = spec.unwrap_or(LeaseGroup {
             capacity: 0,
             projects: Vec::new(),
+            operations: Vec::new(),
             lifetime: LeaseLifetime::Explicit,
             overflow: None,
             overdue_after: None,

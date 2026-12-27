@@ -221,7 +221,7 @@ pub struct Waiter<'a> {
     /// Shares the places of one priority evenly between keys. Everyone without
     /// a key has the empty one, so they count as one key together.
     pub key: &'a str,
-    /// Explicit order within a priority. Opts out of overdue promotion.
+    /// Explicit order within a priority. Applies until overdue.
     /// Missing keys use the normal fair queue before ordered peers.
     pub order_key: Option<&'a str>,
     /// Seconds since it asked.
@@ -231,10 +231,9 @@ pub struct Waiter<'a> {
 }
 
 impl Waiter<'_> {
-    /// Ordered work keeps its tier even after a long wait. Backdating a
-    /// business key cannot claim overflow capacity reserved for overdue work.
+    /// Only elapsed queue time counts, never the caller-provided ordering key.
     fn overdue(&self, rules: &Rules<'_>) -> bool {
-        self.order_key.is_none() && self.waited >= rules.overdue
+        self.waited >= rules.overdue
     }
 }
 

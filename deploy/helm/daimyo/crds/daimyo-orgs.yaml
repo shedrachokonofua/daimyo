@@ -171,6 +171,11 @@ spec:
                       - explicit
                       - turn
                       type: string
+                    operations:
+                      description: Exact task operations for turn groups. Empty matches every operation.
+                      items:
+                        type: string
+                      type: array
                     overdueAfter:
                       description: |-
                         Who has waited this long goes next, whatever its priority; `1d` when

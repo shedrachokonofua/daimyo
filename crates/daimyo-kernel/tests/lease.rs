@@ -382,7 +382,7 @@ fn promotion_is_fifo_and_consistent_exhaustively() {
 }
 
 #[test]
-fn explicit_order_precedes_fairness_but_cannot_age_into_another_tier() {
+fn explicit_order_cannot_fake_or_suppress_wait_time() {
     let rules = Rules {
         capacity: 5,
         extra: 0,
@@ -397,19 +397,20 @@ fn explicit_order_precedes_fairness_but_cannot_age_into_another_tier() {
         age: waited,
     };
     let waiting = [
-        ordered(3, "new", "2026-12-25", 12),
+        ordered(3, "new", "2026-12-25", 10),
         ordered(4, "low", "2026-12-20", 99),
         ordered(3, "old", "2026-12-21", 1),
         ordered(2, "urgent", "2026-12-26", 0),
     ];
     let last = BTreeMap::from([("old", 42)]);
-    assert_eq!(places(&rules, &["old"], &last, &waiting), [3, 2, 0, 1]);
+    assert_eq!(places(&rules, &["old"], &last, &waiting), [1, 0, 3, 2]);
     let full = Rules {
         capacity: 1,
         extra: 1,
         ..rules
     };
-    assert!(places(&full, &["old"], &last, &waiting).is_empty());
+    assert_eq!(places(&full, &["old"], &last, &waiting), [1]);
+    assert!(places(&full, &["old"], &last, &waiting[2..]).is_empty());
     // Existing unkeyed work retains overdue protection in a mixed group.
     let mut mixed = waiting;
     mixed[1].order_key = None;
@@ -424,6 +425,7 @@ proptest! {
     ) {
         for w in &mut waiting {
             w.order_key = Some(w.key);
+            w.waited %= 10;
         }
         let rules = Rules { capacity: 10, extra: 0, extra_for: &[], overdue: 10 };
         let key = |i: usize| (waiting[i].priority, waiting[i].order_key);

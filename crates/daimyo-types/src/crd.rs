@@ -447,6 +447,9 @@ pub struct LeaseGroup {
     pub capacity: u32,
     /// The projects that may use it.
     pub projects: Vec<String>,
+    /// Exact task operations for turn groups. Empty matches every operation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<String>,
     /// What takes and ends a place.
     #[serde(default, skip_serializing_if = "LeaseLifetime::is_explicit")]
     pub lifetime: LeaseLifetime,
@@ -506,7 +509,7 @@ impl LeaseGroup {
 }
 
 /// Why `Org.spec.leaseGroups` cannot be applied as written: a group name that
-/// is not a DNS label, a priority out of range, or a project whose turns two groups would limit.
+/// is not a DNS label, a priority out of range, or ambiguous turn defaults or invalid operation selectors.
 pub fn validate_lease_groups(groups: &BTreeMap<String, LeaseGroup>) -> Vec<String> {
     let mut problems = Vec::new();
     let mut limited: BTreeMap<&str, &str> = BTreeMap::new();
@@ -523,6 +526,16 @@ pub fn validate_lease_groups(groups: &BTreeMap<String, LeaseGroup>) -> Vec<Strin
             problems.push(format!(
                 "leaseGroups.{name}: overflow.priorities go from 1 to 5"
             ));
+        }
+        if !group.operations.is_empty() {
+            if group.lifetime != LeaseLifetime::Turn
+                || group.operations.iter().any(|s| s.trim().is_empty())
+            {
+                problems.push(format!(
+                    "leaseGroups.{name}: operations require turn lifetime and nonempty names"
+                ));
+            }
+            continue;
         }
         for project in group
             .projects
@@ -6714,4 +6727,18 @@ spec:
         .unwrap();
         assert!(reserved.validate().is_err());
     }
+}
+
+#[test]
+fn operation_groups_can_refine_one_project_default() {
+    let mut groups: BTreeMap<String, LeaseGroup> = serde_json::from_str(
+        r#"{
+        "default":{"projects":["cicada"],"capacity":1,"lifetime":"turn"},
+        "release":{"projects":["cicada"],"capacity":1,"lifetime":"turn","operations":["rebase"]}
+    }"#,
+    )
+    .unwrap();
+    assert!(validate_lease_groups(&groups).is_empty());
+    groups.get_mut("release").unwrap().operations.clear();
+    assert_eq!(validate_lease_groups(&groups).len(), 1);
 }

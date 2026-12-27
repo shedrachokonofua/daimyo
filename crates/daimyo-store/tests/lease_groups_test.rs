@@ -918,3 +918,39 @@ async fn order_key_follows_the_swarm_through_wait_rerank_and_grant() {
         .unwrap();
     assert_eq!(inherited.2.as_deref(), Some("2026-12-21"));
 }
+
+#[tokio::test]
+async fn specific_operation_precedes_project_default_then_name_breaks_ties() {
+    let mut db = fresh().await;
+    for name in ["z-release", "y-release"] {
+        sqlx::query("UPDATE orgs SET spec = jsonb_set(spec, ARRAY['leaseGroups',$1], $2)")
+            .bind(name).bind(json!({"projects":[PROJECT],"capacity":1,"lifetime":"turn","operations":["rebase","verify-integration"]}))
+            .execute(&mut db.conn).await.unwrap();
+    }
+    for (op, group) in [
+        ("rebase", "y-release"),
+        ("verify-integration", "y-release"),
+        ("study", AGENTS),
+    ] {
+        let task = daimyo_types::ids::TaskId::generate();
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+                 trigger, principal, deadline)
+             VALUES ($1, 'personal', 'cicada', 'builder', $2, 'r1', 'admitted', '{}', '{}',
+                 'owner', now() + interval '1 hour')",
+        )
+        .bind(task.as_str())
+        .bind(op)
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+        groups::stand(&mut db.conn, &task).await.unwrap();
+        let actual: String =
+            sqlx::query_scalar("SELECT scope_id FROM leases WHERE holder_task_id=$1")
+                .bind(task.as_str())
+                .fetch_one(&mut db.conn)
+                .await
+                .unwrap();
+        assert_eq!(actual, group);
+    }
+}
