@@ -466,16 +466,19 @@ pub async fn run(deps: Arc<EngineDeps>, shutdown: CancellationToken) {
 
 /// One round over the groups with something to do, each in its own
 /// transaction.
-pub async fn fill_groups(deps: &EngineDeps) -> daimyo_store::Result<()> {
+pub async fn fill_groups(deps: &Arc<EngineDeps>) -> daimyo_store::Result<()> {
     let mut tx = deps.store.engine_tx().await?;
     let groups = lease_groups::wanted(&mut tx).await?;
     tx.commit().await?;
     for (org, group) in groups {
         let mut tx = deps.store.engine_tx().await?;
-        let waited = lease_groups::fill(&mut tx, &org, &group).await?;
+        let (waited, expired) = lease_groups::fill_reporting(&mut tx, &org, &group).await?;
         tx.commit().await?;
         for seconds in waited {
             deps.metrics.observe_lease_wait(&org, &group, seconds);
+        }
+        for task in expired {
+            crate::completion::settle_terminal(deps, &task).await;
         }
     }
     Ok(())

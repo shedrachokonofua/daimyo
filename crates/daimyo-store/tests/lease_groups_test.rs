@@ -972,3 +972,592 @@ async fn preferred_turns_use_the_same_capacity_and_order_in_view_and_fill() {
     .unwrap();
     assert_eq!(held, [tasks[3].as_str()]);
 }
+
+async fn insert_machine_instance(
+    conn: &mut PgConnection,
+    id: &str,
+    state: &str,
+    turn_task: Option<&str>,
+    waiting_since_secs_ago: i64,
+    timeout_due_secs_from_now: i64,
+) {
+    sqlx::query(
+        "INSERT INTO machine_instances (id, org_id, project, host_kind, host_id, def, def_hash,
+             snapshot, state, ceiling, principal, turn_task, waiting_since)
+         VALUES ($1, $2, $3, 'session', $4, '{}', 'h1',
+             jsonb_build_object('state', $5, 'data', '{}'::jsonb, 'input', null,
+                 'visit', 1, 'transitions', 0, 'turnInFlight', true, 'completed', false),
+             $5, '{}', '{}', $6, now() - ($7::bigint * interval '1 second'))",
+    )
+    .bind(id)
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(format!("sess-{id}"))
+    .bind(state)
+    .bind(turn_task)
+    .bind(waiting_since_secs_ago)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO machine_timers (instance_id, name, org_id, kind, due_at, payload)
+         VALUES ($1, '@timeout', $2, 'timeout', now() + ($3::bigint * interval '1 second'),
+             jsonb_build_object('state', $4, 'visit', 1))",
+    )
+    .bind(id)
+    .bind(ORG)
+    .bind(timeout_due_secs_from_now)
+    .bind(state)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+async fn insert_turn(conn: &mut PgConnection, id: &str, state: &str) {
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+             trigger, principal, deadline)
+         VALUES ($1, $2, $3, 'builder', 'study', 'r1', $4, '{}', '{}', 'owner',
+             now() + interval '1 hour')",
+    )
+    .bind(id)
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(state)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+}
+
+/// Cases (a), (b), and (f): a due @timeout timer stays untouched while a turn
+/// waits in line, shifts by the full wait when the turn begins, accumulates
+/// waits across two queued turns in the same visit, and fires once the turn
+/// runs past the moved due time.
+#[tokio::test]
+async fn machine_state_deadline_excludes_queue_wait_and_accumulates_two_turns() {
+    use daimyo_store::machines;
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let blocker = TaskId::generate();
+    let t1 = TaskId::generate();
+    let t2 = TaskId::generate();
+    insert_turn(&mut db.conn, blocker.as_str(), "admitted").await;
+    insert_turn(&mut db.conn, t1.as_str(), "pending").await;
+    insert_turn(&mut db.conn, t2.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &blocker).await.unwrap();
+    db.fill().await;
+    groups::stand(&mut db.conn, &blocker).await.unwrap();
+
+    // Turn 1 waits 120s in a full group for a state with a 60s timeout.
+    assert_eq!(
+        groups::stand(&mut db.conn, &t1).await.unwrap(),
+        groups::Standing::Wait
+    );
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t1.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    insert_machine_instance(
+        &mut db.conn,
+        "m-acc",
+        "studying",
+        Some(t1.as_str()),
+        120,
+        -60,
+    )
+    .await;
+
+    // (a) While t1 waits, take_due_timers must not return or delete @timeout.
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        machines::timers(&mut db.conn, "m-acc").await.unwrap().len(),
+        1
+    );
+
+    // Free blocker so t1 starts.
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(blocker.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    db.fill().await;
+    assert!(matches!(
+        groups::stand(&mut db.conn, &t1).await.unwrap(),
+        groups::Standing::Begun { .. }
+    ));
+
+    let timers = machines::timers(&mut db.conn, "m-acc").await.unwrap();
+    let remaining = (timers[0].2 - Utc::now()).num_seconds();
+    assert!(
+        (55..=65).contains(&remaining),
+        "expected ~60s left, got {remaining}s"
+    );
+    let q1 = machines::task_queue_info(&mut db.conn, t1.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(q1.started);
+    assert!((119..=125).contains(&q1.waited_secs));
+
+    // (f) t1 fails after starting; blocker holds the group again while t2 waits 90s.
+    sqlx::query("UPDATE tasks SET state = 'failed', ended_at = now() WHERE id = $1")
+        .bind(t1.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    let blocker2 = TaskId::generate();
+    insert_turn(&mut db.conn, blocker2.as_str(), "admitted").await;
+    groups::stand(&mut db.conn, &blocker2).await.unwrap();
+    db.fill().await;
+    groups::stand(&mut db.conn, &blocker2).await.unwrap();
+
+    machines::set_turn_task(&mut db.conn, "m-acc", Some(t2.as_str()))
+        .await
+        .unwrap();
+    assert_eq!(
+        groups::stand(&mut db.conn, &t2).await.unwrap(),
+        groups::Standing::Wait
+    );
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '90 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t2.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE machine_instances SET waiting_since = now() - interval '210 seconds' WHERE id = 'm-acc'",
+    )
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE machine_timers SET due_at = now() - interval '30 seconds' WHERE instance_id = 'm-acc'")
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sqlx::query("UPDATE tasks SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(blocker2.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    db.fill().await;
+    assert!(matches!(
+        groups::stand(&mut db.conn, &t2).await.unwrap(),
+        groups::Standing::Begun { .. }
+    ));
+
+    let timers = machines::timers(&mut db.conn, "m-acc").await.unwrap();
+    let remaining = (timers[0].2 - Utc::now()).num_seconds();
+    assert!(
+        (55..=65).contains(&remaining),
+        "expected ~60s left after retry, got {remaining}s"
+    );
+    let q2 = machines::task_queue_info(&mut db.conn, t2.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(q2.started);
+    let total_wait = q1.waited_secs + q2.waited_secs;
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT visit_queue_wait_secs FROM machine_instances WHERE id = 'm-acc'",
+    )
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded, total_wait,
+        "must sum both waits, not keep only last"
+    );
+
+    // (b) Running past the moved due time fires the timeout with accumulated wait.
+    sqlx::query("UPDATE machine_timers SET due_at = now() - interval '1 second' WHERE instance_id = 'm-acc'")
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    let due = machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    let inst = machines::get(&mut db.conn, "m-acc").await.unwrap().unwrap();
+    let meta = machines::timeout_meta(&mut db.conn, &inst).await.unwrap();
+    assert_eq!(meta.queue_wait_secs, u64::try_from(total_wait).unwrap());
+    assert_eq!(meta.turn_started, Some(true));
+    assert!(!meta.queued);
+}
+
+#[tokio::test]
+async fn machine_state_deadline_only_excludes_overlap_with_current_visit() {
+    use daimyo_store::machines;
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let t = TaskId::generate();
+    insert_turn(&mut db.conn, t.as_str(), "pending").await;
+    assert!(matches!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Wait
+    ));
+    db.fill().await;
+    // Joined queue 180s ago, but entered the current visit only 60s ago.
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '180 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    insert_machine_instance(&mut db.conn, "m-ovl", "dest", Some(t.as_str()), 60, -10).await;
+
+    assert!(matches!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Begun { .. }
+    ));
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT visit_queue_wait_secs FROM machine_instances WHERE id = 'm-ovl'",
+    )
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert!(
+        (58..=65).contains(&recorded),
+        "expected ~60s overlap, got {recorded}s"
+    );
+    let q = machines::task_queue_info(&mut db.conn, t.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        (178..=185).contains(&q.waited_secs),
+        "task records full queue wait"
+    );
+}
+
+#[tokio::test]
+async fn unstarted_queue_exit_holds_timeout_until_wait_is_applied() {
+    use daimyo_store::machines;
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let blocker = TaskId::generate();
+    let t = TaskId::generate();
+    insert_turn(&mut db.conn, blocker.as_str(), "admitted").await;
+    insert_turn(&mut db.conn, t.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &blocker).await.unwrap();
+    db.fill().await;
+    groups::stand(&mut db.conn, &blocker).await.unwrap();
+    assert_eq!(
+        groups::stand(&mut db.conn, &t).await.unwrap(),
+        groups::Standing::Wait
+    );
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '120 seconds' WHERE holder_task_id = $1",
+    )
+    .bind(t.as_str())
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    insert_machine_instance(
+        &mut db.conn,
+        "m-exit",
+        "studying",
+        Some(t.as_str()),
+        120,
+        -60,
+    )
+    .await;
+
+    // Cancel without starting: trigger captures unstarted wait and deletes lease.
+    sqlx::query("UPDATE tasks SET state = 'canceled', ended_at = now() WHERE id = $1")
+        .bind(t.as_str())
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+    let q = machines::task_queue_info(&mut db.conn, t.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!q.started);
+    assert!((119..=125).contains(&q.waited_secs));
+
+    // Before turn_ended applies the wait, take_due_timers must still hold back @timeout.
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let moved = machines::apply_unstarted_queue_wait(&mut db.conn, "m-exit", t.as_str())
+        .await
+        .unwrap()
+        .expect("wait applied");
+    assert!((119..=125).contains(&moved.waited_secs));
+    let due_at = moved.due_at.expect("timeout shifted");
+    let remaining = (due_at - Utc::now()).num_seconds();
+    assert!(
+        (55..=65).contains(&remaining),
+        "expected ~60s left, got {remaining}s"
+    );
+
+    // Idempotent second call does not double-count.
+    assert!(
+        machines::apply_unstarted_queue_wait(&mut db.conn, "m-exit", t.as_str())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Case (c): a short `overdueAfter` (30s) must not expire queued turns at 61s;
+/// a machine-awaited turn waiting past the 2-day floor fails with
+/// failureReason no_place, even when the group is full or paused (capacity: 0).
+#[tokio::test]
+async fn machine_awaited_turn_past_no_place_floor_ends_no_place() {
+    use daimyo_store::machines;
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    sqlx::query(
+        "UPDATE orgs SET spec = jsonb_set(spec, '{leaseGroups,agents}',
+             '{\"capacity\": 0, \"projects\": [\"cicada\"], \"lifetime\": \"turn\", \"overdueAfter\": \"30s\"}'::jsonb)
+         WHERE org_id = $1",
+    )
+    .bind(ORG)
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    let machine_turn = TaskId::generate();
+    let plain_turn = TaskId::generate();
+    insert_turn(&mut db.conn, machine_turn.as_str(), "pending").await;
+    insert_turn(&mut db.conn, plain_turn.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &machine_turn).await.unwrap();
+    groups::stand(&mut db.conn, &plain_turn).await.unwrap();
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '61 seconds' WHERE holder_task_id = ANY($1)",
+    )
+    .bind([machine_turn.as_str(), plain_turn.as_str()])
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    insert_machine_instance(
+        &mut db.conn,
+        "m-np",
+        "studying",
+        Some(machine_turn.as_str()),
+        61,
+        -30,
+    )
+    .await;
+
+    // Short fairness-aging overdueAfter (30s) must NOT fail turns at 61s.
+    db.fill().await;
+    let still_pending: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id = $1")
+        .bind(machine_turn.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert_eq!(still_pending, "pending");
+
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '49 hours' WHERE holder_task_id = ANY($1)",
+    )
+    .bind([machine_turn.as_str(), plain_turn.as_str()])
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+
+    db.fill().await;
+
+    let (state, reason, message, started, waited): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT state, failure_reason, failure_message, queue_started, queue_waited_secs
+         FROM tasks WHERE id = $1",
+    )
+    .bind(machine_turn.as_str())
+    .fetch_one(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(reason.as_deref(), Some("no_place"));
+    let msg = message.expect("failure message");
+    assert!(msg.contains("waiting for an agent place"), "{msg}");
+    assert!(msg.contains("agents"), "{msg}");
+    assert_eq!(started, Some(false));
+    assert!(waited.unwrap() >= groups::MIN_NO_PLACE_SECS);
+
+    // @timeout stays held back so turnEnded cannot race a stale timeout.
+    assert!(
+        machines::take_due_timers(&mut db.conn, Utc::now(), 64)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A non-machine-awaited turn is untouched by no_place expiry.
+    let plain_state: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id = $1")
+        .bind(plain_turn.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert_eq!(plain_state, "pending");
+}
+
+/// Regression test for priority inversion under `SKIP LOCKED`: when a higher-
+/// priority waiter's lease row is locked during `fill()`, `fill()` must not
+/// skip it and grant a lower-priority waiter.
+#[tokio::test]
+async fn fill_does_not_skip_locked_urgent_waiter_for_lower_priority() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let late = TaskId::generate();
+    let urgent = TaskId::generate();
+    insert_turn(&mut db.conn, late.as_str(), "pending").await;
+    insert_turn(&mut db.conn, urgent.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &late).await.unwrap();
+    groups::stand(&mut db.conn, &urgent).await.unwrap();
+    groups::set_rank(
+        &mut db.conn,
+        ORG,
+        groups::Ranked::Task(urgent.as_str()),
+        Some(1),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Hold a row lock on the urgent waiter's lease on a second connection.
+    let mut lock_conn = PgConnection::connect(&db.url).await.unwrap();
+    let mut lock_tx = lock_conn.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM leases WHERE holder_task_id = $1 FOR UPDATE")
+        .bind(urgent.as_str())
+        .fetch_one(&mut *lock_tx)
+        .await
+        .unwrap();
+
+    db.fill().await;
+
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT holder_task_id, status FROM leases WHERE scope_id = $1 ORDER BY priority, holder_task_id",
+    )
+    .bind(AGENTS)
+    .fetch_all(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            (urgent.as_str().to_owned(), "waiting".to_owned()),
+            (late.as_str().to_owned(), "waiting".to_owned()),
+        ],
+        "fill must not grant late while urgent is locked"
+    );
+
+    lock_tx.commit().await.unwrap();
+    db.fill().await;
+
+    let statuses: Vec<(String, String)> = sqlx::query_as(
+        "SELECT holder_task_id, status FROM leases WHERE scope_id = $1 ORDER BY priority, holder_task_id",
+    )
+    .bind(AGENTS)
+    .fetch_all(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        statuses,
+        vec![
+            (urgent.as_str().to_owned(), "held".to_owned()),
+            (late.as_str().to_owned(), "waiting".to_owned()),
+        ],
+        "once unlocked, urgent must get the place first"
+    );
+}
+
+/// Regression test for stale rank overwrite in `stand()`: a concurrent
+/// `set_rank(Task)` must not be overwritten back to the old priority.
+#[tokio::test]
+async fn stand_refresh_does_not_overwrite_concurrent_rank_change() {
+    use daimyo_types::ids::TaskId;
+
+    let mut db = fresh().await;
+    let urgent = TaskId::generate();
+    insert_turn(&mut db.conn, urgent.as_str(), "pending").await;
+    groups::stand(&mut db.conn, &urgent).await.unwrap();
+
+    let url_rank = db.url.clone();
+    let url_stand = db.url.clone();
+    let url_obs = db.url.clone();
+    let task_id = urgent.clone();
+
+    let mut rank_conn = PgConnection::connect(&url_rank).await.unwrap();
+    let mut rank_tx = rank_conn.begin().await.unwrap();
+    groups::set_rank(
+        &mut rank_tx,
+        ORG,
+        groups::Ranked::Task(urgent.as_str()),
+        Some(1),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut stand_conn = PgConnection::connect(&url_stand).await.unwrap();
+    let stand_handle =
+        tokio::spawn(async move { groups::stand(&mut stand_conn, &task_id).await.unwrap() });
+
+    // Wait until `stand()` blocks on the task row lock held by `rank_tx`.
+    let mut obs_conn = PgConnection::connect(&url_obs).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut blocked = false;
+    while tokio::time::Instant::now() < deadline {
+        blocked = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FOR SHARE%'
+             )",
+        )
+        .fetch_one(&mut obs_conn)
+        .await
+        .unwrap();
+        if blocked {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(blocked, "stand() must wait for task lock held by set_rank");
+
+    rank_tx.commit().await.unwrap();
+    stand_handle.await.unwrap();
+
+    let priority: i16 = sqlx::query_scalar("SELECT priority FROM leases WHERE holder_task_id = $1")
+        .bind(urgent.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert_eq!(priority, 1, "stand() must preserve newly committed rank");
+}

@@ -23,13 +23,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Utc};
 use daimyo_kernel::lease::{DEFAULT_PRIORITY, Waiter, places};
 use daimyo_types::crd::{LeaseGroup, LeaseLifetime};
-use daimyo_types::events::{CloudEvent, PLACE_V1};
-use daimyo_types::ids::TaskId;
+use daimyo_types::events::{
+    CloudEvent, PLACE_V1, TASK_STATE_V1, TaskSubjectKind, source, task_subject,
+};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, TaskId};
+use daimyo_types::task::{FailureReason, TaskState};
 use sqlx::postgres::PgConnection;
 
-use crate::error::Result;
+use crate::error::{Result, StoreError};
 use crate::leases::LeaseRow;
 use crate::log_wake::{notify_task, notify_work};
+use crate::tasks::{self, TaskPatch};
 
 /// The work topic that tells the filler a place may be free or wanted.
 pub const WAKE_TOPIC: &str = "lease-groups";
@@ -109,6 +113,13 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
             Ok(Standing::Wait)
         }
         (Some(group), Some(_), _) => {
+            // Lock the task row before reading its rank so a concurrent
+            // `set_rank(Task)` cannot commit between `ranks()` and the update
+            // and be overwritten with a stale priority.
+            sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR SHARE")
+                .bind(task.as_str())
+                .fetch_optional(&mut *conn)
+                .await?;
             // Its group, and what ranks it, may have changed since it joined:
             // a workflow names the task of a step after it was admitted.
             let rank = ranks(conn, &[task.to_string()])
@@ -138,6 +149,10 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
 /// Puts a turn in line. The lock on the task makes its end wait or be seen: a
 /// place added beside the end would outlive the turn, and nothing removes it.
 async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) -> Result<()> {
+    sqlx::query("SELECT 1 FROM tasks WHERE id = $1 FOR UPDATE")
+        .bind(task.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
     let rank = ranks(conn, &[task.to_string()])
         .await?
         .remove(task.as_str())
@@ -179,7 +194,7 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
     else {
         return Ok(Standing::Go);
     };
-    // Runs lock before swarms, sessions and tasks, as everywhere else.
+    // Runs lock before machine instances, swarms, sessions and tasks.
     let runs: Vec<String> = sqlx::query_scalar(
         "SELECT workflow_run_id FROM workflow_steps WHERE task_id = $1 AND state = 'running'",
     )
@@ -203,6 +218,58 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
         .await?;
         notify_work(conn, "workflows").await?;
     }
+    // Shift any active/faulted machine state deadline waiting on this task
+    // by the portion of its queue wait that overlaps the current state visit.
+    let moved: Vec<(String, String, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "WITH inst AS (
+             SELECT id, state, waiting_since
+             FROM machine_instances
+             WHERE turn_task = $1 AND status IN ('active', 'faulted')
+             FOR UPDATE
+         ),
+         span AS (
+             SELECT id, state,
+                    GREATEST(now() - GREATEST($2, waiting_since), interval '0') AS overlap,
+                    GREATEST(0, floor(extract(epoch FROM now() - GREATEST($2, waiting_since)))::bigint) AS overlap_secs
+             FROM inst
+         ),
+         shifted AS (
+             UPDATE machine_timers t
+             SET due_at = t.due_at + s.overlap
+             FROM span s
+             WHERE t.instance_id = s.id AND t.kind = 'timeout'
+             RETURNING t.instance_id, t.due_at
+         ),
+         bumped AS (
+             UPDATE machine_instances m
+             SET visit_queue_wait_secs = m.visit_queue_wait_secs + s.overlap_secs,
+                 visit_turn_started = true
+             FROM span s
+             WHERE m.id = s.id
+             RETURNING m.id
+         )
+         SELECT s.id, s.state, s.overlap_secs, sh.due_at
+         FROM span s
+         JOIN bumped b ON b.id = s.id
+         LEFT JOIN shifted sh ON sh.instance_id = s.id",
+    )
+    .bind(task.as_str())
+    .bind(from)
+    .fetch_all(&mut *conn)
+    .await?;
+    for (instance_id, state, waited_secs, due_at) in moved {
+        if let Some(new_due_at) = due_at
+            && waited_secs > 0
+        {
+            tracing::info!(
+                instance = %instance_id,
+                state = %state,
+                waitedSecs = waited_secs,
+                dueAt = %new_due_at,
+                "machine state deadline moved"
+            );
+        }
+    }
     if let Some(swarm) = swarm {
         sqlx::query(
             "UPDATE swarms s SET expires_at = s.expires_at + (now() - GREATEST($2,
@@ -225,7 +292,15 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
             .await?;
     }
     sqlx::query(
-        "UPDATE tasks SET deadline = deadline + (now() - $2), updated_at = now() WHERE id = $1",
+        "UPDATE tasks
+         SET deadline = deadline + (now() - $2),
+             queue_started = true,
+             queue_waited_secs = GREATEST(0, floor(extract(epoch FROM now() - $2))::bigint),
+             queue_entered_at = $2,
+             queue_left_at = NULL,
+             queue_wait_applied = true,
+             updated_at = now()
+         WHERE id = $1",
     )
     .bind(task.as_str())
     .bind(from)
@@ -303,6 +378,10 @@ macro_rules! blocked {
     };
 }
 
+/// Floor before a queued machine-awaited turn fails with `no_place`, so short
+/// fairness-aging `overdueAfter` values (e.g. `30m`) never kill queued work.
+pub const MIN_NO_PLACE_SECS: i64 = 2 * 24 * 60 * 60;
+
 /// Ends the places of a group that are over, and gives the free ones to the
 /// waiters whose turn it is ([`places`]). Turns are woken; apps have an event
 /// and, when they named a run, it is told by the loop over [`untold`].
@@ -312,6 +391,18 @@ macro_rules! blocked {
 ///
 /// Returns the seconds that each app waited for the place it got.
 pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec<f64>> {
+    let (waited, _) = fill_reporting(conn, org, group).await?;
+    Ok(waited)
+}
+
+/// Like [`fill`], and also returns the machine-awaited turns ended with
+/// `no_place` so the engine can settle them after commit (ledger, archive,
+/// metrics and immediate `turnEnded` delivery).
+pub async fn fill_reporting(
+    conn: &mut PgConnection,
+    org: &str,
+    group: &str,
+) -> Result<(Vec<f64>, Vec<TaskId>)> {
     crate::leases::lock_scope(conn, org, SCOPE, group).await?;
     end_due(conn, org, group).await?;
     let mut waited = Vec::new();
@@ -328,9 +419,13 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
             notify_task(conn, &task).await?;
             notify_work(conn, "sessions").await?;
         }
-        return Ok(waited);
+        return Ok((waited, Vec::new()));
     };
     let rules = spec.rules();
+    // Expire machine-awaited turns only after at least 2 days (or twice
+    // overdueAfter when longer), even when the group is full or paused (capacity: 0).
+    let no_place_after = rules.overdue.saturating_mul(2).max(MIN_NO_PLACE_SECS);
+    let expired = expire_no_place(conn, org, group, no_place_after).await?;
     // Only this function grants, under the lock it holds, so the places in
     // use can only become fewer after this read, except when an untracked open
     // swarm registers ([`put`]), which may exceed the rules so it counts.
@@ -345,25 +440,52 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
     .fetch_all(&mut *conn)
     .await?;
     if running.len() >= rules.capacity.saturating_add(rules.extra) {
-        return Ok(waited);
+        return Ok((waited, expired));
     }
     // A row that is being changed is skipped, never waited for: whoever
-    // changes it tells the filler.
+    // changes it tells the filler. Skip canceled turns so they never steal a slot.
     let waiting: Vec<Candidate> = sqlx::query_as(
-        "SELECT id, priority, fairness_key, order_key,
-                (SELECT operation FROM tasks WHERE id=leases.holder_task_id) AS operation,
-                extract(epoch FROM now() - created_at)::bigint AS waited,
-                extract(epoch FROM now() - since)::bigint AS age
-         FROM leases WHERE org_id = $1 AND scope_kind = 'group' AND scope_id = $2
-           AND status = 'waiting'
-         ORDER BY since, created_at, id FOR UPDATE SKIP LOCKED",
+        "SELECT l.id, l.priority, l.fairness_key, l.order_key,
+                (SELECT operation FROM tasks WHERE id = l.holder_task_id) AS operation,
+                extract(epoch FROM now() - l.created_at)::bigint AS waited,
+                extract(epoch FROM now() - l.since)::bigint AS age
+         FROM leases l
+         WHERE l.org_id = $1 AND l.scope_kind = 'group' AND l.scope_id = $2
+           AND l.status = 'waiting'
+           AND NOT EXISTS (
+               SELECT 1 FROM tasks t WHERE t.id = l.holder_task_id AND t.cancel_requested
+           )
+         ORDER BY l.since, l.created_at, l.id FOR UPDATE OF l SKIP LOCKED",
     )
     .bind(org)
     .bind(group)
     .fetch_all(&mut *conn)
     .await?;
     if waiting.is_empty() {
-        return Ok(waited);
+        return Ok((waited, expired));
+    }
+    // Keep `SKIP LOCKED` so `fill` never deadlocks with `put`, but do not
+    // grant a lower-priority waiter past a locked waiting row; retry instead.
+    let locked_ids: Vec<String> = waiting.iter().map(|c| c.id.clone()).collect();
+    let skipped: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM leases l
+             WHERE l.org_id = $1 AND l.scope_kind = 'group' AND l.scope_id = $2
+               AND l.status = 'waiting'
+               AND NOT EXISTS (
+                   SELECT 1 FROM tasks t WHERE t.id = l.holder_task_id AND t.cancel_requested
+               )
+               AND NOT (l.id = ANY($3))
+         )",
+    )
+    .bind(org)
+    .bind(group)
+    .bind(&locked_ids)
+    .fetch_one(&mut *conn)
+    .await?;
+    if skipped {
+        notify_work(conn, WAKE_TOPIC).await?;
+        return Ok((waited, expired));
     }
     let last = last_grants(conn, org, group, Some(rules.overdue)).await?;
     let running: Vec<&str> = running.iter().map(String::as_str).collect();
@@ -386,7 +508,118 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
             );
         }
     }
-    Ok(waited)
+    Ok((waited, expired))
+}
+
+#[derive(sqlx::FromRow)]
+struct ExpiredCandidate {
+    id: String,
+    org_id: String,
+    project: String,
+    agent: String,
+    state: String,
+    is_session: bool,
+    waited_secs: i64,
+    instance_id: String,
+}
+
+/// Ends machine-awaited turns that waited at least `limit_secs` (at least 2
+/// days, or twice the group's `overdueAfter` when longer) with failure reason
+/// `no_place` through `tasks::transition` so the terminal event commits atomically.
+/// Runs under the group lock with `SKIP LOCKED` so it never blocks active rows.
+async fn expire_no_place(
+    conn: &mut PgConnection,
+    org: &str,
+    group: &str,
+    limit_secs: i64,
+) -> Result<Vec<TaskId>> {
+    // Guard against absurdly large configured durations overflowing Postgres interval.
+    const MAX_LIMIT_SECS: i64 = 1000 * 365 * 86_400;
+    if limit_secs > MAX_LIMIT_SECS {
+        return Ok(Vec::new());
+    }
+    let limit_secs = limit_secs.max(0);
+    let expired: Vec<ExpiredCandidate> = sqlx::query_as(
+        "SELECT t.id, t.org_id, t.project, t.agent, t.state,
+                t.session_id IS NOT NULL AS is_session,
+                GREATEST(0, floor(extract(epoch FROM now() - l.created_at))::bigint) AS waited_secs,
+                mi.id AS instance_id
+         FROM leases l
+         JOIN tasks t ON t.id = l.holder_task_id
+         JOIN machine_instances mi ON mi.turn_task = t.id AND mi.status IN ('active', 'faulted')
+         WHERE l.org_id = $1 AND l.scope_kind = 'group' AND l.scope_id = $2
+           AND l.status = 'waiting' AND l.begun_at IS NULL
+           AND t.ended_at IS NULL AND t.state IN ('pending', 'admitted')
+           AND l.created_at <= now() - ($3::bigint * interval '1 second')
+         ORDER BY l.created_at, l.id
+         FOR UPDATE OF l, t SKIP LOCKED",
+    )
+    .bind(org)
+    .bind(group)
+    .bind(limit_secs)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut ended = Vec::with_capacity(expired.len());
+    for row in expired {
+        let task = crate::store::parse_id::<TaskId>("task", row.id)?;
+        let org_name = crate::store::parse_id::<OrgName>("org", row.org_id)?;
+        let project_name = crate::store::parse_id::<ProjectName>("project", row.project)?;
+        let agent_name = crate::store::parse_id::<AgentName>("agent", row.agent)?;
+        let from = crate::store::parse_enum::<TaskState>("task state", &row.state)?;
+        let message = format!(
+            "waiting for an agent place: waited {}s in group {group}",
+            row.waited_secs
+        );
+        let subject = task_subject(
+            &org_name,
+            &project_name,
+            &agent_name,
+            &task,
+            TaskSubjectKind::State,
+        );
+        let event = CloudEvent::new(
+            source(&org_name, &project_name),
+            subject.clone(),
+            TASK_STATE_V1,
+            0,
+            serde_json::json!({ "state": "failed", "reason": "no_place" }),
+        );
+        let patch = TaskPatch {
+            ended: true,
+            failure_reason: Some(FailureReason::NoPlace),
+            failure_message: Some(message),
+            ..TaskPatch::default()
+        };
+        match tasks::transition(
+            conn,
+            &task,
+            from,
+            TaskState::Failed,
+            Some(FailureReason::NoPlace),
+            patch,
+            event,
+            &subject,
+        )
+        .await
+        {
+            Ok(_) => {
+                tracing::warn!(
+                    instance = %row.instance_id,
+                    task = %task,
+                    group = %group,
+                    waitedSecs = row.waited_secs,
+                    "machine turn ended with no_place"
+                );
+                if row.is_session {
+                    notify_work(conn, "sessions").await?;
+                }
+                ended.push(task);
+            }
+            Err(StoreError::StaleState) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(ended)
 }
 
 #[derive(sqlx::FromRow)]

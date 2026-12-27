@@ -95,6 +95,43 @@ a task without a recorded reason has none, and a successful turn never does. A
 refused turn (outcome `rejected`) carries the refusal there.
 The session machine view and daimyoctl expose turnAttempt with attempt, effectKey and optional retryAt.
 
+## State timeouts and agent queue wait
+
+When a machine waits on a turn queued in a `lifetime: turn` lease group, the
+state's `@timeout` deadline excludes the portion of the wait that overlaps the
+current state visit. Due `@timeout` timers stay pending in `machine_timers`
+while the awaited turn waits for a place. Multiple waits in one visit (including
+retries and launch retries) add together. A turn that leaves the line without
+starting (withdrawn, canceled, or `no_place`) also excludes its overlapping
+wait before `turnEnded` is delivered, so a stale timeout cannot race `turnEnded`.
+
+A machine-awaited turn that waits at least 2 days (or twice the group's
+`overdueAfter` when longer) ends `failed` with failure reason `no_place` and an
+`error` starting with `no_place:`. For any turn that waited for a place, `turnEnded`
+carries `queue` with integer `waitedSecs` and boolean `started`; turns that did
+not wait omit `queue`.
+
+When leaving a state visit (not a self-transition), Daimyo withdraws every
+never-started turn requested before that decision unless the destination state
+has a `turnEnded` handler with a `to`, non-empty `assign`, or non-empty
+`actions`. Bare discard handlers do not keep a turn. Turns issued by the same
+decision and turns that already started are not withdrawn.
+
+When a state timeout fires, `machine.timedOut` records:
+
+- `state`: the state whose timeout fired.
+- `afterSecs`: that state's configured timeout duration in seconds.
+- `queueWaitSecs`: total place wait excluded during that visit (0 when none).
+- `turnStarted`: `false` only when the visit requested a turn that had not
+  started when the timeout fired; omitted when the visit requested no turn.
+
+`machine.timedOut` is absent until a state timeout fires (`has(machine.timedOut)`
+is `false`). Each subsequent state timeout overwrites it, and it stays readable
+in following states. Every delivered state timeout also emits a structured log
+with message `machine state timeout fired` and fields `instance`, `state`,
+`afterSecs`, `queueWaitSecs`, `turnStarted` (when a turn was requested), and
+`queued` (`true` when the awaited turn has not started).
+
 ## Reusable actions
 
 A Lead that repeats a request and its alarm can keep different transitions

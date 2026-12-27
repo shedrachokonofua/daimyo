@@ -24,6 +24,22 @@ use crate::caps;
 /// Trace entries kept per decision; the rest are counted, not stored.
 pub const TRACE_LIMIT: usize = 64;
 
+/// Facts of the most recent state timeout that fired (`machine.timedOut`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedOut {
+    /// The state whose timeout fired.
+    pub state: String,
+    /// Configured timeout of that state, in seconds.
+    pub after_secs: u64,
+    /// Total place wait excluded during that visit, in seconds (0 when none).
+    pub queue_wait_secs: u64,
+    /// `false` only when the visit requested a turn that had not started when
+    /// the timeout fired. Omitted when the visit requested no turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_started: Option<bool>,
+}
+
 /// The persisted state of one instance.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +60,10 @@ pub struct Snapshot {
     /// `run_turn` consumes it. Carry is represented by absence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_context: Option<ContextPolicy>,
+    /// Facts of the most recent state timeout that fired. Absent until one
+    /// fires; overwritten on each subsequent timeout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<TimedOut>,
     /// The instance reached a terminal state (or failed).
     pub completed: bool,
     /// Why it failed, when it did.
@@ -601,15 +621,19 @@ fn eval_bool(source: &str, scope: &Scope, role: &str) -> Result<bool, String> {
 
 /// The CEL scope of a snapshot.
 pub fn scope_of(def: &MachineDef, snap: &Snapshot) -> Scope {
+    let mut machine = json!({
+        "transitions": snap.transitions,
+        "maxTransitions": def.max_transitions,
+        "turnInFlight": snap.turn_in_flight,
+    });
+    if let Some(timed_out) = &snap.timed_out {
+        machine["timedOut"] = serde_json::to_value(timed_out).unwrap_or(Value::Null);
+    }
     let mut scope = Scope::new()
         .with_derived(&def.derived)
         .with_input(snap.input.clone())
         .with_state(json!({"name": snap.state, "visit": snap.visit}))
-        .with_machine(json!({
-            "transitions": snap.transitions,
-            "maxTransitions": def.max_transitions,
-            "turnInFlight": snap.turn_in_flight,
-        }));
+        .with_machine(machine);
     scope.add("data", snap.data.clone());
     for (name, value) in &snap.world {
         scope.add(name, value.clone());
@@ -701,6 +725,7 @@ pub fn start_in(
             transitions: 0,
             turn_in_flight: false,
             pending_context: None,
+            timed_out: None,
             completed: false,
             failure: None,
             world,
@@ -922,8 +947,21 @@ fn evaluate_step(
             (Some(timeout), true) => {
                 decision.settle(&item.id, Settlement::Consumed, None);
                 decision.trace(&item.id, None, "timeout", format!("to {}", timeout.to));
+                let queue_wait_secs = item
+                    .payload
+                    .get("queueWaitSecs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let turn_started = item.payload.get("turnStarted").and_then(Value::as_bool);
+                decision.snapshot.timed_out = Some(TimedOut {
+                    state: snap.state.clone(),
+                    after_secs: timeout.after.as_secs(),
+                    queue_wait_secs,
+                    turn_started,
+                });
                 let to = timeout.to.clone();
                 if let Err(error) = transition(def, &mut decision, &to, host, Some(item)) {
+                    decision.snapshot.timed_out = snap.timed_out.clone();
                     if !def.supervised() {
                         return Err(error);
                     }

@@ -218,8 +218,11 @@ counts for no task or session quota, so a burst is not refused with 429.
 - A turn that polls for work it started keeps its place; only one that calls
   an agent and waits gives it back.
 - A turn that has its place and waits for cluster capacity keeps it.
-- The wait is not added to a machine state's timeout, a workflow run's own
-  deadline, or the deadline of a caller.
+- The wait is not added to a workflow run's own deadline or the deadline of a
+  caller. Machine state timeouts exclude the portion of an awaited turn's queue
+  wait that overlaps the current state visit, and a machine-awaited turn that
+  waits at least 2 days (or twice `overdueAfter` when longer) ends `failed`
+  with reason `no_place`.
 
 ## The four limits
 
