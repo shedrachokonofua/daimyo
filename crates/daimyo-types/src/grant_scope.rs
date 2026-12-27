@@ -712,10 +712,10 @@ mod tests {
 
     #[test]
     fn a_turn_grant_set_never_exceeds_the_newer_ceiling() {
-        let mut gateway = model_spec("models", &["tier/strong"], Some(2.0));
+        let mut gateway = model_spec("models", &["tier/strong", "tier/fast"], Some(2.0));
         gateway.model.as_mut().unwrap().gateway = true;
         let mut narrowed = gateway.clone();
-        narrowed.model.as_mut().unwrap().models = Vec::new();
+        narrowed.model.as_mut().unwrap().models = vec!["tier/fast".to_owned()];
         let plain = model_spec("models", &["tier/strong"], Some(1.0));
         let rebase = |onto: &[GrantSpec], turn: &GrantSpec| {
             rebase_grants(std::slice::from_ref(&gateway), onto, vec![turn.clone()])
