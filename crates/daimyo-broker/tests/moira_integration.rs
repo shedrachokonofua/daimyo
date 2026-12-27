@@ -1008,6 +1008,8 @@ async fn daimyo_and_moira_gateway_integration() {
         "allowance reserved must drain to 0"
     );
 
+    println!("gateway case 1 passed: streamed chat settles a charge");
+
     // 2. Two principals sharing one Idempotency-Key never see each other's result.
     let shared_key = "shared-idem-key-1";
     let idem_body = json!({
@@ -1075,6 +1077,8 @@ async fn daimyo_and_moira_gateway_integration() {
         "expected distinct inference rows per principal"
     );
 
+    println!("gateway case 2 passed: principals with one Idempotency-Key stay isolated");
+
     // 3. Wrong audience is refused with HTTP 401 and zero provider calls.
     let before_wrong_aud = p1.count() + p2.count();
     let wrong_aud_token = issuer
@@ -1123,6 +1127,8 @@ async fn daimyo_and_moira_gateway_integration() {
         before_wrong_aud,
         "wrong audience must not call provider"
     );
+
+    println!("gateway case 3 passed: wrong audience is refused");
 
     // 4. Session passes first token expiry, keeps allowance ID, exp, and spend,
     //    and a call over the remaining allowance gets a typed 402 with 0 provider calls.
@@ -1259,6 +1265,8 @@ async fn daimyo_and_moira_gateway_integration() {
         "earlier spend must survive renewal"
     );
 
+    println!("gateway case 4 passed: token renewal keeps the allowance and a spent one gets 402");
+
     // 5. 429 from account-1 succeeds on account-2 with exactly 1 request from Daimyo.
     sidecar.stop();
     drop(sidecar);
@@ -1317,6 +1325,8 @@ async fn daimyo_and_moira_gateway_integration() {
         1,
         "Daimyo must send exactly 1 request"
     );
+
+    println!("gateway case 5 passed: 429 on account one succeeds on account two");
 
     // 6. Stream cut after first answer delta AND after first tool-call delta:
     //    one typed interruption, no successful finish, no second generation, settled charge.
@@ -1429,6 +1439,8 @@ async fn daimyo_and_moira_gateway_integration() {
             "{key}: expected no open reservation"
         );
     }
+
+    println!("gateway case 6 passed: both stream cuts give one typed interruption");
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
