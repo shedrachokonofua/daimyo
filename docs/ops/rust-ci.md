@@ -47,7 +47,11 @@ compiled output while keeping registry downloads.
   The Git metadata, cache archives and mounted slots remain available.
 - Heavy jobs retry once for a GitLab runner system failure. A compiler,
   service or test failure remains visible and gets no automatic retry.
-- If `deploy/ci` changes, run `bash scripts/check-ci-image.sh` to print the
+- The image reads the workspace compiler channel and component list from
+  `rust-toolchain.toml`. Its build checks rustc, Cargo, rustfmt and Clippy
+  offline. A base image update leaves the workspace compiler unchanged.
+- If `deploy/ci` or `rust-toolchain.toml` changes, run
+  `bash scripts/check-ci-image.sh` to print the
   new `DAIMYO_CI_INPUTS` value for `.gitlab-ci.yml`. The changing pipeline uses
   its SHA image. Subsequent pipelines use the content tag published on main
   so nodes with an old cached `latest` use the current tools.
