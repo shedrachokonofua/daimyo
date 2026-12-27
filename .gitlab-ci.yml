@@ -125,6 +125,7 @@ scripts-test:
     - bash scripts/tests/e2e-aether-test.sh
     - bash scripts/tests/memory-eval-test.sh
     - sh scripts/tests/build-native-images-test.sh
+    - bash scripts/tests/ci-libtest-threads-test.sh
     - sh scripts/tests/buildctl-publish-test.sh
     - bash scripts/check-ci-image.sh
 
