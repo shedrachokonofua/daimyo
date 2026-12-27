@@ -16805,12 +16805,13 @@ async fn spawn_toggleable_draining_agent(
     seen: Arc<std::sync::Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
 ) -> Url {
     use axum::http::StatusCode;
-    use axum::response::{
-        IntoResponse,
-        sse::{Event, KeepAlive, Sse},
-    };
+    use axum::response::IntoResponse;
     use axum::routing::{get, post};
+    use daimyo_a2a::server::{
+        LagPolicy, TaskRegistry, decode_params, json_rpc, sse, status_event, status_of,
+    };
 
+    let registry = Arc::new(TaskRegistry::new());
     let app = axum::Router::new()
         .route("/readyz", get(|| async { StatusCode::OK }))
         .route(
@@ -16818,81 +16819,144 @@ async fn spawn_toggleable_draining_agent(
             post(move |axum::Json(req): axum::Json<Value>| {
                 let draining = draining.clone();
                 let seen = seen.clone();
+                let registry = registry.clone();
                 async move {
                     let id = req.get("id").cloned().unwrap_or(Value::Null);
-                    if draining.load(std::sync::atomic::Ordering::SeqCst) {
-                        return (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            axum::Json(json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": {
-                                    "code": daimyo_a2a::CODE_RUNNER_DRAINING,
-                                    "message": "the runner is draining and not accepting new turns",
-                                    "data": { "reason": "draining" }
-                                }
-                            })),
-                        )
-                            .into_response();
-                    }
-                    let msg: daimyo_types::contract::TaskMessage = serde_json::from_value(
-                        req["params"]["message"]["parts"][0]["data"].clone(),
-                    )
-                    .expect("decode task message");
-                    let task_id = format!("a2a-{}", ulid::Ulid::generate());
-                    let ctx_id = msg
-                        .task
-                        .session
-                        .as_ref()
-                        .map(|s| s.id.to_string())
-                        .unwrap_or_else(|| "ctx".to_owned());
-                    let turn = msg.task.session.as_ref().map(|s| s.turn).unwrap_or(0);
-                    seen.lock().expect("lock").push(msg);
-                    let frames = vec![
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "kind": "task",
-                                "id": task_id,
-                                "contextId": ctx_id,
-                                "status": { "state": "working" }
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        daimyo_a2a::METHOD_MESSAGE_STREAM => {
+                            if draining.load(std::sync::atomic::Ordering::SeqCst) {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    axum::Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": daimyo_a2a::CODE_RUNNER_DRAINING,
+                                            "message": "the runner is draining and not accepting new turns",
+                                            "data": { "reason": "draining" }
+                                        }
+                                    })),
+                                )
+                                    .into_response();
                             }
-                        }),
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "kind": "artifact-update",
-                                "taskId": task_id,
-                                "contextId": ctx_id,
-                                "artifact": {
-                                    "artifactId": format!("{task_id}-result"),
-                                    "name": "result",
-                                    "parts": [{ "kind": "data", "data": { "turn": turn } }]
+                            let params: daimyo_a2a::MessageSendParams =
+                                match decode_params(req.get("params")) {
+                                    Ok(params) => params,
+                                    Err(err) => {
+                                        return json_rpc(daimyo_a2a::JsonRpcResponse::<Value>::failure(
+                                            id, err,
+                                        ));
+                                    }
+                                };
+                            let Some(data) = params
+                                .message
+                                .parts
+                                .iter()
+                                .find_map(daimyo_a2a::Part::data_value)
+                                .cloned()
+                            else {
+                                return json_rpc(daimyo_a2a::JsonRpcResponse::<Value>::failure(
+                                    id,
+                                    daimyo_a2a::JsonRpcError::new(
+                                        daimyo_a2a::CODE_INVALID_PARAMS,
+                                        "message needs one data part",
+                                    ),
+                                ));
+                            };
+                            let msg: daimyo_types::contract::TaskMessage =
+                                serde_json::from_value(Value::Object(data))
+                                    .expect("decode task message");
+                            let task_id = format!("a2a-{}", ulid::Ulid::generate());
+                            let ctx_id = msg
+                                .task
+                                .session
+                                .as_ref()
+                                .map(|s| s.id.to_string())
+                                .unwrap_or_else(|| "ctx".to_owned());
+                            let turn = msg.task.session.as_ref().map(|s| s.turn).unwrap_or(0);
+                            seen.lock().expect("lock").push(msg);
+                            let task = daimyo_a2a::Task {
+                                kind: daimyo_a2a::KIND_TASK.to_owned(),
+                                id: task_id.clone(),
+                                context_id: ctx_id.clone(),
+                                status: status_of(daimyo_a2a::TaskState::Working, None),
+                                history: None,
+                                artifacts: None,
+                                metadata: None,
+                            };
+                            registry.insert(task, 16).await;
+                            registry
+                                .emit(
+                                    &task_id,
+                                    status_event(
+                                        &task_id,
+                                        &ctx_id,
+                                        daimyo_a2a::TaskState::Completed,
+                                        Some(json!({ "result": { "turn": turn } })),
+                                        true,
+                                    ),
+                                )
+                                .await;
+                            let events = registry
+                                .resubscribe(&task_id, LagPolicy::Skip)
+                                .await
+                                .expect("resubscribe inserted task");
+                            sse(id, events)
+                        }
+                        daimyo_a2a::METHOD_TASKS_GET => {
+                            match decode_params::<daimyo_a2a::TaskQueryParams>(req.get("params")) {
+                                Ok(params) => match registry.get(&params.id).await {
+                                    Ok(task) => {
+                                        json_rpc(daimyo_a2a::JsonRpcResponse::success(id, task))
+                                    }
+                                    Err(err) => json_rpc(
+                                        daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                    ),
                                 },
-                                "append": false,
-                                "lastChunk": true
+                                Err(err) => json_rpc(
+                                    daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                ),
                             }
-                        }),
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "kind": "status-update",
-                                "taskId": task_id,
-                                "contextId": ctx_id,
-                                "status": { "state": "completed" },
-                                "final": true
+                        }
+                        daimyo_a2a::METHOD_TASKS_CANCEL => {
+                            match decode_params::<daimyo_a2a::TaskIdParams>(req.get("params")) {
+                                Ok(params) => match registry.cancel(&params.id).await {
+                                    Ok(task) => {
+                                        json_rpc(daimyo_a2a::JsonRpcResponse::success(id, task))
+                                    }
+                                    Err(err) => json_rpc(
+                                        daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                    ),
+                                },
+                                Err(err) => json_rpc(
+                                    daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                ),
                             }
-                        }),
-                    ];
-                    let stream = futures::stream::iter(frames.into_iter().map(|frame| {
-                        Ok::<_, std::convert::Infallible>(Event::default().data(frame.to_string()))
-                    }));
-                    Sse::new(stream)
-                        .keep_alive(KeepAlive::default())
-                        .into_response()
+                        }
+                        daimyo_a2a::METHOD_TASKS_RESUBSCRIBE => {
+                            match decode_params::<daimyo_a2a::TaskIdParams>(req.get("params")) {
+                                Ok(params) => {
+                                    match registry.resubscribe(&params.id, LagPolicy::Skip).await {
+                                        Ok(events) => sse(id, events),
+                                        Err(err) => json_rpc(
+                                            daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                        ),
+                                    }
+                                }
+                                Err(err) => json_rpc(
+                                    daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                ),
+                            }
+                        }
+                        _ => json_rpc(daimyo_a2a::JsonRpcResponse::<Value>::failure(
+                            id,
+                            daimyo_a2a::JsonRpcError::new(
+                                daimyo_a2a::CODE_METHOD_NOT_FOUND,
+                                "method not found",
+                            ),
+                        )),
+                    }
                 }
             }),
         );
