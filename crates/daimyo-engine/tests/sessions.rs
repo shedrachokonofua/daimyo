@@ -2476,25 +2476,41 @@ async fn closing_a_hot_session_saves_its_workspace() {
 
 #[tokio::test]
 async fn a_hot_session_revision_change_cycles_before_the_next_turn() {
-    hot_revision_boundary(true, false, false).await;
+    hot_revision_boundary(HotRevision::BeforeSend).await;
+}
+
+#[tokio::test]
+async fn a_pending_hot_turn_cannot_miss_an_upgrade_during_placement() {
+    hot_revision_boundary(HotRevision::DuringPlacement).await;
 }
 
 #[tokio::test]
 async fn an_unchanged_hot_session_revision_keeps_its_pod() {
-    hot_revision_boundary(false, false, false).await;
+    hot_revision_boundary(HotRevision::Unchanged).await;
 }
 
 #[tokio::test]
 async fn a_hot_session_revision_change_survives_supervisor_restart() {
-    hot_revision_boundary(true, true, false).await;
+    hot_revision_boundary(HotRevision::WhileStopped).await;
 }
 
 #[tokio::test]
 async fn a_legacy_hot_session_with_unknown_pod_revision_cycles_before_the_next_turn() {
-    hot_revision_boundary(true, true, true).await;
+    hot_revision_boundary(HotRevision::LegacyPod).await;
 }
 
-async fn hot_revision_boundary(upgrade: bool, restart: bool, unknown_pod_revision: bool) {
+enum HotRevision {
+    Unchanged,
+    BeforeSend,
+    DuringPlacement,
+    WhileStopped,
+    LegacyPod,
+}
+
+async fn hot_revision_boundary(case: HotRevision) {
+    let upgrade = !matches!(case, HotRevision::Unchanged);
+    let restart = matches!(case, HotRevision::WhileStopped | HotRevision::LegacyPod);
+    let during_placement = matches!(case, HotRevision::DuringPlacement);
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     let backend = RecordingBackend::new();
     let deps = deps_with(&harness, backend.clone(), true).await;
@@ -2523,13 +2539,47 @@ async fn hot_revision_boundary(upgrade: bool, restart: bool, unknown_pod_revisio
         daimyo_store::endpoints::upsert(&mut conn, ORG, AGENT, "stable", "r-2", None, None)
             .await
             .unwrap();
-        conn.close().await.unwrap();
-        sessions
-            .upgrade(&harness.principal(), &created.id)
+        if during_placement {
+            // In this test's private database, stop the supervisor at the
+            // lease-group lookup after it picked turn two but before admission.
+            let mut held = conn.begin().await.unwrap();
+            sqlx::query("LOCK TABLE leases IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *held)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                send(&sessions, &harness, &created.id, 2).await;
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted \
+                         AND relation = 'leases'::regclass AND mode = 'AccessShareLock' \
+                         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+                    )
+                    .fetch_one(&mut *held)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                sessions
+                    .upgrade(&harness.principal(), &created.id)
+                    .await
+                    .expect("upgraded");
+            })
             .await
-            .expect("upgraded");
+            .expect("upgrade commits while the turn waits for placement");
+            held.commit().await.unwrap();
+        } else {
+            sessions
+                .upgrade(&harness.principal(), &created.id)
+                .await
+                .expect("upgraded");
+        }
+        conn.close().await.unwrap();
     }
-    if unknown_pod_revision {
+    if matches!(case, HotRevision::LegacyPod) {
         let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
         sqlx::query("UPDATE sessions SET pod_revision = NULL WHERE id = $1")
             .bind(created.id.as_str())
@@ -2537,7 +2587,9 @@ async fn hot_revision_boundary(upgrade: bool, restart: bool, unknown_pod_revisio
             .await
             .unwrap();
     }
-    send(&sessions, &harness, &created.id, 2).await;
+    if !during_placement {
+        send(&sessions, &harness, &created.id, 2).await;
+    }
     let (engine, shutdown) = match (engine, shutdown) {
         (Some(engine), Some(shutdown)) => (engine, shutdown),
         _ => start(deps),
