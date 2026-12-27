@@ -56,6 +56,7 @@ fn task_pod() -> Value {
             env: &class.env,
             nix: false,
             runtime_class: None,
+            remote_browser: false,
             swarm_pod: None,
         },
         &SandboxConfig::default(),
@@ -78,6 +79,7 @@ fn principal_pod() -> Value {
             env: &class.env,
             nix: false,
             runtime_class: None,
+            remote_browser: false,
             swarm_pod: None,
         },
         &SandboxConfig {
@@ -155,6 +157,7 @@ fn class_env_lands_on_the_sandbox_container_without_secret_refs() {
             env: &class.env,
             nix: false,
             runtime_class: None,
+            remote_browser: false,
             swarm_pod: None,
         },
         &SandboxConfig::default(),
@@ -230,6 +233,7 @@ fn a_zero_ttl_still_produces_a_live_pod() {
             env: &class.env,
             nix: false,
             runtime_class: None,
+            remote_browser: false,
             swarm_pod: None,
         },
         &SandboxConfig::default(),
@@ -512,6 +516,7 @@ async fn warm_pool_matching_prefers_exact_org_class_then_wildcard_and_falls_back
         env: &class.env,
         nix: false,
         runtime_class: None,
+        remote_browser: false,
         swarm_pod: None,
     };
     let pool = backend
@@ -731,6 +736,7 @@ async fn agent_sandbox_backend_claims_warmpool_pod_and_falls_back_for_custom_ima
         env: &class.env,
         nix: false,
         runtime_class: None,
+        remote_browser: false,
         swarm_pod: None,
     };
     let resolved = backend.launch(&warm_req).await.unwrap();
@@ -790,6 +796,7 @@ fn nix_pod(
             env: &class.env,
             nix: class.nix,
             runtime_class: None,
+            remote_browser: false,
             swarm_pod: None,
         },
         &SandboxConfig {
@@ -990,6 +997,7 @@ async fn a_nix_class_bypasses_warm_pools_only_while_nix_is_configured() {
         env: &class.env,
         nix: true,
         runtime_class: None,
+        remote_browser: false,
         swarm_pod: None,
     };
     assert!(backend(Some(nix_config())).match_warm_pool(&req).is_none());
@@ -999,6 +1007,16 @@ async fn a_nix_class_bypasses_warm_pools_only_while_nix_is_configured() {
         backend(Some(nix_config()))
             .match_warm_pool(&plain)
             .is_some()
+    );
+    let remote_browser = SandboxLaunchRequest {
+        remote_browser: true,
+        ..plain
+    };
+    assert!(
+        backend(Some(nix_config()))
+            .match_warm_pool(&remote_browser)
+            .is_none(),
+        "remote browser env defaults must bypass pre-warmed templates"
     );
 }
 
@@ -1125,6 +1143,7 @@ async fn launch_direct(backend: &crate::backend::KataPodSandboxBackend) -> crate
             env: &class.env,
             nix: false,
             runtime_class: None,
+            remote_browser: false,
             swarm_pod: None,
         })
         .await
@@ -1350,6 +1369,7 @@ async fn the_claim_wait_retries_transient_errors_and_fails_fast_when_unschedulab
         env: &class.env,
         nix: false,
         runtime_class: None,
+        remote_browser: false,
         swarm_pod: None,
     };
     assert_eq!(
@@ -1389,7 +1409,12 @@ fn swarm_class() -> SandboxClassSpec {
     }
 }
 
-fn swarm_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> Value {
+fn swarm_pod_with_browser(
+    class: &SandboxClassSpec,
+    containers: u32,
+    cfg: &SandboxConfig,
+    remote_browser: bool,
+) -> Value {
     serde_json::to_value(manifest::sandbox_pod(
         &PodRequest {
             org: &OrgName::new("seven30").unwrap(),
@@ -1402,6 +1427,7 @@ fn swarm_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> 
             env: &class.env,
             nix: class.nix,
             runtime_class: class.runtime_class_name.as_deref(),
+            remote_browser,
             swarm_pod: Some(manifest::SwarmPodLayout {
                 swarm: "01JSWARMAAAAAAAAAAAAAAAAAA",
                 containers,
@@ -1411,6 +1437,10 @@ fn swarm_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> 
         cfg,
     ))
     .unwrap()
+}
+
+fn swarm_pod(class: &SandboxClassSpec, containers: u32, cfg: &SandboxConfig) -> Value {
+    swarm_pod_with_browser(class, containers, cfg, false)
 }
 
 fn exec_cfg() -> SandboxConfig {
@@ -1666,6 +1696,7 @@ fn a_standalone_class_can_name_its_runtime_class() {
             env: &class.env,
             nix: false,
             runtime_class: class.runtime_class_name.as_deref(),
+            remote_browser: false,
             swarm_pod: None,
         },
         &SandboxConfig::default(),
@@ -1673,4 +1704,217 @@ fn a_standalone_class_can_name_its_runtime_class() {
     .unwrap();
     assert_eq!(pod["spec"]["runtimeClassName"], "kata-reclaim");
     assert!(pod["spec"].get("resources").is_none());
+}
+
+#[test]
+fn has_remote_browser_grant_matches_tunnel_and_browser_mcp_grants_only() {
+    use daimyo_types::crd::{GrantSpec, McpGrant, TunnelAuth, TunnelGrant};
+    use daimyo_types::tool_policy::{McpTool, ToolPolicy, ToolPolicyEntry};
+    use url::Url;
+
+    let base = |name: &str| GrantSpec {
+        name: name.to_owned(),
+        model: None,
+        git: None,
+        http: None,
+        mcp: None,
+        s3: None,
+        tunnel: None,
+        kubernetes: None,
+    };
+    let mcp = |name: &str, tools: Option<Vec<McpTool>>| GrantSpec {
+        mcp: Some(McpGrant {
+            optional: false,
+            on_demand: false,
+            url: Url::parse("http://mcp.internal:8100/mcp").unwrap(),
+            auth: None,
+            tools,
+            files: None,
+        }),
+        ..base(name)
+    };
+    let tunnel = GrantSpec {
+        tunnel: Some(TunnelGrant {
+            url: Url::parse("wss://deskplane.example/api/tunnel").unwrap(),
+            auth: TunnelAuth::TaskToken {
+                audience: "deskplane".to_owned(),
+            },
+            ports: Some(vec![3000]),
+        }),
+        ..base("deskplane-tunnel")
+    };
+
+    assert!(!manifest::has_remote_browser_grant(&[]));
+    assert!(!manifest::has_remote_browser_grant(&[base("model")]));
+    assert!(manifest::has_remote_browser_grant(&[tunnel]));
+    assert!(manifest::has_remote_browser_grant(&[mcp(
+        "deskplane-browser",
+        None
+    )]));
+    assert!(manifest::has_remote_browser_grant(&[mcp(
+        "web",
+        Some(vec![McpTool::Plain("open_browser_sandbox".to_owned())])
+    )]));
+    assert!(manifest::has_remote_browser_grant(&[mcp(
+        "web",
+        Some(vec![McpTool::Plain("browser_*".to_owned())])
+    )]));
+    assert!(manifest::has_remote_browser_grant(&[mcp(
+        "web",
+        Some(vec![McpTool::Entry(ToolPolicyEntry {
+            name: "browser_snapshot".to_owned(),
+            policy: ToolPolicy::Ask,
+            when: None,
+        })])
+    )]));
+
+    // Denied, empty, or unrelated MCP grants must not match.
+    assert!(!manifest::has_remote_browser_grant(&[mcp(
+        "deskplane-browser",
+        Some(Vec::new())
+    )]));
+    assert!(!manifest::has_remote_browser_grant(&[mcp(
+        "deskplane-browser",
+        Some(vec![McpTool::Entry(ToolPolicyEntry {
+            name: "*".to_owned(),
+            policy: ToolPolicy::Deny,
+            when: None,
+        })])
+    )]));
+    assert!(!manifest::has_remote_browser_grant(&[mcp(
+        "web",
+        Some(vec![McpTool::Entry(ToolPolicyEntry {
+            name: "open_browser_sandbox".to_owned(),
+            policy: ToolPolicy::Deny,
+            when: None,
+        })])
+    )]));
+    assert!(!manifest::has_remote_browser_grant(&[mcp(
+        "github",
+        Some(vec![McpTool::Plain("*".to_owned())])
+    )]));
+    assert!(!manifest::has_remote_browser_grant(&[mcp(
+        "deskplane",
+        Some(vec![
+            McpTool::Plain("search_web".to_owned()),
+            McpTool::Plain("scrape".to_owned()),
+        ])
+    )]));
+}
+
+#[test]
+fn remote_browser_grant_injects_skip_download_env_on_swarm_and_standalone_pods() {
+    let class = swarm_class();
+    let with_browser = swarm_pod_with_browser(&class, 2, &exec_cfg(), true);
+    let containers = with_browser["spec"]["containers"].as_array().unwrap();
+    for container in containers.iter().take(2) {
+        let env = env_of(container);
+        for (name, value) in manifest::REMOTE_BROWSER_ENV {
+            assert_eq!(env.get(name).map(String::as_str), Some(value), "{name}");
+        }
+    }
+    let tunnel = containers.last().unwrap();
+    assert!(
+        tunnel.get("env").is_none(),
+        "tunnel sidecar does not receive slot browser env defaults"
+    );
+
+    let without_browser = swarm_pod_with_browser(&class, 2, &exec_cfg(), false);
+    for container in without_browser["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(2)
+    {
+        let env = env_of(container);
+        for (name, _) in manifest::REMOTE_BROWSER_ENV {
+            assert!(!env.contains_key(name), "unexpected {name}");
+        }
+    }
+
+    let standalone_class = self::class();
+    let standalone = |remote_browser: bool| {
+        serde_json::to_value(manifest::sandbox_pod(
+            &PodRequest {
+                org: &OrgName::new("seven30").unwrap(),
+                id: SANDBOX,
+                class: CLASS,
+                image: standalone_class.image.as_deref().unwrap(),
+                resources: &standalone_class.resources,
+                ttl_seconds: 3600,
+                owner_task: Some(TASK),
+                env: &standalone_class.env,
+                nix: false,
+                runtime_class: None,
+                remote_browser,
+                swarm_pod: None,
+            },
+            &SandboxConfig::default(),
+        ))
+        .unwrap()
+    };
+    let on = env_of(&standalone(true)["spec"]["containers"][0]);
+    for (name, value) in manifest::REMOTE_BROWSER_ENV {
+        assert_eq!(on.get(name).map(String::as_str), Some(value), "{name}");
+    }
+    assert!(standalone(false)["spec"]["containers"][0]["env"].is_null());
+}
+
+#[test]
+fn class_env_overrides_remote_browser_download_defaults_cleanly() {
+    let mut class = swarm_class();
+    class.env.insert(
+        "PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD".to_owned(),
+        "0".to_owned(),
+    );
+    class.env.insert(
+        "CYPRESS_INSTALL_BINARY".to_owned(),
+        "/opt/cypress".to_owned(),
+    );
+    let pod = swarm_pod_with_browser(&class, 1, &exec_cfg(), true);
+    let env = pod["spec"]["containers"][0]["env"].as_array().unwrap();
+    let values = |name: &str| -> Vec<&str> {
+        env.iter()
+            .filter(|v| v["name"] == name)
+            .filter_map(|v| v["value"].as_str())
+            .collect()
+    };
+    assert_eq!(values("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"), vec!["0"]);
+    assert_eq!(values("PUPPETEER_SKIP_DOWNLOAD"), vec!["true"]);
+    assert_eq!(values("CYPRESS_INSTALL_BINARY"), vec!["/opt/cypress"]);
+
+    let mut standalone_class = self::class();
+    standalone_class
+        .env
+        .insert("PUPPETEER_SKIP_DOWNLOAD".to_owned(), "false".to_owned());
+    let standalone = serde_json::to_value(manifest::sandbox_pod(
+        &PodRequest {
+            org: &OrgName::new("seven30").unwrap(),
+            id: SANDBOX,
+            class: CLASS,
+            image: standalone_class.image.as_deref().unwrap(),
+            resources: &standalone_class.resources,
+            ttl_seconds: 3600,
+            owner_task: None,
+            env: &standalone_class.env,
+            nix: false,
+            runtime_class: None,
+            remote_browser: true,
+            swarm_pod: None,
+        },
+        &SandboxConfig::default(),
+    ))
+    .unwrap();
+    let env = standalone["spec"]["containers"][0]["env"]
+        .as_array()
+        .unwrap();
+    let svalues = |name: &str| -> Vec<&str> {
+        env.iter()
+            .filter(|v| v["name"] == name)
+            .filter_map(|v| v["value"].as_str())
+            .collect()
+    };
+    assert_eq!(svalues("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD"), vec!["1"]);
+    assert_eq!(svalues("PUPPETEER_SKIP_DOWNLOAD"), vec!["false"]);
+    assert_eq!(svalues("CYPRESS_INSTALL_BINARY"), vec!["0"]);
 }

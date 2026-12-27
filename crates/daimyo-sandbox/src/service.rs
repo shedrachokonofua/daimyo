@@ -301,6 +301,14 @@ pub enum ExecEvent {
     },
 }
 
+/// The `grants` a compiled revision declares.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RevisionGrants {
+    #[serde(default)]
+    grants: Vec<daimyo_types::crd::GrantSpec>,
+}
+
 /// The `calls` and `sandboxes` a compiled revision permits (§7.4 rule 2).
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -882,6 +890,7 @@ impl SandboxService {
         let image = resolve_image(&class, req.image.as_deref())?;
         let ttl = self.clamp_ttl(principal, req.ttl, &class, &mut tx).await?;
         self.enforce_quota(&mut tx, org).await?;
+        let launch_remote_browser = self.workload_has_remote_browser(&mut tx, principal).await?;
 
         let expires_at = Utc::now() + ttl;
         let (owner_kind, owner) = owner_of(principal);
@@ -933,6 +942,7 @@ impl SandboxService {
                 env: &launch_env,
                 nix: launch_nix,
                 runtime_class: launch_runtime_class.as_deref(),
+                remote_browser: launch_remote_browser,
                 swarm_pod: None,
             };
             let result = match service.backend.launch(&req).await {
@@ -1136,6 +1146,47 @@ impl SandboxService {
                 policies: decision.policy_ids,
             })
         }
+    }
+
+    /// Reports whether the compiled revision `revision` declares a remote
+    /// browser grant.
+    pub(super) async fn revision_has_remote_browser(
+        conn: &mut sqlx::PgConnection,
+        org: &OrgName,
+        agent: &str,
+        revision: &str,
+    ) -> Result<bool> {
+        let Some(row) = daimyo_store::revisions::get(conn, org.as_str(), agent, revision).await?
+        else {
+            return Ok(false);
+        };
+        let declared: RevisionGrants = serde_json::from_value(row.compiled).unwrap_or_default();
+        Ok(manifest::has_remote_browser_grant(&declared.grants))
+    }
+
+    /// Reports whether `principal` holds a remote browser grant, honoring any
+    /// narrowed `effective_grants` stored for the workload.
+    async fn workload_has_remote_browser(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        principal: &Principal,
+    ) -> Result<bool> {
+        let Principal::Workload {
+            org,
+            agent,
+            revision,
+            workload,
+            ..
+        } = principal
+        else {
+            return Ok(false);
+        };
+        if let Some(state) = daimyo_store::grant_state::get_workload(conn, workload).await?
+            && let Some(grants) = state.effective_grants
+        {
+            return Ok(manifest::has_remote_browser_grant(&grants));
+        }
+        Self::revision_has_remote_browser(conn, org, agent.as_str(), revision.as_str()).await
     }
 
     /// The `calls` and `sandboxes` a workload principal's revision permits (§7.4).
