@@ -58,6 +58,14 @@ prepull:
   nodeSelector: {}
   # -- Tolerations for the DaemonSet. Task pods set none.
   tolerations: []
+  # -- Update strategy for the pre-pull DaemonSet. Defaults to rolling every
+  # node in parallel (`maxUnavailable: "100%"`) because pre-pull only warms
+  # node image caches and serves no traffic; Kubernetes' default of 1
+  # serializes image pulls node by node inside `helm --wait`.
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "100%"
 
 # -- `daimyo-sidecar` image injected into every task pod (`launcher.sidecarImage`).
 sidecarImage:
