@@ -1,5 +1,5 @@
 diff --git a/crates/molecule/src/react.rs b/crates/molecule/src/react.rs
-index 4b67e11..5fbdc56 100644
+index 4b67e11..bed20f4 100644
 --- a/crates/molecule/src/react.rs
 +++ b/crates/molecule/src/react.rs
 @@ -96,7 +96,7 @@ pub enum ContentBlock {
@@ -123,14 +123,14 @@ index 4b67e11..5fbdc56 100644
 +            plan: plan.clone(),
 +            stub_passes: compaction.stub_passes,
 +            fold_passes: compaction.fold_passes,
-+            stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
 +            emergency_truncations: compaction.emergency_truncations,
-+            assignment: Some(assignment.clone()),
++            stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
 +            pending_call_ids: Vec::new(),
 +            read_ledger: ledger,
 +            seen_agents_md: seen,
 +            pinned_mcp_instructions: pinned_mcp_instructions.clone(),
 +            pinned_skills_catalog: pinned_skills_catalog.clone(),
++            assignment: Some(assignment.clone()),
 +            progress: Some(Progress {
 +                turn: Some(turn.clone()),
 +                results: receipts,
