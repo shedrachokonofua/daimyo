@@ -1645,6 +1645,14 @@ impl Rig {
         }
     }
 
+    // The mock sees a POST before the engine records the first stream event.
+    // A pod lost in that gap gets a fresh delivery instead of a resume.
+    async fn wait_for_accepted_turn(&self, id: &TaskId) {
+        let row = self.wait_for_state(id, TaskState::Running).await;
+        assert!(row.a2a_task_id.is_some(), "the turn has an agent task ID");
+        self.wait_delivery(id, 1).await;
+    }
+
     async fn wait_delivery(&self, id: &TaskId, count: usize) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
@@ -1795,8 +1803,7 @@ async fn session_resume_completes(fail_relaunch_once: bool) {
     let interrupted = rig
         .send_turn(&service, &created.id, json!({"turn": 2}))
         .await;
-    rig.wait_for_state(&interrupted, TaskState::Running).await;
-    rig.wait_delivery(&interrupted, 1).await;
+    rig.wait_for_accepted_turn(&interrupted).await;
     let prefix = plant_session_journal(&created.id, 2).await;
     let next = rig
         .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 3}))
@@ -1953,7 +1960,7 @@ async fn upgraded_session_resume_revision(restart: bool, fail_relaunch_once: boo
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps.clone());
-    rig.wait_delivery(&interrupted, 1).await;
+    rig.wait_for_accepted_turn(&interrupted).await;
     plant_session_journal(&created.id, 1).await;
     let (engine, shutdown) = if restart {
         shutdown.cancel();
@@ -2038,7 +2045,7 @@ async fn a_legacy_session_with_unknown_pod_revision_can_resume_a_durable_turn() 
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps.clone());
-    rig.wait_delivery(&turn, 1).await;
+    rig.wait_for_accepted_turn(&turn).await;
     shutdown.cancel();
     engine.await.expect("session engine stops");
     let mut tx = rig.store.engine_tx().await.expect("tx");
@@ -2053,7 +2060,11 @@ async fn a_legacy_session_with_unknown_pod_revision_can_resume_a_durable_turn() 
     assert_eq!(rig.terminal(&turn).await.state, TaskState::Succeeded);
     shutdown.cancel();
     engine.await.expect("session engine stops");
-    assert_eq!(rig.seen()[1].task.revision.as_str(), "r-1");
+    let seen = rig.seen();
+    assert_eq!(seen.len(), 2, "only the original turn and its resume");
+    assert_eq!(seen[1].task.id, turn);
+    assert!(seen[1].task.resume.is_some());
+    assert_eq!(seen[1].task.revision.as_str(), "r-1");
     let mut tx = rig.store.engine_tx().await.expect("tx");
     let revision: Option<String> =
         sqlx::query_scalar("SELECT pod_revision FROM sessions WHERE id = $1")
@@ -2087,8 +2098,7 @@ async fn a_running_turn_whose_pod_vanishes_on_reattach_resumes_instead_of_strand
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps.clone());
-    rig.wait_for_state(&turn, TaskState::Running).await;
-    rig.wait_delivery(&turn, 1).await;
+    rig.wait_for_accepted_turn(&turn).await;
     // The replica stops mid-turn; the pod outlives it, so the next holder
     // adopts the running turn and reattaches to its stream (§8.5).
     shutdown.cancel();
@@ -2148,8 +2158,7 @@ async fn a_session_resume_budget_exhausted_ends_lost_and_cold_without_a_third_po
         .send_turn(&service, &created.id, json!({"mode": "always-crash"}))
         .await;
     let (engine, shutdown) = start_session_engine(deps);
-    rig.wait_for_state(&task, TaskState::Running).await;
-    rig.wait_delivery(&task, 1).await;
+    rig.wait_for_accepted_turn(&task).await;
     plant_session_journal(&created.id, 1).await;
     rig.backend.kill(created.id.as_str());
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -2200,8 +2209,7 @@ async fn session_on_lost_fail_and_no_durability_leave_the_turn_lost_and_session_
             .send_turn(&service, &created.id, json!({"turn": 1}))
             .await;
         let (engine, shutdown) = start_session_engine(deps);
-        rig.wait_for_state(&task, TaskState::Running).await;
-        rig.wait_delivery(&task, 1).await;
+        rig.wait_for_accepted_turn(&task).await;
         rig.backend.kill(created.id.as_str());
         let row = rig.terminal(&task).await;
         assert_eq!(row.state, TaskState::Lost);
@@ -2236,8 +2244,7 @@ async fn a_session_replica_crash_during_relaunch_adopts_the_same_resume_intent()
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps);
-    rig.wait_for_state(&task, TaskState::Running).await;
-    rig.wait_delivery(&task, 1).await;
+    rig.wait_for_accepted_turn(&task).await;
     let prefix = plant_session_journal(&created.id, 1).await;
     rig.backend.hold_starts.store(1, Ordering::SeqCst);
     rig.backend.kill(created.id.as_str());
@@ -2329,8 +2336,7 @@ async fn a_session_pod_lost_before_its_first_journal_flush_resumes_the_same_task
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps);
-    rig.wait_for_state(&task, TaskState::Running).await;
-    rig.wait_delivery(&task, 1).await;
+    rig.wait_for_accepted_turn(&task).await;
     // Deliberately do not plant a manifest or saved workspace.
     rig.backend.kill(created.id.as_str());
     let row = rig.terminal(&task).await;
@@ -2386,8 +2392,7 @@ async fn closing_a_session_during_resume_launch_does_not_redeliver_the_canceled_
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps);
-    rig.wait_for_state(&task, TaskState::Running).await;
-    rig.wait_delivery(&task, 1).await;
+    rig.wait_for_accepted_turn(&task).await;
     plant_session_journal(&created.id, 1).await;
     rig.backend.hold_starts.store(1, Ordering::SeqCst);
     rig.backend.kill(created.id.as_str());
@@ -2563,8 +2568,7 @@ async fn a_resumed_session_turn_outcome_retry_does_not_repeat_task_resume() {
     let task_shutdown = CancellationToken::new();
     let task_token = task_shutdown.clone();
     let task_engine = tokio::spawn(async move { Engine::new(deps).run(task_token).await });
-    rig.wait_for_state(&task, TaskState::Running).await;
-    rig.wait_delivery(&task, 1).await;
+    rig.wait_for_accepted_turn(&task).await;
     plant_session_journal(&created.id, 1).await;
     rig.backend.kill(created.id.as_str());
     let row = rig.terminal(&task).await;
@@ -2633,8 +2637,7 @@ async fn a_live_session_replacement_before_message_save_rebuilds_resume_on_adopt
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps);
-    rig.wait_for_state(&task, TaskState::Running).await;
-    rig.wait_delivery(&task, 1).await;
+    rig.wait_for_accepted_turn(&task).await;
     let prefix = plant_session_journal(&created.id, 1).await;
     rig.backend
         .hold_registered_starts
@@ -2786,8 +2789,7 @@ async fn an_unreadable_session_journal_ends_the_turn_lost_and_the_session_cold()
         .send_turn(&service, &created.id, json!({"turn": 1}))
         .await;
     let (engine, shutdown) = start_session_engine(deps);
-    rig.wait_for_state(&task, TaskState::Running).await;
-    rig.wait_delivery(&task, 1).await;
+    rig.wait_for_accepted_turn(&task).await;
     plant_unreadable_session_journal(&created.id).await;
     rig.backend.kill(created.id.as_str());
     let row = rig.terminal(&task).await;
@@ -3111,8 +3113,7 @@ async fn molecule_session_turn_deleted_mid_run_resumes_and_completes() {
     let interrupted = rig
         .send_turn(&service, &created.id, json!({"turn": 2}))
         .await;
-    rig.wait_for_state(&interrupted, TaskState::Running).await;
-    rig.wait_delivery(&interrupted, 1).await;
+    rig.wait_for_accepted_turn(&interrupted).await;
     let prefix = plant_session_journal(&created.id, 2).await;
     let next = rig
         .send_turn(&service, &created.id, json!({"mode": "echo", "turn": 3}))
