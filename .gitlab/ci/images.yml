@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates b7bb1935acc2637694aec3032e4ac61a7c661a15
+    ref: &ci-templates 4151503e4d8496bf68024c20416552abf35a24a0
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates
@@ -363,6 +363,7 @@ include:
   needs:
     - job: rust-preflight
       optional: true
+      artifacts: false
   timeout: 45m
   variables:
     DAIMYO_DAGGER_REF: *ci-templates
@@ -376,12 +377,11 @@ include:
       git -c "credential.${CI_SERVER_URL}.helper=" -c "credential.${CI_SERVER_URL}.helper="'!f() { echo username=gitlab-ci-token; echo "password=$CI_JOB_TOKEN"; }; f' \
         clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
       git -C "$work/templates" checkout -q --detach "$DAIMYO_DAGGER_REF"
-      bash scripts/prepare-molecule.sh
 
 pilot:dagger-1:
   extends: .daimyo-dagger-pilot
   script:
-    - bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --groups budgets canary
+    - bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --groups budgets canary
 
 # Always manual, even when the two small test groups run automatically.
 pilot:dagger-1:workspace:
@@ -394,7 +394,7 @@ pilot:dagger-1:workspace:
   script:
     - |
       threads=$(MR_TEST_THREAD_LIMIT=4 bash scripts/ci-libtest-threads.sh)
-      bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --workspace \
+      bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --workspace \
         test-report --daimyo=true --test-threads "$threads" export --path "$work/report"
       # test-report preserves JUnit on failure. Export success alone is insufficient.
       if ! grep -q '<testcase[ >]' "$work/report/junit.xml"; then

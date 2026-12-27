@@ -87,13 +87,19 @@ dedicated socket is verified, `DAGGER_MR_AUTO=1` enables automatic execution.
 The client and module use the same immutable so/ci-templates revision as
 the rest of the pipeline. The authoritative test jobs remain independent.
 
-On an authorized MR worker, prepare Molecule with
-`bash scripts/prepare-molecule.sh`. Use a clean so/ci-templates checkout
-at the ref in `.gitlab/ci/images.yml`, matching CLI and ordinary 0022 umask.
+GitLab runs `scripts/prepare-molecule.sh` in the digest-pinned Rust image
+on the MR engine. This gives the script Python 3.11 or newer even when
+the CLI image has no Python. The check waits for Rust preflight when
+present. It can run after the one-day revision artifact expires.
+
+On an authorized MR worker, use a fresh Daimyo checkout, so/ci-templates
+at the ref in `.gitlab/ci/images.yml`, the matching CLI and a 0022 umask.
+If you already prepared Molecule locally, omit `--prepare-molecule`.
 
 ```sh
 export DAGGER_ENGINE=unix:///run/dagger-mr-v1/engine.sock
-bash "$TEMPLATES/tests/dagger-1/daimyo.sh" "$PWD" --groups budgets canary
+export MOLECULE_GIT_URL=https://gitlab.home.shdr.ch/so/molecule.git
+bash "$TEMPLATES/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --groups budgets canary
 ```
 
 The groups share one generated client and an engine package archive.
