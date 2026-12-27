@@ -167,9 +167,9 @@ rust-preflight:
   variables:
     AETHER_RUST_TRACKED_MIGRATIONS: crates/daimyo-store/migrations
     AETHER_RUST_SOURCE_REPO: .daimyo-sources/molecule
-    # The controller reduces concurrency below 80 GiB free. Allow two
-    # additional 8 GiB writers on the other trust lane's filesystem mount.
-    AETHER_RUST_MIN_FREE_GIB: "96"
+    # Match the host controller. The component adds 8 GiB per active
+    # writer on this mount. Free space already reflects the other lane.
+    AETHER_RUST_MIN_FREE_GIB: "80"
   before_script:
     - !reference [.cargo-job, before_script]
     - |
@@ -180,6 +180,8 @@ rust-preflight:
       esac
       if [ "${DAIMYO_LOCAL_CACHE:-1}" != 1 ] || ! mountpoint -q "$AETHER_RUST_CACHE_ROOT"; then
         export AETHER_RUST_CACHE=0
+      else
+        df -Pk "$AETHER_RUST_CACHE_ROOT" | awk 'NR==2 {printf "Cargo slot filesystem free %.1f GiB\n", $4/1048576}'
       fi
     - !reference [.aether-rust-cache, before_script]
     - |
@@ -206,6 +208,26 @@ build:
       fi
       cargo build "$@"
     - bash scripts/check-molecule-inputs.sh
+
+# The host workspace only consumes Molecule's host crates. Compile the
+# patched WASI guest on MR pin or patch changes, before a protected image
+# build is the first place to exercise it. Molecule CI ships both targets.
+molecule-agent-check:
+  extends: [.cargo-job, .rust-heavy-tag]
+  stage: check
+  image: registry.gitlab.home.shdr.ch/so/molecule/ci@sha256:6b105494bba08a46f6ba2b9ca5e845b74e87e0175b99c45bb8d8b7cc66e182c1
+  cache: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes:
+        - Cargo.toml
+        - scripts/prepare-molecule.sh
+        - harness/molecule/patches/**/*
+  before_script:
+    - bash scripts/prepare-molecule.sh
+  script:
+    - cd .daimyo-sources/molecule
+    - cargo check --locked --target wasm32-wasip2 -p molecule-agent
 
 # Split by package so Cargo discovers new tests without a CI allowlist.
 # The workspace job used to run the remaining engine tests serially.

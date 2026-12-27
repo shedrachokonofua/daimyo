@@ -24,9 +24,9 @@ compiled output while keeping registry downloads.
   Set `DAIMYO_LOCAL_CACHE=0` for a clean run.
 - The build keeps incremental state for the engine and API. Above 8 GiB
   it drops incremental data first and clears only the target if still
-  oversized. Admission reserves 80 GiB for the build host, 16 GiB for
-  the two possible writers in the other lane and 8 GiB per active slot
-  in this one. Low space leaves the warm slot intact. The MR volume
+  oversized. Admission reserves the controller's 80 GiB floor plus 8 GiB
+  per active slot on this mount, using measured free space. Low space
+  leaves the warm slot intact. The MR volume
   reaps idle slots after 24 hours. Protected slots persist on their own
   volume. Tests continue using their separate GitLab cache archives.
 - Heavy jobs retry once for a GitLab runner system failure. A compiler,
@@ -59,6 +59,31 @@ partition that selection. A binaries-only pipeline has one combined job.
 
 Compare cache restore, script and archive durations separately in the
 GitLab trace. Measure the full pipeline separately from the build job.
+
+## Dagger 1 MR checks
+
+`pilot:dagger-1` is advisory and manual on unprotected MRs. After the
+dedicated socket is verified, `DAGGER_MR_AUTO=1` enables automatic execution.
+The client and module use the same immutable so/ci-templates revision as
+the rest of the pipeline. The authoritative test jobs remain independent.
+
+On an authorized MR worker, prepare Molecule with
+`bash scripts/prepare-molecule.sh`. Use a clean so/ci-templates checkout
+at the ref in `.gitlab/ci/images.yml`, matching CLI and ordinary 0022 umask.
+
+```sh
+export DAGGER_ENGINE=unix:///run/dagger-mr-v1/engine.sock
+for suite in budgets canary; do
+  bash "$TEMPLATES/tests/dagger-1/daimyo.sh" "$PWD" \
+    test-group --daimyo=true --filter "binary(=$suite)" --test-threads 2
+done
+```
+
+The groups share an engine package archive and cache successful results
+separately. Each execution gets its own Postgres, JetStream and RustFS.
+Use `test` in place of `test-group` to force a fresh run. Agents without
+socket access can read the individual job for their exact commit with
+`ci_status`. Its result covers these two suites only.
 
 ## Protected images
 

@@ -1,5 +1,5 @@
 diff --git a/crates/molecule/src/react.rs b/crates/molecule/src/react.rs
-index 4b67e11..75cb859 100644
+index 4b67e11..bed20f4 100644
 --- a/crates/molecule/src/react.rs
 +++ b/crates/molecule/src/react.rs
 @@ -96,7 +96,7 @@ pub enum ContentBlock {
@@ -110,7 +110,7 @@ index 4b67e11..75cb859 100644
              let mut coalescer = DeltaCoalescer::default();
              text_block = None;
              history = crate::compaction::evict_images_chunked(&history, image_budget, image_chunk);
-@@ -1139,6 +1171,30 @@ fn run_resumed_inner(
+@@ -1139,6 +1171,32 @@ fn run_resumed_inner(
                  }
              }
          };
@@ -123,12 +123,14 @@ index 4b67e11..75cb859 100644
 +            plan: plan.clone(),
 +            stub_passes: compaction.stub_passes,
 +            fold_passes: compaction.fold_passes,
++            emergency_truncations: compaction.emergency_truncations,
 +            stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
 +            pending_call_ids: Vec::new(),
 +            read_ledger: ledger,
 +            seen_agents_md: seen,
 +            pinned_mcp_instructions: pinned_mcp_instructions.clone(),
 +            pinned_skills_catalog: pinned_skills_catalog.clone(),
++            assignment: Some(assignment.clone()),
 +            progress: Some(Progress {
 +                turn: Some(turn.clone()),
 +                results: receipts,
@@ -141,7 +143,7 @@ index 4b67e11..75cb859 100644
          if let Some(reasoning) = &turn.reasoning
              && !reasoning.is_empty()
          {
-@@ -1241,6 +1297,7 @@ fn run_resumed_inner(
+@@ -1241,6 +1299,7 @@ fn run_resumed_inner(
                  steers: &mut steers,
                  canceled: &mut canceled,
              },
@@ -149,7 +151,7 @@ index 4b67e11..75cb859 100644
              &mut || !past_deadline(now_ms(), start, config.bounds.deadline_ms),
          );
          let mut stop = false;
-@@ -1301,6 +1358,13 @@ fn run_resumed_inner(
+@@ -1301,6 +1360,13 @@ fn run_resumed_inner(
              fold_passes: compaction.fold_passes,
              emergency_truncations: compaction.emergency_truncations,
              stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
@@ -163,7 +165,7 @@ index 4b67e11..75cb859 100644
              pending_call_ids: pending.clone(),
              read_ledger: read_ledger.clone(),
              seen_agents_md: seen_agents_md.clone(),
-@@ -1898,6 +1962,7 @@ fn finish_pending_with_extras(
+@@ -1898,6 +1964,7 @@ fn finish_pending_with_extras(
              fold_passes: compaction.fold_passes,
              emergency_truncations: compaction.emergency_truncations,
              stub_cooldown_until_tokens: compaction.stub_cooldown_until_tokens,
@@ -171,7 +173,7 @@ index 4b67e11..75cb859 100644
              pending_call_ids: pending,
              read_ledger,
              seen_agents_md,
-@@ -1955,25 +2020,58 @@ fn run_calls(
+@@ -1955,25 +2022,58 @@ fn run_calls(
      calls: &[ToolCall],
      plan_enabled: bool,
      gate: &mut Gate<'_>,
@@ -231,7 +233,7 @@ index 4b67e11..75cb859 100644
              gate.sink.tool_call(&calls[idx]);
              if *gate.canceled || !can_run() {
                  continue;
-@@ -1999,6 +2097,7 @@ fn run_calls(
+@@ -1999,6 +2099,7 @@ fn run_calls(
              poll_after_result(gate);
          }
          for idx in batch {
@@ -239,7 +241,7 @@ index 4b67e11..75cb859 100644
              report_result(gate.sink, &calls[idx], results[idx].as_ref());
          }
      }
-@@ -5799,7 +5898,7 @@ mod loop_tests {
+@@ -5799,7 +5900,7 @@ mod loop_tests {
          }
          #[derive(Default)]
          struct RecordingSink {
@@ -248,7 +250,7 @@ index 4b67e11..75cb859 100644
              reasonings: Vec<String>,
          }
          impl EventSink for RecordingSink {
-@@ -5810,7 +5909,7 @@ mod loop_tests {
+@@ -5810,7 +5911,7 @@ mod loop_tests {
              }
              fn checkpoint(&mut self, state: &SessionState) {
                  assert!(!state.history.is_empty());
@@ -257,7 +259,7 @@ index 4b67e11..75cb859 100644
              }
          }
          struct AllowAll;
-@@ -5848,9 +5947,61 @@ mod loop_tests {
+@@ -5848,9 +5949,69 @@ mod loop_tests {
          assert_eq!(out.status, Status::Completed);
          assert_eq!(out.answer, "recovered");
          assert_eq!(
@@ -266,6 +268,14 @@ index 4b67e11..75cb859 100644
 +            5,
              "mid-turn checkpoint must fire after tool batch"
          );
++        assert!(out.session.assignment.is_some());
++        for checkpoint in &sink.checkpoints {
++            assert_eq!(checkpoint.assignment, out.session.assignment);
++        }
++        assert_eq!(
++            sink.checkpoints.last().unwrap().emergency_truncations,
++            out.session.emergency_truncations
++        );
 +        // Restart after model completion, tool intent, result, batch, and final answer.
 +        struct CountTool(usize);
 +        impl ToolHost for CountTool {

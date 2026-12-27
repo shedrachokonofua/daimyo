@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates be0e244442fcbf0dfbc6aaf17fe1972aed7168d1
+    ref: &ci-templates 5b1a85ee5a7a6065069c10ef7efffbb3e9ad1a8f
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates
@@ -22,6 +22,9 @@ include:
   - project: so/ci-templates
     ref: *ci-templates
     file: /templates/rust-cache/template.yml
+  - project: so/ci-templates
+    ref: *ci-templates
+    file: /templates-v2/_pilot.yml
   - project: so/ci-templates
     ref: *ci-templates
     file: /templates-v2/oci-promote/template.yml
@@ -349,6 +352,31 @@ include:
       context: deploy/images/nix
       dockerfile: deploy/images/nix/Dockerfile
       paths: [deploy/images/nix/**/*]
+
+# Keep the client checkout on the same audited revision as the includes.
+# This opt-in job uses a separate MR engine and never publishes.
+pilot:dagger-1:
+  extends: .aether-dagger-mr-pilot
+  stage: test
+  tags: [build-stack-heavy]
+  needs:
+    - job: rust-preflight
+      optional: true
+  timeout: 45m
+  variables:
+    DAIMYO_DAGGER_REF: *ci-templates
+    MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
+  script:
+    - |
+      work=$(mktemp -d)
+      trap 'rm -rf -- "$work"' EXIT
+      git clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
+      git -C "$work/templates" checkout -q --detach "$DAIMYO_DAGGER_REF"
+      bash scripts/prepare-molecule.sh
+      for suite in budgets canary; do
+        bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" \
+          test-group --daimyo=true --filter "binary(=$suite)" --test-threads 2
+      done
 
 build:daimyo-native:
   timeout: 2h
