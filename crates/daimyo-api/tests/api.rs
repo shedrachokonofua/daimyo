@@ -8104,17 +8104,34 @@ async fn standalone_schedule_checks_invocation_before_waiting_for_the_project_lo
         .execute(&mut *lock)
         .await
         .unwrap();
-    let denied = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        fixture.call(request(
-            "PUT",
-            &standalone_schedule_path("hourly"),
-            Some(&token),
-            Some(standalone_schedule_spec()),
-        )),
-    )
+    // A slow request alone says nothing about lock ordering. Keep our
+    // transaction open until the denial and check for a real lock waiter.
+    let response = fixture.call(request(
+        "PUT",
+        &standalone_schedule_path("hourly"),
+        Some(&token),
+        Some(standalone_schedule_spec()),
+    ));
+    let denied = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::pin!(response);
+        loop {
+            tokio::select! {
+                answer = &mut response => break answer,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+            }
+            let blocked = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_locks
+                 WHERE locktype = 'advisory' AND NOT granted
+                   AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+            )
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+            assert!(!blocked, "authorization waited for the project lock");
+        }
+    })
     .await
-    .expect("invocation denial must not wait for an unrelated project write");
+    .expect("schedule request did not finish");
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     assert!(managed.object("Schedule", "hourly").is_none());
 }
