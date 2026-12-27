@@ -9952,15 +9952,17 @@ async fn a_caller_leaves_its_place_to_the_agent_it_waits_for() {
     assert!(child.ended_at < parent.ended_at);
     if urgent.ended_at >= late.ended_at {
         async fn task_detail(tx: &mut PgConnection, id: &str) -> String {
-            let row: (
-                String,
-                String,
-                Option<i16>,
-                chrono::DateTime<chrono::Utc>,
-                Option<chrono::DateTime<chrono::Utc>>,
-                Option<bool>,
-                Option<i64>,
-            ) = sqlx::query_as(
+            #[derive(sqlx::FromRow)]
+            struct TaskDetailRow {
+                id: String,
+                state: String,
+                priority: Option<i16>,
+                created_at: chrono::DateTime<chrono::Utc>,
+                ended_at: Option<chrono::DateTime<chrono::Utc>>,
+                queue_started: Option<bool>,
+                queue_waited_secs: Option<i64>,
+            }
+            let row: TaskDetailRow = sqlx::query_as(
                 "SELECT id, state, priority, created_at, ended_at, queue_started, queue_waited_secs
                  FROM tasks WHERE id = $1",
             )
@@ -9981,7 +9983,14 @@ async fn a_caller_leaves_its_place_to_the_agent_it_waits_for() {
             .expect("running event");
             format!(
                 "id={} state={} priority={:?} created_at={} running_at={:?} ended_at={:?} queue_started={:?} queue_waited_secs={:?}",
-                row.0, row.1, row.2, row.3, running_at, row.4, row.5, row.6
+                row.id,
+                row.state,
+                row.priority,
+                row.created_at,
+                running_at,
+                row.ended_at,
+                row.queue_started,
+                row.queue_waited_secs
             )
         }
         let mut tx = harness.store.engine_tx().await.expect("tx");
