@@ -7,7 +7,7 @@
   rules:
     - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
     - changes:
-        paths: &rust-shared-paths
+        paths:
           - .gitlab-ci.yml
           - .gitlab/ci/**/*
           - .cargo/**/*
@@ -139,43 +139,22 @@ fmt:
   script:
     - cargo fmt --all --check
 
-# Route only the four heavy Rust jobs onto build-stack-protected on the
-# default branch and tags; every MR and unprotected branch rule pins them
-# explicitly to build-stack-heavy so runner selection cannot be overridden.
+# Expanded from workflow:rules in .gitlab-ci.yml so tags resolve at pipeline
+# creation (job-level rules:variables do not expand in tags). Never set
+# RUST_HEAVY_TAG at job level or it would override workflow:rules.
 .rust-heavy-tag:
   tags: [$RUST_HEAVY_TAG]
-  variables:
-    RUST_HEAVY_TAG: build-stack-heavy
-
-.rust-heavy-shared:
-  rules:
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG'
-      variables:
-        RUST_HEAVY_TAG: build-stack-protected
-    - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
-      variables:
-        RUST_HEAVY_TAG: build-stack-heavy
-    - changes: *rust-shared-paths
-      variables:
-        RUST_HEAVY_TAG: build-stack-heavy
-
-.rust-heavy-checks:
-  rules:
-    - !reference [.rust-heavy-shared, rules]
-    - changes: [bins/**/*]
-      variables:
-        RUST_HEAVY_TAG: build-stack-heavy
 
 clippy:
   stage: check
-  extends: [.cargo-job, .rust-heavy-tag, .rust-heavy-checks]
+  extends: [.cargo-job, .rust-checks, .rust-heavy-tag]
   cache: []
   script:
     - bash scripts/ci-cargo.sh clippy
 
 build:
   stage: check
-  extends: [.cargo-job, .rust-heavy-tag, .rust-heavy-checks]
+  extends: [.cargo-job, .rust-checks, .rust-heavy-tag]
   cache: []
   script:
     - bash scripts/ci-cargo.sh build
@@ -184,10 +163,9 @@ build:
 # The workspace job used to run the remaining engine tests serially.
 rust-test:
   rules:
-    - !reference [.rust-heavy-shared, rules]
+    - !reference [.rust-shared, rules]
     - changes: [bins/**/*]
       variables:
-        RUST_HEAVY_TAG: build-stack-heavy
         DAIMYO_BIN_TESTS: "1"
   stage: test
   extends: [.rust-test-base, .rust-heavy-tag]
@@ -200,7 +178,7 @@ rust-test:
     - bash scripts/ci-test-workspace.sh
 
 rust-test-engine:
-  rules: !reference [.rust-heavy-shared, rules]
+  rules: !reference [.rust-shared, rules]
   stage: test
   extends: [.rust-test-base, .rust-heavy-tag]
   variables:
