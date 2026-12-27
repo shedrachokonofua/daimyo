@@ -87,10 +87,7 @@ pub async fn stand(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
                 (SELECT g.key FROM orgs o, jsonb_each(o.spec->'leaseGroups') g
                  WHERE o.org_id = t.org_id AND g.value->>'lifetime' = 'turn'
                    AND g.value->'projects' ? t.project
-                   AND (COALESCE(jsonb_array_length(g.value->'operations'), 0) = 0
-                        OR g.value->'operations' ? t.operation)
-                 ORDER BY (COALESCE(jsonb_array_length(g.value->'operations'), 0) > 0) DESC,
-                          g.key LIMIT 1),
+                 ORDER BY g.key LIMIT 1),
                 l.scope_id, l.status, l.begun_at IS NOT NULL
          FROM tasks t LEFT JOIN leases l ON l.holder_task_id = t.id
          WHERE t.id = $1 AND t.ended_at IS NULL",
@@ -354,6 +351,7 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
     // changes it tells the filler.
     let waiting: Vec<Candidate> = sqlx::query_as(
         "SELECT id, priority, fairness_key, order_key,
+                (SELECT operation FROM tasks WHERE id=leases.holder_task_id) AS operation,
                 extract(epoch FROM now() - created_at)::bigint AS waited,
                 extract(epoch FROM now() - since)::bigint AS age
          FROM leases WHERE org_id = $1 AND scope_kind = 'group' AND scope_id = $2
@@ -370,7 +368,7 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
     let last = last_grants(conn, org, group, Some(rules.overdue)).await?;
     let running: Vec<&str> = running.iter().map(String::as_str).collect();
     let last: BTreeMap<&str, i64> = last.iter().map(|(k, n)| (k.as_str(), *n)).collect();
-    let line: Vec<Waiter<'_>> = waiting.iter().map(Candidate::waiter).collect();
+    let line: Vec<Waiter<'_>> = waiting.iter().map(|c| c.waiter(&spec)).collect();
     for i in places(&rules, &running, &last, &line) {
         let row = crate::leases::grant(conn, &waiting[i].id).await?;
         note_grant(conn, &row, &waiting[i].fairness_key).await?;
@@ -393,6 +391,7 @@ pub async fn fill(conn: &mut PgConnection, org: &str, group: &str) -> Result<Vec
 
 #[derive(sqlx::FromRow)]
 struct Candidate {
+    operation: Option<String>,
     id: String,
     priority: i16,
     fairness_key: String,
@@ -402,8 +401,12 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn waiter(&self) -> Waiter<'_> {
+    fn waiter(&self, spec: &LeaseGroup) -> Waiter<'_> {
         Waiter {
+            preferred: self
+                .operation
+                .as_ref()
+                .is_some_and(|op| spec.preferred_operations.contains(op)),
             priority: self.priority,
             key: &self.fairness_key,
             order_key: self.order_key.as_deref(),
@@ -1284,6 +1287,7 @@ impl GroupView {
 
 #[derive(sqlx::FromRow)]
 struct Seen {
+    operation: Option<String>,
     scope_id: String,
     status: String,
     holder_task_id: Option<String>,
@@ -1308,8 +1312,12 @@ struct Seen {
 }
 
 impl Seen {
-    fn waiter(&self) -> Waiter<'_> {
+    fn waiter(&self, spec: &LeaseGroup) -> Waiter<'_> {
         Waiter {
+            preferred: self
+                .operation
+                .as_ref()
+                .is_some_and(|op| spec.preferred_operations.contains(op)),
             priority: self.priority,
             key: &self.fairness_key,
             order_key: self.order_key.as_deref(),
@@ -1359,7 +1367,7 @@ pub async fn view(
     let rows: Vec<Seen> = sqlx::query_as(concat!(
         "SELECT l.scope_id, l.status, l.holder_task_id, l.holder_key,
                 l.number, l.follows_run, l.follows_swarm,
-                COALESCE(l.project, t.project) AS project, t.agent, t.swarm_id, t.session_id,
+                COALESCE(l.project, t.project) AS project, t.agent, t.operation, t.swarm_id, t.session_id,
                 l.priority, l.fairness_key, l.order_key,
                 extract(epoch FROM now() - l.created_at)::bigint AS waited,
                 extract(epoch FROM now() - l.since)::bigint AS age,
@@ -1389,7 +1397,7 @@ pub async fn view(
         let spec = spec.unwrap_or(LeaseGroup {
             capacity: 0,
             projects: Vec::new(),
-            operations: Vec::new(),
+            preferred_operations: Vec::new(),
             lifetime: LeaseLifetime::Explicit,
             overflow: None,
             overdue_after: None,
@@ -1412,7 +1420,7 @@ pub async fn view(
             extra_for: &[],
             overdue: spec.rules().overdue,
         };
-        let line: Vec<Waiter<'_>> = waiting.iter().map(|r| r.waiter()).collect();
+        let line: Vec<Waiter<'_>> = waiting.iter().map(|r| r.waiter(&spec)).collect();
         let capacity = spec.capacity;
         let in_use = counted.len();
         let line = places(&everyone, &counted, &last, &line);

@@ -165,6 +165,7 @@ fn waiters() -> impl Strategy<Value = Vec<Waiter<'static>>> {
     let one =
         (1i16..=5, 0usize..3, 0i64..20, 0i64..20).prop_map(|(priority, key, waited, more)| {
             Waiter {
+                preferred: false,
                 order_key: None,
                 priority,
                 key: KEYS[key],
@@ -390,6 +391,7 @@ fn explicit_order_cannot_fake_or_suppress_wait_time() {
         overdue: 10,
     };
     let ordered = |priority, key, order_key, waited| Waiter {
+        preferred: false,
         priority,
         key,
         order_key: Some(order_key),
@@ -434,4 +436,57 @@ proptest! {
         let got: Vec<_> = places(&rules, &["a","a"], &last, &waiting).into_iter().map(key).collect();
         prop_assert_eq!(got, expected);
     }
+}
+
+#[test]
+fn preference_orders_but_never_reserves_places() {
+    let rules = Rules {
+        capacity: 10,
+        extra: 0,
+        extra_for: &[],
+        overdue: 10,
+    };
+    let start = Waiter {
+        preferred: false,
+        priority: 1,
+        key: "plan",
+        order_key: Some("a"),
+        waited: 0,
+        age: 0,
+    };
+    let finish = Waiter {
+        preferred: true,
+        priority: 4,
+        key: "release",
+        order_key: Some("z"),
+        ..start
+    };
+    for n in 0..=10 {
+        let mut queue = vec![start; 10];
+        queue.extend(vec![finish; n]);
+        let granted = places(&rules, &[], &BTreeMap::new(), &queue);
+        assert_eq!(granted.len(), 10);
+        assert_eq!(granted.iter().filter(|&&i| queue[i].preferred).count(), n);
+        assert!(places(&rules, &["active"; 10], &BTreeMap::new(), &queue).is_empty());
+    }
+    let queue = [
+        start,
+        finish,
+        Waiter {
+            priority: 2,
+            ..finish
+        },
+        Waiter {
+            order_key: Some("b"),
+            ..finish
+        },
+        Waiter {
+            waited: 10,
+            ..start
+        },
+    ];
+    assert_eq!(
+        places(&rules, &[], &BTreeMap::new(), &queue),
+        [4, 2, 3, 1, 0]
+    );
 }

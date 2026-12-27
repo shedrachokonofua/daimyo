@@ -171,11 +171,6 @@ spec:
                       - explicit
                       - turn
                       type: string
-                    operations:
-                      description: Exact task operations for turn groups. Empty matches every operation.
-                      items:
-                        type: string
-                      type: array
                     overdueAfter:
                       description: |-
                         Who has waited this long goes next, whatever its priority; `1d` when
@@ -206,6 +201,11 @@ spec:
                       - capacity
                       - priorities
                       type: object
+                    preferredOperations:
+                      description: Turn operations served first within the shared capacity, after overdue work.
+                      items:
+                        type: string
+                      type: array
                     projects:
                       description: The projects that may use it.
                       items:

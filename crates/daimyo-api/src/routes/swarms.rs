@@ -89,7 +89,7 @@ pub struct CreateSwarmRequest {
     /// The fairness key of the swarm's turns.
     #[serde(default)]
     pub fairness_key: Option<String>,
-    /// Ascending byte order within a priority. Disables overdue promotion for these turns.
+    /// Ascending byte order within a priority. Actual wait time still counts toward promotion.
     #[serde(default)]
     pub order_key: Option<String>,
     /// Swarm lifetime, e.g. `4h` (default `4h`, max `30d`).
