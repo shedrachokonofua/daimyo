@@ -802,6 +802,597 @@ fn normalize_work_paths_in_args(args: &rmcp::model::JsonObject) -> rmcp::model::
     out
 }
 
+/// Single deadline budget for the bounded discovery diagnostic/retry probe in `check_servers`.
+const DISCOVERY_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Short TCP/TLS connect timeout for each discovery probe attempt.
+const DISCOVERY_PROBE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Maximum total attempts for idempotent discovery (`initialize` / `tools/list`) in the probe.
+const DISCOVERY_PROBE_MAX_ATTEMPTS: usize = 3;
+
+/// Base exponential backoff delays (jittered in `[0.5x, 1.0x]`) between discovery probe retries.
+const DISCOVERY_PROBE_BASE_DELAYS_MS: [u64; 2] = [150, 450];
+
+/// Upper bound on bytes read while parsing an MCP discovery probe reply.
+const DISCOVERY_PROBE_BODY_LIMIT: usize = 4 * 1024 * 1024;
+
+/// MCP protocol version advertised by the discovery probe.
+const DISCOVERY_PROBE_PROTOCOL: &str = "2025-11-25";
+
+/// Secret-free structured diagnostic produced when a required MCP server fails discovery.
+#[derive(Debug, Clone)]
+struct DiscoveryFailure {
+    server: String,
+    stage: &'static str,
+    operation: Option<&'static str>,
+    cause: String,
+    status: Option<u16>,
+    attempts: usize,
+    last_cause: Option<String>,
+    retryable: bool,
+}
+
+impl DiscoveryFailure {
+    fn new(
+        server: &str,
+        stage: &'static str,
+        cause: impl Into<String>,
+        status: Option<u16>,
+        attempts: usize,
+    ) -> Self {
+        Self {
+            server: server.to_owned(),
+            stage,
+            operation: None,
+            cause: cause.into(),
+            status,
+            attempts,
+            last_cause: None,
+            retryable: false,
+        }
+    }
+
+    fn with_operation(mut self, operation: &'static str) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
+    fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    fn with_attempts(mut self, attempts: usize, last_cause: Option<String>) -> Self {
+        self.attempts = attempts;
+        self.last_cause = last_cause;
+        self
+    }
+
+    fn format(&self) -> String {
+        let mut fields = vec![format!("stage={}", self.stage)];
+        if let Some(op) = self.operation {
+            fields.push(format!("operation={op}"));
+        }
+        fields.push(format!("cause={}", self.cause));
+        if let Some(status) = self.status {
+            fields.push(format!("status={status}"));
+        }
+        fields.push(format!("attempts={}", self.attempts));
+        if let Some(last) = &self.last_cause {
+            fields.push(format!("last_cause={last}"));
+        }
+        format!(
+            "Required MCP server unavailable: {} ({})",
+            self.server,
+            fields.join(", ")
+        )
+    }
+
+    fn warn(&self) {
+        tracing::warn!(
+            server = %self.server,
+            stage = self.stage,
+            operation = self.operation.unwrap_or("none"),
+            cause = %self.cause,
+            status = self.status.unwrap_or(0),
+            attempts = self.attempts,
+            "required MCP server discovery failed"
+        );
+    }
+}
+
+fn find_mcp_grant<'a>(grants: &'a [IssuedGrant], server: &str) -> Option<&'a url::Url> {
+    grants.iter().find_map(|grant| match grant {
+        IssuedGrant::Mcp { name, upstream, .. } if name == server => Some(upstream),
+        _ => None,
+    })
+}
+
+fn find_mcp_grant_with_cred(
+    grants: &[IssuedGrant],
+    server: &str,
+) -> Option<(url::Url, Option<(String, String)>)> {
+    grants.iter().find_map(|grant| match grant {
+        IssuedGrant::Mcp {
+            name,
+            upstream,
+            credential,
+            ..
+        } if name == server => Some((
+            upstream.clone(),
+            credential
+                .as_ref()
+                .map(|c| (c.header.clone(), c.token.expose().to_owned())),
+        )),
+        _ => None,
+    })
+}
+
+fn valid_http_upstream(url: &url::Url) -> bool {
+    matches!(url.scheme(), "http" | "https") && url.has_host()
+}
+
+fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
+fn probe_jittered_delay(base_ms: u64, unit_sample: f64) -> std::time::Duration {
+    let factor = unit_sample.clamp(0.0, 1.0);
+    let ms = ((base_ms as f64) * (0.5 + 0.5 * factor)).round() as u64;
+    std::time::Duration::from_millis(ms)
+}
+
+fn classify_probe_http_status(
+    server: &str,
+    operation: &'static str,
+    status: u16,
+) -> DiscoveryFailure {
+    let (stage, retryable) = if (300..400).contains(&status) {
+        ("redirect", false)
+    } else if status == 401 || status == 403 {
+        ("auth", false)
+    } else if (500..600).contains(&status) {
+        ("upstream_5xx", is_transient_http_status(status))
+    } else {
+        (operation, false)
+    };
+    DiscoveryFailure::new(server, stage, format!("http_{status}"), Some(status), 1)
+        .with_operation(operation)
+        .with_retryable(retryable)
+}
+
+fn classify_probe_reqwest_error(
+    server: &str,
+    operation: &'static str,
+    error: &reqwest::Error,
+) -> DiscoveryFailure {
+    if error.is_timeout() {
+        return DiscoveryFailure::new(server, "timeout", "connect_timeout", None, 1)
+            .with_operation(operation)
+            .with_retryable(true);
+    }
+    if error.is_redirect() {
+        return DiscoveryFailure::new(server, "redirect", "http_redirect", None, 1)
+            .with_operation(operation);
+    }
+    let mut cursor: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(source) = cursor {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            use std::io::ErrorKind;
+            let (stage, cause, retryable) = match io.kind() {
+                ErrorKind::ConnectionRefused => ("connect", "connection_refused", true),
+                ErrorKind::ConnectionReset => ("connect", "connection_reset", true),
+                ErrorKind::BrokenPipe => ("connect", "broken_pipe", true),
+                ErrorKind::UnexpectedEof => ("connect", "unexpected_eof", true),
+                ErrorKind::ConnectionAborted => ("connect", "connection_closed", true),
+                ErrorKind::TimedOut => ("timeout", "connect_timeout", true),
+                _ => ("connect", "transport_error", false),
+            };
+            return DiscoveryFailure::new(server, stage, cause, None, 1)
+                .with_operation(operation)
+                .with_retryable(retryable);
+        }
+        cursor = source.source();
+    }
+    if error.is_connect() {
+        DiscoveryFailure::new(server, "connect", "connect_error", None, 1)
+            .with_operation(operation)
+            .with_retryable(true)
+    } else if error.is_body() || error.is_decode() {
+        DiscoveryFailure::new(server, operation, "incomplete_response", None, 1)
+            .with_operation(operation)
+            .with_retryable(true)
+    } else {
+        DiscoveryFailure::new(server, "connect", "transport_error", None, 1)
+            .with_operation(operation)
+    }
+}
+
+async fn read_probe_body_bounded(
+    mut response: reqwest::Response,
+    server: &str,
+    operation: &'static str,
+    status: u16,
+) -> Result<Vec<u8>, DiscoveryFailure> {
+    let mut out = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|err| classify_probe_reqwest_error(server, operation, &err))?
+    {
+        if chunk.len() > DISCOVERY_PROBE_BODY_LIMIT.saturating_sub(out.len()) {
+            return Err(DiscoveryFailure::new(
+                server,
+                operation,
+                "body_too_large",
+                Some(status),
+                1,
+            )
+            .with_operation(operation));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn parse_probe_rpc_reply(
+    server: &str,
+    operation: &'static str,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    id: u64,
+) -> Result<Value, DiscoveryFailure> {
+    if content_type.contains("text/event-stream") {
+        let text = std::str::from_utf8(body).map_err(|_| {
+            DiscoveryFailure::new(server, operation, "invalid_jsonrpc", Some(status), 1)
+                .with_operation(operation)
+        })?;
+        let normalized = text.replace("\r\n", "\n");
+        for frame in normalized.split("\n\n") {
+            let data: Vec<&str> = frame
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(|line| line.strip_prefix(' ').unwrap_or(line))
+                .collect();
+            if data.is_empty() {
+                continue;
+            }
+            if let Ok(message) = serde_json::from_str::<Value>(&data.join("\n"))
+                && message.get("id").and_then(Value::as_u64) == Some(id)
+            {
+                return Ok(message);
+            }
+        }
+        return Err(
+            DiscoveryFailure::new(server, operation, "stream_eof", Some(status), 1)
+                .with_operation(operation),
+        );
+    }
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
+        DiscoveryFailure::new(server, operation, "invalid_jsonrpc", Some(status), 1)
+            .with_operation(operation)
+    })?;
+    let reply = match parsed {
+        Value::Array(items) => items
+            .into_iter()
+            .find(|item| item.get("id").and_then(Value::as_u64) == Some(id)),
+        obj @ Value::Object(_) if obj.get("id").and_then(Value::as_u64) == Some(id) => Some(obj),
+        _ => None,
+    };
+    reply.ok_or_else(|| {
+        DiscoveryFailure::new(server, operation, "invalid_jsonrpc", Some(status), 1)
+            .with_operation(operation)
+    })
+}
+
+fn check_probe_rpc_error(
+    server: &str,
+    operation: &'static str,
+    status: u16,
+    reply: &Value,
+) -> Result<(), DiscoveryFailure> {
+    let Some(error) = reply.get("error") else {
+        return Ok(());
+    };
+    let cause = match error.get("code").and_then(Value::as_i64) {
+        Some(code) => format!("rpc_error_{code}"),
+        None => "rpc_error".to_owned(),
+    };
+    Err(DiscoveryFailure::new(server, operation, cause, Some(status), 1).with_operation(operation))
+}
+
+fn build_probe_headers(
+    credential: Option<&(String, String)>,
+    session_id: Option<&str>,
+) -> Result<reqwest::header::HeaderMap, &'static str> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json, text/event-stream"),
+    );
+    headers.insert(
+        reqwest::header::HeaderName::from_static("mcp-protocol-version"),
+        reqwest::header::HeaderValue::from_static(DISCOVERY_PROBE_PROTOCOL),
+    );
+    if let Some((name, value)) = credential {
+        let name = reqwest::header::HeaderName::try_from(name.as_str())
+            .map_err(|_| "invalid_credential_header")?;
+        let value = reqwest::header::HeaderValue::try_from(value.as_str())
+            .map_err(|_| "invalid_credential_header")?;
+        headers.insert(name, value);
+    }
+    if let Some(session_id) = session_id {
+        let value =
+            reqwest::header::HeaderValue::try_from(session_id).map_err(|_| "invalid_session_id")?;
+        headers.insert(
+            reqwest::header::HeaderName::from_static("mcp-session-id"),
+            value,
+        );
+    }
+    Ok(headers)
+}
+
+async fn probe_once(
+    client: &reqwest::Client,
+    server: &str,
+    upstream: &url::Url,
+    credential: Option<&(String, String)>,
+    deadline: tokio::time::Instant,
+) -> Result<(), DiscoveryFailure> {
+    let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+    let init_headers = build_probe_headers(credential, None)
+        .map_err(|cause| DiscoveryFailure::new(server, "config", cause, None, 1))?;
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": DISCOVERY_PROBE_PROTOCOL,
+            "capabilities": {},
+            "clientInfo": { "name": "daimyo-molecule-probe", "version": "1" },
+        },
+    });
+    let init_resp = tokio::time::timeout(
+        remaining(),
+        client
+            .post(upstream.clone())
+            .headers(init_headers)
+            .json(&init_body)
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        DiscoveryFailure::new(server, "timeout", "deadline_exceeded", None, 1)
+            .with_operation("initialize")
+    })?
+    .map_err(|err| classify_probe_reqwest_error(server, "initialize", &err))?;
+
+    let init_status = init_resp.status().as_u16();
+    if !init_resp.status().is_success() {
+        return Err(classify_probe_http_status(
+            server,
+            "initialize",
+            init_status,
+        ));
+    }
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let init_ct = init_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let init_bytes = tokio::time::timeout(
+        remaining(),
+        read_probe_body_bounded(init_resp, server, "initialize", init_status),
+    )
+    .await
+    .map_err(|_| {
+        DiscoveryFailure::new(server, "timeout", "deadline_exceeded", None, 1)
+            .with_operation("initialize")
+    })??;
+    let init_reply =
+        parse_probe_rpc_reply(server, "initialize", init_status, &init_ct, &init_bytes, 1)?;
+    check_probe_rpc_error(server, "initialize", init_status, &init_reply)?;
+    let init_valid = init_reply
+        .get("result")
+        .and_then(|r| r.get("protocolVersion"))
+        .is_some_and(Value::is_string);
+    if !init_valid {
+        return Err(DiscoveryFailure::new(
+            server,
+            "initialize",
+            "invalid_init_reply",
+            Some(init_status),
+            1,
+        )
+        .with_operation("initialize"));
+    }
+
+    let result = async {
+        let notify_headers = build_probe_headers(credential, session_id.as_deref())
+            .map_err(|cause| DiscoveryFailure::new(server, "config", cause, None, 1))?;
+        let notify_resp = tokio::time::timeout(
+            remaining(),
+            client
+                .post(upstream.clone())
+                .headers(notify_headers)
+                .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            DiscoveryFailure::new(server, "timeout", "deadline_exceeded", None, 1)
+                .with_operation("initialize")
+        })?
+        .map_err(|err| classify_probe_reqwest_error(server, "initialize", &err))?;
+        if !notify_resp.status().is_success() {
+            return Err(classify_probe_http_status(
+                server,
+                "initialize",
+                notify_resp.status().as_u16(),
+            ));
+        }
+
+        let list_headers = build_probe_headers(credential, session_id.as_deref())
+            .map_err(|cause| DiscoveryFailure::new(server, "config", cause, None, 1))?;
+        let list_resp = tokio::time::timeout(
+            remaining(),
+            client
+                .post(upstream.clone())
+                .headers(list_headers)
+                .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+                .send(),
+        )
+        .await
+        .map_err(|_| {
+            DiscoveryFailure::new(server, "timeout", "deadline_exceeded", None, 1)
+                .with_operation("list_tools")
+        })?
+        .map_err(|err| classify_probe_reqwest_error(server, "list_tools", &err))?;
+        let list_status = list_resp.status().as_u16();
+        if !list_resp.status().is_success() {
+            return Err(classify_probe_http_status(
+                server,
+                "list_tools",
+                list_status,
+            ));
+        }
+        let list_ct = list_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let list_bytes = tokio::time::timeout(
+            remaining(),
+            read_probe_body_bounded(list_resp, server, "list_tools", list_status),
+        )
+        .await
+        .map_err(|_| {
+            DiscoveryFailure::new(server, "timeout", "deadline_exceeded", None, 1)
+                .with_operation("list_tools")
+        })??;
+        let list_reply =
+            parse_probe_rpc_reply(server, "list_tools", list_status, &list_ct, &list_bytes, 2)?;
+        check_probe_rpc_error(server, "list_tools", list_status, &list_reply)?;
+        let tools_valid = list_reply
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .is_some_and(Value::is_array);
+        if !tools_valid {
+            return Err(DiscoveryFailure::new(
+                server,
+                "list_tools",
+                "invalid_tools_reply",
+                Some(list_status),
+                1,
+            )
+            .with_operation("list_tools"));
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Some(session_id) = session_id.as_deref()
+        && let Ok(delete_headers) = build_probe_headers(credential, Some(session_id))
+    {
+        let timeout = remaining().min(std::time::Duration::from_secs(1));
+        if !timeout.is_zero() {
+            let _ = tokio::time::timeout(
+                timeout,
+                client
+                    .delete(upstream.clone())
+                    .headers(delete_headers)
+                    .send(),
+            )
+            .await;
+        }
+    }
+
+    result
+}
+
+async fn probe_required_server(
+    server: &str,
+    grant: Option<(url::Url, Option<(String, String)>)>,
+    deadline: tokio::time::Instant,
+) -> Result<(), DiscoveryFailure> {
+    let Some((upstream, credential)) = grant else {
+        return Err(DiscoveryFailure::new(
+            server,
+            "config",
+            "missing_grant",
+            None,
+            0,
+        ));
+    };
+    if !valid_http_upstream(&upstream) {
+        return Err(DiscoveryFailure::new(
+            server,
+            "config",
+            "invalid_url",
+            None,
+            0,
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(DISCOVERY_PROBE_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| DiscoveryFailure::new(server, "connect", "client_build_error", None, 0))?;
+
+    let mut last_cause: Option<String> = None;
+    for attempt in 1..=DISCOVERY_PROBE_MAX_ATTEMPTS {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(DiscoveryFailure::new(
+                server,
+                "timeout",
+                "deadline_exceeded",
+                None,
+                attempt - 1,
+            )
+            .with_attempts(attempt - 1, last_cause));
+        }
+        match probe_once(&client, server, &upstream, credential.as_ref(), deadline).await {
+            Ok(()) => return Ok(()),
+            Err(failure) => {
+                if failure.stage == "timeout" && failure.cause == "deadline_exceeded" {
+                    return Err(failure.with_attempts(attempt, last_cause));
+                }
+                let base = DISCOVERY_PROBE_BASE_DELAYS_MS
+                    .get(attempt - 1)
+                    .copied()
+                    .unwrap_or(
+                        DISCOVERY_PROBE_BASE_DELAYS_MS[DISCOVERY_PROBE_BASE_DELAYS_MS.len() - 1],
+                    );
+                let sample: f64 = rand::random();
+                let delay = probe_jittered_delay(base, sample);
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !failure.retryable
+                    || attempt >= DISCOVERY_PROBE_MAX_ATTEMPTS
+                    || remaining <= delay
+                {
+                    return Err(failure.with_attempts(attempt, last_cause));
+                }
+                last_cause = Some(failure.cause);
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    unreachable!("DISCOVERY_PROBE_MAX_ATTEMPTS >= 1")
+}
+
 /// `molecule:tools`: Daimyo's adapter over [`molecule_mcp::McpToolProvider`].
 ///
 /// Delegates generic MCP `2025-11-25` + `2026-07-28` transport, shared caching,
@@ -1028,30 +1619,104 @@ impl McpTools {
 
     /// Discovery normally skips unavailable servers. Check required grants
     /// before the first model call, including deferred and cached catalogs.
+    ///
+    /// When a required grant is absent or fails to populate the catalog, fail
+    /// with a secret-free stage/cause diagnostic. Only idempotent discovery
+    /// (`initialize` / `tools/list`) is retried on transient transport or
+    /// `502`/`503`/`504` responses inside one bounded deadline; redirects are
+    /// never followed and `tools/call` is never sent here.
     pub async fn check_servers(&self, required: &[String]) -> Result<(), String> {
         if required.is_empty() {
             return Ok(());
         }
-        let tools = self.inner.granted_tools().await;
         let current = self.grants.current();
         for server in required {
-            if tools.iter().any(|tool| tool.server == *server) {
+            match find_mcp_grant(&current.file.grants, server) {
+                None => {
+                    let diag = DiscoveryFailure::new(server, "config", "missing_grant", None, 0);
+                    diag.warn();
+                    return Err(diag.format());
+                }
+                Some(upstream) if !valid_http_upstream(upstream) => {
+                    let diag = DiscoveryFailure::new(server, "config", "invalid_url", None, 0);
+                    diag.warn();
+                    return Err(diag.format());
+                }
+                Some(_) => {}
+            }
+        }
+
+        let tools = self.inner.granted_tools().await;
+        let current = self.grants.current();
+        let mut missing = Vec::new();
+        for server in required {
+            if self.server_listed(server, &tools, &current) {
                 continue;
             }
-            // An empty or fully filtered catalog can still have loaded normally.
-            let listed = current.file.grants.iter().any(|grant| match grant {
-                IssuedGrant::Mcp { name, upstream, .. } if name == server => {
-                    let key =
-                        crate::mcp_cache::McpCacheKey::new(self.scope.clone(), name, upstream);
-                    self.cache.peek(&key).is_some()
+            missing.push(server.clone());
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let deadline = tokio::time::Instant::now() + DISCOVERY_PROBE_DEADLINE;
+        let probes = futures::future::join_all(missing.iter().map(|server| {
+            let grant = find_mcp_grant_with_cred(&current.file.grants, server);
+            probe_required_server(server, grant, deadline)
+        }))
+        .await;
+
+        let mut recovered = false;
+        let mut first_failure: Option<DiscoveryFailure> = None;
+        for outcome in probes {
+            match outcome {
+                Ok(()) => recovered = true,
+                Err(diag) => {
+                    diag.warn();
+                    if first_failure.is_none() {
+                        first_failure = Some(diag);
+                    }
                 }
-                _ => false,
-            });
-            if !listed {
-                return Err(format!("Required MCP server unavailable: {server}"));
+            }
+        }
+
+        if let Some(diag) = first_failure {
+            return Err(diag.format());
+        }
+        if recovered {
+            // Re-run molecule's listing so allowlist, policy, and transforms apply identically.
+            let tools = self.inner.granted_tools().await;
+            let current = self.grants.current();
+            for server in &missing {
+                if !self.server_listed(server, &tools, &current) {
+                    let diag =
+                        DiscoveryFailure::new(server, "list_tools", "cache_not_populated", None, 1)
+                            .with_operation("list_tools");
+                    diag.warn();
+                    return Err(diag.format());
+                }
             }
         }
         Ok(())
+    }
+
+    fn server_listed(
+        &self,
+        server: &str,
+        tools: &[molecule_mcp::GrantedTool],
+        current: &Current,
+    ) -> bool {
+        if tools.iter().any(|tool| tool.server == server) {
+            return true;
+        }
+        // An empty or fully filtered catalog can still have loaded normally.
+        current.file.grants.iter().any(|grant| match grant {
+            IssuedGrant::Mcp { name, upstream, .. } if name == server => {
+                let key = crate::mcp_cache::McpCacheKey::new(self.scope.clone(), name, upstream);
+                self.cache.peek(&key).is_some()
+            }
+            _ => false,
+        })
     }
 
     /// Installs per-turn delegation and `ask_user` state.
@@ -2808,14 +3473,217 @@ mod tests {
         fake.failing_lists.store(true, SeqCst);
         extra.failing.store(true, SeqCst);
         let required = ["home".to_owned()];
-        assert_eq!(
-            mcp.check_servers(&required).await.unwrap_err(),
-            "Required MCP server unavailable: home"
+        assert!(
+            mcp.check_servers(&required).await.is_err(),
+            "failing tools/list must reject required server"
         );
+        let err = mcp.check_servers(&required).await.unwrap_err();
+        assert!(
+            err.contains("Required MCP server unavailable: home"),
+            "{err}"
+        );
+        assert!(err.contains("stage=upstream_5xx"), "{err}");
+        assert!(err.contains("operation=list_tools"), "{err}");
+        assert!(err.contains("cause=http_500"), "{err}");
+        assert!(err.contains("status=500"), "{err}");
         fake.failing_lists.store(false, SeqCst);
         mcp.check_servers(&required).await.unwrap();
         assert_eq!(FakeMcp::count(&fake.calls), 0);
-        assert!(mcp.check_servers(&["extra".to_owned()]).await.is_err());
+        let extra_err = mcp.check_servers(&["extra".to_owned()]).await.unwrap_err();
+        assert!(extra_err.contains("stage=upstream_5xx"), "{extra_err}");
+        assert!(extra_err.contains("operation=initialize"), "{extra_err}");
+        assert!(extra_err.contains("cause=http_500"), "{extra_err}");
+    }
+
+    #[tokio::test]
+    async fn required_server_diagnostics_cover_config_auth_redirect_and_502_recovery() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        // 1. Missing grant reports config stage with 0 attempts.
+        let empty = mcp_tools(Arc::new(GrantsCell::new(mcp_grants_file(vec![]))));
+        let missing = empty
+            .check_servers(&["cicada".to_owned()])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing,
+            "Required MCP server unavailable: cicada (stage=config, cause=missing_grant, attempts=0)"
+        );
+
+        // 2. Transient 502 on tools/list recovers via bounded retry while preserving allowlist filtering.
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&list_hits);
+        let app_502 = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move |body: bytes::Bytes| {
+                let hits = Arc::clone(&hits);
+                async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    match msg["method"].as_str() {
+                        Some("server/discover") => axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": {
+                                "code": -32601,
+                                "message": "Method not found: server/discover",
+                            }
+                        }))
+                        .into_response(),
+                        Some("initialize") => axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "protocolVersion": msg["params"]["protocolVersion"],
+                                "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "flaky", "version": "1"}
+                            }
+                        }))
+                        .into_response(),
+                        Some("tools/list") => {
+                            let n = hits.fetch_add(1, SeqCst) + 1;
+                            if n <= 2 {
+                                return (
+                                    axum::http::StatusCode::BAD_GATEWAY,
+                                    "secret-502-body",
+                                )
+                                    .into_response();
+                            }
+                            axum::Json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "tools": [
+                                        {"name": "allowed_tool", "description": "ok", "inputSchema": {"type": "object"}},
+                                        {"name": "blocked_tool", "description": "no", "inputSchema": {"type": "object"}}
+                                    ]
+                                }
+                            }))
+                            .into_response()
+                        }
+                        _ => axum::http::StatusCode::ACCEPTED.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener_502 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_502: url::Url = format!("http://{}/mcp", listener_502.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_502, app_502).await.ok();
+        });
+        let mut grant_502 = mcp_grant("flaky", &url_502, Some("top-secret-token-502"));
+        if let IssuedGrant::Mcp { tools, .. } = &mut grant_502 {
+            *tools = Some(vec!["allowed_tool".into()]);
+        }
+        let mcp_502 = mcp_tools(Arc::new(GrantsCell::new(mcp_grants_file(vec![grant_502]))));
+        mcp_502
+            .check_servers(&["flaky".to_owned()])
+            .await
+            .expect("transient 502 on tools/list should recover");
+        assert!(list_hits.load(SeqCst) >= 3);
+        assert_eq!(
+            names(&mcp_502.granted().await),
+            ["mcp__flaky__allowed_tool"]
+        );
+
+        // 3. Permanent 401 fast-fails without retry or secret leakage.
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&auth_hits);
+        let secret = "bearer-secret-never-print-401";
+        let app_401 = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, SeqCst);
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        format!("bad token {secret}"),
+                    )
+                }
+            }),
+        );
+        let listener_401 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_401: url::Url = format!("http://{}/mcp", listener_401.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_401, app_401).await.ok();
+        });
+        let mcp_401 = mcp_tools(Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
+            "cicada",
+            &url_401,
+            Some(secret),
+        )]))));
+        let err_401 = mcp_401
+            .check_servers(&["cicada".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(err_401.contains("stage=auth"), "{err_401}");
+        assert!(err_401.contains("cause=http_401"), "{err_401}");
+        assert!(err_401.contains("attempts=1"), "{err_401}");
+        assert!(!err_401.contains(secret), "{err_401}");
+        // molecule-mcp makes 1 request + probe makes 1 non-retried request.
+        assert_eq!(auth_hits.load(SeqCst), 2);
+
+        // 4. Permanent 307 redirect fast-fails without following Location or leaking it.
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let th = Arc::clone(&target_hits);
+        let app_target = axum::Router::new().fallback(move || {
+            let th = Arc::clone(&th);
+            async move {
+                th.fetch_add(1, SeqCst);
+                axum::http::StatusCode::OK
+            }
+        });
+        let listener_target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!(
+            "http://{}/mcp?token=leak-redirect-secret",
+            listener_target.local_addr().unwrap()
+        );
+        tokio::spawn(async move {
+            axum::serve(listener_target, app_target).await.ok();
+        });
+        let redir_hits = Arc::new(AtomicUsize::new(0));
+        let rh = Arc::clone(&redir_hits);
+        let loc = target_url.clone();
+        let app_307 = axum::Router::new().fallback(move || {
+            let rh = Arc::clone(&rh);
+            let loc = loc.clone();
+            async move {
+                rh.fetch_add(1, SeqCst);
+                axum::response::Response::builder()
+                    .status(axum::http::StatusCode::TEMPORARY_REDIRECT)
+                    .header(axum::http::header::LOCATION, loc)
+                    .body(axum::body::Body::empty())
+                    .unwrap()
+            }
+        });
+        let listener_307 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url_307: url::Url = format!("http://{}/mcp", listener_307.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener_307, app_307).await.ok();
+        });
+        let mcp_307 = mcp_tools(Arc::new(GrantsCell::new(mcp_grants_file(vec![mcp_grant(
+            "mnemo",
+            &url_307,
+            Some("mnemo-secret"),
+        )]))));
+        let err_307 = mcp_307
+            .check_servers(&["mnemo".to_owned()])
+            .await
+            .unwrap_err();
+        assert!(err_307.contains("stage=redirect"), "{err_307}");
+        assert!(err_307.contains("cause=http_307"), "{err_307}");
+        assert!(err_307.contains("attempts=1"), "{err_307}");
+        assert!(!err_307.contains("leak-redirect-secret"), "{err_307}");
+        assert!(!err_307.contains("mnemo-secret"), "{err_307}");
+        assert_eq!(target_hits.load(SeqCst), 0);
+        assert_eq!(redir_hits.load(SeqCst), 2);
     }
 
     #[tokio::test]

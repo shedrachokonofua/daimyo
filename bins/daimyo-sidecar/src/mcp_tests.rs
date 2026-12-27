@@ -824,6 +824,11 @@ async fn cross_origin_redirect_is_refused_with_502() {
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(headers.get(http::header::LOCATION), None);
+    assert_eq!(headers.get("x-daimyo-mcp-stage").unwrap(), "redirect");
+    assert_eq!(
+        headers.get("x-daimyo-mcp-cause").unwrap(),
+        "redirect_cross_origin"
+    );
     assert_eq!(&body[..], b"upstream redirect refused");
     assert_eq!(
         elsewhere.request_count().await,
@@ -851,6 +856,8 @@ async fn redirect_loop_is_bounded() {
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(headers.get(http::header::LOCATION), None);
+    assert_eq!(headers.get("x-daimyo-mcp-stage").unwrap(), "redirect");
+    assert_eq!(headers.get("x-daimyo-mcp-cause").unwrap(), "redirect_loop");
     assert_eq!(&body[..], b"upstream redirect refused");
     assert_eq!(upstream.request_count().await, 0);
 
@@ -1901,6 +1908,173 @@ async fn glob_allowlist_filters_tools_list_and_gates_tools_call() {
         2,
         "denied tool never reached upstream"
     );
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn discovery_retries_transient_502_and_preserves_allowlist_filtering() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let init_hits = Arc::new(AtomicUsize::new(0));
+    let list_hits = Arc::new(AtomicUsize::new(0));
+    let ih = Arc::clone(&init_hits);
+    let lh = Arc::clone(&list_hits);
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: Bytes| {
+            let ih = Arc::clone(&ih);
+            let lh = Arc::clone(&lh);
+            async move {
+                let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                match msg["method"].as_str() {
+                    Some("initialize") => {
+                        if ih.fetch_add(1, SeqCst) == 0 {
+                            return axum::response::Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(axum::body::Body::from("secret-upstream-502-init"))
+                                .unwrap();
+                        }
+                        axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .body(axum::body::Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": msg["id"],
+                                    "result": {"protocolVersion": PROTOCOL_VERSION, "capabilities": {}}
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()
+                    }
+                    Some("tools/list") => {
+                        if lh.fetch_add(1, SeqCst) == 0 {
+                            return axum::response::Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(axum::body::Body::from("secret-upstream-502-list"))
+                                .unwrap();
+                        }
+                        axum::response::Response::builder()
+                            .status(StatusCode::OK)
+                            .header(axum::http::header::CONTENT_TYPE, "application/json")
+                            .body(axum::body::Body::from(
+                                serde_json::to_vec(&serde_json::json!({
+                                    "jsonrpc": "2.0",
+                                    "id": msg["id"],
+                                    "result": {"tools": [
+                                        {"name": "browser_open"},
+                                        {"name": "desktop_delete"}
+                                    ]}
+                                }))
+                                .unwrap(),
+                            ))
+                            .unwrap()
+                    }
+                    _ => axum::response::Response::builder()
+                        .status(StatusCode::ACCEPTED)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let (shutdown, handle, _server) = start(mcp_grants(
+        &format!("{base}/mcp"),
+        Some(vec!["browser_*".into()]),
+    ))
+    .await;
+
+    let (init_status, _, _) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})).await;
+    assert_eq!(init_status, StatusCode::OK);
+    assert_eq!(init_hits.load(SeqCst), 2);
+
+    let (list_status, list_json, _) =
+        rpc(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).await;
+    assert_eq!(list_status, StatusCode::OK);
+    assert_eq!(list_hits.load(SeqCst), 2);
+    let names: Vec<&str> = list_json["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["browser_open"]);
+
+    shutdown.cancel();
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn non_idempotent_calls_and_401_are_never_retried() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let call_hits = Arc::new(AtomicUsize::new(0));
+    let auth_hits = Arc::new(AtomicUsize::new(0));
+    let ch = Arc::clone(&call_hits);
+    let ah = Arc::clone(&auth_hits);
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |body: Bytes| {
+            let ch = Arc::clone(&ch);
+            let ah = Arc::clone(&ah);
+            async move {
+                let msg: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                match msg["method"].as_str() {
+                    Some("tools/call") => {
+                        ch.fetch_add(1, SeqCst);
+                        axum::response::Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(axum::body::Body::from("upstream 502"))
+                            .unwrap()
+                    }
+                    _ => {
+                        ah.fetch_add(1, SeqCst);
+                        axum::response::Response::builder()
+                            .status(StatusCode::UNAUTHORIZED)
+                            .body(axum::body::Body::from("invalid token"))
+                            .unwrap()
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    let (shutdown, handle, _server) = start(mcp_grants(&format!("{base}/mcp"), None)).await;
+
+    let (call_status, _, _) = post(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "browser_open", "arguments": {}}
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(call_status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        call_hits.load(SeqCst),
+        1,
+        "tools/call must never be retried"
+    );
+
+    let (auth_status, _, _) = post(
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "initialize"}),
+        None,
+    )
+    .await;
+    assert_eq!(auth_status, StatusCode::UNAUTHORIZED);
+    assert_eq!(auth_hits.load(SeqCst), 1, "401 must never be retried");
 
     shutdown.cancel();
     handle.join().unwrap();
