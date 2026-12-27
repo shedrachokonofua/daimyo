@@ -556,6 +556,123 @@ fn the_pod_carries_the_spec_invariants() {
     );
 }
 
+/// Regression (D3 / #13): the agent container keeps a read-only root
+/// filesystem while mounting a size-bounded, disk-backed per-pod `emptyDir`
+/// at `/tmp`, isolated from the sidecar, init containers, result-reader, and
+/// workspace snapshots.
+#[test]
+fn the_agent_container_gets_an_isolated_disk_backed_tmp_volume() {
+    let cmd = daimyo_types::command_task::CommandTaskSpec {
+        class: "default".to_owned(),
+        image: "registry.example/tool@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo ok > /tmp/out".to_owned()],
+        input: json!({}),
+        result_path: "/workspace/output/result.json".to_owned(),
+        resources: daimyo_types::crd::Resources::default(),
+        effective_deadline_secs: 60,
+        env: BTreeMap::new(),
+        grants: Vec::new(),
+        principal_groups: Vec::new(),
+    };
+
+    for (label, workspace_size, is_session, is_pvc, is_command, with_nix) in [
+        ("task", "4Gi", false, false, false, false),
+        ("session-with-nix", "6Gi", true, false, false, true),
+        ("pvc-session", "3Gi", true, true, false, false),
+        ("command", "2Gi", false, false, true, false),
+    ] {
+        let mut launch = if is_session { memory_spec() } else { spec() };
+        launch.resources.workspace = workspace_size.to_owned();
+        launch.workspace_readonly_in_sidecar = is_session;
+        if is_pvc {
+            launch.workspace = crate::WorkspaceVolume::Pvc {
+                claim_name: crate::workspace_pvc_name(&launch.target.workload),
+                from_snapshot: None,
+                storage_class: "ceph-rbd".to_owned(),
+                size: workspace_size.to_owned(),
+            };
+        }
+        let mut cfg = config();
+        if with_nix {
+            cfg.nix = Some(crate::NixConfig::new("registry.example/daimyo-nix:main"));
+        }
+        let pod = if is_command {
+            manifest::command_task_objects(&launch, &cmd, &cfg).pod
+        } else {
+            manifest::task_objects(&launch, &cfg).pod
+        };
+        let pod_spec = pod.spec.expect("pod spec");
+
+        let pod_sc = pod_spec.security_context.expect("pod security context");
+        assert_eq!(pod_sc.fs_group, Some(65534), "{label}");
+        assert_eq!(pod_sc.run_as_user, Some(65534), "{label}");
+
+        let tmp_vols: Vec<_> = pod_spec
+            .volumes
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|v| v.name == "tmp")
+            .collect();
+        assert_eq!(tmp_vols.len(), 1, "{label}: exactly one tmp volume");
+        let empty_dir = tmp_vols[0].empty_dir.as_ref().expect("tmp is emptyDir");
+        assert_eq!(
+            empty_dir.medium, None,
+            "{label}: tmp emptyDir must be disk-backed, not Memory"
+        );
+        assert_eq!(
+            empty_dir.size_limit.as_ref().map(|q| q.0.as_str()),
+            Some(workspace_size),
+            "{label}: tmp sizeLimit tracks resources.workspace"
+        );
+
+        let agent = pod_spec
+            .containers
+            .iter()
+            .find(|c| c.name == AGENT_CONTAINER)
+            .expect("agent container");
+        assert_eq!(
+            agent
+                .security_context
+                .as_ref()
+                .and_then(|sc| sc.read_only_root_filesystem),
+            Some(true),
+            "{label}: agent root filesystem stays read-only"
+        );
+        let agent_tmp: Vec<_> = agent
+            .volume_mounts
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| m.name == "tmp" || m.mount_path == "/tmp")
+            .collect();
+        assert_eq!(agent_tmp.len(), 1, "{label}: single /tmp mount on agent");
+        assert_eq!(agent_tmp[0].name, "tmp", "{label}");
+        assert_eq!(agent_tmp[0].mount_path, "/tmp", "{label}");
+        assert_eq!(agent_tmp[0].read_only, Some(false), "{label}");
+        assert_eq!(agent_tmp[0].sub_path, None, "{label}");
+
+        for other in pod_spec
+            .containers
+            .iter()
+            .filter(|c| c.name != AGENT_CONTAINER)
+            .chain(pod_spec.init_containers.iter().flatten())
+        {
+            for mount in other.volume_mounts.as_deref().unwrap_or_default() {
+                assert!(
+                    mount.name != "tmp"
+                        && mount.mount_path != "/tmp"
+                        && !mount_is_nested_under(&mount.mount_path, "/tmp"),
+                    "{label}: {} must not mount tmp (found {} at {})",
+                    other.name,
+                    mount.name,
+                    mount.mount_path
+                );
+            }
+        }
+    }
+}
+
 /// The agent container reserves what `resources.requests` asks for and keeps
 /// the limits unchanged; without explicit requests, each request is its limit.
 #[test]
