@@ -21,8 +21,8 @@ use daimyo_store::{StoreError, revisions, task_events};
 use daimyo_types::contract::{TaskContext, TaskMessage, TaskResume, env, ports};
 use daimyo_types::events::TASK_EVENT_V1;
 use daimyo_types::grants::{GrantsFile, IssuedGrant};
-use daimyo_types::ids::TaskId;
-use daimyo_types::task::{FailureReason, TaskState};
+use daimyo_types::ids::{AgentName, OrgName, ProjectName, RevisionId, TaskId};
+use daimyo_types::task::{FailureReason, TaskState, TriggerInfo};
 use daimyo_types::workload::Workload;
 use futures::StreamExt;
 use serde_json::Value;
@@ -204,9 +204,9 @@ pub async fn supervise(
     // revive a lease its replica no longer supervises.
     let span = supervisor.trace.span(
         &task,
-        supervisor.context.org.as_str(),
-        supervisor.context.project.as_str(),
-        supervisor.context.agent.as_str(),
+        supervisor.meta.org.as_str(),
+        supervisor.meta.project.as_str(),
+        supervisor.meta.agent.as_str(),
     );
     supervisor.run(&shutdown).instrument(span).await
 }
@@ -221,6 +221,23 @@ pub(crate) async fn release_claim(deps: &EngineDeps, task: &TaskId, owner: &str)
     let _ = tx.commit().await;
 }
 
+/// Immutable task identity and metadata parsed once at load time.
+///
+/// `deadline` is deliberately omitted so every consumer reads
+/// `Supervisor::row.deadline` directly and cannot observe a stale pre-grant
+/// deadline cached before `Standing::Begun`.
+struct TaskMeta {
+    id: TaskId,
+    org: OrgName,
+    project: ProjectName,
+    agent: AgentName,
+    revision: RevisionId,
+    config_version: u32,
+    trigger: TriggerInfo,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+}
+
 /// One task's supervision state.
 struct Supervisor {
     deps: Arc<EngineDeps>,
@@ -231,7 +248,7 @@ struct Supervisor {
     events: TaskEvents,
     row: tasks::TaskRow,
     compiled: CompiledRevision,
-    context: TaskContext,
+    meta: TaskMeta,
     /// The task's trace: its `traceparent` goes on every A2A request and
     /// into the pod's `TRACEPARENT` (§15.4).
     trace: crate::TraceContext,
@@ -289,9 +306,9 @@ impl Supervisor {
             ));
         }
         let compiled = load_compiled(&mut tx, &row).await?;
-        let context = task_context(&row, compiled.config_version())?;
+        let meta = task_meta(&row, compiled.config_version())?;
         let org = row.org().map_err(|err| err.to_string())?;
-        let events = TaskEvents::new(&org, &context.project, &context.agent, task);
+        let events = TaskEvents::new(&org, &meta.project, &meta.agent, task);
         Ok(Self {
             deps: deps.clone(),
             owner: owner.to_owned(),
@@ -299,7 +316,7 @@ impl Supervisor {
             events,
             row,
             compiled,
-            context,
+            meta,
             trace: crate::TraceContext::for_task(task),
             relayed: 0,
             skip_replayed: 0,
@@ -428,22 +445,35 @@ impl Supervisor {
                 tx.rollback().await.ok();
                 return Err(StepError::LostClaim);
             }
-            tx.commit()
-                .await
-                .map_err(|err| StepError::Failed(err.to_string()))?;
             match standing {
-                Standing::Go => return Ok(None),
-                Standing::Begun { group, waited } => {
-                    let org = self.context.org.as_str();
-                    self.deps.metrics.observe_lease_wait(org, &group, waited);
-                    // Its deadline moved.
-                    let mut tx = self.deps.store.engine_tx().await.map_err(failed)?;
-                    if let Some(row) = tasks::get(&mut tx, &task).await.map_err(failed)? {
-                        self.row.deadline = row.deadline;
-                    }
+                Standing::Go => {
+                    tx.commit()
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?;
                     return Ok(None);
                 }
-                Standing::Wait => {}
+                Standing::Begun { group, waited } => {
+                    // Read the extended row inside the same transaction so
+                    // `self.row` matches the exact committed post-grant row;
+                    // every deadline consumer reads `self.row.deadline`.
+                    let Some(row) = tasks::get(&mut tx, &task).await.map_err(failed)? else {
+                        tx.rollback().await.ok();
+                        return Err(StepError::Failed(format!("task {task} vanished on begin")));
+                    };
+                    tx.commit()
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?;
+                    self.deps
+                        .metrics
+                        .observe_lease_wait(self.meta.org.as_str(), &group, waited);
+                    self.row = row;
+                    return Ok(None);
+                }
+                Standing::Wait => {
+                    tx.commit()
+                        .await
+                        .map_err(|err| StepError::Failed(err.to_string()))?;
+                }
             }
             tokio::select! {
                 () = shutdown.cancelled() => {
@@ -510,8 +540,8 @@ impl Supervisor {
             //
             // Only what is there before the claim is confirmed goes: what
             // comes after that may be a newer claim's.
-            let namespace = daimyo_types::crd::tasks_namespace(&self.context.org);
-            let workload = Workload::Task(self.context.id.clone());
+            let namespace = daimyo_types::crd::tasks_namespace(&self.meta.org);
+            let workload = Workload::Task(self.meta.id.clone());
             let backend = self.deps.backend.clone();
             let found = backend
                 .find_unrecorded(runtime, &namespace, &workload)
@@ -545,8 +575,8 @@ impl Supervisor {
             .instrument(tracing::info_span!("prepare.mint_grants"));
         let inputs_fut = crate::files::presign_inputs_for_task(
             &self.deps,
-            &self.context.org,
-            Some(&self.context.id),
+            &self.meta.org,
+            Some(&self.meta.id),
             &self.row.files,
             &[],
         )
@@ -555,21 +585,16 @@ impl Supervisor {
             let mounts = match self.deps.store.engine_tx().await {
                 Ok(mut tx) => crate::memory::workload_mounts(
                     &mut tx,
-                    &self.context.org,
+                    &self.meta.org,
                     &self.compiled.memory,
-                    &Workload::Task(self.context.id.clone()),
+                    &Workload::Task(self.meta.id.clone()),
                 )
                 .await
                 .map_err(|err| err.to_string()),
                 Err(err) => Err(err.to_string()),
             }?;
-            crate::memory::resolve_mounts(
-                &self.deps,
-                &self.context.org,
-                &self.context.project,
-                &mounts,
-            )
-            .await
+            crate::memory::resolve_mounts(&self.deps, &self.meta.org, &self.meta.project, &mounts)
+                .await
         }
         .instrument(tracing::info_span!("prepare.memory"));
         let (mint_res, files_res, memory_res) = self
@@ -628,7 +653,7 @@ impl Supervisor {
         // fail closed on DB errors without marking drained.
         let pre_start_revoked = match self.deps.store.engine_conn().await {
             Ok(mut conn) => {
-                match daimyo_store::grant_state::get_task(&mut conn, &self.context.id).await {
+                match daimyo_store::grant_state::get_task(&mut conn, &self.meta.id).await {
                     Ok(Some(s)) => Ok(s.grant_revoked_epoch.is_some()),
                     Ok(None) => Err("task row missing before launch".to_owned()),
                     Err(err) => Err(format!("reading task grant_state before launch: {err}")),
@@ -677,20 +702,20 @@ impl Supervisor {
         }
         // Fail closed on DB errors when re-checking revocation after `start` (R2 §2.3, R3 G2).
         // Zero DB locks or connections are held across backend I/O.
-        let workload = Workload::Task(self.context.id.clone());
+        let workload = Workload::Task(self.meta.id.clone());
         let revoked_during_start = match self.deps.store.engine_conn().await {
             Ok(mut conn) => {
-                match daimyo_store::grant_state::get_task(&mut conn, &self.context.id).await {
+                match daimyo_store::grant_state::get_task(&mut conn, &self.meta.id).await {
                     Ok(Some(s)) => s.grant_revoked_epoch.is_some(),
                     Ok(None) => true,
                     Err(err) => {
-                        tracing::warn!(task = %self.context.id, %err, "failing closed: grant_state read failed after launch");
+                        tracing::warn!(task = %self.meta.id, %err, "failing closed: grant_state read failed after launch");
                         true
                     }
                 }
             }
             Err(err) => {
-                tracing::warn!(task = %self.context.id, %err, "failing closed: DB unavailable for grant_state recheck");
+                tracing::warn!(task = %self.meta.id, %err, "failing closed: DB unavailable for grant_state recheck");
                 true
             }
         };
@@ -1943,8 +1968,8 @@ impl Supervisor {
         let files = if restore.is_none() || crate::files::has_file_set_inputs(&self.row.files) {
             match crate::files::presign_inputs_for_task(
                 &self.deps,
-                &self.context.org,
-                Some(&self.context.id),
+                &self.meta.org,
+                Some(&self.meta.id),
                 &self.row.files,
                 &[],
             )
@@ -2032,7 +2057,7 @@ impl Supervisor {
             .broker
             .journal_sink(
                 &mut tx,
-                &self.context.org,
+                &self.meta.org,
                 prefix,
                 JOURNAL_INTERVAL_SECS,
                 start_sequence,
@@ -2312,10 +2337,10 @@ impl Supervisor {
             )
             .await
             .map_err(StepError::Failed)?;
-            let gs = daimyo_store::grant_state::get_task(&mut conn, &self.context.id)
+            let gs = daimyo_store::grant_state::get_task(&mut conn, &self.meta.id)
                 .await
                 .map_err(|err| StepError::Failed(format!("reading task grant state: {err}")))?;
-            let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &self.context.id)
+            let acct = daimyo_store::budgets::get_task_accounting(&mut conn, &self.meta.id)
                 .await
                 .map_err(|err| StepError::Failed(format!("reading task accounting: {err}")))?;
             (gs, acct)
@@ -2341,9 +2366,9 @@ impl Supervisor {
             })?;
             let info = crate::budgets::active_mint_info(
                 &mut conn,
-                &self.context.org,
+                &self.meta.org,
                 budget_id,
-                &self.context.id,
+                &self.meta.id,
             )
             .await
             .map_err(|problem| {
@@ -2411,9 +2436,9 @@ impl Supervisor {
                     daimyo_store::budgets::record_task_key(
                         &mut conn,
                         key_id,
-                        self.context.org.as_str(),
+                        self.meta.org.as_str(),
                         &info.budget_id,
-                        &self.context.id,
+                        &self.meta.id,
                         info.period_start,
                         &info.litellm_user_id,
                     )
@@ -2442,7 +2467,7 @@ impl Supervisor {
     }
 
     async fn revoke_minted_set(&self, set_id: &str) {
-        let workload = Workload::Task(self.context.id.clone());
+        let workload = Workload::Task(self.meta.id.clone());
         match self.deps.store.engine_conn().await {
             Ok(mut conn) => {
                 if let Err(err) = self
@@ -2452,7 +2477,7 @@ impl Supervisor {
                     .await
                 {
                     warn!(
-                        task = %self.context.id,
+                        task = %self.meta.id,
                         error = %err,
                         "revoking grants after parallel launch preparation failure failed"
                     );
@@ -2460,7 +2485,7 @@ impl Supervisor {
             }
             Err(err) => {
                 warn!(
-                    task = %self.context.id,
+                    task = %self.meta.id,
                     error = %err,
                     "opening connection to revoke grants after preparation failure failed"
                 );
@@ -2468,31 +2493,51 @@ impl Supervisor {
         }
     }
 
+    /// The task context the agent and the broker see, built from the
+    /// immutable identity metadata and the current `self.row.deadline`.
+    fn task_context(&self) -> TaskContext {
+        TaskContext {
+            id: self.meta.id.clone(),
+            org: self.meta.org.clone(),
+            project: self.meta.project.clone(),
+            agent: self.meta.agent.clone(),
+            revision: self.meta.revision.clone(),
+            config_version: self.meta.config_version,
+            deadline: self.row.deadline,
+            trigger: self.meta.trigger.clone(),
+            session: None,
+            resume: None,
+            model: self.meta.model.clone(),
+            reasoning_effort: self.meta.reasoning_effort.clone(),
+            attribution: std::collections::BTreeMap::new(),
+        }
+    }
+
     /// The mint's identity and metadata: this supervisor's one-shot task.
     fn mint_context(&self) -> MintContext {
-        let context = &self.context;
+        let meta = &self.meta;
         let operation: Option<daimyo_types::ids::OperationName> = self.row.operation.parse().ok();
         let effective_model = operation.as_ref().and_then(|op| {
             self.compiled
-                .effective_harness_model(op, context.model.as_deref())
+                .effective_harness_model(op, meta.model.as_deref())
         });
         let narrowed_models = operation.as_ref().and_then(|op| {
             self.compiled
-                .harness_narrowed_models(op, context.model.as_deref())
+                .harness_narrowed_models(op, meta.model.as_deref())
         });
         let model_fallbacks = self
             .compiled
-            .harness_model_fallbacks(operation.as_ref(), context.model.as_deref());
+            .harness_model_fallbacks(operation.as_ref(), meta.model.as_deref());
         MintContext {
             trust: self.compiled.trust,
-            workload: Workload::Task(context.id.clone()),
-            org: context.org.clone(),
-            project: context.project.clone(),
-            agent: context.agent.clone(),
-            revision: context.revision.clone(),
-            deadline: context.deadline,
-            trigger: context.trigger.clone(),
-            session: context.session.as_ref().map(|session| session.id.clone()),
+            workload: Workload::Task(meta.id.clone()),
+            org: meta.org.clone(),
+            project: meta.project.clone(),
+            agent: meta.agent.clone(),
+            revision: meta.revision.clone(),
+            deadline: self.row.deadline,
+            trigger: meta.trigger.clone(),
+            session: None,
             effective_model,
             narrowed_models,
             model_fallbacks,
@@ -2573,7 +2618,7 @@ impl Supervisor {
             }
             Err(lost) => return Err(lost),
         };
-        let marked = daimyo_store::grant_state::mark_task_drained(&mut tx, &self.context.id).await;
+        let marked = daimyo_store::grant_state::mark_task_drained(&mut tx, &self.meta.id).await;
         let saved = match marked {
             Ok(_) => tx.commit().await.map_err(StoreError::from),
             Err(err) => Err(err),
@@ -2898,7 +2943,7 @@ impl Supervisor {
 
     /// The message the agent receives (§13.2).
     fn message(&self) -> TaskMessage {
-        let mut task = self.context.clone();
+        let mut task = self.task_context();
         task.resume = self.resume.clone();
         TaskMessage {
             operation: self.context_operation(),
@@ -2941,10 +2986,10 @@ impl Supervisor {
     }
     fn launch_target(&self) -> LaunchTarget {
         LaunchTarget {
-            workload: Workload::Task(self.context.id.clone()),
-            org: self.context.org.clone(),
-            project: self.context.project.clone(),
-            agent: self.context.agent.clone(),
+            workload: Workload::Task(self.meta.id.clone()),
+            org: self.meta.org.clone(),
+            project: self.meta.project.clone(),
+            agent: self.meta.agent.clone(),
         }
     }
 
@@ -2959,7 +3004,8 @@ impl Supervisor {
         // The sidecar journals through a read-only workspace mount; a pod
         // with a journal sink always gets it (§8.7).
         let journalled = grants.journal.is_some();
-        let mut env = agent_env(&self.context, &grants, &memory.pod, &self.trace);
+        let context = self.task_context();
+        let mut env = agent_env(&context, &grants, &memory.pod, &self.trace);
         mounts_env(&mut env, &self.compiled.mounts);
         let grants = match memory.sync {
             Some(sync) => grants.with_memory(sync),
@@ -2983,7 +3029,7 @@ impl Supervisor {
             config_bundle: self.compiled.config_contents.clone(),
             deadline: self.row.deadline,
             sidecar_image: self.deps.cfg.sidecar_image.clone(),
-            namespace: daimyo_types::crd::tasks_namespace(&self.context.org),
+            namespace: daimyo_types::crd::tasks_namespace(&self.meta.org),
             restore: None,
             journal_restore,
             files,
@@ -3030,22 +3076,18 @@ async fn load_compiled(
     serde_json::from_value(stored.compiled).map_err(|err| err.to_string())
 }
 
-/// The task context the agent and the broker see.
-fn task_context(row: &tasks::TaskRow, config_version: u32) -> Result<TaskContext, String> {
-    Ok(TaskContext {
+/// The immutable task metadata loaded once for a one-shot task.
+fn task_meta(row: &tasks::TaskRow, config_version: u32) -> Result<TaskMeta, String> {
+    Ok(TaskMeta {
         id: row.task_id().map_err(|err| err.to_string())?,
         org: row.org().map_err(|err| err.to_string())?,
         project: parse_id(row.project.as_str())?,
         agent: parse_id(row.agent.as_str())?,
         revision: parse_id(row.revision.as_str())?,
         config_version,
-        deadline: row.deadline,
         trigger: serde_json::from_value(row.trigger.clone()).map_err(|err| err.to_string())?,
-        session: None,
-        resume: None,
         model: row.model.clone(),
         reasoning_effort: row.reasoning_effort.clone(),
-        attribution: std::collections::BTreeMap::new(),
     })
 }
 /// The delegation chain minted into the task token (§7.3).
