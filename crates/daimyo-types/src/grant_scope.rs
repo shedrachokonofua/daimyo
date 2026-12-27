@@ -70,6 +70,28 @@ pub fn narrow_grants(
     Ok(out)
 }
 
+/// Holds a turn's grant set, cut from `from`, to the newer ceiling `onto`.
+///
+/// A grant still within `onto` stays as the turn has it. One the turn took
+/// whole from `from` follows `onto`. Every other grant is dropped, so the
+/// result never exceeds `onto`.
+pub fn rebase_grants(
+    from: &[GrantSpec],
+    onto: &[GrantSpec],
+    turn: Vec<GrantSpec>,
+) -> Vec<GrantSpec> {
+    turn.into_iter()
+        .filter_map(|grant| {
+            let ceiling = onto.iter().find(|live| live.name == grant.name)?;
+            if narrow_grants(std::slice::from_ref(ceiling), std::slice::from_ref(&grant)).is_ok() {
+                Some(grant)
+            } else {
+                from.contains(&grant).then(|| ceiling.clone())
+            }
+        })
+        .collect()
+}
+
 /// Canonical SHA-256 hex digest of an effective grant set (independent of order).
 pub fn effective_grant_digest(grants: &[GrantSpec]) -> String {
     let mut sorted = grants.to_vec();
@@ -689,6 +711,66 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_grant_set_never_exceeds_the_newer_ceiling() {
+        let mut gateway = model_spec("models", &["tier/strong"], Some(2.0));
+        gateway.model.as_mut().unwrap().gateway = true;
+        let mut narrowed = gateway.clone();
+        narrowed.model.as_mut().unwrap().models = Vec::new();
+        let plain = model_spec("models", &["tier/strong"], Some(1.0));
+        let rebase = |onto: &[GrantSpec], turn: &GrantSpec| {
+            rebase_grants(std::slice::from_ref(&gateway), onto, vec![turn.clone()])
+        };
+
+        // Taken whole: follows the newer spec, gateway mode and budget too.
+        assert_eq!(
+            rebase(std::slice::from_ref(&plain), &gateway),
+            vec![plain.clone()]
+        );
+        // Narrowed by the turn and no longer within the ceiling: dropped.
+        assert_eq!(rebase(std::slice::from_ref(&plain), &narrowed), Vec::new());
+        // Removed by the newer revision: dropped.
+        assert_eq!(rebase(&[], &gateway), Vec::new());
+        // Still within the ceiling: kept as the turn has it.
+        assert_eq!(
+            rebase(std::slice::from_ref(&gateway), &narrowed),
+            vec![narrowed.clone()]
+        );
+    }
+
+    #[test]
+    fn model_gateway_mode_cannot_change_under_narrowing() {
+        let mut parent = model_spec("models", &["tier/strong"], Some(5.0));
+        parent.model.as_mut().unwrap().gateway = true;
+        let litellm_child = model_spec("models", &["tier/strong"], Some(2.0));
+        assert!(
+            narrow_grants(std::slice::from_ref(&parent), &[litellm_child])
+                .unwrap_err()
+                .contains("gateway mode")
+        );
+
+        let mut gateway_child = model_spec("models", &["tier/strong"], Some(2.0));
+        gateway_child.model.as_mut().unwrap().gateway = true;
+        assert!(
+            narrow_grants(std::slice::from_ref(&parent), &[gateway_child])
+                .unwrap_err()
+                .contains("budgetUsd")
+        );
+
+        let mut same_cap_child = model_spec("models", &["tier/strong"], Some(5.0));
+        same_cap_child.model.as_mut().unwrap().gateway = true;
+        assert!(narrow_grants(&[parent], &[same_cap_child]).is_ok());
+
+        let litellm_parent = model_spec("models", &["tier/strong"], Some(5.0));
+        let mut flipped_child = model_spec("models", &["tier/strong"], Some(2.0));
+        flipped_child.model.as_mut().unwrap().gateway = true;
+        assert!(
+            narrow_grants(&[litellm_parent], &[flipped_child])
+                .unwrap_err()
+                .contains("gateway mode")
+        );
+    }
+
+    #[test]
     fn allow_push_options_narrows_and_rejects_widening_or_read_access() {
         let parent = git_spec("repo", "seven30/routefit", GitAccess::Write, None);
         assert!(!has_scoped_git_write_spec(std::slice::from_ref(&parent)));
@@ -726,38 +808,5 @@ mod tests {
             allow_push_options: Some(false),
         };
         assert!(read_with_flag.validate().is_err());
-    }
-
-    #[test]
-    fn model_gateway_mode_cannot_change_under_narrowing() {
-        let mut parent = model_spec("models", &["tier/strong"], Some(5.0));
-        parent.model.as_mut().unwrap().gateway = true;
-        let litellm_child = model_spec("models", &["tier/strong"], Some(2.0));
-        assert!(
-            narrow_grants(std::slice::from_ref(&parent), &[litellm_child])
-                .unwrap_err()
-                .contains("gateway mode")
-        );
-
-        let mut gateway_child = model_spec("models", &["tier/strong"], Some(2.0));
-        gateway_child.model.as_mut().unwrap().gateway = true;
-        assert!(
-            narrow_grants(std::slice::from_ref(&parent), &[gateway_child])
-                .unwrap_err()
-                .contains("budgetUsd")
-        );
-
-        let mut same_cap_child = model_spec("models", &["tier/strong"], Some(5.0));
-        same_cap_child.model.as_mut().unwrap().gateway = true;
-        assert!(narrow_grants(&[parent], &[same_cap_child]).is_ok());
-
-        let litellm_parent = model_spec("models", &["tier/strong"], Some(5.0));
-        let mut flipped_child = model_spec("models", &["tier/strong"], Some(2.0));
-        flipped_child.model.as_mut().unwrap().gateway = true;
-        assert!(
-            narrow_grants(&[litellm_parent], &[flipped_child])
-                .unwrap_err()
-                .contains("gateway mode")
-        );
     }
 }

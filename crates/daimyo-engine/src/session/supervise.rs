@@ -8,6 +8,7 @@
 //! that fires it snapshots `/workspace`, finishes the pod, revokes the grants
 //! and leaves the session `cold`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -779,12 +780,18 @@ impl Guard {
         let retiring_pod = sessions::retiring_pod(&mut tx, session)
             .await
             .map_err(|err| err.to_string())?;
-        let pod_revision: Option<String> =
-            sqlx::query_scalar("SELECT pod_revision FROM sessions WHERE id = $1")
-                .bind(session.as_str())
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|err| err.to_string())?;
+        let (pod_revision, refreshed_revision, refreshed_digest): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT pod_revision, grants_revision, effective_grant_digest \
+             FROM sessions WHERE id = $1",
+        )
+        .bind(session.as_str())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| err.to_string())?;
         let mut pod_row = row.clone();
         // Resume intent clears the handle before relaunch. A hot session
         // must still recover the old bundle if that launch is retried.
@@ -807,14 +814,25 @@ impl Guard {
         } else {
             pod_row.revision
         };
-        let grants_digest = daimyo_types::grant_scope::effective_grant_digest(&compiled.grants);
+        // A live refresh outlives the supervisor that made it. A restored
+        // revision is checked once more: a server without this record may
+        // have refreshed the pod again since.
+        let (grants_revision, grants_checked_revision, grants_digest) =
+            match (refreshed_revision, refreshed_digest) {
+                (Some(revision), Some(digest)) => (revision, String::new(), digest),
+                _ => (
+                    pod_rev.clone(),
+                    pod_rev.clone(),
+                    daimyo_types::grant_scope::effective_grant_digest(&compiled.grants),
+                ),
+            };
         Ok(Self {
             deps: deps.clone(),
             row,
             compiled,
             // Unknown legacy pod revisions must cycle at the next fresh turn.
-            grants_revision: pod_rev.clone(),
-            grants_checked_revision: pod_rev.clone(),
+            grants_checked_revision,
+            grants_revision,
             grants_digest,
             pod_revision: pod_rev,
             resumed: false,
@@ -1668,7 +1686,6 @@ impl Guard {
         // the pointer revision; never persist the fresh-turn cycle sentinel.
         if self.pod_revision.is_empty() {
             self.pod_revision = self.row.revision.clone();
-            self.sync_grants_to_compiled();
         }
         // A vanished pod needs no upgrade cycle. Durable in-flight work still
         // resumes on its original revision; an idle replacement starts current.
@@ -1682,8 +1699,10 @@ impl Guard {
             self.compiled = load_compiled(&mut tx, &self.row).await?;
             drop(tx);
             self.pod_revision = self.row.revision.clone();
-            self.sync_grants_to_compiled();
         }
+        // The new pod starts from its own revision's grants: whatever a live
+        // refresh put into an earlier pod went with that pod.
+        self.sync_grants_to_compiled();
         if let Some(remaining) = self.check_capacity_wait().await? {
             self.capacity_wait = Some(remaining);
             return Ok(None);
@@ -2721,11 +2740,14 @@ impl Guard {
         {
             return Err("turn grants have been revoked; refusing delivery".to_owned());
         }
+        let (revision, live_compiled) = self.live_grants_revision().await?;
         let session_grants = session_gs
             .as_ref()
             .and_then(|s| s.effective_grants.as_deref())
-            .unwrap_or(self.compiled.grants.as_slice());
-        let effective_grants = turn_gs.and_then(|s| s.effective_grants);
+            .unwrap_or(live_compiled.grants.as_slice());
+        let effective_grants = turn_gs
+            .and_then(|s| s.effective_grants)
+            .map(|grants| self.turn_grants_on(&live_compiled, grants));
         let Some(budget_id) = acct.and_then(|a| a.budget_id) else {
             let turn_grants = effective_grants.as_deref().unwrap_or(session_grants);
             let gateway_involved =
@@ -2754,7 +2776,7 @@ impl Guard {
                 return Ok(());
             }
             let expires = grant_expiry(self.row.expires_at, Utc::now());
-            let ctx = self.grant_context(expires)?;
+            let ctx = self.grant_context_for(expires, revision, &live_compiled)?;
             let operation = self.operation()?;
             let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
             let mut set = if turn_grants.iter().any(|grant| grant.kubernetes.is_some()) {
@@ -2870,9 +2892,7 @@ impl Guard {
             self.turn_scoped_grants = narrowed;
             return Ok(());
         };
-        let grants = effective_grants
-            .as_deref()
-            .unwrap_or(self.compiled.grants.as_slice());
+        let grants = effective_grants.as_deref().unwrap_or(session_grants);
         if !grants.iter().any(|g| g.model.is_some()) {
             return Ok(());
         }
@@ -2894,7 +2914,7 @@ impl Guard {
                         .unwrap_or_else(|| "bound budget unavailable".to_owned())
                 })?
         };
-        let mut ctx = self.grant_context(turn.deadline)?;
+        let mut ctx = self.grant_context_for(turn.deadline, revision, &live_compiled)?;
         ctx.workload = Workload::Task(task_id.clone());
         ctx.shared_user = Some(crate::budgets::shared_user_for_mint(&info));
         ctx.model_budget_cap_usd = Some(daimyo_types::budget::microusd_to_usd_f64(
@@ -5671,58 +5691,83 @@ impl Guard {
         self.mint_set_for(None).await
     }
 
+    /// The revision whose grants the live pod holds, with its bundle. It is
+    /// the pod revision until a live refresh installs a newer one.
+    async fn live_grants_revision(
+        &self,
+    ) -> Result<(RevisionId, Cow<'_, CompiledRevision>), String> {
+        if self.grants_revision == self.pod_revision {
+            return Ok((self.revision()?, Cow::Borrowed(&self.compiled)));
+        }
+        let mut conn = self
+            .deps
+            .store
+            .engine_conn()
+            .await
+            .map_err(|e| format!("opening connection to read live grant revision: {e}"))?;
+        let stored = revisions::get(
+            &mut conn,
+            &self.row.org_id,
+            &self.row.agent,
+            &self.grants_revision,
+        )
+        .await
+        .map_err(|e| e.to_string())?
+        .filter(|rev| rev.ready && rev.retired_at.is_none())
+        .ok_or_else(|| {
+            format!(
+                "live grant revision {} of {} is not ready",
+                self.grants_revision, self.row.agent
+            )
+        })?;
+        let compiled: CompiledRevision =
+            serde_json::from_value(stored.compiled).map_err(|e| e.to_string())?;
+        if compiled.trust != self.compiled.trust {
+            return Err(format!(
+                "live grant revision {} changed agent trust class",
+                self.grants_revision
+            ));
+        }
+        if daimyo_types::grant_scope::effective_grant_digest(&compiled.grants) != self.grants_digest
+        {
+            return Err(format!(
+                "the pod's grants are newer than revision {}; waiting for a grant refresh",
+                self.grants_revision
+            ));
+        }
+        let revision = self
+            .grants_revision
+            .parse::<RevisionId>()
+            .map_err(|e| e.to_string())?;
+        Ok((revision, Cow::Owned(compiled)))
+    }
+
+    /// A turn's stored grants, held to what `live` grants. They were cut at
+    /// admission from the pod revision, which a live refresh leaves behind.
+    fn turn_grants_on(
+        &self,
+        live: &CompiledRevision,
+        turn: Vec<daimyo_types::crd::GrantSpec>,
+    ) -> Vec<daimyo_types::crd::GrantSpec> {
+        daimyo_types::grant_scope::rebase_grants(&self.compiled.grants, &live.grants, turn)
+    }
+
     async fn mint_set_for(
         &self,
         refresh: Option<&GrantRefresh>,
     ) -> Result<(MintedSet, DateTime<Utc>), String> {
         let expires = grant_expiry(self.row.expires_at, Utc::now());
-        let loaded;
-        let (target_revision, target_compiled) =
-            if let Some(refresh) = refresh {
-                (
-                    refresh
-                        .revision
-                        .parse::<RevisionId>()
-                        .map_err(|e| e.to_string())?,
-                    &refresh.compiled,
-                )
-            } else if self.row.pod_handle.is_some() && self.grants_revision != self.pod_revision {
-                let mut conn =
-                    self.deps.store.engine_conn().await.map_err(|e| {
-                        format!("opening connection to read live grant revision: {e}")
-                    })?;
-                let stored = revisions::get(
-                    &mut conn,
-                    &self.row.org_id,
-                    &self.row.agent,
-                    &self.grants_revision,
-                )
-                .await
-                .map_err(|e| e.to_string())?
-                .filter(|rev| rev.ready && rev.retired_at.is_none())
-                .ok_or_else(|| {
-                    format!(
-                        "live grant revision {} of {} is not ready",
-                        self.grants_revision, self.row.agent
-                    )
-                })?;
-                loaded = serde_json::from_value::<CompiledRevision>(stored.compiled)
-                    .map_err(|e| e.to_string())?;
-                if loaded.trust != self.compiled.trust {
-                    return Err(format!(
-                        "live grant revision {} changed agent trust class",
-                        self.grants_revision
-                    ));
-                }
-                (
-                    self.grants_revision
-                        .parse::<RevisionId>()
-                        .map_err(|e| e.to_string())?,
-                    &loaded,
-                )
-            } else {
-                (self.revision()?, &self.compiled)
-            };
+        let (target_revision, target_compiled) = match refresh {
+            Some(refresh) => (
+                refresh
+                    .revision
+                    .parse::<RevisionId>()
+                    .map_err(|e| e.to_string())?,
+                Cow::Borrowed(&refresh.compiled),
+            ),
+            None => self.live_grants_revision().await?,
+        };
+        let target_compiled: &CompiledRevision = &target_compiled;
         let mut context =
             self.grant_context_for(expires, target_revision.clone(), target_compiled)?;
         if let Some(swarm_id_str) = self.row.swarm_id.as_deref()
@@ -5762,9 +5807,12 @@ impl Guard {
         // caller the session was opened by.
         let act = daimyo_types::principal::Actor::new(self.row.owner.clone(), None);
         let (grant_state, turn_grant_state) = {
-            let mut conn = self.deps.store.engine_conn().await.map_err(|e| {
-                format!("opening connection to read session grant state: {e}")
-            })?;
+            let mut conn = self
+                .deps
+                .store
+                .engine_conn()
+                .await
+                .map_err(|e| format!("opening connection to read session grant state: {e}"))?;
             daimyo_config::egress::check_placement(
                 &mut conn,
                 &self.row.org_id,
@@ -5810,7 +5858,9 @@ impl Guard {
         let session_grants = session_effective
             .as_deref()
             .unwrap_or(target_compiled.grants.as_slice());
-        let turn_effective = turn_grant_state.and_then(|state| state.effective_grants);
+        let turn_effective = turn_grant_state
+            .and_then(|state| state.effective_grants)
+            .map(|grants| self.turn_grants_on(target_compiled, grants));
         let grants = match turn_effective.as_deref() {
             Some(turn_grants)
                 if self.turn_scoped_grants
@@ -5940,6 +5990,7 @@ impl Guard {
         }
         let digest = daimyo_types::grant_scope::effective_grant_digest(&compiled.grants);
         if digest == self.grants_digest {
+            self.grants_revision.clone_from(&candidate);
             self.grants_checked_revision = candidate;
             return Ok(None);
         }
@@ -5955,16 +6006,13 @@ impl Guard {
         let Some(handle) = self.row.pod_handle.clone().map(Handle) else {
             return;
         };
-        let revision = if self.grants_revision != self.pod_revision {
-            self.grants_revision
-                .parse::<RevisionId>()
-                .map_err(|e| e.to_string())
-        } else {
-            self.revision()
-        };
-        match revision
-            .and_then(|rev| self.grant_context_for(self.row.expires_at, rev, &self.compiled))
-        {
+        let context = self
+            .live_grants_revision()
+            .await
+            .and_then(|(revision, live)| {
+                self.grant_context_for(self.row.expires_at, revision, &live)
+            });
+        match context {
             Ok(context) => {
                 if let Err(err) = self.deps.refresh_tool_policies(&handle, &context).await {
                     warn!(session = %self.row.id, error = %err, "refreshing the session's tool policies failed");
@@ -6179,8 +6227,11 @@ impl Guard {
                 let _ =
                     daimyo_store::grant_state::bump_session_grant_epoch(&mut tx, &sess_id).await;
                 if let Some(ref r) = refresh {
-                    daimyo_store::grant_state::set_session_grants(
-                        &mut tx, &sess_id, None, &r.digest,
+                    daimyo_store::grant_state::set_session_live_grants(
+                        &mut tx,
+                        &sess_id,
+                        &r.revision,
+                        &r.digest,
                     )
                     .await
                     .map_err(|e| e.to_string())?;
@@ -7011,14 +7062,6 @@ impl Guard {
     fn deliveries_enabled(&self) -> bool {
         crate::session::jobs::opted_in(&self.compiled.config_contents)
             || self.row.swarm_id.is_some()
-    }
-
-    /// The mint identity naming the session, which is what the grants are
-    /// minted for. The pod serves the session rather than one turn, so the
-    /// workload is the session itself and its `<self>` is the session's
-    /// `sessions/<id>/` too (§11c.2).
-    fn grant_context(&self, deadline: chrono::DateTime<Utc>) -> Result<MintContext, String> {
-        self.grant_context_for(deadline, self.revision()?, &self.compiled)
     }
 
     fn grant_context_for(
