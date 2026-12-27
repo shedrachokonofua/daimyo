@@ -108,7 +108,7 @@ pub async fn cancel_with_mode(
            lease_expires_at=NULL, steer_pending=b.steer_pending OR b.status='in_progress',
            cancel_reason=$2, version=b.version+1, updated_at=now()
          WHERE b.id=ANY($1) AND b.completion IS NULL AND NOT ($3 AND b.status='cancel_requested')"
-    ).bind(ids).bind(reason).bind(mode==CancelMode::Wait).execute(c).await?;
+    ).bind(ids).bind(crate::jsonb::text(reason).as_ref()).bind(mode==CancelMode::Wait).execute(c).await?;
     Ok(())
 }
 

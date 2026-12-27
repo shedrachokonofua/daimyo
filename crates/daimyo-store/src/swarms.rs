@@ -10,6 +10,7 @@ use daimyo_types::ids::{OrgName, ProjectName, SwarmId, SwarmItemId};
 use daimyo_types::swarm::{SwarmAuthorKind, SwarmEventKind, SwarmItemStatus, SwarmState};
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::sessions::SessionRow;
 use crate::store::{parse_enum, parse_id};
 
@@ -343,8 +344,8 @@ pub async fn insert(conn: &mut PgConnection, swarm: &NewSwarm) -> Result<()> {
     .bind(swarm.max_hops)
     .bind(swarm.max_members)
     .bind(swarm.max_concurrent_sessions)
-    .bind(&swarm.approvers)
-    .bind(&swarm.metadata)
+    .bind(jsonb::texts(&swarm.approvers).as_ref())
+    .bind(jsonb::value(&swarm.metadata)?.as_ref())
     .bind(swarm.swarm_key.as_deref())
     .execute(conn)
     .await?;
@@ -734,6 +735,7 @@ pub async fn append_event(
         entity: "swarm",
         id: swarm.to_string(),
     })?;
+    let payload = jsonb::value(&payload)?;
     let row = sqlx::query!(
         "INSERT INTO swarm_events (swarm_id, seq, org_id, kind, actor, author_kind, author_principal, payload) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
@@ -745,7 +747,7 @@ pub async fn append_event(
         actor,
         author_kind.as_str(),
         author_principal,
-        payload,
+        payload.as_ref(),
     )
     .fetch_one(&mut *conn)
     .await?;
@@ -777,7 +779,7 @@ pub async fn append_event(
                 "payload": row.payload,
             }),
         );
-        let ce_val = serde_json::to_value(&ce).expect("CloudEvent serializes");
+        let ce_val = jsonb::encode(&ce)?;
         let subject = swarm_subject(org, project, swarm);
         sqlx::query!(
             "INSERT INTO outbox (org_id, subject, event) VALUES ($1, $2, $3)",
@@ -963,7 +965,7 @@ pub async fn insert_item(conn: &mut PgConnection, item: &NewSwarmItem) -> Result
          created_by, blocked_by, wake_on_unblock, metadata, input, result_schema, item_key, item_group) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(&item.title).bind(&item.description).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(&item.metadata).bind(&item.input).bind(&item.result_schema).bind(&item.item_key).bind(&item.item_group)
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(item.id.as_str()).bind(item.swarm_id.as_str()).bind(item.org.as_str()).bind(jsonb::text(&item.title).as_ref()).bind(jsonb::text(&item.description).as_ref()).bind(item.status.as_str()).bind(&item.assignee).bind(&item.created_by).bind(&item.blocked_by).bind(item.wake_on_unblock).bind(jsonb::value(&item.metadata)?.as_ref()).bind(jsonb::value_opt(item.input.as_ref())?.as_deref()).bind(jsonb::value_opt(item.result_schema.as_ref())?.as_deref()).bind(&item.item_key).bind(&item.item_group)
     .fetch_one(conn)
     .await?;
     board_row(&row)
@@ -1127,7 +1129,7 @@ pub async fn patch_item_cas(
             updated_at = now() \
          WHERE swarm_id = $1 AND id = $2 AND version = $3 \
          RETURNING id, swarm_id, org_id, title, description, status, assignee, lease_expires_at, \
-                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(swarm.as_str()).bind(id.as_str()).bind(expected_version).bind(patch.title.as_deref()).bind(patch.description.as_deref()).bind(patch.status.map(|s| s.as_str())).bind(set_assignee).bind(assignee_val).bind(set_lease).bind(lease_val).bind(patch.blocked_by.as_deref()).bind(patch.wake_on_unblock).bind(set_result).bind(result_val).bind(patch.metadata.as_ref())
+                   created_by, blocked_by, wake_on_unblock, input, result_schema, failure, cancel_reason, completion, accepted_by, accepted_at, result, metadata, version, created_at, updated_at, item_key, item_group").bind(swarm.as_str()).bind(id.as_str()).bind(expected_version).bind(jsonb::text_opt(patch.title.as_deref()).as_deref()).bind(jsonb::text_opt(patch.description.as_deref()).as_deref()).bind(patch.status.map(|s| s.as_str())).bind(set_assignee).bind(assignee_val).bind(set_lease).bind(lease_val).bind(patch.blocked_by.as_deref()).bind(patch.wake_on_unblock).bind(set_result).bind(jsonb::value_opt(result_val)?.as_deref()).bind(jsonb::value_opt(patch.metadata.as_ref())?.as_deref())
     .fetch_optional(conn)
     .await?;
     row.map(|row| board_row(&row)).transpose()

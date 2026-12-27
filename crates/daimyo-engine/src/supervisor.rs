@@ -1078,7 +1078,7 @@ impl Supervisor {
         if let Some(recorded) = recorded {
             use futures::StreamExt;
             let first = opened.next().await;
-            let same = matches!(first, Some(Ok(StreamItem::Started { task_id: ref a2a_task_id })) if a2a_task_id == &recorded);
+            let same = matches!(first, Some(Ok(StreamItem::Started { task_id: ref a2a_task_id })) if daimyo_store::jsonb::text(a2a_task_id) == daimyo_store::jsonb::text(&recorded));
             if !same {
                 return self.replaced_instance().await;
             }
@@ -1714,7 +1714,9 @@ impl Supervisor {
                     // naming another A2A task belongs to a replaced instance,
                     // whose events are not this task's (§8.5).
                     Some(Ok(StreamItem::Started { task_id })) => {
-                        if self.row.a2a_task_id.as_deref() != Some(task_id.as_str()) {
+                        if daimyo_store::jsonb::text_opt(self.row.a2a_task_id.as_deref())
+                            != Some(daimyo_store::jsonb::text(&task_id))
+                        {
                             *stream = Box::pin(futures::stream::pending());
                         }
                     }

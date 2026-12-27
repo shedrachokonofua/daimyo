@@ -329,7 +329,8 @@ async fn attached_grader(
     if grader.agent != request.agent.as_str()
         || grader.operation != request.operation.as_str()
         || grader.project != request.project.as_str()
-        || grader.input != request.input
+        || grader.input
+            != *daimyo_store::jsonb::value(&request.input).map_err(|err| err.to_string())?
     {
         return Err(format!(
             "the grader {} admitted for this attempt asked another question",
@@ -678,14 +679,16 @@ pub(crate) async fn store_feedback_in(
     .await
     .map_err(|err| err.to_string())?;
     resolved.progress_before = u64::try_from(stored).map_err(|err| err.to_string())?;
+    let input = daimyo_store::jsonb::value(&input).map_err(|err| err.to_string())?;
+    let outcome = daimyo_store::jsonb::encode(&resolved).map_err(|err| err.to_string())?;
     sqlx::query(
         "UPDATE tasks SET input = $2, outcome = $3, a2a_task_id = NULL, \
          backend_handle = CASE WHEN session_id IS NOT NULL THEN NULL ELSE backend_handle END, updated_at = now() \
          WHERE id = $1 AND state = 'running'",
     )
     .bind(task.as_str())
-    .bind(input)
-    .bind(serde_json::to_value(&resolved).expect("outcome serializes"))
+    .bind(&*input)
+    .bind(outcome)
     .execute(tx)
     .await
     .map_err(|err| err.to_string())?;

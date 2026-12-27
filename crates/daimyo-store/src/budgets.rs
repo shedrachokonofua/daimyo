@@ -7,6 +7,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// Maximum depth allowed for a parent budget chain (prevents runaway traversal).
 pub const MAX_BUDGET_DEPTH: usize = 8;
@@ -311,7 +312,7 @@ pub async fn insert(conn: &mut PgConnection, new: &NewBudget<'_>) -> Result<Budg
     .bind(new.period_end)
     .bind(new.limit_microusd)
     .bind(new.enabled)
-    .bind(new.last_mutation_key)
+    .bind(jsonb::text_opt(new.last_mutation_key).as_deref())
     .bind(new.provider_state)
     .bind(new.litellm_user_id)
     .bind(new.created_by)
@@ -356,7 +357,7 @@ pub async fn update_applied_cas(
     .bind(expected_version)
     .bind(limit_microusd)
     .bind(enabled)
-    .bind(last_mutation_key)
+    .bind(jsonb::text_opt(last_mutation_key).as_deref())
     .bind(provider_state)
     .bind(provider_spend_microusd)
     .fetch_optional(conn)
@@ -435,7 +436,7 @@ pub async fn update_applied(
     .bind(id)
     .bind(limit_microusd)
     .bind(enabled)
-    .bind(last_mutation_key)
+    .bind(jsonb::text_opt(last_mutation_key).as_deref())
     .bind(provider_state)
     .bind(provider_spend_microusd)
     .fetch_optional(conn)
@@ -615,7 +616,7 @@ pub async fn insert_pending_mutation(
     .bind(org_id)
     .bind(budget_id)
     .bind(key_digest)
-    .bind(idempotency_key)
+    .bind(jsonb::text(idempotency_key).as_ref())
     .bind(request_digest)
     .bind(version)
     .bind(period_start)
@@ -715,7 +716,7 @@ pub async fn finish_mutation_with_result(
     .bind(version)
     .bind(period_start)
     .bind(limit_microusd)
-    .bind(result_json)
+    .bind(jsonb::value_opt(result_json)?.as_deref())
     .execute(conn)
     .await?;
     Ok(())
@@ -920,8 +921,8 @@ pub async fn insert_cost_entry(
     .bind(org_id)
     .bind(budget_id)
     .bind(task_id.as_str())
-    .bind(label)
-    .bind(operation)
+    .bind(jsonb::text_opt(label).as_deref())
+    .bind(jsonb::text_opt(operation).as_deref())
     .bind(version)
     .bind(amount_microusd)
     .bind(is_final)
@@ -1116,9 +1117,9 @@ pub async fn set_task_accounting(
     )
     .bind(task_id.as_str())
     .bind(budget_id)
-    .bind(label)
-    .bind(operation)
-    .bind(assignment_id)
+    .bind(jsonb::text_opt(label).as_deref())
+    .bind(jsonb::text_opt(operation).as_deref())
+    .bind(jsonb::text_opt(assignment_id).as_deref())
     .execute(conn)
     .await?;
     Ok(())
@@ -1162,7 +1163,7 @@ pub async fn set_session_accounting(
     )
     .bind(session_id.as_str())
     .bind(budget_id)
-    .bind(label)
+    .bind(jsonb::text_opt(label).as_deref())
     .bind(background_budget_id)
     .execute(conn)
     .await?;
@@ -1200,7 +1201,7 @@ pub async fn set_swarm_accounting(
     )
     .bind(swarm_id.as_str())
     .bind(budget_id)
-    .bind(label)
+    .bind(jsonb::text_opt(label).as_deref())
     .execute(conn)
     .await?;
     Ok(())

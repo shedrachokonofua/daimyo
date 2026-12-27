@@ -21,6 +21,7 @@ use daimyo_types::jobs::{
 use daimyo_types::task::TaskState;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::store::parse_id;
 use crate::tasks::TaskRow;
 
@@ -246,7 +247,7 @@ async fn load_native(
     ))
     .bind(session.as_str())
     .bind(generation)
-    .bind(native_id)
+    .bind(jsonb::text(native_id).as_ref())
     .fetch_optional(conn)
     .await?;
     row.map(job_from).transpose()
@@ -597,11 +598,12 @@ pub async fn mark_delivery_refused(
     if ids.is_empty() {
         return Ok(0);
     }
+    let reason = jsonb::text(reason);
     let refused = sqlx::query!(
         "UPDATE session_job_deliveries          SET state = 'refused', claimed_by = NULL, claimed_at = NULL,              refused_reason = $3, refused_at = now()          WHERE session_id = $1 AND id = ANY($2::text[]) AND state IN ('pending', 'claimed')          RETURNING job_id",
         session.as_str(),
         ids as &[&str],
-        reason
+        reason.as_ref()
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -613,7 +615,7 @@ pub async fn mark_delivery_refused(
         "UPDATE session_jobs          SET delivery_error = $3, updated_at = now()          WHERE session_id = $1 AND id = ANY($2::text[])",
         session.as_str(),
         &job_ids as &[&str],
-        reason
+        reason.as_ref()
     )
     .execute(&mut *conn)
     .await?;
@@ -745,12 +747,13 @@ pub async fn acknowledge(
 /// Claimed completions stay claimed: a turn that already holds them must
 /// finish or be reconciled by its owner. Returns how many rows changed.
 pub async fn suppress(conn: &mut PgConnection, session: &SessionId, reason: &str) -> Result<u64> {
+    let reason = jsonb::text(reason);
     let result = sqlx::query!(
         "UPDATE session_job_deliveries \
          SET state = 'suppressed', suppressed_reason = $2 \
          WHERE session_id = $1 AND state = 'pending'",
         session.as_str(),
-        reason
+        reason.as_ref()
     )
     .execute(conn)
     .await?;
@@ -909,7 +912,7 @@ pub async fn register_agent_call(
             value: job.id.clone(),
         });
     }
-    let id = scoped_job_id(session, &job.generation, &job.native_id);
+    let id = scoped_job_id(session, &job.generation, &jsonb::text(&job.native_id));
     if let Some(existing) = load_job(conn, session, &id).await? {
         return Ok(existing);
     }
@@ -1000,8 +1003,8 @@ pub async fn settle_agent_call(
     .bind(session.as_str())
     .bind(&id)
     .bind(state_text(state))
-    .bind(summary)
-    .bind(Value::String(result))
+    .bind(jsonb::text_opt(summary.as_deref()).as_deref())
+    .bind(jsonb::value(&Value::String(result))?.as_ref())
     .fetch_one(&mut *conn)
     .await?;
     let job = job_from(updated)?;
@@ -1116,12 +1119,13 @@ async fn event_job(
     generation: &str,
     event_id: &str,
 ) -> Result<Option<BackgroundJob>> {
+    let event_id = jsonb::text(event_id);
     let job_id = sqlx::query_scalar!(
         "SELECT job_id FROM session_job_events \
          WHERE session_id = $1 AND generation = $2 AND event_id = $3",
         session.as_str(),
         generation,
-        event_id
+        event_id.as_ref()
     )
     .fetch_optional(&mut *conn)
     .await?;
@@ -1137,6 +1141,7 @@ async fn parent_exists(
     generation: &str,
     parent: &str,
 ) -> Result<bool> {
+    let parent = jsonb::text(parent);
     let exists = sqlx::query_scalar!(
         r#"SELECT EXISTS (
                SELECT 1 FROM session_jobs
@@ -1144,7 +1149,7 @@ async fn parent_exists(
            ) AS "exists!""#,
         session.as_str(),
         generation,
-        parent
+        parent.as_ref()
     )
     .fetch_one(conn)
     .await?;
@@ -1162,9 +1167,11 @@ async fn insert_job(
         .and_then(|cursor| i64::try_from(cursor).ok());
     let output = job.output_snapshot.as_ref();
     let output_base = output.and_then(|snapshot| i64::try_from(snapshot.base_cursor).ok());
-    let output_text = output.map(|snapshot| snapshot.text.as_str());
+    let output_text = output.map(|snapshot| jsonb::text(&snapshot.text));
     let output_eof = output.is_some_and(|snapshot| snapshot.eof);
-    let id = scoped_job_id(session, &job.generation, &job.native_id);
+    let native_id = jsonb::text(&job.native_id);
+    let id = scoped_job_id(session, &job.generation, &native_id);
+    let result = jsonb::value_opt(job.result.as_ref())?;
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "INSERT INTO session_jobs ( ",
         "id, org_id, session_id, generation, native_id, revision, kind, mode, ",
@@ -1180,27 +1187,27 @@ async fn insert_job(
     .bind(org)
     .bind(session.as_str())
     .bind(&job.generation)
-    .bind(&job.native_id)
+    .bind(native_id.as_ref())
     .bind(kind_text(job.kind))
     .bind(mode_text(job.mode))
     .bind(&job.origin_task)
     .bind(i32::try_from(job.origin_turn).unwrap_or(i32::MAX))
-    .bind(&job.parent_tool_call_id)
-    .bind(&job.parent_job_id)
-    .bind(&job.label)
+    .bind(jsonb::text(&job.parent_tool_call_id).as_ref())
+    .bind(jsonb::text_opt(job.parent_job_id.as_deref()).as_deref())
+    .bind(jsonb::text(&job.label).as_ref())
     .bind(state_text(job.state))
     .bind(job.created_at)
     .bind(job.started_at)
     .bind(job.ended_at)
-    .bind(&job.command)
-    .bind(&job.cwd)
+    .bind(jsonb::text_opt(job.command.as_deref()).as_deref())
+    .bind(jsonb::text_opt(job.cwd.as_deref()).as_deref())
     .bind(job.exit_code)
-    .bind(&job.summary)
-    .bind(&job.result)
+    .bind(jsonb::text_opt(job.summary.as_deref()).as_deref())
+    .bind(result.as_deref())
     .bind(cursor)
-    .bind(&job.delivery_error)
+    .bind(jsonb::text_opt(job.delivery_error.as_deref()).as_deref())
     .bind(output_base)
-    .bind(output_text)
+    .bind(output_text.as_deref())
     .bind(output_eof)
     .bind(
         job.child_task
@@ -1240,6 +1247,8 @@ async fn advance(
             .output_snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.eof);
+    let output_text = output_text.map(jsonb::text);
+    let result = jsonb::value_opt(next.result.as_ref())?;
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "UPDATE session_jobs SET ",
         "revision = revision + 1, state = CASE WHEN state = 'stopping' AND $3 = 'running' THEN 'stopping' ELSE $3 END, mode = COALESCE($4, mode), ",
@@ -1257,18 +1266,18 @@ async fn advance(
     .bind(&existing.id)
     .bind(state_text(next.state))
     .bind(mode_text(next.mode))
-    .bind(&next.label)
+    .bind(jsonb::text(&next.label).as_ref())
     .bind(next.started_at)
     .bind(next.ended_at.or(terminal_stamp(next)))
-    .bind(&next.command)
-    .bind(&next.cwd)
+    .bind(jsonb::text_opt(next.command.as_deref()).as_deref())
+    .bind(jsonb::text_opt(next.cwd.as_deref()).as_deref())
     .bind(next.exit_code)
-    .bind(&next.summary)
-    .bind(&next.result)
+    .bind(jsonb::text_opt(next.summary.as_deref()).as_deref())
+    .bind(result.as_deref())
     .bind(cursor)
-    .bind(&next.delivery_error)
+    .bind(jsonb::text_opt(next.delivery_error.as_deref()).as_deref())
     .bind(output_base)
-    .bind(output_text)
+    .bind(output_text.as_deref())
     .bind(output_eof)
     .fetch_one(conn)
     .await?;
@@ -1300,6 +1309,8 @@ async fn enrich(
             .output_snapshot
             .as_ref()
             .is_some_and(|snapshot| snapshot.eof);
+    let output_text = output_text.map(jsonb::text);
+    let result = jsonb::value_opt(next.result.as_ref())?;
     let row = sqlx::query_as::<_, JobSql>(concat!(
         "UPDATE session_jobs SET ",
         "revision = revision + 1, ",
@@ -1315,15 +1326,15 @@ async fn enrich(
     ))
     .bind(session.as_str())
     .bind(&existing.id)
-    .bind(&next.summary)
-    .bind(&next.result)
+    .bind(jsonb::text_opt(next.summary.as_deref()).as_deref())
+    .bind(result.as_deref())
     .bind(cursor)
     .bind(next.exit_code)
-    .bind(&next.command)
-    .bind(&next.cwd)
+    .bind(jsonb::text_opt(next.command.as_deref()).as_deref())
+    .bind(jsonb::text_opt(next.cwd.as_deref()).as_deref())
     .bind(state_text(existing.state))
     .bind(output_base)
-    .bind(output_text)
+    .bind(output_text.as_deref())
     .bind(output_eof)
     .fetch_one(conn)
     .await?;
@@ -1368,7 +1379,12 @@ fn validate_output_window(
     };
     let existing_end = snapshot_end(existing)?;
     let next_end = snapshot_end(next)?;
-    if next.base_cursor < existing.base_cursor || next_end < existing_end {
+    // The stored tail holds three-byte U+FFFD where the report held a one-byte
+    // NUL, so the reported end can be this far behind the stored one.
+    let replaced = existing.text.matches('\u{FFFD}').count() as u64;
+    if next.base_cursor < existing.base_cursor
+        || next_end < existing_end.saturating_sub(2 * replaced)
+    {
         return Err(StoreError::InvalidValue {
             entity: "session job output snapshot",
             value: format!(
@@ -1401,6 +1417,7 @@ async fn record_event(
     report: &JobReport,
     job_id: &str,
 ) -> Result<()> {
+    let event_id = jsonb::text(&report.event_id);
     sqlx::query!(
         "INSERT INTO session_job_events (session_id, org_id, generation, event_id, job_id) \
          VALUES ($1, $2, $3, $4, $5) \
@@ -1408,7 +1425,7 @@ async fn record_event(
         session.as_str(),
         org,
         report.generation,
-        report.event_id,
+        event_id.as_ref(),
         job_id
     )
     .execute(conn)

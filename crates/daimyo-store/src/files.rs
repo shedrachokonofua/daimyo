@@ -48,6 +48,7 @@ pub struct NewFile {
 /// A key another principal already owns is left untouched and reported as
 /// `false`, so the caller can answer `conflict` instead of taking it over.
 pub async fn insert(conn: &mut PgConnection, org_id: &str, file: &NewFile) -> Result<bool> {
+    let content_type = crate::jsonb::text_opt(file.content_type.as_deref());
     let inserted = sqlx::query_scalar!(
         r#"
         INSERT INTO files (org_id, key, owner, project, content_type, expires_at)
@@ -64,7 +65,7 @@ pub async fn insert(conn: &mut PgConnection, org_id: &str, file: &NewFile) -> Re
         file.key,
         file.owner,
         file.project,
-        file.content_type,
+        content_type.as_deref(),
         file.expires_at,
     )
     .fetch_optional(conn)

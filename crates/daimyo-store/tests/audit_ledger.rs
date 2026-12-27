@@ -314,14 +314,19 @@ async fn concurrent_appends_never_block_on_slow_commit() {
     .expect("create deferred trigger");
 
     let n = 16_usize;
-    let url = Arc::new(owner_url.clone());
+    // Open all connections before starting the timer so connection setup does
+    // not count against the commit-concurrency window.
+    let mut conns = Vec::with_capacity(n);
+    for _ in 0..n {
+        conns.push(PgConnection::connect(&owner_url).await.expect("connect"));
+    }
+
     let barrier = Arc::new(Barrier::new(n));
+    let start = Instant::now();
     let mut handles = Vec::with_capacity(n);
-    for i in 0..n {
-        let url = Arc::clone(&url);
+    for (i, mut conn) in conns.into_iter().enumerate() {
         let barrier = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
-            let mut conn = PgConnection::connect(url.as_str()).await.expect("connect");
             barrier.wait().await;
             let mut tx = conn.begin().await.expect("begin");
             audit::append_in(&mut tx, &record("seven30", &format!("concurrent-{i}")))
@@ -331,7 +336,6 @@ async fn concurrent_appends_never_block_on_slow_commit() {
         }));
     }
 
-    let start = Instant::now();
     for handle in handles {
         handle.await.expect("join");
     }

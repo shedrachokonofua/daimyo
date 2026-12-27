@@ -196,6 +196,8 @@ pub(crate) async fn grant(conn: &mut PgConnection, id: &str) -> Result<LeaseRow>
 /// waiter is queued for a conflicting resource, else queued. A repeated
 /// request under the same holder name returns the existing row.
 pub async fn acquire(conn: &mut PgConnection, req: &Request) -> Result<LeaseRow> {
+    let resource = crate::jsonb::text(&req.resource);
+    let holder_name = crate::jsonb::text(&req.holder_name);
     lock_scope(conn, &req.org_id, &req.scope_kind, &req.scope_id).await?;
     if let Some(existing) = sqlx::query(concat!(
         "SELECT ",
@@ -203,7 +205,7 @@ pub async fn acquire(conn: &mut PgConnection, req: &Request) -> Result<LeaseRow>
         " FROM leases WHERE holder_instance = $1 AND holder_name = $2"
     ))
     .bind(&req.holder_instance)
-    .bind(&req.holder_name)
+    .bind(holder_name.as_ref())
     .fetch_optional(&mut *conn)
     .await?
     {
@@ -218,11 +220,11 @@ pub async fn acquire(conn: &mut PgConnection, req: &Request) -> Result<LeaseRow>
     .bind(&req.org_id)
     .bind(&req.scope_kind)
     .bind(&req.scope_id)
-    .bind(&req.resource)
+    .bind(resource.as_ref())
     .bind(&req.mode)
     .bind(req.capacity)
     .bind(&req.holder_instance)
-    .bind(&req.holder_name)
+    .bind(holder_name.as_ref())
     .bind(&req.release_on)
     .bind(req.ttl_secs)
     .execute(&mut *conn)
@@ -233,8 +235,8 @@ pub async fn acquire(conn: &mut PgConnection, req: &Request) -> Result<LeaseRow>
     let (held, waiting): (Vec<_>, Vec<_>) = rows.into_iter().partition(|l| l.status == "held");
     if !waiting
         .iter()
-        .any(|l| l.id != req.id && conflicts(&l.resource, &req.resource))
-        && grantable(&req.mode, &req.resource, req.capacity, &held)
+        .any(|l| l.id != req.id && conflicts(&l.resource, &resource))
+        && grantable(&req.mode, &resource, req.capacity, &held)
     {
         return grant(conn, &req.id).await;
     }
@@ -278,6 +280,8 @@ pub async fn acquire_for_workflow(
     resource: &str,
     release: daimyo_types::crd::WorkflowLeaseRelease,
 ) -> Result<Option<LeaseRow>> {
+    let resource = crate::jsonb::text(resource);
+    let resource = resource.as_ref();
     let (org, project): (String, String) = sqlx::query_as(
         "SELECT org_id,project FROM workflow_runs WHERE id=$1 AND state='running' FOR UPDATE",
     )
@@ -368,6 +372,8 @@ pub async fn release(
     name: Option<&str>,
     release_on: Option<&str>,
 ) -> Result<Vec<LeaseRow>> {
+    let name = crate::jsonb::text_opt(name);
+    let name = name.as_deref();
     let scopes: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT DISTINCT org_id, scope_kind, scope_id FROM leases WHERE holder_instance = $1 \
          AND ($2::text IS NULL OR holder_name = $2) AND ($3::text IS NULL OR release_on = $3)",
@@ -406,7 +412,7 @@ pub async fn active_token(
           AND (expires_at IS NULL OR expires_at>clock_timestamp())",
     )
     .bind(instance)
-    .bind(name)
+    .bind(crate::jsonb::text(name).as_ref())
     .fetch_optional(conn)
     .await?)
 }
@@ -426,7 +432,7 @@ pub async fn lock_fence(
          AND fencing_token = $3 AND status = 'held' FOR SHARE",
     )
     .bind(org)
-    .bind(resource)
+    .bind(crate::jsonb::text(resource).as_ref())
     .bind(token)
     .fetch_optional(conn)
     .await?;
@@ -452,7 +458,7 @@ pub async fn fence_holder(
          FOR SHARE OF l",
     )
     .bind(org)
-    .bind(resource)
+    .bind(crate::jsonb::text(resource).as_ref())
     .bind(token)
     .fetch_optional(conn)
     .await?;

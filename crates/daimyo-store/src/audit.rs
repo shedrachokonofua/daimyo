@@ -32,6 +32,7 @@ use daimyo_types::events::{AUDIT_V1, CloudEvent, audit_subject};
 use daimyo_types::ids::OrgName;
 
 use crate::error::{Result, StoreError};
+use crate::jsonb;
 use crate::lock::LockKey;
 use crate::log_wake::LogWake;
 use crate::store::Store;
@@ -226,8 +227,14 @@ async fn insert_unlinked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<A
     let detail = if rec.detail.is_null() {
         json!({})
     } else {
-        rec.detail.clone()
+        jsonb::value(&rec.detail)?.into_owned()
     };
+    let principal = jsonb::text(&rec.principal);
+    let act = jsonb::value_opt(rec.act.as_ref())?;
+    let action = jsonb::text(&rec.action);
+    let resource = jsonb::text(&rec.resource);
+    let policy_ids = jsonb::texts(&rec.policy_ids);
+    let request_id = jsonb::text_opt(rec.request_id.as_deref());
 
     let id: i64 = sqlx::query_scalar(
         r#"
@@ -241,13 +248,13 @@ async fn insert_unlinked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<A
     )
     .bind(rec.org.as_str())
     .bind(ts)
-    .bind(&rec.principal)
-    .bind(rec.act.clone())
-    .bind(&rec.action)
-    .bind(&rec.resource)
+    .bind(principal.as_ref())
+    .bind(act.as_deref())
+    .bind(action.as_ref())
+    .bind(resource.as_ref())
     .bind(decision)
-    .bind(&rec.policy_ids)
-    .bind(rec.request_id.clone())
+    .bind(policy_ids.as_ref())
+    .bind(request_id.as_deref())
     .bind(&detail)
     .bind(CHAIN_VERSION)
     .fetch_one(&mut *conn)
@@ -258,13 +265,13 @@ async fn insert_unlinked(conn: &mut PgConnection, rec: &AuditRecord) -> Result<A
         seq: None,
         org: rec.org.to_string(),
         ts,
-        principal: rec.principal.clone(),
-        act: rec.act.clone(),
-        action: rec.action.clone(),
-        resource: rec.resource.clone(),
+        principal: principal.into_owned(),
+        act: act.map(|act| act.into_owned()),
+        action: action.into_owned(),
+        resource: resource.into_owned(),
         decision: decision.to_owned(),
-        policy_ids: rec.policy_ids.clone(),
-        request_id: rec.request_id.clone(),
+        policy_ids: policy_ids.into_owned(),
+        request_id: request_id.map(|id| id.into_owned()),
         detail,
         prev_hash: None,
         hash: None,

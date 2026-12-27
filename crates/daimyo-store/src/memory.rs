@@ -20,6 +20,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// Origin value for a user-owned memory document.
 pub const ORIGIN_USER: &str = "user";
@@ -101,6 +102,8 @@ pub struct NewStore {
 /// has is left untouched, so the caller can answer `conflict` instead of
 /// taking another project's store over.
 pub async fn insert_store(conn: &mut PgConnection, org_id: &str, store: &NewStore) -> Result<bool> {
+    let description = jsonb::text_opt(store.description.as_deref());
+    let upkeep = jsonb::value(&store.upkeep)?;
     let inserted = sqlx::query_scalar!(
         r#"
         INSERT INTO memory_stores (org_id, name, project, description, search, upkeep, owner, created_by)
@@ -111,9 +114,9 @@ pub async fn insert_store(conn: &mut PgConnection, org_id: &str, store: &NewStor
         org_id,
         store.name,
         store.project,
-        store.description,
+        description.as_deref(),
         store.search,
-        store.upkeep,
+        upkeep.as_ref(),
         store.owner,
         store.created_by,
     )
@@ -176,6 +179,7 @@ pub async fn attach(
     access: &str,
     instructions: Option<&str>,
 ) -> Result<()> {
+    let instructions = jsonb::text_opt(instructions);
     sqlx::query!(
         r#"
         INSERT INTO memory_attachments (org_id, workload_kind, workload_id, store, access, instructions)
@@ -188,7 +192,7 @@ pub async fn attach(
         id,
         store,
         access,
-        instructions,
+        instructions.as_deref(),
     )
     .execute(conn)
     .await?;
@@ -302,11 +306,12 @@ pub async fn set_store_upkeep(
     name: &str,
     upkeep: &Value,
 ) -> Result<bool> {
+    let upkeep = jsonb::value(upkeep)?;
     let updated = sqlx::query!(
         "UPDATE memory_stores SET upkeep = $3 WHERE org_id = $1 AND name = $2",
         org_id,
         name,
-        upkeep,
+        upkeep.as_ref(),
     )
     .execute(conn)
     .await?;
@@ -1415,6 +1420,7 @@ pub async fn replace_chunks(
     .execute(&mut *conn)
     .await?;
     for (index, chunk) in chunks.into_iter().enumerate() {
+        let content = jsonb::text(&chunk.content);
         sqlx::query!(
             r#"
             INSERT INTO memory_chunks
@@ -1427,7 +1433,7 @@ pub async fn replace_chunks(
             path,
             index as i32,
             version,
-            chunk.content,
+            content.as_ref(),
             &chunk.embedding,
         )
         .execute(&mut *conn)
@@ -1806,6 +1812,7 @@ pub struct NewDream {
 
 /// Records a new dream.
 pub async fn insert_dream(conn: &mut PgConnection, dream: &NewDream) -> Result<()> {
+    let instructions = jsonb::text_opt(dream.instructions.as_deref());
     sqlx::query!(
         r#"
         INSERT INTO memory_dreams
@@ -1818,7 +1825,7 @@ pub async fn insert_dream(conn: &mut PgConnection, dream: &NewDream) -> Result<(
         dream.project,
         dream.namespace,
         dream.since,
-        dream.instructions,
+        instructions.as_deref(),
         dream.auto_apply,
         dream.created_by,
         dream.kind,
@@ -2027,6 +2034,7 @@ pub async fn set_dream_state(
     task_id: Option<&str>,
     error: Option<&str>,
 ) -> Result<bool> {
+    let error = jsonb::text_opt(error);
     let updated = sqlx::query_scalar!(
         r#"
         UPDATE memory_dreams
@@ -2044,7 +2052,7 @@ pub async fn set_dream_state(
         to,
         agent,
         task_id,
-        error,
+        error.as_deref(),
     )
     .fetch_optional(conn)
     .await?;
@@ -2061,6 +2069,7 @@ pub async fn set_dream_candidate(
     approval_id: Option<&str>,
     state: &str,
 ) -> Result<bool> {
+    let candidate = jsonb::value(candidate)?;
     let updated = sqlx::query_scalar!(
         r#"
         UPDATE memory_dreams
@@ -2073,7 +2082,7 @@ pub async fn set_dream_candidate(
         "#,
         org_id,
         id,
-        candidate,
+        candidate.as_ref(),
         approval_id,
         state,
     )
@@ -2094,6 +2103,7 @@ pub async fn set_dream_applied(
     applied: i64,
     error: Option<&str>,
 ) -> Result<bool> {
+    let error = jsonb::text_opt(error);
     let updated = sqlx::query_scalar!(
         r#"
         UPDATE memory_dreams
@@ -2106,7 +2116,7 @@ pub async fn set_dream_applied(
         from,
         to,
         applied,
-        error,
+        error.as_deref(),
     )
     .fetch_optional(conn)
     .await?;
@@ -2122,11 +2132,12 @@ pub async fn set_dream_versions(
     id: &str,
     versions: &Value,
 ) -> Result<()> {
+    let versions = jsonb::value(versions)?;
     sqlx::query!(
         "UPDATE memory_dreams SET versions = $3, updated_at = now() WHERE org_id = $1 AND id = $2",
         org_id,
         id,
-        versions,
+        versions.as_ref(),
     )
     .execute(conn)
     .await?;

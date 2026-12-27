@@ -18,6 +18,7 @@ pub async fn get(
     scope: &str,
     key: &str,
 ) -> Result<Option<String>> {
+    let key = crate::jsonb::text(key);
     let row = sqlx::query_scalar!(
         r#"
         SELECT resource_id
@@ -26,7 +27,7 @@ pub async fn get(
         "#,
         org_id,
         scope,
-        key
+        key.as_ref()
     )
     .fetch_optional(conn)
     .await?;
@@ -41,6 +42,8 @@ pub async fn insert(
     key: &str,
     resource_id: &str,
 ) -> Result<()> {
+    let key = crate::jsonb::text(key);
+    let resource_id = crate::jsonb::text(resource_id);
     sqlx::query!(
         r#"
         INSERT INTO idempotency_keys (org_id, scope, principal, key, resource_id)
@@ -49,8 +52,8 @@ pub async fn insert(
         "#,
         org_id,
         scope,
-        key,
-        resource_id
+        key.as_ref(),
+        resource_id.as_ref()
     )
     .execute(conn)
     .await?;
@@ -113,7 +116,10 @@ pub async fn claim(
     resource_id: &str,
     request_hash: &str,
 ) -> Result<Claim> {
+    // The digest is of the client's own key: admission lookups send that.
     let digest = key_digest(key.key);
+    let stored_key = crate::jsonb::text(key.key);
+    let resource_id = crate::jsonb::text(resource_id);
     loop {
         let inserted: Option<String> = sqlx::query_scalar(
             r#"
@@ -126,8 +132,8 @@ pub async fn claim(
         .bind(key.org_id)
         .bind(key.scope)
         .bind(key.principal)
-        .bind(key.key)
-        .bind(resource_id)
+        .bind(stored_key.as_ref())
+        .bind(resource_id.as_ref())
         .bind(request_hash)
         .bind(&digest)
         .fetch_optional(&mut *conn)
@@ -145,7 +151,7 @@ pub async fn claim(
         .bind(key.org_id)
         .bind(key.scope)
         .bind(key.principal)
-        .bind(key.key)
+        .bind(stored_key.as_ref())
         .fetch_optional(&mut *conn)
         .await?;
         // `None`: the holder released the key between the two statements, so
@@ -176,7 +182,7 @@ pub async fn held_with_hash(
     .bind(key.org_id)
     .bind(key.scope)
     .bind(key.principal)
-    .bind(key.key)
+    .bind(crate::jsonb::text(key.key).as_ref())
     .fetch_optional(conn)
     .await?;
     Ok(row)
@@ -298,6 +304,8 @@ pub async fn backfill_key_digest_batch(conn: &mut PgConnection, batch_size: i64)
 /// A request that was refused (a quota or budget rejection) must not keep its
 /// key, or a retry of it would be answered with the refusal forever.
 pub async fn release(conn: &mut PgConnection, key: KeyRef<'_>, resource_id: &str) -> Result<()> {
+    let stored_key = crate::jsonb::text(key.key);
+    let resource_id = crate::jsonb::text(resource_id);
     sqlx::query!(
         r#"
         DELETE FROM idempotency_keys
@@ -306,8 +314,8 @@ pub async fn release(conn: &mut PgConnection, key: KeyRef<'_>, resource_id: &str
         key.org_id,
         key.scope,
         key.principal,
-        key.key,
-        resource_id
+        stored_key.as_ref(),
+        resource_id.as_ref()
     )
     .execute(conn)
     .await?;
@@ -320,6 +328,7 @@ pub async fn release(conn: &mut PgConnection, key: KeyRef<'_>, resource_id: &str
 /// that re-attaches to what an earlier attempt created (a grader after a
 /// restart) needs it even when the request's deadline has moved on.
 pub async fn held(conn: &mut PgConnection, key: KeyRef<'_>) -> Result<Option<String>> {
+    let stored_key = crate::jsonb::text(key.key);
     let row = sqlx::query_scalar!(
         r#"
         SELECT resource_id
@@ -329,7 +338,7 @@ pub async fn held(conn: &mut PgConnection, key: KeyRef<'_>) -> Result<Option<Str
         key.org_id,
         key.scope,
         key.principal,
-        key.key
+        stored_key.as_ref()
     )
     .fetch_optional(conn)
     .await?;

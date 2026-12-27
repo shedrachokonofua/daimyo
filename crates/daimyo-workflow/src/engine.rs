@@ -2248,6 +2248,8 @@ impl PendingCall {
                 match result {
                     Ok(execution) => {
                         // Persist only the existing redacted request projection.
+                        let input =
+                            daimyo_store::jsonb::value(&execution.input).map_err(into_problem)?;
                         sqlx::query(
                             "UPDATE workflow_steps SET input=$4
                                      WHERE workflow_run_id=$1 AND step_path=$2
@@ -2256,7 +2258,7 @@ impl PendingCall {
                         .bind(&run.id)
                         .bind(&row.step_path)
                         .bind(row.attempt)
-                        .bind(execution.input)
+                        .bind(&*input)
                         .execute(&mut *tx)
                         .await
                         .map_err(into_problem)?;

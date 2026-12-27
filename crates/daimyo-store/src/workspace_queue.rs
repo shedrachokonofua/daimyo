@@ -127,7 +127,7 @@ pub async fn set_waiting(
     )
     .bind(sandbox)
     .bind(waiting.map(|(what, _)| what.as_str()))
-    .bind(waiting.map(|(_, reason)| reason))
+    .bind(crate::jsonb::text_opt(waiting.map(|(_, reason)| reason)).as_deref())
     .fetch_optional(conn)
     .await?
     .unwrap_or(false))

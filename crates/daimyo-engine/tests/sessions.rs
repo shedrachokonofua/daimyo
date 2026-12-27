@@ -1337,6 +1337,191 @@ async fn a_turn_whose_tool_result_carries_content_blocks_succeeds_with_its_full_
     assert_eq!(tool_result["result"][1]["mimeType"], json!("image/png"));
 }
 
+#[derive(Clone, Default)]
+struct CaptureLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CaptureLog {
+    fn lines(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn wait_for(&self, needle: &str) -> Vec<String> {
+        for _ in 0..200 {
+            let matching: Vec<String> = self
+                .lines()
+                .into_iter()
+                .filter(|line| line.contains(needle))
+                .collect();
+            if !matching.is_empty() {
+                return matching;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn a_turn_whose_output_holds_nul_succeeds_with_one_row_per_event() {
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let deps = deps_with(&harness, RecordingBackend::new(), false).await;
+    let created = Sessions::new(deps.clone())
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"n": 1, "emitNul": true}))),
+        )
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn(&harness, &created.id, |turn| {
+        numbered(turn, 1) && turn.state == TaskState::Succeeded
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    let turn = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(turn.result, Some(json!({"text": "made\u{FFFD}up"})));
+
+    let task = turn.task_id().unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let rows = daimyo_store::task_events::list_after(&mut conn, &task, None, 100)
+        .await
+        .unwrap();
+    let sequences: Vec<i64> = rows.iter().map(|row| row.sequence).collect();
+    assert_eq!(sequences, (1..=rows.len() as i64).collect::<Vec<_>>());
+    let progress_rows: Vec<&daimyo_store::task_events::EventRow> = rows
+        .iter()
+        .filter(|row| row.event.r#type == daimyo_types::events::TASK_EVENT_V1)
+        .collect();
+    assert_eq!(
+        progress_rows.len(),
+        2,
+        "one row per emitted event: {progress_rows:?}"
+    );
+    assert_eq!(progress_rows[0].event.data["type"], "text");
+    assert_eq!(
+        progress_rows[1].event.data["result"],
+        json!([{
+            "a\u{FFFD}b": "made\u{FFFD}up",
+            "literal": "made\\u0000up",
+            "sentinel-key-7f3a": "made\u{FFFD}up"
+        }])
+    );
+    let tool_seq = progress_rows[1].sequence;
+    let replayed = daimyo_store::task_events::list_after(&mut conn, &task, Some(tool_seq), 100)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    let tool_index = rows
+        .iter()
+        .position(|row| row.sequence == tool_seq)
+        .unwrap();
+    assert_eq!(replayed, rows[tool_index + 1..]);
+
+    let replaced = log
+        .wait_for("replaced NUL characters in a stored task event")
+        .await;
+    assert_eq!(replaced.len(), 1, "{replaced:?}");
+    for field in [
+        format!("task_id=\"{task}\""),
+        "event_type=\"tool_result\"".to_owned(),
+        format!("sequence=\"{tool_seq}\""),
+    ] {
+        assert!(replaced[0].contains(&field), "{field} in {}", replaced[0]);
+    }
+    assert!(
+        !replaced[0].contains("sentinel-key-7f3a"),
+        "{}",
+        replaced[0]
+    );
+    assert!(!replaced[0].contains("made"), "{}", replaced[0]);
+    assert!(!replaced[0].contains("a\u{FFFD}b"), "{}", replaced[0]);
+}
+
+#[tokio::test]
+async fn a_turn_whose_output_has_colliding_keys_retries_without_logging_the_sentinel() {
+    let log = CaptureLog::default();
+    let writer = log.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let deps = deps_with(&harness, RecordingBackend::new(), false).await;
+    let created = Sessions::new(deps.clone())
+        .create(
+            &harness.principal(),
+            &harness.create(Some(json!({"n": 1, "emitCollidingNul": true}))),
+        )
+        .await
+        .expect("created");
+    let (engine, shutdown) = start(deps);
+    let retries = log.wait_for("session supervision failed, retrying").await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    assert!(
+        !retries.is_empty(),
+        "expected retry warning: {:?}",
+        log.lines()
+    );
+    assert!(
+        retries
+            .iter()
+            .any(|line| line.contains("replacing NUL characters made two object keys collide")),
+        "{retries:?}"
+    );
+    for line in log.lines() {
+        assert!(!line.contains("sentinel-key-7f3a"), "{line}");
+    }
+
+    let turns = harness.turns(&created.id).await;
+    let turn = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert!(
+        !turn.state.is_terminal(),
+        "collision must keep existing retry policy, got {:?}",
+        turn.state
+    );
+    let task = turn.task_id().unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let rows = daimyo_store::task_events::list_after(&mut conn, &task, None, 100)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert!(
+        rows.iter()
+            .all(|row| row.event.data["type"] != json!("tool_result")),
+        "colliding event must not commit: {rows:?}"
+    );
+}
+
 #[tokio::test]
 async fn monthly_budget_checks_new_session_turns_but_allows_replays() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(3600), 3).await;

@@ -2143,12 +2143,15 @@ impl Guard {
             None => self.turn_message(turn, resumed).await?,
         };
         self.resume = None;
-        let context = serde_json::to_value(SessionDelivery {
+        let context = daimyo_store::jsonb::encode(&SessionDelivery {
             resumed,
-            message: Some(message.clone()),
+            message: Some(message),
             durable_resume_pending,
         })
         .map_err(|e| e.to_string())?;
+        // Send what is stored, so a resend of this delivery id is identical.
+        let message: TaskMessage =
+            serde_json::from_value(context["message"].clone()).map_err(|e| e.to_string())?;
         let mut tx = self
             .deps
             .store
@@ -2368,7 +2371,10 @@ impl Guard {
             .await
             .map_err(|err| err.to_string())?;
         let opening = match stream.next().await {
-            Some(Ok(StreamItem::Started { task_id })) if task_id == a2a_task_id => {
+            Some(Ok(StreamItem::Started { task_id }))
+                if daimyo_store::jsonb::text(&task_id)
+                    == daimyo_store::jsonb::text(a2a_task_id) =>
+            {
                 StreamItem::Started { task_id }
             }
             Some(Ok(_)) => {
@@ -3238,7 +3244,7 @@ impl Guard {
              updated_at = now() WHERE id = $1",
         )
         .bind(task.as_str())
-        .bind(a2a_task_id)
+        .bind(&*daimyo_store::jsonb::text(a2a_task_id))
         .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
@@ -3578,7 +3584,7 @@ impl Guard {
             crate::session::context::Policy::Compact => {
                 let seen = self.history().await?;
                 Some(
-                    serde_json::to_value(crate::session::context::digest(&seen, number))
+                    daimyo_store::jsonb::encode(&crate::session::context::digest(&seen, number))
                         .map_err(|e| e.to_string())?,
                 )
             }
@@ -6594,7 +6600,12 @@ async fn record_workspace(
     )
     .await
     .map_err(|e| e.to_string())?;
-    let watermark = position.map(|position| json!({"workspace": key, "position": position}));
+    let watermark = position
+        .map(|position| {
+            daimyo_store::jsonb::encode(&json!({"workspace": key, "position": position}))
+        })
+        .transpose()
+        .map_err(|e| e.to_string())?;
     sqlx::query("UPDATE sessions SET workspace_journal_position = $2 WHERE id = $1")
         .bind(session.as_str())
         .bind(watermark)

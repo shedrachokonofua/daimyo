@@ -15,6 +15,7 @@ use sqlx::Row;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// A finished turn in the indexer's queue.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,6 +183,7 @@ pub async fn index_turn(
         None => ("task", turn.task_id.as_str()),
     };
     for (index, chunk) in chunks.into_iter().enumerate() {
+        let content = jsonb::text(&chunk.content);
         sqlx::query!(
             r#"
             INSERT INTO transcript_chunks
@@ -199,7 +201,7 @@ pub async fn index_turn(
             turn.task_id,
             turn.ended_at,
             index as i32,
-            chunk.content,
+            content.as_ref(),
             &chunk.embedding,
         )
         .execute(&mut *conn)
@@ -258,7 +260,7 @@ pub async fn index_turn_without_embeddings(
         .bind(&turn.task_id)
         .bind(turn.ended_at)
         .bind(index as i32)
-        .bind(content)
+        .bind(jsonb::text(&content).as_ref())
         .execute(&mut *conn)
         .await?;
     }
@@ -563,6 +565,8 @@ pub async fn forget(
     if conversation.is_none() && containing.is_none() && !everything {
         return Ok(Forgotten::default());
     }
+    // Recall holds cleaned text, so the needle is matched in the same form.
+    let containing = jsonb::text_opt(containing);
     let skipped = sqlx::query!(
         r#"
         INSERT INTO transcript_turns (org_id, task_id, chunks)
@@ -582,7 +586,7 @@ pub async fn forget(
         org_id,
         owner,
         conversation,
-        containing,
+        containing.as_deref(),
     )
     .execute(&mut *conn)
     .await?;
@@ -596,7 +600,7 @@ pub async fn forget(
         org_id,
         owner,
         conversation,
-        containing,
+        containing.as_deref(),
     )
     .execute(&mut *conn)
     .await?;
@@ -612,7 +616,7 @@ pub async fn forget(
     .bind(org_id)
     .bind(owner)
     .bind(conversation)
-    .bind(containing)
+    .bind(containing.as_deref())
     .execute(conn)
     .await?;
     Ok(Forgotten {
@@ -635,6 +639,7 @@ pub async fn list_forget_turns(
     if conversation.is_none() && containing.is_none() && !everything {
         return Ok(Vec::new());
     }
+    let containing = jsonb::text_opt(containing);
     let rows = sqlx::query(
         r#"
         SELECT DISTINCT t.id AS task_id,
@@ -663,7 +668,7 @@ pub async fn list_forget_turns(
     .bind(org_id)
     .bind(owner)
     .bind(conversation)
-    .bind(containing)
+    .bind(containing.as_deref())
     .fetch_all(conn)
     .await?;
     rows.into_iter()
@@ -849,10 +854,10 @@ pub async fn insert_tool_calls(
         .bind(turn_seq)
         .bind(call.call_index)
         .bind(turn.ended_at)
-        .bind(&call.tool_name)
+        .bind(jsonb::text(&call.tool_name).as_ref())
         .bind(call.ok)
-        .bind(&call.args_summary)
-        .bind(&call.result_summary)
+        .bind(jsonb::text(&call.args_summary).as_ref())
+        .bind(jsonb::text(&call.result_summary).as_ref())
         .execute(&mut *conn)
         .await?;
     }

@@ -487,6 +487,8 @@ impl DataStores {
         .into_iter()
         .map(to_loro_op)
         .collect();
+        let ops = Value::Array(ops);
+        let ops = daimyo_store::jsonb::value(&ops).map_err(|e| invalid(e.to_string()))?;
         let (version, seq, bytes): (Vec<u8>, i64, i64) = sqlx::query_as(
             "UPDATE doc_crdt SET body = loro.patch(body, $4, $5, $6, $7, $8), seq = seq + 1, \
              updated_at = now() WHERE org_id = $1 AND store = $2 AND doc = $3 \
@@ -495,9 +497,9 @@ impl DataStores {
         .bind(&row.org_id)
         .bind(&row.name)
         .bind(doc)
-        .bind(Value::Array(ops))
-        .bind(actor)
-        .bind(req.message.as_deref())
+        .bind(&*ops)
+        .bind(&*daimyo_store::jsonb::text(actor))
+        .bind(daimyo_store::jsonb::text_opt(req.message.as_deref()).as_deref())
         .bind(read_version)
         .bind(on_stale)
         .fetch_one(&mut *tx)

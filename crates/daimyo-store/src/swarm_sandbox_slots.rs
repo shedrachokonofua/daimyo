@@ -292,8 +292,8 @@ pub async fn declare(
         "UPDATE swarms SET sandbox = $2, sandbox_principal = $3, updated_at = now() WHERE id = $1",
     )
     .bind(swarm)
-    .bind(sandbox)
-    .bind(principal)
+    .bind(crate::jsonb::value_opt(sandbox)?.as_deref())
+    .bind(crate::jsonb::value_opt(principal)?.as_deref())
     .execute(conn)
     .await?;
     Ok(())
@@ -651,7 +651,7 @@ pub async fn fail_save(conn: &mut PgConnection, held: &Slot, error: &str) -> Res
     .bind(&held.sandbox_id)
     .bind(held.slot)
     .bind(held.generation)
-    .bind(error)
+    .bind(crate::jsonb::text(error).as_ref())
     .fetch_optional(conn)
     .await?
     .map(slot)
@@ -678,7 +678,7 @@ pub async fn record_rescue(
     .bind(&rescue.sandbox_id)
     .bind(&rescue.object_key)
     .bind(rescue.bytes)
-    .bind(&rescue.reason)
+    .bind(crate::jsonb::text(&rescue.reason).as_ref())
     .execute(conn)
     .await?;
     Ok(())

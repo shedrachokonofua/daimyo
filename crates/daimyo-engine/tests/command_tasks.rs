@@ -634,6 +634,67 @@ async fn command_task_executes_captures_result_and_emits_zero_cost_feed() {
     );
 }
 
+/// NUL in captured output is replaced in what is stored, while the digest and
+/// byte count stay those of the original seven bytes `made\0up`.
+#[tokio::test]
+async fn command_task_output_with_nul_keeps_its_original_digest_and_byte_count() {
+    // `printf 'made\0up' | sha256sum`
+    const DIGEST: &str = "7048c32bacc05e247e1fc8f7147bd5d57b4d7426d7a8266b02096be6037aa0e4";
+    let backend = Arc::new(FakeBackend::new().with_command_runner(Arc::new(|_, cmd| {
+        if cmd.input["fail"] == json!(true) {
+            return Err(daimyo_launcher::LaunchError::Handle("made\0up".to_owned()));
+        }
+        Ok(daimyo_types::command_task::CommandTaskOutcome {
+            exit_code: 0,
+            class: cmd.class.clone(),
+            image: cmd.image.clone(),
+            result_path: cmd.result_path.clone(),
+            result_digest: Some(DIGEST.to_owned()),
+            result_bytes: Some(7),
+            result: Some(json!("made\0up")),
+            stderr: Some("made\0up".to_owned()),
+        })
+    })));
+    let h = CommandHarness::new(Arc::clone(&backend)).await;
+    h.create_budget("b-nul").await;
+    let admission = Admission::new(Arc::clone(&h.deps));
+    let principal = h.principal();
+    let ok = admission
+        .create_command_task(&principal, &h.sample_request("b-nul", "k-nul"))
+        .await
+        .expect("admitted");
+    let mut request = h.sample_request("b-nul", "k-nul-fail");
+    request.input = json!({"fail": true});
+    let failing = admission
+        .create_command_task(&principal, &request)
+        .await
+        .expect("admitted");
+
+    let shutdown = CancellationToken::new();
+    let engine = Engine::new(Arc::clone(&h.deps));
+    let handle = tokio::spawn({
+        let s = shutdown.clone();
+        async move { engine.run(s).await }
+    });
+    let done = wait_for_state(&admission, &principal, &ok.id, TaskState::Succeeded).await;
+    let failed = wait_for_state(&admission, &principal, &failing.id, TaskState::Failed).await;
+    shutdown.cancel();
+    let _ = handle.await;
+
+    let result = done.result.expect("result captured");
+    assert_eq!(result["result"], json!("made\u{FFFD}up"));
+    assert_eq!(result["stderr"], json!("made\u{FFFD}up"));
+    assert_eq!(result["resultDigest"], json!(DIGEST));
+    assert_eq!(result["resultBytes"], json!(7));
+    let message =
+        sqlx::query_scalar::<_, String>("SELECT failure_message FROM tasks WHERE id = $1")
+            .bind(failed.id.as_str())
+            .fetch_one(&mut *h.store.engine_conn().await.unwrap())
+            .await
+            .unwrap();
+    assert!(message.contains("made\u{FFFD}up"), "{message}");
+}
+
 #[tokio::test]
 async fn command_task_cancel_stops_running_command() {
     let (_gate_tx, gate_rx) = watch::channel(false);

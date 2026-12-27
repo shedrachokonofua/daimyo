@@ -29,11 +29,12 @@ pub async fn put(
     by: &str,
     max: i64,
 ) -> Result<bool> {
+    let name = crate::jsonb::text(&sub.name);
     let held: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM machine_trigger_subscriptions WHERE instance_id = $1 AND name <> $2",
     )
     .bind(&sub.instance_id)
-    .bind(&sub.name)
+    .bind(name.as_ref())
     .fetch_one(&mut *conn)
     .await?;
     if held >= max {
@@ -45,10 +46,10 @@ pub async fn put(
          SET subject = EXCLUDED.subject, filter = EXCLUDED.filter, created_by = EXCLUDED.created_by",
     )
     .bind(&sub.instance_id)
-    .bind(&sub.name)
+    .bind(name.as_ref())
     .bind(org)
-    .bind(&sub.subject)
-    .bind(&sub.filter)
+    .bind(crate::jsonb::text(&sub.subject).as_ref())
+    .bind(crate::jsonb::text_opt(sub.filter.as_deref()).as_deref())
     .bind(by)
     .execute(conn)
     .await?;
@@ -61,7 +62,7 @@ pub async fn delete(conn: &mut PgConnection, instance: &str, name: &str) -> Resu
         "DELETE FROM machine_trigger_subscriptions WHERE instance_id = $1 AND name = $2",
     )
     .bind(instance)
-    .bind(name)
+    .bind(crate::jsonb::text(name).as_ref())
     .execute(conn)
     .await?
     .rows_affected()

@@ -5,6 +5,7 @@ use serde_json::Value;
 use sqlx::postgres::PgConnection;
 
 use crate::error::Result;
+use crate::jsonb;
 
 /// A mirrored `Project` row.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,6 +31,7 @@ pub async fn upsert(
     spec: &Value,
     generation: i64,
 ) -> Result<bool> {
+    let spec = jsonb::value(spec)?;
     let done = sqlx::query!(
         r#"
         INSERT INTO projects (org_id, name, spec, generation, updated_at)
@@ -42,7 +44,7 @@ pub async fn upsert(
         "#,
         org_id,
         name,
-        spec,
+        spec.as_ref(),
         generation
     )
     .execute(conn)
