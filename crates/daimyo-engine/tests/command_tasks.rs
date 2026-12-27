@@ -1661,6 +1661,7 @@ struct RoundTripBackend {
     inner: Arc<FakeBackend>,
     start_takes: Duration,
     starts: AtomicUsize,
+    waiting: tokio::sync::Notify,
     takeover: Option<Takeover>,
 }
 
@@ -1705,6 +1706,7 @@ impl RoundTripBackend {
             inner,
             start_takes,
             starts: AtomicUsize::new(0),
+            waiting: tokio::sync::Notify::new(),
             takeover: None,
         })
     }
@@ -1773,6 +1775,7 @@ impl daimyo_launcher::Backend for RoundTripBackend {
         cmd: &daimyo_types::command_task::CommandTaskSpec,
     ) -> Result<CommandTaskOutcome, daimyo_launcher::LaunchError> {
         tokio::time::sleep(Duration::from_millis(50)).await;
+        self.waiting.notify_waiters();
         self.inner.wait_command(handle, cmd).await
     }
 
@@ -1826,11 +1829,10 @@ async fn adopt_past_deadline(command_exits: bool) -> (TaskState, bool) {
     let h = CommandHarness::new(Arc::clone(&fake)).await;
     h.create_budget("b-outage").await;
     let backend = RoundTripBackend::new(fake, Duration::ZERO);
-    let deps = deps_with(&h, backend, h.deps.cfg.clone());
+    let deps = deps_with(&h, backend.clone(), h.deps.cfg.clone());
     let admission = Admission::new(Arc::clone(&deps));
     let principal = h.principal();
-    let mut request = h.sample_request("b-outage", "k-outage");
-    request.deadline = Duration::from_secs(12);
+    let request = h.sample_request("b-outage", "k-outage");
     let created = admission
         .create_command_task(&principal, &request)
         .await
@@ -1848,17 +1850,38 @@ async fn adopt_past_deadline(command_exits: bool) -> (TaskState, bool) {
     let (shutdown, engine) = start();
     wait_for_state(&admission, &principal, &created.id, TaskState::Running).await;
     shutdown.cancel();
-    let _ = engine.await;
+    engine.await.expect("first engine stopped");
     if command_exits {
         assert!(chrono::Utc::now() < created.deadline, "exits in time");
-        let _ = gate_tx.send(true);
+        gate_tx.send(true).expect("command exits during outage");
     }
-    let left = (created.deadline - chrono::Utc::now())
-        .to_std()
-        .unwrap_or_default();
-    tokio::time::sleep(left + Duration::from_millis(500)).await;
+    // An outage lasts beyond both the task deadline and the old replica's
+    // lease. Simulate the elapsed wall time in the rows the new engine reads.
+    // Shutdown may abort the supervisor before it releases its lease.
+    let expired = sqlx::query(
+        "UPDATE tasks SET deadline = now() - interval '1 minute', lease_expires_at = now() \
+         WHERE id = $1 AND state = 'running' AND backend_handle IS NOT NULL",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut *h.store.engine_conn().await.expect("conn"))
+    .await
+    .expect("expire the task and old lease");
+    assert_eq!(expired.rows_affected(), 1);
 
+    // Listen only for a new wait after shutdown. A result that is already
+    // available must still survive the backend's real round trip.
+    let waiting = backend.waiting.notified();
     let (shutdown, engine) = start();
+    tokio::time::timeout(Duration::from_secs(10), waiting)
+        .await
+        .expect("restarted engine polls the command before timing it out");
+    if !command_exits {
+        // The supervisor has armed its 20s grace timer and the fake is
+        // blocked on the closed gate. Keep time real for database I/O.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+    }
     let row = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let mut conn = h.store.engine_conn().await.expect("conn");
@@ -1876,7 +1899,7 @@ async fn adopt_past_deadline(command_exits: bool) -> (TaskState, bool) {
     .await
     .expect("the adopted task ends");
     shutdown.cancel();
-    let _ = engine.await;
+    engine.await.expect("restarted engine stopped");
     (row.state, row.result.is_some())
 }
 
@@ -2136,6 +2159,7 @@ async fn taken_over_while_fenced(pod_stays: bool, adopted: bool) -> TakenOver {
         inner: fake,
         start_takes: Duration::ZERO,
         starts: AtomicUsize::new(0),
+        waiting: tokio::sync::Notify::new(),
         takeover: Some(Takeover {
             db: h._db.url.clone(),
             pod_stays,

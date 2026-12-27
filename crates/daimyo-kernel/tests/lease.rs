@@ -165,6 +165,7 @@ fn waiters() -> impl Strategy<Value = Vec<Waiter<'static>>> {
     let one =
         (1i16..=5, 0usize..3, 0i64..20, 0i64..20).prop_map(|(priority, key, waited, more)| {
             Waiter {
+                preferred: false,
                 order_key: None,
                 priority,
                 key: KEYS[key],
@@ -382,7 +383,7 @@ fn promotion_is_fifo_and_consistent_exhaustively() {
 }
 
 #[test]
-fn explicit_order_precedes_fairness_but_cannot_age_into_another_tier() {
+fn explicit_order_cannot_fake_or_suppress_wait_time() {
     let rules = Rules {
         capacity: 5,
         extra: 0,
@@ -390,6 +391,7 @@ fn explicit_order_precedes_fairness_but_cannot_age_into_another_tier() {
         overdue: 10,
     };
     let ordered = |priority, key, order_key, waited| Waiter {
+        preferred: false,
         priority,
         key,
         order_key: Some(order_key),
@@ -397,19 +399,20 @@ fn explicit_order_precedes_fairness_but_cannot_age_into_another_tier() {
         age: waited,
     };
     let waiting = [
-        ordered(3, "new", "2026-12-25", 12),
+        ordered(3, "new", "2026-12-25", 10),
         ordered(4, "low", "2026-12-20", 99),
         ordered(3, "old", "2026-12-21", 1),
         ordered(2, "urgent", "2026-12-26", 0),
     ];
     let last = BTreeMap::from([("old", 42)]);
-    assert_eq!(places(&rules, &["old"], &last, &waiting), [3, 2, 0, 1]);
+    assert_eq!(places(&rules, &["old"], &last, &waiting), [1, 0, 3, 2]);
     let full = Rules {
         capacity: 1,
         extra: 1,
         ..rules
     };
-    assert!(places(&full, &["old"], &last, &waiting).is_empty());
+    assert_eq!(places(&full, &["old"], &last, &waiting), [1]);
+    assert!(places(&full, &["old"], &last, &waiting[2..]).is_empty());
     // Existing unkeyed work retains overdue protection in a mixed group.
     let mut mixed = waiting;
     mixed[1].order_key = None;
@@ -424,6 +427,7 @@ proptest! {
     ) {
         for w in &mut waiting {
             w.order_key = Some(w.key);
+            w.waited %= 10;
         }
         let rules = Rules { capacity: 10, extra: 0, extra_for: &[], overdue: 10 };
         let key = |i: usize| (waiting[i].priority, waiting[i].order_key);
@@ -432,4 +436,57 @@ proptest! {
         let got: Vec<_> = places(&rules, &["a","a"], &last, &waiting).into_iter().map(key).collect();
         prop_assert_eq!(got, expected);
     }
+}
+
+#[test]
+fn preference_orders_but_never_reserves_places() {
+    let rules = Rules {
+        capacity: 10,
+        extra: 0,
+        extra_for: &[],
+        overdue: 10,
+    };
+    let start = Waiter {
+        preferred: false,
+        priority: 1,
+        key: "plan",
+        order_key: Some("a"),
+        waited: 0,
+        age: 0,
+    };
+    let finish = Waiter {
+        preferred: true,
+        priority: 4,
+        key: "release",
+        order_key: Some("z"),
+        ..start
+    };
+    for n in 0..=10 {
+        let mut queue = vec![start; 10];
+        queue.extend(vec![finish; n]);
+        let granted = places(&rules, &[], &BTreeMap::new(), &queue);
+        assert_eq!(granted.len(), 10);
+        assert_eq!(granted.iter().filter(|&&i| queue[i].preferred).count(), n);
+        assert!(places(&rules, &["active"; 10], &BTreeMap::new(), &queue).is_empty());
+    }
+    let queue = [
+        start,
+        finish,
+        Waiter {
+            priority: 2,
+            ..finish
+        },
+        Waiter {
+            order_key: Some("b"),
+            ..finish
+        },
+        Waiter {
+            waited: 10,
+            ..start
+        },
+    ];
+    assert_eq!(
+        places(&rules, &[], &BTreeMap::new(), &queue),
+        [4, 2, 3, 1, 0]
+    );
 }

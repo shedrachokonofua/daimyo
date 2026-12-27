@@ -918,3 +918,57 @@ async fn order_key_follows_the_swarm_through_wait_rerank_and_grant() {
         .unwrap();
     assert_eq!(inherited.2.as_deref(), Some("2026-12-21"));
 }
+
+#[tokio::test]
+async fn preferred_turns_use_the_same_capacity_and_order_in_view_and_fill() {
+    let mut db = fresh().await;
+    let mut tasks = Vec::new();
+    for (op, priority, order) in [
+        ("study", 1_i16, "a"),
+        ("rebase", 4, "b"),
+        ("verify-integration", 4, "a"),
+        ("rebase", 2, "z"),
+    ] {
+        let task = daimyo_types::ids::TaskId::generate();
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+                 trigger, principal, deadline,priority,order_key)
+             VALUES ($1, 'personal', 'cicada', 'builder', $2, 'r1', 'admitted', '{}', '{}',
+                 'owner', now() + interval '1 hour',$3,$4)",
+        )
+        .bind(task.as_str())
+        .bind(op)
+        .bind(priority)
+        .bind(order)
+        .execute(&mut db.conn)
+        .await
+        .unwrap();
+        groups::stand(&mut db.conn, &task).await.unwrap();
+        tasks.push(task);
+    }
+    // Change the preference with a full waiting line. No rejoin or age reset.
+    sqlx::query(
+        "UPDATE orgs SET spec=jsonb_set(spec,'{leaseGroups,agents,preferredOperations}',$1)",
+    )
+    .bind(json!(["verify-integration", "rebase"]))
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+    let line = groups::view(&mut db.conn, ORG, Some(AGENTS))
+        .await
+        .unwrap()
+        .remove(0)
+        .places;
+    assert_eq!(line.len(), 4);
+    for (place, i) in line.iter().zip([3, 2, 1, 0]) {
+        assert_eq!(place.task.as_deref(), Some(tasks[i].as_str()));
+    }
+    db.fill().await;
+    let held: Vec<String> = sqlx::query_scalar(
+        "SELECT holder_task_id FROM leases WHERE scope_id='agents' AND status='held'",
+    )
+    .fetch_all(&mut db.conn)
+    .await
+    .unwrap();
+    assert_eq!(held, [tasks[3].as_str()]);
+}

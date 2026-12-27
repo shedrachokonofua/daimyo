@@ -216,12 +216,14 @@ pub struct Rules<'a> {
 /// One waiter for a place in a lease group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Waiter<'a> {
+    /// Prefer this operation within the existing pool. Never reserves capacity.
+    pub preferred: bool,
     /// 1 (first) to 5.
     pub priority: i16,
     /// Shares the places of one priority evenly between keys. Everyone without
     /// a key has the empty one, so they count as one key together.
     pub key: &'a str,
-    /// Explicit order within a priority. Opts out of overdue promotion.
+    /// Explicit order within a priority. Applies until overdue.
     /// Missing keys use the normal fair queue before ordered peers.
     pub order_key: Option<&'a str>,
     /// Seconds since it asked.
@@ -231,10 +233,9 @@ pub struct Waiter<'a> {
 }
 
 impl Waiter<'_> {
-    /// Ordered work keeps its tier even after a long wait. Backdating a
-    /// business key cannot claim overflow capacity reserved for overdue work.
+    /// Only elapsed queue time counts, never the caller-provided ordering key.
     fn overdue(&self, rules: &Rules<'_>) -> bool {
-        self.order_key.is_none() && self.waited >= rules.overdue
+        self.waited >= rules.overdue
     }
 }
 
@@ -244,7 +245,7 @@ impl Waiter<'_> {
 /// order in a group:
 ///
 /// 1. an overdue waiter, the longest waiting first;
-/// 2. the lowest priority number;
+/// 2. preferred operations first, then the lowest priority number;
 /// 3. ordinary work, then explicit order keys in ascending byte order;
 /// 4. the fairness key with the fewest places;
 /// 5. the key that got a place longest ago, before that one that never did;
@@ -293,6 +294,7 @@ pub fn places<'a>(
                 let w = &waiting[i];
                 let held = holders.get(w.key).copied().unwrap_or(0);
                 let in_turn = (!w.overdue(rules)).then_some((
+                    !w.preferred,
                     w.priority,
                     w.order_key,
                     held,

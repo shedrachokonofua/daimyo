@@ -447,6 +447,9 @@ pub struct LeaseGroup {
     pub capacity: u32,
     /// The projects that may use it.
     pub projects: Vec<String>,
+    /// Turn operations served first within the shared capacity, after overdue work.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preferred_operations: Vec<String>,
     /// What takes and ends a place.
     #[serde(default, skip_serializing_if = "LeaseLifetime::is_explicit")]
     pub lifetime: LeaseLifetime,
@@ -522,6 +525,17 @@ pub fn validate_lease_groups(groups: &BTreeMap<String, LeaseGroup>) -> Vec<Strin
         {
             problems.push(format!(
                 "leaseGroups.{name}: overflow.priorities go from 1 to 5"
+            ));
+        }
+        if !group.preferred_operations.is_empty()
+            && (group.lifetime != LeaseLifetime::Turn
+                || group
+                    .preferred_operations
+                    .iter()
+                    .any(|op| op.trim().is_empty()))
+        {
+            problems.push(format!(
+                "leaseGroups.{name}: preferredOperations require turn lifetime and nonempty names"
             ));
         }
         for project in group

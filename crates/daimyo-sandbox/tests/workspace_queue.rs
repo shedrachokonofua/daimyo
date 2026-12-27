@@ -35,8 +35,8 @@ struct Cluster {
     room: bool,
     quota_full: bool,
     broken_image: bool,
-    /// Watches fail, so only the backstop sees a change.
-    deaf: bool,
+    /// If set, reject watch requests and signal that the fallback is needed.
+    reject_watches: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl Cluster {
@@ -99,7 +99,8 @@ impl Cluster {
                         "metadata": {"resourceVersion": "1"}, "items": listed,
                     }));
                 }
-                if self.deaf {
+                if let Some(failed) = &self.reject_watches {
+                    failed.notify_one();
                     return status(500, "no watches today");
                 }
                 let events: String = listed
@@ -280,6 +281,15 @@ fn ask(replica: &SandboxService, member: &Principal) -> tokio::task::JoinHandle<
     })
 }
 
+// Move only the current test's timer wheel, once the real database (or
+// fake kube API) confirms the waiter got there. Resume before doing I/O:
+// a paused, idle runtime also advances connection and request timeouts.
+async fn elapse(duration: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(duration).await;
+    tokio::time::resume();
+}
+
 #[tokio::test]
 async fn a_start_without_a_node_keeps_its_pod_until_there_is_room() {
     let world = World::new(Cluster::default()).await;
@@ -287,6 +297,8 @@ async fn a_start_without_a_node_keeps_its_pod_until_there_is_room() {
     // Two replicas get a call of the same swarm at once.
     let calls = [world.replica(), world.replica()].map(|replica| ask(&replica, &member));
     world.until("no room", &["creating"], &[Some("node")]).await;
+    assert!(calls.iter().all(|call| !call.is_finished()));
+    elapse(Duration::from_secs(20)).await; // request hold
     for call in calls {
         assert_eq!(
             call.await.unwrap(),
@@ -305,15 +317,20 @@ async fn a_start_without_a_node_keeps_its_pod_until_there_is_room() {
 
 #[tokio::test]
 async fn a_start_sees_room_without_the_watch() {
+    let failed_watch = Arc::new(tokio::sync::Notify::new());
     let world = World::new(Cluster {
-        deaf: true,
+        reject_watches: Some(failed_watch.clone()),
         ..Cluster::default()
     })
     .await;
     let member = world.member().await;
     let _call = ask(&world.replica(), &member);
     world.until("no room", &["creating"], &[Some("node")]).await;
+    tokio::time::timeout(Duration::from_secs(10), failed_watch.notified())
+        .await
+        .expect("the watch must actually fail before room appears");
     world.cluster.lock().unwrap().room = true;
+    elapse(Duration::from_secs(5)).await; // API retry
     world.until("room", &["ready"], &[]).await;
 }
 
@@ -334,6 +351,7 @@ async fn starts_the_quota_refuses_go_in_order_without_a_wake() {
         .await;
     // Nothing in Daimyo tells of the quota change: only the backstop does.
     world.cluster.lock().unwrap().quota_full = false;
+    elapse(Duration::from_secs(10)).await; // quota backstop
     world.until("room", &["ready"; 2], &[]).await;
     let names: Vec<String> = world
         .sandboxes()
@@ -547,6 +565,8 @@ async fn org_quota_waits_in_queue_without_self_counting_and_reclaims_same_org_on
         assert!(tokio::time::Instant::now() < deadline, "waits={waits:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(!m2_call.is_finished());
+    elapse(Duration::from_secs(20)).await; // request hold
     assert_eq!(m2_call.await.unwrap(), Some(json!(true)));
 
     // Verify count_active_by_org excludes the waiting 'org' row (no self-counting deadlock).

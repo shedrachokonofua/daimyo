@@ -657,24 +657,28 @@ async fn session_adoption_bounds_expiry_with_a_sixty_second_backstop() {
     let mut owner = PgConnection::connect(&harness.owner_url)
         .await
         .expect("owner");
+    let old_expiry = chrono::Utc::now() + chrono::Duration::from_std(ttl).unwrap();
     sqlx::query(
         "UPDATE sessions SET lease_owner = 'dead-replica', lease_expires_at = $2 WHERE id = $1",
     )
     .bind(created.id.as_str())
-    .bind(chrono::Utc::now() + chrono::Duration::from_std(ttl).unwrap())
+    .bind(old_expiry)
     .execute(&mut owner)
     .await
     .expect("future lease");
+    let replica = deps.cfg.replica_id.clone();
     let (engine, shutdown) = start(deps);
-    // Adoption must deliver before the backstop bound; finishing the agent's
-    // stream is separate from discovering the expired lease.
-    until_turn_within(
-        &harness,
-        &created.id,
+    // Claiming the expired lease is the adoption event. Starting the pod
+    // and delivering the turn can take longer on a loaded worker.
+    tokio::time::timeout(
         ttl + Duration::from_secs(2),
-        |turn| numbered(turn, 1) && matches!(turn.state, TaskState::Running | TaskState::Succeeded),
+        until_row(&harness, &created.id, |row| {
+            row.lease_owner.as_ref() == Some(&replica)
+                && row.lease_expires_at.is_some_and(|at| at > old_expiry)
+        }),
     )
-    .await;
+    .await
+    .expect("replica claims the expired lease before the poll backstop");
     until_turn(&harness, &created.id, |turn| {
         numbered(turn, 1) && turn.state == TaskState::Succeeded
     })

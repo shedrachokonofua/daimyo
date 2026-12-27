@@ -47,7 +47,7 @@ The grant and queue view use `daimyo_kernel::lease::places`. When a place opens,
 
 **Ordinary work** retains the starvation guarantee. Only a longer wait passes overdue work, assuming running work eventually finishes. The model `lease-turns-oldest-first` shows why fairness normally comes before work age.
 
-**Explicit ordering** lets a scheduler keep the original order of work across turns and replacement swarms. Setting `orderKey` opts those turns out of overdue promotion and its overflow privilege. A continuing stream of higher priority or earlier work may starve a later turn. Priority-based overflow still applies. Order keys never change wait clocks or displace a holder.
+**Explicit ordering** lets a scheduler keep the original order of work across turns and replacement swarms. Turn groups can list `preferredOperations` to serve first within shared capacity before comparing priorities and order keys. Overdue work still goes first based on elapsed queue time. Order keys never change wait clocks or displace a holder.
 
 **Keys.** A key is opaque. Whatever starts under a swarm, run or caller
 inherits its key and priority unless it sets its own. Everyone without a key

@@ -201,6 +201,11 @@ spec:
                       - capacity
                       - priorities
                       type: object
+                    preferredOperations:
+                      description: Turn operations served first within the shared capacity, after overdue work.
+                      items:
+                        type: string
+                      type: array
                     projects:
                       description: The projects that may use it.
                       items:

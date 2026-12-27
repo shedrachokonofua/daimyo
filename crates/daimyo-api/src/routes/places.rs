@@ -350,7 +350,7 @@ pub struct RankDoc {
     pub priority: Option<i16>,
     /// Shares the places of one priority evenly between keys.
     pub fairness_key: Option<String>,
-    /// Ascending byte order within a priority. Disables overdue promotion for these turns.
+    /// Ascending byte order within a priority. Actual wait time still counts toward promotion.
     pub order_key: Option<String>,
 }
 
