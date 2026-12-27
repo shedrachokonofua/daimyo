@@ -221,8 +221,8 @@ counts for no task or session quota, so a burst is not refused with 429.
 - The wait is not added to a workflow run's own deadline or the deadline of a
   caller. Machine state timeouts exclude the portion of an awaited turn's queue
   wait that overlaps the current state visit, and a machine-awaited turn that
-  waits twice `overdueAfter` (default 2 days) ends `failed` with reason
-  `no_place`.
+  waits at least 2 days (or twice `overdueAfter` when longer) ends `failed`
+  with reason `no_place`.
 
 ## The four limits
 

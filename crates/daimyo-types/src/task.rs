@@ -175,7 +175,8 @@ pub enum FailureReason {
     /// A required pinned input (file set or verified object) was missing or
     /// corrupt at launch (§8.6).
     AvailabilityHold,
-    /// Waiting for an agent place in a lease group exceeded twice `overdueAfter`.
+    /// Waiting for an agent place in a lease group exceeded at least 2 days
+    /// (or twice `overdueAfter` when longer).
     NoPlace,
 }
 

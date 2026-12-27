@@ -378,6 +378,10 @@ macro_rules! blocked {
     };
 }
 
+/// Floor before a queued machine-awaited turn fails with `no_place`, so short
+/// fairness-aging `overdueAfter` values (e.g. `30m`) never kill queued work.
+pub const MIN_NO_PLACE_SECS: i64 = 2 * 24 * 60 * 60;
+
 /// Ends the places of a group that are over, and gives the free ones to the
 /// waiters whose turn it is ([`places`]). Turns are woken; apps have an event
 /// and, when they named a run, it is told by the loop over [`untold`].
@@ -418,9 +422,10 @@ pub async fn fill_reporting(
         return Ok((waited, Vec::new()));
     };
     let rules = spec.rules();
-    // Expire machine-awaited turns past twice overdueAfter even when the group
-    // is full or paused (capacity: 0).
-    let expired = expire_no_place(conn, org, group, rules.overdue.saturating_mul(2)).await?;
+    // Expire machine-awaited turns only after at least 2 days (or twice
+    // overdueAfter when longer), even when the group is full or paused (capacity: 0).
+    let no_place_after = rules.overdue.saturating_mul(2).max(MIN_NO_PLACE_SECS);
+    let expired = expire_no_place(conn, org, group, no_place_after).await?;
     // Only this function grants, under the lock it holds, so the places in
     // use can only become fewer after this read, except when an untracked open
     // swarm registers ([`put`]), which may exceed the rules so it counts.
@@ -518,9 +523,9 @@ struct ExpiredCandidate {
     instance_id: String,
 }
 
-/// Ends machine-awaited turns that waited at least `limit_secs` (twice the
-/// group's `overdueAfter`, default 2 days) with failure reason `no_place`
-/// through `tasks::transition` so the terminal event commits atomically.
+/// Ends machine-awaited turns that waited at least `limit_secs` (at least 2
+/// days, or twice the group's `overdueAfter` when longer) with failure reason
+/// `no_place` through `tasks::transition` so the terminal event commits atomically.
 /// Runs under the group lock with `SKIP LOCKED` so it never blocks active rows.
 async fn expire_no_place(
     conn: &mut PgConnection,

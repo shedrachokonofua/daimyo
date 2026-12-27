@@ -15785,9 +15785,9 @@ async fn machine_queue_wait_excludes_deadline_sums_retries_and_logs_timeout() {
     assert_eq!(fired[0]["queued"], json!(false));
 }
 
-/// Case (c): waiting past 2 * overdueAfter delivers turnEnded with no_place,
-/// queue {started: false, waitedSecs}, no timeout transition, and no
-/// `machine state timeout fired` log.
+/// Case (c): waiting past the 2-day no_place floor (not just 2 * overdueAfter)
+/// delivers turnEnded with no_place, queue {started: false, waitedSecs}, no
+/// timeout transition, and no `machine state timeout fired` log.
 #[tokio::test]
 async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
     use tracing_subscriber::prelude::*;
@@ -15849,6 +15849,30 @@ async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
     .await
     .unwrap();
 
+    // Short overdueAfter (30s) must not kill the queued turn at 65s.
+    daimyo_engine::places::fill_groups(&harness.deps)
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&harness.deps)
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions
+            .machine(&principal, &created.id)
+            .await
+            .unwrap()
+            .state,
+        "studying"
+    );
+
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '49 hours' WHERE holder_task_id = $1",
+    )
+    .bind(task.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
     daimyo_engine::places::fill_groups(&harness.deps)
         .await
         .unwrap();
@@ -15869,7 +15893,7 @@ async fn machine_turn_no_place_delivers_distinct_error_without_timeout() {
         final_view.data["ended"]["queue"]["waitedSecs"]
             .as_i64()
             .unwrap()
-            >= 60
+            >= daimyo_store::lease_groups::MIN_NO_PLACE_SECS
     );
     let terminal_events: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM task_events

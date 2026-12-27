@@ -105,9 +105,9 @@ retries and launch retries) add together. A turn that leaves the line without
 starting (withdrawn, canceled, or `no_place`) also excludes its overlapping
 wait before `turnEnded` is delivered, so a stale timeout cannot race `turnEnded`.
 
-A machine-awaited turn that waits at least twice the group's `overdueAfter`
-(default 2 days) ends `failed` with failure reason `no_place` and an `error`
-starting with `no_place:`. For any turn that waited for a place, `turnEnded`
+A machine-awaited turn that waits at least 2 days (or twice the group's
+`overdueAfter` when longer) ends `failed` with failure reason `no_place` and an
+`error` starting with `no_place:`. For any turn that waited for a place, `turnEnded`
 carries `queue` with integer `waitedSecs` and boolean `started`; turns that did
 not wait omit `queue`.
 

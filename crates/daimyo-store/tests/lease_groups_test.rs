@@ -1324,10 +1324,11 @@ async fn unstarted_queue_exit_holds_timeout_until_wait_is_applied() {
     );
 }
 
-/// Case (c): a machine-awaited turn waiting past 2 * overdueAfter fails with
+/// Case (c): a short `overdueAfter` (30s) must not expire queued turns at 61s;
+/// a machine-awaited turn waiting past the 2-day floor fails with
 /// failureReason no_place, even when the group is full or paused (capacity: 0).
 #[tokio::test]
-async fn machine_awaited_turn_past_twice_overdue_ends_no_place() {
+async fn machine_awaited_turn_past_no_place_floor_ends_no_place() {
     use daimyo_store::machines;
     use daimyo_types::ids::TaskId;
 
@@ -1364,6 +1365,23 @@ async fn machine_awaited_turn_past_twice_overdue_ends_no_place() {
     )
     .await;
 
+    // Short fairness-aging overdueAfter (30s) must NOT fail turns at 61s.
+    db.fill().await;
+    let still_pending: String = sqlx::query_scalar("SELECT state FROM tasks WHERE id = $1")
+        .bind(machine_turn.as_str())
+        .fetch_one(&mut db.conn)
+        .await
+        .unwrap();
+    assert_eq!(still_pending, "pending");
+
+    sqlx::query(
+        "UPDATE leases SET created_at = now() - interval '49 hours' WHERE holder_task_id = ANY($1)",
+    )
+    .bind([machine_turn.as_str(), plain_turn.as_str()])
+    .execute(&mut db.conn)
+    .await
+    .unwrap();
+
     db.fill().await;
 
     let (state, reason, message, started, waited): (
@@ -1386,7 +1404,7 @@ async fn machine_awaited_turn_past_twice_overdue_ends_no_place() {
     assert!(msg.contains("waiting for an agent place"), "{msg}");
     assert!(msg.contains("agents"), "{msg}");
     assert_eq!(started, Some(false));
-    assert!(waited.unwrap() >= 60);
+    assert!(waited.unwrap() >= groups::MIN_NO_PLACE_SECS);
 
     // @timeout stays held back so turnEnded cannot race a stale timeout.
     assert!(
