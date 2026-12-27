@@ -319,11 +319,17 @@ pub fn describe(spec: &SwarmSandboxSpec, class: &SandboxClassSpec, nix: bool) ->
     let shared = class.swarm.clone().unwrap_or_default();
     let mut text = format!(
         "A Linux container of this swarm's shared pod (sandbox class {}), yours alone during \
-         your turn. The working directory is {WORK_DIR} and HOME is {HOME_DIR}. The working \
+         your turn. The working directory is {WORK_DIR} and HOME is {HOME_DIR}. Sibling slots \
+         share the pod's loopback network namespace; derive bound local ports from \
+         ${} (base ${}, stride {}, slot index ${}) to avoid collisions. The working \
          directory is saved, except build output such as target/ and node_modules/. Between \
          turns you may get a fresh container: everything else, HOME and running processes \
          included, is then gone.",
-        spec.class
+        spec.class,
+        manifest::PORT_OFFSET_ENV,
+        manifest::SLOT_PORT_BASE_ENV,
+        manifest::SLOT_PORT_STRIDE,
+        manifest::SLOT_INDEX_ENV,
     );
     if let Some(description) = shared.description.as_deref().filter(|d| !d.is_empty()) {
         text.push_str(" Image: ");
@@ -2190,6 +2196,9 @@ mod tests {
         assert_eq!(info.commands, ["cargo", "rg"]);
         for part in [
             "/workspace/work",
+            "DAIMYO_PORT_OFFSET",
+            "DAIMYO_SLOT_PORT_BASE",
+            "DAIMYO_SLOT_INDEX",
             "Debian trixie, rust 1.99.",
             "/cache",
             "nix develop",

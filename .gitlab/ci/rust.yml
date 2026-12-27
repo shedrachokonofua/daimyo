@@ -7,7 +7,7 @@
   rules:
     - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
     - changes:
-        paths:
+        paths: &rust-shared-paths
           - .gitlab-ci.yml
           - .gitlab/ci/**/*
           - .cargo/**/*
@@ -139,16 +139,43 @@ fmt:
   script:
     - cargo fmt --all --check
 
+# Route only the four heavy Rust jobs onto build-stack-protected on the
+# default branch and tags; every MR and unprotected branch rule pins them
+# explicitly to build-stack-heavy so runner selection cannot be overridden.
+.rust-heavy-tag:
+  tags: [$RUST_HEAVY_TAG]
+  variables:
+    RUST_HEAVY_TAG: build-stack-heavy
+
+.rust-heavy-shared:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG'
+      variables:
+        RUST_HEAVY_TAG: build-stack-protected
+    - if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
+      variables:
+        RUST_HEAVY_TAG: build-stack-heavy
+    - changes: *rust-shared-paths
+      variables:
+        RUST_HEAVY_TAG: build-stack-heavy
+
+.rust-heavy-checks:
+  rules:
+    - !reference [.rust-heavy-shared, rules]
+    - changes: [bins/**/*]
+      variables:
+        RUST_HEAVY_TAG: build-stack-heavy
+
 clippy:
   stage: check
-  extends: [.cargo-job, .rust-checks]
+  extends: [.cargo-job, .rust-heavy-tag, .rust-heavy-checks]
   cache: []
   script:
     - bash scripts/ci-cargo.sh clippy
 
 build:
   stage: check
-  extends: [.cargo-job, .rust-checks]
+  extends: [.cargo-job, .rust-heavy-tag, .rust-heavy-checks]
   cache: []
   script:
     - bash scripts/ci-cargo.sh build
@@ -157,12 +184,13 @@ build:
 # The workspace job used to run the remaining engine tests serially.
 rust-test:
   rules:
-    - !reference [.rust-shared, rules]
+    - !reference [.rust-heavy-shared, rules]
     - changes: [bins/**/*]
       variables:
+        RUST_HEAVY_TAG: build-stack-heavy
         DAIMYO_BIN_TESTS: "1"
   stage: test
-  extends: .rust-test-base
+  extends: [.rust-test-base, .rust-heavy-tag]
   # 20 minutes on the fastest node; talos-smith needs more than the default
   # hour. Goes away with the work that makes this job faster.
   timeout: 90 minutes
@@ -172,9 +200,9 @@ rust-test:
     - bash scripts/ci-test-workspace.sh
 
 rust-test-engine:
-  rules: !reference [.rust-shared, rules]
+  rules: !reference [.rust-heavy-shared, rules]
   stage: test
-  extends: .rust-test-base
+  extends: [.rust-test-base, .rust-heavy-tag]
   variables:
     CARGO_CACHE_GROUP: engine
     MR_TEST_THREAD_LIMIT: "4"

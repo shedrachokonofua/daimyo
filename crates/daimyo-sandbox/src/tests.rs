@@ -1532,6 +1532,18 @@ fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
         assert!(mount("/cache").get("readOnly").is_none());
         let env = container["env"].as_array().unwrap();
         assert!(env.contains(&json!({"name": "HOME", "value": "/workspace/home"})));
+        assert!(
+            env.contains(&json!({"name": manifest::SLOT_INDEX_ENV, "value": slot.to_string()}))
+        );
+        let expected_offset = (slot as u32) * manifest::SLOT_PORT_STRIDE;
+        assert!(env.contains(&json!({
+            "name": manifest::PORT_OFFSET_ENV,
+            "value": expected_offset.to_string()
+        })));
+        assert!(env.contains(&json!({
+            "name": manifest::SLOT_PORT_BASE_ENV,
+            "value": (manifest::SLOT_PORT_BASE + expected_offset).to_string()
+        })));
     }
     let sc = &spec["securityContext"];
     assert_eq!(sc["runAsNonRoot"], true);
@@ -1551,6 +1563,49 @@ fn the_swarm_pod_has_one_unbounded_container_per_slot_under_pod_resources() {
     let cache = volumes.iter().find(|v| v["name"] == "cache-build").unwrap();
     assert_eq!(cache["emptyDir"]["sizeLimit"], "20Gi");
     assert!(!pod.to_string().contains("secretKeyRef"));
+}
+
+#[test]
+fn class_env_cannot_override_slot_managed_port_or_home_env() {
+    let mut class = swarm_class();
+    class
+        .env
+        .insert("HOME".to_owned(), "/tmp/override".to_owned());
+    class
+        .env
+        .insert(manifest::SLOT_INDEX_ENV.to_owned(), "99".to_owned());
+    class
+        .env
+        .insert(manifest::PORT_OFFSET_ENV.to_owned(), "0".to_owned());
+    class
+        .env
+        .insert(manifest::SLOT_PORT_BASE_ENV.to_owned(), "1234".to_owned());
+    class.env.insert("CUSTOM".to_owned(), "ok".to_owned());
+    let pod = swarm_pod(&class, 2, &exec_cfg());
+    for (slot, container) in pod["spec"]["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(2)
+        .enumerate()
+    {
+        let env = container["env"].as_array().unwrap();
+        let values = |name: &str| -> Vec<&str> {
+            env.iter()
+                .filter(|v| v["name"] == name)
+                .filter_map(|v| v["value"].as_str())
+                .collect()
+        };
+        assert_eq!(values("CUSTOM"), vec!["ok"]);
+        assert_eq!(values("HOME"), vec![manifest::SLOT_HOME]);
+        assert_eq!(values(manifest::SLOT_INDEX_ENV), vec![slot.to_string()]);
+        let offset = (slot as u32) * manifest::SLOT_PORT_STRIDE;
+        assert_eq!(values(manifest::PORT_OFFSET_ENV), vec![offset.to_string()]);
+        assert_eq!(
+            values(manifest::SLOT_PORT_BASE_ENV),
+            vec![(manifest::SLOT_PORT_BASE + offset).to_string()]
+        );
+    }
 }
 
 #[test]

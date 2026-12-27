@@ -493,9 +493,13 @@ async fn failed_advisory_lock_probes_reuse_one_connection_and_close_cleanly() {
 
     let mut admin = PgConnection::connect(&owner_url).await.expect("admin");
     let other_pids = async |admin: &mut PgConnection| -> std::collections::BTreeSet<i32> {
+        // Ignore background workers (e.g., autovacuum on the freshly migrated
+        // test database) so we only count client sessions opened by Store.
         sqlx::query_scalar::<_, i32>(
             "SELECT pid FROM pg_stat_activity \
-             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+             WHERE datname = current_database() \
+               AND backend_type = 'client backend' \
+               AND pid <> pg_backend_pid()",
         )
         .fetch_all(admin)
         .await

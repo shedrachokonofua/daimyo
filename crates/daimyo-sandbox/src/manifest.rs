@@ -331,6 +331,24 @@ fn cache_volume(name: &str) -> String {
 /// `HOME` of every member container: inside its own work volume, so a
 /// member's release wipes it.
 pub const SLOT_HOME: &str = "/workspace/home";
+/// Env var carrying the container's zero-based slot index in the swarm pod.
+pub const SLOT_INDEX_ENV: &str = "DAIMYO_SLOT_INDEX";
+/// Env var carrying the slot's loopback port offset (`slot * SLOT_PORT_STRIDE`).
+pub const PORT_OFFSET_ENV: &str = "DAIMYO_PORT_OFFSET";
+/// Env var carrying the slot's non-colliding loopback base port
+/// (`SLOT_PORT_BASE + slot * SLOT_PORT_STRIDE`).
+pub const SLOT_PORT_BASE_ENV: &str = "DAIMYO_SLOT_PORT_BASE";
+/// Starting base port for slot 0 (above common dev ports, below Linux ephemeral ports).
+pub const SLOT_PORT_BASE: u32 = 20_000;
+/// Port spacing reserved for each member slot in a swarm pod's shared loopback namespace.
+pub const SLOT_PORT_STRIDE: u32 = 100;
+
+fn is_slot_managed_env(name: &str) -> bool {
+    matches!(
+        name,
+        "HOME" | SLOT_INDEX_ENV | PORT_OFFSET_ENV | SLOT_PORT_BASE_ENV
+    )
+}
 
 fn slot_spec(
     req: &PodRequest<'_>,
@@ -342,18 +360,27 @@ fn slot_spec(
     let mut env: Vec<EnvVar> = req
         .env
         .iter()
-        .filter(|(name, _)| !(has_nix && nix::is_managed_env(name)) && name.as_str() != "HOME")
+        .filter(|(name, _)| !(has_nix && nix::is_managed_env(name)) && !is_slot_managed_env(name))
         .map(|(name, value)| EnvVar {
             name: name.clone(),
             value: Some(value.clone()),
             ..EnvVar::default()
         })
         .collect();
-    env.push(EnvVar {
-        name: "HOME".to_owned(),
-        value: Some(SLOT_HOME.to_owned()),
-        ..EnvVar::default()
-    });
+    let port_offset = slot.saturating_mul(SLOT_PORT_STRIDE);
+    let port_base = SLOT_PORT_BASE.saturating_add(port_offset);
+    for (name, value) in [
+        ("HOME", SLOT_HOME.to_owned()),
+        (SLOT_INDEX_ENV, slot.to_string()),
+        (PORT_OFFSET_ENV, port_offset.to_string()),
+        (SLOT_PORT_BASE_ENV, port_base.to_string()),
+    ] {
+        env.push(EnvVar {
+            name: name.to_owned(),
+            value: Some(value),
+            ..EnvVar::default()
+        });
+    }
     let mut mounts: Vec<_> = slot_volumes(slot)
         .map(|(name, path)| VolumeMount {
             name,
