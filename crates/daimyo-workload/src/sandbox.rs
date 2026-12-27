@@ -9,15 +9,17 @@
 //! class, and workload ownership server-side.
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use daimyo_exec::proto::{ExecOutcome, push_tail_capped};
 use daimyo_types::grants::GrantsFile;
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 
-use crate::api::{ApiEndpoint, api_json, checked_response};
+use crate::api::{ApiEndpoint, ApiError, api_request_json, checked_response};
 
 /// Create a sandbox from one of the workload's granted `SandboxClass`es.
 pub const SANDBOX_CREATE_TOOL: &str = "sandbox_create";
@@ -348,6 +350,125 @@ fn percent_encode_segment(seg: &str) -> String {
     out
 }
 
+/// Retry budget for `POST /v1/orgs/{org}/sandboxes`.
+#[derive(Clone, Debug)]
+struct CreateRetryPolicy {
+    max_attempts: usize,
+    max_elapsed: Duration,
+    default_backoff: Duration,
+    max_fallback_backoff: Duration,
+    max_jitter: Duration,
+}
+
+impl Default for CreateRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            max_elapsed: Duration::from_secs(120),
+            default_backoff: Duration::from_secs(1),
+            max_fallback_backoff: Duration::from_secs(30),
+            max_jitter: Duration::from_secs(5),
+        }
+    }
+}
+
+fn bounded_jitter(cap: Duration) -> Duration {
+    let cap_ms = u64::try_from(cap.as_millis()).unwrap_or(u64::MAX);
+    if cap_ms == 0 {
+        return Duration::ZERO;
+    }
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    hasher.write_u128(nanos);
+    Duration::from_millis(hasher.finish() % (cap_ms + 1))
+}
+
+fn create_retry_delay(
+    policy: &CreateRetryPolicy,
+    attempt: usize,
+    err: &ApiError,
+    remaining: Duration,
+) -> Option<Duration> {
+    let base_wait = match err.retry_after() {
+        Some(server_wait) => server_wait,
+        None => {
+            let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(u32::MAX);
+            let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+            policy
+                .default_backoff
+                .saturating_mul(factor)
+                .min(policy.max_fallback_backoff)
+        }
+    };
+    // Never sleep shorter than the server's Retry-After lower bound; if it
+    // does not fit in the remaining budget, fail fast with the typed error.
+    if base_wait > remaining {
+        return None;
+    }
+    let jitter_cap = if base_wait.is_zero() {
+        Duration::from_millis(250).min(policy.max_jitter)
+    } else {
+        (base_wait / 5).min(policy.max_jitter)
+    }
+    .min(remaining.saturating_sub(base_wait));
+    Some(base_wait.saturating_add(bounded_jitter(jitter_cap)))
+}
+
+async fn send_create_with_policy(
+    client: &reqwest::Client,
+    endpoint: &ApiEndpoint,
+    path: &str,
+    body: &Value,
+    idempotency_key: Option<&str>,
+    policy: &CreateRetryPolicy,
+) -> Result<Value, ApiError> {
+    let has_key = idempotency_key.is_some();
+    let started = Instant::now();
+    for attempt in 1..=policy.max_attempts {
+        let mut req = endpoint
+            .post(client, path)
+            .map_err(|message| ApiError::Transport {
+                message,
+                retryable: false,
+            })?
+            .timeout(SANDBOX_CREATE_TIMEOUT)
+            .json(body);
+        if let Some(idem) = idempotency_key {
+            req = req.header("Idempotency-Key", idem);
+        }
+        match api_request_json(req).await {
+            Ok(res) => return Ok(res),
+            Err(err) => {
+                let can_retry = if has_key {
+                    err.is_safe_idempotent_retry()
+                } else {
+                    err.is_safe_unkeyed_retry()
+                };
+                if !can_retry || attempt >= policy.max_attempts {
+                    return Err(err);
+                }
+                let remaining = policy.max_elapsed.saturating_sub(started.elapsed());
+                let Some(delay) = create_retry_delay(policy, attempt, &err, remaining) else {
+                    return Err(err);
+                };
+                tracing::warn!(
+                    attempt,
+                    max_attempts = policy.max_attempts,
+                    status = err.status().map(|s| s.as_u16()),
+                    retry_after_ms = err.retry_after().map(|d| d.as_millis() as u64),
+                    delay_ms = delay.as_millis() as u64,
+                    idempotent = has_key,
+                    "retrying sandbox create"
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    unreachable!("max_attempts is always >= 1")
+}
+
 async fn call_create(
     client: &reqwest::Client,
     endpoint: &ApiEndpoint,
@@ -386,20 +507,22 @@ async fn call_create(
     }
 
     let path = format!("v1/orgs/{}/sandboxes", percent_encode_segment(org));
-    let mut req = endpoint
-        .post(client, &path)?
-        .timeout(SANDBOX_CREATE_TIMEOUT)
-        .json(&Value::Object(body));
-    if let Some(idem) = args
+    let idempotency_key = args
         .get("idempotencyKey")
         .or_else(|| args.get("idempotency_key"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        req = req.header("Idempotency-Key", idem);
-    }
-    let res = api_json(req).await?;
+        .filter(|s| !s.is_empty());
+    let res = send_create_with_policy(
+        client,
+        endpoint,
+        &path,
+        &Value::Object(body),
+        idempotency_key,
+        &CreateRetryPolicy::default(),
+    )
+    .await
+    .map_err(|err| err.to_string())?;
     serde_json::to_string_pretty(&res).map_err(|err| err.to_string())
 }
 
@@ -997,6 +1120,364 @@ mod tests {
         .unwrap();
         assert_eq!(deleted["deleted"], true);
 
+        server.await.unwrap();
+    }
+
+    async fn mock_create_server(
+        actions: Vec<Option<String>>,
+    ) -> (
+        ApiEndpoint,
+        std::sync::Arc<tokio::sync::Mutex<Vec<Option<String>>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_keys = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_keys);
+        let handle = tokio::spawn(async move {
+            for action in actions {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let key = req.lines().find_map(|line| {
+                    let (name, val) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("idempotency-key")
+                        .then(|| val.trim().to_owned())
+                });
+                seen_clone.lock().await.push(key);
+                if let Some(resp) = action {
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+                // `None` drops the socket without sending a reply (ambiguous failure).
+            }
+        });
+        let endpoint =
+            ApiEndpoint::direct(url::Url::parse(&format!("http://{addr}/")).unwrap(), "tok");
+        (endpoint, seen_keys, handle)
+    }
+
+    fn http_json(status: &str, headers: &str, body: &Value) -> String {
+        let text = body.to_string();
+        format!(
+            "HTTP/1.1 {status}\r\n\
+             Content-Type: application/problem+json\r\n\
+             {headers}\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{text}",
+            text.len()
+        )
+    }
+
+    fn fast_policy() -> CreateRetryPolicy {
+        CreateRetryPolicy {
+            max_attempts: 3,
+            max_elapsed: Duration::from_secs(5),
+            default_backoff: Duration::from_millis(10),
+            max_fallback_backoff: Duration::from_millis(50),
+            max_jitter: Duration::from_millis(20),
+        }
+    }
+
+    #[tokio::test]
+    async fn unkeyed_create_retries_429_respecting_retry_after_lower_bound() {
+        let r429 = http_json(
+            "429 Too Many Requests",
+            "Retry-After: 1\r\n",
+            &json!({"title": "Quota exceeded", "limit": "sandboxes", "retry_after": 1}),
+        );
+        let r200 = http_json("200 OK", "", &json!({"id": "sbx-ok"}));
+        let (endpoint, seen, server) = mock_create_server(vec![Some(r429), Some(r200)]).await;
+        let started = Instant::now();
+        let res = send_create_with_policy(
+            &reqwest::Client::new(),
+            &endpoint,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            None,
+            &fast_policy(),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(res["id"], "sbx-ok");
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "must wait at least Retry-After lower bound, waited {elapsed:?}"
+        );
+        assert_eq!(*seen.lock().await, vec![None, None]);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unkeyed_create_retries_named_503_but_not_bare_503() {
+        let named_503 = http_json(
+            "503 Service Unavailable",
+            "Retry-After: 0\r\n",
+            &json!({"title": "Unavailable", "retry_after": 0}),
+        );
+        let ok = http_json("200 OK", "", &json!({"id": "sbx-after-503"}));
+        let (ep1, seen1, s1) = mock_create_server(vec![Some(named_503), Some(ok)]).await;
+        let res = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep1,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            None,
+            &fast_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["id"], "sbx-after-503");
+        assert_eq!(seen1.lock().await.len(), 2);
+        s1.await.unwrap();
+
+        let bare_503 = http_json(
+            "503 Service Unavailable",
+            "",
+            &json!({"title": "Unavailable"}),
+        );
+        let (ep2, seen2, s2) = mock_create_server(vec![Some(bare_503)]).await;
+        let err = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep2,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            None,
+            &fast_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), Some(reqwest::StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(err.retry_after(), None);
+        assert_eq!(seen2.lock().await.len(), 1);
+        s2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unkeyed_create_never_replays_lost_reply_while_keyed_retries_same_key() {
+        let (ep_unkeyed, seen_unkeyed, s1) = mock_create_server(vec![None]).await;
+        let err = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep_unkeyed,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            None,
+            &fast_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ApiError::Transport { .. }));
+        assert_eq!(seen_unkeyed.lock().await.len(), 1);
+        s1.await.unwrap();
+
+        let ok = http_json("200 OK", "", &json!({"id": "sbx-dedup"}));
+        let (ep_keyed, seen_keyed, s2) = mock_create_server(vec![None, Some(ok)]).await;
+        let res = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep_keyed,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            Some("idem-lost-reply"),
+            &fast_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["id"], "sbx-dedup");
+        assert_eq!(
+            *seen_keyed.lock().await,
+            vec![
+                Some("idem-lost-reply".to_owned()),
+                Some("idem-lost-reply".to_owned())
+            ]
+        );
+        s2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keyed_create_retries_bare_503_with_same_idempotency_key() {
+        let bare_503 = http_json(
+            "503 Service Unavailable",
+            "",
+            &json!({"title": "Unavailable"}),
+        );
+        let ok = http_json("200 OK", "", &json!({"id": "sbx-keyed-503"}));
+        let (ep, seen, s) = mock_create_server(vec![Some(bare_503), Some(ok)]).await;
+        let res = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            Some("idem-503"),
+            &fast_policy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["id"], "sbx-keyed-503");
+        assert_eq!(
+            *seen.lock().await,
+            vec![Some("idem-503".to_owned()), Some("idem-503".to_owned())]
+        );
+        s.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_never_retries_permanent_403_or_400_even_when_keyed() {
+        let r403 = http_json(
+            "403 Forbidden",
+            "Retry-After: 0\r\n",
+            &json!({"title": "Policy denied", "detail": "forbidden"}),
+        );
+        let (ep1, seen1, s1) = mock_create_server(vec![Some(r403)]).await;
+        let err_403 = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep1,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            Some("idem-403"),
+            &fast_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_403.status(), Some(reqwest::StatusCode::FORBIDDEN));
+        assert_eq!(err_403.retry_after(), None);
+        assert_eq!(seen1.lock().await.len(), 1);
+        s1.await.unwrap();
+
+        let r400 = http_json(
+            "400 Bad Request",
+            "",
+            &json!({"title": "Image not allowed", "detail": "bad digest"}),
+        );
+        let (ep2, seen2, s2) = mock_create_server(vec![Some(r400)]).await;
+        let err_400 = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep2,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            Some("idem-400"),
+            &fast_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_400.status(), Some(reqwest::StatusCode::BAD_REQUEST));
+        assert_eq!(err_400.retry_after(), None);
+        assert_eq!(seen2.lock().await.len(), 1);
+        s2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_fails_fast_when_retry_after_exceeds_remaining_budget() {
+        let r429 = http_json(
+            "429 Too Many Requests",
+            "Retry-After: 60\r\n",
+            &json!({"title": "Quota exceeded", "retry_after": 60}),
+        );
+        let (ep, seen, s) = mock_create_server(vec![Some(r429)]).await;
+        let started = Instant::now();
+        let err = send_create_with_policy(
+            &reqwest::Client::new(),
+            &ep,
+            "v1/orgs/personal/sandboxes",
+            &json!({"class": "dev"}),
+            Some("idem-budget"),
+            &fast_policy(),
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(err.status(), Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(60)));
+        assert!(err.to_string().contains("retry after 60s"));
+        assert_eq!(seen.lock().await.len(), 1);
+        s.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parallel_keyed_creates_retry_429_without_mixing_keys() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Mutex;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let attempts: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+        let attempts_clone = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let attempts_inner = Arc::clone(&attempts_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap();
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let key = req
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("idempotency-key")
+                                .then(|| val.trim().to_owned())
+                        })
+                        .unwrap();
+                    let count = {
+                        let mut map = attempts_inner.lock().await;
+                        let entry = map.entry(key.clone()).or_insert(0);
+                        *entry += 1;
+                        *entry
+                    };
+                    let resp = if count == 1 {
+                        http_json(
+                            "429 Too Many Requests",
+                            "Retry-After: 0\r\n",
+                            &json!({"title": "Quota exceeded", "retry_after": 0}),
+                        )
+                    } else {
+                        http_json("200 OK", "", &json!({"id": format!("sbx-{key}")}))
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let endpoint =
+            ApiEndpoint::direct(url::Url::parse(&format!("http://{addr}/")).unwrap(), "tok");
+        let client = reqwest::Client::new();
+        let mut tasks = Vec::new();
+        for i in 0..4 {
+            let ep = endpoint.clone();
+            let cl = client.clone();
+            let key = format!("k-{i}");
+            tasks.push(tokio::spawn(async move {
+                let res = send_create_with_policy(
+                    &cl,
+                    &ep,
+                    "v1/orgs/personal/sandboxes",
+                    &json!({"class": "dev"}),
+                    Some(&key),
+                    &fast_policy(),
+                )
+                .await
+                .unwrap();
+                (key, res["id"].as_str().unwrap().to_owned())
+            }));
+        }
+        for task in tasks {
+            let (key, id) = task.await.unwrap();
+            assert_eq!(id, format!("sbx-{key}"));
+        }
+        let map = attempts.lock().await;
+        assert_eq!(map.len(), 4);
+        for count in map.values() {
+            assert_eq!(*count, 2);
+        }
+        drop(map);
         server.await.unwrap();
     }
 }
