@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates f8655cf016bee6ac149a54bad6bc7d917a1e7bcd
+    ref: &ci-templates b7bb1935acc2637694aec3032e4ac61a7c661a15
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates

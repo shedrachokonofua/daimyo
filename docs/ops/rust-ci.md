@@ -105,8 +105,10 @@ Agents without socket access can read the job for their exact commit with
 
 `pilot:dagger-1:workspace` is a separate manual parity check on unprotected
 MRs. It stays manual even with `DAGGER_MR_AUTO=1`. Select it on a revision
-that runs both full native test jobs. It requests the entire workspace
-archive, then runs nextest with fresh services and at most four workers.
+that runs both full native test jobs. The pinned client builds the full
+workspace archive with at most two Cargo workers to keep concurrent links
+within the pilot memory budget. It then runs nextest with fresh services
+and at most four workers. Lower runner limits still apply.
 Compare the test names by suite in `dagger-workspace.xml` with both native
 jobs at that SHA. A matching total alone cannot detect a swapped test.
 The job requires test cases and a zero nextest status in
