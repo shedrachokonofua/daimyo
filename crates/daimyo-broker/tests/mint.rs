@@ -1241,6 +1241,7 @@ async fn mint_names_attached_data_stores_for_private_workloads_only() {
         .await
         .expect("external mint");
     assert!(external.data_stores.is_empty());
+}
 
 fn gateway_broker(
     litellm_uri: &str,
@@ -1308,6 +1309,10 @@ async fn gateway_model_grant_mints_task_token_with_stable_session_allowance_and_
             &task_ctx,
             None,
             &[gateway_grant(Some(7.5))],
+            &operation(),
+            None,
+        )
+        .await
         .expect("gateway task mint");
     assert!(
         litellm.received_requests().await.unwrap().is_empty(),

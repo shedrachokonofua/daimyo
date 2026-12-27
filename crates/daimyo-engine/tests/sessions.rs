@@ -15693,6 +15693,7 @@ async fn turns_in_a_lease_group_run_one_at_a_time() {
     engine.await.expect("stops");
     stop_filler.cancel();
     filler.await.unwrap();
+}
 
 async fn gateway_broker(harness: &Harness) -> Arc<Broker> {
     let signer: Arc<dyn Signer> = Arc::new(LocalSigner::generate([harness.org.clone()]));
@@ -18175,7 +18176,7 @@ fn pod_has_kubernetes_grant(backend: &FakeBackend, id: &SessionId) -> bool {
     })
 }
 
-async fn gateway_deps(harness: &Harness, backend: Arc<FakeBackend>) -> Arc<EngineDeps> {
+async fn gateway_backend_deps(harness: &Harness, backend: Arc<FakeBackend>) -> Arc<EngineDeps> {
     let base_deps = deps_with(harness, backend, false).await;
     let broker = gateway_broker(harness).await;
     Arc::new(EngineDeps {
@@ -18205,7 +18206,7 @@ async fn gateway_reload_after_restricted_turn_restores_full_scope() {
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     enable_gateway_on_revision(&harness).await;
     let backend = Arc::new(FakeBackend::new());
-    let deps = gateway_deps(&harness, backend.clone()).await;
+    let deps = gateway_backend_deps(&harness, backend.clone()).await;
     let sessions = Sessions::new(deps.clone());
     let created = sessions
         .create(&harness.principal(), &harness.create(None))
@@ -18306,7 +18307,7 @@ async fn gateway_adoption_with_renewal_due_keeps_restricted_turn_without_grant()
     let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
     enable_gateway_on_revision(&harness).await;
     let backend = Arc::new(FakeBackend::new());
-    let deps = gateway_deps(&harness, backend.clone()).await;
+    let deps = gateway_backend_deps(&harness, backend.clone()).await;
     let sessions = Sessions::new(deps.clone());
     let created = sessions
         .create(&harness.principal(), &harness.create(None))
