@@ -1,0 +1,8 @@
+# The sidecar binds fixed loopback ports. Its SERVER mutex only coordinates
+# tests inside one process. Nextest runs each test in its own process.
+[test-groups]
+sidecar-ports = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(=daimyo-sidecar)'
+test-group = 'sidecar-ports'
