@@ -5,17 +5,22 @@
 //! row; [`SandboxService::adopt_launches`] continues one whose replica died,
 //! with the same sandbox and pod.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use k8s_openapi::api::core::v1::Pod;
 use kube::runtime::wait::await_condition;
+use serde::Deserialize;
+use serde_json::Value;
 
 use daimyo_store::log_wake::{LogWake, notify_work};
 use daimyo_store::sandboxes::{self, SandboxState};
-use daimyo_store::swarm_sandbox_slots;
 use daimyo_store::workspace_queue::{self as queue, WAKE_TOPIC, WaitFor};
-use daimyo_types::ids::OrgName;
+use daimyo_store::{endpoints, grant_state, revisions, swarm_sandbox_slots, swarms};
+use daimyo_types::ids::{OrgName, SwarmId};
+use daimyo_types::session::SessionState;
+use daimyo_types::swarm::SwarmSandboxSpec;
 
 use super::SandboxService;
 use crate::backend::SandboxLaunchRequest;
@@ -129,10 +134,13 @@ impl SandboxService {
         };
         let class = self.class_of(&mut conn, org, &row.class).await?;
         let slots = swarm_sandbox_slots::slots(&mut conn, id).await?;
-        drop(conn);
         let (Some(first), Some(image)) = (slots.first(), row.image.as_deref()) else {
             return Err(SandboxError::Exec(format!("sandbox {id} is no swarm pod")));
         };
+        let remote_browser = self
+            .swarm_has_remote_browser(&mut conn, org, &first.swarm_id)
+            .await?;
+        drop(conn);
         let shared = class.swarm.clone().unwrap_or_default();
         loop {
             let ttl = row.expires_at + super::UNSAVED_GRACE - Utc::now();
@@ -149,6 +157,7 @@ impl SandboxService {
                 env: &class.env,
                 nix: class.nix,
                 runtime_class: class.runtime_class_name.as_deref(),
+                remote_browser,
                 swarm_pod: Some(SwarmPodLayout {
                     swarm: &first.swarm_id,
                     containers: u32::try_from(slots.len()).unwrap_or(u32::MAX),
@@ -237,6 +246,78 @@ impl SandboxService {
         Ok(())
     }
 
+    /// Reports whether any sandbox-covered active member session or declared
+    /// role pool in `swarm_id` holds a remote browser grant.
+    async fn swarm_has_remote_browser(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        org: &OrgName,
+        swarm_id: &str,
+    ) -> Result<bool> {
+        let Some(head) = swarm_sandbox_slots::get(conn, swarm_id).await? else {
+            return Ok(false);
+        };
+        let Some(spec) = head
+            .sandbox
+            .as_ref()
+            .and_then(|value| serde_json::from_value::<SwarmSandboxSpec>(value.clone()).ok())
+        else {
+            return Ok(false);
+        };
+        let swarm = SwarmId::new(swarm_id).map_err(|source| {
+            daimyo_store::StoreError::invalid_id("swarm", swarm_id.to_owned(), source)
+        })?;
+        for member in swarms::list_members(conn, &swarm).await? {
+            if member.state == SessionState::Closed {
+                continue;
+            }
+            let covered = member
+                .swarm_alias
+                .as_deref()
+                .is_some_and(|alias| spec.covers(alias));
+            if !covered {
+                continue;
+            }
+            if let Ok(session_id) = member.session_id()
+                && let Some(state) = grant_state::get_session(conn, &session_id).await?
+                && let Some(grants) = state.effective_grants
+            {
+                if manifest::has_remote_browser_grant(&grants) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if Self::revision_has_remote_browser(conn, org, &member.agent, &member.revision).await?
+            {
+                return Ok(true);
+            }
+        }
+        let machine_roles = swarm_sandbox_slots::machine_roles(conn, swarm_id).await?;
+        let mut pools = vec![&head.roles];
+        pools.extend(machine_roles.iter());
+        for (agent, endpoint) in covered_role_agents(&spec, &pools) {
+            let endpoint_name = endpoint.as_deref().unwrap_or("stable");
+            if let Some(ep) = endpoints::get(conn, org.as_str(), &agent, endpoint_name).await? {
+                if Self::revision_has_remote_browser(conn, org, &agent, &ep.revision).await? {
+                    return Ok(true);
+                }
+                if ep.canary_weight.is_some_and(|w| w > 0)
+                    && let Some(canary) = ep.canary_revision.as_deref()
+                    && Self::revision_has_remote_browser(conn, org, &agent, canary).await?
+                {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if let Some(latest) = revisions::latest_ready(conn, org.as_str(), &agent).await?
+                && Self::revision_has_remote_browser(conn, org, &agent, &latest.id).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Waits until the scheduler has placed the pending pod, or it is gone.
     async fn room_on_a_node(&self, org: &OrgName, id: &str) {
         let pods = self.pods(org);
@@ -259,5 +340,82 @@ impl SandboxService {
                 return;
             }
         }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RolePoolEntry {
+    agent: String,
+    #[serde(default)]
+    endpoint: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RolePoolAgents {
+    #[serde(default)]
+    agent: Option<String>,
+    #[serde(default)]
+    endpoint: Option<String>,
+    #[serde(default)]
+    agents: Vec<RolePoolEntry>,
+}
+
+/// Extracts `(agent, endpoint)` pairs for roles covered by `spec` from swarm
+/// and machine role-pool JSON maps.
+fn covered_role_agents(spec: &SwarmSandboxSpec, pools: &[&Value]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for pool in pools {
+        let Ok(roles) = serde_json::from_value::<BTreeMap<String, RolePoolAgents>>((*pool).clone())
+        else {
+            continue;
+        };
+        for (role, def) in roles {
+            if !spec.covers(&role) {
+                continue;
+            }
+            if let Some(agent) = def.agent {
+                out.push((agent, def.endpoint));
+            }
+            for entry in def.agents {
+                out.push((entry.agent, entry.endpoint));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn covered_role_agents_filters_to_sandbox_roles_and_reads_both_shapes() {
+        let spec = SwarmSandboxSpec {
+            class: "swarm-vm".to_owned(),
+            roles: vec!["builder".to_owned(), "verifier".to_owned()],
+            push_fence: Default::default(),
+        };
+        let swarm_roles = json!({
+            "coordinator": {"agent": "coord", "operation": "run"},
+            "builder": {"agent": "dev", "operation": "run", "endpoint": "canary"}
+        });
+        let machine_roles = json!({
+            "verifier": {
+                "agents": [
+                    {"agent": "verify-primary", "operation": "run"},
+                    {"agent": "verify-fallback", "operation": "run", "endpoint": "stable"}
+                ]
+            },
+            "observer": {"agent": "watch", "operation": "run"}
+        });
+        assert_eq!(
+            covered_role_agents(&spec, &[&swarm_roles, &machine_roles]),
+            vec![
+                ("dev".to_owned(), Some("canary".to_owned())),
+                ("verify-primary".to_owned(), None),
+                ("verify-fallback".to_owned(), Some("stable".to_owned())),
+            ]
+        );
     }
 }
