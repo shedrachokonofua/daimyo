@@ -41,7 +41,7 @@
     - !reference [.rust-shared, rules]
     - changes: [bins/**/*]
 
-# Build and Clippy opt out of archives and use scripts/ci-cargo.sh. The old
+# Build and Clippy opt out of archives and use .cargo-node. The old
 # shared archive could restore 14 GiB of test output into a Clippy job.
 # Cargo re-extracts crate sources from its local archives. Keep compiled
 # libraries and build-script output in test caches,
@@ -55,6 +55,9 @@
     - if command -v ld.mold >/dev/null && [ -z "${RUSTFLAGS:-}" ]; then export RUSTFLAGS="-C link-arg=-fuse-ld=mold"; fi
   variables:
     MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
+    # Runner fetch volumes outlive jobs. Remove their temporary targets
+    # after cache upload, leaving the separately mounted slots intact.
+    FF_ENABLE_JOB_CLEANUP: "true"
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
     CARGO_CACHE_GROUP: build
@@ -154,20 +157,60 @@ rust-preflight:
 .rust-heavy-tag:
   tags: [$RUST_HEAVY_TAG]
   needs: [rust-preflight]
+  retry:
+    max: 1
+    when: runner_system_failure
+
+# Keep source, credentials and configuration job-local. Only build and Clippy
+# use these slots. Runner 115 has a separate protected Cargo volume and never
+# receives the MR scratch mount. One locked target per project, lane and job.
+.cargo-node:
+  extends: [.cargo-job, .rust-checks, .rust-heavy-tag]
+  cache: []
+  variables:
+    AETHER_RUST_TRACKED_MIGRATIONS: crates/daimyo-store/migrations
+    AETHER_RUST_SOURCE_REPO: .daimyo-sources/molecule
+    # Match the host controller. The component adds 8 GiB per active
+    # writer on this mount. Free space already reflects the other lane.
+    AETHER_RUST_MIN_FREE_GIB: "80"
+  before_script:
+    - !reference [.cargo-job, before_script]
+    - |
+      case "$CI_COMMIT_REF_PROTECTED" in
+        true)  export AETHER_RUST_CACHE_ROOT=/var/cache/cargo ;;
+        false) export AETHER_RUST_CACHE_ROOT=/ci/tmp ;;
+        *) echo "Unknown runner trust level" >&2; exit 1 ;;
+      esac
+      if [ "${DAIMYO_LOCAL_CACHE:-1}" != 1 ] || ! mountpoint -q "$AETHER_RUST_CACHE_ROOT"; then
+        export AETHER_RUST_CACHE=0
+      else
+        df -Pk "$AETHER_RUST_CACHE_ROOT" | awk 'NR==2 {printf "Cargo slot filesystem free %.1f GiB\n", $4/1048576}'
+      fi
+    - !reference [.aether-rust-cache, before_script]
+    - |
+      if [ "${AETHER_RUST_CACHE_ACTIVE:-0}" != 1 ]; then
+        echo "Cargo using job storage"
+      fi
 
 clippy:
   stage: check
-  extends: [.cargo-job, .rust-checks, .rust-heavy-tag]
-  cache: []
+  extends: .cargo-node
   script:
-    - bash scripts/ci-cargo.sh clippy
+    - cargo clippy --workspace --all-targets --locked -- -D warnings
 
 build:
   stage: check
-  extends: [.cargo-job, .rust-checks, .rust-heavy-tag]
-  cache: []
+  extends: .cargo-node
   script:
-    - bash scripts/ci-cargo.sh build
+    - |
+      set -- --workspace --locked
+      if [ "${AETHER_RUST_CACHE_ACTIVE:-0}" = 1 ]; then
+        unset CARGO_INCREMENTAL
+        set -- "$@" --config profile.dev.package.daimyo-engine.incremental=true \
+          --config profile.dev.package.daimyo-api.incremental=true
+      fi
+      cargo build "$@"
+    - bash scripts/check-molecule-inputs.sh
 
 # The host workspace only consumes Molecule's host crates. Compile the
 # patched WASI guest on MR pin or patch changes, before a protected image

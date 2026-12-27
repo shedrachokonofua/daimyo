@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates 18d30146cbf8b9e29a0d74f8d67cc4dc6261a180
+    ref: &ci-templates 6292327aad27f024dceff881ca6716841c6e2838
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates
@@ -19,6 +19,12 @@ include:
             - deploy/ci/**
       protected_rules:
         - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  - project: so/ci-templates
+    ref: *ci-templates
+    file: /templates/rust-cache/template.yml
+  - project: so/ci-templates
+    ref: *ci-templates
+    file: /templates-v2/_pilot.yml
   - project: so/ci-templates
     ref: *ci-templates
     file: /templates-v2/oci-promote/template.yml
@@ -74,6 +80,7 @@ include:
       image: daimyo-native-binaries
       digest_var: DAIMYO_NATIVE_BINARIES_IMAGE
       target: native-binaries
+      needs: [rust-preflight]
       branch_tag: ""
       build_args: |
         DAIMYO_COOK=native
@@ -88,11 +95,12 @@ include:
         - harness/molecule/patches/**/*
         - rust-toolchain.toml
         - .sqlx/**/*
-        - crates/**/*
-        - bins/*/Cargo.toml
-        - bins/daimyo-server/**/*
-        - bins/daimyo-sidecar/**/*
-        - bins/daimyoctl/**/*
+        # Keep top-level package inputs (manifests, build.rs, Cedar) and
+        # release source trees. Test-only merges reuse the published images.
+        - crates/*/*
+        - crates/*/{src,migrations}/**/*
+        - bins/*/*
+        - bins/{daimyo-exec,daimyo-server,daimyo-sidecar,daimyoctl}/src/**/*
         - Dockerfile
         - .dockerignore
   - local: .gitlab/ci/image.yml
@@ -137,6 +145,7 @@ include:
       image: daimyo-molecule
       digest_var: DAIMYO_MOLECULE_IMAGE
       target: molecule
+      needs: [rust-preflight]
       build_args: |
         DAIMYO_COOK=molecule
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
@@ -150,21 +159,22 @@ include:
         - Dockerfile
         - .dockerignore
         - .sqlx/**/*
-        - bins/*/Cargo.toml
-        - crates/*/Cargo.toml
-        - bins/daimyo-exec/**/*
-        - bins/daimyo-molecule/**/*
-        - bins/daimyo-sidecar/**/*
-        - crates/daimyo-a2a/**/*
-        - crates/daimyo-archive/**/*
-        - crates/daimyo-expr/**/*
-        - crates/daimyo-kernel/**/*
-        - crates/daimyo-launcher/**/*
-        - crates/daimyo-store/**/*
-        - crates/daimyo-supervise/**/*
-        - crates/daimyo-telemetry/**/*
-        - crates/daimyo-types/**/*
-        - crates/daimyo-workload/**/*
+        - bins/*/*
+        - crates/*/*
+        - bins/daimyo-exec/src/**/*
+        - bins/daimyo-molecule/src/**/*
+        - bins/daimyo-sidecar/src/**/*
+        - crates/daimyo-a2a/src/**/*
+        - crates/daimyo-archive/src/**/*
+        - crates/daimyo-expr/src/**/*
+        - crates/daimyo-kernel/src/**/*
+        - crates/daimyo-launcher/src/**/*
+        - crates/daimyo-store/src/**/*
+        - crates/daimyo-store/migrations/**/*
+        - crates/daimyo-supervise/src/**/*
+        - crates/daimyo-telemetry/src/**/*
+        - crates/daimyo-types/src/**/*
+        - crates/daimyo-workload/src/**/*
 
   - local: .gitlab/ci/image.yml
     inputs:
@@ -342,6 +352,30 @@ include:
       context: deploy/images/nix
       dockerfile: deploy/images/nix/Dockerfile
       paths: [deploy/images/nix/**/*]
+
+# Keep the client checkout on the same audited revision as the includes.
+# This opt-in job uses a separate MR engine and never publishes.
+pilot:dagger-1:
+  extends: .aether-dagger-mr-pilot
+  stage: test
+  tags: [build-stack-heavy]
+  needs:
+    - job: rust-preflight
+      optional: true
+  timeout: 45m
+  variables:
+    DAIMYO_DAGGER_REF: *ci-templates
+    MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
+  script:
+    - |
+      work=$(mktemp -d)
+      trap 'rm -rf -- "$work"' EXIT
+      # ci-templates is internal. Limit its GitLab helper to this clone.
+      git -c "credential.${CI_SERVER_URL}.helper=" -c "credential.${CI_SERVER_URL}.helper="'!f() { echo username=gitlab-ci-token; echo "password=$CI_JOB_TOKEN"; }; f' \
+        clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
+      git -C "$work/templates" checkout -q --detach "$DAIMYO_DAGGER_REF"
+      bash scripts/prepare-molecule.sh
+      bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --groups budgets canary
 
 build:daimyo-native:
   timeout: 2h
