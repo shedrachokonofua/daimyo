@@ -31,10 +31,22 @@ ARG SIDECAR_SOURCE=builder-sidecar
 ARG CTL_SOURCE=builder-ctl
 
 # ---------------------------------------------------------------------------
+# Extract only the pinned Molecule revision and dependency slice so unrelated
+# Cargo.toml edits do not invalidate the molecule-source checkout or wasm
+# component builds.
+FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS molecule-rev
+WORKDIR /src
+COPY Cargo.toml Cargo.toml
+COPY scripts/prepare-molecule.sh scripts/prepare-molecule.sh
+RUN bash scripts/prepare-molecule.sh --print-revision > /tmp/molecule.rev \
+    && bash scripts/prepare-molecule.sh --print-manifest > /tmp/molecule-Cargo.toml
+
+# ---------------------------------------------------------------------------
 # Both native dependencies and guest WIT come from this one prepared tree.
 FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS molecule-source
 ARG MOLECULE_GIT_URL=https://github.com/shedrachokonofua/molecule.git
 WORKDIR /src
+COPY --from=molecule-rev /tmp/molecule-Cargo.toml Cargo.toml
 COPY scripts/prepare-molecule.sh scripts/prepare-molecule.sh
 COPY harness/molecule/patches/ harness/molecule/patches/
 RUN MOLECULE_GIT_URL="$MOLECULE_GIT_URL" bash scripts/prepare-molecule.sh
@@ -314,8 +326,11 @@ USER nonroot
 ENTRYPOINT ["/daimyoctl"]
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS molecule
+ARG DAIMYO_GIT_SHA=""
 COPY --from=builder-molecule /src/target/release/daimyo-molecule /usr/local/bin/daimyo-molecule
 COPY --from=precompiled-components /opt/molecule/components/ /opt/molecule/components/
+COPY --from=molecule-rev /tmp/molecule.rev /opt/molecule/molecule-source.rev
+LABEL org.opencontainers.image.revision="${DAIMYO_GIT_SHA}"
 USER nonroot
 EXPOSE 8090 9090
 ENTRYPOINT ["/usr/local/bin/daimyo-molecule"]
