@@ -19,7 +19,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{TimeDelta, Utc};
 use daimyo_api::git_proxy::{
-    GitExecEnv, GitGrantSource, GitProxy, LeaseFence, git_proxy_base, listener_router,
+    GitExecEnv, GitGrantSource, GitProxy, LeaseFence, git_config_env_with_grants, git_proxy_base,
+    listener_router,
 };
 use daimyo_identity::{
     Authenticator, GitFenceClaim, LocalSigner, Signer, TaskTokenIssuer, TaskTokenVerifier,
@@ -328,7 +329,8 @@ impl Harness {
         // Served as the server serves it: the git listener alone.
         let server = serve(listener_router(proxy)).await;
         let proxy_base = git_proxy_base(&Url::parse(&server).unwrap());
-        let exec_env = GitExecEnv::new(issuer.clone(), proxy_base.clone(), fence.clone());
+        let exec_env = GitExecEnv::new(issuer.clone(), proxy_base.clone(), fence.clone())
+            .with_grants(grants.clone());
         Self {
             scratch,
             backend,
@@ -351,6 +353,10 @@ impl Harness {
 
     fn remote(&self, repo: &str) -> String {
         format!("{}{repo}.git", self.proxy_base)
+    }
+
+    fn direct_remote(&self, repo: &str) -> String {
+        format!("{}/{repo}.git", self.upstream.trim_end_matches('/'))
     }
 
     /// The environment one sandbox exec of `principal` gets.
@@ -553,7 +559,8 @@ async fn clone_fetch_and_push_through_the_proxy_with_only_an_exec_token() {
     );
     let env = h.exec_env(&principal, None).await.unwrap();
 
-    // The exec's environment is git config plus the proxy base: no upstream
+    // The exec's environment is git config (extraHeader + granted origin
+    // rewrite), the proxy base, and disabled terminal prompts: no upstream
     // credential, and the only secret is a token for this one exec.
     let names: Vec<&str> = env.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
@@ -561,14 +568,24 @@ async fn clone_fetch_and_push_through_the_proxy_with_only_an_exec_token() {
         [
             "GIT_CONFIG_KEY_0",
             "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_KEY_1",
+            "GIT_CONFIG_VALUE_1",
             "GIT_CONFIG_COUNT",
-            "DAIMYO_GIT_URL"
+            "DAIMYO_GIT_URL",
+            "GIT_TERMINAL_PROMPT",
         ]
     );
     for (_, value) in &env {
         assert!(!value.contains(UPSTREAM_TOKEN));
     }
     assert_eq!(env[0].1, format!("http.{}.extraHeader", h.proxy_base));
+    assert_eq!(env[2].1, format!("url.{}so/.insteadOf", h.proxy_base));
+    assert_eq!(
+        env[3].1,
+        format!("{}/so/", h.upstream.trim_end_matches('/'))
+    );
+    assert_eq!(env[4].1, "2");
+    assert_eq!(env[6].1, "0");
     let token = env[1].1.strip_prefix("Authorization: Bearer ").unwrap();
     let identity = h.authenticator.verify_git_proxy_token(token).await.unwrap();
     assert_eq!(identity.principal, principal);
@@ -1137,6 +1154,8 @@ async fn users_get_no_git_credential_and_caller_git_config_is_kept() {
     assert_eq!(env[0].0, "GIT_CONFIG_KEY_1");
     assert_eq!(env[1].0, "GIT_CONFIG_VALUE_1");
     assert_eq!(env[2], ("GIT_CONFIG_COUNT".to_owned(), "2".to_owned()));
+    assert_eq!(env[3].0, "DAIMYO_GIT_URL");
+    assert_eq!(env[4], ("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
 }
 
 #[tokio::test]
@@ -1251,4 +1270,531 @@ async fn the_git_listener_serves_only_the_git_proxy() {
             );
         }
     }
+}
+
+/// Runs `git` without the harness setting `GIT_TERMINAL_PROMPT`, so only
+/// `GitExecEnv`'s own environment suppresses prompts.
+async fn git_in_raw_env(
+    dir: &Path,
+    env: &[(String, String)],
+    args: &[&str],
+) -> std::process::Output {
+    let home = dir.join(".home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = TokioCommand::new("git");
+    command
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "agent")
+        .env("GIT_AUTHOR_EMAIL", "agent@daimyo.invalid")
+        .env("GIT_COMMITTER_NAME", "agent")
+        .env("GIT_COMMITTER_EMAIL", "agent@daimyo.invalid")
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    tokio::time::timeout(GIT_TIMEOUT, command.output())
+        .await
+        .expect("git finished in time")
+        .expect("git ran")
+}
+
+#[tokio::test]
+async fn direct_origin_urls_route_through_the_proxy_and_keep_denials_intact() {
+    use tokio::io::AsyncWriteExt;
+    let h = Harness::start("direct-origin").await;
+    let exact_bare = h.backend.repo("so/app");
+    let group_bare = h.backend.repo("group/sub/lib");
+    let ro_bare = h.backend.repo("ro/repo");
+    h.backend.repo("other/app");
+    h.backend.repo("group2/app");
+    h.backend.repo("so/app-other");
+    seed(&exact_bare, &h.scratch.0);
+    seed(&group_bare, &h.scratch.0);
+    let ro_base = seed(&ro_bare, &h.scratch.0);
+
+    let principal = session_principal();
+    h.grants.set(
+        &principal,
+        vec![
+            git_grant(&h.upstream, "so/app", GitAccess::Write, None, None),
+            git_grant(&h.upstream, "group/*", GitAccess::Write, None, None),
+            git_grant(&h.upstream, "ro/repo", GitAccess::Read, None, None),
+        ],
+    );
+
+    let env = h.exec_env(&principal, None).await.unwrap();
+    let token = env[1]
+        .1
+        .strip_prefix("Authorization: Bearer ")
+        .unwrap()
+        .to_owned();
+    let work = h.dir("work");
+
+    // Direct clone, cached origin fetch, and push for exact repo (including
+    // trailing slash) and subgroup repo under wildcard grant.
+    let direct_app = h.direct_remote("so/app");
+    let out = git_in_raw_env(&work, &env, &["clone", &direct_app, "app"]).await;
+    assert!(
+        out.status.success(),
+        "direct exact clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let app = work.join("app");
+    assert_eq!(
+        git_ok(&app, &[], &["remote", "get-url", "origin"]).await,
+        direct_app
+    );
+    let config = std::fs::read_to_string(app.join(".git/config")).unwrap();
+    assert!(!config.contains(&h.proxy_base.to_string()));
+    assert!(!config.contains("Bearer") && !config.contains(UPSTREAM_TOKEN));
+
+    let head = commit(&app, &env, "direct-commit").await;
+    let fresh_env = h.exec_env(&principal, None).await.unwrap();
+    let out = git_in_raw_env(
+        &app,
+        &fresh_env,
+        &["push", "origin", "HEAD:refs/heads/direct"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "direct exact push failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(upstream_ref(&exact_bare, "refs/heads/direct"), Some(head));
+    let out = git_in_raw_env(&app, &fresh_env, &["fetch", "origin"]).await;
+    assert!(
+        out.status.success(),
+        "direct exact fetch failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Exact grant with trailing slash on remote URL.
+    let out = git_in_raw_env(
+        &work,
+        &fresh_env,
+        &["clone", &format!("{direct_app}/"), "app-slash"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "direct exact trailing-slash clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Wildcard grant matches subgroups.
+    let direct_group = h.direct_remote("group/sub/lib");
+    let out = git_in_raw_env(&work, &fresh_env, &["clone", &direct_group, "lib"]).await;
+    assert!(
+        out.status.success(),
+        "direct group subgroup clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Caller's broader insteadOf loses to the longer granted exact rewrite.
+    let caller_env = vec![
+        ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+        (
+            "GIT_CONFIG_KEY_0".to_owned(),
+            "url.http://127.0.0.1:1/wrong/.insteadOf".to_owned(),
+        ),
+        (
+            "GIT_CONFIG_VALUE_0".to_owned(),
+            format!("{}/", h.upstream.trim_end_matches('/')),
+        ),
+    ];
+    let merged_hidden = h
+        .exec_env
+        .env(ExecEnvContext {
+            principal: &principal,
+            sandbox: "sb-1",
+            exec: TaskId::generate().as_ref(),
+            timeout: Duration::from_secs(60),
+            git_fence: None,
+            held_leases: false,
+            env: &caller_env,
+        })
+        .await
+        .unwrap();
+    let mut merged = caller_env;
+    merged.extend(merged_hidden);
+    let out = git_in_raw_env(&app, &merged, &["fetch", "origin"]).await;
+    assert!(
+        out.status.success(),
+        "longer exact rewrite should win over caller prefix: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Through exec_command, rewrite entries and token ride on stdin, never argv.
+    let req = ExecRequest {
+        command: vec![
+            "git".to_owned(),
+            "clone".to_owned(),
+            direct_app.clone(),
+            "app-exec".to_owned(),
+        ],
+        cwd: None,
+        env: vec![("GIT_TERMINAL_PROMPT".to_owned(), "1".to_owned())],
+        timeout_seconds: None,
+        git_fence: None,
+    };
+    let built = exec_command(&req, &env).unwrap();
+    for arg in &built.argv {
+        assert!(!arg.contains(&token), "exec token leaked into argv: {arg}");
+    }
+    let prelude = built.stdin_prelude.expect("hidden git env rides on stdin");
+    let mut child = TokioCommand::new(&built.argv[0])
+        .args(&built.argv[1..])
+        .current_dir(&work)
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", work.join(".home"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&prelude).await.unwrap();
+    drop(stdin);
+    let out = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("git finished in time")
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "direct clone via exec_command failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Read-only grant: direct clone succeeds, direct push hits proxy and 403s.
+    let direct_ro = h.direct_remote("ro/repo");
+    let out = git_in_raw_env(&work, &fresh_env, &["clone", &direct_ro, "ro"]).await;
+    assert!(
+        out.status.success(),
+        "direct read-only clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ro = work.join("ro");
+    commit(&ro, &fresh_env, "denied").await;
+    let out = git_in_raw_env(&ro, &fresh_env, &["push", "origin", "HEAD:refs/heads/main"]).await;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("403"), "{stderr}");
+    assert_eq!(upstream_ref(&ro_bare, "refs/heads/main"), Some(ro_base));
+
+    // Fenced direct push fails with 409 once lease is lost.
+    let fenced_env = h
+        .exec_env(
+            &principal,
+            Some(ExecFence {
+                resource: h.fence.resource.clone(),
+                fencing_token: h.fence.token(),
+            }),
+        )
+        .await
+        .unwrap();
+    h.fence.held.store(false, Ordering::SeqCst);
+    commit(&app, &fenced_env, "fenced").await;
+    let out = git_in_raw_env(
+        &app,
+        &fenced_env,
+        &["push", "origin", "HEAD:refs/heads/fenced"],
+    )
+    .await;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("409"), "{stderr}");
+
+    // Ungranted repos (sibling repo, sibling namespace, suffix collision) are
+    // not rewritten, never receive the proxy bearer token, and fail without
+    // prompting because GIT_TERMINAL_PROMPT=0 is set.
+    let before_seen = h.backend.seen.lock().unwrap().len();
+    for ungranted in ["other/app", "group2/app", "so/app-other"] {
+        let out = git_in_raw_env(
+            &work,
+            &fresh_env,
+            &["clone", &h.direct_remote(ungranted), "ungranted"],
+        )
+        .await;
+        assert!(!out.status.success(), "{ungranted} unexpectedly cloned");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("terminal prompts disabled"),
+            "{ungranted}: {stderr}"
+        );
+        assert!(!stderr.contains("403"), "{ungranted} hit proxy: {stderr}");
+    }
+    let seen_after = h.backend.seen.lock().unwrap()[before_seen..].to_vec();
+    for headers in &seen_after {
+        assert!(
+            headers.get(axum::http::header::AUTHORIZATION).is_none(),
+            "proxy bearer leaked to ungranted direct upstream request"
+        );
+    }
+
+    // Revoked grants omit rewrites and fail immediately without prompting.
+    h.grants.set(&principal, Vec::new());
+    let revoked_env = h.exec_env(&principal, None).await.unwrap();
+    let out = git_in_raw_env(&app, &revoked_env, &["fetch", "origin"]).await;
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("terminal prompts disabled"), "{stderr}");
+
+    // Direct curl (ignores git config) gets 401 with no credential.
+    let status = reqwest::Client::new()
+        .get(format!("{direct_app}/info/refs?service=git-upload-pack"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn grant_read_error_omits_rewrites_instead_of_failing_exec() {
+    struct BrokenGrants;
+    #[async_trait]
+    impl GitGrantSource for BrokenGrants {
+        async fn git_grants(&self, _: &Principal) -> Result<Vec<IssuedGrant>, Problem> {
+            Err(
+                Problem::new(daimyo_types::problem::ProblemKind::Unavailable)
+                    .with_detail("sidecar down"),
+            )
+        }
+    }
+
+    let h = Harness::start("broken-grants").await;
+    let exec_env = GitExecEnv::new(h.issuer.clone(), h.proxy_base.clone(), h.fence.clone())
+        .with_grants(Arc::new(BrokenGrants));
+    let env = exec_env
+        .env(ExecEnvContext {
+            principal: &session_principal(),
+            sandbox: "sb-1",
+            exec: TaskId::generate().as_ref(),
+            timeout: Duration::from_secs(30),
+            git_fence: None,
+            held_leases: false,
+            env: &[],
+        })
+        .await
+        .unwrap();
+    let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_COUNT",
+            "DAIMYO_GIT_URL",
+            "GIT_TERMINAL_PROMPT",
+        ]
+    );
+    assert_eq!(env[2].1, "1");
+    assert_eq!(env[4].1, "0");
+}
+
+#[test]
+fn origin_rewrites_sort_deduplicate_and_avoid_multi_upstream_shadowing() {
+    let proxy = Url::parse("http://proxy:8082/v1/git/").unwrap();
+    let rewrites_of = |grants: &[IssuedGrant]| -> Vec<(String, String)> {
+        let env = git_config_env_with_grants(&proxy, "tok", grants, 0);
+        assert_eq!(
+            env.last().unwrap(),
+            &("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned())
+        );
+        let mut out = Vec::new();
+        let count: usize = env
+            .iter()
+            .find(|(k, _)| k == "GIT_CONFIG_COUNT")
+            .unwrap()
+            .1
+            .parse()
+            .unwrap();
+        for i in 1..count {
+            let key = &env
+                .iter()
+                .find(|(k, _)| k == &format!("GIT_CONFIG_KEY_{i}"))
+                .unwrap()
+                .1;
+            let value = &env
+                .iter()
+                .find(|(k, _)| k == &format!("GIT_CONFIG_VALUE_{i}"))
+                .unwrap()
+                .1;
+            let target = key
+                .strip_prefix("url.")
+                .and_then(|rest| rest.strip_suffix(".insteadOf"))
+                .unwrap();
+            out.push((value.clone(), target.to_owned()));
+        }
+        out
+    };
+
+    // Longest-prefix first and deduplicated on the same upstream, including
+    // a subpath-prefixed upstream for a disjoint namespace.
+    let same = vec![
+        git_grant(
+            "https://forge-a.example",
+            "so/*",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-a.example/",
+            "so/app",
+            GitAccess::Write,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-a.example",
+            "so/app",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-a.example/gitlab/",
+            "other/sub/*",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+    ];
+    assert_eq!(
+        rewrites_of(&same),
+        vec![
+            (
+                "https://forge-a.example/gitlab/other/sub/".to_owned(),
+                "http://proxy:8082/v1/git/other/sub/".to_owned(),
+            ),
+            (
+                "https://forge-a.example/so/app.git".to_owned(),
+                "http://proxy:8082/v1/git/so/app.git".to_owned(),
+            ),
+            (
+                "https://forge-a.example/so/".to_owned(),
+                "http://proxy:8082/v1/git/so/".to_owned(),
+            ),
+        ]
+    );
+
+    // Unsupported upstream shapes are skipped.
+    let bad = vec![
+        git_grant(
+            "ssh://forge-a.example",
+            "so/ssh",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://user:pass@forge-a.example",
+            "so/auth",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-a.example?x=1",
+            "so/q",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-a.example#frag",
+            "so/f",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+    ];
+    assert!(rewrites_of(&bad).is_empty());
+
+    // Earlier grant shadows overlapping later grant on a different upstream;
+    // disjoint repo on the second upstream is still rewritten.
+    let shadowed = vec![
+        git_grant(
+            "https://forge-a.example",
+            "so/app",
+            GitAccess::Write,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-b.example",
+            "so/*",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-b.example",
+            "so/other",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+    ];
+    assert_eq!(
+        rewrites_of(&shadowed),
+        vec![
+            (
+                "https://forge-b.example/so/other.git".to_owned(),
+                "http://proxy:8082/v1/git/so/other.git".to_owned(),
+            ),
+            (
+                "https://forge-a.example/so/app.git".to_owned(),
+                "http://proxy:8082/v1/git/so/app.git".to_owned(),
+            ),
+        ]
+    );
+
+    // Earlier read grant followed by later write grant on another upstream
+    // splits reads and pushes across upstreams: skip both.
+    let split = vec![
+        git_grant(
+            "https://forge-a.example",
+            "so/app",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-b.example",
+            "so/app",
+            GitAccess::Write,
+            None,
+            None,
+        ),
+    ];
+    assert!(rewrites_of(&split).is_empty());
+
+    // Earlier unsupported upstream still shadows in proxy select().
+    let bad_shadows = vec![
+        git_grant(
+            "https://user@forge-a.example",
+            "so/app",
+            GitAccess::Write,
+            None,
+            None,
+        ),
+        git_grant(
+            "https://forge-b.example",
+            "so/app",
+            GitAccess::Read,
+            None,
+            None,
+        ),
+    ];
+    assert!(rewrites_of(&bad_shadows).is_empty());
 }

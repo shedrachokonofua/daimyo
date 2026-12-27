@@ -749,6 +749,196 @@ fn needs_response_inspection(method: &http::Method, body: &[u8]) -> bool {
     }
 }
 
+/// Single deadline budget for idempotent discovery (`initialize` / `tools/list`)
+/// retries inside the sidecar.
+const DISCOVERY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Maximum total attempts for idempotent discovery (`initialize` / `tools/list`).
+const DISCOVERY_MAX_ATTEMPTS: usize = 3;
+
+/// Base exponential backoff delays (jittered in `[0.5x, 1.0x]`) between discovery retries.
+const DISCOVERY_BASE_DELAYS_MS: [u64; 2] = [100, 300];
+
+/// Safe static header carrying the sidecar-classified MCP failure stage.
+const HEADER_MCP_STAGE: http::HeaderName = http::HeaderName::from_static("x-daimyo-mcp-stage");
+
+/// Safe static header carrying the sidecar-classified MCP failure cause code.
+const HEADER_MCP_CAUSE: http::HeaderName = http::HeaderName::from_static("x-daimyo-mcp-cause");
+
+/// Counter mixed with wall-clock nanos for lightweight retry jitter without extra deps.
+static JITTER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The idempotent discovery operation carried by a request body, if every entry
+/// in the JSON-RPC payload is strictly `initialize` or `tools/list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscoveryOp {
+    Initialize,
+    ListTools,
+}
+
+impl DiscoveryOp {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Initialize => "initialize",
+            Self::ListTools => "list_tools",
+        }
+    }
+}
+
+/// Classifies strictly idempotent discovery requests (`initialize` and
+/// `tools/list`). Writes, mixed batches, notifications, DELETE, and non-JSON
+/// bodies return `None` and are never retried.
+fn discovery_operation(method: &http::Method, body: &[u8]) -> Option<DiscoveryOp> {
+    if method != http::Method::POST {
+        return None;
+    }
+    let message = serde_json::from_slice::<Value>(body).ok()?;
+    let classify = |entry: &Value| match entry.get("method").and_then(Value::as_str) {
+        Some("initialize") => Some(DiscoveryOp::Initialize),
+        Some("tools/list") => Some(DiscoveryOp::ListTools),
+        _ => None,
+    };
+    match &message {
+        Value::Object(_) => classify(&message),
+        Value::Array(batch) if !batch.is_empty() => {
+            let mut op = None;
+            for entry in batch {
+                let entry_op = classify(entry)?;
+                op = match op {
+                    None => Some(entry_op),
+                    Some(DiscoveryOp::ListTools) | Some(_)
+                        if entry_op == DiscoveryOp::ListTools =>
+                    {
+                        Some(DiscoveryOp::ListTools)
+                    }
+                    Some(prev) => Some(prev),
+                };
+            }
+            op
+        }
+        _ => None,
+    }
+}
+
+/// Identifies the operation label for structured failure logs without leaking payload content.
+fn request_operation_label(method: &http::Method, body: &[u8]) -> &'static str {
+    if let Some(op) = discovery_operation(method, body) {
+        return op.as_str();
+    }
+    if method == http::Method::DELETE {
+        return "delete_session";
+    }
+    if method == http::Method::POST
+        && let Ok(message) = serde_json::from_slice::<Value>(body)
+    {
+        let is_call =
+            |entry: &Value| entry.get("method").and_then(Value::as_str) == Some(METHOD_TOOLS_CALL);
+        match &message {
+            Value::Object(_) if is_call(&message) => return "tools_call",
+            Value::Array(batch) if batch.iter().any(is_call) => return "tools_call",
+            _ => {}
+        }
+    }
+    "mcp"
+}
+
+fn is_transient_discovery_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn jitter_fraction() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64);
+    let seq = JITTER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut x = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as f64) / (u64::MAX as f64)
+}
+
+fn jittered_delay(base_ms: u64, unit_sample: f64) -> std::time::Duration {
+    let factor = unit_sample.clamp(0.0, 1.0);
+    let ms = ((base_ms as f64) * (0.5 + 0.5 * factor)).round() as u64;
+    std::time::Duration::from_millis(ms)
+}
+
+fn classify_io_kind(kind: std::io::ErrorKind) -> (&'static str, &'static str, bool) {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::ConnectionRefused => ("connect", "connection_refused", true),
+        ErrorKind::ConnectionReset => ("connect", "connection_reset", true),
+        ErrorKind::BrokenPipe => ("connect", "broken_pipe", true),
+        ErrorKind::UnexpectedEof => ("connect", "unexpected_eof", true),
+        ErrorKind::ConnectionAborted => ("connect", "connection_closed", true),
+        ErrorKind::TimedOut => ("timeout", "connect_timeout", true),
+        _ => ("connect", "transport_error", false),
+    }
+}
+
+fn classify_hyper_error(error: &hyper_util::client::legacy::Error) -> Refusal {
+    let mut cursor: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(source) = cursor {
+        if let Some(hyper_err) = source.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_incomplete_message() {
+                return Refusal::Connect("incomplete_message", true);
+            }
+            if hyper_err.is_closed() {
+                return Refusal::Connect("connection_closed", true);
+            }
+            if hyper_err.is_timeout() {
+                return Refusal::Timeout("connect_timeout", true);
+            }
+        }
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            let (stage, cause, retryable) = classify_io_kind(io.kind());
+            return if stage == "timeout" {
+                Refusal::Timeout(cause, retryable)
+            } else {
+                Refusal::Connect(cause, retryable)
+            };
+        }
+        cursor = source.source();
+    }
+    if error.is_connect() {
+        Refusal::Connect("connect_error", true)
+    } else {
+        Refusal::Connect("transport_error", false)
+    }
+}
+
+fn problem_with_diag(
+    status: StatusCode,
+    message: &'static str,
+    stage: &'static str,
+    cause: &'static str,
+) -> Response<ProxyBody> {
+    let mut response = crate::proxy::problem(status, message);
+    response
+        .headers_mut()
+        .insert(HEADER_MCP_STAGE, http::HeaderValue::from_static(stage));
+    response
+        .headers_mut()
+        .insert(HEADER_MCP_CAUSE, http::HeaderValue::from_static(cause));
+    response
+}
+
+fn status_stage_and_cause(status: StatusCode) -> Option<(&'static str, String)> {
+    if status.is_redirection() {
+        Some(("redirect", format!("http_{}", status.as_u16())))
+    } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        Some(("auth", format!("http_{}", status.as_u16())))
+    } else if status.is_server_error() {
+        Some(("upstream_5xx", format!("http_{}", status.as_u16())))
+    } else {
+        None
+    }
+}
+
 /// Forwards one MCP request to `upstream_uri` (§9.1, §9.4).
 ///
 /// The request body is read whole (bounded), so refused calls can be answered
@@ -806,9 +996,11 @@ pub async fn forward(
     parts.headers.remove(BACKGROUND_JOB_HEADER);
     let Some(bytes) = read_bounded(body).await else {
         crate::proxy::record(&method, target, StatusCode::PAYLOAD_TOO_LARGE, 0, started);
-        return too_large();
+        return crate::proxy::problem(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     };
     let inspect_response = needs_response_inspection(&method, &bytes);
+    let discovery_op = discovery_operation(&method, &bytes);
+    let operation = request_operation_label(&method, &bytes);
     let transfer = match files.as_ref() {
         Some(files) => match crate::files::plan(files.rules, &bytes) {
             crate::files::Plan::Refuse(errors) => {
@@ -891,22 +1083,53 @@ pub async fn forward(
         }
     };
     // `Mcp-Session-Id` and `Accept` pass through with every other header.
-    let sent = send_following(client, &parts, bytes, upstream_uri);
-    let sent = match &tool_span {
+    let deadline = discovery_op.map(|_| tokio::time::Instant::now() + DISCOVERY_DEADLINE);
+    let sent =
+        send_with_discovery_retry(client, &parts, bytes, upstream_uri, discovery_op, deadline);
+    let (sent, attempts) = match &tool_span {
         Some(span) => sent.instrument(span.clone()).await,
         None => sent.await,
     };
     let response = match sent {
         Ok(response) => response,
         Err(refusal) => {
+            let latency_ms = started.elapsed().as_secs_f64() * 1_000.0;
             failed(refusal.error_type());
+            tracing::warn!(
+                server = %server,
+                stage = refusal.stage(),
+                operation,
+                cause = refusal.cause(),
+                status = StatusCode::BAD_GATEWAY.as_u16(),
+                attempts,
+                latency_ms,
+                "mcp request failed"
+            );
             crate::proxy::record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
-            return crate::proxy::problem(StatusCode::BAD_GATEWAY, refusal.message());
+            return problem_with_diag(
+                StatusCode::BAD_GATEWAY,
+                refusal.message(),
+                refusal.stage(),
+                refusal.cause(),
+            );
         }
     };
     let status = response.status();
     if status.is_client_error() || status.is_server_error() {
         failed(status.as_str());
+    }
+    if let Some((stage, cause)) = status_stage_and_cause(status) {
+        let latency_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        tracing::warn!(
+            server = %server,
+            stage,
+            operation,
+            cause = %cause,
+            status = status.as_u16(),
+            attempts,
+            latency_ms,
+            "mcp upstream error"
+        );
     }
     let (mut parts, body) = response.into_parts();
     let event_stream = parts
@@ -920,7 +1143,7 @@ pub async fn forward(
         Some(span) if status.is_success() => body.traced(event_stream, span.clone()),
         _ => body,
     };
-    if !inspect_response || (!filter.filters() && learner.is_none()) {
+    if !inspect_response || !status.is_success() || (!filter.filters() && learner.is_none()) {
         relay_headers(&mut parts.headers, false);
         let bytes = body.size_hint().lower();
         crate::proxy::record(&method, target, status, bytes, started);
@@ -952,8 +1175,24 @@ pub async fn forward(
             }
         }
         None => {
+            let latency_ms = started.elapsed().as_secs_f64() * 1_000.0;
+            tracing::warn!(
+                server = %server,
+                stage = "list_tools",
+                operation,
+                cause = "body_read_failed",
+                status = StatusCode::BAD_GATEWAY.as_u16(),
+                attempts,
+                latency_ms,
+                "mcp response inspection failed"
+            );
             crate::proxy::record(&method, target, StatusCode::BAD_GATEWAY, 0, started);
-            return crate::proxy::problem(StatusCode::BAD_GATEWAY, "bad gateway");
+            return problem_with_diag(
+                StatusCode::BAD_GATEWAY,
+                "bad gateway",
+                "list_tools",
+                "body_read_failed",
+            );
         }
     };
     Response::from_parts(parts, traced(body))
@@ -1001,27 +1240,57 @@ fn relay_headers(headers: &mut http::HeaderMap, rewritten: bool) {
 /// Why the sidecar answered an MCP request with its own 502.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
-    /// The upstream exchange failed.
-    Unreachable,
+    /// Upstream TCP/TLS/transport failure with static cause and retryability.
+    Connect(&'static str, bool),
+    /// Upstream deadline or connect timeout with static cause and retryability.
+    Timeout(&'static str, bool),
     /// The upstream redirected off its origin, without a usable `Location`,
     /// with a status no client follows, or more than [`MAX_REDIRECTS`] times.
-    Redirect,
+    Redirect(&'static str),
 }
 
 impl Refusal {
-    /// The 502 body; it never names the upstream.
+    /// The 502 body; it never names the upstream or leaks redirect locations.
     fn message(self) -> &'static str {
         match self {
-            Refusal::Unreachable => "bad gateway",
-            Refusal::Redirect => "upstream redirect refused",
+            Refusal::Connect(..) => "bad gateway",
+            Refusal::Timeout(..) => "upstream timeout",
+            Refusal::Redirect(_) => "upstream redirect refused",
+        }
+    }
+
+    /// Safe static diagnostic stage.
+    fn stage(self) -> &'static str {
+        match self {
+            Refusal::Connect(..) => "connect",
+            Refusal::Timeout(..) => "timeout",
+            Refusal::Redirect(_) => "redirect",
+        }
+    }
+
+    /// Safe static diagnostic cause code.
+    fn cause(self) -> &'static str {
+        match self {
+            Refusal::Connect(cause, _) | Refusal::Timeout(cause, _) | Refusal::Redirect(cause) => {
+                cause
+            }
+        }
+    }
+
+    /// Whether an idempotent discovery request may retry this failure within deadline.
+    fn retryable(self) -> bool {
+        match self {
+            Refusal::Connect(_, retryable) | Refusal::Timeout(_, retryable) => retryable,
+            Refusal::Redirect(_) => false,
         }
     }
 
     /// The `error.type` of the tool call's span.
     fn error_type(self) -> &'static str {
         match self {
-            Refusal::Unreachable => "unreachable",
-            Refusal::Redirect => "redirect_refused",
+            Refusal::Connect(..) => "unreachable",
+            Refusal::Timeout(..) => "timeout",
+            Refusal::Redirect(_) => "redirect_refused",
         }
     }
 }
@@ -1110,6 +1379,73 @@ fn trace_request(
     (body, span)
 }
 
+/// Sends one request with bounded jittered retries ONLY for idempotent
+/// discovery (`initialize` / `tools/list`) on transient transport or
+/// `502`/`503`/`504` responses inside `deadline`.
+///
+/// Permanent failures (redirects, `401`/`403`, other `4xx`, non-transient
+/// `5xx`, unknown transport errors) return immediately on the first attempt.
+async fn send_with_discovery_retry(
+    client: &crate::proxy::BufferedClient,
+    parts: &http::request::Parts,
+    body: Bytes,
+    uri: http::Uri,
+    discovery_op: Option<DiscoveryOp>,
+    deadline: Option<tokio::time::Instant>,
+) -> (Result<Response<Incoming>, Refusal>, usize) {
+    let max_attempts = if discovery_op.is_some() {
+        DISCOVERY_MAX_ATTEMPTS
+    } else {
+        1
+    };
+    for attempt in 1..=max_attempts {
+        let sent = send_following(client, parts, body.clone(), uri.clone(), deadline).await;
+        match sent {
+            Ok(response) => {
+                let status = response.status();
+                if discovery_op.is_some()
+                    && is_transient_discovery_status(status)
+                    && attempt < max_attempts
+                {
+                    let base = DISCOVERY_BASE_DELAYS_MS
+                        .get(attempt - 1)
+                        .copied()
+                        .unwrap_or(DISCOVERY_BASE_DELAYS_MS[DISCOVERY_BASE_DELAYS_MS.len() - 1]);
+                    let delay = jittered_delay(base, jitter_fraction());
+                    let remaining = deadline
+                        .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                        .unwrap_or(delay);
+                    if remaining > delay {
+                        // Drop the transient 5xx body unread before retrying.
+                        drop(response);
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                }
+                return (Ok(response), attempt);
+            }
+            Err(refusal) => {
+                if discovery_op.is_some() && refusal.retryable() && attempt < max_attempts {
+                    let base = DISCOVERY_BASE_DELAYS_MS
+                        .get(attempt - 1)
+                        .copied()
+                        .unwrap_or(DISCOVERY_BASE_DELAYS_MS[DISCOVERY_BASE_DELAYS_MS.len() - 1]);
+                    let delay = jittered_delay(base, jitter_fraction());
+                    let remaining = deadline
+                        .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+                        .unwrap_or(delay);
+                    if remaining > delay {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                }
+                return (Err(refusal), attempt);
+            }
+        }
+    }
+    unreachable!("max_attempts >= 1")
+}
+
 /// Sends the prepared request to `uri`, following same-origin redirects.
 ///
 /// The sidecar never relays an upstream redirect (§9.1): its `Location`
@@ -1124,6 +1460,7 @@ async fn send_following(
     parts: &http::request::Parts,
     mut body: Bytes,
     mut uri: http::Uri,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<Response<Incoming>, Refusal> {
     let mut method = parts.method.clone();
     let mut headers = parts.headers.clone();
@@ -1133,25 +1470,50 @@ async fn send_following(
         *request.uri_mut() = uri.clone();
         *request.version_mut() = parts.version;
         *request.headers_mut() = headers.clone();
-        let response = client.request(request).await.map_err(|error| {
-            tracing::debug!(error = %error, "upstream request failed");
-            Refusal::Unreachable
-        })?;
+        let response = match deadline {
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline, client.request(request)).await {
+                    Ok(result) => result.map_err(|error| {
+                        let refusal = classify_hyper_error(&error);
+                        tracing::debug!(
+                            stage = refusal.stage(),
+                            cause = refusal.cause(),
+                            "upstream request failed"
+                        );
+                        refusal
+                    })?,
+                    Err(_) => return Err(Refusal::Timeout("deadline_exceeded", false)),
+                }
+            }
+            None => client.request(request).await.map_err(|error| {
+                let refusal = classify_hyper_error(&error);
+                tracing::debug!(
+                    stage = refusal.stage(),
+                    cause = refusal.cause(),
+                    "upstream request failed"
+                );
+                refusal
+            })?,
+        };
         let status = response.status();
         match status.as_u16() {
             301 | 302 | 303 | 307 | 308 => {}
             300 | 305 | 306 | 309..=399 => {
                 tracing::debug!(status = status.as_u16(), "refusing an upstream redirect");
-                return Err(Refusal::Redirect);
+                return Err(Refusal::Redirect("redirect_disallowed_status"));
             }
             _ => return Ok(response),
         }
-        let Some(next) = redirect_target(&uri, response.headers()) else {
-            tracing::debug!(
-                status = status.as_u16(),
-                "refusing a cross-origin or unusable upstream redirect"
-            );
-            return Err(Refusal::Redirect);
+        let next = match redirect_target_checked(&uri, response.headers()) {
+            Ok(next) => next,
+            Err(cause) => {
+                tracing::debug!(
+                    status = status.as_u16(),
+                    cause,
+                    "refusing a cross-origin or unusable upstream redirect"
+                );
+                return Err(Refusal::Redirect(cause));
+            }
         };
         let becomes_get = (status == StatusCode::SEE_OTHER && method != http::Method::HEAD)
             || (matches!(status.as_u16(), 301 | 302) && method == http::Method::POST);
@@ -1173,20 +1535,39 @@ async fn send_following(
         max = MAX_REDIRECTS,
         "refusing an over-long upstream redirect chain"
     );
-    Err(Refusal::Redirect)
+    Err(Refusal::Redirect("redirect_loop"))
+}
+
+/// The redirect's `Location` resolved against `current`, when it stays on
+/// `current`'s origin (scheme, host and port), or a safe static refusal cause.
+fn redirect_target_checked(
+    current: &http::Uri,
+    headers: &http::HeaderMap,
+) -> Result<http::Uri, &'static str> {
+    let Some(raw) = headers.get(header::LOCATION) else {
+        return Err("redirect_missing_location");
+    };
+    let Ok(location) = raw.to_str() else {
+        return Err("redirect_invalid_location");
+    };
+    let base = url::Url::parse(&current.to_string()).map_err(|_| "redirect_invalid_location")?;
+    let mut next = base
+        .join(location)
+        .map_err(|_| "redirect_invalid_location")?;
+    if next.origin() != base.origin() {
+        return Err("redirect_cross_origin");
+    }
+    next.set_fragment(None);
+    next.as_str()
+        .parse()
+        .map_err(|_| "redirect_invalid_location")
 }
 
 /// The redirect's `Location` resolved against `current`, when it stays on
 /// `current`'s origin (scheme, host and port).
+#[cfg(test)]
 fn redirect_target(current: &http::Uri, headers: &http::HeaderMap) -> Option<http::Uri> {
-    let location = headers.get(header::LOCATION)?.to_str().ok()?;
-    let base = url::Url::parse(&current.to_string()).ok()?;
-    let mut next = base.join(location).ok()?;
-    if next.origin() != base.origin() {
-        return None;
-    }
-    next.set_fragment(None);
-    next.as_str().parse().ok()
+    redirect_target_checked(current, headers).ok()
 }
 
 /// A streaming SSE body whose `data:` frames are filtered as they arrive.
@@ -1683,6 +2064,120 @@ mod tests {
             );
         }
         assert_eq!(redirect_target(&current, &http::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn discovery_operation_only_allows_initialize_and_tools_list() {
+        let post = http::Method::POST;
+        assert_eq!(
+            discovery_operation(&post, br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#),
+            Some(DiscoveryOp::Initialize)
+        );
+        assert_eq!(
+            discovery_operation(&post, br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#),
+            Some(DiscoveryOp::ListTools)
+        );
+        assert_eq!(
+            discovery_operation(
+                &post,
+                br#"[{"method":"initialize"},{"method":"tools/list"}]"#
+            ),
+            Some(DiscoveryOp::ListTools)
+        );
+        assert_eq!(
+            discovery_operation(&post, br#"{"jsonrpc":"2.0","id":3,"method":"tools/call"}"#),
+            None
+        );
+        assert_eq!(
+            discovery_operation(
+                &post,
+                br#"[{"method":"tools/list"},{"method":"tools/call"}]"#
+            ),
+            None
+        );
+        assert_eq!(
+            discovery_operation(
+                &post,
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            discovery_operation(&http::Method::DELETE, br#"{"method":"initialize"}"#),
+            None
+        );
+        assert_eq!(discovery_operation(&post, b"not json"), None);
+        assert_eq!(discovery_operation(&post, b"[]"), None);
+    }
+
+    #[test]
+    fn discovery_classification_and_jitter_are_bounded_and_safe() {
+        assert!(is_transient_discovery_status(StatusCode::BAD_GATEWAY));
+        assert!(is_transient_discovery_status(
+            StatusCode::SERVICE_UNAVAILABLE
+        ));
+        assert!(is_transient_discovery_status(StatusCode::GATEWAY_TIMEOUT));
+        assert!(!is_transient_discovery_status(
+            StatusCode::INTERNAL_SERVER_ERROR
+        ));
+        assert!(!is_transient_discovery_status(StatusCode::UNAUTHORIZED));
+        assert!(!is_transient_discovery_status(
+            StatusCode::TEMPORARY_REDIRECT
+        ));
+
+        assert_eq!(
+            status_stage_and_cause(StatusCode::TEMPORARY_REDIRECT),
+            Some(("redirect", "http_307".to_owned()))
+        );
+        assert_eq!(
+            status_stage_and_cause(StatusCode::UNAUTHORIZED),
+            Some(("auth", "http_401".to_owned()))
+        );
+        assert_eq!(
+            status_stage_and_cause(StatusCode::BAD_GATEWAY),
+            Some(("upstream_5xx", "http_502".to_owned()))
+        );
+        assert_eq!(status_stage_and_cause(StatusCode::OK), None);
+
+        assert_eq!(
+            classify_io_kind(std::io::ErrorKind::ConnectionRefused),
+            ("connect", "connection_refused", true)
+        );
+        assert_eq!(
+            classify_io_kind(std::io::ErrorKind::ConnectionReset),
+            ("connect", "connection_reset", true)
+        );
+        assert_eq!(
+            classify_io_kind(std::io::ErrorKind::TimedOut),
+            ("timeout", "connect_timeout", true)
+        );
+        assert_eq!(
+            classify_io_kind(std::io::ErrorKind::Other),
+            ("connect", "transport_error", false)
+        );
+
+        let current: http::Uri = "http://mcp.internal:8100/mcp".parse().unwrap();
+        assert_eq!(
+            redirect_target_checked(&current, &http::HeaderMap::new()),
+            Err("redirect_missing_location")
+        );
+        assert_eq!(
+            redirect_target_checked(&current, &location("http://evil.example/secret?tok=1")),
+            Err("redirect_cross_origin")
+        );
+        assert_eq!(
+            redirect_target_checked(&current, &location("http://[::1")),
+            Err("redirect_invalid_location")
+        );
+
+        assert_eq!(
+            jittered_delay(200, 0.0),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            jittered_delay(200, 1.0),
+            std::time::Duration::from_millis(200)
+        );
     }
 
     const CALLER: &str = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01";

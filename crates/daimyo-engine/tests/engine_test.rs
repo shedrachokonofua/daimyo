@@ -10238,3 +10238,436 @@ async fn a_slow_launch_keeps_its_place() {
     engine.await.expect("stops");
     assert_eq!(backend.count("start"), 2, "each was launched once");
 }
+
+/// A backend serving a recording [`ScriptedAgent`] that captures every
+/// `LaunchSpec.deadline` and `TaskMessage.task.deadline`.
+struct DeadlineCaptureBackend {
+    agent: ScriptedAgent,
+    messages: Arc<Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
+    launch_deadlines: Mutex<std::collections::BTreeMap<String, Vec<chrono::DateTime<chrono::Utc>>>>,
+    /// When armed, the first `start` call cancels this token and returns a
+    /// capacity error so the supervisor releases its lease before recording a
+    /// backend handle (exercising adoption/re-claim after `Standing::Begun`).
+    interrupt_first_start: Mutex<Option<CancellationToken>>,
+}
+
+impl DeadlineCaptureBackend {
+    async fn new(
+        interrupt_first_start: Option<CancellationToken>,
+    ) -> (
+        Arc<Self>,
+        Arc<Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
+    ) {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let (agent, seen) = ScriptedAgent::spawn_recording(messages.clone()).await;
+        (
+            Arc::new(Self {
+                agent,
+                messages,
+                launch_deadlines: Mutex::new(std::collections::BTreeMap::new()),
+                interrupt_first_start: Mutex::new(interrupt_first_start),
+            }),
+            seen,
+        )
+    }
+
+    fn launch_deadlines(&self, task: &TaskId) -> Vec<chrono::DateTime<chrono::Utc>> {
+        self.launch_deadlines
+            .lock()
+            .expect("lock")
+            .get(task.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn message_deadlines(&self, task: &TaskId) -> Vec<chrono::DateTime<chrono::Utc>> {
+        self.messages
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|msg| &msg.task.id == task)
+            .map(|msg| msg.task.deadline)
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Backend for DeadlineCaptureBackend {
+    async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        self.launch_deadlines
+            .lock()
+            .expect("lock")
+            .entry(spec.target.workload.to_string())
+            .or_default()
+            .push(spec.deadline);
+        if let Some(shutdown) = self.interrupt_first_start.lock().expect("lock").take() {
+            shutdown.cancel();
+            return Err(LaunchError::Capacity("simulated re-claim".to_owned()));
+        }
+        Ok((
+            Handle(json!({"task": "deadline-capture"})),
+            self.agent.url().clone(),
+        ))
+    }
+
+    async fn locate(&self, _handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        Ok(Some(self.agent.url().clone()))
+    }
+
+    async fn finish(&self, _handle: &Handle) -> Result<(), LaunchError> {
+        Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        _handle: &Handle,
+        _argv: &[String],
+        _timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+async fn pg_now(harness: &Harness) -> chrono::DateTime<chrono::Utc> {
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("now")
+}
+
+async fn set_turn_group_capacity(harness: &Harness, projects: Value, capacity: u32) {
+    let mut tx = harness.store.engine_tx().await.expect("tx");
+    sqlx::query("UPDATE orgs SET spec = spec || $1")
+        .bind(json!({"leaseGroups": {"agents": {
+            "capacity": capacity, "projects": projects, "lifetime": "turn"}}}))
+        .execute(&mut *tx)
+        .await
+        .expect("update capacity");
+    daimyo_store::log_wake::notify_work(&mut tx, daimyo_store::lease_groups::WAKE_TOPIC)
+        .await
+        .expect("wake");
+    tx.commit().await.expect("commit");
+}
+
+async fn grant_expiries(harness: &Harness, task: &TaskId) -> Vec<chrono::DateTime<chrono::Utc>> {
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query_scalar("SELECT expires_at FROM grants_issued WHERE workload_id = $1 ORDER BY id")
+        .bind(task.as_str())
+        .fetch_all(&mut *conn)
+        .await
+        .expect("grants")
+}
+
+/// Wait > run budget before `Standing::Begun`: the committed post-grant row
+/// deadline is the single source of truth for minted grants, `LaunchSpec`,
+/// `TaskMessage`, and the running task, and is extended exactly once.
+#[tokio::test]
+async fn a_waiting_one_shot_uses_the_post_grant_deadline_everywhere() {
+    let harness = Harness::new(None).await;
+    let projects = json!([harness.project.as_str()]);
+    let _filler = limit_turns(&harness, projects.clone(), 0).await;
+    let (backend, _seen) = DeadlineCaptureBackend::new(None).await;
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+
+    let mut req = harness.request(AGENT, json!({"mode": "echo"}));
+    req.deadline = Some(Duration::from_secs(2));
+    let task = admission
+        .create_task(&harness.principal(), &req)
+        .await
+        .expect("admitted")
+        .id;
+    let pre_grant_deadline = harness.row(&task).await.deadline;
+
+    let (engine, shutdown) = start_engine(deps);
+    // Ensure the supervisor has loaded `pre_grant_deadline` and parked in `take_place`.
+    let mut claimed = false;
+    for _ in 0..100 {
+        if harness.row(&task).await.lease_owner.is_some() {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(claimed, "task should be claimed while waiting");
+
+    // Wait strictly longer than the 2s run budget while holding the task in line.
+    while pg_now(&harness).await <= pre_grant_deadline + chrono::Duration::milliseconds(400) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let waiting_row = harness.row(&task).await;
+    assert_eq!(waiting_row.state, TaskState::Admitted);
+    assert_eq!(waiting_row.deadline, pre_grant_deadline);
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let lease_created_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM leases WHERE holder_task_id = $1")
+            .bind(task.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("lease created_at");
+    assert!(
+        daimyo_store::lease_groups::waits(&mut conn, &task)
+            .await
+            .expect("waits")
+    );
+    drop(conn);
+
+    let before_promote = pg_now(&harness).await;
+    set_turn_group_capacity(&harness, projects, 1).await;
+    let row = harness.terminal(&task).await;
+    let after_promote = pg_now(&harness).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    assert_eq!(row.state, TaskState::Succeeded, "{row:?}");
+    let extended = row.deadline - pre_grant_deadline;
+    assert!(
+        extended >= before_promote - lease_created_at
+            && extended <= after_promote - lease_created_at,
+        "expected exactly one wait extension (extended={extended:?}, min={:?}, max={:?})",
+        before_promote - lease_created_at,
+        after_promote - lease_created_at,
+    );
+    assert!(
+        row.deadline > before_promote + chrono::Duration::seconds(1),
+        "post-grant deadline should restore the run budget"
+    );
+    assert_eq!(backend.launch_deadlines(&task), vec![row.deadline]);
+    assert_eq!(backend.message_deadlines(&task), vec![row.deadline]);
+    let expiries = grant_expiries(&harness, &task).await;
+    assert!(!expiries.is_empty(), "expected minted grant row");
+    assert!(
+        expiries
+            .iter()
+            .all(|exp| *exp == row.deadline + chrono::Duration::minutes(5)),
+        "expected all grant expiries to match post-grant deadline + 5m: {expiries:?} vs {}",
+        row.deadline
+    );
+}
+
+/// Adopting / re-claiming a one-shot after `Standing::Begun` (before a backend
+/// handle is recorded) preserves the single post-grant deadline extension
+/// across `mint_context`, `LaunchSpec`, and `TaskMessage`.
+#[tokio::test]
+async fn a_reclaimed_one_shot_after_begun_keeps_one_deadline_extension() {
+    let harness = Harness::new(None).await;
+    let projects = json!([harness.project.as_str()]);
+    let _filler = limit_turns(&harness, projects.clone(), 0).await;
+    let first_shutdown = CancellationToken::new();
+    let (backend, _seen) = DeadlineCaptureBackend::new(Some(first_shutdown.clone())).await;
+    let first_deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(first_deps.clone());
+
+    let mut req = harness.request(AGENT, json!({"mode": "echo"}));
+    req.deadline = Some(Duration::from_secs(3));
+    let task = admission
+        .create_task(&harness.principal(), &req)
+        .await
+        .expect("admitted")
+        .id;
+    let pre_grant_deadline = harness.row(&task).await.deadline;
+
+    let first_token = first_shutdown.clone();
+    let first_engine = tokio::spawn(async move { Engine::new(first_deps).run(first_token).await });
+    let mut claimed = false;
+    for _ in 0..100 {
+        if harness.row(&task).await.lease_owner.is_some() {
+            claimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(claimed, "task should be claimed while waiting");
+
+    while pg_now(&harness).await <= pre_grant_deadline + chrono::Duration::milliseconds(400) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let lease_created_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM leases WHERE holder_task_id = $1")
+            .bind(task.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("lease created_at");
+    drop(conn);
+
+    let before_promote = pg_now(&harness).await;
+    set_turn_group_capacity(&harness, projects, 1).await;
+    first_engine.await.expect("first engine stops");
+    let after_first = pg_now(&harness).await;
+
+    let post_grant_row = harness.row(&task).await;
+    assert!(
+        matches!(
+            post_grant_row.state,
+            TaskState::Admitted | TaskState::Starting
+        ),
+        "unexpected state before re-claim: {:?}",
+        post_grant_row.state
+    );
+    assert!(post_grant_row.backend_handle.is_none());
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    let begun_at: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT begun_at FROM leases WHERE holder_task_id = $1")
+            .bind(task.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("lease begun_at");
+    // Simulate the crashed first replica's lease expiring so adoption re-claims immediately.
+    sqlx::query("UPDATE tasks SET lease_expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(task.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("expire lease");
+    drop(conn);
+    assert!(begun_at.is_some(), "place should already be begun");
+    let extended = post_grant_row.deadline - pre_grant_deadline;
+    assert!(
+        extended >= before_promote - lease_created_at && extended <= after_first - lease_created_at,
+        "expected exactly one wait extension (extended={extended:?}, min={:?}, max={:?})",
+        before_promote - lease_created_at,
+        after_first - lease_created_at,
+    );
+
+    let (second_engine, second_shutdown) =
+        start_engine(harness.deps_with_backend(Duration::from_secs(30), backend.clone()));
+    let final_row = harness.terminal(&task).await;
+    second_shutdown.cancel();
+    second_engine.await.expect("second engine stops");
+
+    assert_eq!(final_row.state, TaskState::Succeeded, "{final_row:?}");
+    assert_eq!(
+        final_row.deadline, post_grant_row.deadline,
+        "re-claim/adoption must not extend the deadline a second time"
+    );
+    assert_eq!(
+        backend.launch_deadlines(&task),
+        vec![post_grant_row.deadline, post_grant_row.deadline]
+    );
+    assert_eq!(
+        backend.message_deadlines(&task),
+        vec![post_grant_row.deadline]
+    );
+    let expiries = grant_expiries(&harness, &task).await;
+    assert!(
+        expiries.len() >= 2,
+        "expected minted grant rows from both attempts, got {}",
+        expiries.len()
+    );
+    assert!(
+        expiries
+            .iter()
+            .all(|exp| *exp == post_grant_row.deadline + chrono::Duration::minutes(5)),
+        "expected all grant expiries to match post-grant deadline + 5m: {expiries:?} vs {}",
+        post_grant_row.deadline
+    );
+}
+
+/// External hard stops (shortened `tasks.deadline` on unqueued or waiting
+/// tasks) and cancellation during a queue wait remain enforced.
+#[tokio::test]
+async fn external_hard_stop_and_wait_cancellation_are_preserved() {
+    // (a) Unqueued task whose deadline is externally shortened past now times out unstarted.
+    let harness = Harness::new(None).await;
+    let (backend, _seen) = DeadlineCaptureBackend::new(None).await;
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let mut req = harness.request(AGENT, json!({"mode": "echo"}));
+    req.deadline = Some(Duration::from_secs(60));
+    let unqueued = admission
+        .create_task(&harness.principal(), &req)
+        .await
+        .expect("admitted")
+        .id;
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query("UPDATE tasks SET deadline = now() - interval '1 second' WHERE id = $1")
+        .bind(unqueued.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("shorten deadline");
+    drop(conn);
+    let (engine, shutdown) = start_engine(deps);
+    let row = harness.terminal(&unqueued).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(row.state, TaskState::TimedOut);
+    assert!(backend.launch_deadlines(&unqueued).is_empty());
+    assert!(backend.message_deadlines(&unqueued).is_empty());
+
+    // (b) Waiting task canceled after pre-grant deadline ends canceled without extending deadline.
+    // (c) Waiting task whose deadline is externally shortened before promotion times out on launch
+    //     without sending a message.
+    let harness = Harness::new(None).await;
+    let projects = json!([harness.project.as_str()]);
+    let _filler = limit_turns(&harness, projects.clone(), 0).await;
+    let (backend, _seen) = DeadlineCaptureBackend::new(None).await;
+    let deps = harness.deps_with_backend(Duration::from_secs(30), backend.clone());
+    let admission = Admission::new(deps.clone());
+    let user = harness.principal();
+
+    let mut cancel_req = harness.request(AGENT, json!({"mode": "echo"}));
+    cancel_req.deadline = Some(Duration::from_secs(2));
+    let to_cancel = admission
+        .create_task(&user, &cancel_req)
+        .await
+        .expect("admitted")
+        .id;
+    let pre_cancel_deadline = harness.row(&to_cancel).await.deadline;
+
+    let mut shorten_req = harness.request(AGENT, json!({"mode": "echo"}));
+    shorten_req.deadline = Some(Duration::from_secs(60));
+    let to_shorten = admission
+        .create_task(&user, &shorten_req)
+        .await
+        .expect("admitted")
+        .id;
+
+    let (engine, shutdown) = start_engine(deps);
+    for _ in 0..100 {
+        if harness.row(&to_cancel).await.lease_owner.is_some()
+            && harness.row(&to_shorten).await.lease_owner.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    while pg_now(&harness).await <= pre_cancel_deadline + chrono::Duration::milliseconds(300) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    admission
+        .cancel(&user, &to_cancel, None)
+        .await
+        .expect("cancel");
+    let canceled = harness.terminal(&to_cancel).await;
+    assert_eq!(canceled.state, TaskState::Canceled);
+    assert_eq!(canceled.deadline, pre_cancel_deadline);
+    assert!(backend.launch_deadlines(&to_cancel).is_empty());
+    assert!(backend.message_deadlines(&to_cancel).is_empty());
+
+    let mut conn = harness.store.engine_conn().await.expect("conn");
+    sqlx::query("UPDATE tasks SET deadline = now() - interval '2 minutes' WHERE id = $1")
+        .bind(to_shorten.as_str())
+        .execute(&mut *conn)
+        .await
+        .expect("shorten waiting deadline");
+    drop(conn);
+    set_turn_group_capacity(&harness, projects, 1).await;
+    let timed_out = harness.terminal(&to_shorten).await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+    assert_eq!(timed_out.state, TaskState::TimedOut);
+    assert!(backend.message_deadlines(&to_shorten).is_empty());
+}
