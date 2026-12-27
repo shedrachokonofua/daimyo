@@ -1,11 +1,11 @@
 # Rust CI
 
-Build and Clippy check the whole workspace using the pinned
-`so/ci-templates` Rust cache component. Each runner locks a separate slot
-per project, protection level and job. Unprotected jobs use `/ci/tmp`.
-Protected jobs use their own runner's `/var/cache/cargo` mount. The two
-volumes have different owners and backing directories. No job waits on a
-busy slot. GitLab archives remain disabled for these two jobs.
+Build, Clippy and both regular Rust test jobs use the pinned
+`so/ci-templates` Rust cache component. A runner locks one slot per
+project, protection level and job, independent of the runner's concurrency
+index. Unprotected jobs use `/ci/tmp`. Protected jobs use their own
+runner's `/var/cache/cargo` mount. The two volumes have different owners
+and backing directories. No job waits on a busy slot.
 
 Each job keeps its own checkout, Cargo configuration and credentials.
 The slot stores compiled output and registry downloads separately. Unchanged
@@ -28,9 +28,22 @@ compiled output while keeping registry downloads.
   per active slot on this mount, using measured free space. Low space
   leaves the warm slot intact. The MR volume
   reaps idle slots after 24 hours. Protected slots persist on their own
-  volume. Tests continue using their separate GitLab cache archives.
+  volume.
+- The full workspace test target can exceed 12 GiB. While holding its
+  slot lock, the job runs `cargo clean --workspace --offline` after tests
+  to discard workspace outputs and retain compiled dependencies. The
+  smaller engine job can keep its binaries too. Both run the tests on
+  each invocation. An interrupted job may leave a large target for the
+  next slot-size check.
+- Verification jobs use GitLab archives keyed by ref protection, job,
+  profile, lockfile and toolchain. The ref flag keeps normal MR writes
+  apart from main even when GitLab gives both the same suffix. They
+  still share a medium runner. The optimized models and deep kernel tests archive
+  release dependencies. Debug tests archive debug dependencies. A local
+  archive can miss when GitLab assigns the job to another concurrency
+  index. The four heavy jobs disable these archives.
 - Runner cleans the working tree at job end after cache upload. This
-  releases extracted test targets even when the checkout sits idle.
+  releases temporary targets even when the checkout sits idle.
   The Git metadata, cache archives and mounted slots remain available.
 - Heavy jobs retry once for a GitLab runner system failure. A compiler,
   service or test failure remains visible and gets no automatic retry.
