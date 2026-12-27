@@ -41,11 +41,8 @@
     - !reference [.rust-shared, rules]
     - changes: [bins/**/*]
 
-# Build and Clippy opt out of archives and use .cargo-node. The old
-# shared archive could restore 14 GiB of test output into a Clippy job.
-# Cargo re-extracts crate sources from its local archives. Keep compiled
-# libraries and build-script output in test caches,
-# leaving final executables and test binaries out of the cache.
+# Verification jobs archive dependencies for the profile they actually run.
+# Heavy jobs override this with per-job slots independent of runner placement.
 .cargo-job:
   extends: .needs-ci-image
   tags: [build-stack-heavy]
@@ -55,33 +52,33 @@
     - if command -v ld.mold >/dev/null && [ -z "${RUSTFLAGS:-}" ]; then export RUSTFLAGS="-C link-arg=-fuse-ld=mold"; fi
   variables:
     MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
-    # Runner fetch volumes outlive jobs. Remove their temporary targets
-    # after cache upload, leaving the separately mounted slots intact.
+    # Runner fetch volumes outlive jobs. Clean temporary targets after
+    # archiving and leave separately mounted slots intact.
     FF_ENABLE_JOB_CLEANUP: "true"
     CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
     CARGO_TARGET_DIR: $CI_PROJECT_DIR/.cargo-target
-    CARGO_CACHE_GROUP: build
+    CARGO_CACHE_PROFILE: debug
   cache:
     key:
       files:
         - Cargo.lock
         - rust-toolchain.toml
-      prefix: cargo-v2-$CARGO_CACHE_GROUP
+      # A maintainer's MR can get the same GitLab suffix as main.
+      prefix: cargo-v2-$CI_COMMIT_REF_PROTECTED-$CI_JOB_NAME_SLUG-$CARGO_CACHE_PROFILE
     paths:
       - .cargo-home/registry/index/
       - .cargo-home/registry/cache/
       - .cargo-home/git/db/
-      - .cargo-target/debug/.fingerprint/
-      - .cargo-target/debug/build/
-      - .cargo-target/debug/deps/*.rlib
-      - .cargo-target/debug/deps/*.rmeta
-      - .cargo-target/debug/deps/*.a
-      - .cargo-target/debug/deps/*.so
-      - .cargo-target/debug/deps/*.d
-    policy: pull
+      - .cargo-target/$CARGO_CACHE_PROFILE/.fingerprint/
+      - .cargo-target/$CARGO_CACHE_PROFILE/build/
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.rlib
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.rmeta
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.a
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.so
+      - .cargo-target/$CARGO_CACHE_PROFILE/deps/*.d
+    policy: pull-push
 
-# Both jobs run PostgreSQL 17 with pgvector, RustFS and NATS. The engine
-# job builds a smaller dependency graph, so each job owns its own cache.
+# Service setup is shared by both test partitions and nightly recovery.
 .rust-test-base:
   extends: [.cargo-job, .rust-checks]
   services:
@@ -94,7 +91,6 @@
       alias: minio
       command: ["/data"]
   variables:
-    CARGO_CACHE_GROUP: test
     POSTGRES_USER: daimyo
     POSTGRES_PASSWORD: daimyo
     POSTGRES_DB: daimyo
@@ -161,11 +157,9 @@ rust-preflight:
     max: 1
     when: runner_system_failure
 
-# Keep source, credentials and configuration job-local. Only build and Clippy
-# use these slots. Runner 115 has a separate protected Cargo volume and never
-# receives the MR scratch mount. One locked target per project, lane and job.
-.cargo-node:
-  extends: [.cargo-job, .rust-checks, .rust-heavy-tag]
+# Apply only to heavy jobs after their normal setup. Runner 115 has a
+# separate protected Cargo volume and never receives the MR scratch mount.
+.cargo-slot:
   cache: []
   variables:
     AETHER_RUST_TRACKED_MIGRATIONS: crates/daimyo-store/migrations
@@ -174,7 +168,6 @@ rust-preflight:
     # writer on this mount. Free space already reflects the other lane.
     AETHER_RUST_MIN_FREE_GIB: "80"
   before_script:
-    - !reference [.cargo-job, before_script]
     - |
       case "$CI_COMMIT_REF_PROTECTED" in
         true)  export AETHER_RUST_CACHE_ROOT=/var/cache/cargo ;;
@@ -191,6 +184,18 @@ rust-preflight:
       if [ "${AETHER_RUST_CACHE_ACTIVE:-0}" != 1 ]; then
         echo "Cargo using job storage"
       fi
+
+.cargo-node:
+  extends: [.cargo-job, .rust-checks, .rust-heavy-tag, .cargo-slot]
+  before_script:
+    - !reference [.cargo-job, before_script]
+    - !reference [.cargo-slot, before_script]
+
+.rust-test-node:
+  extends: [.rust-test-base, .rust-heavy-tag, .cargo-slot]
+  before_script:
+    - !reference [.rust-test-base, before_script]
+    - !reference [.cargo-slot, before_script]
 
 clippy:
   stage: check
@@ -241,24 +246,29 @@ rust-test:
       variables:
         DAIMYO_BIN_TESTS: "1"
   stage: test
-  extends: [.rust-test-base, .rust-heavy-tag]
-  # 20 minutes on the fastest node; talos-smith needs more than the default
-  # hour. Goes away with the work that makes this job faster.
+  extends: .rust-test-node
   timeout: 90 minutes
-  cache:
-    policy: pull-push
   script:
-    - python3 scripts/ci_rust.py workspace
+    # A full workspace produces more than the slot's 8 GiB target limit.
+    # Drop workspace outputs under the job's lock. Cargo keeps dependencies.
+    - |
+      result=0
+      python3 scripts/ci_rust.py workspace || result=$?
+      if [ "${AETHER_RUST_CACHE_ACTIVE:-0}" = 1 ] && [ -d "$CARGO_TARGET_DIR" ]; then
+        if [ -L "$CARGO_TARGET_DIR" ] || [ ! -f "$CARGO_TARGET_DIR/CACHEDIR.TAG" ]; then
+          echo "Skipping cleanup of unrecognized Cargo target" >&2
+        elif ! cargo clean --workspace --locked --offline --target-dir "$CARGO_TARGET_DIR"; then
+          echo "Workspace cleanup failed, the next slot check may discard this target" >&2
+        fi
+      fi
+      exit "$result"
 
 rust-test-engine:
   rules: !reference [.rust-shared, rules]
   stage: test
-  extends: [.rust-test-base, .rust-heavy-tag]
+  extends: .rust-test-node
   variables:
-    CARGO_CACHE_GROUP: engine
     MR_TEST_THREAD_LIMIT: "4"
-  cache:
-    policy: pull-push
   script:
     # One failing test must not keep the later test files from running.
     - python3 scripts/ci_rust.py engine

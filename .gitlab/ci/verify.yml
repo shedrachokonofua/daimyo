@@ -11,10 +11,6 @@
 .verify:
   stage: verify
   extends: .cargo-job
-  variables:
-    CARGO_CACHE_GROUP: verify
-  cache:
-    policy: pull-push
 
 .verify-change:
   rules:
@@ -44,7 +40,8 @@ verify:models:
   stage: test
   tags: [build-stack-medium]
   extends: [.verify, .verify-change]
-  variables:
+  variables: &model-variables
+    CARGO_CACHE_PROFILE: release
     DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
   script:
     - cargo test --locked --release -p daimyo-models -- --nocapture
@@ -61,8 +58,6 @@ verify:recovery:
   rules: !reference [.verify-nightly, rules]
   stage: verify
   timeout: 2h
-  variables:
-    CARGO_CACHE_GROUP: engine
   script:
     - |
       for threads in 1 2; do
@@ -75,6 +70,7 @@ verify:kernel:deep:
   extends: [.verify, .verify-nightly]
   timeout: 3h
   variables:
+    CARGO_CACHE_PROFILE: release
     PROPTEST_CASES: "100000"
   script:
     - cargo test --locked --release -p daimyo-kernel
@@ -87,8 +83,7 @@ verify:kernel:deep:
 verify:models:deep:
   extends: [.verify, .verify-nightly]
   timeout: 3h
-  variables:
-    DAIMYO_MODEL_REPORT: $CI_PROJECT_DIR/model-report
+  variables: *model-variables
   script:
     - DAIMYO_MODEL_THREADS=$(nproc) cargo test --locked --release -p daimyo-models -- --nocapture
   artifacts:
