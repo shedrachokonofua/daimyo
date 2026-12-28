@@ -131,6 +131,7 @@ fn located(app: &App, run: &Run) -> Json<Value> {
     Json(json!({
         "bootId": app.pool.boot_id,
         "path": format!("/a2a/{}/{}", run.workload, run.secret),
+        "capabilities": [daimyo_launcher::SCOPED_GIT_WRITES_CAPABILITY],
     }))
 }
 
@@ -1031,5 +1032,57 @@ mod tests {
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::NO_CONTENT);
         assert!(app.pool.get(&workload).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn run_responses_advertise_scoped_git_writes_capability() {
+        let tmp = TempDir::new("capabilities");
+        let (app, image) = test_app(&tmp);
+        let spec = test_spec(&image);
+        let workload = spec.target.workload.to_string();
+        let svc = router(app);
+
+        let create_resp = svc
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/runs")
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&spec).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_bytes = axum::body::to_bytes(create_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let created: daimyo_launcher::RunInfo = serde_json::from_slice(&created_bytes).unwrap();
+        assert!(created.supports_scoped_git());
+        assert_eq!(
+            created.capabilities,
+            vec![daimyo_launcher::SCOPED_GIT_WRITES_CAPABILITY.to_owned()]
+        );
+
+        let get_resp = svc
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/v1/runs/{workload}"))
+                    .header(header::AUTHORIZATION, "Bearer test-runner-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let located_bytes = axum::body::to_bytes(get_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let located: daimyo_launcher::RunInfo = serde_json::from_slice(&located_bytes).unwrap();
+        assert!(located.supports_scoped_git());
+        assert_eq!(located.capabilities, created.capabilities);
     }
 }

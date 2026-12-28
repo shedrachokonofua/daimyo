@@ -75,6 +75,8 @@ pub(crate) fn handle_json(addr: SocketAddr, boot_id: &str) -> Value {
 pub(crate) struct FakeRunner {
     /// The runner's boot id.
     boot_id: String,
+    /// Capabilities advertised in `RunInfo` (empty simulates a legacy runner).
+    capabilities: Vec<String>,
     /// When true, `POST /v1/runs` answers 503.
     full: bool,
     /// When set, `POST /v1/runs` answers 422 with this restore container.
@@ -111,6 +113,7 @@ impl Default for FakeRunner {
     fn default() -> Self {
         Self {
             boot_id: BOOT.to_owned(),
+            capabilities: Vec::new(),
             full: false,
             missing: false,
             restore: None,
@@ -269,6 +272,7 @@ async fn start_run(
     let info = RunInfo {
         boot_id: fake.boot_id.clone(),
         path: format!("/a2a/{workload}/s3cr3t"),
+        capabilities: fake.capabilities.clone(),
     };
     *fake.grants.lock().unwrap() = grants;
     fake.runs.lock().unwrap().insert(workload, info.clone());
@@ -1151,4 +1155,124 @@ async fn discard_unrecorded_fans_out_across_runners_in_parallel() {
         elapsed < Duration::from_millis(260),
         "expected parallel discard across 2 runners (<260ms), took {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn scoped_git_capability_is_probed_fail_closed_and_gates_replace_grants() {
+    let scoped = GrantsFile::new(
+        Workload::Task(TaskId::new(TASK).unwrap()),
+        vec![daimyo_types::grants::IssuedGrant::Git {
+            name: "git-write".to_owned(),
+            upstream: Url::parse("https://gitlab.example").unwrap(),
+            repo: "so/daimyo".to_owned(),
+            access: daimyo_types::crd::GitAccess::Write,
+            token: daimyo_types::grants::SecretString::new("tok"),
+            refs: None,
+            expected_old_sha: None,
+            fast_forward_only: false,
+            allow_push_options: Some(false),
+        }],
+    );
+
+    // 1. Legacy runner (no capabilities): probe returns false and replace_grants refuses.
+    let (legacy, legacy_addr) = FakeRunner::spawn().await;
+    let legacy_backend = FakeRunner::backend(legacy_addr);
+    let (legacy_handle, _) = legacy_backend
+        .start(&spec(Runtime::Molecule))
+        .await
+        .unwrap();
+    assert!(
+        !legacy_backend
+            .sidecar_supports_scoped_git(&legacy_handle)
+            .await
+            .unwrap()
+    );
+    let err = legacy_backend
+        .replace_grants(&legacy_handle, &scoped)
+        .await
+        .expect_err("legacy runner must refuse scoped git write grant");
+    assert!(
+        matches!(err, LaunchError::Handle(ref msg) if msg.contains(SCOPED_GIT_WRITES_CAPABILITY)),
+        "{err}"
+    );
+    assert!(legacy.grants_puts().is_empty());
+
+    // 2. Unrelated capability still fails closed.
+    let (other, other_addr) =
+        FakeRunner::spawn_with(|fake| fake.capabilities = vec!["other".to_owned()]).await;
+    let other_backend = FakeRunner::backend(other_addr);
+    let (other_handle, _) = other_backend.start(&spec(Runtime::Molecule)).await.unwrap();
+    assert!(
+        !other_backend
+            .sidecar_supports_scoped_git(&other_handle)
+            .await
+            .unwrap()
+    );
+    assert!(
+        other_backend
+            .replace_grants(&other_handle, &scoped)
+            .await
+            .is_err()
+    );
+    assert!(other.grants_puts().is_empty());
+
+    // 3. Capable runner advertises scoped-git-writes: probe returns true and replace_grants succeeds.
+    let (capable, capable_addr) = FakeRunner::spawn_with(|fake| {
+        fake.capabilities = vec![SCOPED_GIT_WRITES_CAPABILITY.to_owned()]
+    })
+    .await;
+    let capable_backend = FakeRunner::backend(capable_addr);
+    let (capable_handle, _) = capable_backend
+        .start(&spec(Runtime::Molecule))
+        .await
+        .unwrap();
+    assert!(
+        capable_backend
+            .sidecar_supports_scoped_git(&capable_handle)
+            .await
+            .unwrap()
+    );
+    capable_backend
+        .replace_grants(&capable_handle, &scoped)
+        .await
+        .unwrap();
+    assert_eq!(capable.grants_puts().len(), 1);
+    assert_eq!(
+        capable_backend.read_grants(&capable_handle).await.unwrap(),
+        scoped
+    );
+
+    // 4. Restarted runner (boot id mismatch) fails closed without sending credentials.
+    let stale_handle = Handle(handle_json(capable_addr, RESTORED_BOOT));
+    let err = capable_backend
+        .sidecar_supports_scoped_git(&stale_handle)
+        .await
+        .expect_err("restarted runner must report run gone");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    let err = capable_backend
+        .replace_grants(&stale_handle, &scoped)
+        .await
+        .expect_err("restarted runner must refuse scoped git write grant");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    assert_eq!(capable.grants_puts().len(), 1);
+
+    // 5. Missing run (404) fails closed without sending credentials.
+    let missing_handle = Handle(json!({
+        "runtime": MOLECULE_RUNTIME,
+        "task": "01J9Z8GYB2M3N4P5Q6R7S8T9V1",
+        "runner": format!("http://{capable_addr}"),
+        "bootId": BOOT,
+        "url": format!("http://{capable_addr}/a2a/01J9Z8GYB2M3N4P5Q6R7S8T9V1/s3cr3t"),
+    }));
+    let err = capable_backend
+        .sidecar_supports_scoped_git(&missing_handle)
+        .await
+        .expect_err("missing run must report run gone");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    let err = capable_backend
+        .replace_grants(&missing_handle, &scoped)
+        .await
+        .expect_err("missing run must refuse scoped git write grant");
+    assert!(err.to_string().contains("is gone from its runner"), "{err}");
+    assert_eq!(capable.grants_puts().len(), 1);
 }

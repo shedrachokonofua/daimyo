@@ -752,17 +752,6 @@ impl Sessions {
             }
             None => None,
         };
-        if runtime_class(&compiled) == "molecule"
-            && daimyo_types::grant_scope::has_scoped_git_write_spec(
-                narrowed_grants
-                    .as_deref()
-                    .unwrap_or(compiled.grants.as_slice()),
-            )
-        {
-            return Err(Problem::new(ProblemKind::PolicyDenied)
-                .with_detail("scoped git write grants are unsupported on molecule runtime")
-                .with_extra("code", json!("scoped_git_unsupported_runtime")));
-        }
         if runtime_class(&compiled) == "molecule" && req.files.iter().any(|f| f.file_set.is_some())
         {
             return Err(Problem::new(ProblemKind::PolicyDenied)
