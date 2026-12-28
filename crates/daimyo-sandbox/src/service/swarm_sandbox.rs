@@ -86,6 +86,73 @@ fn refused(kind: ProblemKind, detail: impl Into<String>) -> SandboxError {
     SandboxError::Refused(Box::new(Problem::new(kind).with_detail(detail.into())))
 }
 
+fn contains_token_number(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(needle) {
+        let idx = start + offset;
+        let end = idx + needle.len();
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+/// Returns true when `message` indicates file-descriptor exhaustion (`EMFILE` /
+/// `Error 24`, including dynamic-loader FD close failures) rather than an
+/// arbitrary command exit 127 or missing binary.
+pub(super) fn is_fd_exhaustion_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("too many open files")
+        || contains_token_number(&lower, "emfile")
+        || contains_token_number(&lower, "os error 24")
+        || contains_token_number(&lower, "errno 24")
+        || (lower.contains("cannot close file descriptor")
+            && contains_token_number(&lower, "error 24"))
+        || (lower.contains("error while loading shared libraries")
+            && contains_token_number(&lower, "error 24"))
+}
+
+/// Labels FD-exhaustion (`EMFILE`) failures distinctly in persisted `save_error`
+/// and rescue logs without misclassifying unrelated exit 127 failures.
+pub(super) fn classify_save_error(message: &str) -> String {
+    if is_fd_exhaustion_error(message)
+        && !message
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("emfile:")
+    {
+        format!("emfile: {message}")
+    } else {
+        message.to_owned()
+    }
+}
+
+fn quarantined_refusal(slot: &Slot) -> SandboxError {
+    let reason = slot
+        .save_error
+        .as_deref()
+        .map(|err| format!(": {err}"))
+        .unwrap_or_default();
+    SandboxError::Refused(Box::new(
+        Problem::new(ProblemKind::Conflict)
+            .with_detail(format!(
+                "this session's member container slot {} is quarantined{reason}",
+                slot.slot
+            ))
+            .with_extra("quarantined", json!(true)),
+    ))
+}
+
 pub(super) fn retry(kind: ProblemKind, detail: impl Into<String>, after: u64) -> SandboxError {
     SandboxError::Refused(Box::new(
         Problem::new(kind)
@@ -1332,6 +1399,9 @@ impl SandboxService {
                 1,
             ));
         };
+        if slot.is_quarantined() {
+            return Err(quarantined_refusal(&slot));
+        }
         if slot.state != SlotState::Bound {
             return Err(retry(ProblemKind::Conflict, "workspace releasing", 1));
         }
@@ -1589,6 +1659,7 @@ impl SandboxService {
         Ok(match bind {
             Bind::Bound(slot) => Ok(slot),
             Bind::Releasing(_) => Err(Waiting::Reset),
+            Bind::Quarantined(slot) => return Err(quarantined_refusal(&slot)),
             Bind::Draining => Err(Waiting::Replacement),
             Bind::Full { slots } => Err(Waiting::Slot { slots }),
         })
@@ -1760,21 +1831,51 @@ impl SandboxService {
             if fenced.prepared
                 && let Err(err) = self.save(&org, &pod, &fenced).await
             {
+                let save_err = classify_save_error(&err.to_string());
                 let mut tx = self.store.org_tx(&org).await?;
-                let failed =
-                    swarm_sandbox_slots::fail_save(&mut tx, &fenced, &err.to_string()).await?;
+                let failed = swarm_sandbox_slots::fail_save(&mut tx, &fenced, &save_err).await?;
                 tx.commit().await.map_err(daimyo_store::StoreError::from)?;
                 let Some(failed) = failed else {
                     return Err(err);
                 };
                 tracing::warn!(%org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
                     slot = slot.slot, session = ?slot.session_id, failures = failed.save_failures,
-                    error = %err, "a member workspace could not be saved");
+                    error = %save_err, "a member workspace could not be saved");
                 fenced = failed;
                 if fenced.save_failures < swarm_sandbox_slots::SAVE_FAILURE_LIMIT {
                     return Err(err);
                 }
-                self.rescue(&org, &pod, &fenced, &err.to_string()).await?;
+                if let Err(rescue_err) = self.rescue(&org, &pod, &fenced, &save_err).await {
+                    let rescue_msg = rescue_err.to_string();
+                    let combined_err =
+                        classify_save_error(&format!("{save_err}; rescue failed: {rescue_msg}"));
+                    if is_fd_exhaustion_error(&save_err) || is_fd_exhaustion_error(&rescue_msg) {
+                        let mut tx = self.store.org_tx(&org).await?;
+                        let quarantined =
+                            swarm_sandbox_slots::quarantine_slot(&mut tx, &fenced, &combined_err)
+                                .await?;
+                        tx.commit().await.map_err(daimyo_store::StoreError::from)?;
+                        if quarantined.is_some() {
+                            tracing::error!(
+                                %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
+                                slot = slot.slot, session = ?slot.session_id,
+                                failures = fenced.save_failures,
+                                error = %combined_err,
+                                "quarantined member container slot after save and tar rescue failed with FD exhaustion (EMFILE)"
+                            );
+                        }
+                    } else {
+                        tracing::warn!(
+                            %org, swarm = %slot.swarm_id, sandbox = %slot.sandbox_id,
+                            slot = slot.slot, session = ?slot.session_id,
+                            failures = fenced.save_failures,
+                            save_error = %save_err,
+                            rescue_error = %rescue_msg,
+                            "tar rescue failed after save-failure threshold; keeping slot for retry"
+                        );
+                    }
+                    return Err(rescue_err);
+                }
             }
             let mut tx = self.store.org_tx(&org).await?;
             // A slow sync may outlive the original fence. Take a fresh
@@ -2231,5 +2332,28 @@ mod tests {
         let (argv_large, stdin_large) = inline_stdin_argv(vec!["cat".to_owned()], large.clone());
         assert_eq!(argv_large, vec!["cat".to_owned()]);
         assert_eq!(stdin_large, large);
+    }
+
+    #[test]
+    fn fd_exhaustion_classification_matches_emfile_and_ignores_unrelated_exit_127() {
+        let exec_err = "daimyo-exec exited Some(127): sh: error while loading shared libraries: libc.so.6: cannot close file descriptor: Error 24";
+        let tar_err = "keeping an unsaved workspace: tar exited Some(127): tar: error while loading shared libraries: libacl.so.1: cannot close file descriptor: Error 24";
+        assert!(is_fd_exhaustion_error(exec_err));
+        assert!(is_fd_exhaustion_error(tar_err));
+        assert!(is_fd_exhaustion_error("Too many open files (os error 24)"));
+        assert!(is_fd_exhaustion_error("spawn failed: EMFILE"));
+        assert!(classify_save_error(exec_err).starts_with("emfile: "));
+        assert_eq!(
+            classify_save_error("emfile: already labelled"),
+            "emfile: already labelled"
+        );
+
+        let generic_127 = "daimyo-exec exited Some(127): sh: foo: command not found";
+        let missing_lib = "tar exited Some(127): error while loading shared libraries: libmissing.so: cannot open shared object file: No such file or directory";
+        let unrelated_code = "request failed with error 240";
+        assert!(!is_fd_exhaustion_error(generic_127));
+        assert!(!is_fd_exhaustion_error(missing_lib));
+        assert!(!is_fd_exhaustion_error(unrelated_code));
+        assert_eq!(classify_save_error(generic_127), generic_127);
     }
 }

@@ -154,12 +154,22 @@ pub struct Slot {
     pub save_failures: i32,
     /// Why the last of them failed.
     pub save_error: Option<String>,
+    /// Failed post-sync resets (or quarantine fence) of the current release.
+    pub reset_failures: i32,
     /// Since when its holder is between turns, if it is.
     pub parked_at: Option<DateTime<Utc>>,
     /// Calls its holder made so far; fences [`park`] against a later one.
     pub calls: i64,
     /// The last change.
     pub updated_at: DateTime<Utc>,
+}
+
+impl Slot {
+    /// Whether this releasing slot hit [`RESET_FAILURE_LIMIT`] and is durably
+    /// quarantined until pod retirement.
+    pub fn is_quarantined(&self) -> bool {
+        self.state == SlotState::Releasing && self.reset_failures >= RESET_FAILURE_LIMIT
+    }
 }
 
 /// A work directory that could not be saved as a workspace version, kept as
@@ -186,7 +196,7 @@ pub struct Rescue {
 macro_rules! slot_columns {
     () => {
         "sandbox_id, slot, swarm_id, org_id, state, session_id, alias, generation, prepared, \
-         save_failures, save_error, parked_at, calls, updated_at"
+         save_failures, save_error, reset_failures, parked_at, calls, updated_at"
     };
 }
 
@@ -203,6 +213,7 @@ fn slot(row: sqlx::postgres::PgRow) -> Result<Slot> {
         prepared: row.try_get("prepared")?,
         save_failures: row.try_get("save_failures")?,
         save_error: row.try_get("save_error")?,
+        reset_failures: row.try_get("reset_failures")?,
         parked_at: row.try_get("parked_at")?,
         calls: row.try_get("calls")?,
         updated_at: row.try_get("updated_at")?,
@@ -402,6 +413,8 @@ pub enum Bind {
     Bound(Slot),
     /// The session's earlier slot is still being reset.
     Releasing(Slot),
+    /// The session's earlier slot is quarantined until pod retirement.
+    Quarantined(Slot),
     /// The pod is draining: near its end, or after repeated reset failures.
     Draining,
     /// Every slot of the pod is held.
@@ -409,6 +422,16 @@ pub enum Bind {
         /// How many slots the pod has.
         slots: i64,
     },
+}
+
+fn held_bind(held: Slot) -> Bind {
+    if held.is_quarantined() {
+        Bind::Quarantined(held)
+    } else if held.state == SlotState::Releasing {
+        Bind::Releasing(held)
+    } else {
+        Bind::Bound(held)
+    }
 }
 
 /// Binds `session` (as `alias`) to a free slot of `sandbox`, or returns the
@@ -442,10 +465,7 @@ pub async fn bind(
     }
     if let Some(held) = held_by(&mut attempt, swarm, session).await? {
         attempt.commit().await?;
-        return Ok(match held.state {
-            SlotState::Releasing => Bind::Releasing(held),
-            _ => Bind::Bound(held),
-        });
+        return Ok(held_bind(held));
     }
     // Shared for new admissions, exclusive for recording a failure. Read
     // the marker in a fresh statement after taking the lock. A concurrent
@@ -506,8 +526,7 @@ pub async fn bind(
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
             attempt.rollback().await?;
             match held_by(conn, swarm, session).await? {
-                Some(held) if held.state == SlotState::Releasing => Ok(Bind::Releasing(held)),
-                Some(held) => Ok(Bind::Bound(held)),
+                Some(held) => Ok(held_bind(held)),
                 None => Err(sqlx::Error::Database(e).into()),
             }
         }
@@ -748,6 +767,50 @@ pub async fn fail_reset(conn: &mut PgConnection, held: &Slot) -> Result<Option<i
     Ok(failures)
 }
 
+/// Quarantines a releasing slot after an unrecoverable save/rescue failure
+/// (such as host/runtime FD exhaustion / `EMFILE`) using the durable
+/// `reset_failures >= RESET_FAILURE_LIMIT` fence enforced by migration 0137.
+///
+/// The sweeper stops retrying the slot, new sessions stop binding to the
+/// poisoned pod, and the pod retires once every other slot has finished
+/// saving and releasing.
+pub async fn quarantine_slot(
+    conn: &mut PgConnection,
+    held: &Slot,
+    reason: &str,
+) -> Result<Option<Slot>> {
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("SELECT id FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(&held.sandbox_id)
+        .execute(&mut *tx)
+        .await?;
+    let quarantined = sqlx::query(concat!(
+        "UPDATE swarm_sandbox_slots
+         SET reset_failures = $4,
+             save_error = $5,
+             generation = generation + 1,
+             updated_at = now()
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3
+           AND state = 'releasing' AND reset_failures < $4
+         RETURNING ",
+        slot_columns!()
+    ))
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(RESET_FAILURE_LIMIT)
+    .bind(crate::jsonb::text(reason).as_ref())
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(slot)
+    .transpose()?;
+    if quarantined.is_some() {
+        crate::log_wake::notify_work(&mut tx, crate::workspace_queue::WAKE_TOPIC).await?;
+    }
+    tx.commit().await?;
+    Ok(quarantined)
+}
+
 /// Frees a releasing slot after its reset, if it is still at `generation`.
 pub async fn finish_release(
     conn: &mut PgConnection,
@@ -788,7 +851,7 @@ pub async fn to_release(
 ) -> Result<Vec<Slot>> {
     sqlx::query(concat!(
         "SELECT h.sandbox_id, h.slot, h.swarm_id, h.org_id, h.state, h.session_id, h.alias, \
-                h.generation, h.prepared, h.save_failures, h.save_error, h.parked_at, h.calls, h.updated_at \
+                h.generation, h.prepared, h.save_failures, h.save_error, h.reset_failures, h.parked_at, h.calls, h.updated_at \
          FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
          JOIN swarms w ON w.id = h.swarm_id JOIN sandboxes p ON p.id = h.sandbox_id \
          WHERE ((h.state = 'bound' AND NOT ",
