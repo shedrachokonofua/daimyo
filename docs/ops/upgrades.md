@@ -5,6 +5,30 @@ How a Daimyo release moves forward on a cluster. The chart is
 are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 (`helm` 4.x); Helm 3 spells `--rollback-on-failure` as `--atomic`.
 
+## Compiled generation on Agent status (no migrations)
+
+The `Compiled` condition of an `Agent` carries `observedGeneration`, the
+`metadata.generation` it was computed from. Check one live Agent that is not
+being deleted. Require exactly one `Compiled` condition with `status: "True"`
+and a positive `observedGeneration` equal to `metadata.generation` on that
+object. `Ready` is independent.
+
+1. **All CRDs first.** Every file in `deploy/helm/daimyo/crds/` gains the
+   field in its condition schema. Apply them as "CRDs" below says (on aether
+   through its own CRD resources). The API server drops a field it does not
+   know, so under an old CRD no Agent ever reads as compiled at its generation.
+2. Roll out the server. It adds the field to each Agent as it reconciles it.
+
+A fresh install needs no extra step: apply the CRDs of the release, then
+install as "Fresh install" says. Check an Agent with:
+
+```sh
+kubectl -n org-<org> get agent <name> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="Compiled")]}'
+```
+
+An older server leaves the field out or behind, so after a rollback a newer
+generation does not read as compiled. The CRDs can stay.
+
 ## Lease groups (migration 0151)
 
 Checklist: `docs/ops/lease-groups-rollout.md`; design:

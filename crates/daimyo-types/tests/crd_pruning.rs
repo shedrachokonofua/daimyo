@@ -764,3 +764,27 @@ fn machine_language_survives_agent_pruning() {
         check_spec::<daimyo_types::machine::MachineDef>(&value, machine).unwrap();
     }
 }
+
+#[test]
+fn compiled_generation_survives_agent_status_pruning() {
+    let crds = chart_crds();
+    let (_, crd) = crds
+        .iter()
+        .find(|(kind, _)| kind == "Agent")
+        .expect("chart CRD");
+    let status = &version_schema(crd, "v1alpha1").expect("served version")["properties"]["status"];
+    let condition = serde_json::json!({"type": "Compiled", "status": "True", "reason": "Valid",
+        "message": "revision compiled", "lastTransitionTime": "2026-01-01T00:00:00Z",
+        "observedGeneration": 52});
+    check_spec::<daimyo_types::crd::Status>(
+        &serde_json::json!({"conditions": [condition]}),
+        status,
+    )
+    .expect("observedGeneration is kept");
+
+    // A condition written before the field existed still parses.
+    let mut old = condition;
+    old.as_object_mut().unwrap().remove("observedGeneration");
+    let old: daimyo_types::crd::Condition = serde_json::from_value(old).unwrap();
+    assert_eq!(old.observed_generation, None);
+}

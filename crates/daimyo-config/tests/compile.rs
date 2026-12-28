@@ -1730,9 +1730,14 @@ fn scripted_kube(
             let Some(response) = responses.next() else {
                 continue;
             };
+            // A scripted API error answers with its own status code.
+            let status = match response["kind"] == "Status" {
+                true => response["code"].as_u64().unwrap() as u16,
+                false => 200,
+            };
             send.send_response(
                 http::Response::builder()
-                    .status(200)
+                    .status(status)
                     .body(Body::from(serde_json::to_vec(&response).unwrap()))
                     .unwrap(),
             );
@@ -1828,6 +1833,7 @@ async fn an_org_change_recompiles_its_agents() {
         let (client, mut requests) = scripted_kube(vec![
             agents,
             serde_json::to_value(&live).unwrap(),
+            serde_json::to_value(&live).unwrap(),
             json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []}),
             serde_json::to_value(&changed).unwrap(),
         ]);
@@ -1841,6 +1847,8 @@ async fn an_org_change_recompiles_its_agents() {
                 && list.contains("labelSelector="),
             "{list}"
         );
+        let (get, _) = requests.recv().await.unwrap();
+        assert!(get.starts_with("GET "), "{get}");
         let (patch, body) = requests.recv().await.unwrap();
         assert!(
             patch.starts_with(
@@ -2448,9 +2456,11 @@ async fn an_agent_apply_immediately_recovers_its_waiting_schedule() {
     live_agent.metadata.namespace = Some("org-seven30".into());
     live_agent.metadata.uid = Some("agent-uid".into());
     live_agent.metadata.generation = Some(1);
+    live_agent.metadata.resource_version = Some("1".into());
     let list = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList",
         "metadata": {"resourceVersion": "2"}, "items": [&current]});
     let (client, mut requests) = scripted_kube(vec![
+        serde_json::to_value(&live_agent).unwrap(),
         serde_json::to_value(&live_agent).unwrap(),
         list,
         serde_json::to_value(&current).unwrap(),
@@ -2462,6 +2472,8 @@ async fn an_agent_apply_immediately_recovers_its_waiting_schedule() {
             .unwrap(),
         daimyo_config::Settled::Done
     );
+    let (get, _) = requests.recv().await.unwrap();
+    assert!(get.starts_with("GET "), "{get}");
     let (agent_patch, _) = requests.recv().await.unwrap();
     assert!(agent_patch.contains("/agents/echo/status"), "{agent_patch}");
     let (list, _) = requests.recv().await.unwrap();
@@ -2539,4 +2551,203 @@ async fn schedule_recreated_during_status_write_cannot_commit_an_orphan() {
             .is_empty(),
         "a snapshot invalidated before status write must not commit a firing definition"
     );
+}
+
+fn live_echo(uid: &str, generation: i64, resource_version: &str) -> daimyo_types::crd::Agent {
+    let mut spec = agent(&format!("registry.example/echo@{DIGEST}"), 1);
+    spec.config = None;
+    let mut live = daimyo_types::crd::Agent::new("echo", spec);
+    live.metadata.namespace = Some("org-seven30".into());
+    live.metadata.uid = Some(uid.into());
+    live.metadata.generation = Some(generation);
+    live.metadata.resource_version = Some(resource_version.into());
+    live
+}
+
+fn no_schedules() -> Value {
+    json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList",
+        "metadata": {}, "items": []})
+}
+
+fn api_error(code: u16, reason: &str) -> Value {
+    json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+        "reason": reason, "message": reason, "code": code})
+}
+
+/// Applies `observed` against an API server answering with `responses`, and
+/// returns the body of every status write of an Agent.
+async fn agent_writes(
+    store: &Store,
+    observed: &daimyo_types::crd::Agent,
+    responses: Vec<Value>,
+) -> Vec<Value> {
+    let (client, mut requests) = scripted_kube(responses);
+    daimyo_config::apply_agent(store, client, observed, &open_config())
+        .await
+        .expect("applied");
+    let mut writes = Vec::new();
+    while let Ok((line, body)) = requests.try_recv() {
+        if line.starts_with("PATCH ") && line.contains("/agents/") {
+            writes.push(body);
+        }
+    }
+    writes
+}
+
+fn compiled(body: &Value) -> &Value {
+    let matching: Vec<&Value> = body["status"]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "Compiled")
+        .collect();
+    assert_eq!(matching.len(), 1, "{body}");
+    matching[0]
+}
+
+/// `live` as the API server holds it after `write`.
+fn written(live: &daimyo_types::crd::Agent, write: &Value) -> daimyo_types::crd::Agent {
+    let mut live = live.clone();
+    live.status = Some(serde_json::from_value(write["status"].clone()).unwrap());
+    live
+}
+
+fn json_of(agent: &daimyo_types::crd::Agent) -> Value {
+    serde_json::to_value(agent).unwrap()
+}
+
+#[tokio::test]
+async fn compiled_names_the_generation_it_was_compiled_from() {
+    let store = fresh_store().await;
+    let first = live_echo("uid-1", 51, "10");
+    let writes = agent_writes(
+        &store,
+        &first,
+        vec![json_of(&first), json_of(&first), no_schedules()],
+    )
+    .await;
+    assert_eq!(compiled(&writes[0])["status"], "True");
+    assert_eq!(compiled(&writes[0])["observedGeneration"], 51);
+    assert_eq!(writes[0]["metadata"]["uid"], "uid-1");
+    assert_eq!(writes[0]["metadata"]["resourceVersion"], "10");
+    let ready = writes[0]["status"]["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "Ready")
+        .unwrap();
+    assert!(ready.get("observedGeneration").is_none(), "{ready}");
+
+    // A newer generation compiles to the same outcome: only the generation
+    // moves, and it is still published.
+    let mut next = written(&first, &writes[0]);
+    next.metadata.generation = Some(52);
+    next.metadata.resource_version = Some("11".into());
+    let again = agent_writes(
+        &store,
+        &next,
+        vec![json_of(&next), json_of(&next), no_schedules()],
+    )
+    .await;
+    let (before, after) = (compiled(&writes[0]), compiled(&again[0]));
+    assert_eq!(after["observedGeneration"], 52);
+    for field in ["status", "reason", "message", "lastTransitionTime"] {
+        assert_eq!(before[field], after[field], "{field}");
+    }
+
+    // The same observation again writes nothing.
+    let settled = written(&next, &again[0]);
+    let repeat = agent_writes(&store, &settled, vec![json_of(&settled), no_schedules()]).await;
+    assert!(repeat.is_empty(), "{repeat:?}");
+
+    // A lagging read of the older generation is superseded by the stored one.
+    let stale = agent_writes(&store, &next, vec![json_of(&first)]).await;
+    assert!(stale.is_empty(), "{stale:?}");
+
+    // The observed object was deleted, or replaced under the same name.
+    let replaced = json_of(&live_echo("uid-2", 1, "20"));
+    let mut deleting = json_of(&next);
+    deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+    for response in [api_error(404, "NotFound"), replaced, deleting] {
+        let writes = agent_writes(&store, &next, vec![response]).await;
+        assert!(writes.is_empty(), "{writes:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_conflicted_status_write_compiles_the_fresh_agent() {
+    let store = fresh_store().await;
+    let old = live_echo("uid-1", 1, "10");
+    let mut new = live_echo("uid-1", 2, "11");
+    new.spec.image = Some("registry.example/echo:latest".into());
+    let writes = agent_writes(
+        &store,
+        &old,
+        vec![
+            json_of(&old),
+            api_error(409, "Conflict"),
+            json_of(&new),
+            json_of(&new),
+            no_schedules(),
+        ],
+    )
+    .await;
+    let seen: Vec<_> = writes
+        .iter()
+        .map(|write| {
+            (
+                write["metadata"]["resourceVersion"].as_str().unwrap(),
+                compiled(write)["observedGeneration"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(seen, [("10", 1), ("11", 2)]);
+    assert_eq!(compiled(&writes[0])["status"], "True");
+    assert_eq!(compiled(&writes[1])["status"], "False");
+}
+
+#[tokio::test]
+async fn a_refused_or_undecodable_agent_cannot_keep_a_success() {
+    let store = fresh_store().await;
+    let good = live_echo("uid-1", 1, "10");
+    let writes = agent_writes(
+        &store,
+        &good,
+        vec![json_of(&good), json_of(&good), no_schedules()],
+    )
+    .await;
+
+    // Generation 2 is refused by compilation.
+    let mut refused = written(&good, &writes[0]);
+    refused.metadata.generation = Some(2);
+    refused.spec.image = Some("registry.example/echo:latest".to_owned());
+    let writes = agent_writes(
+        &store,
+        &refused,
+        vec![json_of(&refused), json_of(&refused), no_schedules()],
+    )
+    .await;
+    assert_eq!(compiled(&writes[0])["status"], "False", "{writes:?}");
+    assert_eq!(compiled(&writes[0])["observedGeneration"], 2);
+
+    // The live object no longer decodes.
+    let mut undecodable = json_of(&written(&good, &writes[0]));
+    undecodable["metadata"]["generation"] = json!(3);
+    undecodable["spec"] = json!({"newest": true});
+    let writes = agent_writes(&store, &good, vec![undecodable.clone(), undecodable]).await;
+    assert_eq!(compiled(&writes[0])["status"], "False");
+    assert_eq!(compiled(&writes[0])["reason"], reason::INVALID_SPEC);
+    assert_eq!(compiled(&writes[0])["observedGeneration"], 3);
+
+    // A reserved name is refused at its own generation.
+    let mut reserved = live_echo("uid-r", 4, "30");
+    reserved.metadata.name = Some(daimyo_config::RUNNER_AGENT.to_owned());
+    let writes = agent_writes(
+        &store,
+        &reserved,
+        vec![json_of(&reserved), json_of(&reserved), no_schedules()],
+    )
+    .await;
+    assert_eq!(compiled(&writes[0])["status"], "False", "{writes:?}");
+    assert_eq!(compiled(&writes[0])["observedGeneration"], 4);
 }

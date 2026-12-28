@@ -14060,7 +14060,8 @@ async fn session_and_turn_idempotency_conflict_and_lookup() {
 // Session machines (roadmap #2–#10)
 // ---------------------------------------------------------------------------
 
-/// Puts `machine` on the agent's `sessions` block, as an Agent CR edit would.
+/// Puts `machine` on the agent's `sessions` block and its ready compiled
+/// revision `r-1`, as a compiled Agent CR edit would.
 async fn with_machine(harness: &Harness, machine: Value) {
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let row = daimyo_store::agents::get(&mut conn, ORG, AGENT)
@@ -14068,7 +14069,7 @@ async fn with_machine(harness: &Harness, machine: Value) {
         .unwrap()
         .expect("agent");
     let mut spec = row.spec;
-    spec["sessions"]["machine"] = machine;
+    spec["sessions"]["machine"] = machine.clone();
     daimyo_store::agents::upsert(
         &mut conn,
         ORG,
@@ -14078,6 +14079,23 @@ async fn with_machine(harness: &Harness, machine: Value) {
         row.generation + 1,
         daimyo_store::mirror::Origin::Crd,
     )
+    .await
+    .unwrap();
+    let rev = daimyo_store::revisions::get(&mut conn, ORG, AGENT, "r-1")
+        .await
+        .unwrap()
+        .expect("revision r-1");
+    let mut compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(rev.compiled).expect("compiled revision");
+    compiled.session_machine = Some(serde_json::from_value(machine).expect("machine def"));
+    let compiled_json = serde_json::to_value(&compiled).expect("compiled json");
+    sqlx::query(
+        "UPDATE revisions SET compiled = $1 WHERE org_id = $2 AND agent = $3 AND id = 'r-1'",
+    )
+    .bind(compiled_json)
+    .bind(ORG)
+    .bind(AGENT)
+    .execute(&mut conn)
     .await
     .unwrap();
 }
@@ -17404,4 +17422,316 @@ async fn waiting_idle_molecule_session_stays_pinned_when_unsafe_to_release() {
     finish_task(&harness, &blocker, "succeeded").await;
     shutdown.cancel();
     engine.await.expect("stops");
+}
+
+#[tokio::test]
+async fn direct_session_keeps_compiled_machine_and_ceiling_when_newer_settings_are_rejected() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, AGENT)
+        .await
+        .unwrap()
+        .expect("agent");
+    let mut spec_a: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec).unwrap();
+    spec_a.image = Some(format!("registry.example/agent@sha256:{}", "4".repeat(64)));
+    spec_a.operations = vec![
+        serde_json::from_value(json!({
+            "name": "say",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.grants = vec![
+        serde_json::from_value(json!({
+            "name": "read",
+            "mcp": {"url": "https://read.example/mcp"}
+        }))
+        .unwrap(),
+    ];
+    let machine_a = json!({
+        "initial": "idle",
+        "data": {"initial": {"ran": "'none'"}},
+        "states": {
+            "idle": {
+                "messages": "defer",
+                "capabilities": {"grants": ["read"]},
+                "on": [{"event": {"kind": "signal", "name": "check"}, "to": "work_a", "assign": {"ran": "'a'"}}]
+            },
+            "work_a": {
+                "messages": "defer",
+                "capabilities": {"grants": ["read"]}
+            }
+        }
+    });
+    spec_a.sessions.as_mut().unwrap().machine =
+        Some(serde_json::from_value(machine_a.clone()).unwrap());
+    let compiled_a = daimyo_config::compile_revision(
+        &spec_a,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect("revision A compiles");
+    let compiled_a_json = serde_json::to_value(&compiled_a).unwrap();
+    assert_eq!(compiled_a_json["sessionMachine"]["initial"], json!("idle"));
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        AGENT,
+        &serde_json::to_value(&spec_a).unwrap(),
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE revisions SET content_hash = $1, compiled = $2, ready = true WHERE org_id = $3 AND agent = $4 AND id = 'r-1'",
+    )
+    .bind(&compiled_a.content_hash)
+    .bind(&compiled_a_json)
+    .bind(ORG)
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Newer settings B add an extra grant and a machine that references it,
+    // plus an invalid transition so compilation fails.
+    let mut spec_b = spec_a.clone();
+    spec_b.grants.push(
+        serde_json::from_value(json!({
+            "name": "write",
+            "mcp": {"url": "https://write.example/mcp"}
+        }))
+        .unwrap(),
+    );
+    spec_b.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "idle",
+            "states": {
+                "idle": {
+                    "messages": "defer",
+                    "on": [
+                        {"event": {"kind": "signal", "name": "check"}, "to": "work_b"},
+                        {"event": {"kind": "signal", "name": "bad"}, "to": "ghost"}
+                    ]
+                },
+                "work_b": {
+                    "messages": "defer",
+                    "capabilities": {"grants": ["read", "write"]}
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let err = daimyo_config::compile_revision(
+        &spec_b,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect_err("settings B must fail compilation");
+    assert!(
+        err.iter().any(|c| c.message.contains("ghost")),
+        "expected invalid target condition: {err:?}"
+    );
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        AGENT,
+        &serde_json::to_value(&spec_b).unwrap(),
+        row.generation + 2,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        AGENT,
+        "r-2",
+        "rejected-b",
+        &json!({"reasons": ["InvalidSpec"]}),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, AGENT, "r-2", false, &json!([]))
+        .await
+        .unwrap();
+
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(None))
+        .await
+        .expect("direct session uses compiled revision A");
+    assert_eq!(created.revision.as_str(), "r-1");
+
+    let (instance_id, status, def, ceiling): (String, String, Value, Value) = sqlx::query_as(
+        "SELECT id, status, def, ceiling FROM machine_instances WHERE host_kind = 'session' AND host_id = $1",
+    )
+    .bind(created.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .expect("machine instance attached");
+    assert_eq!(status, "active");
+    assert!(def["states"].get("work_a").is_some(), "def={def}");
+    assert!(def["states"].get("work_b").is_none(), "def={def}");
+    assert_eq!(ceiling["grants"], json!(["read"]));
+
+    sessions
+        .deliver(
+            &principal,
+            &created.id,
+            &daimyo_engine::machine_host::DeliverItem {
+                kind: "signal".into(),
+                name: Some("check".into()),
+                input: json!({}),
+                idempotency_key: "check-1".into(),
+            },
+        )
+        .await
+        .expect("first valid decision succeeds");
+    let view = sessions.machine(&principal, &created.id).await.unwrap();
+    assert_eq!(view.state, "work_a");
+    assert_eq!(view.status, "active");
+    assert_eq!(view.data["ran"], json!("a"));
+    let transitions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT from_state, to_state FROM machine_journal WHERE instance_id = $1 ORDER BY seq",
+    )
+    .bind(&instance_id)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    assert!(
+        transitions.contains(&("idle".to_owned(), "work_a".to_owned())),
+        "transitions={transitions:?}"
+    );
+}
+
+#[tokio::test]
+async fn direct_session_does_not_attach_uncompiled_machine_from_mutable_settings() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, AGENT)
+        .await
+        .unwrap()
+        .expect("agent");
+    let mut spec_a: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec).unwrap();
+    spec_a.image = Some(format!("registry.example/agent@sha256:{}", "4".repeat(64)));
+    spec_a.operations = vec![
+        serde_json::from_value(json!({
+            "name": "say",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.sessions.as_mut().unwrap().machine = None;
+    let compiled_a = daimyo_config::compile_revision(
+        &spec_a,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect("revision A compiles without a machine");
+    let compiled_a_json = serde_json::to_value(&compiled_a).unwrap();
+    assert!(
+        compiled_a_json.get("sessionMachine").is_none(),
+        "compiler omits sessionMachine when absent: {compiled_a_json}"
+    );
+    sqlx::query(
+        "UPDATE revisions SET content_hash = $1, compiled = $2, ready = true WHERE org_id = $3 AND agent = $4 AND id = 'r-1'",
+    )
+    .bind(&compiled_a.content_hash)
+    .bind(&compiled_a_json)
+    .bind(ORG)
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Newer settings B declare a machine, but fail compilation.
+    let mut spec_b = spec_a.clone();
+    spec_b.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "from_b",
+            "states": {
+                "from_b": {
+                    "messages": "defer",
+                    "on": [{"event": {"kind": "signal", "name": "bad"}, "to": "ghost"}]
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    assert!(
+        daimyo_config::compile_revision(
+            &spec_b,
+            Some(&json!({})),
+            &daimyo_config::InMemorySchemas::new(),
+            &Default::default(),
+            &[],
+        )
+        .await
+        .is_err()
+    );
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        AGENT,
+        &serde_json::to_value(&spec_b).unwrap(),
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        AGENT,
+        "r-2",
+        "rejected-b",
+        &json!({"reasons": ["InvalidSpec"]}),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, AGENT, "r-2", false, &json!([]))
+        .await
+        .unwrap();
+
+    let sessions = harness.sessions();
+    let principal = harness.principal();
+    let created = sessions
+        .create(&principal, &harness.create(Some(json!({"hello": true}))))
+        .await
+        .expect("direct session succeeds without a machine");
+    assert_eq!(created.revision.as_str(), "r-1");
+    let count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM machine_instances WHERE host_kind = 'session' AND host_id = $1",
+    )
+    .bind(created.id.as_str())
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(count, 0, "must not attach uncompiled machine B");
+    assert!(
+        sessions.machine(&principal, &created.id).await.is_err(),
+        "session must have no machine view"
+    );
+    assert_eq!(
+        harness.turns(&created.id).await.len(),
+        1,
+        "session without a machine still queues its first turn normally"
+    );
 }

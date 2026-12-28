@@ -127,6 +127,11 @@ pub struct Condition {
     pub message: String,
     /// When the condition last changed.
     pub last_transition_time: DateTime<Utc>,
+    /// The `metadata.generation` this condition was computed from. Only
+    /// conditions that name their generation carry it: on an `Agent`,
+    /// `Compiled` does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_generation: Option<i64>,
 }
 
 impl Condition {
@@ -143,6 +148,7 @@ impl Condition {
             reason: reason.into(),
             message: message.into(),
             last_transition_time: Utc::now(),
+            observed_generation: None,
         }
     }
 }
@@ -170,6 +176,7 @@ impl Status {
             existing.status = condition.status;
             existing.reason = condition.reason;
             existing.message = condition.message;
+            existing.observed_generation = condition.observed_generation;
         } else {
             self.conditions.push(condition);
         }
