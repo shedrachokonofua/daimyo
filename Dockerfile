@@ -59,8 +59,15 @@ FROM docker.io/library/rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878e
 # through the same package-cache lock files. Keep installed tools in the image.
 ENV CARGO_HOME=/var/cache/cargo
 WORKDIR /src
+# BuildKit does not inherit the runner's environment. Take the job budget
+# as a build argument, leaving direct builds without one at Cargo's default.
+ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
-    cargo install --root /usr/local/cargo --locked --version 0.1.71 cargo-chef
+    if [ "${CARGO_BUILD_JOBS+x}" ]; then \
+        case "$CARGO_BUILD_JOBS" in ''|0*|*[!0-9]*) echo "Invalid CARGO_BUILD_JOBS" >&2; exit 1 ;; esac; \
+        echo "Cargo image job limit $CARGO_BUILD_JOBS"; \
+    fi \
+    && cargo install --root /usr/local/cargo --locked --version 0.1.71 cargo-chef
 COPY Cargo.toml Cargo.lock ./
 COPY .cargo/config.toml .cargo/config.toml
 COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molecule/
@@ -84,6 +91,7 @@ COPY --from=molecule-source /src/.daimyo-sources/molecule/ .daimyo-sources/molec
 # CI maintains separate registry caches. Match the final Cargo targets so
 # a native cache miss does not compile Wasmtime. Direct builds keep all bins.
 ARG DAIMYO_COOK=all
+ARG CARGO_BUILD_JOBS
 RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
     case "$DAIMYO_COOK" in \
         native) set -- --bin daimyo-server --bin daimyoctl --bin daimyo-sidecar ;; \
@@ -170,6 +178,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get install -y --no-install-recommends \
        ca-certificates curl perl pkg-config unzip xz-utils
 RUN rustup target add wasm32-wasip1 wasm32-wasip2
+ARG CARGO_BUILD_JOBS
 
 # Standalone heavy commands (jq, rg, sqlite3) depend only on `tools/` and their
 # own `commands/<name>/` directories — cached across `crates/`, `agents/`,

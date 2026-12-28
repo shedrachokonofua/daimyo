@@ -129,6 +129,13 @@ Native jobs remain required.
 
 ## Protected images
 
+The native and Molecule jobs pass the runner's `CARGO_BUILD_JOBS` into
+BuildKit. The planner, dependency cook and component stages consume it
+as a build argument. Each Cargo invocation has its own limit. Separate
+images and stages may still compile at the same time. The opt-in branch
+build passes the same argument when available. Direct builds without an
+argument keep Cargo's default. The final runtime images inherit no limit.
+
 Protected tags rebuild every image. On main, test directories, benches,
 examples and property-test regressions do not trigger a native or Molecule
 compilation. The existing `tag-unchanged` job still publishes each release

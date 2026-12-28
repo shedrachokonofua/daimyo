@@ -85,6 +85,7 @@ include:
       branch_tag: ""
       build_args: |
         DAIMYO_COOK=native
+        CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
         DAIMYO_GIT_SHA=$CI_COMMIT_SHA
       paths: &rust-inputs
@@ -149,6 +150,7 @@ include:
       needs: [rust-preflight]
       build_args: |
         DAIMYO_COOK=molecule
+        CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
         DAIMYO_GIT_SHA=$CI_COMMIT_SHA
       paths: &molecule-paths
