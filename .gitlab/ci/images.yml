@@ -147,12 +147,13 @@ include:
       image: daimyo-molecule
       digest_var: DAIMYO_MOLECULE_IMAGE
       target: molecule
-      needs: [rust-preflight]
+      needs: [rust-preflight, molecule-previous-ref]
       build_args: |
         DAIMYO_COOK=molecule
         CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS
         MOLECULE_GIT_URL=$CI_SERVER_URL/so/molecule.git
         DAIMYO_GIT_SHA=$CI_COMMIT_SHA
+        PREVIOUS_MOLECULE_IMAGE=$PREVIOUS_MOLECULE_IMAGE
       paths: &molecule-paths
         - Cargo.toml
         - Cargo.lock
@@ -428,9 +429,54 @@ build:daimyo-native:
 build:daimyo-molecule:
   timeout: 2h
 
+# Resolve the previously published linux/amd64 `daimyo-molecule:main` digest
+# before `build:daimyo-molecule` runs so the new image retains the prior
+# `molecule-agent.wasm` through rolling upgrades.
+molecule-previous-ref:
+  stage: check
+  tags: [build-stack-light]
+  image:
+    name: registry.gitlab.home.shdr.ch/so/ci-templates/ci-oci:1.4.0@sha256:ea80add98bd3d4199c18e6cf75d2e7d71235c8f0ec4cda8db4e595bac100ec19
+    entrypoint: [""]
+  rules:
+    - if: $DAIMYO_NIGHTLY == "1"
+      when: never
+    - if: $CI_COMMIT_TAG && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        paths: *molecule-paths
+  script:
+    - |
+      set -eu
+      tmp="$(mktemp -d)"
+      trap 'rm -rf "$tmp"' EXIT
+      export DOCKER_CONFIG="$tmp/docker"
+      mkdir -p "$DOCKER_CONFIG"
+      ref="${CI_REGISTRY_IMAGE}/daimyo-molecule:main"
+      digest="$(skopeo inspect --override-os linux --override-arch amd64 "docker://${ref}" | jq -r '.Digest')"
+      case "$digest" in
+        sha256:*)
+          hex="${digest#sha256:}"
+          [ "${#hex}" -eq 64 ] && [ -z "$(printf '%s' "$hex" | tr -d '0-9a-f')" ] || {
+            echo "Invalid previous daimyo-molecule:main digest: $digest" >&2
+            exit 1
+          }
+          ;;
+        *)
+          echo "Missing or invalid previous daimyo-molecule:main digest: $digest" >&2
+          exit 1
+          ;;
+      esac
+      printf 'PREVIOUS_MOLECULE_IMAGE=%s@%s\n' "${CI_REGISTRY_IMAGE}/daimyo-molecule" "$digest" > previous-molecule.env
+      cat previous-molecule.env
+  artifacts:
+    expire_in: 1 day
+    reports:
+      dotenv: previous-molecule.env
+
 # Verify the pushed linux/amd64 Molecule runner digest, embedded agent
-# component, Molecule source revision, and Daimyo source SHA together, and
-# publish one immutable JSON artifact record.
+# component(s), cold-launch verification report, Molecule source revision, and
+# Daimyo source SHA together, and publish one immutable JSON artifact record.
 molecule-artifact:
   stage: publish
   tags: [build-stack-medium]
@@ -535,13 +581,73 @@ molecule-artifact:
         echo "Missing opt/molecule/molecule-source.rev in ${expected_image}" >&2
         exit 1
       }
+      extract_from_layers "opt/molecule/verify-launch.json" "$tmp/verify-launch.json" || {
+        echo "Missing opt/molecule/verify-launch.json in ${expected_image}" >&2
+        exit 1
+      }
 
       agent_component="$(tr -d '\r\n' < "$tmp/agent.sha256")"
-      computed_component="molecule-agent@sha256:$(sha256sum "$tmp/agent.wasm" | cut -d' ' -f1)"
+      agent_hex="$(sha256sum "$tmp/agent.wasm" | cut -d' ' -f1)"
+      computed_component="molecule-agent@sha256:${agent_hex}"
       if [ "$agent_component" != "$computed_component" ]; then
         echo "Agent pin file ($agent_component) != sha256(molecule-agent.wasm) ($computed_component)" >&2
         exit 1
       fi
+
+      previous_agent_component=""
+      previous_hex=""
+      if extract_from_layers "opt/molecule/components/agents/previous-molecule-agent.sha256" "$tmp/prev-agent.sha256"; then
+        previous_agent_component="$(tr -d '\r\n' < "$tmp/prev-agent.sha256")"
+        case "$previous_agent_component" in
+          molecule-agent@sha256:*)
+            previous_hex="${previous_agent_component#molecule-agent@sha256:}"
+            [ "${#previous_hex}" -eq 64 ] && [ -z "$(printf '%s' "$previous_hex" | tr -d '0-9a-f')" ] || {
+              echo "Invalid previous-molecule-agent.sha256: $previous_agent_component" >&2
+              exit 1
+            }
+            ;;
+          *)
+            echo "Invalid previous-molecule-agent.sha256: $previous_agent_component" >&2
+            exit 1
+            ;;
+        esac
+        extract_from_layers "opt/molecule/components/agents/previous-${previous_hex}.wasm" "$tmp/prev-agent.wasm" || {
+          echo "Missing opt/molecule/components/agents/previous-${previous_hex}.wasm in ${expected_image}" >&2
+          exit 1
+        }
+        computed_prev="molecule-agent@sha256:$(sha256sum "$tmp/prev-agent.wasm" | cut -d' ' -f1)"
+        if [ "$previous_agent_component" != "$computed_prev" ]; then
+          echo "Previous agent pin file ($previous_agent_component) != sha256(previous-${previous_hex}.wasm) ($computed_prev)" >&2
+          exit 1
+        fi
+      fi
+
+      jq -e \
+        --arg agent "$agent_component" \
+        --arg agent_digest "sha256:${agent_hex}" \
+        --arg prev "$previous_agent_component" \
+        --arg prev_digest "${previous_hex:+sha256:${previous_hex}}" '
+        .schema_version == 1 and
+        .agent_component == $agent and
+        .previous_agent_component == (if $prev == "" then null else $prev end) and
+        (.orgs | index("personal") != null and index("seven30") != null) and
+        .missing_component_rejected == true and
+        .turn_executed == true and
+        (.agents | index($agent_digest) != null) and
+        ($prev_digest == "" or (.agents | index($prev_digest) != null)) and
+        (.checks | length >= (if $prev == "" then 2 else 4 end)) and
+        (.checks | all(.outcome == "launched")) and
+        (.checks | any(.org == "personal" and .agent_component == $agent)) and
+        (.checks | any(.org == "seven30" and .agent_component == $agent)) and
+        ($prev == "" or (
+          (.checks | any(.org == "personal" and .agent_component == $prev)) and
+          (.checks | any(.org == "seven30" and .agent_component == $prev))
+        ))
+      ' "$tmp/verify-launch.json" >/dev/null || {
+        echo "Cold-launch verification report invalid for ${expected_image}:" >&2
+        cat "$tmp/verify-launch.json" >&2
+        exit 1
+      }
 
       image_molecule_rev="$(tr -d '\r\n' < "$tmp/image-molecule.rev")"
       if [ "$image_molecule_rev" != "$expected_molecule_rev" ]; then
@@ -555,8 +661,10 @@ molecule-artifact:
         --arg image "$expected_image" \
         --arg image_digest "$DAIMYO_MOLECULE_IMAGE_DIGEST" \
         --arg agent_component "$agent_component" \
+        --arg previous_agent_component "$previous_agent_component" \
         --arg source_sha "$CI_COMMIT_SHA" \
         --arg molecule_rev "$image_molecule_rev" \
+        --slurpfile verify "$tmp/verify-launch.json" \
         '{
           schema_version: 1,
           platform: $platform,
@@ -564,6 +672,13 @@ molecule-artifact:
           image: $image,
           image_digest: $image_digest,
           agent_component: $agent_component,
+          previous_agent_component: (if $previous_agent_component == "" then null else $previous_agent_component end),
+          agents: $verify[0].agents,
+          verify_launch: {
+            orgs: $verify[0].orgs,
+            missing_component_rejected: $verify[0].missing_component_rejected,
+            turn_executed: $verify[0].turn_executed
+          },
           source_sha: $source_sha,
           molecule_rev: $molecule_rev
         }' > molecule-artifact.json

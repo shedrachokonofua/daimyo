@@ -26,6 +26,9 @@
 
 # Optional prebuilt binary image overrides for CI (defaults keep direct
 # `docker build --target <target>` and named-context builds unchanged).
+# Optional previous Molecule runner image used to retain the previous
+# `molecule-agent.wasm` alongside the new one during rolling upgrades.
+ARG PREVIOUS_MOLECULE_IMAGE=no-previous-molecule
 ARG SERVER_SOURCE=builder-server
 ARG SIDECAR_SOURCE=builder-sidecar
 ARG CTL_SOURCE=builder-ctl
@@ -268,6 +271,11 @@ RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=s
     && cp -a target/components/. /out/ \
     && rm -rf target .tools commands/*/target commands/*/.tools
 
+FROM components-base AS no-previous-molecule
+RUN mkdir -p /opt/molecule/components/agents
+
+FROM ${PREVIOUS_MOLECULE_IMAGE} AS previous-molecule
+
 FROM components-base AS components
 RUN mkdir -p /molecule/target/components
 COPY --from=components-static /out/ /molecule/target/components/
@@ -276,24 +284,57 @@ COPY --from=components-python3 /out/ /molecule/target/components/
 COPY --from=components-js /out/ /molecule/target/components/
 COPY --from=components-coreutils /out/ /molecule/target/components/
 COPY --from=components-agent /out/ /molecule/target/components/
+COPY --from=previous-molecule /opt/molecule/components/agents/ /tmp/prev-agents/
 # The agent is not a command: molecule's Registry loads every top-level
 # .wasm as a command, so the agent moves to agents/, which the runner indexes
 # by sha256. The pin file next to it is what operators copy into the chart's
-# molecule.agentComponent. The `precompiled-components` stage below runs
-# `daimyo-molecule --precompile` so `.cwasm` artifacts ship pre-baked in the
-# image for sub-second cold boot on a read-only rootfs.
+# molecule.agentComponent. Retain at most one verified previous agent component
+# so rolling runner upgrades continue serving the prior pin during transition.
+# The `precompiled-components` stage below runs `daimyo-molecule --precompile`
+# so `.cwasm` artifacts ship pre-baked in the image for sub-second cold boot on
+# a read-only rootfs.
 # Pinned TLA+ model checker (WASI P2 command component) for Marrow's model gate.
 ARG EVERYSTATE_URL=https://github.com/shedrachokonofua/everystate/releases/download/v0.4.5-marrow.1/everystate.wasm
 ARG EVERYSTATE_SHA256=7d81d321fce62577bf5efc19fb7ca26e599cf1706c6c25b2f7554084d414589f
 RUN curl -fsSL "${EVERYSTATE_URL}" -o /molecule/target/components/everystate.wasm \
     && echo "${EVERYSTATE_SHA256}  /molecule/target/components/everystate.wasm" | sha256sum -c -
-RUN cd /molecule/target/components \
-    && mkdir -p agents \
-    && mv molecule-agent.wasm agents/molecule-agent.wasm \
-    && printf 'molecule-agent@sha256:%s\n' \
-       "$(sha256sum agents/molecule-agent.wasm | cut -d' ' -f1)" \
-       > agents/molecule-agent.sha256 \
-    && ls -la . agents
+RUN set -eu; \
+    cd /molecule/target/components; \
+    mkdir -p agents; \
+    mv molecule-agent.wasm agents/molecule-agent.wasm; \
+    new_hex="$(sha256sum agents/molecule-agent.wasm | cut -d' ' -f1)"; \
+    printf 'molecule-agent@sha256:%s\n' "$new_hex" > agents/molecule-agent.sha256; \
+    if [ -e /tmp/prev-agents/molecule-agent.wasm ] || [ -e /tmp/prev-agents/molecule-agent.sha256 ]; then \
+      [ -f /tmp/prev-agents/molecule-agent.wasm ] && [ -f /tmp/prev-agents/molecule-agent.sha256 ] \
+        || { echo "Incomplete previous agent files in /tmp/prev-agents" >&2; exit 1; }; \
+      prev_pin="$(tr -d '\r\n' < /tmp/prev-agents/molecule-agent.sha256)"; \
+      prev_hex="$(sha256sum /tmp/prev-agents/molecule-agent.wasm | cut -d' ' -f1)"; \
+      [ "$prev_pin" = "molecule-agent@sha256:${prev_hex}" ] \
+        || { echo "Previous agent pin ($prev_pin) != sha256(molecule-agent.wasm) ($prev_hex)" >&2; exit 1; }; \
+      if [ "$prev_hex" != "$new_hex" ]; then \
+        cp /tmp/prev-agents/molecule-agent.wasm "agents/previous-${prev_hex}.wasm"; \
+        printf 'molecule-agent@sha256:%s\n' "$prev_hex" > agents/previous-molecule-agent.sha256; \
+      elif [ -f /tmp/prev-agents/previous-molecule-agent.sha256 ]; then \
+        older_pin="$(tr -d '\r\n' < /tmp/prev-agents/previous-molecule-agent.sha256)"; \
+        case "$older_pin" in \
+          molecule-agent@sha256:*) older_hex="${older_pin#molecule-agent@sha256:}" ;; \
+          *) echo "Invalid previous-molecule-agent.sha256: $older_pin" >&2; exit 1 ;; \
+        esac; \
+        [ "${#older_hex}" -eq 64 ] && [ -z "$(printf '%s' "$older_hex" | tr -d '0-9a-f')" ] \
+          || { echo "Invalid previous agent digest: $older_hex" >&2; exit 1; }; \
+        [ -f "/tmp/prev-agents/previous-${older_hex}.wasm" ] \
+          || { echo "Missing /tmp/prev-agents/previous-${older_hex}.wasm" >&2; exit 1; }; \
+        older_actual="$(sha256sum "/tmp/prev-agents/previous-${older_hex}.wasm" | cut -d' ' -f1)"; \
+        [ "$older_actual" = "$older_hex" ] \
+          || { echo "Previous agent wasm digest ($older_actual) != ($older_hex)" >&2; exit 1; }; \
+        if [ "$older_hex" != "$new_hex" ]; then \
+          cp "/tmp/prev-agents/previous-${older_hex}.wasm" "agents/previous-${older_hex}.wasm"; \
+          printf 'molecule-agent@sha256:%s\n' "$older_hex" > agents/previous-molecule-agent.sha256; \
+        fi; \
+      fi; \
+    fi; \
+    rm -rf /tmp/prev-agents; \
+    ls -la . agents
 
 FROM native-sources AS builder-molecule
 RUN --mount=type=cache,id=daimyo-cargo-home-v1,target=/var/cache/cargo,sharing=shared \
@@ -334,12 +375,30 @@ COPY --from=ctl-source /src/target/release/daimyoctl /daimyoctl
 USER nonroot
 ENTRYPOINT ["/daimyoctl"]
 
-FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS molecule
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS molecule-runtime
 ARG DAIMYO_GIT_SHA=""
 COPY --from=builder-molecule /src/target/release/daimyo-molecule /usr/local/bin/daimyo-molecule
 COPY --from=precompiled-components /opt/molecule/components/ /opt/molecule/components/
 COPY --from=molecule-rev /tmp/molecule.rev /opt/molecule/molecule-source.rev
 LABEL org.opencontainers.image.revision="${DAIMYO_GIT_SHA}"
+USER nonroot
+EXPOSE 8090 9090
+ENTRYPOINT ["/usr/local/bin/daimyo-molecule"]
+
+FROM builder-molecule AS verify-dir
+RUN mkdir -p /verify && chown 65532:65532 /verify
+
+# Gate publishing the Molecule image on a real cold launch + guest turn for both
+# organizations (and 409 refusal of a missing digest) inside the distroless
+# runtime image as nonroot, before any image push or `:main` tag advance.
+FROM molecule-runtime AS verify-molecule
+COPY --from=verify-dir --chown=65532:65532 /verify /verify
+USER nonroot
+ENV TMPDIR=/verify
+RUN ["/usr/local/bin/daimyo-molecule", "--verify-launch", "--components", "/opt/molecule/components", "--expect-agent-file", "/opt/molecule/components/agents/molecule-agent.sha256", "--orgs", "personal,seven30", "--runs", "/verify/runs", "--write-report", "/verify/report.json"]
+
+FROM molecule-runtime AS molecule
+COPY --from=verify-molecule --chown=0:0 /verify/report.json /opt/molecule/verify-launch.json
 USER nonroot
 EXPOSE 8090 9090
 ENTRYPOINT ["/usr/local/bin/daimyo-molecule"]
