@@ -6,6 +6,7 @@
 //! cover a prefix (`gitlab.*`); a narrower prefix or exact name under a
 //! ceiling prefix is a subset.
 
+use crate::refusal::{Cause, Refusal};
 use daimyo_kernel::caps as kernel;
 use daimyo_types::machine::Capabilities;
 
@@ -17,20 +18,29 @@ fn narrow_list(
     dimension: &str,
     parent: &Option<Vec<String>>,
     child: &Option<Vec<String>>,
-) -> Result<Option<Vec<String>>, String> {
+    cause: impl FnOnce(&str) -> Cause,
+) -> Result<Option<Vec<String>>, Refusal> {
     let (p, c) = (parent.as_deref(), child.as_deref());
     match kernel::narrow_list(p, c) {
         Ok(kept) => Ok(kept.map(<[String]>::to_vec)),
-        Err(i) => Err(format!(
-            "{dimension} `{}` is not within the enclosing capabilities",
-            child.as_deref().unwrap_or_default()[i]
-        )),
+        Err(i) => {
+            let entry = &child.as_deref().unwrap_or_default()[i];
+            Err(Refusal::new(
+                cause(entry),
+                format!("{dimension} `{entry}` is not within the enclosing capabilities"),
+            ))
+        }
     }
+}
+
+/// The cause for every dimension but grants.
+fn other(_: &str) -> Cause {
+    Cause::CapabilityRefused
 }
 
 /// The capabilities a state runs with: `child` within `parent`. Fails,
 /// naming the offending entry, when `child` would widen `parent`.
-pub fn narrow(parent: &Capabilities, child: &Capabilities) -> Result<Capabilities, String> {
+pub fn narrow(parent: &Capabilities, child: &Capabilities) -> Result<Capabilities, Refusal> {
     let grant_scope = match (&parent.grant_scope, &child.grant_scope) {
         (_, None) => parent.grant_scope.clone(),
         (None, Some(c)) => Some(c.clone()),
@@ -39,22 +49,28 @@ pub fn narrow(parent: &Capabilities, child: &Capabilities) -> Result<Capabilitie
             // the host checks the spec itself narrows with `grant_scope`.
             for grant in c {
                 if !p.iter().any(|pg| pg.name == grant.name) {
-                    return Err(format!(
-                        "grantScope `{}` is not within the enclosing capabilities",
-                        grant.name
+                    return Err(Refusal::new(
+                        Cause::grant(&grant.name),
+                        format!(
+                            "grantScope `{}` is not within the enclosing capabilities",
+                            grant.name
+                        ),
                     ));
                 }
             }
             Some(c.clone())
         }
     };
-    let grants = narrow_list("grant", &parent.grants, &child.grants)?;
+    let grants = narrow_list("grant", &parent.grants, &child.grants, Cause::grant)?;
     if let (Some(names), Some(scope)) = (&grants, &grant_scope) {
         for grant in scope {
             if !names.iter().any(|n| covers(n, &grant.name)) {
-                return Err(format!(
-                    "grantScope `{}` names a grant the state does not keep",
-                    grant.name
+                return Err(Refusal::new(
+                    Cause::grant(&grant.name),
+                    format!(
+                        "grantScope `{}` names a grant the state does not keep",
+                        grant.name
+                    ),
                 ));
             }
         }
@@ -62,14 +78,15 @@ pub fn narrow(parent: &Capabilities, child: &Capabilities) -> Result<Capabilitie
     Ok(Capabilities {
         grants,
         grant_scope,
-        tools: narrow_list("tool", &parent.tools, &child.tools)?,
-        operations: narrow_list("operation", &parent.operations, &child.operations)?,
+        tools: narrow_list("tool", &parent.tools, &child.tools, other)?,
+        operations: narrow_list("operation", &parent.operations, &child.operations, other)?,
         message_targets: narrow_list(
             "message target",
             &parent.message_targets,
             &child.message_targets,
+            other,
         )?,
-        db_profiles: narrow_list("db profile", &parent.db_profiles, &child.db_profiles)?,
+        db_profiles: narrow_list("db profile", &parent.db_profiles, &child.db_profiles, other)?,
     })
 }
 

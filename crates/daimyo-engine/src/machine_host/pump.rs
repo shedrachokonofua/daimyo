@@ -530,7 +530,13 @@ pub(super) async fn apply_decision(
             .iter()
             .find(|s| s.status.as_str() == "dead_letter")
     {
-        daimyo_store::supervision::fault(conn, &instance.id, "deadLetter", Some(&item.id))
+        let cause = item
+            .cause
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(internal)?;
+        daimyo_store::supervision::dead_letter(conn, &instance.id, &item.id, cause.as_ref())
             .await
             .map_err(unavailable)?;
         instance.status = "faulted".into();

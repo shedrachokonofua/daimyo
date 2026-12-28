@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::caps;
+use crate::refusal::{Cause, Refusal};
 
 /// Trace entries kept per decision; the rest are counted, not stored.
 pub const TRACE_LIMIT: usize = 64;
@@ -155,6 +156,9 @@ pub struct Settled {
     /// Why, for anything but a plain consume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The publishable cause of a dead letter; `reason` is private detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
 }
 
 /// How a turn request arrives while a turn may be running.
@@ -572,6 +576,20 @@ impl Decision {
                 id: id.to_owned(),
                 status,
                 reason,
+                cause: None,
+            });
+        }
+    }
+
+    /// Settles `id` as dead-lettered, keeping why in its typed form.
+    fn dead_letter(&mut self, id: &str, refusal: impl Into<Refusal>) {
+        if !self.settled.iter().any(|s| s.id == id) {
+            let refusal = refusal.into();
+            self.settled.push(Settled {
+                id: id.to_owned(),
+                status: Settlement::DeadLetter,
+                reason: Some(refusal.detail),
+                cause: Some(refusal.cause),
             });
         }
     }
@@ -592,7 +610,7 @@ pub fn state_capabilities(
     def: &MachineDef,
     state: &StateDef,
     host: &HostContext,
-) -> Result<Capabilities, String> {
+) -> Result<Capabilities, Refusal> {
     let machine = caps::narrow(&host.ceiling, &def.capabilities.clone().unwrap_or_default())?;
     caps::narrow(&machine, &state.capabilities.clone().unwrap_or_default())
 }
@@ -886,7 +904,7 @@ fn evaluate_step(
     snap: &Snapshot,
     pending: &[InboxItem],
     host: &HostContext,
-) -> Result<Decision, String> {
+) -> Result<Decision, Refusal> {
     let mut decision = Decision {
         snapshot: snap.clone(),
         settled: vec![],
@@ -933,10 +951,12 @@ fn evaluate_step(
     let cap = def.hop_limit();
     items.retain(|item| {
         if item.hop > cap {
-            decision.settle(
+            decision.dead_letter(
                 &item.id,
-                Settlement::DeadLetter,
-                Some(format!("causal hop {} exceeds the cap {cap}", item.hop)),
+                Refusal::new(
+                    Cause::HopLimit,
+                    format!("causal hop {} exceeds the cap {cap}", item.hop),
+                ),
             );
             decision.trace(&item.id, None, "hop", format!("hop {} > {cap}", item.hop));
             false
@@ -980,7 +1000,7 @@ fn evaluate_step(
                         return Err(error);
                     }
                     decision.settled.retain(|s| s.id != item.id);
-                    decision.settle(&item.id, Settlement::DeadLetter, Some(error));
+                    decision.dead_letter(&item.id, error);
                 }
                 return Ok(decision);
             }
@@ -1024,10 +1044,9 @@ fn evaluate_step(
                     && !jsonschema::validator_for(&schema.0)
                         .is_ok_and(|v| v.is_valid(&item.payload))
                 {
-                    decision.settle(
+                    decision.dead_letter(
                         &item.id,
-                        Settlement::DeadLetter,
-                        Some("event payload violates pinned schema".into()),
+                        Refusal::new(Cause::Other, "event payload violates pinned schema"),
                     );
                     continue;
                 }
@@ -1040,7 +1059,7 @@ fn evaluate_step(
                     }
                 }
                 Err(error) => {
-                    decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                    decision.dead_letter(&item.id, error.clone());
                     decision.trace(&item.id, Some(index), "error", error);
                 }
             }
@@ -1053,7 +1072,7 @@ fn evaluate_step(
             Ok(s) => s,
             Err(error) if def.supervised() => {
                 decision.settled.retain(|s| s.id != first.id);
-                decision.settle(&first.id, Settlement::DeadLetter, Some(error));
+                decision.dead_letter(&first.id, error);
                 return Ok(decision);
             }
             Err(error) => return Err(error),
@@ -1064,7 +1083,7 @@ fn evaluate_step(
         let mut scope = event_scope(def, &decision.snapshot, handler, &selected);
         if let Err(error) = bind(&mut scope, &handler.bindings) {
             for item in &selected {
-                decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                decision.dead_letter(&item.id, error.clone());
                 decision.trace(&item.id, Some(index), "error", error.clone());
             }
             continue;
@@ -1085,7 +1104,7 @@ fn evaluate_step(
                 }
                 Err(error) => {
                     for item in &selected {
-                        decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                        decision.dead_letter(&item.id, error.clone());
                         decision.trace(&item.id, Some(index), "error", error.clone());
                     }
                     continue;
@@ -1112,7 +1131,7 @@ fn evaluate_step(
                 };
                 voided.snapshot.turn_in_flight = decision.snapshot.turn_in_flight;
                 for item in &selected {
-                    voided.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                    voided.dead_letter(&item.id, error.clone());
                     voided.trace(&item.id, Some(index), "error", error.clone());
                 }
                 return Ok(voided);
@@ -1151,14 +1170,13 @@ fn evaluate_step(
                         return Err(error);
                     }
                     decision.settled.retain(|s| s.id != item.id);
-                    decision.settle(&item.id, Settlement::DeadLetter, Some(error));
+                    decision.dead_letter(&item.id, error);
                 }
                 return Ok(decision);
             }
-            decision.settle(
+            decision.dead_letter(
                 &item.id,
-                Settlement::DeadLetter,
-                Some("unhandled action failure".into()),
+                Refusal::new(Cause::UnhandledFailure, "unhandled action failure"),
             );
             return Ok(decision);
         }
@@ -1182,15 +1200,15 @@ fn evaluate_step(
                             decision.trace(&item.id, None, "policy", "message runs as a turn");
                         }
                         Err(error) => {
-                            decision.settle(
-                                &item.id,
-                                if def.supervised() {
-                                    Settlement::DeadLetter
-                                } else {
-                                    Settlement::Rejected
-                                },
-                                Some(error.clone()),
-                            );
+                            if def.supervised() {
+                                decision.dead_letter(&item.id, error.clone());
+                            } else {
+                                decision.settle(
+                                    &item.id,
+                                    Settlement::Rejected,
+                                    Some(error.detail.clone()),
+                                );
+                            }
                             decision.trace(&item.id, None, "policy", error);
                         }
                     }
@@ -1265,7 +1283,7 @@ fn select<'a>(
         let order = match order_of(item) {
             Ok(order) => order,
             Err(error) => {
-                decision.settle(&item.id, Settlement::DeadLetter, Some(error.clone()));
+                decision.dead_letter(&item.id, error.clone());
                 decision.trace(&item.id, Some(index), "error", error);
                 continue;
             }
@@ -1289,7 +1307,7 @@ fn select<'a>(
                 }
                 None => {
                     let reason = format!("{order} cannot be compared with cutoff {cutoff}");
-                    decision.settle(&item.id, Settlement::DeadLetter, Some(reason.clone()));
+                    decision.dead_letter(&item.id, reason.clone());
                     decision.trace(&item.id, Some(index), "error", reason);
                     continue;
                 }
@@ -1311,11 +1329,7 @@ fn select<'a>(
                     Some(_) => best = i,
                     None => {
                         let reason = "incomparable orderBy".to_owned();
-                        decision.settle(
-                            &live[i].0.id,
-                            Settlement::DeadLetter,
-                            Some(reason.clone()),
-                        );
+                        decision.dead_letter(&live[i].0.id, reason.clone());
                         decision.trace(&live[i].0.id, Some(index), "error", reason);
                     }
                 }
@@ -1384,7 +1398,7 @@ fn fire(
     selected: &[&InboxItem],
     mut scope: Scope,
     host: &HostContext,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let mut data = decision.snapshot.data.clone();
     for (path, expr) in &handler.assign {
         let value = eval(expr, &scope, "assign")?;
@@ -1429,7 +1443,7 @@ fn transition(
     to: &str,
     host: &HostContext,
     trigger: Option<&InboxItem>,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let from = decision.snapshot.state.clone();
     let target_def = def
         .states
@@ -1476,7 +1490,7 @@ fn enter(
     decision: &mut Decision,
     host: &HostContext,
     trigger: Option<&InboxItem>,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     decision.snapshot.state = name.to_owned();
     decision.snapshot.visit += 1;
     // Turnless visits can strengthen the next turn's policy but never relax it.
@@ -1559,7 +1573,7 @@ fn run_turn(
     host: &HostContext,
     trigger: Option<&InboxItem>,
     state_name: &str,
-) -> Result<Effect, String> {
+) -> Result<Effect, Refusal> {
     let state = def
         .states
         .get(state_name)
@@ -1581,8 +1595,9 @@ fn run_turn(
     if let Some(op) = &operation
         && !caps::allows(&capabilities.operations, op)
     {
-        return Err(format!(
-            "operation `{op}` is not allowed in state `{state_name}`"
+        return Err(Refusal::new(
+            Cause::CapabilityRefused,
+            format!("operation `{op}` is not allowed in state `{state_name}`"),
         ));
     }
     let input = match &action.input {
@@ -1631,7 +1646,7 @@ fn run_actions(
     trigger: Option<&InboxItem>,
     state: &str,
     path: &str,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     use crate::groups::{Step, expand};
     let mut stack = Vec::new();
     for (site, step) in expand(def, actions, path)? {
@@ -1654,7 +1669,7 @@ fn run_actions(
                         if stack.is_empty() {
                             e
                         } else {
-                            format!("{site}: {e}")
+                            Refusal::new(e.cause, format!("{site}: {e}"))
                         }
                     })?;
                 if let Some(effect) = effect {
@@ -1674,7 +1689,7 @@ fn resolve(
     host: &HostContext,
     trigger: Option<&InboxItem>,
     state_name: &str,
-) -> Result<Option<Effect>, String> {
+) -> Result<Option<Effect>, Refusal> {
     let opt = |expr: &Option<String>, role: &str| -> Result<Value, String> {
         expr.as_ref()
             .map(|e| eval(e, scope, role))
@@ -1697,8 +1712,9 @@ fn resolve(
             let state = def.states.get(state_name).ok_or("unknown state")?;
             let capabilities = state_capabilities(def, state, host)?;
             if to != "self" && !caps::allows(&capabilities.message_targets, &to) {
-                return Err(format!(
-                    "message target `{to}` is not allowed in state `{state_name}`"
+                return Err(Refusal::new(
+                    Cause::CapabilityRefused,
+                    format!("message target `{to}` is not allowed in state `{state_name}`"),
                 ));
             }
             Effect::Signal {
@@ -2043,24 +2059,30 @@ fn call(
     scope: &Scope,
     host: &HostContext,
     state_name: &str,
-) -> Result<Effect, String> {
+) -> Result<Effect, Refusal> {
     let state = def
         .states
         .get(state_name)
         .ok_or_else(|| format!("unknown state `{state_name}`"))?;
     let capabilities = state_capabilities(def, state, host)?;
     if !caps::allows(&capabilities.grants, &a.grant) {
-        return Err(format!(
-            "grant `{}` is not allowed in state `{state_name}`",
-            a.grant
+        return Err(Refusal::new(
+            Cause::grant(&a.grant),
+            format!(
+                "grant `{}` is not allowed in state `{state_name}`",
+                a.grant
+            ),
         ));
     }
     if let Some(tool) = &a.tool
         && !caps::allows(&capabilities.tools, &format!("{}.{tool}", a.grant))
     {
-        return Err(format!(
-            "tool `{}.{tool}` is not allowed in state `{state_name}`",
-            a.grant
+        return Err(Refusal::new(
+            Cause::CapabilityRefused,
+            format!(
+                "tool `{}.{tool}` is not allowed in state `{state_name}`",
+                a.grant
+            ),
         ));
     }
     let opt = |expr: &Option<String>, role: &str| -> Result<Option<Value>, String> {
