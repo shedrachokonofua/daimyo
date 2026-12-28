@@ -275,7 +275,7 @@ rust-test-engine:
   stage: test
   extends: .rust-test-node
   variables:
-    MR_TEST_THREAD_LIMIT: "4"
+    LIBTEST_THREAD_LIMIT: "4"
   script:
     # One failing test must not keep the later test files from running.
     - python3 scripts/ci_rust.py engine

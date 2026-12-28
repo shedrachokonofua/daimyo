@@ -394,7 +394,7 @@ pilot:dagger-1:workspace:
   timeout: 90m
   script:
     - |
-      threads=$(MR_TEST_THREAD_LIMIT=4 bash scripts/ci-libtest-threads.sh)
+      threads=$(LIBTEST_THREAD_LIMIT=4 bash scripts/ci-libtest-threads.sh)
       bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --workspace \
         test-report --daimyo=true --test-threads "$threads" export --path "$work/report"
       # test-report preserves JUnit on failure. Export success alone is insufficient.

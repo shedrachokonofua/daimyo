@@ -77,6 +77,12 @@ protected refs, tags and explicit branch pipelines all use full tests.
 Set `DAIMYO_FULL_TESTS=1` to force them. The workspace and engine jobs
 partition that selection. A binaries-only pipeline has one combined job.
 
+The native workspace defaults to two libtest workers. The engine suite
+sets `LIBTEST_THREAD_LIMIT=4` on both MR and protected runners. The
+thread selector honors a smaller live budget, `CARGO_BUILD_JOBS` or
+`RUST_TEST_THREADS`. Without a runner budget it falls back to two.
+Lower `RUST_TEST_THREADS` to reduce concurrency without changing coverage.
+
 Compare cache restore, script and archive durations separately in the
 GitLab trace. Measure the full pipeline separately from the build job.
 
