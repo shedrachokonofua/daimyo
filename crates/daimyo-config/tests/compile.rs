@@ -2456,6 +2456,7 @@ async fn an_agent_apply_immediately_recovers_its_waiting_schedule() {
     live_agent.metadata.namespace = Some("org-seven30".into());
     live_agent.metadata.uid = Some("agent-uid".into());
     live_agent.metadata.generation = Some(1);
+    live_agent.metadata.resource_version = Some("1".into());
     let list = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList",
         "metadata": {"resourceVersion": "2"}, "items": [&current]});
     let (client, mut requests) = scripted_kube(vec![
@@ -2665,7 +2666,9 @@ async fn compiled_names_the_generation_it_was_compiled_from() {
 
     // The observed object was deleted, or replaced under the same name.
     let replaced = json_of(&live_echo("uid-2", 1, "20"));
-    for response in [api_error(404, "NotFound"), replaced] {
+    let mut deleting = json_of(&next);
+    deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+    for response in [api_error(404, "NotFound"), replaced, deleting] {
         let writes = agent_writes(&store, &next, vec![response]).await;
         assert!(writes.is_empty(), "{writes:?}");
     }
@@ -2676,7 +2679,7 @@ async fn a_conflicted_status_write_compiles_the_fresh_agent() {
     let store = fresh_store().await;
     let old = live_echo("uid-1", 1, "10");
     let mut new = live_echo("uid-1", 2, "11");
-    new.spec.description = Some("changed".into());
+    new.spec.image = Some("registry.example/echo:latest".into());
     let writes = agent_writes(
         &store,
         &old,
@@ -2699,6 +2702,8 @@ async fn a_conflicted_status_write_compiles_the_fresh_agent() {
         })
         .collect();
     assert_eq!(seen, [("10", 1), ("11", 2)]);
+    assert_eq!(compiled(&writes[0])["status"], "True");
+    assert_eq!(compiled(&writes[1])["status"], "False");
 }
 
 #[tokio::test]

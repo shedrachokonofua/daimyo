@@ -1318,7 +1318,7 @@ async fn refresh_unattested_agents(
         if !waiting || !in_org_namespace(&agent) {
             continue;
         }
-        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, None, config).await {
+        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, config).await {
             tracing::warn!(agent = %agent.name_any(), error = %err, "attestation status refresh failed");
         }
     }
@@ -1347,7 +1347,7 @@ async fn refresh_gated_agent(
         if !in_org_namespace(&agent) || !gate_moved(&agent, gate) {
             continue;
         }
-        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, None, config).await {
+        if let Err(err) = reconcile_live_agent(store, client.clone(), &agent, config).await {
             tracing::warn!(agent = %agent.name_any(), error = %err, "gated agent status refresh failed");
         }
     }
@@ -2289,7 +2289,8 @@ where
         + 'static,
 {
     if K::kind(&()) == "Agent" {
-        return Ok(report_invalid_agent(client, invalid).await?);
+        report_invalid_agent(client, invalid).await?;
+        return Ok(());
     }
     let api: Api<Watched<K>> = match &invalid.metadata.namespace {
         Some(namespace) => Api::namespaced_with(client, namespace, &()),
@@ -2301,6 +2302,18 @@ where
     let name = invalid.metadata.name.as_deref().unwrap_or_default();
     patch_status(&api, name, invalid.status.as_ref(), status).await?;
     Ok(())
+}
+
+fn same_live_agent(observed: &ObjectMeta, live: &ObjectMeta) -> bool {
+    fn instance(meta: &ObjectMeta) -> Option<&String> {
+        meta.labels.as_ref()?.get(INSTANCE_LABEL)
+    }
+    live.deletion_timestamp.is_none()
+        && live.uid.is_some()
+        && live.uid == observed.uid
+        && live.resource_version.is_some()
+        && live.generation.is_some_and(|generation| generation > 0)
+        && instance(live) == instance(observed)
 }
 
 /// [`report_invalid`] for an `Agent`: the failure is written only onto the
@@ -2315,7 +2328,7 @@ async fn report_invalid_agent(client: kube::Client, invalid: &Invalid) -> Result
             return Ok(());
         };
         // A newer or recreated object is reported by its own watch event.
-        if live.meta().uid != invalid.metadata.uid
+        if !same_live_agent(&invalid.metadata, live.meta())
             || live.meta().generation != invalid.metadata.generation
         {
             return Ok(());
@@ -2484,7 +2497,6 @@ pub async fn apply_org(
         store,
         &client,
         &config_namespace(&org_name),
-        None,
         config,
         "org",
         |_| true,
@@ -2625,15 +2637,9 @@ pub async fn apply_bundle(
     }
     tx.commit().await.map_err(daimyo_store::StoreError::from)?;
 
-    recompile_agents(
-        store,
-        &client,
-        &namespace,
-        Some(&bundle.spec),
-        config,
-        "bundle",
-        |agent| pins_bundle(&agent.spec, &name),
-    )
+    recompile_agents(store, &client, &namespace, config, "bundle", |agent| {
+        pins_bundle(&agent.spec, &name)
+    })
     .await?;
 
     let api: Api<ConfigBundle> = Api::namespaced(client, &namespace);
@@ -2648,8 +2654,8 @@ pub async fn apply_bundle(
 }
 
 /// Recompiles this install's live agents in `namespace` that `selected`
-/// keeps, with `bundle` when the caller has it, after a change to the
-/// `trigger` kind they depend on; each status is patched only if it changed.
+/// keeps after a dependency change. Read the pinned bundle from the store:
+/// the live Agent can select a different bundle after this list.
 ///
 /// Each agent compiles from its live spec and generation; the store's
 /// generation guard keeps a concurrent reconcile of a newer generation from
@@ -2660,7 +2666,6 @@ async fn recompile_agents(
     store: &Store,
     client: &kube::Client,
     namespace: &str,
-    bundle: Option<&ConfigBundleSpec>,
     config: &ControllerConfig,
     trigger: &str,
     selected: impl Fn(&Agent) -> bool,
@@ -2674,7 +2679,7 @@ async fn recompile_agents(
         Watched::Valid(agent) if selected(&agent) => Some(agent),
         _ => None,
     }) {
-        match reconcile_live_agent(store, client.clone(), &agent, bundle, config).await {
+        match reconcile_live_agent(store, client.clone(), &agent, config).await {
             Ok((outcome, patched, _)) => tracing::info!(
                 agent = %agent.name_any(),
                 trigger,
@@ -2717,8 +2722,7 @@ pub async fn apply_agent(
     agent: &Agent,
     config: &ControllerConfig,
 ) -> Result<Settled, ControllerError> {
-    let (settled, _patched, outcome) =
-        reconcile_live_agent(store, client, agent, None, config).await?;
+    let (settled, _patched, outcome) = reconcile_live_agent(store, client, agent, config).await?;
     if !matches!(
         outcome,
         ReconcileOutcome::Reserved | ReconcileOutcome::Superseded
@@ -2741,8 +2745,7 @@ pub async fn apply_agent(
 /// How often one reconcile starts over after its status write conflicted.
 const STATUS_CONFLICT_RETRIES: u32 = 3;
 
-/// Compiles the live object behind `observed` (with `bundle` when the caller
-/// has it) and patches its status if it changed. The write carries the UID
+/// Compiles the live Agent and patches changed status. The write carries the UID
 /// and resourceVersion that were compiled, so a result never lands on a
 /// changed or recreated object: the conflict starts over from a fresh read.
 /// Returns how the reconcile settled, whether status was patched, and the
@@ -2752,12 +2755,11 @@ async fn reconcile_live_agent(
     store: &Store,
     client: kube::Client,
     observed: &Agent,
-    bundle: Option<&ConfigBundleSpec>,
     config: &ControllerConfig,
 ) -> Result<(Settled, bool, ReconcileOutcome), ControllerError> {
     let mut conflicts = 0;
     loop {
-        match reconcile_agent_once(store, client.clone(), observed, bundle, config).await {
+        match reconcile_agent_once(store, client.clone(), observed, config).await {
             Err(ControllerError::Kube(error))
                 if is_conflict(&error) && conflicts < STATUS_CONFLICT_RETRIES =>
             {
@@ -2772,7 +2774,6 @@ async fn reconcile_agent_once(
     store: &Store,
     client: kube::Client,
     observed: &Agent,
-    bundle: Option<&ConfigBundleSpec>,
     config: &ControllerConfig,
 ) -> Result<(Settled, bool, ReconcileOutcome), ControllerError> {
     let namespace = observed.namespace().unwrap_or_default();
@@ -2789,9 +2790,7 @@ async fn reconcile_agent_once(
         return Ok(gone);
     };
     // A recreated or relabelled object has its own watch event.
-    if live.meta().uid != observed.metadata.uid
-        || live.labels().get(INSTANCE_LABEL) != observed.labels().get(INSTANCE_LABEL)
-    {
+    if !same_live_agent(&observed.metadata, live.meta()) {
         return Ok(gone);
     }
     let agent = match &live {
@@ -2801,7 +2800,10 @@ async fn reconcile_agent_once(
             return Ok((Settled::Done, patched, ReconcileOutcome::Superseded));
         }
     };
-    let generation = agent.metadata.generation.unwrap_or(1);
+    let generation = agent
+        .metadata
+        .generation
+        .expect("same_live_agent checked generation");
     let schemas = compile::KubeConfigMapSchemas::new(client.clone(), &namespace);
     let (outcome, conditions) = reconcile_agent(
         store,
@@ -2810,7 +2812,7 @@ async fn reconcile_agent_once(
         &agent_name,
         generation,
         &agent.spec,
-        bundle,
+        None,
         config,
     )
     .await?;
@@ -3488,16 +3490,7 @@ pub(crate) mod tests {
         daimyo_store::Store::migrate(&owner).await.unwrap();
         let store = daimyo_store::Store::connect(&owner, &owner).await.unwrap();
         let mut object = agent(Some("daimyo"), "uid-1", 1);
-        let response = serde_json::to_value(&object).unwrap();
         let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
-        let (client, _requests) = scripted(vec![
-            response.clone(),
-            schedules.clone(),
-            response.clone(),
-            schedules.clone(),
-            response,
-            schedules,
-        ]);
         let config = super::ControllerConfig::default();
         let mut initial_revision = None;
         for thread_operation in [None, Some("chat"), None] {
@@ -3507,7 +3500,9 @@ pub(crate) mod tests {
             } else {
                 labels.remove("orion.shdr.ch/thread");
             }
-            super::apply_agent(&store, client.clone(), &object, &config)
+            let response = serde_json::to_value(&object).unwrap();
+            let (client, _requests) = scripted(vec![response.clone(), response, schedules.clone()]);
+            super::apply_agent(&store, client, &object, &config)
                 .await
                 .unwrap();
             let mut tx = store.engine_tx().await.unwrap();
@@ -3548,7 +3543,9 @@ pub(crate) mod tests {
         let schedules = json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []});
         let (client, _requests) = scripted(vec![
             response.clone(),
+            response.clone(),
             schedules.clone(),
+            response.clone(),
             response,
             schedules,
         ]);
@@ -3556,7 +3553,7 @@ pub(crate) mod tests {
         super::apply_agent(&store, client.clone(), &current, &config)
             .await
             .unwrap();
-        super::reconcile_live_agent(&store, client, &stale, None, &config)
+        super::reconcile_live_agent(&store, client, &stale, &config)
             .await
             .unwrap();
         let mut tx = store.engine_tx().await.unwrap();
@@ -3600,6 +3597,7 @@ pub(crate) mod tests {
             .unwrap();
             tx.commit().await.unwrap();
             let (client, _requests) = scripted(vec![
+                serde_json::to_value(&object).unwrap(),
                 serde_json::to_value(&object).unwrap(),
                 json!({"apiVersion": "daimyo.shdr.ch/v1alpha1", "kind": "ScheduleList", "metadata": {}, "items": []}),
             ]);

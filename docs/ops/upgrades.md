@@ -8,9 +8,10 @@ are applied by `daimyo-server serve --migrate`. Commands below are for Helm 4
 ## Compiled generation on Agent status (no migrations)
 
 The `Compiled` condition of an `Agent` carries `observedGeneration`, the
-`metadata.generation` it was computed from. An Agent's current spec compiled
-only when the same object reads `status: "True"` there with
-`observedGeneration` equal to `metadata.generation`.
+`metadata.generation` it was computed from. Check one live Agent that is not
+being deleted. Require exactly one `Compiled` condition with `status: "True"`
+and a positive `observedGeneration` equal to `metadata.generation` on that
+object. `Ready` is independent.
 
 1. **All CRDs first.** Every file in `deploy/helm/daimyo/crds/` gains the
    field in its condition schema. Apply them as "CRDs" below says (on aether
