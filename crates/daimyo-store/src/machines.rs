@@ -430,13 +430,25 @@ pub async fn pending(
     instance_id: &str,
     limit: i64,
 ) -> Result<Vec<InboxRow>> {
+    pending_after(conn, instance_id, 0, limit).await
+}
+
+/// The pending items of an instance strictly after `after_seq`, in inbox
+/// order (bounded).
+pub async fn pending_after(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    after_seq: i64,
+    limit: i64,
+) -> Result<Vec<InboxRow>> {
     sqlx::query(concat!(
         "SELECT ",
         inbox_columns!(),
-        " FROM machine_inbox WHERE instance_id = $1 AND status = 'pending' \
-         ORDER BY seq LIMIT $2"
+        " FROM machine_inbox WHERE instance_id = $1 AND status = 'pending' AND seq > $2 \
+         ORDER BY seq LIMIT $3"
     ))
     .bind(instance_id)
+    .bind(after_seq)
     .bind(limit)
     .fetch_all(conn)
     .await?
@@ -1631,20 +1643,36 @@ pub async fn deliver_swarm_event(
         dedupe_key: Some(dedupe),
     };
     if let Some((item_kind, name)) = swarm_event_item(kind, payload) {
-        let instance: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status IN ('active','faulted')",
+        let instance: Option<(String, Value)> = sqlx::query_as(
+            "SELECT id, def FROM machine_instances WHERE host_kind = 'swarm' AND host_id = $1 AND status IN ('active','faulted')",
         )
         .bind(swarm)
         .fetch_optional(&mut *conn)
         .await?;
-        if let Some(instance) = instance {
-            deliver(
-                conn,
-                &instance,
-                org,
-                &item(item_kind, name, format!("swarm-event:{seq}")),
-            )
-            .await?;
+        if let Some((instance, def)) = instance {
+            // Skip host-synthesized external lifecycle events (swarm.idle,
+            // swarm.state) when no state in the pinned definition declares a
+            // matching external handler, so they cannot accumulate unread in
+            // machine_inbox. If a state handles the event (even a state other
+            // than the current one), still deliver it.
+            let wanted = item_kind != "external"
+                || serde_json::from_value::<daimyo_types::machine::MachineDef>(def).is_ok_and(
+                    |def| {
+                        def.handles_event(
+                            daimyo_types::machine::EventKind::External,
+                            name.as_deref(),
+                        )
+                    },
+                );
+            if wanted {
+                deliver(
+                    conn,
+                    &instance,
+                    org,
+                    &item(item_kind, name, format!("swarm-event:{seq}")),
+                )
+                .await?;
+            }
         }
     }
     // Member machines hear the board items assigned to them and the

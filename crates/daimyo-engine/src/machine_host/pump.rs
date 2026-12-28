@@ -123,32 +123,48 @@ pub(super) async fn pump_locked(
         serde_json::from_value(instance.principal.clone()).map_err(internal)?;
     let ceiling: Capabilities =
         serde_json::from_value(instance.ceiling.clone()).map_err(internal)?;
-    let rows = machines::pending(conn, &instance.id, PENDING_LIMIT)
-        .await
-        .map_err(unavailable)?;
-    let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PENDING_LIMIT;
-    let mut items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
-    resolve_wakes(deps, conn, &instance, &mut items).await?;
-    let host = HostContext {
-        now: Utc::now(),
-        ceiling,
-    };
-    let decisions = match daimyo_machine::settle(&def, &snap, &items, &host, MAX_STEPS) {
-        Ok(decisions) => decisions,
-        Err(err) => {
-            warn!(instance = %instance.id, error = %err, "machine evaluation failed");
-            if def.supervised() {
-                daimyo_store::supervision::fault(conn, &instance.id, "evaluation", None)
+    let mut after_seq: i64 = 0;
+    let mut skipped_prefix = false;
+    let (decisions, full) = loop {
+        let rows = machines::pending_after(conn, &instance.id, after_seq, PENDING_LIMIT)
+            .await
+            .map_err(unavailable)?;
+        let full = i64::try_from(rows.len()).unwrap_or(i64::MAX) >= PENDING_LIMIT;
+        let last_seq = rows.last().map(|r| r.seq);
+        let mut items: Vec<InboxItem> = rows.iter().filter_map(to_item).collect();
+        resolve_wakes(deps, conn, &instance, &mut items).await?;
+        let host = HostContext {
+            now: Utc::now(),
+            ceiling: ceiling.clone(),
+        };
+        let decisions = match daimyo_machine::settle(&def, &snap, &items, &host, MAX_STEPS) {
+            Ok(decisions) => decisions,
+            Err(err) => {
+                warn!(instance = %instance.id, error = %err, "machine evaluation failed");
+                if def.supervised() {
+                    daimyo_store::supervision::fault(conn, &instance.id, "evaluation", None)
+                        .await
+                        .map_err(unavailable)?;
+                    return Ok(out);
+                }
+                machines::fail(conn, &instance.id, &err)
                     .await
                     .map_err(unavailable)?;
+                cancel_for(conn, &instance.id, "machine_failed").await?;
                 return Ok(out);
             }
-            machines::fail(conn, &instance.id, &err)
-                .await
-                .map_err(unavailable)?;
-            cancel_for(conn, &instance.id, "machine_failed").await?;
-            return Ok(out);
+        };
+        if !decisions.is_empty() || !full {
+            break (decisions, full);
         }
+        let Some(next) = last_seq else {
+            break (decisions, false);
+        };
+        // Older parked items filled this page without producing a decision;
+        // advance past them so later runnable events are never starved or
+        // livelocked behind PENDING_LIMIT.
+        skipped_prefix = true;
+        after_seq = next;
     };
     let saturated = decisions.len() >= MAX_STEPS;
     for decision in &decisions {
@@ -205,12 +221,12 @@ pub(super) async fn pump_locked(
         )
         .await?;
     }
-    if full || saturated {
-        machines::flag(conn, &instance.id)
+    if decisions.is_empty() {
+        machines::clear_pump(conn, &instance.id)
             .await
             .map_err(unavailable)?;
-    } else if decisions.is_empty() {
-        machines::clear_pump(conn, &instance.id)
+    } else if skipped_prefix || full || saturated {
+        machines::flag(conn, &instance.id)
             .await
             .map_err(unavailable)?;
     }
