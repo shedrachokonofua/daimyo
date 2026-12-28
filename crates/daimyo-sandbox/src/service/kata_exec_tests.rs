@@ -815,7 +815,7 @@ impl Workspace {
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::query("UPDATE sessions SET id=$1,swarm_id=$2,swarm_alias='builder'")
+        sqlx::query("UPDATE sessions SET id=$1,swarm_id=$2,swarm_alias='builder',project='proj',agent='builder',revision='r-1'")
             .bind(session.as_str())
             .bind(swarm.as_str())
             .execute(&mut *tx)
@@ -1129,4 +1129,40 @@ async fn unmarked_slots_and_old_binaries_report_nothing_and_save() {
     w.kata.empty();
     assert_eq!(w.read("pkg/a.txt").await, Reply::NotFound);
     assert_eq!(w.report().await, None);
+}
+
+#[tokio::test]
+async fn a_job_poll_finds_the_loss_and_settles_the_job_as_lost() {
+    let w = Workspace::new().await;
+    w.seed(false).await;
+    let session = daimyo_types::ids::SessionId::new(&w.session).unwrap();
+    let mut conn = w.store.engine_conn().await.unwrap();
+    daimyo_store::session_jobs::register_remote_command(
+        &mut conn, &session, "acme", "j9", "sleep 60", ".", "call-1", "sleep",
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    // A container restart keeps the volume, marker included.
+    assert_eq!(w.read("pkg/a.txt").await, saved());
+    assert_eq!(w.report().await, None);
+
+    w.kata.empty();
+    w.service.sweep_swarm_pods().await.unwrap();
+    let mut conn = w.store.engine_conn().await.unwrap();
+    assert!(
+        !daimyo_store::session_jobs::has_live_remote_commands(&mut conn, &w.session)
+            .await
+            .unwrap()
+    );
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM session_jobs WHERE session_id=$1 AND native_id='j9'")
+            .bind(&w.session)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(state, "lost");
+    drop(conn);
+    assert!(w.report().await.is_some());
+    w.delivered("pkg/a.txt").await;
 }
