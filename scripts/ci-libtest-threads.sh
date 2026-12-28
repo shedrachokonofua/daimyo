@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Only measured, unprotected MR suites opt into more than two libtest threads.
+# Each measured suite selects a ceiling. The workspace defaults to two.
 set -euo pipefail
-threads=2
-if [[ ${CI_PIPELINE_SOURCE:-} == merge_request_event && ${CI_COMMIT_REF_PROTECTED:-} == false ]]; then
-    threads=${MR_TEST_THREAD_LIMIT:-2}
-fi
+threads=${LIBTEST_THREAD_LIMIT:-2}
 
 # Rootless jobs can see an empty /run/build-budget mount. The runner also
 # supplies its budget at job start. Honor the smaller value when both exist.
