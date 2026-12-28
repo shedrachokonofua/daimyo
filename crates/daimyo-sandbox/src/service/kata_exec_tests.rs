@@ -665,7 +665,7 @@ async fn poll_live_remote_jobs_settles_missing_job_as_lost_after_grace() {
          VALUES ($1, 'acme', 'p', 'a', 'r1', 'turn', 'user:test', 'sw', 'builder-2', 'hot', 60, 600, now() + interval '1 hour')",
     )
     .bind(&sid_str)
-    .execute(&mut conn)
+    .execute(&mut *conn)
     .await
     .unwrap();
     sqlx::query(
@@ -673,7 +673,7 @@ async fn poll_live_remote_jobs_settles_missing_job_as_lost_after_grace() {
          VALUES ('x', 1, 'sw', 'acme', 'bound', $1, 'builder-2')",
     )
     .bind(&sid_str)
-    .execute(&mut conn)
+    .execute(&mut *conn)
     .await
     .unwrap();
     let registered = daimyo_store::session_jobs::register_remote_command(
@@ -701,7 +701,7 @@ async fn poll_live_remote_jobs_settles_missing_job_as_lost_after_grace() {
     // the slot stops being pinned forever.
     sqlx::query("UPDATE session_jobs SET created_at = now() - interval '3 minutes' WHERE id = $1")
         .bind(&registered.id)
-        .execute(&mut conn)
+        .execute(&mut *conn)
         .await
         .unwrap();
     within(service.sweep_swarm_pods()).await.unwrap();
