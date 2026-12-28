@@ -53,6 +53,16 @@ pub(super) fn waits_for(err: &SandboxError) -> Option<WaitFor> {
     }
 }
 
+/// Whether `err` says that the pod of sandbox `id` does not exist. A missing
+/// namespace is also a 404, but names the namespace.
+fn pod_is_gone(err: &SandboxError, id: &str) -> bool {
+    let gone = format!("pods \"{}\" not found", manifest::pod_name(id));
+    matches!(
+        err,
+        SandboxError::Kube(kube::Error::Api(status)) if status.code == 404 && status.message == gone
+    )
+}
+
 /// Whether the scheduler has moved on from finding no room for the pod.
 fn moved(pod: Option<&Pod>) -> bool {
     !matches!(
@@ -193,6 +203,12 @@ impl SandboxService {
                 Ok(pod) => return self.mark_ready(id, org, &pod).await.map(|_| ()),
                 Err(err) => err,
             };
+            // The launch reads its pod only after creating it (or finding it
+            // there), so a read that no longer finds it means it was lost.
+            if pod_is_gone(&err, id) {
+                self.mark_lost(&row, org, "pod not found").await?;
+                return Ok(());
+            }
             let Some(what) = waits_for(&err) else {
                 return Err(err);
             };
