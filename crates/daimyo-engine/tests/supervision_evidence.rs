@@ -13,7 +13,9 @@ use daimyo_engine::{AuthzSource, EngineConfig, EngineDeps, Metrics};
 use daimyo_identity::{LocalSigner, Signer, TaskTokenIssuer};
 use daimyo_launcher::FakeBackend;
 use daimyo_store::Store;
-use daimyo_types::crd::{ConfigRef, GrantSpec, ModelGrant, OrgSpec, Resources, SessionsSpec};
+use daimyo_types::crd::{
+    ConfigRef, GrantSpec, ModelGrant, OrgSpec, Quotas, Resources, SessionsSpec,
+};
 use daimyo_types::ids::{AgentName, OperationName, OrgName, ProjectName};
 use daimyo_types::principal::Principal;
 use serde_json::{Value, json};
@@ -91,7 +93,8 @@ async fn seed_agent(
     let trust = daimyo_types::crd::AgentTrust::default();
     let compiled = daimyo_config::CompiledRevision {
         requirements: Vec::new(),
-        session_machine: None,
+        // Members run the machine of their compiled revision.
+        session_machine: machine.map(|m| serde_json::from_value(m).expect("machine def")),
         trust,
         image: "registry.example/agent@sha256:4f".to_owned(),
         harness: Some(harness),
@@ -168,7 +171,7 @@ async fn seed_agent(
                 max_lifetime: Some(daimyo_types::crd::Duration::parse("86400s").unwrap()),
                 background_jobs: false,
                 budget_usd: None,
-                machine: machine.map(|m| serde_json::from_value(m).unwrap()),
+                machine: None,
             }),
             memory: Vec::new(),
             mounts: Vec::new(),
