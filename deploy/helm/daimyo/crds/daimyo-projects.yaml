@@ -75,6 +75,14 @@ spec:
                     message:
                       description: Human-readable message.
                       type: string
+                    observedGeneration:
+                      description: |-
+                        The `metadata.generation` this condition was computed from. Only
+                        conditions that name their generation carry it: on an `Agent`,
+                        `Compiled` does.
+                      format: int64
+                      nullable: true
+                      type: integer
                     reason:
                       description: Machine-readable reason, e.g. `ImageNotDigest`.
                       type: string
