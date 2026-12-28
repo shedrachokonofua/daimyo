@@ -161,14 +161,13 @@ impl Kata {
         for (name, value) in url::Url::parse(&asked).unwrap().query_pairs() {
             match &*name {
                 "command" => {
-                    let mapped =
-                        if value == "tar" && work.with_file_name("work.tar-emfile").exists() {
-                            self.dir.path().join("tar-emfile.sh").display().to_string()
-                        } else {
-                            value
-                                .replace(EXEC_BIN, &helper)
-                                .replace(WORK_DIR, &work.display().to_string())
-                        };
+                    let mut mapped = value
+                        .replace(EXEC_BIN, &helper)
+                        .replace(WORK_DIR, &work.display().to_string());
+                    if work.with_file_name("work.tar-emfile").exists() {
+                        let tar_emfile = self.dir.path().join("tar-emfile.sh");
+                        mapped = mapped.replace("'tar'", &format!("'{}'", tar_emfile.display()));
+                    }
                     argv.push(mapped);
                 }
                 "stdin" => stdin = value == "true",
