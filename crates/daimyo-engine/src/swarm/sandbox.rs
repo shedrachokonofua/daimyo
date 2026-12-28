@@ -194,6 +194,9 @@ impl Swarms {
                             slot["saveFailures"] = json!(s.save_failures);
                             slot["saveError"] = json!(error);
                         }
+                        if s.is_quarantined() {
+                            slot["quarantined"] = json!(true);
+                        }
                         slot
                     })
                     .collect::<Vec<_>>()

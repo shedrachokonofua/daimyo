@@ -40,6 +40,9 @@ work = os.environ["FAKE_WORK"]
 if sys.argv[1] == "reset":
     shutil.rmtree(work); os.mkdir(work); sys.exit(0)
 if os.path.exists(work + ".stall"): time.sleep(600)
+if os.path.exists(work + ".emfile"):
+    sys.stderr.write("sh: error while loading shared libraries: libc.so.6: cannot close file descriptor: Error 24\n")
+    sys.exit(127)
 if os.path.exists(work + ".broken"): sys.exit("the helper is broken")
 req = json.loads(sys.stdin.buffer.read())
 if os.path.exists(work + ".die"): os.remove(work + ".die"); os.kill(os.getpid(), signal.SIGKILL)
@@ -90,6 +93,18 @@ impl Kata {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("work")).unwrap();
         std::fs::write(dir.path().join("helper.py"), HELPER).unwrap();
+        let tar_emfile = dir.path().join("tar-emfile.sh");
+        std::fs::write(
+            &tar_emfile,
+            "#!/bin/sh\necho 'tar: error while loading shared libraries: libacl.so.1: cannot close file descriptor: Error 24' >&2\nexit 127\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&tar_emfile).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&tar_emfile, perms).unwrap();
+        }
         let kata = Arc::new(Self {
             dir,
             execs: AtomicUsize::new(0),
@@ -145,11 +160,17 @@ impl Kata {
         let mut stdin = false;
         for (name, value) in url::Url::parse(&asked).unwrap().query_pairs() {
             match &*name {
-                "command" => argv.push(
-                    value
-                        .replace(EXEC_BIN, &helper)
-                        .replace(WORK_DIR, &work.display().to_string()),
-                ),
+                "command" => {
+                    let mapped =
+                        if value == "tar" && work.with_file_name("work.tar-emfile").exists() {
+                            self.dir.path().join("tar-emfile.sh").display().to_string()
+                        } else {
+                            value
+                                .replace(EXEC_BIN, &helper)
+                                .replace(WORK_DIR, &work.display().to_string())
+                        };
+                    argv.push(mapped);
+                }
                 "stdin" => stdin = value == "true",
                 _ => {}
             }
@@ -553,4 +574,81 @@ async fn a_save_cut_off_by_a_restart_is_finished_by_the_next_sweep() {
     within(service.sweep_swarm_pods()).await.unwrap();
     assert_eq!(held(&store).await.state, slots::SlotState::Free);
     assert_eq!(restored(&store, bucket).await, ["saved", "unsaved"]);
+}
+
+/// Failed `tar` rescue under FD exhaustion (`Error 24` / `EMFILE`) quarantines
+/// the slot instead of retrying forever, drains the pod cleanly for new binds,
+/// and retires it once no healthy slot holds unsaved work.
+#[tokio::test]
+async fn emfile_save_and_tar_rescue_failure_quarantines_slot_and_stops_retry_loop() {
+    let (kata, service, _, store) = member().await;
+    kata.fault("emfile", true);
+    kata.fault("tar-emfile", true);
+    sql(&store, "UPDATE sessions SET state = 'closed'").await;
+
+    for failures in 1..slots::SAVE_FAILURE_LIMIT {
+        within(service.sweep_swarm_pods()).await.unwrap();
+        let slot = held(&store).await;
+        assert_eq!(slot.state, slots::SlotState::Releasing);
+        assert_eq!(slot.save_failures, failures);
+        assert!(!slot.is_quarantined());
+        assert!(
+            slot.save_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("emfile: ")),
+            "{:?}",
+            slot.save_error
+        );
+        sql(&store, AGE).await;
+    }
+
+    // Threshold sweep runs `tar` rescue, which also fails with Error 24, and
+    // quarantines the slot so it stops looping and can retire once idle.
+    within(service.sweep_swarm_pods()).await.unwrap();
+    let slot = held(&store).await;
+    assert_eq!(slot.state, slots::SlotState::Releasing);
+    assert_eq!(slot.save_failures, slots::SAVE_FAILURE_LIMIT);
+    assert_eq!(slot.reset_failures, slots::RESET_FAILURE_LIMIT);
+    assert!(slot.is_quarantined());
+    let save_error = slot.save_error.as_deref().unwrap();
+    assert!(save_error.starts_with("emfile: "), "{save_error}");
+    assert!(save_error.contains("rescue failed: "), "{save_error}");
+    assert!(save_error.contains("Error 24"), "{save_error}");
+
+    sql(&store, AGE).await;
+    let mut conn = store.engine_conn().await.unwrap();
+    assert!(
+        slots::to_release(&mut conn, Utc::now(), 16)
+            .await
+            .unwrap()
+            .is_empty(),
+        "quarantined slot must never be selected for release again"
+    );
+    assert!(matches!(
+        slots::bind(&mut conn, "sw", "x", "s1", "builder")
+            .await
+            .unwrap(),
+        slots::Bind::Quarantined(_)
+    ));
+    assert_eq!(
+        slots::bind(&mut conn, "sw", "x", "s2", "builder")
+            .await
+            .unwrap(),
+        slots::Bind::Draining
+    );
+    assert_eq!(
+        slots::to_retire(&mut conn, Utc::now(), 16).await.unwrap(),
+        vec![("sw".to_owned(), "acme".to_owned(), "x".to_owned())]
+    );
+
+    // While a second healthy slot is still bound, the pod is NOT retired.
+    sql(&store, "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, state, idle_ttl_s, max_lifetime_s, expires_at) VALUES ('s2', 'acme', 'p', 'a', 'r1', 'turn', 'user:test', 'hot', 60, 600, now() + interval '1 hour')").await;
+    sql(&store, "INSERT INTO swarm_sandbox_slots (sandbox_id, slot, swarm_id, org_id, state, session_id, alias) VALUES ('x', 1, 'sw', 'acme', 'bound', 's2', 'builder')").await;
+    assert!(
+        slots::to_retire(&mut conn, Utc::now(), 16)
+            .await
+            .unwrap()
+            .is_empty(),
+        "healthy bound slot must block pod retirement"
+    );
 }

@@ -172,6 +172,7 @@ async fn concurrent_members_never_share_a_slot_and_a_retry_keeps_it() {
             }
             Bind::Draining => panic!("healthy pod is draining"),
             Bind::Releasing(slot) => panic!("unexpected releasing {slot:?}"),
+            Bind::Quarantined(slot) => panic!("unexpected quarantined {slot:?}"),
         }
     }
     assert_eq!(slots, BTreeSet::from([0, 1, 2, 3]));

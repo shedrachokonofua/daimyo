@@ -28,9 +28,13 @@ use url::Url;
 
 use crate::grants::GrantsCell;
 
-/// Unified retry cap while waiting for a pod/slot/queue or transient reset.
-/// The server tells us whether to keep asking via `retry_after` / `queued`.
-const WAIT_FOR: Duration = Duration::from_secs(2 * 3600);
+/// Default cap while waiting on an unchanged `releasing` / container-reset 409.
+const RESET_WAIT_FOR: Duration = Duration::from_secs(2 * 60);
+/// Default cap while waiting for pod startup, queue placement, or replacement.
+const PLACEMENT_WAIT_FOR: Duration = Duration::from_secs(5 * 60);
+/// Default end-to-end foreground `exec` deadline when the caller does not
+/// supply an explicit longer timeout.
+const DEFAULT_FOREGROUND_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// Added to a command's own timeout for the HTTP round trip.
 const ROUND_TRIP: Duration = Duration::from_secs(60);
 /// The timeout of a file operation's request.
@@ -38,6 +42,88 @@ const OP_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long a sync point may take: a large workspace is hashed and its
 /// changes uploaded.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// Why a swarm sandbox call stopped waiting and returned a typed error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxFailureKind {
+    /// The session's slot is durably quarantined until pod retirement.
+    Quarantined,
+    /// An unchanged `releasing` / reset conflict exceeded its wait budget.
+    ResetTimeout,
+    /// Placement, pod startup, or slot queueing exceeded its wait budget.
+    PlacementTimeout,
+    /// A foreground command exceeded its end-to-end deadline.
+    DeadlineExceeded,
+}
+
+/// Typed, retryable infrastructure error surfaced when a swarm sandbox call
+/// hits a quarantine fence or bounded wait/execution deadline.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("swarm sandbox: {detail}")]
+pub struct SandboxCallError {
+    /// Failure category for callers and telemetry.
+    pub kind: SandboxFailureKind,
+    /// Whether retrying the turn on a fresh placement may succeed.
+    pub retryable: bool,
+    /// HTTP status from the last server response, if any.
+    pub status: Option<StatusCode>,
+    /// Human-readable server or deadline detail.
+    pub detail: String,
+}
+
+impl SandboxCallError {
+    fn new(
+        kind: SandboxFailureKind,
+        status: Option<StatusCode>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            kind,
+            retryable: true,
+            status,
+            detail: detail.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WaitPolicy {
+    reset_wait: Duration,
+    placement_wait: Duration,
+    default_exec_deadline: Duration,
+    min_retry_delay: Duration,
+    max_retry_delay: Duration,
+}
+
+impl Default for WaitPolicy {
+    fn default() -> Self {
+        Self {
+            reset_wait: RESET_WAIT_FOR,
+            placement_wait: PLACEMENT_WAIT_FOR,
+            default_exec_deadline: DEFAULT_FOREGROUND_DEADLINE,
+            min_retry_delay: Duration::from_secs(1),
+            max_retry_delay: Duration::from_secs(10),
+        }
+    }
+}
+
+fn is_quarantined_problem(status: StatusCode, detail: &str, problem: &Value) -> bool {
+    problem["quarantined"] == true
+        || (status == StatusCode::CONFLICT && detail.to_ascii_lowercase().contains("quarantined"))
+}
+
+fn is_releasing_or_reset_wait(status: StatusCode, detail: &str, problem: &Value) -> bool {
+    if problem["state"].as_str() == Some("releasing") {
+        return true;
+    }
+    if status != StatusCode::CONFLICT {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("workspace releasing")
+        || lower.contains("being reset")
+        || lower.contains("is releasing")
+}
 
 /// Where the calls go and with which token.
 pub trait SandboxAuth: Send + Sync {
@@ -71,6 +157,7 @@ pub struct SwarmSandbox {
     // Set once any sandbox/calls request succeeds, waking the tunnel loop.
     pod_active: AtomicBool,
     pod_notify: tokio::sync::Notify,
+    policy: WaitPolicy,
 }
 
 /// Counts a call for as long as it lives, also when it is dropped midway.
@@ -150,14 +237,13 @@ impl SwarmSandbox {
             running: AtomicUsize::new(0),
             pod_active: AtomicBool::new(false),
             pod_notify: tokio::sync::Notify::new(),
+            policy: WaitPolicy::default(),
         }))
     }
 
-    /// Scopes background job ids by the runner generation so a restarted
-    /// generation allocating `job-1` never aliases an earlier generation's
-    /// `daimyo-exec` directory or `session_jobs` row (`generation = "engine"`).
-    pub fn with_job_generation(mut self, generation: Option<String>) -> Self {
-        self.job_generation = generation.filter(|g| !g.is_empty());
+    #[cfg(test)]
+    fn with_wait_policy(mut self, policy: WaitPolicy) -> Self {
+        self.policy = policy;
         self
     }
 
@@ -165,20 +251,60 @@ impl SwarmSandbox {
     /// container is being reset. Bumps `self.revision` ONLY on HTTP 2xx so
     /// 503/409 queue refusals never trigger wasted `checkpoint()` syncs.
     async fn call(&self, req: &Request, timeout: Duration) -> anyhow::Result<Reply> {
+        self.call_with_deadline(req, timeout, None).await
+    }
+
+    async fn call_with_deadline(
+        &self,
+        req: &Request,
+        timeout: Duration,
+        overall_deadline: Option<Instant>,
+    ) -> anyhow::Result<Reply> {
         let _running = Running::start(&self.running);
         let started = Instant::now();
+        let mut reset_since: Option<(String, Instant)> = None;
         loop {
+            let attempt_timeout = match overall_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(SandboxCallError::new(
+                            SandboxFailureKind::DeadlineExceeded,
+                            None,
+                            "foreground command exceeded its deadline before dispatch",
+                        )
+                        .into());
+                    }
+                    timeout.min(remaining)
+                }
+                None => timeout,
+            };
             let (base, token) = self.auth.endpoint()?;
             let url = base.join(&format!("v1/swarms/{}/sandbox/calls", self.swarm))?;
-            let response = self
+            let response = match self
                 .client
                 .post(url)
                 .bearer_auth(token)
                 .header(PROTOCOL_HEADER, PROTOCOL_VERSION.to_string())
-                .timeout(timeout)
+                .timeout(attempt_timeout)
                 .json(req)
                 .send()
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(err)
+                    if err.is_timeout()
+                        && overall_deadline.is_some_and(|deadline| Instant::now() >= deadline) =>
+                {
+                    return Err(SandboxCallError::new(
+                        SandboxFailureKind::DeadlineExceeded,
+                        None,
+                        format!("foreground command exceeded its deadline: {err}"),
+                    )
+                    .into());
+                }
+                Err(err) => return Err(err.into()),
+            };
             let status = response.status();
             if status.is_success() {
                 if !self.pod_active.swap(true, Ordering::AcqRel) {
@@ -206,17 +332,75 @@ impl SwarmSandbox {
                 .or(problem["title"].as_str())
                 .unwrap_or("no detail")
                 .to_owned();
+            if is_quarantined_problem(status, &detail, &problem) {
+                return Err(SandboxCallError::new(
+                    SandboxFailureKind::Quarantined,
+                    Some(status),
+                    format!("{detail} ({status})"),
+                )
+                .into());
+            }
             let retry_after = problem["retry_after"].as_u64();
             let queued = problem["queued"] == true;
             let transient = queued
                 || status == StatusCode::SERVICE_UNAVAILABLE
                 || (status == StatusCode::CONFLICT && retry_after.is_some_and(|after| after <= 10));
-            match retry_after {
-                Some(after) if transient && started.elapsed() < WAIT_FOR => {
-                    tokio::time::sleep(Duration::from_secs(after.clamp(1, 10))).await;
+            let Some(after) = retry_after.filter(|_| transient) else {
+                anyhow::bail!("swarm sandbox: {detail} ({status})");
+            };
+            let now = Instant::now();
+            let mut wait_kind = SandboxFailureKind::PlacementTimeout;
+            let mut remaining = self
+                .policy
+                .placement_wait
+                .saturating_sub(now.saturating_duration_since(started));
+            if is_releasing_or_reset_wait(status, &detail, &problem) {
+                let reset_started = match &reset_since {
+                    Some((prev, since)) if prev == &detail => *since,
+                    _ => {
+                        reset_since = Some((detail.clone(), now));
+                        now
+                    }
+                };
+                let reset_remaining = self
+                    .policy
+                    .reset_wait
+                    .saturating_sub(now.saturating_duration_since(reset_started));
+                if reset_remaining <= remaining {
+                    wait_kind = SandboxFailureKind::ResetTimeout;
+                    remaining = reset_remaining;
                 }
-                _ => anyhow::bail!("swarm sandbox: {detail} ({status})"),
+            } else {
+                reset_since = None;
             }
+            if let Some(deadline) = overall_deadline {
+                let deadline_remaining = deadline.saturating_duration_since(now);
+                if deadline_remaining <= remaining {
+                    wait_kind = SandboxFailureKind::DeadlineExceeded;
+                    remaining = deadline_remaining;
+                }
+            }
+            if remaining.is_zero() {
+                let msg = match wait_kind {
+                    SandboxFailureKind::ResetTimeout => format!(
+                        "timed out after {:?} waiting on unchanged releasing/reset state: {detail} ({status})",
+                        self.policy.reset_wait
+                    ),
+                    SandboxFailureKind::PlacementTimeout => format!(
+                        "timed out after {:?} waiting for sandbox placement: {detail} ({status})",
+                        self.policy.placement_wait
+                    ),
+                    SandboxFailureKind::DeadlineExceeded => format!(
+                        "foreground command exceeded its deadline while waiting: {detail} ({status})"
+                    ),
+                    SandboxFailureKind::Quarantined => format!("{detail} ({status})"),
+                };
+                return Err(SandboxCallError::new(wait_kind, Some(status), msg).into());
+            }
+            let delay = Duration::from_secs(after)
+                .clamp(self.policy.min_retry_delay, self.policy.max_retry_delay)
+                .min(remaining);
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -427,6 +611,115 @@ impl SwarmSandbox {
         })
     }
 
+    async fn start_job_with_deadline(
+        &self,
+        _ctx: &RemoteCallContext,
+        req: RemoteJobStartRequest,
+        overall_deadline: Option<Instant>,
+    ) -> anyhow::Result<RemoteJobStartReply> {
+        let id = scoped_remote_job_id(self.job_generation.as_deref(), &req.id, req.background);
+        let call = Request::Start {
+            id,
+            command: req.command,
+            cwd: req.cwd,
+            env: req.env,
+            stdin: req.stdin,
+            timeout_ms: u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
+            read_only: req.read_only,
+            background: req.background,
+            tool_call_id: req.tool_call_id,
+            label: req.label,
+        };
+        match self
+            .call_with_deadline(&call, req.timeout + ROUND_TRIP, overall_deadline)
+            .await?
+        {
+            Reply::JobStarted {
+                id,
+                state,
+                queue_ms,
+                restore_ms,
+                timeout_clamped,
+                effective_timeout_ms,
+            } => Ok(RemoteJobStartReply {
+                id,
+                state: map_job_state(state),
+                queue_ms,
+                restore_ms,
+                timeout_clamped,
+                effective_timeout_ms,
+            }),
+            Reply::Failed { message } => anyhow::bail!("swarm sandbox: {message}"),
+            other => anyhow::bail!(unexpected(&other)),
+        }
+    }
+
+    async fn read_job_with_deadline(
+        &self,
+        _ctx: &RemoteCallContext,
+        id: &str,
+        cursor: u64,
+        wait: Duration,
+        max_bytes: usize,
+        overall_deadline: Option<Instant>,
+    ) -> anyhow::Result<RemoteJobReadReply> {
+        let wait_ms = u64::try_from(wait.as_millis())
+            .unwrap_or(30_000)
+            .min(30_000);
+        let call = Request::ReadJob {
+            id: id.to_owned(),
+            cursor,
+            wait_ms,
+            max_bytes: u64::try_from(max_bytes).unwrap_or(64 * 1024),
+        };
+        match self
+            .call_with_deadline(
+                &call,
+                Duration::from_millis(wait_ms) + ROUND_TRIP,
+                overall_deadline,
+            )
+            .await?
+        {
+            Reply::JobChunk {
+                id,
+                bytes,
+                next_cursor,
+                state,
+                outcome,
+                exec_ms,
+                dropped_bytes,
+            } => Ok(RemoteJobReadReply {
+                id,
+                bytes,
+                next_cursor,
+                state: map_job_state(state),
+                outcome: outcome.map(map_exec_outcome),
+                exec_ms,
+                dropped_bytes,
+            }),
+            Reply::NotFound => anyhow::bail!("remote job {id:?} not found"),
+            Reply::Failed { message } => anyhow::bail!("swarm sandbox: {message}"),
+            other => anyhow::bail!(unexpected(&other)),
+        }
+    }
+
+    /// Scopes background job ids by the runner generation so a restarted
+    /// generation allocating `job-1` never aliases an earlier generation's
+    /// `daimyo-exec` directory or `session_jobs` row (`generation = "engine"`).
+    pub fn with_job_generation(mut self, generation: Option<String>) -> Self {
+        self.job_generation = generation.filter(|g| !g.is_empty());
+        self
+    }
+
+    fn foreground_deadline(&self, requested_timeout: Duration) -> Instant {
+        let budget = if requested_timeout > self.policy.default_exec_deadline {
+            requested_timeout.saturating_add(self.policy.placement_wait)
+        } else {
+            self.policy.default_exec_deadline
+        };
+        Instant::now() + budget
+    }
+
     async fn fs_call(&self, req: Request) -> Result<Reply, RemoteFsError> {
         match self.call(&req, OP_TIMEOUT).await {
             Ok(Reply::NotFound) => Err(RemoteFsError::NotFound),
@@ -526,9 +819,11 @@ impl RemoteWorkspace for SwarmSandbox {
         req: RemoteExecRequest,
     ) -> anyhow::Result<RemoteExecOutput> {
         // Foreground `bash` = `start` + `readJob` until done, with cancel-on-drop `stopJob`.
+        // One end-to-end deadline bounds placement, start, and polling combined.
+        let deadline = self.foreground_deadline(req.timeout);
         let job_id = format!("fg-{}", ulid::Ulid::generate());
         let started = self
-            .start_job(
+            .start_job_with_deadline(
                 ctx,
                 RemoteJobStartRequest {
                     id: job_id.clone(),
@@ -542,6 +837,7 @@ impl RemoteWorkspace for SwarmSandbox {
                     tool_call_id: ctx.tool_call_id.clone(),
                     label: String::new(),
                 },
+                Some(deadline),
             )
             .await?;
         let mut guard = ForegroundCancelGuard {
@@ -555,13 +851,26 @@ impl RemoteWorkspace for SwarmSandbox {
         let mut output = Vec::new();
         let mut dropped = 0u64;
         let (outcome, exec_ms) = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(SandboxCallError::new(
+                    SandboxFailureKind::DeadlineExceeded,
+                    None,
+                    format!(
+                        "foreground command {} exceeded its end-to-end deadline while polling",
+                        started.id
+                    ),
+                )
+                .into());
+            }
             let chunk = self
-                .read_job(
+                .read_job_with_deadline(
                     ctx,
                     &started.id,
                     cursor,
-                    Duration::from_secs(15),
+                    Duration::from_secs(15).min(remaining),
                     req.max_output_bytes.min(1024 * 1024),
+                    Some(deadline),
                 )
                 .await?;
             cursor = chunk.next_cursor;
@@ -598,85 +907,22 @@ impl RemoteWorkspace for SwarmSandbox {
 
     async fn start_job(
         &self,
-        _ctx: &RemoteCallContext,
+        ctx: &RemoteCallContext,
         req: RemoteJobStartRequest,
     ) -> anyhow::Result<RemoteJobStartReply> {
-        let id = scoped_remote_job_id(self.job_generation.as_deref(), &req.id, req.background);
-        let call = Request::Start {
-            id,
-            command: req.command,
-            cwd: req.cwd,
-            env: req.env,
-            stdin: req.stdin,
-            timeout_ms: u64::try_from(req.timeout.as_millis()).unwrap_or(u64::MAX),
-            read_only: req.read_only,
-            background: req.background,
-            tool_call_id: req.tool_call_id,
-            label: req.label,
-        };
-        match self.call(&call, req.timeout + ROUND_TRIP).await? {
-            Reply::JobStarted {
-                id,
-                state,
-                queue_ms,
-                restore_ms,
-                timeout_clamped,
-                effective_timeout_ms,
-            } => Ok(RemoteJobStartReply {
-                id,
-                state: map_job_state(state),
-                queue_ms,
-                restore_ms,
-                timeout_clamped,
-                effective_timeout_ms,
-            }),
-            Reply::Failed { message } => anyhow::bail!("swarm sandbox: {message}"),
-            other => anyhow::bail!(unexpected(&other)),
-        }
+        self.start_job_with_deadline(ctx, req, None).await
     }
 
     async fn read_job(
         &self,
-        _ctx: &RemoteCallContext,
+        ctx: &RemoteCallContext,
         id: &str,
         cursor: u64,
         wait: Duration,
         max_bytes: usize,
     ) -> anyhow::Result<RemoteJobReadReply> {
-        let wait_ms = u64::try_from(wait.as_millis())
-            .unwrap_or(30_000)
-            .min(30_000);
-        let call = Request::ReadJob {
-            id: id.to_owned(),
-            cursor,
-            wait_ms,
-            max_bytes: u64::try_from(max_bytes).unwrap_or(64 * 1024),
-        };
-        match self
-            .call(&call, Duration::from_millis(wait_ms) + ROUND_TRIP)
-            .await?
-        {
-            Reply::JobChunk {
-                id,
-                bytes,
-                next_cursor,
-                state,
-                outcome,
-                exec_ms,
-                dropped_bytes,
-            } => Ok(RemoteJobReadReply {
-                id,
-                bytes,
-                next_cursor,
-                state: map_job_state(state),
-                outcome: outcome.map(map_exec_outcome),
-                exec_ms,
-                dropped_bytes,
-            }),
-            Reply::NotFound => anyhow::bail!("remote job {id:?} not found"),
-            Reply::Failed { message } => anyhow::bail!("swarm sandbox: {message}"),
-            other => anyhow::bail!(unexpected(&other)),
-        }
+        self.read_job_with_deadline(ctx, id, cursor, wait, max_bytes, None)
+            .await
     }
 
     async fn stop_job(
@@ -1423,5 +1669,259 @@ pub(crate) mod tests {
             scoped_remote_job_id(Some("bad/gen"), "job-1", true),
             "job-1"
         );
+    }
+
+    type RawHandler = Arc<dyn Fn(usize, Value) -> (StatusCode, Value) + Send + Sync>;
+
+    async fn serve_raw(
+        handler: impl Fn(usize, Value) -> (StatusCode, Value) + Send + Sync + 'static,
+    ) -> (Url, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let handler: RawHandler = Arc::new(handler);
+        let state = (handler, count.clone());
+        let app = Router::new()
+            .route(
+                "/v1/swarms/{id}/sandbox/me",
+                get(|| async {
+                    Json(Describe {
+                        enabled: true,
+                        protocol_version: PROTOCOL_VERSION,
+                        description: "a container".into(),
+                        commands: Vec::new(),
+                    })
+                }),
+            )
+            .route(
+                "/v1/swarms/{id}/sandbox/calls",
+                post(
+                    move |State((handler, count)): State<(RawHandler, Arc<AtomicUsize>)>,
+                          Json(body): Json<Value>| async move {
+                        let n = count.fetch_add(1, Ordering::SeqCst);
+                        let (status, payload) = handler(n, body);
+                        (status, Json(payload))
+                    },
+                ),
+            )
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        (url, count)
+    }
+
+    fn fast_policy() -> WaitPolicy {
+        WaitPolicy {
+            reset_wait: Duration::from_millis(60),
+            placement_wait: Duration::from_millis(120),
+            default_exec_deadline: Duration::from_millis(100),
+            min_retry_delay: Duration::from_millis(10),
+            max_retry_delay: Duration::from_millis(15),
+        }
+    }
+
+    #[tokio::test]
+    async fn quarantined_slot_fails_immediately_without_waiting() {
+        let (url, calls) = serve_raw(|_, _| {
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "detail": "this session's member container slot 0 is quarantined: emfile: Error 24",
+                    "quarantined": true,
+                    "queued": true,
+                    "retry_after": 2,
+                }),
+            )
+        })
+        .await;
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_wait_policy(fast_policy());
+        let started = Instant::now();
+        let err = member
+            .write_file(&ctx(), "a.txt", b"x".to_vec(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(err.to_string().contains("quarantined"), "{err}");
+
+        // Direct call exposes typed retryable SandboxCallError.
+        let typed = member
+            .call(
+                &Request::Read {
+                    path: "a.txt".into(),
+                    max_bytes: 16,
+                },
+                OP_TIMEOUT,
+            )
+            .await
+            .unwrap_err()
+            .downcast::<SandboxCallError>()
+            .expect("typed error");
+        assert_eq!(typed.kind, SandboxFailureKind::Quarantined);
+        assert!(typed.retryable);
+        assert_eq!(typed.status, Some(StatusCode::CONFLICT));
+    }
+
+    #[tokio::test]
+    async fn releasing_conflict_stops_at_bounded_reset_wait() {
+        let (url, calls) = serve_raw(|_, _| {
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "detail": "workspace releasing",
+                    "retry_after": 2,
+                    "queued": true,
+                }),
+            )
+        })
+        .await;
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_wait_policy(fast_policy());
+        let started = Instant::now();
+        let err = member
+            .call(
+                &Request::Read {
+                    path: "a.txt".into(),
+                    max_bytes: 16,
+                },
+                OP_TIMEOUT,
+            )
+            .await
+            .unwrap_err()
+            .downcast::<SandboxCallError>()
+            .expect("typed error");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind, SandboxFailureKind::ResetTimeout);
+        assert!(err.retryable);
+        assert_eq!(err.status, Some(StatusCode::CONFLICT));
+        assert!(calls.load(Ordering::SeqCst) >= 2, "retried within budget");
+        assert!(elapsed >= Duration::from_millis(55), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn queued_placement_stops_at_bounded_placement_wait() {
+        let (url, calls) = serve_raw(|_, _| {
+            (
+                StatusCode::CONFLICT,
+                json!({
+                    "detail": "all 4 member containers of the swarm are in use; you are in line",
+                    "retry_after": 2,
+                    "queued": true,
+                }),
+            )
+        })
+        .await;
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_wait_policy(fast_policy());
+        let started = Instant::now();
+        let err = member
+            .call(
+                &Request::Read {
+                    path: "a.txt".into(),
+                    max_bytes: 16,
+                },
+                OP_TIMEOUT,
+            )
+            .await
+            .unwrap_err()
+            .downcast::<SandboxCallError>()
+            .expect("typed error");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind, SandboxFailureKind::PlacementTimeout);
+        assert!(err.retryable);
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+        assert!(elapsed >= Duration::from_millis(110), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn foreground_exec_enforces_deadline_and_preserves_explicit_longer_timeouts() {
+        let (url, _calls) = serve_raw(|_, body| match body["op"].as_str() {
+            Some("start") => (
+                StatusCode::OK,
+                json!(Reply::JobStarted {
+                    id: body["id"].as_str().unwrap().to_owned(),
+                    state: JobRunState::Running,
+                    queue_ms: 0,
+                    restore_ms: 0,
+                    timeout_clamped: false,
+                    effective_timeout_ms: Some(100),
+                }),
+            ),
+            Some("readJob") => (
+                StatusCode::OK,
+                json!(Reply::JobChunk {
+                    id: body["id"].as_str().unwrap().to_owned(),
+                    bytes: Vec::new(),
+                    next_cursor: 0,
+                    state: JobRunState::Running,
+                    outcome: None,
+                    exec_ms: 5,
+                    dropped_bytes: 0,
+                }),
+            ),
+            _ => (
+                StatusCode::OK,
+                json!(Reply::JobStopped {
+                    id: "stopped".into(),
+                    state: JobRunState::Finished,
+                    outcome: Some(ExecOutcome::Signaled(9)),
+                }),
+            ),
+        })
+        .await;
+        let member = SwarmSandbox::probe(Arc::new(Auth(url)), SWARM.into())
+            .await
+            .unwrap()
+            .unwrap()
+            .with_wait_policy(fast_policy());
+        let err = member
+            .exec(
+                &ctx(),
+                RemoteExecRequest {
+                    command: "sleep 60".into(),
+                    cwd: String::new(),
+                    env: Vec::new(),
+                    stdin: Vec::new(),
+                    timeout: Duration::from_millis(50),
+                    max_output_bytes: 1024,
+                    read_only: true,
+                },
+            )
+            .await
+            .unwrap_err()
+            .downcast::<SandboxCallError>()
+            .expect("typed error");
+        assert_eq!(err.kind, SandboxFailureKind::DeadlineExceeded);
+        assert!(err.retryable);
+
+        // Production defaults: 2m reset, 5m placement, 10m default deadline,
+        // and explicit longer build timeouts are preserved (+ placement wait).
+        let prod = WaitPolicy::default();
+        assert_eq!(prod.reset_wait, Duration::from_secs(120));
+        assert_eq!(prod.placement_wait, Duration::from_secs(300));
+        assert_eq!(prod.default_exec_deadline, Duration::from_secs(600));
+        let prod_member = SwarmSandbox {
+            policy: prod,
+            ..member
+        };
+        let short_rem = prod_member
+            .foreground_deadline(Duration::from_secs(30))
+            .saturating_duration_since(Instant::now());
+        assert!(short_rem > Duration::from_secs(595) && short_rem <= Duration::from_secs(600));
+        let long_rem = prod_member
+            .foreground_deadline(Duration::from_secs(1200))
+            .saturating_duration_since(Instant::now());
+        assert!(long_rem > Duration::from_secs(1495) && long_rem <= Duration::from_secs(1500));
     }
 }

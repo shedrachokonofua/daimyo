@@ -354,6 +354,9 @@ pub fn supervise(job_dir: &Path) -> io::Result<()> {
     }
     cmd.arg("--").arg(&meta.command);
     cmd.current_dir(&cwd);
+    for (k, v) in crate::missing_default_git_env(|k| std::env::var_os(k).is_some(), &meta.env) {
+        cmd.env(k, v);
+    }
     for (k, v) in &meta.env {
         cmd.env(k, v);
     }
@@ -482,6 +485,10 @@ pub fn exec_confined(
     if let Some(home) = home {
         // SAFETY: single-threaded right before exec.
         unsafe { std::env::set_var("HOME", home) };
+    }
+    for (k, v) in crate::missing_default_git_env(|k| std::env::var_os(k).is_some(), &[]) {
+        // SAFETY: single-threaded right before exec.
+        unsafe { std::env::set_var(k, v) };
     }
     let cwd = confine(&policy.work, cwd_rel).unwrap_or_else(|e| {
         eprintln!("daimyo-exec: {e}");
