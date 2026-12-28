@@ -396,7 +396,7 @@ mod tests {
         assert!(narrow(&parent, &caps(Some(&["gitlab.read_file"]))).is_ok());
         assert!(narrow(&parent, &caps(Some(&["gitlab.mr.*"]))).is_ok());
         let err = narrow(&parent, &caps(Some(&["fs.write"]))).unwrap_err();
-        assert!(err.contains("fs.write"));
+        assert!(err.detail.contains("fs.write"));
         assert!(narrow(&caps(Some(&["gitlab.read"])), &caps(Some(&["gitlab.*"]))).is_err());
         // Inheriting keeps the parent.
         assert_eq!(narrow(&parent, &caps(None)).unwrap(), parent);

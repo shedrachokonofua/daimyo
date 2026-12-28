@@ -88,3 +88,53 @@ impl std::fmt::Display for Refusal {
         f.write_str(&self.detail)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caps::narrow;
+    use daimyo_types::machine::Capabilities;
+
+    #[test]
+    fn a_grant_is_named_only_when_it_is_a_plain_identifier() {
+        let named = |name: &str| serde_json::to_value(Cause::grant(name)).unwrap();
+        for safe in ["api", "browser-tunnel", "A.b_1", &"a".repeat(63)] {
+            assert_eq!(
+                named(safe),
+                serde_json::json!({"reasonCode": "grantRefused", "grant": safe})
+            );
+        }
+        for unsafe_name in [
+            "",
+            "-a",
+            "a b",
+            "a/b",
+            "a\n",
+            "é",
+            "event.payload['x']",
+            &"a".repeat(64),
+        ] {
+            assert_eq!(
+                named(unsafe_name),
+                serde_json::json!({"reasonCode": "grantRefused"}),
+                "{unsafe_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_says_which_dimension_refused() {
+        let caps = |dimension: &str, entry: &str| -> Capabilities {
+            serde_json::from_value(serde_json::json!({(dimension): [entry]})).unwrap()
+        };
+        let cause = |dimension: &str| {
+            narrow(&caps(dimension, "a"), &caps(dimension, "b"))
+                .unwrap_err()
+                .cause
+        };
+        assert_eq!(cause("grants"), Cause::grant("b"));
+        for dimension in ["tools", "operations", "messageTargets", "dbProfiles"] {
+            assert_eq!(cause(dimension), Cause::CapabilityRefused, "{dimension}");
+        }
+    }
+}

@@ -1075,7 +1075,7 @@ fn evaluate_step(
                 decision.dead_letter(&first.id, error);
                 return Ok(decision);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         let Some(selected) = selected else {
             continue;
@@ -1669,7 +1669,7 @@ fn run_actions(
                         if stack.is_empty() {
                             e
                         } else {
-                            Refusal::new(e.cause, format!("{site}: {e}"))
+                            Refusal::new(e.cause.clone(), format!("{site}: {e}"))
                         }
                     })?;
                 if let Some(effect) = effect {
@@ -1735,7 +1735,7 @@ fn resolve(
                     Value::String(s) => s
                         .parse::<DateTime<Utc>>()
                         .map_err(|e| format!("alarm.at: {e}"))?,
-                    other => return Err(format!("alarm.at evaluated to {other}")),
+                    other => return Err(format!("alarm.at evaluated to {other}").into()),
                 },
                 (None, None) => return Err("alarm needs `after` or `at`".into()),
             };
@@ -1765,7 +1765,8 @@ fn resolve(
                 return Err(format!(
                     "settleBoard outcome `{}` is not done, failed or accepted",
                     a.outcome
-                ));
+                )
+                .into());
             }
             Effect::SettleBoard {
                 completion,
@@ -1798,7 +1799,9 @@ fn resolve(
                             }
                         })
                         .collect::<Result<_, _>>()?,
-                    other => return Err(format!("requestBoard.blockedBy evaluated to {other}")),
+                    other => {
+                        return Err(format!("requestBoard.blockedBy evaluated to {other}").into());
+                    }
                 },
                 result_schema: def
                     .workflow_result(assignee.as_deref())
@@ -1833,9 +1836,9 @@ fn resolve(
         Action::AcquireLease(a) => {
             let mode = a.mode.clone().unwrap_or_else(|| "exclusive".into());
             if !["exclusive", "shared", "capacity"].contains(&mode.as_str()) {
-                return Err(format!(
-                    "lease mode `{mode}` is not exclusive, shared or capacity"
-                ));
+                return Err(
+                    format!("lease mode `{mode}` is not exclusive, shared or capacity").into(),
+                );
             }
             Effect::AcquireLease {
                 name: a.name.clone(),
@@ -1885,7 +1888,8 @@ fn resolve(
                 _ => {
                     return Err(format!(
                         "storeWrite op `{op}` is not put, patch, delete, inc or dec"
-                    ));
+                    )
+                    .into());
                 }
             };
             Effect::StoreWrite {
@@ -2068,10 +2072,7 @@ fn call(
     if !caps::allows(&capabilities.grants, &a.grant) {
         return Err(Refusal::new(
             Cause::grant(&a.grant),
-            format!(
-                "grant `{}` is not allowed in state `{state_name}`",
-                a.grant
-            ),
+            format!("grant `{}` is not allowed in state `{state_name}`", a.grant),
         ));
     }
     if let Some(tool) = &a.tool
@@ -2091,7 +2092,7 @@ fn call(
     let path = match opt(&a.path, "call.path")? {
         None => None,
         Some(Value::String(p)) => Some(p),
-        Some(other) => return Err(format!("call.path evaluated to {other}, not a string")),
+        Some(other) => return Err(format!("call.path evaluated to {other}, not a string").into()),
     };
     let mut headers = serde_json::Map::new();
     for (name, expr) in &a.headers {
