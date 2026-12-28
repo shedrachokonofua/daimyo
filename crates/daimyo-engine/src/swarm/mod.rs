@@ -3712,19 +3712,16 @@ async fn insert_member_in_tx(
     )
     .await
     .map_err(unavailable)?;
-    // A member whose agent declares a session machine runs it (#11): its
-    // state transitions reach the swarm as member events.
-    if let Some(def) = sessions_spec.machine.as_ref() {
+    // A member whose compiled revision declares a session machine runs it
+    // (#11) with the same revision's capability ceiling.
+    if let Some((def, ceiling)) = crate::session::compiled_session_machine(&compiled, None) {
         crate::machine_host::attach(
             deps,
             conn,
             principal,
             &row,
             def,
-            crate::machine_host::ceiling(
-                compiled.operations.iter().map(|op| op.name.to_string()),
-                compiled.grants.iter().map(|g| g.name.clone()),
-            ),
+            ceiling,
             None,
             &format!("member:{sid}"),
         )

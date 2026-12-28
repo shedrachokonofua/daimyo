@@ -3175,34 +3175,19 @@ async fn leases_queue_fifo_fence_monotonically_and_deadlocks_are_reported() {
 #[tokio::test]
 async fn a_member_machine_state_reaches_the_swarm_machine_as_a_projection() {
     let h = SwarmHarness::new().await;
-    // `auth` members run a session machine.
-    {
-        let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
-        let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
-            .await
-            .unwrap()
-            .unwrap();
-        let mut spec = row.spec;
-        spec["sessions"]["machine"] = json!({
+    // `auth` members run a session machine compiled into revision r-1.
+    give_auth_a_machine(
+        &h,
+        json!({
             "initial": "idle",
             "states": {
                 "idle": {"messages": "defer",
                          "on": [{"event": {"kind": "signal", "name": "work"}, "to": "working"}]},
                 "working": {"messages": "defer"}
             }
-        });
-        daimyo_store::agents::upsert(
-            &mut conn,
-            ORG,
-            PROJECT,
-            "auth",
-            &spec,
-            row.generation + 1,
-            daimyo_store::mirror::Origin::Crd,
-        )
-        .await
-        .unwrap();
-    }
+        }),
+    )
+    .await;
     let swarm = board_swarm(&h, false).await;
     let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
         "machine": {
@@ -3639,7 +3624,7 @@ async fn give_auth_a_machine(h: &SwarmHarness, def: serde_json::Value) {
         .unwrap()
         .unwrap();
     let mut spec = row.spec;
-    spec["sessions"]["machine"] = def;
+    spec["sessions"]["machine"] = def.clone();
     daimyo_store::agents::upsert(
         &mut conn,
         ORG,
@@ -3649,6 +3634,23 @@ async fn give_auth_a_machine(h: &SwarmHarness, def: serde_json::Value) {
         row.generation + 1,
         daimyo_store::mirror::Origin::Crd,
     )
+    .await
+    .unwrap();
+    let rev = daimyo_store::revisions::get(&mut conn, ORG, "auth", "r-1")
+        .await
+        .unwrap()
+        .expect("auth revision r-1");
+    let mut compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(rev.compiled).expect("compiled revision");
+    compiled.session_machine = Some(serde_json::from_value(def).expect("machine def"));
+    let compiled_json = serde_json::to_value(&compiled).expect("compiled json");
+    sqlx::query(
+        "UPDATE revisions SET compiled = $1 WHERE org_id = $2 AND agent = $3 AND id = 'r-1'",
+    )
+    .bind(compiled_json)
+    .bind(ORG)
+    .bind("auth")
+    .execute(&mut conn)
     .await
     .unwrap();
 }
@@ -10802,5 +10804,368 @@ async fn delegated_wait_requires_both_links_and_ownership() {
         Service::Legacy,
     ] {
         delegated_wait(8, service, false).await;
+    }
+}
+#[tokio::test]
+async fn swarm_members_keep_compiled_machine_and_ceiling_when_newer_settings_are_rejected() {
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+        .await
+        .unwrap()
+        .expect("auth agent");
+    let mut spec_a: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec).unwrap();
+    spec_a.image = Some(format!("registry.example/agent@sha256:{}", "4".repeat(64)));
+    spec_a.operations = vec![
+        serde_json::from_value(json!({
+            "name": "say",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.grants = vec![
+        serde_json::from_value(json!({
+            "name": "read",
+            "mcp": {"url": "https://read.example/mcp"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "idle",
+            "data": {"initial": {"ran": "'none'"}},
+            "states": {
+                "idle": {
+                    "messages": "defer",
+                    "capabilities": {"grants": ["read"]},
+                    "on": [{"event": {"kind": "signal", "name": "check"}, "to": "work_a", "assign": {"ran": "'a'"}}]
+                },
+                "work_a": {
+                    "messages": "defer",
+                    "capabilities": {"grants": ["read"]}
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let compiled_a = daimyo_config::compile_revision(
+        &spec_a,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect("revision A compiles");
+    let compiled_a_json = serde_json::to_value(&compiled_a).unwrap();
+    assert_eq!(compiled_a_json["sessionMachine"]["initial"], json!("idle"));
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &serde_json::to_value(&spec_a).unwrap(),
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE revisions SET content_hash = $1, compiled = $2, ready = true WHERE org_id = $3 AND agent = $4 AND id = 'r-1'",
+    )
+    .bind(&compiled_a.content_hash)
+    .bind(&compiled_a_json)
+    .bind(ORG)
+    .bind("auth")
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Newer settings B add an extra grant and a machine referencing it, plus an
+    // invalid target so compilation is rejected.
+    let mut spec_b = spec_a.clone();
+    spec_b.grants.push(
+        serde_json::from_value(json!({
+            "name": "write",
+            "mcp": {"url": "https://write.example/mcp"}
+        }))
+        .unwrap(),
+    );
+    spec_b.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "idle",
+            "states": {
+                "idle": {
+                    "messages": "defer",
+                    "on": [
+                        {"event": {"kind": "signal", "name": "check"}, "to": "work_b"},
+                        {"event": {"kind": "signal", "name": "bad"}, "to": "ghost"}
+                    ]
+                },
+                "work_b": {
+                    "messages": "defer",
+                    "capabilities": {"grants": ["read", "write"]}
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    let err = daimyo_config::compile_revision(
+        &spec_b,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect_err("settings B must fail compilation");
+    assert!(
+        err.iter().any(|c| c.message.contains("ghost")),
+        "expected invalid target condition: {err:?}"
+    );
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &serde_json::to_value(&spec_b).unwrap(),
+        row.generation + 2,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        "auth",
+        "r-2",
+        "rejected-b",
+        &json!({"reasons": ["InvalidSpec"]}),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, "auth", "r-2", false, &json!([]))
+        .await
+        .unwrap();
+
+    let swarms = h.swarms();
+    let created = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                members: vec![h.member("auth", Some("initial-auth"), false)],
+                idempotency_key: "k-compiled-a".into(),
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("swarm creation uses compiled revision A");
+    let later = swarms
+        .add_member(
+            &h.owner(),
+            &created.id,
+            &h.member("auth", Some("later-auth"), false),
+        )
+        .await
+        .expect("later member uses compiled revision A");
+
+    let initial = created
+        .members
+        .iter()
+        .find(|m| m.alias == "initial-auth")
+        .expect("initial member");
+    for member in [initial, &later] {
+        assert_eq!(member.revision.as_str(), "r-1");
+        let (instance_id, status, def, ceiling): (String, String, serde_json::Value, serde_json::Value) = sqlx::query_as(
+            "SELECT id, status, def, ceiling FROM machine_instances WHERE host_kind = 'session' AND host_id = $1",
+        )
+        .bind(member.session_id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .expect("machine instance attached");
+        assert_eq!(status, "active");
+        assert!(def["states"].get("work_a").is_some(), "def={def}");
+        assert!(def["states"].get("work_b").is_none(), "def={def}");
+        assert_eq!(ceiling["grants"], json!(["read"]));
+
+        h.sessions()
+            .deliver(
+                &h.owner(),
+                &member.session_id,
+                &daimyo_engine::machine_host::DeliverItem {
+                    kind: "signal".into(),
+                    name: Some("check".into()),
+                    input: json!({}),
+                    idempotency_key: format!("check-{}", member.alias),
+                },
+            )
+            .await
+            .expect("first valid decision succeeds");
+        let view = h
+            .sessions()
+            .machine(&h.owner(), &member.session_id)
+            .await
+            .unwrap();
+        assert_eq!(view.state, "work_a");
+        assert_eq!(view.status, "active");
+        assert_eq!(view.data["ran"], json!("a"));
+        let transitions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT from_state, to_state FROM machine_journal WHERE instance_id = $1 ORDER BY seq",
+        )
+        .bind(&instance_id)
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+        assert!(
+            transitions.contains(&("idle".to_owned(), "work_a".to_owned())),
+            "transitions={transitions:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn swarm_members_do_not_attach_uncompiled_machine_from_mutable_settings() {
+    let h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let row = daimyo_store::agents::get(&mut conn, ORG, "auth")
+        .await
+        .unwrap()
+        .expect("auth agent");
+    let mut spec_a: daimyo_types::crd::AgentSpec = serde_json::from_value(row.spec).unwrap();
+    spec_a.image = Some(format!("registry.example/agent@sha256:{}", "4".repeat(64)));
+    spec_a.operations = vec![
+        serde_json::from_value(json!({
+            "name": "say",
+            "inputSchema": {"type": "object"},
+            "outputSchema": {"type": "object"}
+        }))
+        .unwrap(),
+    ];
+    spec_a.sessions.as_mut().unwrap().machine = None;
+    let compiled_a = daimyo_config::compile_revision(
+        &spec_a,
+        Some(&json!({})),
+        &daimyo_config::InMemorySchemas::new(),
+        &Default::default(),
+        &[],
+    )
+    .await
+    .expect("revision A compiles without a machine");
+    let compiled_a_json = serde_json::to_value(&compiled_a).unwrap();
+    assert!(
+        compiled_a_json.get("sessionMachine").is_none(),
+        "compiler omits sessionMachine when absent: {compiled_a_json}"
+    );
+    sqlx::query(
+        "UPDATE revisions SET content_hash = $1, compiled = $2, ready = true WHERE org_id = $3 AND agent = $4 AND id = 'r-1'",
+    )
+    .bind(&compiled_a.content_hash)
+    .bind(&compiled_a_json)
+    .bind(ORG)
+    .bind("auth")
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    // Newer settings B declare a machine, but fail compilation.
+    let mut spec_b = spec_a.clone();
+    spec_b.sessions.as_mut().unwrap().machine = Some(
+        serde_json::from_value(json!({
+            "initial": "from_b",
+            "states": {
+                "from_b": {
+                    "messages": "defer",
+                    "on": [{"event": {"kind": "signal", "name": "bad"}, "to": "ghost"}]
+                }
+            }
+        }))
+        .unwrap(),
+    );
+    assert!(
+        daimyo_config::compile_revision(
+            &spec_b,
+            Some(&json!({})),
+            &daimyo_config::InMemorySchemas::new(),
+            &Default::default(),
+            &[],
+        )
+        .await
+        .is_err()
+    );
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        "auth",
+        &serde_json::to_value(&spec_b).unwrap(),
+        row.generation + 1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        "auth",
+        "r-2",
+        "rejected-b",
+        &json!({"reasons": ["InvalidSpec"]}),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, "auth", "r-2", false, &json!([]))
+        .await
+        .unwrap();
+
+    let swarms = h.swarms();
+    let created = swarms
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                members: vec![h.member("auth", Some("initial-auth"), false)],
+                idempotency_key: "k-absent-a".into(),
+                on_closed: daimyo_types::session::SessionClosedPolicy::Recreate,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("swarm creation succeeds without a machine");
+    let later = swarms
+        .add_member(
+            &h.owner(),
+            &created.id,
+            &h.member("auth", Some("later-auth"), false),
+        )
+        .await
+        .expect("later member succeeds without a machine");
+
+    let initial = created
+        .members
+        .iter()
+        .find(|m| m.alias == "initial-auth")
+        .expect("initial member");
+    for member in [initial, &later] {
+        assert_eq!(member.revision.as_str(), "r-1");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM machine_instances WHERE host_kind = 'session' AND host_id = $1",
+        )
+        .bind(member.session_id.as_str())
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(count, 0, "must not attach uncompiled machine B");
+        assert!(
+            h.sessions()
+                .machine(&h.owner(), &member.session_id)
+                .await
+                .is_err(),
+            "member without a compiled machine has no machine view"
+        );
     }
 }
