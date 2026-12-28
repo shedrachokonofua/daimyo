@@ -200,7 +200,7 @@ fn additive_migrations_only_add() {
         // Reviewed: older servers rewrite slots without knowing the new
         // expectation, so only a trigger can clear it for them. It writes
         // nothing that they read. Only this file may add a trigger.
-        let trigger = name == "0166_additive_slot_identity.sql";
+        let trigger = name == "0167_additive_slot_identity.sql";
         let sql: String = sql
             .lines()
             .map(|line| line.split("--").next().unwrap_or_default())

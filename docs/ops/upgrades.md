@@ -29,7 +29,7 @@ kubectl -n org-<org> get agent <name> -o jsonpath='{.metadata.generation} {.stat
 An older server leaves the field out or behind, so after a rollback a newer
 generation does not read as compiled. The CRDs can stay.
 
-## Emptied sandbox slots (migration 0166)
+## Emptied sandbox slots (migration 0167)
 
 The migration adds one column, one table and one trigger on
 `swarm_sandbox_slots`. Older servers run beside it. The trigger clears the new
