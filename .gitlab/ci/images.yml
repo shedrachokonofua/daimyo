@@ -4,7 +4,7 @@ include:
   # The only so/ci-templates pin. Every job runs the module of the last
   # include, so all of them must use one commit.
   - project: so/ci-templates
-    ref: &ci-templates 6292327aad27f024dceff881ca6716841c6e2838
+    ref: &ci-templates 4151503e4d8496bf68024c20416552abf35a24a0
     file: /templates-v2/ci-image/template.yml
     inputs:
       module_sha: *ci-templates
@@ -356,19 +356,21 @@ include:
       paths: [deploy/images/nix/**/*]
 
 # Keep the client checkout on the same audited revision as the includes.
-# This opt-in job uses a separate MR engine and never publishes.
-pilot:dagger-1:
+# Both advisory jobs use the separate MR engine and never publish.
+.daimyo-dagger-pilot:
   extends: .aether-dagger-mr-pilot
   stage: test
   tags: [build-stack-heavy]
   needs:
     - job: rust-preflight
       optional: true
+      artifacts: false
   timeout: 45m
   variables:
     DAIMYO_DAGGER_REF: *ci-templates
     MOLECULE_GIT_URL: $CI_SERVER_URL/so/molecule.git
-  script:
+  before_script:
+    - !reference [.aether-dagger-mr-pilot, before_script]
     - |
       work=$(mktemp -d)
       trap 'rm -rf -- "$work"' EXIT
@@ -376,8 +378,44 @@ pilot:dagger-1:
       git -c "credential.${CI_SERVER_URL}.helper=" -c "credential.${CI_SERVER_URL}.helper="'!f() { echo username=gitlab-ci-token; echo "password=$CI_JOB_TOKEN"; }; f' \
         clone -q --no-checkout "$CI_SERVER_URL/so/ci-templates.git" "$work/templates"
       git -C "$work/templates" checkout -q --detach "$DAIMYO_DAGGER_REF"
-      bash scripts/prepare-molecule.sh
-      bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --groups budgets canary
+
+pilot:dagger-1:
+  extends: .daimyo-dagger-pilot
+  script:
+    - bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --groups budgets canary
+
+# Always manual, even when the two small test groups run automatically.
+pilot:dagger-1:workspace:
+  extends: .daimyo-dagger-pilot
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_COMMIT_REF_PROTECTED == "false"'
+      when: manual
+      allow_failure: true
+  timeout: 90m
+  script:
+    - |
+      threads=$(MR_TEST_THREAD_LIMIT=4 bash scripts/ci-libtest-threads.sh)
+      bash "$work/templates/tests/dagger-1/daimyo.sh" "$PWD" --prepare-molecule --workspace \
+        test-report --daimyo=true --test-threads "$threads" export --path "$work/report"
+      # test-report preserves JUnit on failure. Export success alone is insufficient.
+      if ! grep -q '<testcase[ >]' "$work/report/junit.xml"; then
+        echo "Missing nextest report or no test cases" >&2
+        exit 1
+      fi
+      mv "$work/report/junit.xml" dagger-workspace.xml
+      mv "$work/report/exit-code" dagger-workspace.exit
+      result=$(cat dagger-workspace.exit)
+      if [ "$result" != 0 ]; then
+        echo "Dagger workspace tests failed, see the nextest report" >&2
+        exit 1
+      fi
+  artifacts:
+    when: always
+    access: developer
+    expire_in: 7 days
+    reports:
+      junit: dagger-workspace.xml
+    paths: [dagger-workspace.xml, dagger-workspace.exit]
 
 build:daimyo-native:
   timeout: 2h

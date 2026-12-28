@@ -522,6 +522,10 @@ mod tests {
         assert_eq!(r.timeout, OUTER_ROUTE_TIMEOUT);
         assert!(r.timeout > ROUTE_BUDGET);
 
+        // A parallel test can register the decision span first with no subscriber.
+        // Keep that disabled case registered alongside the capture so tracing
+        // checks the current dispatcher instead of caching a global "never".
+        let _unobserved = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let capture = AttemptOutcomeCapture::default();
         let outer = tokio::time::timeout(r.timeout, r.provider.score("test", &candidates))
             .with_subscriber(capture.clone())
