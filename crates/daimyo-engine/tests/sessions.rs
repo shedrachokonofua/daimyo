@@ -17186,11 +17186,13 @@ async fn waiting_idle_molecule_session_releases_slot_after_snapshot_and_resumes_
         .unwrap();
     let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
     let pinned_since = chrono::Utc::now() - chrono::Duration::seconds(120);
-    sqlx::query("UPDATE tasks SET execution_budget_secs = 240 WHERE id = $1")
-        .bind(&t2_before.id)
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE tasks SET execution_budget_secs = 240, order_key = 'keep-order' WHERE id = $1",
+    )
+    .bind(&t2_before.id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let status: Option<String> =

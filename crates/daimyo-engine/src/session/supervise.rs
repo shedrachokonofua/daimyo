@@ -1351,8 +1351,7 @@ impl Guard {
             return Ok(None);
         }
         let next_attempt = attempts.saturating_add(1);
-        let base = self.deps.cfg.poll_interval.min(Duration::from_millis(250));
-        let backoff = retry_backoff(base, next_attempt.max(1) as u32);
+        let backoff = retry_backoff(self.deps.cfg.poll_interval, next_attempt.max(1) as u32);
         let retry_at = db_now + chrono_duration(backoff);
         sqlx::query(
             "UPDATE sessions
