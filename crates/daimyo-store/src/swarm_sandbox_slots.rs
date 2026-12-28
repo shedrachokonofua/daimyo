@@ -921,6 +921,27 @@ pub async fn retry_release(
     .transpose()
 }
 
+/// Records that a releasing slot's container holds nothing left to keep: its
+/// work is saved, archived or already reported lost. Call it before the reset,
+/// which deletes the slot marker: a retry then neither saves what is left nor
+/// reads the missing marker as a loss. Renews the fence like [`retry_release`].
+pub async fn discard_workspace(conn: &mut PgConnection, held: &Slot) -> Result<Option<Slot>> {
+    sqlx::query(concat!(
+        "UPDATE swarm_sandbox_slots SET prepared = false, generation = generation + 1, updated_at = now() \
+         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'releasing' AND reset_failures < $4 \
+         RETURNING ",
+        slot_columns!()
+    ))
+    .bind(&held.sandbox_id)
+    .bind(held.slot)
+    .bind(held.generation)
+    .bind(RESET_FAILURE_LIMIT)
+    .fetch_optional(conn)
+    .await?
+    .map(slot)
+    .transpose()
+}
+
 /// Swarm sandbox pods to take down: their swarm is no longer open or has dropped
 /// its sandbox, the pod is gone or failed over 30 seconds ago (so a failing
 /// pod is not relaunched on every call), the declaration now names another class,

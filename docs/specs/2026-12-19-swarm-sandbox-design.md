@@ -253,6 +253,10 @@ A VM restart can empty a slot volume. A container restart keeps it.
   restore fails.
 - **Release.** A lost slot is reset and freed without a save. The report stays
   with the session, so the member gets it on the next binding.
+- **Saved release.** After the save (or the rescue archive), the server marks
+  the releasing slot unprepared, then resets it. The reset deletes the marker.
+  A failed or interrupted reset is retried without a save or a marker check,
+  so it reports no loss.
 - **No marker.** Slots prepared before the rollout, and pods with an older
   `daimyo-exec`, behave as before.
 

@@ -38,7 +38,12 @@ const HELPER: &str = r#"
 import base64, hashlib, json, os, shutil, signal, sys, time
 work = os.environ["FAKE_WORK"]
 if sys.argv[1] == "reset":
-    shutil.rmtree(work, ignore_errors=True); os.mkdir(work); sys.exit(0)
+    shutil.rmtree(work, ignore_errors=True); os.mkdir(work)
+    marker = os.path.join(os.path.dirname(work), ".daimyo-slot")
+    if os.path.exists(marker): os.remove(marker)
+    if os.path.exists(work + ".reset-stall"): time.sleep(600)
+    if os.path.exists(work + ".reset-fail"): sys.exit("an entry could not be deleted")
+    sys.exit(0)
 if sys.argv[1] == "read-job":
     sys.stdout.write('{"result":"notFound"}\n'); sys.exit(0)
 if os.path.exists(work + ".stall"): time.sleep(600)
@@ -195,9 +200,7 @@ impl Kata {
                     let checked = mapped.contains("'check-slot'");
                     if reset {
                         // Reset uses kill(-1). Never run it outside a private PID namespace.
-                        mapped = mapped
-                            .replace(EXEC_BIN, &helper)
-                            .replace("'check-slot'", "'reset'");
+                        mapped = mapped.replace(EXEC_BIN, &helper);
                     } else if target
                         && (!checked
                             || ["broken", "emfile", "stall"]
@@ -1165,4 +1168,42 @@ async fn a_job_poll_finds_the_loss_and_settles_the_job_as_lost() {
     drop(conn);
     assert!(w.report().await.is_some());
     w.delivered("pkg/a.txt").await;
+}
+
+/// The reset deletes the marker itself. After a completed save, that is not a
+/// loss, however the reset ends.
+#[tokio::test]
+async fn an_interrupted_reset_after_the_save_reports_no_loss() {
+    for fault in ["reset-fail", "reset-stall"] {
+        let w = Workspace::new().await;
+        w.seed(false).await;
+        let before = w.committed().await;
+        w.exec("UPDATE sessions SET state='closed' WHERE id=$1")
+            .await;
+        w.kata.fault(fault, true);
+        // The stall stands for a server that stops in the middle of the reset.
+        let sweep =
+            tokio::time::timeout(Duration::from_secs(5), w.service.sweep_swarm_pods()).await;
+        assert_eq!(sweep.is_err(), fault == "reset-stall", "{fault}");
+        assert!(!w.kata.dir.path().join("volume/.daimyo-slot").exists());
+        assert_eq!(w.report().await, None, "{fault}");
+        // The release saved the file that `seed` left unsaved.
+        let version = w.committed().await;
+        assert_ne!(version, before, "{fault}");
+        w.kata.fault(fault, false);
+        sql(&w.store, AGE).await;
+        within(w.service.sweep_swarm_pods()).await.unwrap();
+        assert_eq!(
+            held(&w.store).await.state,
+            slots::SlotState::Free,
+            "{fault}"
+        );
+        assert_eq!(w.committed().await, version, "{fault}");
+        assert_eq!(w.report().await, None, "{fault}");
+        w.exec("UPDATE sessions SET state='hot' WHERE id=$1").await;
+        let unsaved = Reply::Content {
+            content: b"not saved".to_vec(),
+        };
+        assert_eq!(w.read("pkg/b.txt").await, unsaved, "{fault}");
+    }
 }

@@ -2013,22 +2013,16 @@ impl SandboxService {
                     return Err(rescue_err);
                 }
             }
-            let mut tx = self.store.org_tx(&org).await?;
             // A slow sync may outlive the original fence. Take a fresh
             // generation before touching the container, even on success.
-            let renewed = swarm_sandbox_slots::retry_release(
-                &mut tx,
-                &fenced.sandbox_id,
-                fenced.slot,
-                fenced.generation,
-            )
-            .await?;
+            let mut tx = self.store.org_tx(&org).await?;
+            let discarded = swarm_sandbox_slots::discard_workspace(&mut tx, &fenced).await?;
             tx.commit().await.map_err(daimyo_store::StoreError::from)?;
-            let Some(current) = renewed else {
+            let Some(current) = discarded else {
                 return Ok(());
             };
             fenced = current;
-            let mut reset =
+            let reset =
                 tokio::time::timeout(RESET_TIMEOUT, self.reset_container(&org, &pod, &fenced))
                     .await
                     .unwrap_or_else(|_| {
@@ -2036,15 +2030,6 @@ impl SandboxService {
                             "member container reset timed out".into(),
                         ))
                     });
-            // Lost after the save: record it, then reset without the old identity.
-            if reset.is_err()
-                && matches!(self.intact(&pod, &fenced).await, Ok(false))
-                && let Some(lost) = self.invalidate(&org, &fenced).await?
-            {
-                fenced = lost;
-                log_loss(&fenced, "released");
-                reset = self.reset_container(&org, &pod, &fenced).await;
-            }
             if let Err(err) = reset {
                 let mut tx = self.store.org_tx(&org).await?;
                 let failures = swarm_sandbox_slots::fail_reset(&mut tx, &fenced).await?;
@@ -2096,7 +2081,7 @@ impl SandboxService {
         let pods = self.pods(org);
         let container = manifest::slot_container(u32::try_from(slot.slot).unwrap_or(0));
         let req = ExecRequest {
-            command: checked(reset_argv(), identity(slot).as_ref()),
+            command: reset_argv(),
             cwd: None,
             env: Vec::new(),
             timeout_seconds: Some(RESET_TIMEOUT.as_secs()),
