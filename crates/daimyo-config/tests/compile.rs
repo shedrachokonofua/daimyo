@@ -2736,7 +2736,7 @@ async fn a_refused_or_undecodable_agent_cannot_keep_a_success() {
 
     // A reserved name is refused at its own generation.
     let mut reserved = live_echo("uid-r", 4, "30");
-    reserved.metadata.name = Some(daimyo_config::platform::RUNNER_AGENT.to_owned());
+    reserved.metadata.name = Some(daimyo_config::RUNNER_AGENT.to_owned());
     let writes = agent_writes(
         &store,
         &reserved,
