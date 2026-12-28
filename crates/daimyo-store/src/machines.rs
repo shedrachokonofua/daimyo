@@ -1358,46 +1358,12 @@ pub async fn apply_unstarted_queue_wait(
     let Some((entered_at, left_at)) = row else {
         return Ok(None);
     };
-    let moved: Option<(String, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "WITH span AS (
-             SELECT id, state,
-                    GREATEST($3 - GREATEST($2, waiting_since), interval '0') AS overlap,
-                    GREATEST(0, floor(extract(epoch FROM $3 - GREATEST($2, waiting_since)))::bigint) AS overlap_secs
-             FROM machine_instances WHERE id = $1
-         ),
-         shifted AS (
-             UPDATE machine_timers t
-             SET due_at = t.due_at + s.overlap
-             FROM span s
-             WHERE t.instance_id = s.id AND t.kind = 'timeout'
-             RETURNING t.instance_id, t.due_at
-         ),
-         bumped AS (
-             UPDATE machine_instances m
-             SET visit_queue_wait_secs = m.visit_queue_wait_secs + s.overlap_secs
-             FROM span s
-             WHERE m.id = s.id
-             RETURNING m.id
-         )
-         SELECT s.state, s.overlap_secs, sh.due_at
-         FROM span s
-         JOIN bumped b ON b.id = s.id
-         LEFT JOIN shifted sh ON sh.instance_id = s.id",
-    )
-    .bind(instance_id)
-    .bind(entered_at)
-    .bind(left_at)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let moved = crate::machine_wait::own(conn, instance_id, entered_at, left_at, false).await?;
     sqlx::query("UPDATE tasks SET queue_wait_applied = true WHERE id = $1")
         .bind(task)
         .execute(&mut *conn)
         .await?;
-    Ok(moved.map(|(state, waited_secs, due_at)| MovedDeadline {
-        state,
-        waited_secs,
-        due_at,
-    }))
+    Ok(Some(moved))
 }
 
 /// Facts needed to emit and deliver a state timeout event.

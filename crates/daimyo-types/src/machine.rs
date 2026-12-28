@@ -347,6 +347,9 @@ pub struct Capabilities {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct StateTimeout {
+    /// CEL over data for the board item whose serving turns pause this deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaits_item: Option<String>,
     /// How long after entry.
     pub after: Duration,
     /// The state entered when it fires.
@@ -557,6 +560,9 @@ pub enum Action {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTurnAction {
+    /// CEL for the board item this member serves. Empty means no link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
     /// Opt in to safe launch retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<TurnRetry>,

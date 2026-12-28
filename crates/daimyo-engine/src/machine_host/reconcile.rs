@@ -119,6 +119,18 @@ async fn tick_at(
                 let matches_visit =
                     state_name == instance.state && payload["visit"] == instance.snapshot["visit"];
                 if matches_visit {
+                    if let Some(expr) =
+                        instance.def["states"][&state_name]["timeout"]["awaitsItem"].as_str()
+                        && let Some(item) =
+                            daimyo_machine::eval::awaited_item(expr, &instance.snapshot["data"])
+                        && daimyo_store::machine_wait::hold_for_item(
+                            &mut tx, &instance, timer, &item,
+                        )
+                        .await
+                        .map_err(unavailable)?
+                    {
+                        continue;
+                    }
                     let meta = machines::timeout_meta(&mut tx, &instance)
                         .await
                         .map_err(unavailable)?;

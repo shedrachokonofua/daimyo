@@ -49,6 +49,7 @@ pub(super) async fn run_turn(
     principal: &Principal,
     row: &sessions::SessionRow,
     input: &Value,
+    item: Option<&str>,
     arrival: Arrival,
     key: &str,
     operation: Option<&OperationName>,
@@ -82,7 +83,7 @@ pub(super) async fn run_turn(
             }
             // The turn ended before the steer landed: it becomes the next turn.
         }
-        crate::session::queue_turn_inner(
+        let turn = crate::session::queue_turn_inner(
             deps,
             &mut sp,
             principal,
@@ -107,7 +108,16 @@ pub(super) async fn run_turn(
                 context,
             }),
         )
-        .await
+        .await?;
+        if let Some(item) = item
+            && !daimyo_store::machine_wait::link_serving_turn(&mut sp, turn.task.id.as_str(), item)
+                .await
+                .map_err(unavailable)?
+        {
+            return Err(Problem::new(ProblemKind::InvalidInput)
+                .with_detail("runTurn.item must be assigned to this swarm member"));
+        }
+        Ok(turn)
     }
     .await;
     match result {
@@ -352,6 +362,7 @@ async fn retry_launch(
         return Ok(true);
     }
     let Effect::RunTurn {
+        item,
         retry: Some(policy),
         input,
         model,
@@ -411,6 +422,7 @@ async fn retry_launch(
         &principal,
         &row,
         &input,
+        item.as_deref(),
         Arrival::Queue,
         &retry_key,
         Some(&op),

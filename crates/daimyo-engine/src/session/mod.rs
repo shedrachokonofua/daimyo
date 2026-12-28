@@ -752,17 +752,6 @@ impl Sessions {
             }
             None => None,
         };
-        if runtime_class(&compiled) == "molecule"
-            && daimyo_types::grant_scope::has_scoped_git_write_spec(
-                narrowed_grants
-                    .as_deref()
-                    .unwrap_or(compiled.grants.as_slice()),
-            )
-        {
-            return Err(Problem::new(ProblemKind::PolicyDenied)
-                .with_detail("scoped git write grants are unsupported on molecule runtime")
-                .with_extra("code", json!("scoped_git_unsupported_runtime")));
-        }
         if runtime_class(&compiled) == "molecule" && req.files.iter().any(|f| f.file_set.is_some())
         {
             return Err(Problem::new(ProblemKind::PolicyDenied)
@@ -968,10 +957,8 @@ impl Sessions {
         // lock on its own connection, and `append_in` holds that lock here
         // until commit, so the other order would wait on itself.
         let row = load_row(&mut tx, &id).await?;
-        let turn = if let Some(def) = compiled
-            .session_machine
-            .as_ref()
-            .or(sessions_spec.machine.as_ref())
+        let turn = if let Some((def, ceiling)) =
+            compiled_session_machine(&compiled, narrowed_grants.as_deref())
         {
             // A machine session (roadmap #2): the first message is the
             // machine's input and its first inbox item; the machine decides
@@ -979,19 +966,13 @@ impl Sessions {
             if first.is_some() {
                 authorize_session(&self.deps, principal, Action::SessionUse, &row, &caller).await?;
             }
-            let effective = narrowed_grants
-                .as_deref()
-                .unwrap_or(compiled.grants.as_slice());
             crate::machine_host::attach(
                 &self.deps,
                 &mut tx,
                 principal,
                 &row,
                 def,
-                crate::machine_host::ceiling(
-                    compiled.operations.iter().map(|op| op.name.to_string()),
-                    effective.iter().map(|g| g.name.clone()),
-                ),
+                ceiling,
                 first,
                 &req.idempotency_key,
             )
@@ -3530,6 +3511,28 @@ async fn agent_spec(conn: &mut PgConnection, req: &CreateSession) -> Result<Agen
         Problem::new(ProblemKind::Unavailable)
             .with_detail(format!("agent spec did not parse: {err}"))
     })
+}
+
+/// Selects the session machine and its capability ceiling from the endpoint's
+/// resolved compiled revision.
+///
+/// The compiler omits `sessionMachine` when a revision declares no machine, so
+/// a missing field never falls back to mutable `agents.spec` (which may hold a
+/// newer, rejected generation).
+pub(crate) fn compiled_session_machine<'a>(
+    compiled: &'a CompiledRevision,
+    narrowed_grants: Option<&[daimyo_types::crd::GrantSpec]>,
+) -> Option<(
+    &'a daimyo_types::machine::MachineDef,
+    daimyo_types::machine::Capabilities,
+)> {
+    let def = compiled.session_machine.as_ref()?;
+    let effective = narrowed_grants.unwrap_or(compiled.grants.as_slice());
+    let ceiling = crate::machine_host::ceiling(
+        compiled.operations.iter().map(|op| op.name.to_string()),
+        effective.iter().map(|g| g.name.clone()),
+    );
+    Some((def, ceiling))
 }
 
 pub(crate) fn require_operation<'a>(

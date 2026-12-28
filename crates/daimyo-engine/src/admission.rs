@@ -296,18 +296,15 @@ impl Admission {
                 .with_extra("expectedRevision", json!(expected.as_str()))
                 .with_extra("actualRevision", json!(revision.as_str())));
         }
-        let narrowed_grants = match &req.grant_scope {
-            Some(scope) => {
-                let narrowed = daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope)
-                    .map_err(|detail| {
-                        Problem::new(ProblemKind::PolicyDenied)
-                            .with_detail(detail)
-                            .with_extra("code", json!("grant_scope_denied"))
-                    })?;
-                Some(narrowed)
-            }
-            None => None,
-        };
+        if let Some(scope) = &req.grant_scope {
+            daimyo_types::grant_scope::narrow_grants(&compiled.grants, scope).map_err(
+                |detail| {
+                    Problem::new(ProblemKind::PolicyDenied)
+                        .with_detail(detail)
+                        .with_extra("code", json!("grant_scope_denied"))
+                },
+            )?;
+        }
         let operation = compiled
             .operations
             .iter()
@@ -501,17 +498,6 @@ impl Admission {
             .await
             .map_err(unavailable)?;
         let runtime = crate::session::runtime_class(&compiled);
-        if runtime == "molecule"
-            && daimyo_types::grant_scope::has_scoped_git_write_spec(
-                narrowed_grants
-                    .as_deref()
-                    .unwrap_or(compiled.grants.as_slice()),
-            )
-        {
-            return Err(Problem::new(ProblemKind::PolicyDenied)
-                .with_detail("scoped git write grants are unsupported on molecule runtime")
-                .with_extra("code", json!("scoped_git_unsupported_runtime")));
-        }
         if runtime == "molecule" && req.files.iter().any(|f| f.file_set.is_some()) {
             return Err(Problem::new(ProblemKind::PolicyDenied)
                 .with_detail("fileSet inputs are unsupported on molecule runtime")

@@ -41,13 +41,17 @@ macro_rules! unsaved {
 /// SQL: a session currently has a live supervised remote command job
 /// (`generation = 'engine'`, `kind = 'command'`). Such a slot must never be
 /// parked, saved as final, or released.
+///
+/// Takes the outer `swarm_sandbox_slots` table name or alias (never a bare
+/// column name) so `session_id` can never capture `session_jobs.session_id`
+/// inside the `EXISTS` subquery.
 macro_rules! live_remote_job {
-    ($session:literal) => {
+    ($table:literal) => {
         concat!(
             "EXISTS (SELECT 1 FROM session_jobs j ",
             "WHERE j.session_id = ",
-            $session,
-            " AND j.generation = 'engine' AND j.kind = 'command' ",
+            $table,
+            ".session_id AND j.generation = 'engine' AND j.kind = 'command' ",
             "AND j.state IN ('running', 'stopping'))"
         )
     };
@@ -92,7 +96,7 @@ macro_rules! spare_pods {
             FROM swarms sw JOIN sandboxes sp ON sp.id = sw.sandbox_pod \
             CROSS JOIN LATERAL ( \
                 SELECT bool_or(sh.state = 'bound' AND (sh.parked_at IS NULL OR ",
-            live_remote_job!("sh.session_id"),
+            live_remote_job!("sh"),
             ")) AS busy, \
                        bool_or(sh.state <> 'free') AS held, \
                        max(coalesce(sh.parked_at, sh.updated_at)) AS since \
@@ -564,11 +568,11 @@ async fn touch(conn: &mut PgConnection, swarm: &str, session: &str) -> Result<()
 /// command job is live for the session.
 pub async fn park(conn: &mut PgConnection, held: &Slot) -> Result<bool> {
     let parked = sqlx::query(concat!(
-        "UPDATE swarm_sandbox_slots SET parked_at = now(), updated_at = now() \
-         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
-           AND parked_at IS NULL AND calls = $4 \
+        "UPDATE swarm_sandbox_slots h SET parked_at = now(), updated_at = now() \
+         WHERE h.sandbox_id = $1 AND h.slot = $2 AND h.generation = $3 AND h.state = 'bound' \
+           AND h.parked_at IS NULL AND h.calls = $4 \
            AND NOT ",
-        live_remote_job!("session_id")
+        live_remote_job!("h")
     ))
     .bind(&held.sandbox_id)
     .bind(held.slot)
@@ -592,7 +596,7 @@ pub async fn park_cold(conn: &mut PgConnection) -> Result<u64> {
          FROM sessions s WHERE s.id = h.session_id AND s.state = 'cold' AND s.pod_handle IS NULL \
            AND h.state = 'bound' AND h.parked_at IS NULL \
            AND NOT ",
-        live_remote_job!("h.session_id")
+        live_remote_job!("h")
     ))
     .execute(conn)
     .await?
@@ -637,12 +641,12 @@ pub async fn mark_prepared(
 /// remote command job is still live for the session.
 pub async fn begin_release(conn: &mut PgConnection, held: &Slot) -> Result<Option<Slot>> {
     sqlx::query(concat!(
-        "UPDATE swarm_sandbox_slots SET state = 'releasing', generation = generation + 1, \
+        "UPDATE swarm_sandbox_slots h SET state = 'releasing', generation = generation + 1, \
          save_failures = 0, save_error = NULL, updated_at = now() \
-         WHERE sandbox_id = $1 AND slot = $2 AND generation = $3 AND state = 'bound' \
-           AND parked_at IS NOT DISTINCT FROM $4 \
+         WHERE h.sandbox_id = $1 AND h.slot = $2 AND h.generation = $3 AND h.state = 'bound' \
+           AND h.parked_at IS NOT DISTINCT FROM $4 \
            AND NOT ",
-        live_remote_job!("session_id"),
+        live_remote_job!("h"),
         " RETURNING ",
         slot_columns!()
     ))
@@ -855,18 +859,18 @@ pub async fn to_release(
          FROM swarm_sandbox_slots h LEFT JOIN sessions s ON s.id = h.session_id \
          JOIN swarms w ON w.id = h.swarm_id JOIN sandboxes p ON p.id = h.sandbox_id \
          WHERE ((h.state = 'bound' AND NOT ",
-        live_remote_job!("h.session_id"),
+        live_remote_job!("h"),
         " AND (s.id IS NULL OR s.state = 'closed' \
                                        OR s.swarm_id IS DISTINCT FROM h.swarm_id)) \
             OR (h.state = 'bound' AND p.state = 'ready' AND NOT ",
-        live_remote_job!("h.session_id"),
+        live_remote_job!("h"),
         " AND (w.state <> 'open' OR w.sandbox IS NULL \
                      OR p.class <> w.sandbox->>'class' OR ",
         draining!("now()"),
         ")) \
             OR (h.state = 'bound' AND p.state = 'ready' AND h.parked_at IS NOT NULL \
                 AND NOT ",
-        live_remote_job!("h.session_id"),
+        live_remote_job!("h"),
         " AND ( \
                 h.parked_at < now() - make_interval(secs => coalesce(w.sandbox_idle_s, 900)) \
                 OR (EXISTS (SELECT 1 FROM swarm_sandbox_waits o WHERE o.swarm_id = h.swarm_id \

@@ -749,7 +749,7 @@ fn machine_language_survives_agent_pruning() {
     let spec = &version_schema(crd, "v1alpha1").unwrap()["properties"]["spec"];
     let machine = &spec["properties"]["sessions"]["properties"]["machine"];
     let value = serde_json::json!({"initial":"start","derived":{"op":"input.op"},
-        "actionGroups":{"work":{"params":["name"],"actions":[{"runTurn":{"select":{"allowed":["say"],"expr":"local.name"},
+        "actionGroups":{"work":{"params":["name"],"actions":[{"runTurn":{"item":"data.request","select":{"allowed":["say"],"expr":"local.name"},
         "retry":{"attempts":2,"on":["start"],"backoff":{"initial":"1s","max":"5s"}}}}]}},
         "states":{"start":{"on":[{"event":{"kind":"message"},"let":[{"name":"op","value":"derived('op')"}],
         "actions":[{"use":{"group":"work","args":{"name":"local.op"}}}]}]}}});
@@ -758,7 +758,7 @@ fn machine_language_survives_agent_pruning() {
         let value = serde_json::json!({"version":2,"initial":"write","maxLifetime":"1h","onError":"done",
           "inputSchema":{"type":"object","properties":{"revision":{"type":"integer"}}},
           "workflowMemberOutputs":{"builder":{"work":{"type":"string"}}},
-          "states":{"write":{"timeout":{"after":"10m","to":"done"},"enter":[{"call":{
+          "states":{"write":{"timeout":{"after":"10m","to":"done","awaitsItem":"data.request"},"enter":[{"call":{
            "grant":"api","method":"PUT","mutation":{"kind":"deduplicated","generation":generation,
            "resource":"'doc'","operation":"update","inputs":"input"}}}]},"done":{"terminal":true}}});
         check_spec::<daimyo_types::machine::MachineDef>(&value, machine).unwrap();

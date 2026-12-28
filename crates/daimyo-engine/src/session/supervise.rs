@@ -5726,17 +5726,6 @@ impl Guard {
             self.grants_checked_revision = candidate;
             return Ok(None);
         }
-        if crate::supervisor::launch_runtime(&self.compiled) == daimyo_launcher::Runtime::Molecule
-            && daimyo_types::grant_scope::has_scoped_git_write_spec(&compiled.grants)
-        {
-            warn!(
-                session = %self.row.id,
-                revision = %candidate,
-                "skipping live grant refresh with scoped git write on molecule runtime"
-            );
-            self.grants_checked_revision = candidate;
-            return Ok(None);
-        }
         Ok(Some(GrantRefresh {
             revision: candidate,
             compiled,

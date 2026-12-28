@@ -1642,6 +1642,10 @@ spec:
                                         description: CEL for the turn input; the triggering event's payload when absent.
                                         nullable: true
                                         type: string
+                                      item:
+                                        description: CEL for the board item this member serves. Empty means no link.
+                                        nullable: true
+                                        type: string
                                       operation:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
@@ -3570,6 +3574,10 @@ spec:
                                         description: CEL for the turn input; the triggering event's payload when absent.
                                         nullable: true
                                         type: string
+                                      item:
+                                        description: CEL for the board item this member serves. Empty means no link.
+                                        nullable: true
+                                        type: string
                                       operation:
                                         description: Operation; the state's operation when absent.
                                         nullable: true
@@ -4268,6 +4276,10 @@ spec:
                                               description: CEL for the turn input; the triggering event's payload when absent.
                                               nullable: true
                                               type: string
+                                            item:
+                                              description: CEL for the board item this member serves. Empty means no link.
+                                              nullable: true
+                                              type: string
                                             operation:
                                               description: Operation; the state's operation when absent.
                                               nullable: true
@@ -4584,6 +4596,10 @@ spec:
                                 after:
                                   description: How long after entry.
                                   pattern: ^[0-9]+(s|m|h|d)$
+                                  type: string
+                                awaitsItem:
+                                  description: CEL over data for the board item whose serving turns pause this deadline.
+                                  nullable: true
                                   type: string
                                 to:
                                   description: The state entered when it fires.
