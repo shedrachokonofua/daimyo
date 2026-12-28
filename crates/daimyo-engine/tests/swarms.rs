@@ -10384,3 +10384,219 @@ async fn removed_workflow_member_is_skipped_unless_named_on_upgrade() {
     assert_eq!(failure["reason"], "member_refused");
     assert_eq!(failure["detail"], "workflow cicada-rollout does not exist");
 }
+
+#[tokio::test]
+async fn parked_events_past_pending_limit_never_starve_or_livelock() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "waiting",
+            "states": {
+                "waiting": {
+                    "messages": "defer",
+                    "on": [
+                        {"event": {"kind": "board", "name": "done"}, "to": "done"},
+                        {"event": {"kind": "signal", "name": "listen"}, "to": "listening"}
+                    ]
+                },
+                "listening": {
+                    "on": [
+                        {"event": {"kind": "external", "name": "pushes"}, "to": "heard"}
+                    ]
+                },
+                "heard": {"terminal": true},
+                "done": {"terminal": true}
+            }
+        }
+    }))
+    .unwrap();
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let instance_id = attached.instance_id;
+
+    // Seed more than PENDING_LIMIT (256) parked external items ahead of any
+    // runnable event.
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    for i in 0..270 {
+        daimyo_store::machines::deliver(
+            &mut tx,
+            &instance_id,
+            ORG,
+            &daimyo_store::machines::NewItem {
+                id: ulid::Ulid::generate().to_string(),
+                kind: "external".into(),
+                name: Some("gitlab".into()),
+                payload: json!({"i": i}),
+                author_kind: "service".into(),
+                trust: "external".into(),
+                sender: Some("trigger:gitlab".into()),
+                hop: 0,
+                dedupe_key: Some(format!("gitlab:{i}")),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    // When nothing runnable follows the parked prefix, pump clears needs_pump
+    // instead of spinning forever.
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    let inst = daimyo_store::machines::get(&mut conn, &instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !inst.needs_pump,
+        "parked prefix must not livelock needs_pump"
+    );
+
+    // A runnable board/done arriving behind all 270 parked rows is still seen
+    // and processed immediately.
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::machines::deliver(
+        &mut tx,
+        &instance_id,
+        ORG,
+        &daimyo_store::machines::NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: "board".into(),
+            name: Some("done".into()),
+            payload: json!({"item": {"status": "done"}}),
+            author_kind: "engine".into(),
+            trust: "private".into(),
+            sender: None,
+            hop: 0,
+            dedupe_key: Some("board-done:after-270".into()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let inst = daimyo_store::machines::get(&mut conn, &instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inst.state, "done");
+
+    // An external event handled in a later state stays deferred while in
+    // `waiting`, then is consumed once the machine transitions to `listening`.
+    let swarm2 = h
+        .swarms()
+        .create(
+            &h.owner(),
+            &CreateSwarm {
+                org: h.org.clone(),
+                project: h.project.clone(),
+                idempotency_key: "k-deferred-ext".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let attached2 = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm2.id, &spec)
+        .await
+        .unwrap();
+    let inst2 = attached2.instance_id;
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::machines::deliver(
+        &mut tx,
+        &inst2,
+        ORG,
+        &daimyo_store::machines::NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: "external".into(),
+            name: Some("pushes".into()),
+            payload: json!({"ok": true}),
+            author_kind: "service".into(),
+            trust: "external".into(),
+            sender: None,
+            hop: 0,
+            dedupe_key: Some("push:1".into()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(
+        daimyo_store::machines::pending_count(&mut conn, &inst2)
+            .await
+            .unwrap(),
+        1,
+        "external event handled in another state stays pending"
+    );
+    let mut tx = h.deps.store.engine_tx().await.unwrap();
+    daimyo_store::machines::deliver(
+        &mut tx,
+        &inst2,
+        ORG,
+        &daimyo_store::machines::NewItem {
+            id: ulid::Ulid::generate().to_string(),
+            kind: "signal".into(),
+            name: Some("listen".into()),
+            payload: json!({}),
+            author_kind: "user".into(),
+            trust: "private".into(),
+            sender: None,
+            hop: 0,
+            dedupe_key: Some("sig:listen".into()),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let inst2_row = daimyo_store::machines::get(&mut conn, &inst2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inst2_row.state, "heard");
+}
+
+#[tokio::test]
+async fn closing_a_swarm_without_closing_handler_leaves_no_pending_inbox() {
+    let h = SwarmHarness::new().await;
+    let swarm = board_swarm(&h, false).await;
+    let spec: daimyo_engine::swarm::machine::SwarmMachineSpec = serde_json::from_value(json!({
+        "machine": {
+            "initial": "waiting",
+            "states": {"waiting": {"on": []}}
+        }
+    }))
+    .unwrap();
+    let attached = h
+        .swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    h.swarms().close(&h.owner(), &swarm.id).await.unwrap();
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    assert_eq!(
+        daimyo_store::machines::pending_count(&mut conn, &attached.instance_id)
+            .await
+            .unwrap(),
+        0
+    );
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, reason FROM machine_inbox WHERE instance_id = $1 AND kind = 'external' AND name = 'closing'",
+    )
+    .bind(&attached.instance_id)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        row,
+        ("rejected".to_owned(), Some("host closing".to_owned()))
+    );
+}

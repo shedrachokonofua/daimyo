@@ -110,6 +110,19 @@ impl MachineDef {
     pub fn hop_limit(&self) -> u32 {
         self.hop_limit.unwrap_or(DEFAULT_HOP_LIMIT)
     }
+
+    /// Whether any state in this definition declares a handler matching
+    /// `(kind, name)` (ignoring guards, senders and filters).
+    pub fn handles_event(&self, kind: EventKind, name: Option<&str>) -> bool {
+        self.states.values().any(|state| {
+            state.on.iter().any(|h| {
+                h.event.kind == kind
+                    && h.event.name.as_deref().is_none_or(|pattern| {
+                        name.is_some_and(|n| daimyo_kernel::caps::covers(pattern, n))
+                    })
+            })
+        })
+    }
 }
 
 /// Typed machine `data` (#4): a JSON Schema every committed value must
@@ -980,6 +993,50 @@ mod tests {
             AuthorKind::parse(AuthorKind::Machine.as_str()),
             Some(AuthorKind::Machine)
         );
+    }
+
+    #[test]
+    fn handles_event_matches_across_states_and_globs() {
+        let def: MachineDef = serde_json::from_value(serde_json::json!({
+            "initial": "waiting",
+            "states": {
+                "waiting": {
+                    "messages": "defer",
+                    "on": [{"event": {"kind": "signal", "name": "go"}, "to": "listening"}]
+                },
+                "listening": {
+                    "on": [
+                        {"event": {"kind": "external", "name": "idle"}},
+                        {"event": {"kind": "external", "name": "swarm.*"}}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert!(def.handles_event(EventKind::External, Some("idle")));
+        assert!(def.handles_event(EventKind::External, Some("swarm.closed")));
+        assert!(!def.handles_event(EventKind::External, Some("closing")));
+        assert!(!def.handles_event(EventKind::External, None));
+
+        let unnamed: MachineDef = serde_json::from_value(serde_json::json!({
+            "initial": "only",
+            "states": {
+                "only": {"on": [{"event": {"kind": "external"}}]}
+            }
+        }))
+        .unwrap();
+        assert!(unnamed.handles_event(EventKind::External, Some("anything")));
+        assert!(unnamed.handles_event(EventKind::External, None));
+
+        let none: MachineDef = serde_json::from_value(serde_json::json!({
+            "initial": "only",
+            "states": {
+                "only": {"on": [{"event": {"kind": "board", "name": "done"}}]}
+            }
+        }))
+        .unwrap();
+        assert!(!none.handles_event(EventKind::External, Some("idle")));
+        assert!(none.handles_event(EventKind::Board, Some("done")));
     }
 }
 
