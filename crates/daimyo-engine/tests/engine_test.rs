@@ -7948,15 +7948,18 @@ async fn revoking_running_task_and_hot_session_fences_live_pod_and_prevents_star
     );
 }
 
-/// 1.5: ref-scoped Git write grants must be refused on the Molecule runtime at
-/// admission AND refused before credential installation on any legacy sidecar
+/// 1.5: scoped Git write grants are admitted on Molecule and Pod runtimes,
+/// and refused before credential installation on any legacy runner or sidecar
 /// that does not advertise `scoped-git-writes`.
 #[tokio::test]
 async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let harness = Harness::new(None).await;
     let principal = harness.principal();
 
-    // 1. Seed a Molecule agent with a scoped Git write grant -> admission must fail 403!
+    // 1. Seed a Molecule agent with a scoped Git write grant (including
+    //    `allowPushOptions: false`). Admission succeeds; launch against a
+    //    legacy backend that does not advertise `scoped-git-writes` MUST fail
+    //    start without installing the scoped Git grant.
     let mol_agent = "mol-scoped";
     {
         let mut conn = harness.store.engine_conn().await.unwrap();
@@ -7981,7 +7984,7 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
                 refs: Some(vec!["refs/heads/cicada/*".to_owned()]),
                 expected_old_sha: None,
                 fast_forward_only: false,
-                allow_push_options: None,
+                allow_push_options: Some(false),
             }),
             http: None,
             mcp: None,
@@ -8044,15 +8047,10 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let admission = Admission::new(harness.deps(Duration::from_secs(30)));
     let mut mol_req = harness.request(mol_agent, json!({"n": 1}));
     mol_req.idempotency_key = "mol-scoped-1".to_owned();
-    let mol_err = admission
+    let mol_created = admission
         .create_task(&principal, &mol_req)
         .await
-        .expect_err("molecule runtime must refuse scoped git write grant");
-    assert_eq!(mol_err.kind, ProblemKind::PolicyDenied);
-    assert_eq!(
-        mol_err.extra.get("code").and_then(Value::as_str),
-        Some("scoped_git_unsupported_runtime")
-    );
+        .expect("molecule runtime admits scoped git write grant and gates on capability");
 
     // 2. Seed a Pod agent with a scoped Git write grant and run it against a
     //    FakeBackend simulating a legacy sidecar (`with_legacy_sidecar`).
@@ -8184,6 +8182,20 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     let shutdown = CancellationToken::new();
     let handle = tokio::spawn(Engine::new(legacy_deps.clone()).run(shutdown.clone()));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mol_ended = loop {
+        let view = legacy_admission
+            .get(&principal, &mol_created.id)
+            .await
+            .unwrap();
+        if view.state.is_terminal() {
+            break view;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "molecule task did not fail"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     let ended = loop {
         let view = legacy_admission.get(&principal, &created.id).await.unwrap();
         if view.state.is_terminal() {
@@ -8195,6 +8207,15 @@ async fn scoped_git_grant_refused_on_molecule_and_legacy_sidecar() {
     shutdown.cancel();
     let _ = handle.await;
 
+    assert_eq!(mol_ended.state, TaskState::Failed);
+    assert!(
+        mol_ended
+            .failure_message
+            .as_deref()
+            .is_some_and(|m| m.contains("scoped-git-writes")),
+        "expected legacy runner refusal message for molecule, got {:?}",
+        mol_ended.failure_message
+    );
     assert_eq!(ended.state, TaskState::Failed);
     assert!(
         ended
