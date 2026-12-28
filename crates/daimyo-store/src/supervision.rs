@@ -10,10 +10,35 @@ pub async fn fault(
     code: &str,
     event: Option<&str>,
 ) -> Result<()> {
+    latch(conn, id, code, event, None).await
+}
+
+/// The [`fault`] latch for a dead-lettered event, with why when it is known.
+///
+/// `cause` is the serialized `daimyo_machine::Cause` (`reasonCode`, `grant`).
+/// The fault leaves the database through alerts and notices, so nothing else
+/// may be passed here: no error text, event data or expression.
+pub async fn dead_letter(
+    conn: &mut PgConnection,
+    id: &str,
+    event: &str,
+    cause: Option<&Value>,
+) -> Result<()> {
+    latch(conn, id, "deadLetter", Some(event), cause).await
+}
+
+async fn latch(
+    conn: &mut PgConnection,
+    id: &str,
+    code: &str,
+    event: Option<&str>,
+    cause: Option<&Value>,
+) -> Result<()> {
     sqlx::query("UPDATE machine_instances SET status='faulted',needs_pump=false,version=version+1,
-        fault=jsonb_build_object('code',$2::text,'eventId',$3::text,'state',state,'journal',journal_seq,'at',now()),
+        fault=coalesce($4::jsonb,'{}'::jsonb) || jsonb_build_object('code',$2::text,'eventId',$3::text,'state',state,'journal',journal_seq,'at',now()),
         updated_at=now() WHERE id=$1 AND status='active'")
-        .bind(id).bind(crate::jsonb::text(code).as_ref()).bind(crate::jsonb::text_opt(event).as_deref()).execute(conn).await?;
+        .bind(id).bind(crate::jsonb::text(code).as_ref()).bind(crate::jsonb::text_opt(event).as_deref())
+        .bind(cause).execute(conn).await?;
     Ok(())
 }
 

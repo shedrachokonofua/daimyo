@@ -1750,13 +1750,18 @@ pub struct MemberProjection {
     pub machine_status: Option<String>,
     /// The turn its machine waits on.
     pub turn_task: Option<String>,
+    /// When the latest turn of this session that succeeded ended; `null`
+    /// until one has. A failed or unfinished turn never sets it.
+    pub last_successful_turn_at: Option<DateTime<Utc>>,
 }
 
 /// The open members of a swarm with their machine state (#11).
 pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<MemberProjection>> {
     let rows = sqlx::query(
         "SELECT s.swarm_alias, s.agent, s.id, s.state, s.last_activity_at, mi.state AS machine_state, \
-         mi.status AS machine_status, mi.turn_task FROM sessions s \
+         mi.status AS machine_status, mi.turn_task, \
+         (SELECT max(t.ended_at) FROM tasks t WHERE t.session_id = s.id AND t.turn IS NOT NULL \
+             AND t.state = 'succeeded') AS last_successful_turn_at FROM sessions s \
          LEFT JOIN machine_instances mi ON mi.host_kind = 'session' AND mi.host_id = s.id \
          WHERE s.swarm_id = $1 AND s.state <> 'closed' AND s.swarm_alias IS NOT NULL \
          ORDER BY s.swarm_alias",
@@ -1775,6 +1780,7 @@ pub async fn swarm_members(conn: &mut PgConnection, swarm: &str) -> Result<Vec<M
                 machine_state: row.try_get("machine_state")?,
                 machine_status: row.try_get("machine_status")?,
                 turn_task: row.try_get("turn_task")?,
+                last_successful_turn_at: row.try_get("last_successful_turn_at")?,
             })
         })
         .collect()
