@@ -662,7 +662,7 @@ async fn poll_live_remote_jobs_settles_missing_job_as_lost_after_grace() {
     let mut conn = store.engine_conn().await.unwrap();
     sqlx::query(
         "INSERT INTO sessions (id, org_id, project, agent, revision, turn_operation, owner, swarm_id, swarm_alias, state, idle_ttl_s, max_lifetime_s, expires_at) \
-         VALUES ($1, 'acme', 'p', 'a', 'r1', 'turn', 'user:test', 'sw', 'builder-2', 'hot', 60, 600, now() + interval '1 hour')",
+         VALUES ($1, 'acme', 'proj', 'builder', 'r-1', 'turn', 'user:test', 'sw', 'builder-2', 'hot', 60, 600, now() + interval '1 hour')",
     )
     .bind(&sid_str)
     .execute(&mut *conn)
