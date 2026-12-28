@@ -1,5 +1,6 @@
-//! `daimyo-molecule [--config <path>] [--precompile <dir>]`: serves the
-//! molecule runner or precompiles its wasm components into `.cwasm` caches.
+//! `daimyo-molecule [--config <path>] [--precompile <dir>] [--verify-launch ...]`:
+//! serves the molecule runner, precompiles its wasm components into `.cwasm`
+//! caches, or runs a loopback cold-launch verification gate.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,6 +12,9 @@ use daimyo_molecule::api::{App, router};
 use daimyo_molecule::config::{DEFAULT_PATH, PATH_ENV, RunnerConfig};
 use daimyo_molecule::metrics;
 use daimyo_molecule::pool::Pool;
+use daimyo_molecule::verify::{
+    DEFAULT_ORGS, VerifyOptions, parse_orgs, read_component_pin_file, verify_cold_launch,
+};
 use tokio::sync::watch;
 
 /// The molecule runner.
@@ -22,8 +26,32 @@ struct Args {
     config: PathBuf,
     /// Precompile every command and agent `.wasm` under this directory into
     /// `.cwasm` cache files using the runner's exact wasmtime config and exit.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "verify_launch")]
     precompile: Option<PathBuf>,
+    /// Start a loopback runner and verify a real cold launch (plus a real turn
+    /// against a loopback mock model and 409 refusal of a missing digest) for
+    /// every requested organization, then exit.
+    #[arg(long)]
+    verify_launch: bool,
+    /// Component directory used with `--verify-launch`.
+    #[arg(long, default_value = "/opt/molecule/components")]
+    components: PathBuf,
+    /// Expected primary component pin (`molecule-agent@sha256:<64 hex>`) for
+    /// `--verify-launch`.
+    #[arg(long, conflicts_with = "expect_agent_file")]
+    expect_agent: Option<String>,
+    /// File containing the expected primary component pin for `--verify-launch`.
+    #[arg(long)]
+    expect_agent_file: Option<PathBuf>,
+    /// Comma-separated organizations to exercise under `--verify-launch`.
+    #[arg(long, default_value_t = DEFAULT_ORGS.join(","))]
+    orgs: String,
+    /// Optional base directory for temporary `--verify-launch` run state.
+    #[arg(long)]
+    runs: Option<PathBuf>,
+    /// Optional output path for the `--verify-launch` JSON report.
+    #[arg(long)]
+    write_report: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -57,6 +85,33 @@ async fn main() -> ExitCode {
         return code;
     }
 
+    if args.verify_launch {
+        let telemetry = daimyo_telemetry::init("daimyo-molecule", None);
+        let started = std::time::Instant::now();
+        let code = match run_verify_launch(&args).await {
+            Ok(report) => {
+                tracing::info!(
+                    agent_component = %report.agent_component,
+                    previous_agent_component = ?report.previous_agent_component,
+                    orgs = ?report.orgs,
+                    checks = report.checks.len(),
+                    verify_ms = started.elapsed().as_millis() as u64,
+                    "cold-launch verification passed"
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    "cold-launch verification failed"
+                );
+                ExitCode::FAILURE
+            }
+        };
+        let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
+        return code;
+    }
+
     let endpoint = std::env::var(daimyo_types::contract::env::OTLP_TRACES_ENDPOINT).ok();
     let telemetry = daimyo_telemetry::init("daimyo-molecule", endpoint.as_deref());
     let code = match serve(args).await {
@@ -68,6 +123,30 @@ async fn main() -> ExitCode {
     };
     let _ = tokio::task::spawn_blocking(move || telemetry.shutdown()).await;
     code
+}
+
+async fn run_verify_launch(args: &Args) -> anyhow::Result<daimyo_molecule::verify::VerifyReport> {
+    let expect_agent = match (&args.expect_agent, &args.expect_agent_file) {
+        (Some(pin), None) => pin.clone(),
+        (None, Some(path)) => read_component_pin_file(path)?,
+        (None, None) => read_component_pin_file(
+            &args
+                .components
+                .join("agents")
+                .join(daimyo_molecule::verify::PRIMARY_COMPONENT_PIN),
+        )?,
+        (Some(_), Some(_)) => anyhow::bail!("pass either --expect-agent or --expect-agent-file"),
+    };
+    let orgs = parse_orgs(&args.orgs)?;
+    verify_cold_launch(VerifyOptions {
+        components: args.components.clone(),
+        expect_agent,
+        orgs,
+        runs: args.runs.clone(),
+        execute_turn: true,
+        write_report: args.write_report.clone(),
+    })
+    .await
 }
 
 async fn serve(args: Args) -> anyhow::Result<()> {

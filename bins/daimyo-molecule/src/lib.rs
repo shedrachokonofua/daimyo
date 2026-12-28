@@ -36,3 +36,4 @@ pub mod sandbox;
 pub mod stores;
 pub mod swarm;
 pub mod swarm_sandbox;
+pub mod verify;
