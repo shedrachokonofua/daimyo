@@ -32,6 +32,7 @@ good eventually happens, under the fairness stated in *Assumptions*).
 | INV-INBOX-6 | S+L | Every outbox effect a commit records is applied at least once and its application is idempotent (`(instance, journal_seq, ordinal)`); a crash between commit and dispatch replays it; an effect failing `EFFECT_ATTEMPTS` times is settled failed, not retried forever. | `machines.rs` `claim_effects`, `finish_effect`; `machine_host/reconcile.rs` `apply_outboxed` |
 | INV-INBOX-7 | S | Edge selection is deterministic: the first edge (in declaration order) whose guard passes is taken; an absent guard passes; a guard error is an error, never a silent skip. | `daimyo-kernel/src/edges.rs` `first_passing` (CEL evaluation: `daimyo-machine/src/edges.rs`) |
 | INV-INBOX-8 | S | Transition budget: a non-terminal transition taken with `transitions ≥ maxTransitions` lands on `onLimit` (when it differs from the current state) or fails; a terminal target is always allowed. | `daimyo-kernel/src/edges.rs` `budgeted` |
+| INV-INBOX-9 | A state excludes the union of its own and assigned item queue waits within the visit. Timer claim checks durable lease or exit records before delivery. | `machine_wait`, `machine_host::reconcile` | `swarms::delegated_wait_*` |
 
 | ID | K | T | P | P19 | V | CI |
 |---|---|---|---|---|---|---|

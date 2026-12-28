@@ -105,6 +105,30 @@ retries and launch retries) add together. A turn that leaves the line without
 starting (withdrawn, canceled, or `no_place`) also excludes its overlapping
 wait before `turnEnded` is delivered, so a stale timeout cannot race `turnEnded`.
 
+A state can also wait for a board item. For example, bind the item id with
+`requestBoard.bind: requestItemId` and set this timeout on the requesting state:
+
+```yaml
+timeout:
+  after: 8h
+  to: expired
+  awaitsItem: 'has(data.requestItemId) ? data.requestItemId : ""'
+```
+
+The assigned member sets `runTurn: {item: data.itemId}` with the same id.
+`item` evaluates in the normal action scope. An absent or empty string means
+no link. An invalid assignment or another swarm fails admission. The worker
+machine view exposes `servedItemId` and retries retain the id.
+
+Daimyo evaluates `awaitsItem` against `data` when it checks a due timeout.
+Missing data or an empty string gives no credit. Only the assigned member's
+verified group queue wait counts. An unclaimed item, a busy member without a
+queued turn, or a turn that joins after expiry cannot extend the deadline.
+Daimyo counts overlapping waits once, including the machine's own turns.
+The first hold for each task in a visit logs `machine state deadline held for awaited item`
+with `instance`, `state`, `item` and `task`. The total appears in `queueWaitSecs`.
+Upgrade all servers before publishing definitions that use these fields.
+
 A machine-awaited turn that waits at least 2 days (or twice the group's
 `overdueAfter` when longer) ends `failed` with failure reason `no_place` and an
 `error` starting with `no_place:`. For any turn that waited for a place, `turnEnded`

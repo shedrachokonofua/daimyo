@@ -15527,55 +15527,7 @@ async fn turns_in_a_lease_group_run_one_at_a_time() {
     filler.await.unwrap();
 }
 
-/// Captures structured tracing events as JSON-like field maps for assertions
-/// on `machine state timeout fired` and related logs.
-#[derive(Clone, Default)]
-struct LogCapture(Arc<std::sync::Mutex<Vec<serde_json::Map<String, Value>>>>);
-
-impl LogCapture {
-    fn events(&self, message: &str) -> Vec<serde_json::Map<String, Value>> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|m| m.get("message").and_then(Value::as_str) == Some(message))
-            .cloned()
-            .collect()
-    }
-}
-
-struct JsonMapVisitor<'a>(&'a mut serde_json::Map<String, Value>);
-
-impl tracing::field::Visit for JsonMapVisitor<'_> {
-    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        self.0.insert(field.name().to_owned(), json!(value));
-    }
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.0.insert(field.name().to_owned(), json!(value));
-    }
-    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        self.0.insert(field.name().to_owned(), json!(value));
-    }
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.0.insert(field.name().to_owned(), json!(value));
-    }
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_owned(), json!(format!("{value:?}")));
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for LogCapture {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let mut map = serde_json::Map::new();
-        event.record(&mut JsonMapVisitor(&mut map));
-        self.0.lock().unwrap().push(map);
-    }
-}
+use support::log::LogCapture;
 
 async fn set_turn_group(harness: &Harness, capacity: u32, overdue_after: Option<&str>) {
     let mut group = json!({"capacity": capacity, "projects": [PROJECT], "lifetime": "turn"});

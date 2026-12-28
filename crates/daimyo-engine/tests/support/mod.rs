@@ -7,6 +7,7 @@
 
 // Each integration-test binary uses a different subset of this shared fixture.
 #![allow(dead_code)]
+pub mod log;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
