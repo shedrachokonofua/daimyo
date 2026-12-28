@@ -1577,3 +1577,31 @@ fn old_snapshot_without_timed_out_loads() {
     .unwrap();
     assert!(!has_timed_out(&def, &snap));
 }
+
+#[test]
+fn board_links_resolve_from_data_and_survive_retry_serialization() {
+    use daimyo_machine::eval::awaited_item;
+    let expr = "has(data.request) ? data.request : ''";
+    assert_eq!(awaited_item(expr, &json!({})), None);
+    assert_eq!(awaited_item("data.request", &json!({})), None);
+    let def = serde_json::from_value(json!({
+        "initial":"working", "data":{"initial":{"request":"input.id"}},
+        "states":{"working":{"enter":[{"runTurn":{"item":"data.request"}}],
+            "timeout":{"after":"8h","awaitsItem":expr,"to":"expired"}},
+            "expired":{"terminal":true}}
+    }))
+    .unwrap();
+    let h = Harness::start(def, json!({"id":"item-a"})).unwrap();
+    assert_eq!(awaited_item(expr, h.data()).as_deref(), Some("item-a"));
+    let mut pinned = serde_json::to_value(h.turns()[0]).unwrap();
+    assert_eq!(pinned["item"], "item-a");
+    assert_eq!(
+        &serde_json::from_value::<Effect>(pinned.clone()).unwrap(),
+        h.turns()[0]
+    );
+    pinned.as_object_mut().unwrap().remove("item");
+    assert!(matches!(
+        serde_json::from_value::<Effect>(pinned).unwrap(),
+        Effect::RunTurn { item: None, .. }
+    ));
+}
