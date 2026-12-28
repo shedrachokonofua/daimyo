@@ -114,6 +114,9 @@ pub struct MachineView {
     /// The turn the machine waits on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_task: Option<String>,
+    /// Board item served by this turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub served_item_id: Option<String>,
     /// Current launch attempt, logical effect key and scheduled retry time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_attempt: Option<Value>,
@@ -337,6 +340,10 @@ pub(crate) async fn view_of(
         transitions: snap.transitions,
         turn_in_flight: snap.turn_in_flight,
         turn_task: instance.turn_task.clone(),
+        served_item_id: match instance.turn_task.as_deref() {
+            Some(task) => daimyo_store::machine_wait::served_item(conn, &instance.org_id, task).await.map_err(unavailable)?,
+            None => None,
+        },
         turn_attempt:match instance.turn_task.as_deref(){
             Some(task) if instance.status=="active"=>machines::attempt_progress(conn,task).await.map_err(unavailable)?,
             _=>None,

@@ -101,6 +101,25 @@ struct SwarmHarness {
 }
 
 impl SwarmHarness {
+    fn engine(store: Store, broker: Arc<Broker>) -> Arc<EngineDeps> {
+        let cfg = EngineConfig::default();
+        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
+        Arc::new(EngineDeps {
+            store,
+            live: None,
+            backend: Arc::new(FakeBackend::new()),
+            broker,
+            authz: Arc::new(BaselineAuthz),
+            archive: None,
+            sandbox: None,
+            workflow: None,
+            a2a_http: reqwest::Client::new(),
+            metrics: Metrics::new(),
+            cfg,
+            search,
+        })
+    }
+
     async fn new() -> Self {
         let db = daimyo_store::TestDatabase::create(&base_url())
             .await
@@ -220,23 +239,7 @@ impl SwarmHarness {
             ),
             Arc::new(StaticSecrets::new()),
         ));
-        let cfg = EngineConfig::default();
-        let search = daimyo_engine::postgres_search_backend(store.share(), broker.clone(), &cfg);
-        let deps = Arc::new(EngineDeps {
-            store,
-            live: None,
-            backend: Arc::new(FakeBackend::new()),
-            broker,
-            authz: Arc::new(BaselineAuthz),
-            archive: None,
-            sandbox: None,
-            workflow: None,
-            a2a_http: reqwest::Client::new(),
-            metrics: Metrics::new(),
-            cfg,
-            search,
-        });
-
+        let deps = Self::engine(store, broker);
         Self {
             _db: db,
             owner_url,
@@ -10599,4 +10602,205 @@ async fn closing_a_swarm_without_closing_handler_leaves_no_pending_inbox() {
         row,
         ("rejected".to_owned(), Some("host closing".to_owned()))
     );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Service {
+    Linked,
+    Unclaimed,
+    NoLink,
+    OtherItem,
+    Reassigned,
+    Late,
+    Legacy,
+}
+
+async fn delegated_wait(hours: i64, service: Service, cancel: bool) {
+    use daimyo_store::lease_groups::{self, Standing};
+    use daimyo_types::ids::TaskId;
+    use tracing_subscriber::prelude::*;
+    let capture = support::log::LogCapture::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+    let mut h = SwarmHarness::new().await;
+    let mut conn = PgConnection::connect(&h.owner_url).await.unwrap();
+    sqlx::query("UPDATE orgs SET spec=spec || $1")
+        .bind(
+            json!({"leaseGroups":{"agents":{"capacity":1,"projects":[PROJECT],"lifetime":"turn"}}}),
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let linked = !matches!(service, Service::Legacy | Service::NoLink);
+    let mut turn = json!({"input":"{'work':true}"});
+    if linked {
+        turn["item"] = json!("event.payload.item.id");
+    }
+    give_auth_a_machine(
+        &h,
+        json!({"initial":"idle","states":{"idle":{"messages":"defer","on":[
+            {"event":{"kind":"board","name":"created"},"actions":[{"runTurn":turn}]}
+        ]}}}),
+    )
+    .await;
+    let swarm = board_swarm(&h, false).await;
+    let mut request = json!({"title":"review","bind":"request"});
+    if service != Service::Unclaimed {
+        request["assignee"] = json!("auth");
+    }
+    let mut timeout = json!({"after":format!("{hours}h"),"to":"expired"});
+    if service != Service::Legacy {
+        timeout["awaitsItem"] = json!(if service == Service::OtherItem {
+            "'other'"
+        } else {
+            "has(data.request) ? data.request : ''"
+        });
+    }
+    let spec = serde_json::from_value(json!({"machine":{"initial":"waiting","states":{
+        "waiting":{"enter":[{"requestBoard":request}],"timeout":timeout},"expired":{}
+    }}}))
+    .unwrap();
+    h.swarms()
+        .attach_machine(&h.owner(), &swarm.id, &spec)
+        .await
+        .unwrap();
+    let auth = &swarm
+        .members
+        .iter()
+        .find(|m| m.alias == "auth")
+        .unwrap()
+        .session_id;
+    for _ in 0..10 {
+        daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    }
+    let parent = h.swarms().machine(&h.owner(), &swarm.id).await.unwrap();
+    let item = parent.data["request"].as_str().unwrap();
+    let id = &parent.instance_id;
+    let mut task = None;
+    if service != Service::Unclaimed {
+        let worker = h.sessions().machine(&h.owner(), auth).await.unwrap();
+        assert_eq!(worker.served_item_id.as_deref(), linked.then_some(item));
+        let t: TaskId = worker.turn_task.unwrap().parse().unwrap();
+        assert_eq!(
+            lease_groups::stand(&mut conn, &t).await.unwrap(),
+            Standing::Wait
+        );
+        if service == Service::Reassigned {
+            sqlx::query("UPDATE board_items SET assignee='recon' WHERE id=$1")
+                .bind(item)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+        task = Some(t);
+    }
+    let mut tx = conn.begin().await.unwrap();
+    sqlx::query("UPDATE machine_instances SET waiting_since=now()-interval '9 hours 30 minutes' WHERE id=$1").bind(id).execute(&mut *tx).await.unwrap();
+    sqlx::query("UPDATE machine_timers SET due_at=due_at-interval '9 hours 30 minutes' WHERE instance_id=$1").bind(id).execute(&mut *tx).await.unwrap();
+    if let Some(t) = &task {
+        sqlx::query("UPDATE leases SET created_at=now()-interval '9 hours 30 minutes' WHERE holder_task_id=$1").bind(t.as_str()).execute(&mut *tx).await.unwrap();
+        if service == Service::Late {
+            sqlx::query(
+                "UPDATE leases SET created_at=now()-interval '10 minutes' WHERE holder_task_id=$1",
+            )
+            .bind(t.as_str())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        if cancel {
+            sqlx::query("UPDATE tasks SET state='canceled',ended_at=now() WHERE id=$1")
+                .bind(t.as_str())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+    }
+    tx.commit().await.unwrap();
+    // A new engine and new pools recover only the durable machine and lease facts.
+    let store = Store::connect(
+        &url_for(
+            &h.owner_url,
+            "daimyo_api",
+            h.owner_url.rsplit('/').next().unwrap(),
+        ),
+        &h.owner_url,
+    )
+    .await
+    .unwrap();
+    h.deps = SwarmHarness::engine(store, h.deps.broker.clone());
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    let view = h.swarms().machine(&h.owner(), &swarm.id).await.unwrap();
+    if service != Service::Linked {
+        assert_eq!(view.state, "expired");
+        return;
+    }
+    assert_eq!(view.state, "waiting");
+    let t = task.unwrap();
+    if !cancel {
+        let mut tx = conn.begin().await.unwrap();
+        lease_groups::fill(&mut tx, ORG, "agents").await.unwrap();
+        assert!(matches!(
+            lease_groups::stand(&mut tx, &t).await.unwrap(),
+            Standing::Begun { .. }
+        ));
+        tx.commit().await.unwrap();
+    }
+    let remaining:f64=sqlx::query_scalar("SELECT extract(epoch FROM due_at-now())::float8 FROM machine_timers WHERE instance_id=$1 AND kind='timeout'").bind(id).fetch_one(&mut conn).await.unwrap();
+    assert!(
+        (remaining - (hours * 3600) as f64).abs() < 10.0,
+        "remaining: {remaining}"
+    );
+    sqlx::query("UPDATE machine_timers SET due_at=now()-interval '1 minute' WHERE instance_id=$1")
+        .bind(id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    daimyo_engine::machine_host::tick(&h.deps).await.unwrap();
+    assert_eq!(
+        h.swarms()
+            .machine(&h.owner(), &swarm.id)
+            .await
+            .unwrap()
+            .state,
+        "expired"
+    );
+    let snapshot = daimyo_store::machines::get(&mut conn, id)
+        .await
+        .unwrap()
+        .unwrap()
+        .snapshot;
+    assert!((34200..34210).contains(&snapshot["timedOut"]["queueWaitSecs"].as_i64().unwrap()));
+    let events = capture.events("machine state deadline held for awaited item");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["task"], t.as_str());
+    assert_eq!(events[0]["instance"], *id);
+    assert_eq!(events[0]["state"], "waiting");
+    assert_eq!(events[0]["item"], item);
+}
+
+#[tokio::test]
+async fn delegated_wait_restart_preserves_eight_hours() {
+    delegated_wait(8, Service::Linked, false).await;
+}
+#[tokio::test]
+async fn delegated_wait_preserves_six_hours() {
+    delegated_wait(6, Service::Linked, false).await;
+}
+#[tokio::test]
+async fn delegated_wait_unstarted_exit_precedes_timeout() {
+    delegated_wait(8, Service::Linked, true).await;
+}
+#[tokio::test]
+async fn delegated_wait_requires_both_links_and_ownership() {
+    for service in [
+        Service::Unclaimed,
+        Service::NoLink,
+        Service::OtherItem,
+        Service::Reassigned,
+        Service::Late,
+        Service::Legacy,
+    ] {
+        delegated_wait(8, service, false).await;
+    }
 }

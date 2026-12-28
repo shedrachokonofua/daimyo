@@ -34,6 +34,7 @@ pub mod ledger;
 pub mod log_wake;
 pub mod machine_approvals;
 pub mod machine_triggers;
+pub mod machine_wait;
 pub mod machines;
 pub mod mcp_subscriptions;
 pub mod memory;

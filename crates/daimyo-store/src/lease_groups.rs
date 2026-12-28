@@ -445,45 +445,19 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
     }
     // Shift any active/faulted machine state deadline waiting on this task
     // by the portion of its uncredited queue wait that overlaps the current state visit.
-    let moved: Vec<(String, String, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "WITH inst AS (
-             SELECT id, state, waiting_since
-             FROM machine_instances
-             WHERE turn_task = $1 AND status IN ('active', 'faulted')
-             FOR UPDATE
-         ),
-         span AS (
-             SELECT id, state,
-                    GREATEST($3 - GREATEST($2, waiting_since), interval '0') AS overlap,
-                    GREATEST(0, floor(extract(epoch FROM $3 - GREATEST($2, waiting_since)))::bigint) AS overlap_secs
-             FROM inst
-         ),
-         shifted AS (
-             UPDATE machine_timers t
-             SET due_at = t.due_at + s.overlap
-             FROM span s
-             WHERE t.instance_id = s.id AND t.kind = 'timeout'
-             RETURNING t.instance_id, t.due_at
-         ),
-         bumped AS (
-             UPDATE machine_instances m
-             SET visit_queue_wait_secs = m.visit_queue_wait_secs + s.overlap_secs,
-                 visit_turn_started = true
-             FROM span s
-             WHERE m.id = s.id
-             RETURNING m.id
-         )
-         SELECT s.id, s.state, s.overlap_secs, sh.due_at
-         FROM span s
-         JOIN bumped b ON b.id = s.id
-         LEFT JOIN shifted sh ON sh.instance_id = s.id",
+    let instances: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM machine_instances
+        WHERE turn_task=$1 AND status IN ('active','faulted') ORDER BY id FOR UPDATE",
     )
     .bind(task.as_str())
-    .bind(credit_from)
-    .bind(ts)
     .fetch_all(&mut *conn)
     .await?;
-    for (instance_id, state, waited_secs, due_at) in moved {
+    for instance_id in instances {
+        let crate::machines::MovedDeadline {
+            state,
+            waited_secs,
+            due_at,
+        } = crate::machine_wait::own(conn, &instance_id, credit_from, ts, true).await?;
         if let Some(new_due_at) = due_at
             && waited_secs > 0
         {

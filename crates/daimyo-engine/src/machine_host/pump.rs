@@ -638,6 +638,7 @@ pub(super) async fn apply_decision(
                 cancel_for(conn, &instance.id, "machine_stopped").await?;
             }
             Effect::RunTurn {
+                item,
                 retry,
                 operation,
                 input,
@@ -681,6 +682,7 @@ pub(super) async fn apply_decision(
                     principal,
                     row,
                     input,
+                    item.as_deref(),
                     *arrival,
                     &key,
                     operation.as_ref(),
@@ -740,6 +742,7 @@ pub(super) async fn apply_decision(
                     principal,
                     row,
                     input,
+                    None,
                     arrival,
                     &key,
                     None,

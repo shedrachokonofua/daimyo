@@ -232,6 +232,9 @@ fn completion(
 pub enum Effect {
     /// Run a turn.
     RunTurn {
+        /// Resolved board item, pinned across retries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
         /// Optional pre-execution retries.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry: Option<daimyo_types::machine::TurnRetry>,
@@ -602,6 +605,17 @@ fn text(source: &str, scope: &Scope, role: &str) -> Result<String, String> {
             other => Ok(other.to_string()),
         },
         None => Ok(source.to_owned()),
+    }
+}
+
+/// Resolve at timer claim, after asynchronous board bindings have committed.
+/// Missing data is normal while the request is still in the outbox.
+pub fn awaited_item(source: &str, data: &Value) -> Option<String> {
+    let mut scope = Scope::new();
+    scope.add("data", data.clone());
+    match eval(source, &scope, "timeout.awaitsItem") {
+        Ok(Value::String(id)) if !id.is_empty() => Some(id),
+        _ => None,
     }
 }
 
@@ -1575,9 +1589,18 @@ fn run_turn(
         Some(expr) => eval(expr, scope, "runTurn.input")?,
         None => trigger.map(|t| t.payload.clone()).unwrap_or(Value::Null),
     };
+    let item = match &action.item {
+        None => None,
+        Some(source) => match eval(source, scope, "runTurn.item")? {
+            Value::String(id) => (!id.is_empty()).then_some(id),
+            _ => return Err("runTurn.item expected a string".into()),
+        },
+    };
     let mut arrival = arrival(state, decision.snapshot.turn_in_flight, trigger);
     // Steering would silently execute the input under the running operation.
-    if (action.select.is_some() || action.retry.is_some()) && arrival == Arrival::Steer {
+    if (item.is_some() || action.select.is_some() || action.retry.is_some())
+        && arrival == Arrival::Steer
+    {
         arrival = Arrival::Queue;
     }
     let context = decision.snapshot.pending_context.take().unwrap_or_default();
@@ -1586,6 +1609,7 @@ fn run_turn(
         return Err("invalid runTurn.retry".into());
     }
     Ok(Effect::RunTurn {
+        item,
         retry: action.retry.clone(),
         operation,
         input,
