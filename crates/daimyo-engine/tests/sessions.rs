@@ -5273,6 +5273,8 @@ enum Flake {
     /// Every sidecar exec succeeds with telemetry noise on stderr and a
     /// stray line ahead of the result on stdout.
     NoisySnapshot,
+    /// Every start fails with a non-capacity `LaunchError::Start`.
+    StartError,
 }
 
 /// A [`FakeBackend`] that fails as [`Flake`] says, then behaves.
@@ -5333,6 +5335,13 @@ impl FlakyBackend {
 impl Backend for FlakyBackend {
     async fn start(&self, spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
         self.starts.lock().unwrap().push(std::time::Instant::now());
+        if matches!(self.flake, Flake::StartError) {
+            return Err(LaunchError::Start {
+                task: spec.target.workload.to_string(),
+                timeout: Duration::from_secs(1),
+                detail: "simulated broken runner image".to_owned(),
+            });
+        }
         if matches!(self.flake, Flake::QuotaRejected)
             && self
                 .quota_refusals
@@ -15630,6 +15639,27 @@ async fn fill_agents(harness: &Harness) {
     tx.commit().await.unwrap();
 }
 
+async fn wait_for_turn_waiting(harness: &Harness, task_id: &str) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM leases WHERE holder_task_id = $1")
+                .bind(task_id)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+        if status.as_deref() == Some("waiting") {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn {task_id} did not enter waiting"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// End-to-end proof for (a), (b), and (f) with back-dated clocks and zero sleeps:
 /// a queued turn keeps the full state timeout, two queued turns in one visit
 /// sum their waits, and running past the moved due time fires the timeout with
@@ -16399,4 +16429,1027 @@ async fn timeout_reports_turn_started_true_after_turn_ran_without_lease_group() 
     assert_eq!(fired[0].get("queueWaitSecs"), Some(&json!(0)));
     assert_eq!(fired[0].get("turnStarted"), Some(&json!(true)));
     assert_eq!(fired[0].get("queued"), Some(&json!(false)));
+}
+
+async fn register_molecule_agent(harness: &Harness, name: &str) {
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let agent_row = daimyo_store::agents::get(&mut conn, ORG, AGENT)
+        .await
+        .unwrap()
+        .unwrap();
+    let rev_row = daimyo_store::revisions::get(&mut conn, ORG, AGENT, "r-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut mol_compiled: daimyo_config::CompiledRevision =
+        serde_json::from_value(rev_row.compiled).unwrap();
+    mol_compiled.harness = Some(daimyo_types::crd::HarnessKind::Molecule);
+    daimyo_store::agents::upsert(
+        &mut conn,
+        ORG,
+        PROJECT,
+        name,
+        &agent_row.spec,
+        1,
+        daimyo_store::mirror::Origin::Crd,
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::insert(
+        &mut conn,
+        ORG,
+        name,
+        "r-1",
+        "hash-mol-cap",
+        &serde_json::to_value(&mol_compiled).unwrap(),
+    )
+    .await
+    .unwrap();
+    daimyo_store::revisions::set_ready(&mut conn, ORG, name, "r-1", true, &json!([]))
+        .await
+        .unwrap();
+    daimyo_store::endpoints::upsert(&mut conn, ORG, name, "stable", "r-1", None, None)
+        .await
+        .unwrap();
+}
+
+/// Full Molecule pool refusals wait past `START_ATTEMPTS` (10) without
+/// failing either pending turn in the session, then run both turns once a
+/// runner slot opens on attempt 12.
+#[tokio::test]
+async fn molecule_pool_saturation_waits_past_start_attempts_with_two_pending_turns() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    register_molecule_agent(&harness, "cap-mol").await;
+    let backend = FlakyBackend::quota_refusing(11);
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_millis(5);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(Some(json!({"n": 1})));
+    req.agent = AgentName::new("cap-mol").unwrap();
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+    send(&sessions, &harness, &created.id, 2).await;
+
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(45), |turn| {
+        numbered(turn, 2) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let second = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    assert_eq!(first.state, TaskState::Succeeded, "{first:?}");
+    assert_eq!(second.state, TaskState::Succeeded, "{second:?}");
+    assert_eq!(backend.starts(), 12, "11 capacity refusals then 1 success");
+
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let (attempts, wait_until): (i32, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as("SELECT capacity_attempts, capacity_wait_until FROM sessions WHERE id = $1")
+            .bind(created.id.as_str())
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
+    assert!(wait_until.is_none());
+}
+
+/// Real non-capacity Molecule launch errors still trip the 10-attempt bound
+/// and fail with `FailureReason::Start`.
+#[tokio::test]
+async fn molecule_non_capacity_start_error_still_fails_after_ten_attempts() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    register_molecule_agent(&harness, "broken-mol").await;
+    let backend = FlakyBackend::new(Flake::StartError);
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), false).await, |cfg| {
+        cfg.poll_interval = Duration::from_millis(5);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(Some(json!({"n": 1})));
+    req.agent = AgentName::new("broken-mol").unwrap();
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+
+    let (engine, shutdown) = start(deps);
+    let turns = until_turn_within(&harness, &created.id, Duration::from_secs(30), |turn| {
+        numbered(turn, 1) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let first = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(first.state, TaskState::Failed, "{first:?}");
+    assert_eq!(
+        first.failure_reason,
+        Some(FailureReason::Start),
+        "{first:?}"
+    );
+    assert_eq!(backend.starts(), 10);
+}
+
+/// Two serial session turns keep the second turn's full execution budget even
+/// when its submission-time deadline passed before turn 1 finished; a queued
+/// turn canceled while waiting settles `canceled`, and a turn whose hard
+/// parent bound already passed settles `timed_out` before pod launch.
+#[tokio::test]
+async fn two_serial_session_turns_keep_execution_budget_and_settle_expired_parent() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    sqlx::query(
+        "UPDATE revisions SET compiled = jsonb_set(compiled, '{operations,0,deadline}', '\"2s\"'::jsonb)
+         WHERE org_id = $1 AND agent = $2 AND id = 'r-1'",
+    )
+    .bind(harness.org.as_str())
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let sessions = harness.sessions();
+    let created = sessions
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created");
+    send(&sessions, &harness, &created.id, 2).await;
+    send(&sessions, &harness, &created.id, 3).await;
+
+    let turns = harness.turns(&created.id).await;
+    let t1 = turns.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let t2 = turns.iter().find(|turn| numbered(turn, 2)).unwrap();
+    let t3 = turns.iter().find(|turn| numbered(turn, 3)).unwrap();
+    // Preserve t1 -> t2 -> t3 order while simulating turn 2 having waited past
+    // its nominal 2s deadline behind turn 1.
+    sqlx::query("UPDATE tasks SET created_at = now() - interval '12 seconds' WHERE id = $1")
+        .bind(&t1.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tasks
+         SET created_at = now() - interval '10 seconds',
+             deadline = now() - interval '8 seconds',
+             execution_budget_secs = 2
+         WHERE id = $1",
+    )
+    .bind(&t2.id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // Cancel turn 3 while queued.
+    sqlx::query("UPDATE tasks SET cancel_requested = true WHERE id = $1")
+        .bind(&t3.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let before_start = chrono::Utc::now();
+    let (engine, shutdown) = start(harness.deps.clone());
+    let done = until_turn_within(&harness, &created.id, Duration::from_secs(20), |turn| {
+        numbered(turn, 3) && turn.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let t1_done = done.iter().find(|turn| numbered(turn, 1)).unwrap();
+    let t2_done = done.iter().find(|turn| numbered(turn, 2)).unwrap();
+    let t3_done = done.iter().find(|turn| numbered(turn, 3)).unwrap();
+    assert_eq!(t1_done.state, TaskState::Succeeded, "{t1_done:?}");
+    assert_eq!(t2_done.state, TaskState::Succeeded, "{t2_done:?}");
+    assert!(
+        t2_done.deadline > before_start + chrono::Duration::seconds(1),
+        "turn 2 must restart its 2s execution budget when it can run: {:?} (before_start={before_start:?})",
+        t2_done.deadline
+    );
+    assert_eq!(t3_done.state, TaskState::Canceled, "{t3_done:?}");
+
+    // Expired hard parent bound settles before launching a pod.
+    let backend = FlakyBackend::new(Flake::QuotaRejected);
+    let deps2 = deps_with(&harness, backend.clone(), false).await;
+    let sessions2 = Sessions::new(deps2.clone());
+    let child_session = sessions2
+        .create(&harness.principal(), &harness.create(Some(json!({"n": 1}))))
+        .await
+        .expect("created child");
+    let child_turn = harness.turns(&child_session.id).await.remove(0);
+    let parent = TaskId::generate();
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, project, agent, operation, revision, state, input,
+             trigger, principal, deadline)
+         VALUES ($1, $2, $3, $4, 'turn', 'r-1', 'running', '{}', '{}', 'owner',
+             now() - interval '5 seconds')",
+    )
+    .bind(parent.as_str())
+    .bind(ORG)
+    .bind(PROJECT)
+    .bind(AGENT)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tasks SET parent_task_id = $2 WHERE id = $1")
+        .bind(&child_turn.id)
+        .bind(parent.as_str())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    let (engine2, shutdown2) = start(deps2);
+    let child_done = until_turn_within(&harness, &child_session.id, Duration::from_secs(10), |t| {
+        numbered(t, 1) && t.state.is_terminal()
+    })
+    .await;
+    shutdown2.cancel();
+    engine2.await.expect("stops");
+
+    let child_row = child_done.iter().find(|turn| numbered(turn, 1)).unwrap();
+    assert_eq!(child_row.state, TaskState::TimedOut, "{child_row:?}");
+    assert_eq!(
+        child_row.failure_reason,
+        Some(FailureReason::Timeout),
+        "{child_row:?}"
+    );
+    assert_eq!(
+        backend.starts(),
+        0,
+        "expired parent must settle before pod launch"
+    );
+}
+
+struct MoleculeWave2Backend {
+    runner1_url: Url,
+    runner2_url: Url,
+    starts: std::sync::atomic::AtomicUsize,
+    live: std::sync::Mutex<std::collections::HashSet<String>>,
+    finished: std::sync::Mutex<Vec<String>>,
+    snapshots: std::sync::Mutex<Vec<String>>,
+    fail_snapshot: std::sync::atomic::AtomicBool,
+}
+
+impl MoleculeWave2Backend {
+    fn new(runner1_url: Url, runner2_url: Url) -> Self {
+        Self {
+            runner1_url,
+            runner2_url,
+            starts: std::sync::atomic::AtomicUsize::new(0),
+            live: std::sync::Mutex::new(std::collections::HashSet::new()),
+            finished: std::sync::Mutex::new(Vec::new()),
+            snapshots: std::sync::Mutex::new(Vec::new()),
+            fail_snapshot: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn starts(&self) -> usize {
+        self.starts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn finished(&self) -> Vec<String> {
+        self.finished.lock().expect("lock").clone()
+    }
+
+    fn snapshots(&self) -> Vec<String> {
+        self.snapshots.lock().expect("lock").clone()
+    }
+
+    fn set_fail_snapshot(&self, fail: bool) {
+        self.fail_snapshot
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn url_for(&self, id: &str) -> Url {
+        if id == "mol-1" {
+            self.runner1_url.clone()
+        } else {
+            self.runner2_url.clone()
+        }
+    }
+}
+
+#[async_trait]
+impl Backend for MoleculeWave2Backend {
+    async fn start(&self, _spec: &LaunchSpec) -> Result<(Handle, Url), LaunchError> {
+        let n = self
+            .starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let id = format!("mol-{n}");
+        self.live.lock().expect("lock").insert(id.clone());
+        Ok((Handle(json!({"task": id})), self.url_for(&id)))
+    }
+
+    async fn locate(&self, handle: &Handle) -> Result<Option<Url>, LaunchError> {
+        let Some(id) = handle.0.get("task").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if self.live.lock().expect("lock").contains(id) {
+            Ok(Some(self.url_for(id)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn finish(&self, handle: &Handle) -> Result<(), LaunchError> {
+        if let Some(id) = handle.0.get("task").and_then(Value::as_str) {
+            self.live.lock().expect("lock").remove(id);
+            self.finished.lock().expect("lock").push(id.to_owned());
+        }
+        Ok(())
+    }
+
+    async fn exec_in_sidecar(
+        &self,
+        handle: &Handle,
+        args: &[String],
+        _timeout: Duration,
+    ) -> Result<std::process::Output, LaunchError> {
+        let id = handle
+            .0
+            .get("task")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if args.first().map(String::as_str) == Some("snapshot") {
+            if self.fail_snapshot.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(LaunchError::Handle("snapshot failed".to_owned()));
+            }
+            self.snapshots.lock().expect("lock").push(id.to_owned());
+            return Ok(std::process::Output {
+                status: std::process::ExitStatus::default(),
+                stdout: br#"{"bytes":128,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}"#.to_vec(),
+                stderr: Vec::new(),
+            });
+        }
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    async fn replace_grants(
+        &self,
+        _handle: &Handle,
+        _grants: &daimyo_types::grants::GrantsFile,
+    ) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+async fn spawn_toggleable_draining_agent(
+    draining: Arc<std::sync::atomic::AtomicBool>,
+    seen: Arc<std::sync::Mutex<Vec<daimyo_types::contract::TaskMessage>>>,
+) -> Url {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use daimyo_a2a::server::{
+        LagPolicy, TaskRegistry, decode_params, json_rpc, sse, status_event, status_of,
+    };
+
+    let registry = Arc::new(TaskRegistry::new());
+    let app = axum::Router::new()
+        .route("/readyz", get(|| async { StatusCode::OK }))
+        .route(
+            "/",
+            post(move |axum::Json(req): axum::Json<Value>| {
+                let draining = draining.clone();
+                let seen = seen.clone();
+                let registry = registry.clone();
+                async move {
+                    let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    match method {
+                        daimyo_a2a::METHOD_MESSAGE_STREAM => {
+                            if draining.load(std::sync::atomic::Ordering::SeqCst) {
+                                return (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    axum::Json(json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id,
+                                        "error": {
+                                            "code": daimyo_a2a::CODE_RUNNER_DRAINING,
+                                            "message": "the runner is draining and not accepting new turns",
+                                            "data": { "reason": "draining" }
+                                        }
+                                    })),
+                                )
+                                    .into_response();
+                            }
+                            let params: daimyo_a2a::MessageSendParams =
+                                match decode_params(req.get("params")) {
+                                    Ok(params) => params,
+                                    Err(err) => {
+                                        return json_rpc(daimyo_a2a::JsonRpcResponse::<Value>::failure(
+                                            id, err,
+                                        ));
+                                    }
+                                };
+                            let Some(data) = params
+                                .message
+                                .parts
+                                .iter()
+                                .find_map(daimyo_a2a::Part::data_value)
+                                .cloned()
+                            else {
+                                return json_rpc(daimyo_a2a::JsonRpcResponse::<Value>::failure(
+                                    id,
+                                    daimyo_a2a::JsonRpcError::new(
+                                        daimyo_a2a::CODE_INVALID_PARAMS,
+                                        "message needs one data part",
+                                    ),
+                                ));
+                            };
+                            let msg: daimyo_types::contract::TaskMessage =
+                                serde_json::from_value(Value::Object(data))
+                                    .expect("decode task message");
+                            let task_id = format!("a2a-{}", ulid::Ulid::generate());
+                            let ctx_id = msg
+                                .task
+                                .session
+                                .as_ref()
+                                .map(|s| s.id.to_string())
+                                .unwrap_or_else(|| "ctx".to_owned());
+                            let turn = msg.task.session.as_ref().map(|s| s.turn).unwrap_or(0);
+                            seen.lock().expect("lock").push(msg);
+                            let task = daimyo_a2a::Task {
+                                kind: daimyo_a2a::KIND_TASK.to_owned(),
+                                id: task_id.clone(),
+                                context_id: ctx_id.clone(),
+                                status: status_of(daimyo_a2a::TaskState::Working, None),
+                                history: None,
+                                artifacts: None,
+                                metadata: None,
+                            };
+                            registry.insert(task, 16).await;
+                            registry
+                                .emit(
+                                    &task_id,
+                                    status_event(
+                                        &task_id,
+                                        &ctx_id,
+                                        daimyo_a2a::TaskState::Completed,
+                                        Some(json!({ "result": { "turn": turn } })),
+                                        true,
+                                    ),
+                                )
+                                .await;
+                            let events = registry
+                                .resubscribe(&task_id, LagPolicy::Skip)
+                                .await
+                                .expect("resubscribe inserted task");
+                            sse(id, events)
+                        }
+                        daimyo_a2a::METHOD_TASKS_GET => {
+                            match decode_params::<daimyo_a2a::TaskQueryParams>(req.get("params")) {
+                                Ok(params) => match registry.get(&params.id).await {
+                                    Ok(task) => {
+                                        json_rpc(daimyo_a2a::JsonRpcResponse::success(id, task))
+                                    }
+                                    Err(err) => json_rpc(
+                                        daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                    ),
+                                },
+                                Err(err) => json_rpc(
+                                    daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                ),
+                            }
+                        }
+                        daimyo_a2a::METHOD_TASKS_CANCEL => {
+                            match decode_params::<daimyo_a2a::TaskIdParams>(req.get("params")) {
+                                Ok(params) => match registry.cancel(&params.id).await {
+                                    Ok(task) => {
+                                        json_rpc(daimyo_a2a::JsonRpcResponse::success(id, task))
+                                    }
+                                    Err(err) => json_rpc(
+                                        daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                    ),
+                                },
+                                Err(err) => json_rpc(
+                                    daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                ),
+                            }
+                        }
+                        daimyo_a2a::METHOD_TASKS_RESUBSCRIBE => {
+                            match decode_params::<daimyo_a2a::TaskIdParams>(req.get("params")) {
+                                Ok(params) => {
+                                    match registry.resubscribe(&params.id, LagPolicy::Skip).await {
+                                        Ok(events) => sse(id, events),
+                                        Err(err) => json_rpc(
+                                            daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                        ),
+                                    }
+                                }
+                                Err(err) => json_rpc(
+                                    daimyo_a2a::JsonRpcResponse::<Value>::failure(id, err),
+                                ),
+                            }
+                        }
+                        _ => json_rpc(daimyo_a2a::JsonRpcResponse::<Value>::failure(
+                            id,
+                            daimyo_a2a::JsonRpcError::new(
+                                daimyo_a2a::CODE_METHOD_NOT_FOUND,
+                                "method not found",
+                            ),
+                        )),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.ok();
+    });
+    format!("http://127.0.0.1:{port}").parse().expect("url")
+}
+
+/// A warm Molecule runner that begins draining (`CODE_RUNNER_DRAINING`, -32004)
+/// before accepting turn 2 snapshots turn 1's workspace, drops the draining
+/// handle, preserves turn 2's task ID, execution budget, and lease rank, and
+/// completes turn 2 on a non-draining runner with `resumed = true`.
+#[tokio::test]
+async fn draining_runner_hands_off_fresh_session_turn_preserving_budget_and_rank() {
+    let harness = Harness::new(Duration::from_secs(600), Duration::from_secs(86_400), 5).await;
+    register_molecule_agent(&harness, "drain-mol").await;
+    set_turn_group(&harness, 1, None).await;
+
+    let drain1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url1 = spawn_toggleable_draining_agent(drain1.clone(), seen1.clone()).await;
+    let url2 = spawn_toggleable_draining_agent(
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        seen2.clone(),
+    )
+    .await;
+    let backend = Arc::new(MoleculeWave2Backend::new(url1, url2));
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.poll_interval = Duration::from_millis(5);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(Some(json!({"n": 1})));
+    req.agent = AgentName::new("drain-mol").unwrap();
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+
+    let (engine, shutdown) = start(deps);
+    let t1_id = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 1))
+        .unwrap()
+        .id;
+    wait_for_turn_waiting(&harness, &t1_id).await;
+    fill_agents(&harness).await;
+    until_turn_within(&harness, &created.id, Duration::from_secs(15), |t| {
+        numbered(t, 1) && t.state == TaskState::Succeeded
+    })
+    .await;
+    assert!(
+        harness.row(&created.id).await.checkpoint.is_none(),
+        "molecule stores binary state on disk, never in sessions.checkpoint"
+    );
+
+    // Hold the single lease place while we pin turn 2's budget and rank
+    // deterministically before runner 1 refuses delivery as draining.
+    let blocker = hold_turn_place(&harness).await;
+    drain1.store(true, std::sync::atomic::Ordering::SeqCst);
+    send(&sessions, &harness, &created.id, 2).await;
+    let t2_before = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 2))
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM leases WHERE holder_task_id = $1")
+                .bind(&t2_before.id)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+        if status.as_deref() == Some("waiting") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "turn 2 did not enter waiting before draining test"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let order_key = "0001-pinned";
+    let fairness_key = "tenant-a";
+    let pinned_since = chrono::Utc::now() - chrono::Duration::seconds(90);
+    sqlx::query(
+        "UPDATE tasks
+         SET execution_budget_secs = 180, priority = 2, fairness_key = $2, order_key = $3
+         WHERE id = $1",
+    )
+    .bind(&t2_before.id)
+    .bind(fairness_key)
+    .bind(order_key)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE leases
+         SET priority = 2, fairness_key = $2, order_key = $3, since = $4
+         WHERE holder_task_id = $1",
+    )
+    .bind(&t2_before.id)
+    .bind(fairness_key)
+    .bind(order_key)
+    .bind(pinned_since)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    finish_task(&harness, &blocker, "succeeded").await;
+    fill_agents(&harness).await;
+
+    let done = until_turn_within(&harness, &created.id, Duration::from_secs(20), |t| {
+        numbered(t, 2) && t.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let t2_done = done.iter().find(|t| numbered(t, 2)).unwrap();
+    assert_eq!(t2_done.id, t2_before.id);
+    assert_eq!(t2_done.state, TaskState::Succeeded, "{t2_done:?}");
+    assert_eq!(t2_done.resumes_used, 0);
+    assert_eq!(backend.starts(), 2);
+    assert!(backend.finished().contains(&"mol-1".to_owned()));
+    assert!(backend.snapshots().contains(&"mol-1".to_owned()));
+    assert!(
+        harness.row(&created.id).await.workspace_ref.is_some(),
+        "draining runner must snapshot before teardown so ensure_pod resumes"
+    );
+
+    {
+        let received = seen2.lock().expect("lock");
+        assert_eq!(received.len(), 1);
+        assert_eq!(
+            received[0].task.session.as_ref().map(|s| s.resumed),
+            Some(true),
+            "non-draining replacement runner must receive resumed = true"
+        );
+    }
+
+    let (budget, priority, fkey, okey): (Option<i64>, Option<i16>, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT execution_budget_secs, priority, fairness_key, order_key
+             FROM tasks WHERE id = $1",
+        )
+        .bind(&t2_before.id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(budget, Some(180));
+    assert_eq!(priority, Some(2));
+    assert_eq!(fkey.as_deref(), Some(fairness_key));
+    assert_eq!(okey.as_deref(), Some(order_key));
+}
+
+/// Knob Audit #6: a warm Molecule session with turn 1 completed
+/// (`sessions.checkpoint IS NULL`) and turn 2 waiting in `Standing::Wait` past
+/// its idle TTL snapshots, releases its runner slot (leaving `state = hot`,
+/// `pod_handle = NULL`, and `count_hot_by_org_runtime == 0`), preserves turn 2's
+/// task ID, lease seniority, and budget, and resumes with `resumed = true` on
+/// a fresh runner once the lease place opens.
+#[tokio::test]
+async fn waiting_idle_molecule_session_releases_slot_after_snapshot_and_resumes_without_checkpoint()
+{
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    register_molecule_agent(&harness, "wait-mol").await;
+    set_turn_group(&harness, 1, None).await;
+
+    let seen1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url1 = spawn_toggleable_draining_agent(
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        seen1.clone(),
+    )
+    .await;
+    let url2 = spawn_toggleable_draining_agent(
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        seen2.clone(),
+    )
+    .await;
+    let backend = Arc::new(MoleculeWave2Backend::new(url1, url2));
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.poll_interval = Duration::from_millis(10);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(Some(json!({"n": 1})));
+    req.agent = AgentName::new("wait-mol").unwrap();
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+
+    let (engine, shutdown) = start(deps);
+    let t1_id = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 1))
+        .unwrap()
+        .id;
+    wait_for_turn_waiting(&harness, &t1_id).await;
+    fill_agents(&harness).await;
+    until_turn_within(&harness, &created.id, Duration::from_secs(15), |t| {
+        numbered(t, 1) && t.state == TaskState::Succeeded
+    })
+    .await;
+    assert!(harness.row(&created.id).await.checkpoint.is_none());
+
+    // Block the single lease slot before turn 2 asks for one.
+    let blocker = hold_turn_place(&harness).await;
+    send(&sessions, &harness, &created.id, 2).await;
+    let t2_before = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 2))
+        .unwrap();
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let pinned_since = chrono::Utc::now() - chrono::Duration::seconds(120);
+    sqlx::query(
+        "UPDATE tasks SET execution_budget_secs = 240, order_key = 'keep-order' WHERE id = $1",
+    )
+    .bind(&t2_before.id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM leases WHERE holder_task_id = $1")
+                .bind(&t2_before.id)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+        if status.as_deref() == Some("waiting") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "turn 2 did not wait"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sqlx::query("UPDATE leases SET since = $2, order_key = 'keep-order' WHERE holder_task_id = $1")
+        .bind(&t2_before.id)
+        .bind(pinned_since)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // Push the session past idle TTL while turn 2 waits.
+    sqlx::query(
+        "UPDATE sessions SET last_activity_at = now() - interval '10 seconds' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let release_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = harness.row(&created.id).await;
+        if row.pod_handle.is_none() && backend.finished().contains(&"mol-1".to_owned()) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < release_deadline,
+            "idle waiting molecule session did not release its runner slot"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let released_row = harness.row(&created.id).await;
+    assert_eq!(released_row.state, SessionState::Hot);
+    assert!(released_row.checkpoint.is_none());
+    assert!(released_row.workspace_ref.is_some());
+    assert!(backend.snapshots().contains(&"mol-1".to_owned()));
+    assert!(backend.finished().contains(&"mol-1".to_owned()));
+    let hot_slots =
+        daimyo_store::sessions::count_hot_by_org_runtime(&mut conn, &harness.org, "molecule")
+            .await
+            .unwrap();
+    assert_eq!(hot_slots, 0, "released waiting session must free its slot");
+
+    let (t2_state, t2_a2a, t2_budget): (String, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT state, a2a_task_id, execution_budget_secs FROM tasks WHERE id = $1")
+            .bind(&t2_before.id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(t2_state, "pending");
+    assert!(t2_a2a.is_none());
+    assert_eq!(t2_budget, Some(240));
+    let (lease_status, lease_since, lease_order): (
+        String,
+        chrono::DateTime<chrono::Utc>,
+        Option<String>,
+    ) = sqlx::query_as("SELECT status, since, order_key FROM leases WHERE holder_task_id = $1")
+        .bind(&t2_before.id)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(lease_status, "waiting");
+    assert_eq!(lease_since.timestamp(), pinned_since.timestamp());
+    assert_eq!(lease_order.as_deref(), Some("keep-order"));
+
+    // Release the blocker so turn 2 wakes, relaunches, and resumes cleanly.
+    finish_task(&harness, &blocker, "succeeded").await;
+    fill_agents(&harness).await;
+    let done = until_turn_within(&harness, &created.id, Duration::from_secs(20), |t| {
+        numbered(t, 2) && t.state.is_terminal()
+    })
+    .await;
+    shutdown.cancel();
+    engine.await.expect("stops");
+
+    let t2_done = done.iter().find(|t| numbered(t, 2)).unwrap();
+    assert_eq!(t2_done.id, t2_before.id);
+    assert_eq!(t2_done.state, TaskState::Succeeded, "{t2_done:?}");
+    assert_eq!(backend.starts(), 2);
+    let received = seen2.lock().expect("lock");
+    assert_eq!(received.len(), 1);
+    assert_eq!(
+        received[0].task.session.as_ref().map(|s| s.resumed),
+        Some(true)
+    );
+}
+
+/// Knob Audit #6 safety guards: a waiting Molecule session past idle TTL stays
+/// pinned when a `pins_hot` native job is live, when `durable_resume_pending`
+/// is set, or when `snapshot()` fails.
+#[tokio::test]
+async fn waiting_idle_molecule_session_stays_pinned_when_unsafe_to_release() {
+    let harness = Harness::new(Duration::from_secs(1), Duration::from_secs(86_400), 5).await;
+    register_molecule_agent(&harness, "pin-mol").await;
+    set_turn_group(&harness, 1, None).await;
+
+    let seen1 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen2 = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url1 =
+        spawn_toggleable_draining_agent(Arc::new(std::sync::atomic::AtomicBool::new(false)), seen1)
+            .await;
+    let url2 =
+        spawn_toggleable_draining_agent(Arc::new(std::sync::atomic::AtomicBool::new(false)), seen2)
+            .await;
+    let backend = Arc::new(MoleculeWave2Backend::new(url1, url2));
+    let deps = with_cfg(&deps_with(&harness, backend.clone(), true).await, |cfg| {
+        cfg.poll_interval = Duration::from_millis(10);
+        cfg.lease_renew = Duration::from_millis(50);
+    });
+    let sessions = Sessions::new(deps.clone());
+    let mut req = harness.create(Some(json!({"n": 1})));
+    req.agent = AgentName::new("pin-mol").unwrap();
+    let created = sessions
+        .create(&harness.principal(), &req)
+        .await
+        .expect("created");
+
+    let (engine, shutdown) = start(deps);
+    let t1_id = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 1))
+        .unwrap()
+        .id;
+    wait_for_turn_waiting(&harness, &t1_id).await;
+    fill_agents(&harness).await;
+    let t1 = until_turn_within(&harness, &created.id, Duration::from_secs(15), |t| {
+        numbered(t, 1) && t.state == TaskState::Succeeded
+    })
+    .await
+    .into_iter()
+    .find(|t| numbered(t, 1))
+    .unwrap();
+
+    // Insert a live native background job that pins the session hot.
+    let mut conn = PgConnection::connect(&harness.owner_url).await.unwrap();
+    let job_id = format!("job-{}", ulid::Ulid::generate());
+    sqlx::query(
+        "INSERT INTO session_jobs (
+             id, org_id, session_id, generation, native_id, revision, kind,
+             origin_task, origin_turn, parent_tool_call_id, label, state, created_at
+         ) VALUES ($1, $2, $3, 'gen-1', 'native-1', 1, 'shell', $4, 1, 'call-1', 'bg', 'running', now())",
+    )
+    .bind(&job_id)
+    .bind(ORG)
+    .bind(created.id.as_str())
+    .bind(&t1.id)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let blocker = hold_turn_place(&harness).await;
+    send(&sessions, &harness, &created.id, 2).await;
+    let t2 = harness
+        .turns(&created.id)
+        .await
+        .into_iter()
+        .find(|t| numbered(t, 2))
+        .unwrap();
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM leases WHERE holder_task_id = $1")
+                .bind(&t2.id)
+                .fetch_optional(&mut conn)
+                .await
+                .unwrap();
+        if status.as_deref() == Some("waiting") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "turn 2 did not enter waiting"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sqlx::query(
+        "UPDATE sessions SET last_activity_at = now() - interval '10 seconds' WHERE id = $1",
+    )
+    .bind(created.id.as_str())
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        harness.row(&created.id).await.pod_handle.is_some(),
+        "live pins_hot job must keep runner pinned"
+    );
+    assert!(backend.finished().is_empty());
+
+    // End the job, but mark durable_resume_pending on turn 2.
+    sqlx::query("UPDATE session_jobs SET state = 'succeeded', ended_at = now() WHERE id = $1")
+        .bind(&job_id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET backend_handle = $2 WHERE id = $1")
+        .bind(&t2.id)
+        .bind(json!({"resumed": true, "message": null, "durable_resume_pending": true}))
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        harness.row(&created.id).await.pod_handle.is_some(),
+        "durable_resume_pending must keep runner pinned"
+    );
+    assert!(backend.finished().is_empty());
+
+    // Clear durable_resume_pending, but make snapshot() fail.
+    backend.set_fail_snapshot(true);
+    sqlx::query("UPDATE tasks SET backend_handle = NULL WHERE id = $1")
+        .bind(&t2.id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        harness.row(&created.id).await.pod_handle.is_some(),
+        "failed snapshot must keep runner pinned"
+    );
+    assert!(backend.finished().is_empty());
+
+    // Once snapshot succeeds again, the waiting session releases its slot.
+    backend.set_fail_snapshot(false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if harness.row(&created.id).await.pod_handle.is_none()
+            && backend.finished().contains(&"mol-1".to_owned())
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session should release once snapshot recovers"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(backend.snapshots().contains(&"mol-1".to_owned()));
+    assert!(backend.finished().contains(&"mol-1".to_owned()));
+
+    finish_task(&harness, &blocker, "succeeded").await;
+    shutdown.cancel();
+    engine.await.expect("stops");
 }

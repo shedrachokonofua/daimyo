@@ -490,3 +490,36 @@ fn preference_orders_but_never_reserves_places() {
         [4, 2, 3, 1, 0]
     );
 }
+
+#[test]
+fn explicit_order_key_sorts_ahead_of_missing_order_key() {
+    let rules = Rules {
+        capacity: 10,
+        extra: 0,
+        extra_for: &[],
+        overdue: 24 * 60 * 60,
+    };
+    let waiter = |preferred, priority, key, order_key, waited| Waiter {
+        preferred,
+        priority,
+        key,
+        order_key,
+        waited,
+        age: waited,
+    };
+    let waiting = [
+        waiter(false, 3, "unranked", None, 100),
+        waiter(false, 3, "later", Some("2026-12-22"), 10),
+        waiter(false, 3, "earlier", Some("2026-12-21"), 0),
+        waiter(true, 1, "pref-none", None, 50),
+        waiter(true, 1, "pref-ordered", Some("b"), 0),
+        waiter(false, 5, "starved", None, 24 * 60 * 60),
+    ];
+    // Overdue unkeyed work still beats everything (24h anti-starvation floor),
+    // and within equal (preferred, priority) tiers explicit order keys sort
+    // ascending ahead of missing order keys.
+    assert_eq!(
+        places(&rules, &[], &BTreeMap::new(), &waiting),
+        [5, 4, 3, 2, 1, 0]
+    );
+}

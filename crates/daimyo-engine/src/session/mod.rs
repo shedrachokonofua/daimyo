@@ -2888,6 +2888,14 @@ pub(crate) async fn queue_turn_inner(
     tasks::set_runtime(conn, &task, runtime_class(&compiled))
         .await
         .map_err(unavailable)?;
+    if let Some(op_deadline) = operation_spec.deadline {
+        let budget_secs = i64::try_from(op_deadline.as_secs())
+            .unwrap_or(daimyo_store::lease_groups::MAX_EXECUTION_BUDGET_SECS)
+            .min(daimyo_store::lease_groups::MAX_EXECUTION_BUDGET_SECS);
+        daimyo_store::lease_groups::set_task_execution_budget(conn, &task, budget_secs)
+            .await
+            .map_err(unavailable)?;
+    }
     if let Some(policy) = machine.and_then(|m| match m.context {
         daimyo_types::machine::ContextPolicy::Carry => None,
         daimyo_types::machine::ContextPolicy::Compact => Some(context::Policy::Compact),

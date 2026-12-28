@@ -177,20 +177,243 @@ async fn join(conn: &mut PgConnection, org: &str, group: &str, task: &TaskId) ->
     notify_work(conn, WAKE_TOPIC).await
 }
 
-/// Starts the clocks of a turn that has its place: what it waited is added
-/// to its own deadline, to its session's lifetime, to the timeout of the
-/// workflow step it runs for, and to its swarm's lifetime as far as nothing
-/// else of the swarm ran meanwhile.
-async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
-    let Some((from, session, swarm)) =
-        sqlx::query_as::<_, (DateTime<Utc>, Option<String>, Option<String>)>(
-            "SELECT l.created_at, t.session_id, t.swarm_id
-             FROM leases l JOIN tasks t ON t.id = l.holder_task_id
-             WHERE l.holder_task_id = $1 AND l.begun_at IS NULL",
-        )
+/// Upper bound on persisted `tasks.execution_budget_secs` so Postgres interval
+/// conversion stays exact and never overflows (100 years).
+pub const MAX_EXECUTION_BUDGET_SECS: i64 = 100 * 365 * 86_400;
+
+/// Records a session turn's immutable operation execution budget in seconds,
+/// separate from its submission-time `tasks.deadline`.
+pub async fn set_task_execution_budget(
+    conn: &mut PgConnection,
+    task: &TaskId,
+    budget_secs: i64,
+) -> Result<()> {
+    sqlx::query("UPDATE tasks SET execution_budget_secs = $2 WHERE id = $1")
         .bind(task.as_str())
-        .fetch_optional(&mut *conn)
-        .await?
+        .bind(budget_secs.clamp(0, MAX_EXECUTION_BUDGET_SECS))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Returns `Some(parent_deadline)` when `task` is a non-background child whose
+/// caller's deadline has already passed (`parent.deadline <= now()`).
+pub async fn parent_deadline_passed(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<DateTime<Utc>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.deadline
+         FROM tasks t
+         JOIN tasks p ON p.id = t.parent_task_id
+         WHERE t.id = $1 AND NOT t.background_call AND p.deadline <= now()",
+    )
+    .bind(task.as_str())
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Checks whether a pending session turn is already expired by a hard bound
+/// (`sessions.expires_at`, bounded `swarms.expires_at`, or non-background
+/// `parent.deadline`), by a zero execution budget, or (once its clock has
+/// started) by its committed `tasks.deadline`.
+///
+/// Returns `Some(effective_deadline)` when expired.
+pub async fn session_turn_expired_before_start(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<DateTime<Utc>>> {
+    let row: Option<(Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(
+        "WITH bounds AS (
+             SELECT t.deadline AS current_deadline,
+                    t.queue_started,
+                    t.execution_budget_secs,
+                    now() AS ts,
+                    LEAST(
+                        s.expires_at,
+                        CASE WHEN sw.ttl_s > 0 THEN sw.expires_at END,
+                        CASE WHEN NOT t.background_call THEN p.deadline END
+                    ) AS hard_bound
+             FROM tasks t
+             JOIN sessions s ON s.id = t.session_id
+             LEFT JOIN swarms sw ON sw.id = t.swarm_id
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = $1
+         )
+         SELECT CASE
+                    WHEN queue_started IS NOT NULL
+                         AND LEAST(current_deadline, hard_bound) <= ts
+                        THEN LEAST(current_deadline, hard_bound)
+                    WHEN queue_started IS NULL AND hard_bound <= ts
+                        THEN hard_bound
+                    WHEN queue_started IS NULL AND execution_budget_secs = 0
+                        THEN ts
+                END,
+                ts
+         FROM bounds",
+    )
+    .bind(task.as_str())
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.and_then(|(expired, _)| expired))
+}
+
+/// Starts a session turn's execution budget clock once when it can actually
+/// run (or preserves an already-started post-grant deadline while tightening
+/// to any earlier hard bound). Never double-credits wait time.
+///
+/// Returns `(effective_deadline, db_now)` for the task row.
+pub async fn start_session_turn_clock(
+    conn: &mut PgConnection,
+    task: &TaskId,
+) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "WITH bounds AS (
+             SELECT t.id,
+                    t.deadline AS current_deadline,
+                    t.queue_started,
+                    now() AS ts,
+                    CASE
+                        WHEN t.execution_budget_secs IS NOT NULL
+                            THEN LEAST(GREATEST(t.execution_budget_secs, 0), $2::bigint)::double precision * interval '1 second'
+                        ELSE GREATEST(t.deadline - t.created_at, interval '0')
+                    END AS budget,
+                    GREATEST(
+                        0,
+                        LEAST(
+                            COALESCE(
+                                t.execution_budget_secs,
+                                GREATEST(0, floor(extract(epoch FROM t.deadline - t.created_at))::bigint)
+                            ),
+                            $2::bigint
+                        )
+                    ) AS resolved_budget_secs,
+                    LEAST(
+                        s.expires_at,
+                        CASE WHEN sw.ttl_s > 0 THEN sw.expires_at END,
+                        CASE WHEN NOT t.background_call THEN p.deadline END
+                    ) AS hard_bound
+             FROM tasks t
+             JOIN sessions s ON s.id = t.session_id
+             LEFT JOIN swarms sw ON sw.id = t.swarm_id
+             LEFT JOIN tasks p ON p.id = t.parent_task_id
+             WHERE t.id = $1
+         ),
+         computed AS (
+             SELECT id, current_deadline, queue_started, ts, hard_bound, resolved_budget_secs,
+                    LEAST(ts + budget, hard_bound) AS fresh_deadline
+             FROM bounds
+         ),
+         updated AS (
+             UPDATE tasks t
+             SET deadline = CASE
+                     WHEN c.queue_started IS NULL THEN c.fresh_deadline
+                     ELSE LEAST(c.current_deadline, c.hard_bound)
+                 END,
+                 execution_budget_secs = COALESCE(t.execution_budget_secs, c.resolved_budget_secs),
+                 queue_started = CASE
+                     WHEN c.queue_started IS NULL THEN (c.fresh_deadline > c.ts)
+                     ELSE t.queue_started
+                 END,
+                 updated_at = c.ts
+             FROM computed c
+             WHERE t.id = c.id
+               AND (c.queue_started IS NULL OR c.hard_bound < c.current_deadline)
+             RETURNING t.deadline
+         )
+         SELECT COALESCE(u.deadline, LEAST(c.current_deadline, c.hard_bound)), c.ts
+         FROM computed c
+         LEFT JOIN updated u ON true",
+    )
+    .bind(task.as_str())
+    .bind(MAX_EXECUTION_BUDGET_SECS)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Releases held `lifetime: turn` lease-group places belonging to still-`pending`
+/// turns of `session` back to `'waiting'` so another runnable session can use
+/// them during Molecule capacity backoff.
+///
+/// Preserves `created_at`, `since`, `priority`, `fairness_key`, and `order_key`
+/// so rank and anti-starvation seniority are untouched; clears `granted_at`,
+/// `fencing_token`, and `begun_at` so re-granting issues a strictly higher
+/// fencing token; and keeps `tasks.queue_credited_at` so [`begin`] credits
+/// only the additional wait since the previous grant.
+pub async fn release_unusable_turn_places(conn: &mut PgConnection, session: &str) -> Result<u64> {
+    let released: Vec<String> = sqlx::query_scalar(
+        "WITH target AS (
+             SELECT t.id AS task_id, l.id AS lease_id, l.begun_at
+             FROM tasks t
+             JOIN leases l ON l.holder_task_id = t.id
+             WHERE t.session_id = $1 AND t.state = 'pending' AND t.ended_at IS NULL
+               AND l.scope_kind = 'group' AND l.status = 'held'
+             ORDER BY t.id
+             FOR UPDATE OF t, l
+         ),
+         reset_tasks AS (
+             UPDATE tasks t
+             SET execution_budget_secs = COALESCE(
+                     t.execution_budget_secs,
+                     CASE WHEN tg.begun_at IS NOT NULL THEN
+                         GREATEST(0, LEAST(floor(extract(epoch FROM t.deadline - tg.begun_at))::bigint, $2::bigint))
+                     END
+                 ),
+                 queue_started = NULL,
+                 queue_wait_applied = false
+             FROM target tg
+             WHERE t.id = tg.task_id AND tg.begun_at IS NOT NULL
+         ),
+         reset_leases AS (
+             UPDATE leases l
+             SET status = 'waiting',
+                 granted_at = NULL,
+                 fencing_token = NULL,
+                 begun_at = NULL
+             FROM target tg
+             WHERE l.id = tg.lease_id
+             RETURNING l.id
+         )
+         SELECT id FROM reset_leases",
+    )
+    .bind(session)
+    .bind(MAX_EXECUTION_BUDGET_SECS)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !released.is_empty() {
+        notify_work(conn, WAKE_TOPIC).await?;
+    }
+    Ok(released.len() as u64)
+}
+
+/// Starts the clocks of a turn that has its place: what it waited is added
+/// to its own deadline (for session turns, starting its execution budget from
+/// `now()`, capped by hard session/swarm/parent bounds so pre-lease session
+/// serialization wait is credited once without double-counting), to its
+/// session's lifetime, to the timeout of the workflow step it runs for, and to
+/// its swarm's lifetime as far as nothing else of the swarm ran meanwhile.
+async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
+    let Some((created_at, credit_from, session, swarm, ts)) = sqlx::query_as::<
+        _,
+        (
+            DateTime<Utc>,
+            DateTime<Utc>,
+            Option<String>,
+            Option<String>,
+            DateTime<Utc>,
+        ),
+    >(
+        "SELECT l.created_at,
+                GREATEST(l.created_at, COALESCE(t.queue_credited_at, l.created_at)),
+                t.session_id,
+                t.swarm_id,
+                now()
+         FROM leases l JOIN tasks t ON t.id = l.holder_task_id
+         WHERE l.holder_task_id = $1 AND l.begun_at IS NULL",
+    )
+    .bind(task.as_str())
+    .fetch_optional(&mut *conn)
+    .await?
     else {
         return Ok(Standing::Go);
     };
@@ -203,23 +426,25 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
     .await?;
     if !runs.is_empty() {
         sqlx::query(
-            "UPDATE workflow_runs SET needs_advance = true, updated_at = now() WHERE id = ANY($1)",
+            "UPDATE workflow_runs SET needs_advance = true, updated_at = $2 WHERE id = ANY($1)",
         )
         .bind(&runs)
+        .bind(ts)
         .execute(&mut *conn)
         .await?;
         sqlx::query(
-            "UPDATE workflow_steps SET started_at = started_at + (now() - $2)
+            "UPDATE workflow_steps SET started_at = started_at + ($3 - $2)
              WHERE task_id = $1 AND state = 'running'",
         )
         .bind(task.as_str())
-        .bind(from)
+        .bind(credit_from)
+        .bind(ts)
         .execute(&mut *conn)
         .await?;
         notify_work(conn, "workflows").await?;
     }
     // Shift any active/faulted machine state deadline waiting on this task
-    // by the portion of its queue wait that overlaps the current state visit.
+    // by the portion of its uncredited queue wait that overlaps the current state visit.
     let moved: Vec<(String, String, i64, Option<DateTime<Utc>>)> = sqlx::query_as(
         "WITH inst AS (
              SELECT id, state, waiting_since
@@ -229,8 +454,8 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
          ),
          span AS (
              SELECT id, state,
-                    GREATEST(now() - GREATEST($2, waiting_since), interval '0') AS overlap,
-                    GREATEST(0, floor(extract(epoch FROM now() - GREATEST($2, waiting_since)))::bigint) AS overlap_secs
+                    GREATEST($3 - GREATEST($2, waiting_since), interval '0') AS overlap,
+                    GREATEST(0, floor(extract(epoch FROM $3 - GREATEST($2, waiting_since)))::bigint) AS overlap_secs
              FROM inst
          ),
          shifted AS (
@@ -254,7 +479,8 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
          LEFT JOIN shifted sh ON sh.instance_id = s.id",
     )
     .bind(task.as_str())
-    .bind(from)
+    .bind(credit_from)
+    .bind(ts)
     .fetch_all(&mut *conn)
     .await?;
     for (instance_id, state, waited_secs, due_at) in moved {
@@ -272,51 +498,109 @@ async fn begin(conn: &mut PgConnection, task: &TaskId) -> Result<Standing> {
     }
     if let Some(swarm) = swarm {
         sqlx::query(
-            "UPDATE swarms s SET expires_at = s.expires_at + (now() - GREATEST($2,
+            "UPDATE swarms s SET expires_at = s.expires_at + ($4 - GREATEST($2,
                  (SELECT max(o.ended_at) FROM tasks o WHERE o.swarm_id = s.id AND o.id <> $3)))
              WHERE s.id = $1 AND s.ttl_s > 0 AND s.state = 'open'
                AND NOT EXISTS (SELECT FROM tasks o WHERE o.swarm_id = s.id AND o.id <> $3
                    AND o.state IN ('admitted', 'starting', 'running', 'canceling'))",
         )
         .bind(swarm)
-        .bind(from)
+        .bind(credit_from)
         .bind(task.as_str())
+        .bind(ts)
         .execute(&mut *conn)
         .await?;
     }
-    if let Some(session) = session {
-        sqlx::query("UPDATE sessions SET expires_at = expires_at + (now() - $2) WHERE id = $1")
+    if let Some(session) = &session {
+        sqlx::query("UPDATE sessions SET expires_at = expires_at + ($3 - $2) WHERE id = $1")
             .bind(session)
-            .bind(from)
+            .bind(credit_from)
+            .bind(ts)
             .execute(&mut *conn)
             .await?;
     }
-    sqlx::query(
-        "UPDATE tasks
-         SET deadline = deadline + (now() - $2),
-             queue_started = true,
-             queue_waited_secs = GREATEST(0, floor(extract(epoch FROM now() - $2))::bigint),
-             queue_entered_at = $2,
-             queue_left_at = NULL,
-             queue_wait_applied = true,
-             updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(task.as_str())
-    .bind(from)
-    .execute(&mut *conn)
-    .await?;
+    if session.is_some() {
+        sqlx::query(
+            "WITH bounds AS (
+                 SELECT t.id,
+                        CASE
+                            WHEN t.execution_budget_secs IS NOT NULL
+                                THEN LEAST(GREATEST(t.execution_budget_secs, 0), $4::bigint)::double precision * interval '1 second'
+                            ELSE GREATEST(t.deadline - t.created_at, interval '0')
+                        END AS budget,
+                        GREATEST(
+                            0,
+                            LEAST(
+                                COALESCE(
+                                    t.execution_budget_secs,
+                                    GREATEST(0, floor(extract(epoch FROM t.deadline - t.created_at))::bigint)
+                                ),
+                                $4::bigint
+                            )
+                        ) AS resolved_budget_secs,
+                        LEAST(
+                            s.expires_at,
+                            CASE WHEN sw.ttl_s > 0 THEN sw.expires_at END,
+                            CASE WHEN NOT t.background_call THEN p.deadline END
+                        ) AS hard_bound
+                 FROM tasks t
+                 JOIN sessions s ON s.id = t.session_id
+                 LEFT JOIN swarms sw ON sw.id = t.swarm_id
+                 LEFT JOIN tasks p ON p.id = t.parent_task_id
+                 WHERE t.id = $1
+             )
+             UPDATE tasks t
+             SET deadline = LEAST($3 + b.budget, b.hard_bound),
+                 execution_budget_secs = COALESCE(t.execution_budget_secs, b.resolved_budget_secs),
+                 queue_started = (LEAST($3 + b.budget, b.hard_bound) > $3),
+                 queue_waited_secs = GREATEST(0, floor(extract(epoch FROM $3 - $2))::bigint),
+                 queue_entered_at = $2,
+                 queue_credited_at = $3,
+                 queue_left_at = NULL,
+                 queue_wait_applied = true,
+                 updated_at = $3
+             FROM bounds b
+             WHERE t.id = b.id",
+        )
+        .bind(task.as_str())
+        .bind(created_at)
+        .bind(ts)
+        .bind(MAX_EXECUTION_BUDGET_SECS)
+        .execute(&mut *conn)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE tasks
+             SET deadline = deadline + ($4 - $3),
+                 queue_started = true,
+                 queue_waited_secs = GREATEST(0, floor(extract(epoch FROM $4 - $2))::bigint),
+                 queue_entered_at = $2,
+                 queue_credited_at = $4,
+                 queue_left_at = NULL,
+                 queue_wait_applied = true,
+                 updated_at = $4
+             WHERE id = $1",
+        )
+        .bind(task.as_str())
+        .bind(created_at)
+        .bind(credit_from)
+        .bind(ts)
+        .execute(&mut *conn)
+        .await?;
+    }
     // A turn whose project left the group goes on without a place.
     let begun: Option<(String, f64)> = sqlx::query_as(
         "WITH gone AS (DELETE FROM leases WHERE holder_task_id = $1 AND status = 'waiting'
                        RETURNING scope_id, created_at),
-              held AS (UPDATE leases SET begun_at = now()
+              held AS (UPDATE leases SET begun_at = $2
                        WHERE holder_task_id = $1 AND status = 'held' AND begun_at IS NULL
                        RETURNING scope_id, created_at)
-         SELECT scope_id, extract(epoch FROM now() - created_at)::float8
+         SELECT scope_id, GREATEST(0.0, extract(epoch FROM $2 - $3)::float8)
          FROM (SELECT * FROM gone UNION ALL SELECT * FROM held) l",
     )
     .bind(task.as_str())
+    .bind(ts)
+    .bind(credit_from)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(
@@ -455,6 +739,10 @@ pub async fn fill_reporting(
            AND NOT EXISTS (
                SELECT 1 FROM tasks t WHERE t.id = l.holder_task_id AND t.cancel_requested
            )
+           AND NOT EXISTS (
+               SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.session_id
+               WHERE t.id = l.holder_task_id AND s.capacity_wait_until > now()
+           )
          ORDER BY l.since, l.created_at, l.id FOR UPDATE OF l SKIP LOCKED",
     )
     .bind(org)
@@ -474,6 +762,10 @@ pub async fn fill_reporting(
                AND l.status = 'waiting'
                AND NOT EXISTS (
                    SELECT 1 FROM tasks t WHERE t.id = l.holder_task_id AND t.cancel_requested
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM tasks t JOIN sessions s ON s.id = t.session_id
+                   WHERE t.id = l.holder_task_id AND s.capacity_wait_until > now()
                )
                AND NOT (l.id = ANY($3))
          )",

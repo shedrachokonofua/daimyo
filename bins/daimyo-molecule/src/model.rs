@@ -790,15 +790,16 @@ impl ModelProvider for ResilientOpenAiProvider {
                                 // while retry budget remains.
                                 let elapsed = call_started.elapsed();
                                 let budget_left = concurrency_budget.saturating_sub(elapsed);
-                                if !budget_left.is_zero() {
-                                    let exp = self.timing.concurrency_base.saturating_mul(
-                                        1u32.checked_shl(concurrency_attempt.min(10))
-                                            .unwrap_or(1024),
-                                    );
-                                    let target = retry_after
-                                        .unwrap_or(exp)
-                                        .min(self.timing.concurrency_max_sleep);
-                                    let sleep_for = jittered(target).min(budget_left);
+                                let exp = self.timing.concurrency_base.saturating_mul(
+                                    1u32.checked_shl(concurrency_attempt.min(10))
+                                        .unwrap_or(1024),
+                                );
+                                if let Some(sleep_for) = compute_retry_delay(
+                                    retry_after,
+                                    exp,
+                                    self.timing.concurrency_max_sleep,
+                                    budget_left,
+                                ) {
                                     concurrency_attempt = concurrency_attempt.saturating_add(1);
                                     self.metrics
                                         .model_retries_total
@@ -807,6 +808,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                                     tracing::warn!(
                                         model = %candidate,
                                         attempt = concurrency_attempt,
+                                        retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
                                         sleep_ms = sleep_for.as_millis() as u64,
                                         "concurrency 429; backing off and retrying same model"
                                     );
@@ -814,6 +816,14 @@ impl ModelProvider for ResilientOpenAiProvider {
                                         tokio::time::sleep(sleep_for).await;
                                     }
                                     continue;
+                                }
+                                if retry_after.is_some_and(|d| d > budget_left) {
+                                    tracing::warn!(
+                                        model = %candidate,
+                                        retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                                        budget_left_ms = budget_left.as_millis() as u64,
+                                        "concurrency 429 Retry-After exceeds remaining retry budget; stopping retries"
+                                    );
                                 }
                                 let err: anyhow::Error = ModelFailure {
                                     kind: ErrorKind::Throttled,
@@ -880,12 +890,13 @@ impl ModelProvider for ResilientOpenAiProvider {
                             ErrorAction::ServerError { retry_after } => {
                                 if !server_retried {
                                     let budget_left = self.remaining_deadline() / 2;
-                                    if !budget_left.is_zero() {
+                                    if let Some(sleep_for) = compute_retry_delay(
+                                        retry_after,
+                                        self.timing.server_retry_base,
+                                        Duration::from_secs(5),
+                                        budget_left,
+                                    ) {
                                         server_retried = true;
-                                        let target = retry_after
-                                            .unwrap_or(self.timing.server_retry_base)
-                                            .min(Duration::from_secs(5));
-                                        let sleep_for = jittered(target).min(budget_left);
                                         self.metrics
                                             .model_retries_total
                                             .with_label_values(&["server_error"])
@@ -893,6 +904,7 @@ impl ModelProvider for ResilientOpenAiProvider {
                                         tracing::warn!(
                                             model = %candidate,
                                             status = code,
+                                            retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
                                             sleep_ms = sleep_for.as_millis() as u64,
                                             "upstream 5xx/529; retrying once before failover"
                                         );
@@ -900,6 +912,15 @@ impl ModelProvider for ResilientOpenAiProvider {
                                             tokio::time::sleep(sleep_for).await;
                                         }
                                         continue;
+                                    }
+                                    if retry_after.is_some_and(|d| d > budget_left) {
+                                        tracing::warn!(
+                                            model = %candidate,
+                                            status = code,
+                                            retry_after_ms = retry_after.map(|d| d.as_millis() as u64),
+                                            budget_left_ms = budget_left.as_millis() as u64,
+                                            "upstream 5xx/529 Retry-After exceeds remaining retry budget; skipping retry"
+                                        );
                                     }
                                 }
                                 let err: anyhow::Error = ModelFailure {
@@ -1123,7 +1144,7 @@ pub(crate) fn parse_retry_after(headers: &http::HeaderMap) -> Option<Duration> {
         && secs.is_finite()
         && secs >= 0.0
     {
-        return Some(Duration::from_secs_f64(secs.min(3600.0)));
+        return Duration::try_from_secs_f64(secs).ok();
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
         let delta = dt.with_timezone(&Utc) - Utc::now();
@@ -1172,7 +1193,7 @@ fn parse_body_retry_after(doc: &Value) -> Option<Duration> {
         .or_else(|| doc.get("retryAfter"))?;
     raw.as_f64()
         .filter(|s| s.is_finite() && *s >= 0.0)
-        .map(|s| Duration::from_secs_f64(s.min(3600.0)))
+        .and_then(|s| Duration::try_from_secs_f64(s).ok())
 }
 
 fn is_budget_exhausted(lower: &str) -> bool {
@@ -1304,8 +1325,49 @@ fn classify_http_error(
     }
 }
 
-/// Applies decorrelated 50%–100% jitter to `target` so retrying runners do not
-/// stampede a busy backend in lockstep.
+/// Maximum upward jitter added on top of an explicit server `Retry-After` floor.
+const MAX_SERVER_WAIT_JITTER: Duration = Duration::from_secs(5);
+
+/// Computes the retry delay for a retryable provider response.
+///
+/// - Positive server `Retry-After` values are preserved as strict lower bounds
+///   (never shortened by local caps or downward jitter), jittered upward only
+///   within `budget_left`. If `server_wait > budget_left`, returns `None` so
+///   the caller fails fast or fails over rather than retrying early.
+/// - Missing, zero, or malformed hints fall back to `local_delay` capped at
+///   `local_cap` and jittered downward (50%–100%), clamped to `budget_left`.
+fn compute_retry_delay(
+    retry_after: Option<Duration>,
+    local_delay: Duration,
+    local_cap: Duration,
+    budget_left: Duration,
+) -> Option<Duration> {
+    match retry_after.filter(|d| !d.is_zero()) {
+        Some(server_wait) => {
+            if server_wait > budget_left {
+                return None;
+            }
+            let headroom = budget_left.saturating_sub(server_wait);
+            let jitter_cap = (server_wait / 5).min(MAX_SERVER_WAIT_JITTER).min(headroom);
+            let extra = if jitter_cap.is_zero() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs_f64(rand::rng().random_range(0.0..=jitter_cap.as_secs_f64()))
+            };
+            Some(server_wait.saturating_add(extra))
+        }
+        None => {
+            if budget_left.is_zero() {
+                return None;
+            }
+            let capped = local_delay.min(local_cap);
+            Some(jittered(capped).min(budget_left))
+        }
+    }
+}
+
+/// Applies decorrelated 50%–100% jitter to locally chosen `target` delays so
+/// retrying runners do not stampede a busy backend in lockstep.
 fn jittered(target: Duration) -> Duration {
     if target.is_zero() {
         return Duration::ZERO;
@@ -3922,6 +3984,273 @@ mod tests {
         assert_eq!(completion.message.tool_calls[1].name, colliding_dotted);
         assert_eq!(completion.message.tool_calls[2].name, overlong);
         assert!(seen_body.lock().unwrap().is_some());
+        server.abort();
+    }
+
+    #[test]
+    fn parse_retry_after_handles_http_date_zero_large_seconds_and_malformed() {
+        let header_with = |value: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_str(value).unwrap(),
+            );
+            headers
+        };
+
+        assert_eq!(parse_retry_after(&header_with("0")), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after(&header_with("60")),
+            Some(Duration::from_secs(60))
+        );
+        // No 3600 s clip on explicit numeric seconds.
+        assert_eq!(
+            parse_retry_after(&header_with("7200")),
+            Some(Duration::from_secs(7200))
+        );
+        let future_date = (Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+        let parsed = parse_retry_after(&header_with(&future_date)).expect("future HTTP-date");
+        assert!(
+            parsed >= Duration::from_secs(55) && parsed <= Duration::from_secs(61),
+            "unexpected HTTP-date wait: {parsed:?}"
+        );
+        let past_date = (Utc::now() - chrono::Duration::seconds(60)).to_rfc2822();
+        assert_eq!(parse_retry_after(&header_with(&past_date)), None);
+        assert_eq!(parse_retry_after(&header_with("not-a-date")), None);
+        assert_eq!(parse_retry_after(&header_with("-5")), None);
+    }
+
+    #[test]
+    fn compute_retry_delay_preserves_positive_server_floor_and_rejects_over_budget() {
+        for local_cap in [Duration::from_secs(15), Duration::from_secs(5)] {
+            for _ in 0..20 {
+                let wait = compute_retry_delay(
+                    Some(Duration::from_secs(60)),
+                    Duration::from_millis(500),
+                    local_cap,
+                    Duration::from_secs(100),
+                )
+                .expect("60s fits in 100s budget");
+                assert!(
+                    wait >= Duration::from_secs(60) && wait <= Duration::from_secs(65),
+                    "server wait must stay in [60s, 65s], got {wait:?} (local_cap={local_cap:?})"
+                );
+            }
+        }
+
+        // Exact boundary fits with zero upward jitter.
+        assert_eq!(
+            compute_retry_delay(
+                Some(Duration::from_secs(60)),
+                Duration::from_millis(500),
+                Duration::from_secs(15),
+                Duration::from_secs(60),
+            ),
+            Some(Duration::from_secs(60))
+        );
+
+        // Out-of-budget positive Retry-After stops retrying instead of shortening.
+        assert_eq!(
+            compute_retry_delay(
+                Some(Duration::from_secs(60)),
+                Duration::from_millis(500),
+                Duration::from_secs(15),
+                Duration::from_secs(45),
+            ),
+            None
+        );
+
+        // Zero and missing hints use bounded local fallback (never immediate 0 ms spin).
+        for hint in [Some(Duration::ZERO), None] {
+            let wait = compute_retry_delay(
+                hint,
+                Duration::from_secs(30),
+                Duration::from_secs(15),
+                Duration::from_secs(100),
+            )
+            .expect("local fallback fits");
+            assert!(
+                wait >= Duration::from_millis(7_500) && wait <= Duration::from_secs(15),
+                "local fallback must be in [7.5s, 15s], got {wait:?} (hint={hint:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_fails_fast_when_retry_after_exceeds_budget() {
+        let attempts_429 = Arc::new(AtomicUsize::new(0));
+        let a429 = attempts_429.clone();
+        let app_429 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let a = a429.clone();
+                async move {
+                    a.fetch_add(1, SeqCst);
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("retry-after", "60")],
+                        axum::Json(json!({
+                            "error": { "type": "concurrency", "message": "slots in use" }
+                        })),
+                    )
+                }
+            }),
+        );
+        let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base1 = format!("http://{}/v1", l1.local_addr().unwrap());
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app_429).await;
+        });
+
+        let provider_429 = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base1,
+            primary_model: "moira/strong".to_owned(),
+            api_key: "sk-1".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: BTreeMap::new(),
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(4),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
+            timing: fast_timing(),
+        });
+        let started = Instant::now();
+        let err = provider_429
+            .complete(simple_request("hi"))
+            .await
+            .err()
+            .expect("must fail fast");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            err.downcast_ref::<ModelFailure>().map(|f| f.kind),
+            Some(ErrorKind::Throttled)
+        );
+        assert_eq!(attempts_429.load(SeqCst), 1);
+        s1.abort();
+
+        let attempts_503 = Arc::new(AtomicUsize::new(0));
+        let a503 = attempts_503.clone();
+        let app_503 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let a = a503.clone();
+                async move {
+                    a.fetch_add(1, SeqCst);
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "60")],
+                        "overloaded",
+                    )
+                }
+            }),
+        );
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base2 = format!("http://{}/v1", l2.local_addr().unwrap());
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app_503).await;
+        });
+
+        let provider_503 = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base2,
+            primary_model: "moira/strong".to_owned(),
+            api_key: "sk-1".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: BTreeMap::new(),
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(4),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
+            timing: fast_timing(),
+        });
+        let started = Instant::now();
+        let err = provider_503
+            .complete(simple_request("hi"))
+            .await
+            .err()
+            .expect("must fail fast");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            err.downcast_ref::<ModelFailure>().map(|f| f.kind),
+            Some(ErrorKind::Other)
+        );
+        assert_eq!(attempts_503.load(SeqCst), 1);
+        s2.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_uses_bounded_fallback_for_zero_retry_after() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let a = attempts.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let a = a.clone();
+                async move {
+                    if a.fetch_add(1, SeqCst) == 0 {
+                        (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            [("retry-after", "0")],
+                            axum::Json(json!({
+                                "error": { "type": "concurrency", "message": "slots in use" }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        ok_sse("ok").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let provider = ResilientOpenAiProvider::new(ProviderConfig {
+            client: build_model_client().unwrap(),
+            upstream_base: base,
+            primary_model: "moira/strong".to_owned(),
+            api_key: "sk-1".to_owned(),
+            org: "personal".to_owned(),
+            temperature: None,
+            fallbacks: BTreeMap::new(),
+            cooldowns: Arc::new(ModelCooldowns::new()),
+            model_limits: Arc::new(ModelLimitsCache::new()),
+            primary_context_window: 200_000,
+            default_context_window: 200_000,
+            deadline: Instant::now() + Duration::from_secs(10),
+            metrics: Arc::new(RunnerMetrics::new()),
+            served: ServedModelTracker::new(),
+            call_ids: ModelCallIds::new(),
+            timing: RetryTiming {
+                concurrency_base: Duration::from_millis(40),
+                concurrency_max_sleep: Duration::from_millis(100),
+                concurrency_max_total: Duration::from_secs(2),
+                server_retry_base: Duration::from_millis(40),
+            },
+        });
+        let started = Instant::now();
+        let mut stream = provider.complete(simple_request("hi")).await.unwrap();
+        while stream.next_delta().await.unwrap().is_some() {}
+        assert_eq!(stream.finish().await.unwrap().message.content, "ok");
+        assert!(
+            started.elapsed() >= Duration::from_millis(20),
+            "zero Retry-After must still apply bounded fallback (>= 50% of 40ms)"
+        );
+        assert_eq!(attempts.load(SeqCst), 2);
         server.abort();
     }
 }

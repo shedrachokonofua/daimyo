@@ -921,6 +921,9 @@ pub struct Shared {
     /// Optional runner-wide WebAssembly memory ledger shared across all runs,
     /// subagents, commands, and Code Mode scripts.
     pub memory_budget: Option<molecule_host::limits::SharedMemoryBudget>,
+    /// Shared drain flag set when the runner begins graceful shutdown; checked
+    /// atomically at fresh-turn admission after idempotent delivery lookup.
+    pub draining: Arc<std::sync::atomic::AtomicBool>,
 }
 
 type SteerReceipt = watch::Receiver<Option<(bool, bool)>>;
@@ -1057,6 +1060,9 @@ pub enum RunError {
     /// A duplicate `messageId` arrived with a conflicting payload (`409 Conflict`).
     #[error("{0}")]
     Conflict(String),
+    /// The runner is draining for shutdown and refuses fresh turns (`503 Service Unavailable`).
+    #[error("the runner is draining and not accepting new turns")]
+    Draining,
     /// A different operation cannot steer this turn.
     #[error("task is not steerable for this operation")]
     NotSteerable,
@@ -1299,6 +1305,60 @@ impl Run {
             .collect()
     }
 
+    /// Inserts an active (non-terminal) synthetic task record so tests can
+    /// exercise cancel, resubscribe, and drain behavior deterministically.
+    #[cfg(test)]
+    pub(crate) async fn insert_active_test_task(
+        &self,
+        delivery_id: &str,
+        payload_hash: [u8; 32],
+    ) -> (String, watch::Receiver<bool>) {
+        let task_id = ulid::Ulid::generate().to_string();
+        let (live, _) = broadcast::channel(16);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let operation = self.doc.operations[0].clone();
+        let task = Task {
+            kind: KIND_TASK.to_owned(),
+            id: task_id.clone(),
+            context_id: "test-ctx".to_owned(),
+            status: status_of(TaskState::Working, None),
+            history: None,
+            artifacts: None,
+            metadata: None,
+        };
+        let opening = StreamResult::Task(task.clone());
+        let mut state = self.tasks.write().await;
+        state.tasks.push(TaskRecord {
+            task,
+            events: vec![opening.clone()],
+            live,
+            cancel: cancel_tx,
+            control: RunControl::new(),
+            steers: HashMap::new(),
+            accepting_steers: true,
+            turn_number: Some(1),
+            operation,
+        });
+        if !delivery_id.is_empty() {
+            state.delivery_order.push_back(delivery_id.to_owned());
+            state.deliveries.insert(
+                delivery_id.to_owned(),
+                DeliveryRecord {
+                    task_id: task_id.clone(),
+                    payload_hash,
+                    fallback_events: vec![opening],
+                },
+            );
+        }
+        (task_id, cancel_rx)
+    }
+
+    /// Exposes the turn serialization mutex to unit tests simulating slow retirements.
+    #[cfg(test)]
+    pub(crate) fn turn_mutex(&self) -> &Arc<Mutex<()>> {
+        &self.turn
+    }
+
     /// Whether a turn is running now (`GET /status`).
     pub async fn busy(&self) -> bool {
         self.tasks
@@ -1502,6 +1562,14 @@ impl Run {
                     return Ok((record.events.clone(), live));
                 }
                 return Ok((existing.fallback_events.clone(), None));
+            }
+
+            if self
+                .shared
+                .draining
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RunError::Draining);
             }
 
             let task_id = ulid::Ulid::generate().to_string();
@@ -1956,7 +2024,7 @@ impl DeliveryAdmission {
 
 /// Computes a key-order-independent SHA-256 digest of a JSON value for
 /// idempotent delivery payload verification.
-fn canonical_json_hash(value: &Value) -> [u8; 32] {
+pub(crate) fn canonical_json_hash(value: &Value) -> [u8; 32] {
     fn write_canonical(value: &Value, hasher: &mut Sha256) {
         match value {
             Value::Null => hasher.update(b"null"),
@@ -4779,6 +4847,7 @@ mod tests {
             cooldowns: Default::default(),
             metrics: Arc::default(),
             memory_budget: None,
+            draining: Arc::default(),
         };
         let run = Arc::new(
             Run::new(
